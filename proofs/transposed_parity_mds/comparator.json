@@ -1,0 +1,28 @@
+{
+  "challenge_module": "Challenge",
+  "solution_module": "Solution",
+  "theorem_names": [
+    "TransposedParityMds.transposed_parity_mds_unique_recovery",
+    "TransposedParityMds.transposed_parity_mds_charTwo",
+    "TransposedParityMds.transposed_parity_mds_quadratic",
+    "TransposedParityMds.systematic_codeword_iff",
+    "TransposedParityMds.det_smul_add_colOuterBasis",
+    "TransposedParityMds.det_smul_one_add_colOuterBasis",
+    "TransposedParityMds.flat_single_node_repair_unique",
+    "TransposedParityMds.flatRepairVolume_eq_formula",
+    "TransposedParityMds.flat_T16_repair_bandwidth",
+    "TransposedParityMds.flat_T8_repair_bandwidth",
+    "TransposedParityMds.rack_single_node_repair_unique",
+    "TransposedParityMds.rack_T8_cross_rack_bandwidth_achieves_cutset",
+    "TransposedParityMds.rackShiftMatrix_nilpotent",
+    "TransposedParityMds.rack_error_tag_identity",
+    "TransposedParityMds.rack_five_moment_error_localization",
+    "TransposedParityMds.rack_five_moment_corrupt_repair_unique",
+    "TransposedParityMds.nonvacuous_flat_T16_64_plus_16",
+    "TransposedParityMds.nonvacuous_flat_T8_64_plus_16",
+    "TransposedParityMds.nonvacuous_rack_T8_64_plus_16"
+  ],
+  "definition_names": [],
+  "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"],
+  "enable_nanoda": true
+}

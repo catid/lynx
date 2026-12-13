@@ -1,0 +1,43 @@
+# Build directories
+build/
+build-*/
+build_*/
+cmake-build-*/
+
+# Compiled objects and binaries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+*.out
+
+# IDE / Editor artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Profiling / temporary outputs
+*.profraw
+*.profdata
+perf.data*
+gmon.out
+compile_commands.json
+
+# Lean 4 / Lake build caches
+proofs/**/.lake/
+
+# Python / Rust / Competitor build & fetch artifacts
+**/__pycache__/
+*.pyc
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bench/competitors/third_party/
+build-competitors/

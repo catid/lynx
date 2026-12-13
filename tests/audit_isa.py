@@ -1,0 +1,1546 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+# BSD-3-Clause License — see License.md.
+
+"""Zero-dependency ELF x86-64 ISA purity, scalar purity, COMDAT/init_array,
+Hooks-OFF & C11 ABI auditor for Lynx.
+
+Verifies Lynx x86-64 ELF build artifacts against strict zero-SIGILL per-TU ISA
+isolation and 47-symbol C11 ABI export contracts:
+
+1. Repo-relative manifest classification of every library object under
+   ``CMakeFiles/{lynx,lynx_shared}.dir`` using ``lynx_add_sources(ISA ...)``
+   from ``CMakeLists.txt`` and ``cmake/*.cmake`` (zero unclassified objects,
+   single consistent build configuration enforced across all targets & artifacts,
+   static ``lynx`` target + byte-for-byte ``ar p liblynx.a`` member parity mandatory).
+2. Strict general-register-only baseline & scalar purity across BOTH ``BASELINE``
+   and ``SCALAR`` TUs:
+   - Literal 0 ``tzcnt`` (``f3 ... 0f bc``) and 0 ``popcnt`` (``f3 ... 0f b8``)
+     across ALL x86-64 tiers.
+   - Literal 0 XMM/MMX/YMM/ZMM operands, 0 implicit-MMX (``emms``/``femms``),
+     0 VEX/EVEX/XOP, 0 ``0F 38``/``0F 3A``, 0 SSE/SSE2/SSE3/SSSE3/SSE4/AVX/AVX2/
+     FMA/F16C/GFNI/AVX-512/BMI/BMI2/LZCNT/POPCNT/MOVBE/AES/VAES/SHA/ADX/etc.
+     in BOTH ``BASELINE`` and ``SCALAR`` TUs.
+   - Rejects slim LTO (``.gnu.lto_*`` / ``.llvm.lto``) and zero-instruction objects.
+3. Strict per-tier ISA isolation across every x86-64 SIMD leaf TU
+   (``SSSE3``, ``AVX2``, ``AVX2_GFNI``, ``AVX512``, ``AVX512_GFNI``):
+   - Explicitly bans ``AVX-512CD``, ``AVX-512ER``, ``AVX-512PF``,
+     ``AVX-512_4FMAPS``, ``AVX-512_4VNNIW``, ``AVX-512FP16`` (including all
+     ``vcmp*ph``/``vcmp*sh`` predicate aliases and AT&T operand-size suffixes),
+     AMD XOP/TBM (raw ``0x8F`` prefix + mnemonics), AMX (incl. ``ldtilecfg``/
+     ``sttilecfg``), ``vpermb``/VBMI, VBMI2, BITALG, VNNI, IFMA, BF16,
+     VP2INTERSECT, VAES, AES, SHA, BMI, BMI2, LZCNT, TZCNT, POPCNT, FMA, F16C,
+     and ALL PCLMUL/VPCLMUL in plain ``AVX512``.
+4. Zero executable ``.text`` COMDAT groups, zero defined ``WEAK``/``UNIQUE``
+   ``FUNC`` symbols, and zero ``.init_array``/``.ctors`` static constructors
+   across ALL library TUs (``BASELINE``, ``SCALAR``, and SIMD leaves).
+5. Production Hooks-OFF symbol hygiene (``--hooks-off``).
+6. Fail-closed C11 ABI dynamic export verification on ``liblynx.so`` via
+   ``readelf --dyn-syms -W`` and ``readelf -V -W``:
+   - Requires genuine ``.gnu.version_d`` defining ``LYNX_1.0`` (index >= 2) and
+     ``.gnu.version`` binding every exported function to default ``LYNX_1.0``.
+   - Requires all 47 ``lynx_*`` exports to be ``FUNC GLOBAL DEFAULT`` with
+     numeric section index and exact ``@@LYNX_1.0`` default version (rejects
+     ``STT_OBJECT`` in ``.text``, ``IFUNC``, ``WEAK``, hidden ``@LYNX_1.0``,
+     unversioned names, and missing GNU version sections).
+   - Zero C++ exception / RTTI / ``atomic_wait`` / static-guard dynamic imports.
+7. Section-aware linked-ELF verification (``--check-linked-elfs`` / additive
+   ``--linked-elf`` which auto-enables linked auditing):
+   - Requires every linked binary to be x86-64 ``ET_EXEC`` or ``ET_DYN`` (rejects ``ET_REL``).
+   - Tracks ALL library symbols (including ``BASELINE`` and ``SCALAR``) with
+     stepwise right-to-left nearest-parent clone resolution.
+8. Built-in ``--self-test`` validating real assembler-derived instruction encodings,
+   nested clone/section/tier fixtures, ``readelf`` dynamic export/version fixtures,
+   config-consistency resolution, and CLI option validation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+INSN_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$"
+)
+SYM_HDR_RE = re.compile(r"^[0-9a-fA-F]+ <(.+)>:$")
+SEC_HDR_RE = re.compile(r"^Disassembly of section ([^:]+):$")
+
+# Exact single trailing GCC/Clang clone suffix (stripped one step at a time from
+# the right so nested clones resolve to their nearest registered parent).
+# Numbered clone forms (.part/.isra/.constprop/.lto_priv) require an explicit
+# numeric suffix; .cold allows an optional numeric suffix (.cold or .cold.<n>).
+SINGLE_CLONE_SUFFIX_RE = re.compile(
+    r"(?:\s+\[clone\s+\.(?:cold(?:\.\d+)?|(?:part|isra|constprop|lto_priv)\.\d+)\]"
+    r"|\.(?:cold(?:\.\d+)?|(?:part|isra|constprop|lto_priv)\.\d+))$"
+)
+CLONE_BRACKET_NORM_RE = re.compile(
+    r"\s+\[clone\s+(\.(?:cold(?:\.\d+)?|(?:part|isra|constprop|lto_priv)\.\d+))\]"
+)
+
+ASM_PREFIXES = frozenset({
+    "lock", "rep", "repe", "repz", "repne", "repnz",
+    "data16", "data32", "addr32", "addr16",
+    "rex", "rex.w", "rex.r", "rex.x", "rex.b",
+    "rex.wr", "rex.wx", "rex.wb", "rex.rx", "rex.rb", "rex.xb",
+    "rex.wrx", "rex.wrb", "rex.wxb", "rex.rxb", "rex.wrxb",
+    "bnd", "notrack", "{vex}", "{vex2}", "{vex3}", "{evex}",
+    "{disp8}", "{disp32}", "cs", "ds", "es", "fs", "gs", "ss",
+})
+
+SEG_ADDR_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x67})
+LEGACY_PREFIXES = frozenset({0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3})
+
+EVEX_OPERAND_RE = re.compile(
+    r"%zmm\d+|%k[0-7]\b|\{k[0-7]\}|\{z\}|\{evex\}|%[xy]mm(?:1[6-9]|2\d|3[01])\b"
+)
+YMM_OPERAND_RE = re.compile(r"%ymm\d+")
+XMM_OR_MM_OPERAND_RE = re.compile(r"%(?:xmm\d+|mm[0-7])\b")
+IMPLICIT_MMX_RE = re.compile(r"^(?:emms|femms)$")
+
+BMI_NO_TZCNT_RE = re.compile(
+    r"^(?:lzcnt|andn|bextr|blsi|blsmsk|blsr|bzhi|"
+    r"mulx|pdep|pext|rorx|sarx|shlx|shrx)[bwlq]?$"
+)
+TZCNT_RE = re.compile(r"^tzcnt[wlq]?$")
+POPCNT_RE = re.compile(r"^popcnt[wlq]?$")
+
+MISC_NON_BASELINE_RE = re.compile(
+    r"^(?:movbe[wlq]?|adcx[lq]?|adox[lq]?|rdrand[wlq]?|rdseed[wlq]?|"
+    r"cmpxchg16b|sha[0-9a-z]+|v?aes[a-z0-9]+|vsha512[a-z0-9]+|vsm[34][a-z0-9]+|"
+    r"(?:ld|st)tilecfg|tile[a-z0-9]+|tdp[a-z0-9]+|tcmm[a-z0-9]+|"
+    r"xsaveopt(?:64)?|xsavec(?:64)?|xsaves(?:64)?|xrstors(?:64)?|"
+    r"extrq|insertq|movntss|movntsd|"
+    r"rdfsbase[lq]?|rdgsbase[lq]?|wrfsbase[lq]?|wrgsbase[lq]?|"
+    r"clflushopt|clwb|clzero|cldemote|rdpid|rdpru|invpcid|"
+    r"xbegin|xend|xtest|xabort|movdiri|movdir64b|"
+    r"prefetchwt1|prefetchw|pconfig|enclu|encls|enclv|"
+    r"wbnoinvd|tpause|umwait|umonitor|serialize|enqcmd|enqcmds|"
+    r"rdssp[dq]|incssp[dq]|monitorx|mwaitx)$"
+)
+
+BASELINE_EXTRA_FORBIDDEN_RE = re.compile(r"^(?:lahf|sahf|monitor|mwait)$")
+
+SSE3_RE = re.compile(
+    r"^(?:movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
+    r"lddqu|fisttp(?:s|l|ll|q)?|monitor|mwait)$"
+)
+SSSE3_RE = re.compile(
+    r"^(?:pshufb|palignr|phadd(?:w|d|sw)|phsub(?:w|d|sw)|"
+    r"pmaddubsw|pmulhrsw|psign[bwd]|pabs[bwd])$"
+)
+PCLMUL_RE = re.compile(r"^v?pclmul[a-z0-9]*$")
+SSE4_RE = re.compile(
+    r"^(?:movntdqa|pblendvb|pblendw|blendp[sd]|blendvp[sd]|ptest|pcmpeqq|pcmpgtq|packusdw|"
+    r"pmov[sz]x(?:bw|bd|bq|wd|wq|dq)|pextr[bdq]|pinsr[bdq]|"
+    r"pmax(?:sb|sd|uw|ud)|pmin(?:sb|sd|uw|ud)|pmuldq|pmulld|phminposuw|mpsadbw|"
+    r"dpp[sd]|round[ps][sd]|insertps|extractps|crc32[bwlq]?|pcmp[ei]str[im])$"
+)
+GFNI_RE = re.compile(r"^v?gf2p8(?:mulb|affineqb|affineinvqb)$")
+FMA_F16C_RE = re.compile(
+    r"^(?:v?fmadd[0-9a-z]*|v?fmsub[0-9a-z]*|v?fnmadd[0-9a-z]*|v?fnmsub[0-9a-z]*|"
+    r"v?fmaddsub[0-9a-z]*|v?fmsubadd[0-9a-z]*|vcvtph2ps|vcvtps2ph)$"
+)
+
+# Unauthorized AVX/AVX-512/AMD-XOP subsets outside F+BW+VL+DQ (+GFNI+VPCLMULQDQ where enabled):
+# explicitly bans AVX-512CD, AVX-512ER, AVX-512PF, AVX-512_4FMAPS, AVX-512_4VNNIW,
+# AVX-512FP16 (incl. all vcmp*ph/vcmp*sh predicate aliases and AT&T operand-size suffixes),
+# AMD XOP, VBMI, VBMI2, BITALG, VNNI, IFMA, BF16, VP2INTERSECT, VAES, VPOPCNTDQ.
+FORBIDDEN_EXTENDED_SIMD_RE = re.compile(
+    r"^(?:vpconflict[dq]|vplzcnt[dq]|vpbroadcastm(?:b2q|w2d)|"
+    r"vexp2p[sd]|vrcp28[ps][sd]|vrsqrt28[ps][sd]|"
+    r"vgatherpf[01][dq]p[sd]|vscatterpf[01][dq]p[sd]|"
+    r"v4fmadd[ps]s|v4fnmadd[ps]s|vp4dpwssd(?:s)?|"
+    r"vperm[ti]2b|vpermb|vpmultishiftqb|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|"
+    r"vpshld[wdq]?|vpshrd[wdq]?|vpshldv[wdq]|vpshrdv[wdq]|"
+    r"vpdp(?:busd|wssd|bsud|buud|bssd|wusd|wsud|wuud)s?|"
+    r"vdpbf16ps|vcvtne[a-z0-9]*|vbcstne[a-z0-9]*|vpmadd52[hl]uq|"
+    r"vp2intersect[dq]|vpopcnt[bwdq]|vaes[a-z0-9]*|"
+    r"vprot[bwdq]|vpcmov|vpcom(?!press)[a-z0-9]*|vpmac[a-z0-9]*|vpmadc[a-z0-9]*|"
+    r"vpperm|vpsha[bwdq]|vpshl[bwdq]|vfrcz[ps][sd]|"
+    r"vphadd(?:u?(?:bw|bd|bq|wd|wq|dq))|vphsub(?:bw|wd|dq)|"
+    r"vmov(?:w|sh)|vcmp[a-z0-9_]*[ps]h|"
+    r"v(?:add|sub|mul|div|sqrt|min|max|comi|ucomi|"
+    r"rcp|rsqrt|reduce|rndscale|scalef|getexp|getmant|fpclass)[ps]h[xyz]?|"
+    r"v(?:fmadd|fmsub|fnmadd|fnmsub|fmaddsub|fmsubadd)(?:132|213|231)[ps]h|"
+    r"vf(?:c|nc)?(?:madd|mul)c[ps]h|"
+    r"vcvt(?:t?ph2(?:u?w|u?dq|u?qq|pd|psx)[xyz]?|t?sh2[a-z0-9]+|"
+    r"(?:u?w|u?dq|u?qq|pd|ps)2ph[xyz]?|ps2phx[xy]?|(?:sd|ss|si|usi)2sh[bwlq]?))$"
+)
+
+HOOK_SYMBOL_RE = re.compile(
+    r"(?:lynx_test_hook|g_lynx_test_|set_lynx_test_|ScopedIsaOverride|set_isa_override|test_hook)"
+)
+
+ALLOWED_CXA_UNDEF = frozenset({
+    "__cxa_finalize",
+    "__cxa_atexit",
+    "__cxa_thread_atexit",
+})
+FORBIDDEN_SHARED_UNDEF_EXACT = frozenset({
+    "__throw_system_error",
+    "__gxx_personality_v0",
+    "__dynamic_cast",
+})
+FORBIDDEN_SHARED_UNDEF_PREFIXES = (
+    "_ZTI",
+    "_ZTVN10__cxxabiv1",
+)
+FORBIDDEN_SHARED_UNDEF_SUBSTRINGS = (
+    "atomic_wait",
+    "__throw_",
+)
+
+IGNORED_LINKER_DATA_DYNSYMS = frozenset({"_edata", "_end", "__bss_start"})
+LINKER_DATA_READELF_TYPES = frozenset({"NOTYPE", "OBJECT"})
+EXPECTED_ELF_VERSION_NODE = "LYNX_1.0"
+EXPECTED_DEFAULT_VERSION_SUFFIX = f"@@{EXPECTED_ELF_VERSION_NODE}"
+
+READELF_DYNSYM_RE = re.compile(
+    r"^\s*(\d+):\s+[0-9a-fA-F]+\s+(?:0x[0-9a-fA-F]+|\d+)\s+"
+    r"(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$"
+)
+READELF_VERDEF_RE = re.compile(
+    r"Flags:\s*(\S+)\s+Index:\s*(\d+)\s+Cnt:\s*(\d+)\s+Name:\s*(\S+)"
+)
+READELF_VERSYM_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(.*)$")
+READELF_VERSYM_ENTRY_RE = re.compile(r"(\d+)(h?)\s*\(([^)]+)\)")
+
+VALID_TIERS = frozenset({
+    "BASELINE", "SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON",
+})
+
+CRT_TEXT_SKIP_SYMS = frozenset({
+    "_start",
+    "deregister_tm_clones",
+    "register_tm_clones",
+    "__do_global_dtors_aux",
+    "frame_dummy",
+})
+
+
+def run_cmd(cmd: Sequence[str]) -> str:
+    return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+
+
+def parse_mnemonic(code_str: str) -> str:
+    toks = code_str.split()
+    i = 0
+    while i < len(toks) and toks[i].lower() in ASM_PREFIXES:
+        i += 1
+    return toks[i].lower() if i < len(toks) else ""
+
+
+def strip_seg_addr(raw: List[int]) -> int:
+    i = 0
+    while i < len(raw) and raw[i] in SEG_ADDR_PREFIXES:
+        i += 1
+    return i
+
+
+def has_vex_prefix(raw: List[int]) -> bool:
+    i = strip_seg_addr(raw)
+    return i < len(raw) and raw[i] in (0xC4, 0xC5)
+
+
+def has_evex_prefix(raw: List[int]) -> bool:
+    i = strip_seg_addr(raw)
+    return i < len(raw) and raw[i] == 0x62
+
+
+def has_disallowed_evex_map(raw: List[int]) -> bool:
+    # Authorized AVX-512F/BW/VL/DQ (+GFNI/VPCLMULQDQ) use EVEX maps 1 (0F), 2 (0F38),
+    # and 3 (0F3A) exclusively. Any other map (e.g. MAP4 APX, MAP5/MAP6 AVX-512FP16)
+    # is unauthorized regardless of AT&T mnemonic suffix.
+    i = strip_seg_addr(raw)
+    return i < len(raw) and raw[i] == 0x62 and (i + 1) < len(raw) and (raw[i + 1] & 0x0F) not in (1, 2, 3)
+
+
+def has_3dnow_escape(raw: List[int]) -> bool:
+    # AMD 3DNow! instructions use the legacy two-byte escape 0F 0F.
+    if has_vex_prefix(raw) or has_evex_prefix(raw) or has_xop_prefix(raw):
+        return False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 1) < len(raw) and raw[i] == 0x0F and raw[i + 1] == 0x0F
+
+
+def has_xop_prefix(raw: List[int]) -> bool:
+    # AMD XOP/TBM uses 0x8F followed by RXB.mmmmm with mmmmm >= 8;
+    # POP r/m (0x8F /0) has ModRM reg bits [5:3] == 000, so (byte & 0x1F) <= 7.
+    i = strip_seg_addr(raw)
+    return i < len(raw) and raw[i] == 0x8F and (i + 1) < len(raw) and (raw[i + 1] & 0x1F) >= 8
+
+
+def has_three_byte_escape(raw: List[int]) -> bool:
+    if has_vex_prefix(raw) or has_evex_prefix(raw) or has_xop_prefix(raw):
+        return False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 1) < len(raw) and raw[i] == 0x0F and raw[i + 1] in (0x38, 0x3A)
+
+
+def has_raw_f3_0f_opcode(raw: List[int], opcode: int) -> bool:
+    has_f3 = False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        if raw[i] == 0xF3:
+            has_f3 = True
+        i += 1
+    if not has_f3:
+        return False
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 1) < len(raw) and raw[i] == 0x0F and raw[i + 1] == opcode
+
+
+def is_sse4_pextrw(raw: List[int]) -> bool:
+    if has_vex_prefix(raw) or has_evex_prefix(raw) or has_xop_prefix(raw):
+        return False
+    i = 0
+    while i < len(raw) and raw[i] in LEGACY_PREFIXES:
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4F:
+        i += 1
+    return (i + 2) < len(raw) and raw[i] == 0x0F and raw[i + 1] == 0x3A and raw[i + 2] == 0x15
+
+
+def normalize_clone_name(sym: str) -> str:
+    return CLONE_BRACKET_NORM_RE.sub(r"\1", sym)
+
+
+def resolve_symbol_tier(
+    sym: str,
+    sym_to_tier: Dict[str, str],
+    norm_to_tier: Dict[str, str],
+    ambiguous_norms: Set[str],
+    default_tier: str,
+) -> str:
+    """Resolve symbol ownership by stripping ONE recognized clone suffix per step from the right."""
+    cand = sym
+    while True:
+        tier = sym_to_tier.get(cand)
+        if tier is not None:
+            return tier
+        ncand = normalize_clone_name(cand)
+        if ncand in ambiguous_norms:
+            return default_tier
+        tier = norm_to_tier.get(ncand)
+        if tier is not None:
+            return tier
+        stripped = SINGLE_CLONE_SUFFIX_RE.sub("", cand)
+        if stripped == cand:
+            return default_tier
+        cand = stripped
+
+
+def parse_tu_manifest(source_dir: Path) -> Dict[str, str]:
+    cmake_files = [source_dir / "CMakeLists.txt"] + sorted((source_dir / "cmake").glob("*.cmake"))
+    call_re = re.compile(r"lynx_add_sources\s*\(([^)]*)\)", re.S)
+    manifest: Dict[str, str] = {}
+
+    for cf in cmake_files:
+        if not cf.is_file():
+            continue
+        cleaned_lines = [re.sub(r"#.*$", "", ln) for ln in cf.read_text(encoding="utf-8").splitlines()]
+        text = "\n".join(cleaned_lines)
+        for m in call_re.finditer(text):
+            tokens = m.group(1).split()
+            if not tokens:
+                continue
+            tier = "BASELINE"
+            idx = 0
+            if len(tokens) >= 2 and tokens[0] == "ISA":
+                tier = tokens[1]
+                idx = 2
+            if tier not in VALID_TIERS:
+                continue
+            for tok in tokens[idx:]:
+                tok = tok.strip('"').strip("'").replace("\\", "/")
+                if not tok or tok.startswith("$") or not tok.endswith((".cpp", ".cc", ".c")):
+                    continue
+                rel = tok.lstrip("./")
+                if rel in manifest and manifest[rel] != tier:
+                    raise RuntimeError(f"Conflicting ISA tier for {rel}: {manifest[rel]} vs {tier}")
+                manifest[rel] = tier
+    return manifest
+
+
+def parse_header_c_exports(header_path: Path) -> List[str]:
+    text = header_path.read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    syms = re.findall(
+        r"\bLYNX_API\b[^;{}]*?\bLYNX_CALL\s+(lynx_[A-Za-z0-9_]+)\s*\(",
+        text,
+        flags=re.S,
+    )
+    if len(syms) != len(set(syms)):
+        dups = sorted(s for s in set(syms) if syms.count(s) > 1)
+        raise RuntimeError(f"Duplicate LYNX_API declarations in {header_path}: {dups}")
+    return sorted(syms)
+
+
+def parse_cmake_c_manifest(cmake_path: Path) -> List[str]:
+    text = cmake_path.read_text(encoding="utf-8")
+    text = re.sub(r"#.*$", "", text, flags=re.M)
+    syms: Set[str] = set()
+    found_any = False
+
+    for m in re.finditer(r"set\s*\(\s*_lynx_c_exported_symbols\b(.*?)\)", text, flags=re.S):
+        found_any = True
+        syms.update(re.findall(r"\b(lynx_[A-Za-z0-9_]+)\b", m.group(1)))
+
+    for m in re.finditer(
+        r"list\s*\(\s*APPEND\s+_lynx_c_exported_symbols\b(.*?)\)", text, flags=re.S
+    ):
+        found_any = True
+        syms.update(re.findall(r"\b(lynx_[A-Za-z0-9_]+)\b", m.group(1)))
+
+    if not found_any:
+        raise RuntimeError(f"Could not find _lynx_c_exported_symbols in {cmake_path}")
+    return sorted(syms)
+
+
+def _detect_target_object_configs(td: Path) -> Set[str]:
+    """Return set of config layouts found in a CMake target .dir ('' = flat root, '<CFG>' = multi-config)."""
+    configs: Set[str] = set()
+    if not td.is_dir():
+        return configs
+    for p in td.rglob("*.o"):
+        rel = p.relative_to(td)
+        if len(rel.parts) == 1:
+            configs.add("")
+        elif rel.parts[0] in ("src", "tests", "__"):
+            configs.add("")
+        else:
+            configs.add(rel.parts[0])
+    return configs
+
+
+def resolve_build_config(build_dir: Path, requested_config: Optional[str]) -> str:
+    """Resolve one single consistent configuration across all CMake targets and artifacts."""
+    if requested_config is not None:
+        return requested_config
+
+    detected: Set[str] = set()
+    for target_name in ("lynx", "lynx_shared"):
+        detected.update(_detect_target_object_configs(build_dir / "CMakeFiles" / f"{target_name}.dir"))
+    for art_name in ("liblynx.a", "liblynx.so"):
+        if (build_dir / art_name).is_file():
+            detected.add("")
+        for p in sorted(build_dir.glob(f"*/{art_name}")):
+            if p.is_file() and p.parent.name != "CMakeFiles":
+                detected.add(p.parent.name)
+
+    if len(detected) > 1:
+        labels = sorted(c if c else "<root>" for c in detected)
+        raise RuntimeError(
+            f"Mixed/inconsistent build configurations under {build_dir}: {labels}; pass --config <CFG>"
+        )
+    return next(iter(detected), "")
+
+
+def find_artifact(build_dir: Path, name: str, resolved_cfg: str) -> Optional[Path]:
+    cand = (build_dir / resolved_cfg / name) if resolved_cfg else (build_dir / name)
+    return cand if cand.is_file() else None
+
+
+def discover_objects_by_target(
+    build_dir: Path,
+    resolved_cfg: str,
+    explicit_config: bool,
+) -> Dict[str, Tuple[Path, List[Path]]]:
+    targets = {
+        "lynx": build_dir / "CMakeFiles" / "lynx.dir",
+        "lynx_shared": build_dir / "CMakeFiles" / "lynx_shared.dir",
+    }
+    out: Dict[str, Tuple[Path, List[Path]]] = {}
+    found_config_dir = False
+    for name, td in targets.items():
+        if not td.is_dir():
+            continue
+        root = (td / resolved_cfg) if resolved_cfg else td
+        if not root.is_dir():
+            continue
+        if resolved_cfg:
+            found_config_dir = True
+        objs = sorted(root.rglob("*.o"))
+        if objs:
+            out[name] = (root, objs)
+    if explicit_config and not found_config_dir:
+        raise RuntimeError(
+            f"Requested --config '{resolved_cfg}' not found under {build_dir}/CMakeFiles/*.dir/{resolved_cfg}"
+        )
+    return out
+
+
+def verify_x86_64_elf(path: Path) -> bool:
+    hdr = run_cmd(["readelf", "-h", str(path)])
+    return "Advanced Micro Devices X86-64" in hdr or "X86-64" in hdr
+
+
+def verify_x86_64_linked_elf(path: Path) -> Optional[str]:
+    hdr = run_cmd(["readelf", "-h", str(path)])
+    if "Advanced Micro Devices X86-64" not in hdr and "X86-64" not in hdr:
+        return "not an x86-64 ELF binary"
+    m = re.search(r"^\s*Type:\s*(\S+)", hdr, flags=re.M)
+    if not m or m.group(1) not in ("EXEC", "DYN"):
+        found = m.group(1) if m else "unknown"
+        return f"expected linked ELF Type EXEC or DYN, got '{found}'"
+    return None
+
+
+def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Optional[str]:
+    is_vex = has_vex_prefix(raw)
+    is_evex = has_evex_prefix(raw) or bool(EVEX_OPERAND_RE.search(code))
+    has_ymm = bool(YMM_OPERAND_RE.search(code))
+    has_xmm_or_mm = bool(XMM_OR_MM_OPERAND_RE.search(code))
+    has_tzcnt_raw = has_raw_f3_0f_opcode(raw, 0xBC)
+    has_lzcnt_raw = has_raw_f3_0f_opcode(raw, 0xBD)
+    has_popcnt_raw = has_raw_f3_0f_opcode(raw, 0xB8)
+
+    # Globally banned across ALL x86-64 tiers (matches CMake -mno-bmi -mno-popcnt -mno-avx512cd ...).
+    if has_xop_prefix(raw):
+        return f"forbidden AMD XOP/TBM (0x8F) instruction '{mnem}' in {tier} TU"
+    if has_3dnow_escape(raw):
+        return f"forbidden AMD 3DNow! (0F 0F) instruction '{mnem}' in {tier} TU"
+    if has_disallowed_evex_map(raw):
+        return f"forbidden unauthorized EVEX opcode map (FP16/APX) instruction '{mnem}' in {tier} TU"
+    if BMI_NO_TZCNT_RE.match(mnem) or has_lzcnt_raw:
+        return f"forbidden BMI/LZCNT instruction '{mnem}' in {tier} TU"
+    if has_tzcnt_raw or TZCNT_RE.match(mnem):
+        return f"forbidden literal tzcnt (f3 0f bc) in {tier} TU"
+    if has_popcnt_raw or POPCNT_RE.match(mnem):
+        return f"forbidden popcnt (f3 0f b8) in {tier} TU ('{mnem}')"
+    if MISC_NON_BASELINE_RE.match(mnem):
+        return f"forbidden non-baseline extension '{mnem}' in {tier} TU"
+    if FORBIDDEN_EXTENDED_SIMD_RE.match(mnem):
+        return f"forbidden unauthorized SIMD extension '{mnem}' in {tier} TU"
+
+    if tier in ("BASELINE", "SCALAR", "HOST_BASELINE"):
+        if BASELINE_EXTRA_FORBIDDEN_RE.match(mnem):
+            return f"forbidden non-baseline instruction '{mnem}' in {tier} TU"
+        if is_evex:
+            return f"forbidden EVEX/AVX-512 instruction in {tier} TU"
+        if is_vex or has_ymm or mnem.startswith("v"):
+            return f"forbidden VEX/AVX instruction in {tier} TU ('{mnem}')"
+        if has_three_byte_escape(raw):
+            return f"forbidden 0F 38/0F 3A (SSSE3+) opcode in {tier} TU ('{mnem}')"
+        if (
+            SSE3_RE.match(mnem)
+            or SSSE3_RE.match(mnem)
+            or SSE4_RE.match(mnem)
+            or PCLMUL_RE.match(mnem)
+            or GFNI_RE.match(mnem)
+            or FMA_F16C_RE.match(mnem)
+            or (mnem == "pextrw" and is_sse4_pextrw(raw))
+        ):
+            return f"forbidden SSE3+ instruction in {tier} TU ('{mnem}')"
+        if tier in ("BASELINE", "SCALAR"):
+            if has_xmm_or_mm or IMPLICIT_MMX_RE.match(mnem):
+                return f"forbidden XMM/MMX/SIMD instruction in strict {tier} TU ('{mnem}')"
+        return None
+
+    if tier == "SSSE3":
+        if is_evex:
+            return "forbidden EVEX instruction in SSSE3 TU"
+        if is_vex or has_ymm or mnem.startswith("v"):
+            return f"forbidden VEX/AVX instruction in SSSE3 TU ('{mnem}')"
+        if GFNI_RE.match(mnem) or SSE4_RE.match(mnem) or PCLMUL_RE.match(mnem) or FMA_F16C_RE.match(mnem):
+            return f"forbidden SSE4+/PCLMUL/GFNI/FMA instruction in SSSE3 TU ('{mnem}')"
+        if mnem == "pextrw" and is_sse4_pextrw(raw):
+            return "forbidden SSE4.1 pextrw in SSSE3 TU"
+        return None
+
+    if tier == "AVX2":
+        if is_evex:
+            return "forbidden EVEX instruction in AVX2 TU"
+        if GFNI_RE.match(mnem) or PCLMUL_RE.match(mnem) or FMA_F16C_RE.match(mnem):
+            return f"forbidden GFNI/PCLMUL/FMA/F16C instruction in AVX2 TU ('{mnem}')"
+        return None
+
+    if tier == "AVX2_GFNI":
+        if is_evex:
+            return "forbidden EVEX instruction in AVX2_GFNI TU"
+        if FMA_F16C_RE.match(mnem):
+            return f"forbidden FMA/F16C instruction in AVX2_GFNI TU ('{mnem}')"
+        if PCLMUL_RE.match(mnem) and (has_ymm or is_evex):
+            return "forbidden 256-bit/EVEX vpclmulqdq in AVX2_GFNI TU"
+        return None
+
+    if tier == "AVX512":
+        if GFNI_RE.match(mnem) or PCLMUL_RE.match(mnem) or FMA_F16C_RE.match(mnem):
+            return f"forbidden GFNI/PCLMUL/FMA/F16C instruction in AVX512 TU ('{mnem}')"
+        return None
+
+    if tier == "AVX512_GFNI":
+        if FMA_F16C_RE.match(mnem):
+            return f"forbidden FMA/F16C instruction in AVX512_GFNI TU ('{mnem}')"
+        return None
+
+    return f"unsupported audit tier '{tier}'"
+
+
+def object_source_relpath(obj_path: Path, target_root: Path) -> str:
+    rel = obj_path.relative_to(target_root).as_posix()
+    if rel.endswith(".o"):
+        rel = rel[:-2]
+    return rel
+
+
+def audit_object(
+    obj_path: Path,
+    target_name: str,
+    tier: str,
+    errors: List[str],
+    verbose: bool,
+) -> Tuple[int, int]:
+    rel_label = f"{target_name}/{obj_path.name}"
+    if not verify_x86_64_elf(obj_path):
+        errors.append(f"{rel_label}: expected x86-64 ELF object")
+        return 0, 0
+
+    sec = run_cmd(["readelf", "-SW", str(obj_path)])
+    if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
+        errors.append(f"{rel_label} ({tier}): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
+    if re.search(r"\.(?:init_array|ctors)\b", sec):
+        errors.append(f"{rel_label} ({tier}): contains static constructor (.init_array/.ctors)")
+
+    # Enforce zero executable .text COMDAT groups and zero WEAK/UNIQUE FUNC symbols
+    # across ALL library TUs (BASELINE, SCALAR, and every SIMD leaf).
+    grp = run_cmd(["readelf", "-gW", str(obj_path)])
+    for line in grp.splitlines():
+        if ".text" in line:
+            errors.append(f"{rel_label} ({tier}): executable .text COMDAT group: {line.strip()}")
+            break
+    syms = run_cmd(["readelf", "-Ws", str(obj_path)])
+    for line in syms.splitlines():
+        parts = line.split()
+        if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+            errors.append(f"{rel_label} ({tier}): weak/unique FUNC symbol: {line.strip()}")
+            break
+
+    dis = run_cmd(["objdump", "-d", "--show-raw-insn", "--insn-width=16", str(obj_path)])
+    insn_count = 0
+    bad_count = 0
+    for line in dis.splitlines():
+        m = INSN_RE.match(line)
+        if not m:
+            continue
+        raw = [int(b, 16) for b in m.group(1).split()]
+        code = m.group(2).split("#")[0].split("<")[0].strip()
+        mnem = parse_mnemonic(code)
+        if not mnem:
+            continue
+        if mnem in ("(bad)", ".byte"):
+            bad_count += 1
+            if bad_count <= 5:
+                errors.append(f"{rel_label} ({tier}): bad instruction encoding '{mnem}': {line.strip()}")
+            continue
+        insn_count += 1
+        reason = check_instruction(tier, raw, mnem, code)
+        if reason is not None:
+            bad_count += 1
+            if bad_count <= 5:
+                errors.append(f"{rel_label} ({tier}): {reason}: {line.strip()}")
+
+    if insn_count == 0:
+        errors.append(f"{rel_label} ({tier}): decoded 0 machine instructions (empty/slim-LTO object?)")
+
+    if verbose:
+        print(f"  [{tier:11s}] {rel_label:42s} insns={insn_count:7d} violations={bad_count}")
+    return insn_count, bad_count
+
+
+def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int:
+    checked = 0
+    for art in artifacts:
+        if not art.is_file():
+            continue
+        checked += 1
+        out = run_cmd(["nm", "-C", str(art)])
+        if art.suffix == ".so" or ".so." in art.name:
+            out += "\n" + run_cmd(["nm", "-D", "-C", str(art)])
+        hits = [ln.strip() for ln in out.splitlines() if HOOK_SYMBOL_RE.search(ln)]
+        for h in hits[:5]:
+            errors.append(f"Hooks-OFF violation in {art.name}: {h}")
+    return checked
+
+
+def parse_shared_readelf(
+    dynsym_text: str,
+    version_text: str,
+) -> Tuple[List[str], List[str], List[str], bool, List[str]]:
+    """Fail-closed ELF dynamic export & GNU symbol-version parser using readelf --dyn-syms -W and -V -W."""
+    ver_section = ""
+    verdefs: Dict[str, List[Tuple[int, str]]] = {}
+    versym: Dict[int, Tuple[int, bool, str]] = {}
+    saw_verdef_section = False
+    saw_versym_section = False
+
+    for line in version_text.splitlines():
+        if "Version definition section '.gnu.version_d'" in line:
+            ver_section = "verdef"
+            saw_verdef_section = True
+            continue
+        if "Version symbols section '.gnu.version'" in line:
+            ver_section = "versym"
+            saw_versym_section = True
+            continue
+        if "Version needs section" in line:
+            ver_section = "verneed"
+            continue
+
+        if ver_section == "verdef":
+            mv = READELF_VERDEF_RE.search(line)
+            if mv:
+                flags, idx_s, _, vname = mv.groups()
+                verdefs.setdefault(vname, []).append((int(idx_s), flags))
+        elif ver_section == "versym":
+            mr = READELF_VERSYM_ROW_RE.match(line)
+            if mr:
+                base_idx = int(mr.group(1), 16)
+                for offset, me in enumerate(READELF_VERSYM_ENTRY_RE.finditer(mr.group(2))):
+                    versym[base_idx + offset] = (
+                        int(me.group(1)),
+                        me.group(2) == "h",
+                        me.group(3).strip(),
+                    )
+
+    version_errors: List[str] = []
+    expected_ver_idx: Optional[int] = None
+    if not saw_verdef_section:
+        version_errors.append("missing ELF '.gnu.version_d' section")
+    if not saw_versym_section:
+        version_errors.append("missing ELF '.gnu.version' section")
+
+    matching_verdefs = [
+        (idx, flags)
+        for idx, flags in verdefs.get(EXPECTED_ELF_VERSION_NODE, [])
+        if flags != "BASE" and idx >= 2
+    ]
+    if len(matching_verdefs) == 1:
+        expected_ver_idx = matching_verdefs[0][0]
+    else:
+        version_errors.append(
+            f"expected unique non-BASE '.gnu.version_d' entry for '{EXPECTED_ELF_VERSION_NODE}' "
+            f"(index >= 2), found {matching_verdefs}"
+        )
+
+    defined_lynx: List[str] = []
+    non_lynx: List[str] = []
+    bad_undef: List[str] = []
+    seen_lynx: Set[str] = set()
+
+    for line in dynsym_text.splitlines():
+        m = READELF_DYNSYM_RE.match(line)
+        if not m:
+            continue
+        sym_num = int(m.group(1))
+        sym_type, bind, vis, ndx = m.group(2), m.group(3), m.group(4), m.group(5)
+        rest = (m.group(6) or "").strip()
+        raw_name = rest.split()[0] if rest else ""
+
+        if sym_num == 0 and ndx == "UND" and not raw_name:
+            continue
+
+        if ndx == "UND":
+            undef_base = raw_name.split("@")[0]
+            if (
+                (undef_base.startswith("__cxa_") and undef_base not in ALLOWED_CXA_UNDEF)
+                or undef_base in FORBIDDEN_SHARED_UNDEF_EXACT
+                or any(undef_base.startswith(pfx) for pfx in FORBIDDEN_SHARED_UNDEF_PREFIXES)
+                or any(sub in undef_base for sub in FORBIDDEN_SHARED_UNDEF_SUBSTRINGS)
+            ):
+                bad_undef.append(undef_base)
+            continue
+
+        # Ignore linker-generated data markers ONLY for NOTYPE/OBJECT and unversioned names.
+        if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
+            continue
+
+        # Accept the ELF version definition marker symbol ONLY as OBJECT GLOBAL DEFAULT ABS LYNX_1.0.
+        if (
+            ndx == "ABS"
+            and sym_type == "OBJECT"
+            and bind == "GLOBAL"
+            and vis == "DEFAULT"
+            and raw_name in (
+                EXPECTED_ELF_VERSION_NODE,
+                f"{EXPECTED_ELF_VERSION_NODE}{EXPECTED_DEFAULT_VERSION_SUFFIX}",
+            )
+        ):
+            vs = versym.get(sym_num)
+            if expected_ver_idx is not None and vs is not None:
+                if vs[1] or vs[0] not in (1, expected_ver_idx):
+                    non_lynx.append(f"{sym_type} {bind} {vis} {ndx} {raw_name} [versym={vs}]")
+            continue
+
+        # Exported Lynx API functions MUST be:
+        #   - Type == FUNC (rejects STT_OBJECT in .text, IFUNC, NOTYPE, TLS, etc.)
+        #   - Bind == GLOBAL (rejects WEAK, LOCAL, UNIQUE)
+        #   - Vis  == DEFAULT (rejects HIDDEN, PROTECTED, INTERNAL)
+        #   - Ndx  is numeric section index (rejects ABS, COM, UND)
+        #   - Name == lynx_*@@LYNX_1.0 (default version, no extra '@')
+        #   - .gnu.version[sym_num] == (expected_ver_idx, hidden=False, "LYNX_1.0")
+        if (
+            sym_type == "FUNC"
+            and bind == "GLOBAL"
+            and vis == "DEFAULT"
+            and ndx.isdigit()
+            and raw_name.endswith(EXPECTED_DEFAULT_VERSION_SUFFIX)
+        ):
+            base = raw_name[: -len(EXPECTED_DEFAULT_VERSION_SUFFIX)]
+            vs = versym.get(sym_num)
+            if (
+                base.startswith("lynx_")
+                and "@" not in base
+                and expected_ver_idx is not None
+                and vs == (expected_ver_idx, False, EXPECTED_ELF_VERSION_NODE)
+            ):
+                if base in seen_lynx:
+                    non_lynx.append(f"DUPLICATE {sym_type} {bind} {vis} {ndx} {raw_name}")
+                else:
+                    seen_lynx.add(base)
+                    defined_lynx.append(base)
+                continue
+
+        non_lynx.append(f"{sym_type} {bind} {vis} {ndx} {raw_name}")
+
+    defined_lynx.sort()
+    bad_undef = sorted(set(bad_undef))
+    has_valid_verdef = (expected_ver_idx is not None) and not version_errors
+    return defined_lynx, non_lynx, bad_undef, has_valid_verdef, version_errors
+
+
+def audit_shared_library(
+    so_path: Path,
+    header_exports: List[str],
+    cmake_exports: List[str],
+    errors: List[str],
+    verbose: bool,
+) -> int:
+    if header_exports != cmake_exports:
+        only_hdr = sorted(set(header_exports) - set(cmake_exports))
+        only_cm = sorted(set(cmake_exports) - set(header_exports))
+        errors.append(
+            f"lynx.h ({len(header_exports)}) vs cmake/c_api.cmake ({len(cmake_exports)}) "
+            f"manifest drift! only_hdr={only_hdr[:5]} only_cmake={only_cm[:5]}"
+        )
+
+    dynsym_text = run_cmd(["readelf", "--dyn-syms", "-W", str(so_path)])
+    version_text = run_cmd(["readelf", "-V", "-W", str(so_path)])
+    defined_lynx, non_lynx, bad_undef, has_valid_verdef, ver_errors = parse_shared_readelf(
+        dynsym_text, version_text
+    )
+
+    if not has_valid_verdef:
+        for ve in ver_errors:
+            errors.append(f"{so_path.name}: {ve}")
+    if defined_lynx != header_exports:
+        missing = sorted(set(header_exports) - set(defined_lynx))
+        extra = sorted(set(defined_lynx) - set(header_exports))
+        errors.append(
+            f"{so_path.name}: export mismatch (got {len(defined_lynx)}, expected {len(header_exports)}); "
+            f"missing={missing[:5]} extra={extra[:5]}"
+        )
+    if non_lynx:
+        errors.append(f"{so_path.name}: unexpected/unversioned/non-FUNC dynamic exports: {non_lynx[:10]}")
+    for bad in bad_undef:
+        errors.append(f"{so_path.name}: forbidden dynamic C++ runtime/RTTI import '{bad}'")
+
+    if verbose:
+        print(
+            f"  [SHARED ABI ] {so_path.name:42s} exports={len(defined_lynx)}/{len(header_exports)} "
+            f"non_lynx={len(non_lynx)} bad_undef={len(bad_undef)}"
+        )
+    return len(defined_lynx)
+
+
+def build_symbol_tier_map(
+    objs_by_tier: Dict[str, List[Path]],
+    errors: List[str],
+) -> Dict[str, str]:
+    """Build exact demangled-symbol -> ISA-tier map across ALL tiers (incl. BASELINE & SCALAR)."""
+    sym_to_tier: Dict[str, str] = {}
+    norm_to_tier: Dict[str, str] = {}
+    for tier, objs in objs_by_tier.items():
+        for obj in objs:
+            nm_out = run_cmd(["nm", "-C", "--defined-only", str(obj)])
+            for line in nm_out.splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                    sym = parts[2]
+                    if sym.startswith(".L"):
+                        continue
+                    prev = sym_to_tier.get(sym)
+                    if prev is not None and prev != tier:
+                        errors.append(
+                            f"Symbol '{sym}' defined in conflicting ISA tiers: {prev} vs {tier}"
+                        )
+                        continue
+                    nsym = normalize_clone_name(sym)
+                    nprev = norm_to_tier.get(nsym)
+                    if nprev is not None and nprev != tier:
+                        errors.append(
+                            f"Symbol '{sym}' (canonical '{nsym}') defined in conflicting ISA tiers: "
+                            f"{nprev} vs {tier}"
+                        )
+                        continue
+                    sym_to_tier[sym] = tier
+                    norm_to_tier[nsym] = tier
+    return sym_to_tier
+
+
+def audit_disassembly_by_symbol_tier(
+    label: str,
+    dis_text: str,
+    sym_to_tier: Dict[str, str],
+    errors: List[str],
+    default_unmapped_tier: str = "BASELINE",
+) -> Tuple[int, int]:
+    norm_to_tier: Dict[str, str] = {}
+    ambiguous_norms: Set[str] = set()
+    for k, t in sym_to_tier.items():
+        nk = normalize_clone_name(k)
+        prev = norm_to_tier.get(nk)
+        if prev is not None and prev != t:
+            ambiguous_norms.add(nk)
+            errors.append(f"{label}: ambiguous canonical symbol ownership for '{nk}': {prev} vs {t}")
+        else:
+            norm_to_tier[nk] = t
+
+    cur_sec = ".text"
+    cur_sym = ""
+    insn_count = 0
+    leaks = 0
+    for line in dis_text.splitlines():
+        ms = SEC_HDR_RE.match(line)
+        if ms:
+            cur_sec = ms.group(1)
+            cur_sym = ""
+            continue
+        mh = SYM_HDR_RE.match(line)
+        if mh:
+            cur_sym = mh.group(1)
+            continue
+        # Only skip PLT stubs inside .plt* sections, and CRT glue outside library symbol ownership.
+        if cur_sec.startswith(".plt") and cur_sym.endswith("@plt"):
+            continue
+        if cur_sym not in sym_to_tier:
+            if (cur_sym == "_init" and cur_sec == ".init") or (cur_sym == "_fini" and cur_sec == ".fini"):
+                continue
+            if cur_sym in CRT_TEXT_SKIP_SYMS and cur_sec == ".text":
+                continue
+        m = INSN_RE.match(line)
+        if not m:
+            continue
+        raw = [int(b, 16) for b in m.group(1).split()]
+        code = m.group(2).split("#")[0].split("<")[0].strip()
+        mnem = parse_mnemonic(code)
+        if not mnem:
+            continue
+        if mnem in ("(bad)", ".byte"):
+            leaks += 1
+            if leaks <= 5:
+                errors.append(f"{label}: bad instruction encoding '{mnem}' in <{cur_sym}>: {line.strip()}")
+            continue
+        insn_count += 1
+        tier = resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_unmapped_tier)
+        reason = check_instruction(tier, raw, mnem, code)
+        if reason is not None:
+            leaks += 1
+            if leaks <= 5:
+                errors.append(f"{label}: {reason} in <{cur_sym}>: {line.strip()}")
+    return insn_count, leaks
+
+
+def audit_linked_elf(
+    elf_path: Path,
+    sym_to_tier: Dict[str, str],
+    errors: List[str],
+    verbose: bool,
+    is_library_so: bool,
+) -> int:
+    elf_err = verify_x86_64_linked_elf(elf_path)
+    if elf_err is not None:
+        errors.append(f"{elf_path.name}: {elf_err}")
+        return 0
+    dis = run_cmd(["objdump", "-d", "-C", "--show-raw-insn", "--insn-width=16", str(elf_path)])
+    # Inside liblynx.so, every unmapped symbol MUST still obey strict 0-SIMD BASELINE;
+    # inside external/test executables, mapped library symbols obey exact library tiers
+    # (0-SIMD BASELINE/SCALAR + SIMD leaves) while test harness main() obeys HOST_BASELINE.
+    default_tier = "BASELINE" if is_library_so else "HOST_BASELINE"
+    insn_count, leaks = audit_disassembly_by_symbol_tier(
+        elf_path.name, dis, sym_to_tier, errors, default_unmapped_tier=default_tier
+    )
+    if insn_count == 0:
+        errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ELF")
+    if verbose:
+        print(f"  [LINKED ELF ] {elf_path.name:42s} insns={insn_count:7d} leaks={leaks}")
+    return insn_count
+
+
+def run_self_test() -> int:
+    failures: List[str] = []
+
+    def expect_ok(tier: str, raw: List[int], mnem: str, code: str, label: str) -> None:
+        res = check_instruction(tier, raw, mnem, code)
+        if res is not None:
+            failures.append(f"[expected PASS] {label}: got rejection '{res}'")
+
+    def expect_fail(tier: str, raw: List[int], mnem: str, code: str, label: str) -> None:
+        res = check_instruction(tier, raw, mnem, code)
+        if res is None:
+            failures.append(f"[expected FAIL] {label}: unexpectedly accepted")
+
+    # 1. Positive and negative instruction fixtures across ALL x86-64 tiers (real MC encodings).
+    expect_ok("SCALAR", [0x48, 0x31, 0xC0], "xor", "xor %rax,%rax", "SCALAR GPR xor")
+    expect_ok("SCALAR", [0x8F, 0x00], "popq", "popq (%rax)", "SCALAR POP r/m (0x8F /0) allowed")
+    expect_ok("BASELINE", [0x8F, 0x00], "popq", "popq (%rax)", "BASELINE POP r/m (0x8F /0) allowed")
+    expect_ok("BASELINE", [0x41, 0x8F, 0x00], "popq", "popq (%r8)", "BASELINE REX POP r/m allowed")
+    expect_fail("SCALAR", [0x0F, 0x57, 0xC0], "xorps", "xorps %xmm0,%xmm0", "SCALAR XMM xorps banned")
+    expect_fail("SCALAR", [0x0F, 0x77], "emms", "emms", "SCALAR implicit MMX emms banned")
+    expect_ok("BASELINE", [0x48, 0x31, 0xC0], "xor", "xor %rax,%rax", "BASELINE GPR xor")
+    expect_fail("BASELINE", [0x0F, 0x57, 0xC0], "xorps", "xorps %xmm0,%xmm0", "BASELINE strict 0-SIMD xorps banned")
+    expect_fail("BASELINE", [0x0F, 0x77], "emms", "emms", "BASELINE implicit MMX emms banned")
+    expect_ok("HOST_BASELINE", [0x0F, 0x57, 0xC0], "xorps", "xorps %xmm0,%xmm0", "HOST_BASELINE SSE2 allowed")
+    expect_fail("BASELINE", [0x66, 0x0F, 0x38, 0x00, 0xC1], "pshufb", "pshufb %xmm1,%xmm0", "BASELINE SSSE3 banned")
+    expect_fail("BASELINE", [0xF3, 0x0F, 0xBC, 0xC0], "tzcnt", "tzcnt %eax,%eax", "BASELINE tzcnt banned")
+    expect_fail("BASELINE", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax", "BASELINE popcnt banned")
+    expect_fail("BASELINE", [0xC4, 0xE2, 0x78, 0x49, 0x00], "ldtilecfg", "ldtilecfg (%rax)", "BASELINE ldtilecfg banned")
+    expect_fail("BASELINE", [0x0F, 0xAE, 0x30], "xsaveopt", "xsaveopt (%rax)", "BASELINE xsaveopt banned")
+    expect_fail("BASELINE", [0x0F, 0x0F, 0xC1, 0x9E], "pfadd", "pfadd %mm1,%mm0", "BASELINE 3DNow! pfadd banned")
+
+    expect_ok("SSSE3", [0x66, 0x0F, 0x38, 0x00, 0xC1], "pshufb", "pshufb %xmm1,%xmm0", "SSSE3 pshufb allowed")
+    expect_fail("SSSE3", [0xC5, 0xF5, 0xEF, 0xC1], "vpxor", "vpxor %ymm1,%ymm1,%ymm0", "SSSE3 VEX banned")
+    expect_fail("SSSE3", [0xC5, 0xF8, 0x77], "vzeroupper", "vzeroupper", "SSSE3 vzeroupper banned")
+    expect_fail("SSSE3", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax", "SSSE3 popcnt banned")
+    expect_fail("SSSE3", [0x0F, 0x0F, 0xC1, 0x9E], "pfadd", "pfadd %mm1,%mm0", "SSSE3 3DNow! pfadd banned")
+
+    expect_ok("AVX2", [0xC5, 0xF5, 0xEF, 0xC1], "vpxor", "vpxor %ymm1,%ymm1,%ymm0", "AVX2 vpxor allowed")
+    expect_ok("AVX2", [0xC4, 0xE2, 0x75, 0x01, 0xC1], "vphaddw", "vphaddw %ymm1,%ymm1,%ymm0", "AVX2 vphaddw allowed")
+    expect_fail("AVX2", [0xC4, 0xE2, 0x75, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %ymm1,%ymm1,%ymm0", "AVX2 GFNI banned")
+    expect_fail("AVX2", [0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00], "pclmulqdq", "pclmulqdq $0x0,%xmm1,%xmm0", "AVX2 pclmul banned")
+    expect_fail("AVX2", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax", "AVX2 popcnt banned")
+    expect_fail("AVX2", [0x62, 0xF1, 0x75, 0x48, 0xEF, 0xC1], "vpxord", "vpxord %zmm1,%zmm1,%zmm0", "AVX2 EVEX banned")
+    expect_fail("AVX2", [0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x01], "vprotd", "vprotd $1,%xmm1,%xmm0", "AVX2 XOP vprotd banned")
+    expect_fail("AVX2", [0x8F, 0xE8, 0x70, 0xA2, 0xC2, 0x30], "vpcmov", "vpcmov %xmm3,%xmm2,%xmm1,%xmm0", "AVX2 XOP vpcmov banned")
+    expect_fail("AVX2", [0x8F, 0xE8, 0x70, 0xCC, 0xC2, 0x00], "vpcomb", "vpcomb $0,%xmm2,%xmm1,%xmm0", "AVX2 XOP vpcomb banned")
+    expect_fail("AVX2", [0x0F, 0xAE, 0x30], "xsaveopt", "xsaveopt (%rax)", "AVX2 xsaveopt banned")
+    expect_fail("AVX2", [0x0F, 0x0F, 0xC1, 0x9E], "pfadd", "pfadd %mm1,%mm0", "AVX2 3DNow! pfadd banned")
+    expect_fail("AVX2", [0xC4, 0xE2, 0x78, 0x49, 0x00], "ldtilecfg", "ldtilecfg (%rax)", "AVX2 AMX ldtilecfg banned")
+    expect_fail("AVX2", [0xC4, 0xE2, 0x79, 0x49, 0x00], "sttilecfg", "sttilecfg (%rax)", "AVX2 AMX sttilecfg banned")
+
+    expect_ok("AVX2_GFNI", [0xC4, 0xE2, 0x75, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %ymm1,%ymm1,%ymm0", "AVX2_GFNI vgf2p8mulb allowed")
+    expect_ok("AVX2_GFNI", [0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00], "pclmulqdq", "pclmulqdq $0x0,%xmm1,%xmm0", "AVX2_GFNI 128b pclmul allowed")
+    expect_fail("AVX2_GFNI", [0xC4, 0xE3, 0x75, 0x44, 0xC1, 0x00], "vpclmulqdq", "vpclmulqdq $0x0,%ymm1,%ymm1,%ymm0", "AVX2_GFNI 256b vpclmul banned")
+    expect_fail("AVX2_GFNI", [0x62, 0xF2, 0x75, 0x48, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %zmm1,%zmm1,%zmm0", "AVX2_GFNI EVEX banned")
+    expect_fail("AVX2_GFNI", [0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x01], "vprotd", "vprotd $1,%xmm1,%xmm0", "AVX2_GFNI XOP vprotd banned")
+
+    expect_ok("AVX512", [0x62, 0xF1, 0x75, 0x48, 0xEF, 0xC1], "vpxord", "vpxord %zmm1,%zmm1,%zmm0", "AVX512 vpxord allowed")
+    expect_ok("AVX512", [0x62, 0xF2, 0x7D, 0x49, 0x8B, 0xC8], "vpcompressd", "vpcompressd %zmm1,%zmm0{%k1}", "AVX512F vpcompressd allowed")
+    expect_ok("AVX512", [0x62, 0xF2, 0xFD, 0x49, 0x8B, 0xC8], "vpcompressq", "vpcompressq %zmm1,%zmm0{%k1}", "AVX512F vpcompressq allowed")
+    expect_fail("AVX512", [0x62, 0xF2, 0x7D, 0x49, 0x63, 0xC8], "vpcompressb", "vpcompressb %zmm1,%zmm0{%k1}", "AVX512 VBMI2 vpcompressb banned")
+    expect_fail("AVX512", [0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00], "pclmulqdq", "pclmulqdq $0x0,%xmm1,%xmm0", "AVX512 128b pclmul banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x75, 0x48, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %zmm1,%zmm1,%zmm0", "AVX512 GFNI banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x7D, 0x48, 0xC4, 0xC1], "vpconflictd", "vpconflictd %zmm1,%zmm0", "AVX512 CD vpconflictd banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x7D, 0x48, 0x44, 0xC1], "vplzcntd", "vplzcntd %zmm1,%zmm0", "AVX512 CD vplzcntd banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x7D, 0x48, 0xC8, 0xC1], "vexp2ps", "vexp2ps %zmm1,%zmm0", "AVX512 ER vexp2ps banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x7D, 0x48, 0xCA, 0xC1], "vrcp28ps", "vrcp28ps %zmm1,%zmm0", "AVX512 ER vrcp28ps banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x5F, 0x48, 0x9A, 0x00], "v4fmaddps", "v4fmaddps (%rax),%zmm4,%zmm0", "AVX512 4FMAPS banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x5F, 0x48, 0x52, 0x00], "vp4dpwssd", "vp4dpwssd (%rax),%zmm4,%zmm0", "AVX512 4VNNIW banned")
+    expect_fail("AVX512", [0x62, 0xF3, 0x74, 0x48, 0xC2, 0xCA, 0x00], "vcmpeqph", "vcmpeqph %zmm2,%zmm1,%k1", "AVX512 FP16 vcmpeqph alias banned")
+    expect_fail("AVX512", [0x62, 0xF5, 0xF6, 0x08, 0x2A, 0x10], "vcvtsi2shq", "vcvtsi2shq (%rax),%xmm1,%xmm2", "AVX512 FP16 vcvtsi2shq banned")
+    expect_fail("AVX512", [0x62, 0xF5, 0xF6, 0x08, 0x7B, 0x10], "vcvtusi2shq", "vcvtusi2shq (%rax),%xmm1,%xmm2", "AVX512 FP16 vcvtusi2shq banned")
+    expect_fail("AVX512", [0x62, 0xF5, 0xFD, 0x28, 0x5A, 0x00], "vcvtpd2phy", "vcvtpd2phy (%rax),%xmm0", "AVX512 FP16 vcvtpd2phy banned")
+    expect_fail("AVX512", [0x62, 0xF5, 0x7D, 0x08, 0x1D, 0x00], "vcvtps2phxx", "vcvtps2phxx (%rax),%xmm0", "AVX512 FP16 vcvtps2phxx banned")
+    expect_fail("AVX512", [0x62, 0xF5, 0x7D, 0x28, 0x1D, 0x00], "vcvtps2phxy", "vcvtps2phxy (%rax),%xmm0", "AVX512 FP16 vcvtps2phxy banned")
+    expect_fail("AVX512", [0x62, 0xF3, 0x7C, 0x48, 0x66, 0x08, 0x00], "vfpclassphz", "vfpclassphz $0,(%rax),%k1", "AVX512 FP16 vfpclassphz banned")
+    expect_fail("AVX512", [0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x01], "vprotd", "vprotd $1,%xmm1,%xmm0", "AVX512 XOP vprotd banned")
+    expect_fail("AVX512", [0x8F, 0xE8, 0x70, 0xA2, 0xC2, 0x30], "vpcmov", "vpcmov %xmm3,%xmm2,%xmm1,%xmm0", "AVX512 XOP vpcmov banned")
+    expect_fail("AVX512", [0x0F, 0xAE, 0x30], "xsaveopt", "xsaveopt (%rax)", "AVX512 xsaveopt banned")
+    expect_fail("AVX512", [0x0F, 0x0F, 0xC1, 0x9E], "pfadd", "pfadd %mm1,%mm0", "AVX512 3DNow! pfadd banned")
+    expect_fail("AVX512", [0x62, 0xF2, 0x75, 0x48, 0x8D, 0xC1], "vpermb", "vpermb %zmm1,%zmm1,%zmm0", "AVX512 VBMI vpermb banned")
+    expect_fail("AVX512", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax", "AVX512 popcnt banned")
+
+    expect_ok("AVX512_GFNI", [0x62, 0xF2, 0x75, 0x48, 0xCF, 0xC1], "vgf2p8mulb", "vgf2p8mulb %zmm1,%zmm1,%zmm0", "AVX512_GFNI vgf2p8mulb allowed")
+    expect_ok("AVX512_GFNI", [0x62, 0xF3, 0x75, 0x48, 0x44, 0xC1, 0x00], "vpclmulqdq", "vpclmulqdq $0x0,%zmm1,%zmm1,%zmm0", "AVX512_GFNI vpclmulqdq allowed")
+    expect_ok("AVX512_GFNI", [0x62, 0xF2, 0x7D, 0x49, 0x8B, 0xC8], "vpcompressd", "vpcompressd %zmm1,%zmm0{%k1}", "AVX512_GFNI vpcompressd allowed")
+    expect_ok("AVX512_GFNI", [0x62, 0xF2, 0xFD, 0x49, 0x8B, 0xC8], "vpcompressq", "vpcompressq %zmm1,%zmm0{%k1}", "AVX512_GFNI vpcompressq allowed")
+    expect_fail("AVX512_GFNI", [0x62, 0xF2, 0x7D, 0x48, 0xC4, 0xC1], "vpconflictd", "vpconflictd %zmm1,%zmm0", "AVX512_GFNI CD vpconflictd banned")
+    expect_fail("AVX512_GFNI", [0x62, 0xF3, 0x74, 0x48, 0xC2, 0xCA, 0x00], "vcmpeqph", "vcmpeqph %zmm2,%zmm1,%k1", "AVX512_GFNI FP16 vcmpeqph banned")
+    expect_fail("AVX512_GFNI", [0x62, 0xF5, 0xF6, 0x08, 0x2A, 0x10], "vcvtsi2shq", "vcvtsi2shq (%rax),%xmm1,%xmm2", "AVX512_GFNI FP16 vcvtsi2shq banned")
+    expect_fail("AVX512_GFNI", [0x62, 0xF5, 0xF6, 0x08, 0x7B, 0x10], "vcvtusi2shq", "vcvtusi2shq (%rax),%xmm1,%xmm2", "AVX512_GFNI FP16 vcvtusi2shq banned")
+    expect_fail("AVX512_GFNI", [0x62, 0xF5, 0x7D, 0x08, 0x1D, 0x00], "vcvtps2phxx", "vcvtps2phxx (%rax),%xmm0", "AVX512_GFNI FP16 vcvtps2phxx banned")
+    expect_fail("AVX512_GFNI", [0x62, 0xF5, 0x7D, 0x28, 0x1D, 0x00], "vcvtps2phxy", "vcvtps2phxy (%rax),%xmm0", "AVX512_GFNI FP16 vcvtps2phxy banned")
+    expect_fail("AVX512_GFNI", [0x8F, 0xE8, 0x78, 0xC2, 0xC1, 0x01], "vprotd", "vprotd $1,%xmm1,%xmm0", "AVX512_GFNI XOP vprotd banned")
+    expect_fail("AVX512_GFNI", [0x0F, 0xAE, 0x30], "xsaveopt", "xsaveopt (%rax)", "AVX512_GFNI xsaveopt banned")
+    expect_fail("AVX512_GFNI", [0x0F, 0x0F, 0xC1, 0x9E], "pfadd", "pfadd %mm1,%mm0", "AVX512_GFNI 3DNow! pfadd banned")
+    expect_fail("AVX512_GFNI", [0xC4, 0xE2, 0x78, 0x49, 0x00], "ldtilecfg", "ldtilecfg (%rax)", "AVX512_GFNI AMX ldtilecfg banned")
+    expect_fail("AVX512_GFNI", [0xC4, 0xE2, 0x79, 0x49, 0x00], "sttilecfg", "sttilecfg (%rax)", "AVX512_GFNI AMX sttilecfg banned")
+    expect_fail("AVX512_GFNI", [0x62, 0xF2, 0x75, 0x48, 0xDC, 0xC1], "vaesenc", "vaesenc %zmm1,%zmm1,%zmm0", "AVX512_GFNI vaesenc banned")
+    expect_fail("AVX512_GFNI", [0xF3, 0x0F, 0xB8, 0xC0], "popcnt", "popcnt %eax,%eax", "AVX512_GFNI popcnt banned")
+
+    # 2. Linked-ELF per-symbol-tier, stepwise nested clone, and section-aware skip checks.
+    sym_map = {
+        "lynx_internal::xor_diff_avx2": "AVX2",
+        "lynx_internal::xor_diff_scalar": "SCALAR",
+        "helper": "AVX2_GFNI",
+        "helper.constprop.0": "SCALAR",
+        "ly::scalar(unsigned char*)": "SCALAR",
+    }
+    good_dis = (
+        "Disassembly of section .text:\n"
+        "0000000000001000 <lynx_internal::xor_diff_avx2>:\n"
+        "  1000:\tc5 f5 ef c1\tvpxor %ymm1,%ymm1,%ymm0\n"
+        "0000000000001020 <lynx_internal::xor_diff_scalar>:\n"
+        "  1020:\t48 31 c0\txor %rax,%rax\n"
+        "0000000000001040 <helper [clone .cold]>:\n"
+        "  1040:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001050 <helper.constprop.1.cold>:\n"
+        "  1050:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001060 <helper.constprop.0.cold>:\n"
+        "  1060:\t48 31 c0\txor %rax,%rax\n"
+    )
+    errs: List[str] = []
+    _, leaks = audit_disassembly_by_symbol_tier("selftest_good", good_dis, sym_map, errs)
+    if leaks != 0 or errs:
+        failures.append(f"Linked good fixture unexpectedly failed: {errs}")
+
+    # Verify nested clones resolve to nearest parent (SCALAR, NOT AVX2_GFNI),
+    # unnumbered .part/.isra/.constprop/.lto_priv DO NOT inherit AVX2_GFNI,
+    # forged clone-like suffixes DO NOT inherit AVX2_GFNI, and _init in .text is NOT skipped!
+    bad_dis = (
+        "Disassembly of section .text:\n"
+        "0000000000001000 <lynx_internal::xor_diff_avx2>:\n"
+        "  1000:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001020 <ly::scalar(unsigned char*) [clone .cold]>:\n"
+        "  1020:\t0f 57 c0\txorps %xmm0,%xmm0\n"
+        "0000000000001030 <helper.constprop.0.cold>:\n"
+        "  1030:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001038 <helper [clone .constprop.0] [clone .cold]>:\n"
+        "  1038:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001040 <helper.part>:\n"
+        "  1040:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001048 <helper.isra>:\n"
+        "  1048:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001050 <helper.constprop>:\n"
+        "  1050:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001058 <helper.lto_priv>:\n"
+        "  1058:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001060 <helper.participant>:\n"
+        "  1060:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001068 <helper.colder>:\n"
+        "  1068:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001070 <helper.isra_not_a_clone>:\n"
+        "  1070:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001078 <helper.constprop123>:\n"
+        "  1078:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+        "0000000000001080 <_init>:\n"
+        "  1080:\tc4 e2 75 cf c1\tvgf2p8mulb %ymm1,%ymm1,%ymm0\n"
+    )
+    errs = []
+    _, leaks = audit_disassembly_by_symbol_tier("selftest_bad", bad_dis, sym_map, errs)
+    if leaks != 13:
+        failures.append(f"Linked bad fixture expected 13 leaks, got {leaks}: {errs}")
+
+    # 3. Fail-closed readelf --dyn-syms -W + readelf -V -W export & GNU version checks.
+    re_ver_good = (
+        "Version symbols section '.gnu.version' contains 5 entries:\n"
+        "  000:   0 (*local*)       3 (GLIBC_2.2.5)   2 (LYNX_1.0)      2 (LYNX_1.0)\n"
+        "  004:   1 (*global*)\n"
+        "\n"
+        "Version definition section '.gnu.version_d' contains 2 entries:\n"
+        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: liblynx.so.1\n"
+        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LYNX_1.0\n"
+    )
+    re_dynsym_good = (
+        "Symbol table '.dynsym' contains 5 entries:\n"
+        "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
+        "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
+        "     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND free@GLIBC_2.2.5 (3)\n"
+        "     2: 0000000000000000     0 OBJECT  GLOBAL DEFAULT  ABS LYNX_1.0\n"
+        "     3: 0000000000001100    32 FUNC    GLOBAL DEFAULT   15 lynx_abi_version@@LYNX_1.0\n"
+        "     4: 0000000000002000     0 NOTYPE  GLOBAL DEFAULT   25 _end\n"
+    )
+    lynx_syms, non_lynx, bad_undef, has_verdef, ver_errs = parse_shared_readelf(re_dynsym_good, re_ver_good)
+    if lynx_syms != ["lynx_abi_version"] or non_lynx or bad_undef or not has_verdef or ver_errs:
+        failures.append(
+            f"Shared readelf good fixture failed: lynx={lynx_syms} non_lynx={non_lynx} "
+            f"bad_undef={bad_undef} has_verdef={has_verdef} ver_errs={ver_errs}"
+        )
+
+    # Missing .gnu.version_d / .gnu.version MUST reject literal @@LYNX_1.0 names!
+    lynx_syms_nv, non_lynx_nv, _, has_verdef_nv, ver_errs_nv = parse_shared_readelf(re_dynsym_good, "")
+    if has_verdef_nv or not ver_errs_nv or lynx_syms_nv or not non_lynx_nv:
+        failures.append(
+            f"Shared missing-verdef fixture unexpectedly passed: has_verdef={has_verdef_nv} "
+            f"lynx={lynx_syms_nv} non_lynx={non_lynx_nv} ver_errs={ver_errs_nv}"
+        )
+
+    # STT_OBJECT in .text, IFUNC, WEAK, FUNC _end, hidden @LYNX_1.0, unversioned, bad ABS, forbidden undef.
+    re_ver_bad = (
+        "Version symbols section '.gnu.version' contains 11 entries:\n"
+        "  000:   0 (*local*)       1 (*global*)      2 (LYNX_1.0)      2 (LYNX_1.0)\n"
+        "  004:   2 (LYNX_1.0)      2 (LYNX_1.0)      2 (LYNX_1.0)      1 (*global*)\n"
+        "  008:   2h(LYNX_1.0)      1 (*global*)      2 (LYNX_1.0)\n"
+        "\n"
+        "Version definition section '.gnu.version_d' contains 2 entries:\n"
+        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: liblynx.so.1\n"
+        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LYNX_1.0\n"
+    )
+    re_dynsym_bad = (
+        "Symbol table '.dynsym' contains 11 entries:\n"
+        "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
+        "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
+        "     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __gxx_personality_v0\n"
+        "     2: 0000000000001100    32 FUNC    GLOBAL DEFAULT   15 lynx_abi_version@@LYNX_1.0\n"
+        "     3: 0000000000001200    16 OBJECT  GLOBAL DEFAULT   15 lynx_verify@@LYNX_1.0\n"
+        "     4: 0000000000001300    16 IFUNC   GLOBAL DEFAULT   15 lynx_locate@@LYNX_1.0\n"
+        "     5: 0000000000001400    16 FUNC    WEAK   DEFAULT   15 lynx_correct@@LYNX_1.0\n"
+        "     6: 0000000000001500    16 FUNC    GLOBAL DEFAULT   15 LYNX_extra@@LYNX_1.0\n"
+        "     7: 0000000000001600    16 FUNC    GLOBAL DEFAULT   15 _end\n"
+        "     8: 0000000000001700    16 FUNC    GLOBAL DEFAULT   15 lynx_encode@LYNX_1.0\n"
+        "     9: 0000000000001800    16 FUNC    GLOBAL DEFAULT   15 lynx_digest\n"
+        "    10: 0000000000000000     0 OBJECT  GLOBAL DEFAULT  ABS LYNX_1.0@@WRONG\n"
+    )
+    lynx_syms_b, non_lynx_b, bad_undef_b, has_verdef_b, _ = parse_shared_readelf(re_dynsym_bad, re_ver_bad)
+    if (
+        not has_verdef_b
+        or lynx_syms_b != ["lynx_abi_version"]
+        or len(non_lynx_b) != 8
+        or bad_undef_b != ["__gxx_personality_v0"]
+    ):
+        failures.append(
+            f"Shared readelf bad fixture mismatch: lynx={lynx_syms_b} non_lynx({len(non_lynx_b)})={non_lynx_b} "
+            f"bad_undef={bad_undef_b}"
+        )
+
+    # 4. Single-config consistency check (reject mixed Release/Debug configs across targets/artifacts).
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "CMakeFiles" / "lynx.dir" / "Release" / "src" / "core").mkdir(parents=True)
+        (root / "CMakeFiles" / "lynx.dir" / "Release" / "src" / "core" / "lynx_cpu.cpp.o").write_bytes(b"")
+        (root / "Debug").mkdir(parents=True)
+        (root / "Debug" / "liblynx.a").write_bytes(b"")
+        try:
+            resolve_build_config(root, None)
+            failures.append("Mixed Release objects + Debug archive unexpectedly passed resolve_build_config()")
+        except RuntimeError:
+            pass
+
+    if failures:
+        print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+
+    print(
+        "PASS: audit_isa.py --self-test clean (all 7 ISA tiers, strict 0-SIMD BASELINE/SCALAR, "
+        "AVX-512CD/ER/PF/4FMAPS/4VNNIW/FP16-suffixes/AMD-XOP/AMX-tilecfg/emms, stepwise nested clone tiers, "
+        "readelf --dyn-syms/-V LYNX_1.0 checks, and config consistency verified)."
+    )
+    return 0
+
+
+def run_audit(args: argparse.Namespace) -> int:
+    if args.self_test:
+        incompatible: List[str] = []
+        if args.build_dir is not None or args.build_dir_pos is not None:
+            incompatible.append("build directory")
+        if args.config is not None:
+            incompatible.append("--config")
+        if args.hooks_off:
+            incompatible.append("--hooks-off")
+        if args.require_shared:
+            incompatible.append("--require-shared")
+        if args.check_linked_elfs:
+            incompatible.append("--check-linked-elfs")
+        if args.linked_elf:
+            incompatible.append("--linked-elf")
+        if incompatible:
+            print(
+                f"ERROR: --self-test cannot be combined with artifact-audit options: {', '.join(incompatible)}",
+                file=sys.stderr,
+            )
+            return 2
+        return run_self_test()
+
+    # Supplying --linked-elf always enables linked auditing (never silently ignored).
+    if args.linked_elf:
+        args.check_linked_elfs = True
+
+    for tool in ("objdump", "readelf", "nm", "ar"):
+        if shutil.which(tool) is None:
+            print(f"ERROR: required binutils tool '{tool}' not found on PATH", file=sys.stderr)
+            return 2
+
+    build_dir_arg = args.build_dir or args.build_dir_pos
+    if build_dir_arg is None:
+        print("ERROR: specify build directory via --build-dir <DIR> or positional <DIR>", file=sys.stderr)
+        return 2
+    build_dir = build_dir_arg.resolve()
+    source_dir = args.source_dir.resolve()
+    if not build_dir.is_dir():
+        print(f"ERROR: build directory does not exist: {build_dir}", file=sys.stderr)
+        return 2
+
+    manifest = parse_tu_manifest(source_dir)
+    expected_baseline = sorted(k for k, v in manifest.items() if v == "BASELINE")
+    expected_scalar = sorted(k for k, v in manifest.items() if v == "SCALAR")
+    expected_x86_simd = sorted(k for k, v in manifest.items() if v not in ("BASELINE", "SCALAR", "NEON"))
+    if len(expected_baseline) < 5:
+        print(
+            f"ERROR: expected >=5 baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
+            file=sys.stderr,
+        )
+        return 2
+    if len(expected_scalar) < 1:
+        print(
+            f"ERROR: expected >=1 strict scalar TU in CMake manifest, parsed {len(expected_scalar)}: {expected_scalar}",
+            file=sys.stderr,
+        )
+        return 2
+    if len(expected_x86_simd) < 5:
+        print(
+            f"ERROR: expected >=5 x86-64 SIMD TUs in CMake manifest, parsed {len(expected_x86_simd)}: {expected_x86_simd}",
+            file=sys.stderr,
+        )
+        return 2
+
+    resolved_cfg = resolve_build_config(build_dir, args.config)
+    objs_by_target = discover_objects_by_target(build_dir, resolved_cfg, args.config is not None)
+    if not objs_by_target:
+        print(
+            f"ERROR: no library .o files found under {build_dir}/CMakeFiles/{{lynx,lynx_shared}}.dir",
+            file=sys.stderr,
+        )
+        return 2
+
+    errors: List[str] = []
+    all_objs: List[Path] = []
+    objs_by_tier: Dict[str, List[Path]] = {}
+    baseline_obj_count = 0
+    scalar_obj_count = 0
+    simd_obj_count = 0
+    total_insns = 0
+
+    if "lynx" not in objs_by_target:
+        errors.append(f"Missing required static object directory CMakeFiles/lynx.dir under {build_dir}")
+
+    for target_name, (target_root, objs) in sorted(objs_by_target.items()):
+        seen_relpaths: Set[str] = set()
+        seen_baseline: Set[str] = set()
+        seen_scalar: Set[str] = set()
+        seen_simd: Set[str] = set()
+        for obj in objs:
+            all_objs.append(obj)
+            rel_src = object_source_relpath(obj, target_root)
+            if rel_src in seen_relpaths:
+                errors.append(f"Duplicate object for source '{rel_src}' in target '{target_name}': {obj}")
+                continue
+            seen_relpaths.add(rel_src)
+            tier = manifest.get(rel_src)
+            if tier is None:
+                errors.append(f"Unclassified library object file ({target_name}, rel='{rel_src}'): {obj}")
+                continue
+            if tier == "NEON":
+                errors.append(f"Unexpected NEON object in x86-64 build ({target_name}): {obj}")
+                continue
+            insns, _ = audit_object(obj, target_name, tier, errors, args.verbose)
+            total_insns += insns
+            objs_by_tier.setdefault(tier, []).append(obj)
+            if tier == "BASELINE":
+                baseline_obj_count += 1
+                seen_baseline.add(rel_src)
+            elif tier == "SCALAR":
+                scalar_obj_count += 1
+                seen_scalar.add(rel_src)
+            else:
+                simd_obj_count += 1
+                seen_simd.add(rel_src)
+
+        missing_baseline = sorted(set(expected_baseline) - seen_baseline)
+        if missing_baseline:
+            errors.append(f"Missing expected BASELINE TUs in target '{target_name}': {missing_baseline}")
+        missing_scalar = sorted(set(expected_scalar) - seen_scalar)
+        if missing_scalar:
+            errors.append(f"Missing expected SCALAR TUs in target '{target_name}': {missing_scalar}")
+        missing_simd = sorted(set(expected_x86_simd) - seen_simd)
+        if missing_simd:
+            errors.append(f"Missing expected x86-64 SIMD leaf TUs in target '{target_name}': {missing_simd}")
+
+    # Mandatory static archive liblynx.a presence, 1-to-1 membership & byte-for-byte SHA-256 parity.
+    a_path = find_artifact(build_dir, "liblynx.a", resolved_cfg)
+    if a_path is None:
+        errors.append(f"Required static library liblynx.a not found under {build_dir}")
+    elif "lynx" in objs_by_target:
+        ar_members = [m.strip() for m in run_cmd(["ar", "t", str(a_path)]).splitlines() if m.strip()]
+        static_objs = objs_by_target["lynx"][1]
+        static_by_name: Dict[str, Path] = {}
+        dup_static: List[str] = []
+        for p in static_objs:
+            if p.name in static_by_name:
+                dup_static.append(p.name)
+            static_by_name[p.name] = p
+        if dup_static:
+            errors.append(f"Ambiguous duplicate static object basenames in CMakeFiles/lynx.dir: {dup_static}")
+        elif len(ar_members) != len(set(ar_members)):
+            errors.append(f"{a_path.name}: duplicate member names inside static archive: {ar_members}")
+        elif sorted(ar_members) != sorted(static_by_name.keys()):
+            errors.append(
+                f"{a_path.name}: archive member mismatch vs CMakeFiles/lynx.dir "
+                f"(archive={sorted(ar_members)}, audited={sorted(static_by_name.keys())})"
+            )
+        else:
+            for member in sorted(ar_members):
+                archived_bytes = subprocess.check_output(["ar", "p", str(a_path), member])
+                audited_path = static_by_name[member]
+                archived_sha = hashlib.sha256(archived_bytes).hexdigest()
+                audited_sha = hashlib.sha256(audited_path.read_bytes()).hexdigest()
+                if archived_sha != audited_sha:
+                    errors.append(
+                        f"{a_path.name}: archived member '{member}' bytes differ from audited "
+                        f"{audited_path} (archive={archived_sha[:12]} vs obj={audited_sha[:12]})"
+                    )
+
+    so_path = find_artifact(build_dir, "liblynx.so", resolved_cfg)
+    if (so_path is not None or args.require_shared) and "lynx_shared" not in objs_by_target:
+        errors.append(f"Missing object directory CMakeFiles/lynx_shared.dir under {build_dir}")
+
+    hooks_checked_count = 0
+    if args.hooks_off:
+        artifacts: List[Path] = list(all_objs)
+        if a_path is not None:
+            artifacts.append(a_path)
+        if so_path is not None:
+            artifacts.append(so_path)
+        hooks_checked_count = audit_hooks_off_symbols(artifacts, errors)
+
+    header_exports = parse_header_c_exports(source_dir / "include" / "lynx" / "lynx.h")
+    cmake_exports = parse_cmake_c_manifest(source_dir / "cmake" / "c_api.cmake")
+    shared_export_count = 0
+    linked_elfs_checked = 0
+
+    sym_to_tier: Dict[str, str] = {}
+    if args.check_linked_elfs:
+        sym_to_tier = build_symbol_tier_map(objs_by_tier, errors)
+
+    linked_targets: List[Tuple[Path, bool]] = []
+    seen_linked_paths: Set[Path] = set()
+
+    def add_linked_target(p: Path, is_lib_so: bool) -> None:
+        rp = p.resolve()
+        if rp not in seen_linked_paths:
+            seen_linked_paths.add(rp)
+            linked_targets.append((p, is_lib_so))
+
+    if so_path is not None:
+        shared_export_count = audit_shared_library(
+            so_path, header_exports, cmake_exports, errors, args.verbose
+        )
+        if args.check_linked_elfs:
+            add_linked_target(so_path, True)
+    elif args.require_shared:
+        errors.append(f"Required shared library liblynx.so not found under {build_dir}")
+
+    if args.check_linked_elfs:
+        # Always include default built test binaries; --linked-elf is strictly additive.
+        for default_bin in ("test_a0_c_static", "test_a0_c_shared", "test_a0_api", "test_a0_cpu"):
+            cand = find_artifact(build_dir, default_bin, resolved_cfg)
+            if cand is not None:
+                add_linked_target(cand, False)
+        for elf in args.linked_elf:
+            if not elf.is_file():
+                errors.append(f"Requested --linked-elf does not exist: {elf}")
+                continue
+            add_linked_target(elf, False)
+        for elf, is_lib_so in linked_targets:
+            audit_linked_elf(elf, sym_to_tier, errors, args.verbose, is_lib_so)
+            linked_elfs_checked += 1
+        if linked_elfs_checked == 0:
+            errors.append(
+                f"--check-linked-elfs requested but 0 linked ELF binaries were found under {build_dir}"
+            )
+
+    if errors:
+        print(f"FAIL: Lynx ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if args.hooks_off else "hooks_off=skipped"
+    abi_msg = f"liblynx.so={shared_export_count}/{len(header_exports)} exports (@@LYNX_1.0)" if so_path is not None else "liblynx.so=not_built"
+    linked_msg = f"linked_elfs={linked_elfs_checked}" if args.check_linked_elfs else "linked_elfs=skipped"
+    targets_msg = ",".join(sorted(objs_by_target.keys()))
+    print(
+        f"PASS: Lynx x86-64 ELF ISA audit clean ({build_dir}, targets=[{targets_msg}], liblynx.a=verified) — "
+        f"baseline_TUs={len(expected_baseline)}/{len(expected_baseline)} "
+        f"({baseline_obj_count} objs, strict 0 XMM/MMX/SIMD/tzcnt/popcnt), "
+        f"scalar_TUs={len(expected_scalar)}/{len(expected_scalar)} "
+        f"({scalar_obj_count} objs, strict 0 XMM/MMX/SIMD), "
+        f"simd_leaves={len(expected_x86_simd)}/{len(expected_x86_simd)} "
+        f"({simd_obj_count} objs, 0 AVX-512CD/ER/PF/FP16/vpermb/vaes/popcnt), "
+        f"0 .text COMDAT & 0 weak FUNC across all TUs, 0 .init_array, "
+        f"{hooks_msg}, {abi_msg}, {linked_msg}, {total_insns:,} insns scanned."
+    )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Audit Lynx x86-64 ELF baseline/scalar/SIMD ISA purity, Hooks-OFF hygiene & C11 ABI."
+    )
+    parser.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
+    parser.add_argument("--build-dir", type=Path, default=None, help="CMake build directory to audit.")
+    parser.add_argument(
+        "--source-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root directory (default: parent of tests/).",
+    )
+    parser.add_argument("--config", type=str, default=None, help="Optional multi-config name.")
+    parser.add_argument("--hooks-off", action="store_true", help="Require zero test-hook symbols.")
+    parser.add_argument("--require-shared", action="store_true", help="Fail if liblynx.so is missing.")
+    parser.add_argument(
+        "--check-linked-elfs",
+        action="store_true",
+        help="Disassemble liblynx.so and linked test/tool ELFs to verify exact per-symbol ISA isolation.",
+    )
+    parser.add_argument(
+        "--linked-elf",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional linked ELF binary to audit alongside default targets (implies --check-linked-elfs; repeatable).",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in positive/negative instruction, linked-ELF, and export fixtures.",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print per-object details.")
+    args = parser.parse_args(argv)
+    try:
+        return run_audit(args)
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

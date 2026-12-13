@@ -1,0 +1,237 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mathlib-initiative/formalization.yaml/main/schema/formalization.schema.json
+version: "v0.4"
+
+project:
+  name: "TransposedParityMds"
+  description: >-
+    Lean 4 and Mathlib formalization of Transposed-Parity Maximum Distance
+    Separable (MDS) array codes defined by the coupled matrix parity-check
+    equation V X + gamma P (U X)^T = 0 over finite-field extensions of degree
+    a = 2^k, together with closed-form systematic encoding, unified rank-one
+    column-update single-node repair for flat and rack-aware erasure-coding
+    geometries, five-moment single-corrupt-remote-disk recovery, and purely
+    symbolic 64+16 non-vacuity witnesses over GF(256).
+  authors:
+    - "Christopher Taylor"
+  license: "Apache-2.0"
+  responsible_maintainers:
+    - "Christopher Taylor"
+
+classification:
+  arxiv: ["cs.IT", "math.CO"]
+  msc2020: ["94B05", "94B35", "11T71", "15A15"]
+
+sources:
+  - title: "Transposed-Parity MDS Array Codes and Low-Subpacketization Flat and Rack-Aware Single-Node Repair"
+    type: "original-proof"
+    relationship: "other"
+    authors:
+      - "Christopher Taylor"
+    note: >-
+      Original array-code construction V X + gamma P (U X)^T = 0, commuting
+      Cayley-Hamilton peeling and finite-field degree-2^k eigenvalue-product
+      obstruction MDS theorem, closed-form systematic encoder, unified rank-one
+      determinant identity for flat (8.6875 S and 16.75 S) and rack-aware
+      (3.50 S) single-node repair, five-moment corrupt-remote-disk unique
+      recovery theorem, and symbolic GF(256) 64+16 non-vacuity constructions
+      developed for the Lynx storage erasure-coding library.
+  - title: "Explicit constructions of MSR codes for clustered distributed storage: The rack-aware storage model"
+    type: "paper"
+    authors:
+      - "Zitan Chen"
+      - "Alexander Barg"
+    id: "https://arxiv.org/abs/1901.04419"
+    location: "arXiv:1901.04419, Eq. (2)"
+    relationship: "background"
+    note: >-
+      Primary reference for the rack-aware (clustered) MSR cross-rack repair
+      bandwidth cut-set formula d_bar / (d_bar - k_bar + 1) (Eq. (2)), evaluated
+      at 8x10 (64+16) in rack_T8_cross_rack_bandwidth_achieves_cutset.
+
+related_formalizations: []
+
+status:
+  scope: >-
+    All 19 advertised theorems in Challenge.lean and comparator.json are proved
+    completely and symbolically in Lean v4.35.0-rc2 + Mathlib without custom
+    axioms, sorry, or native_decide. Formalized results cover: (1) general
+    Transposed-Parity MDS unique recovery across arbitrary r-node erasure sets
+    over finite fields of any characteristic when a = 2^k (k >= 1), its
+    characteristic-2 Frobenius specialization, and an arbitrary-field a = 2
+    theorem; (2) closed-form systematic parity encoding existence and
+    uniqueness; (3) the unified rank-one column-update determinant identity
+    det(gamma R + w e_g^T) = gamma^a det(R) + gamma^(a-1) det(R^(g <- w)) and
+    end-to-end flat single-node repair unique recovery with exact rational
+    helper volumes (139/16 = 8.6875 for Flat T16 and 67/4 = 16.75 for Flat T8);
+    (4) conditional rack-aware aggregated single-node repair covering both
+    nonsingular R_Q and rank-(2m - 1) straggler-omission restoration regimes,
+    cross-rack volume equality 7/2 = 3.50 with the evaluated cut-set formula,
+    nilpotency of rackShiftMatrix c of index at most 5 (and exact index 5 when
+    c != 0), the shifted error-tag identity, and end-to-end 5-moment unique
+    recovery of the failed shard and remote corruption under a single corrupted
+    remote disk; and (5) symbolic 64+16 non-vacuity witnesses over GaloisField
+    2 8 for Flat T16, Flat T8, and Rack T8. Exhaustive finite-table verification
+    of specific AES byte tables and information-theoretic cut-set converse
+    lower bounds are outside the scope of this algebraic formalization.
+  sorry_count: 0
+  sorry_in_definitions: 0
+  axioms: ["propext", "Quot.sound", "Classical.choice"]
+
+automation:
+  methods:
+    - method: "agent"
+      models: ["gemini-4-carbon-high", "gpt-6.3-astra"]
+      framework: "Antigravity + Codex CLI"
+      tool_setup: >-
+        Lean v4.35.0-rc2 + Mathlib v4.35.0-rc2 with iterative lake build
+        elaboration, independent Phase-A/Phase-B adversarial statement-fidelity
+        audits, and multi-kernel verification via lake comparator (Lean default
+        kernel, nanoda, and con-ron).
+      cost:
+        wall_time: "~1 hour"
+        spend_usd: "subscription-based"
+        hardware: "local Linux x86_64 workstation"
+      prompting_notes: >-
+        Two-phase formalization workflow: Phase-A statement-fidelity and
+        non-vacuity lock on Challenge.lean prior to finalizing Phase-B symbolic
+        proofs and three-kernel comparator verification.
+  spend_usd: "subscription-based"
+  notes: >-
+    AI-assisted formalization and cross-model adversarial review under human
+    direction, verified independently by Lean's kernel, nanoda, and con-ron.
+
+fidelity:
+  divergences: >-
+    Generalizes the characteristic-2 Transposed-Parity MDS theorem, systematic
+    encoder, and single-node repair equations to arbitrary field characteristic
+    (recovering the characteristic-2 formulation directly via
+    transposed_parity_mds_charTwo), parameterizes rackShiftMatrix by an
+    arbitrary ring constant c (proving nilpotency of index at most 5 in general
+    and exact index 5 whenever c != 0, specializing to AES byte 0x02 != 0 in
+    GF(256)), and states two-straggler rack omission recovery conditionally via
+    the unified rank-one restoration criterion rather than hardcoding a specific
+    3,160-pair AES table check. In the GF(256) non-vacuity witnesses: (i) the
+    Flat T16 and Flat T8 witnesses construct systematic Vandermonde parity-check
+    matrices with existential finite-field degree extensions rather than specific
+    hardcoded hex Cauchy or irreducible-polynomial tables; and (ii)
+    nonvacuous_rack_T8_64_plus_16 uses contiguous rack indexing grp i = i / 10
+    and establishes full MDS, systematic V_P = I_16, balanced 8x10 fibres of
+    x^5 + x^-5, and ordinary 4-moment single-node repair (IsUnit (A * P).det),
+    without asserting U_P * P = I_8 or instantiating the 5-moment shift/tag
+    hypotheses.
+
+review:
+  status: "self-assessed"
+  reviewers:
+    - "gpt-6.3-astra (independent Phase-A statement-fidelity and Phase-B proof audit)"
+  notes: >-
+    Two-round Phase-A and Phase-B adversarial audits caught and resolved a Nat
+    truncating subtraction edge case in flatRepairVolume_eq_formula, refined
+    rackShiftMatrix_nilpotent to nilpotency of index at most 5 (and exact index
+    5 when c != 0 via explicit (M^4)_{4,3} = c), upgraded 5-moment corrupt-disk
+    localization to end-to-end failed-shard and remote-corruption recovery, and
+    verified exact finrank, alignment, and non-vacuity metadata across all
+    three GF(256) witnesses.
+
+alignment:
+  namespace: "TransposedParityMds"
+  statements:
+    - source: "Part I: General Transposed-Parity MDS Theorem (arbitrary characteristic)"
+      lean: "TransposedParityMds.transposed_parity_mds_unique_recovery"
+      module: "Challenge"
+      status: "proved"
+      note: "Proved via commuting Cayley-Hamilton peeling and finite-field degree-2^k obstruction."
+    - source: "Part I: Characteristic-2 Transposed-Parity MDS Theorem"
+      lean: "TransposedParityMds.transposed_parity_mds_charTwo"
+      module: "Challenge"
+      status: "proved"
+      note: "Derives minpoly degree of gamma^2 from gamma via Frobenius perfection."
+    - source: "Part I: Two-Plane (a = 2) Arbitrary-Field Transposed-Parity MDS Theorem"
+      lean: "TransposedParityMds.transposed_parity_mds_quadratic"
+      module: "Challenge"
+      status: "proved"
+      note: "Holds over any base field F whenever gamma^2 is outside F."
+    - source: "Part II: Closed-Form Systematic Parity Encoder"
+      lean: "TransposedParityMds.systematic_codeword_iff"
+      module: "Challenge"
+      status: "proved"
+      note: "Necessary and sufficient closed-form parity characterization under V_P = I_r and U_P P = I_a."
+    - source: "Part III: Unified Rank-One Repair Determinant Identity"
+      lean: "TransposedParityMds.det_smul_add_colOuterBasis"
+      module: "Challenge"
+      status: "proved"
+      note: "det(gamma R + w e_g^T) = gamma^a det(R) + gamma^(a-1) det(R^(g <- w))."
+    - source: "Part III: Flat Repair Determinant Specialization (R = I_a)"
+      lean: "TransposedParityMds.det_smul_one_add_colOuterBasis"
+      module: "Challenge"
+      status: "proved"
+      note: "det(gamma I_a + w e_g^T) = gamma^(a-1) (gamma + w_g)."
+    - source: "Part III: End-to-End Flat Single-Node Repair Unique Recovery"
+      lean: "TransposedParityMds.flat_single_node_repair_unique"
+      module: "Challenge"
+      status: "proved"
+      note: "Unique recovery of any failed data or parity node from same-group peers and plane grp f."
+    - source: "Part III: Closed-Form Flat Single-Node Repair Bandwidth Formula"
+      lean: "TransposedParityMds.flatRepairVolume_eq_formula"
+      module: "Challenge"
+      status: "proved"
+      note: "Exact rational helper read volume (M - 1) + (n - (M + (r - a))) / a."
+    - source: "Part III: Flat T16 (64+16, a = 16) Repair Bandwidth"
+      lean: "TransposedParityMds.flat_T16_repair_bandwidth"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves exact 139 / 16 = 8.6875 shard-equivalent repair volume."
+    - source: "Part III: Flat T8 (64+16, a = 8) Repair Bandwidth"
+      lean: "TransposedParityMds.flat_T8_repair_bandwidth"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves exact 67 / 4 = 16.75 shard-equivalent repair volume with 8 omitted helpers."
+    - source: "Part IV: Conditional Rack-Aware Single-Node and Straggler-Omission Repair"
+      lean: "TransposedParityMds.rack_single_node_repair_unique"
+      module: "Challenge"
+      status: "proved"
+      note: "Covers both nonsingular det(R_Q) != 0 and rank-(2m - 1) restoration regimes."
+    - source: "Part IV: Rack T8 Cross-Rack Repair Bandwidth vs Evaluated Cut-Set Formula"
+      lean: "TransposedParityMds.rack_T8_cross_rack_bandwidth_achieves_cutset"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves 7 / 2 = 3.50 shard cross-rack transfer matching arXiv:1901.04419 Eq. (2)."
+    - source: "Part IV: Nilpotency of Rack Moment-Shift Matrix"
+      lean: "TransposedParityMds.rackShiftMatrix_nilpotent"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves nilpotency of index at most 5 (M^5 = 0) and exact index 5 when c != 0 ((M^4)_{4,3} = c)."
+    - source: "Part IV: Shifted Single-Corrupt-Remote-Disk Error-Tag Algebraic Identity"
+      lean: "TransposedParityMds.rack_error_tag_identity"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves (x I_8 - M) a(x) = x^4 (e_3 + (lambda - c / x) e_7)."
+    - source: "Part IV: Isolated 5-Moment Error-Tag Localization"
+      lean: "TransposedParityMds.rack_five_moment_error_localization"
+      module: "Challenge"
+      status: "proved"
+      note: "Unique identification of remote disk index and nonzero error amplitude."
+    - source: "Part IV: End-to-End 5-Moment Single-Corrupt-Remote-Disk Repair"
+      lean: "TransposedParityMds.rack_five_moment_corrupt_repair_unique"
+      module: "Challenge"
+      status: "proved"
+      note: "Simultaneously recovers failed shard X f uniquely and localizes the remote disk corruption."
+    - source: "Part V: Symbolic GF(256) Non-Vacuity Witness (Flat T16)"
+      lean: "TransposedParityMds.nonvacuous_flat_T16_64_plus_16"
+      module: "Challenge"
+      status: "proved"
+      note: "Constructive 64+16 non-vacuity over GaloisField 2 8 with finrank = 16."
+    - source: "Part V: Symbolic GF(256) Non-Vacuity Witness (Flat T8)"
+      lean: "TransposedParityMds.nonvacuous_flat_T8_64_plus_16"
+      module: "Challenge"
+      status: "proved"
+      note: "Constructive 64+16 non-vacuity over GaloisField 2 8 with finrank = 8 and 8-node omission."
+    - source: "Part V: Symbolic GF(256) Non-Vacuity Witness (Rack T8)"
+      lean: "TransposedParityMds.nonvacuous_rack_T8_64_plus_16"
+      module: "Challenge"
+      status: "proved"
+      note: "Constructive 64+16 non-vacuity over GaloisField 2 8 using 8 size-10 fibres of x^5 + x^-5."
+
+acknowledgements: >-
+  Built on Lean 4, Mathlib4, and the Palomar Registry template and multi-kernel
+  comparator infrastructure (Lean kernel, nanoda, and con-ron).
