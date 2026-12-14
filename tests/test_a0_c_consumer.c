@@ -613,8 +613,20 @@ static int test_all_47_exported_symbols_callable(void) {
     if (rec_cfg.profile != LYNX_PROFILE_LRC_1BYTE_H4_ORBIT) return 1;
 
     LynxPlan *plan_out = NULL;
+    /* Unbound shard_bytes == 0 MUST be rejected at plan_create with LYNX_INVALID_SIZE. */
     if (check_rc(lynx_plan_create(&rec_cfg, NULL, LYNX_ISA_AUTO, arena, 4096u, &plan_out),
-                 LYNX_UNSUPPORTED, "plan_create staged")) return 1;
+                 LYNX_INVALID_SIZE, "plan_create unbound S=0")) return 1;
+    if (plan_out != NULL) return 1;
+
+    /* Bind to 4096 B shard and create a real Active LRC 308 (16+2+4) plan in pure C11! */
+    rec_cfg.shard_bytes = 4096u;
+    if (check_rc(lynx_plan_create(&rec_cfg, NULL, LYNX_ISA_AUTO, arena, 4096u, &plan_out),
+                 LYNX_SUCCESS, "plan_create LRC 308 4KiB")) return 1;
+    if (plan_out == NULL) return 1;
+
+    void *zero_arena = lynx_alloc_aligned(4096u);
+    if (zero_arena == NULL) return 1;
+    memset(zero_arena, 0, 4096u);
 
     lynx_info_t info; memset(&info, 0, sizeof(info)); info.struct_size = (uint32_t)sizeof(info);
     lynx_node_info_t ninfo; memset(&ninfo, 0, sizeof(ninfo)); ninfo.struct_size = (uint32_t)sizeof(ninfo);
@@ -640,9 +652,9 @@ static int test_all_47_exported_symbols_callable(void) {
     uint32_t pslot = 0u;
     size_t written = 0u;
     lynx_accum_t *acc_out = NULL;
-    const LynxPlan *dummy_p = (const LynxPlan *)arena;
-    const lynx_io_plan_t *dummy_q = (const lynx_io_plan_t *)arena;
-    lynx_accum_t *dummy_a = (lynx_accum_t *)arena;
+    const LynxPlan *dummy_p = (const LynxPlan *)zero_arena;
+    const lynx_io_plan_t *dummy_q = (const lynx_io_plan_t *)zero_arena;
+    lynx_accum_t *dummy_a = (lynx_accum_t *)zero_arena;
 
     /* Uniform (ptr, count/bytes) ABI checks: both mismatch directions, overflow, alignment, ec mode! */
     lynx_piece_t dummy_piece; memset(&dummy_piece, 0, sizeof(dummy_piece));
@@ -775,30 +787,219 @@ static int test_all_47_exported_symbols_callable(void) {
     lynx_wire_descriptor_t wd_bad;
     if (check_rc(lynx_wire_pack(&wh_bad, &wd_bad), LYNX_WIRE_MISMATCH, "pack clay_lin param=1")) return 1;
 
-    /* Call all remaining Phase-0 staged entry points so every 47/47 export is link-verified! */
-    if (check_rc(lynx_plan_info(dummy_p, &info), LYNX_UNSUPPORTED, "plan_info")) return 1;
-    if (check_rc(lynx_node_info(dummy_p, 0u, &ninfo), LYNX_UNSUPPORTED, "node_info")) return 1;
-    if (check_rc(lynx_plane_slot(dummy_p, 0u, 0u, &pslot), LYNX_UNSUPPORTED, "plane_slot")) return 1;
-    if (check_rc(lynx_io_plan_info(dummy_q, &ioinfo), LYNX_UNSUPPORTED, "io_plan_info")) return 1;
-    if (check_rc(lynx_requirements(dummy_p, LYNX_OP_REPAIR, dummy_q, NULL, 1u, 0u, &need), LYNX_UNSUPPORTED, "requirements")) return 1;
-    if (check_rc(lynx_encode(dummy_p, &in, &out, &ex), LYNX_UNSUPPORTED, "encode")) return 1;
-    if (check_rc(lynx_plan_repair(dummy_p, &rreq, NULL, &build), LYNX_UNSUPPORTED, "plan_repair")) return 1;
-    if (check_rc(lynx_repair_from_slices(dummy_p, dummy_q, &in, &out, &ex), LYNX_UNSUPPORTED, "repair_from_slices")) return 1;
+    /* Uninitialized handles MUST return LYNX_NOT_INITIALIZED on wired entry points. */
+    if (check_rc(lynx_plan_info(dummy_p, &info), LYNX_NOT_INITIALIZED, "plan_info uninit")) return 1;
+    if (check_rc(lynx_node_info(dummy_p, 0u, &ninfo), LYNX_NOT_INITIALIZED, "node_info uninit")) return 1;
+    if (check_rc(lynx_plane_slot(dummy_p, 0u, 0u, &pslot), LYNX_NOT_INITIALIZED, "plane_slot uninit")) return 1;
+    if (check_rc(lynx_io_plan_info(dummy_q, &ioinfo), LYNX_NOT_INITIALIZED, "io_plan_info uninit")) return 1;
+
+    /* Real C11 end-to-end encode -> verify -> digest -> plan_repair -> rebind -> repair -> locate/correct! */
+    if (check_rc(lynx_plan_info(plan_out, &info), LYNX_SUCCESS, "plan_info real")) return 1;
+    if (info.n != 22u || info.alpha != 1u) return 1;
+    if (check_rc(lynx_node_info(plan_out, 0u, &ninfo), LYNX_SUCCESS, "node_info data0")) return 1;
+    if (ninfo.kind != LYNX_DATA || ninfo.local_group != 0u) return 1;
+    if (check_rc(lynx_node_info(plan_out, 16u, &ninfo), LYNX_SUCCESS, "node_info local0")) return 1;
+    if (ninfo.kind != LYNX_LOCAL || ninfo.local_group != 0u) return 1;
+    if (check_rc(lynx_node_info(plan_out, 18u, &ninfo), LYNX_SUCCESS, "node_info global0")) return 1;
+    if (ninfo.kind != LYNX_GLOBAL || ninfo.local_group != LYNX_NONE) return 1;
+    if (check_rc(lynx_plane_slot(plan_out, 0u, 0u, &pslot), LYNX_SUCCESS, "plane_slot real")) return 1;
+    if (pslot != 0u) return 1;
+
+    /* Three-mode lynx_plan_repair (BOUND -> MEASURE -> BUILD) + lynx_rebind_io + lynx_io_plan_info. */
+    build.mode = LYNX_BOUND;
+    if (check_rc(lynx_plan_repair(plan_out, &rreq, NULL, &build), LYNX_SUCCESS, "plan_repair BOUND")) return 1;
+    void *sched_scratch = lynx_alloc_aligned(build.scratch_bytes);
+    if (sched_scratch == NULL) return 1;
+    build.mode = LYNX_MEASURE;
+    build.scratch.data = sched_scratch;
+    build.scratch.bytes = build.scratch_bytes;
+    if (check_rc(lynx_plan_repair(plan_out, &rreq, NULL, &build), LYNX_SUCCESS, "plan_repair MEASURE")) return 1;
+    void *sched_storage = lynx_alloc_aligned(build.storage_bytes);
+    if (sched_storage == NULL) return 1;
+    build.mode = LYNX_BUILD;
+    build.storage.data = sched_storage;
+    build.storage.bytes = build.storage_bytes;
+    if (check_rc(lynx_plan_repair(plan_out, &rreq, NULL, &build), LYNX_SUCCESS, "plan_repair BUILD")) return 1;
+    lynx_io_plan_t *sched = build.plan;
+    if (sched == NULL) return 1;
+    if (check_rc(lynx_io_plan_info(sched, &ioinfo), LYNX_SUCCESS, "io_plan_info real")) return 1;
+    if (ioinfo.helper_count != 8u || ioinfo.source_count != 8u || ioinfo.output_count != 1u) return 1;
+
+    /* Rebind schedule under new limits: recipe_hash invariant! */
+    lynx_build_t rb; memset(&rb, 0, sizeof(rb)); rb.struct_size = (uint32_t)sizeof(rb);
+    rb.mode = LYNX_BOUND;
+    if (check_rc(lynx_rebind_io(plan_out, sched, NULL, &rb), LYNX_SUCCESS, "rebind BOUND")) return 1;
+    void *rb_scratch = lynx_alloc_aligned(rb.scratch_bytes);
+    void *rb_storage = lynx_alloc_aligned(rb.storage_bytes);
+    if (rb_scratch == NULL || rb_storage == NULL) return 1;
+    rb.mode = LYNX_BUILD;
+    rb.scratch.data = rb_scratch; rb.scratch.bytes = rb.scratch_bytes;
+    rb.storage.data = rb_storage; rb.storage.bytes = rb.storage_bytes;
+    if (check_rc(lynx_rebind_io(plan_out, sched, NULL, &rb), LYNX_SUCCESS, "rebind BUILD")) return 1;
+    lynx_io_info_t rb_info; memset(&rb_info, 0, sizeof(rb_info)); rb_info.struct_size = (uint32_t)sizeof(rb_info);
+    if (check_rc(lynx_io_plan_info(rb.plan, &rb_info), LYNX_SUCCESS, "rebind info")) return 1;
+    if (memcmp(rb_info.recipe_hash.bytes, ioinfo.recipe_hash.bytes, LYNX_HASH_BYTES) != 0) return 1;
+    lynx_io_plan_destroy(rb.plan);
+    lynx_free_aligned(rb_storage);
+    lynx_free_aligned(rb_scratch);
+
+    /* Allocate 22 x 4096 B stripe + workspace and run encode, digest, verify, repair, flat, batch, locate, correct! */
+    uint8_t *stripe_mem = (uint8_t *)lynx_alloc_aligned(22u * 4096u);
+    uint8_t *rec_buf    = (uint8_t *)lynx_alloc_aligned(4096u);
+    uint8_t *rec_buf2   = (uint8_t *)lynx_alloc_aligned(4096u);
+    if (stripe_mem == NULL || rec_buf == NULL || rec_buf2 == NULL) return 1;
+    for (size_t i = 0u; i < 16u * 4096u; ++i) {
+        const size_t shard_idx = i >> 12u;
+        const size_t off_idx   = i & 4095u;
+        stripe_mem[i] = (uint8_t)((((off_idx * 73u) ^ (shard_idx * 131u) ^ ((off_idx >> 8u) * 37u)) + 19u) & 0xFFu);
+    }
+    memset(stripe_mem + 16u * 4096u, 0, 6u * 4096u);
+
+    size_t max_ws = 0u;
+    static const LynxOperation ops_to_size[5] = {
+        LYNX_OP_ENCODE, LYNX_OP_VERIFY, LYNX_OP_REPAIR, LYNX_OP_LOCATE, LYNX_OP_CORRECT
+    };
+    for (size_t oi = 0u; oi < 5u; ++oi) {
+        if (check_rc(lynx_requirements(plan_out, ops_to_size[oi],
+                                       (ops_to_size[oi] == LYNX_OP_REPAIR) ? sched : NULL,
+                                       NULL, 1u, 32u, &need),
+                     LYNX_SUCCESS, "requirements real")) return 1;
+        if (need.workspace_bytes > max_ws) max_ws = need.workspace_bytes;
+    }
+    void *ws_mem = lynx_alloc_aligned(max_ws);
+    if (ws_mem == NULL) return 1;
+    ex.workspace.data  = ws_mem;
+    ex.workspace.bytes = max_ws;
+
+    lynx_ro_t data_ro[16];
+    lynx_rw_t par_rw[6];
+    lynx_ro_t all_ro[22];
+    lynx_rw_t all_rw[22];
+    for (size_t i = 0u; i < 16u; ++i) {
+        data_ro[i].data = stripe_mem + i * 4096u; data_ro[i].bytes = 4096u;
+    }
+    for (size_t i = 0u; i < 6u; ++i) {
+        par_rw[i].data = stripe_mem + (16u + i) * 4096u; par_rw[i].bytes = 4096u;
+    }
+    for (size_t i = 0u; i < 22u; ++i) {
+        all_ro[i].data = stripe_mem + i * 4096u; all_ro[i].bytes = 4096u;
+        all_rw[i].data = stripe_mem + i * 4096u; all_rw[i].bytes = 4096u;
+    }
+
+    lynx_in_t enc_in = in; enc_in.buffers = data_ro; enc_in.count = 16u;
+    lynx_out_t enc_out = out; enc_out.buffers = par_rw; enc_out.count = 6u;
+    if (check_rc(lynx_encode(plan_out, &enc_in, &enc_out, &ex), LYNX_SUCCESS, "encode C11")) return 1;
+    if (check_rc(lynx_digest(plan_out, &enc_in, 1u, 2u, NULL, &h, &ex), LYNX_SUCCESS, "digest C11")) return 1;
+
+    lynx_integrity_t sauth; memset(&sauth, 0, sizeof(sauth));
+    sauth.struct_size = (uint32_t)sizeof(sauth);
+    sauth.scheme = LYNX_STRIPE_SHA256;
+    sauth.stripe_id = 1u; sauth.generation = 2u; sauth.expected_digest = h;
+    ex.auth = &sauth;
+    lynx_in_t ver_in = in; ver_in.buffers = all_ro; ver_in.count = 22u;
+    if (check_rc(lynx_verify(plan_out, &ver_in, &ex), LYNX_SUCCESS, "verify C11 auth")) return 1;
+    ex.auth = NULL;
+
+    /* Repair node 0 via SOURCE_SLOTS, repair_private, repair_batch, and repair_flat! */
+    lynx_ro_t src_ro[8];
+    for (size_t s = 0u; s < ioinfo.source_count; ++s) {
+        src_ro[s].data  = stripe_mem + (size_t)ioinfo.sources[s].node * 4096u + (size_t)ioinfo.sources[s].off;
+        src_ro[s].bytes = (size_t)ioinfo.sources[s].len;
+    }
+    lynx_in_t rep_in = in;
+    rep_in.space   = LYNX_SOURCE_SLOTS;
+    rep_in.buffers = src_ro;
+    rep_in.count   = ioinfo.source_count;
+    rep_in.binding = &ioinfo.binding_hash;
+    lynx_rw_t rec_rw[1] = {{rec_buf, 4096u}};
+    lynx_out_t rep_out = out; rep_out.buffers = rec_rw; rep_out.count = 1u;
+    memset(rec_buf, 0xCC, 4096u);
+    if (check_rc(lynx_repair_from_slices(plan_out, sched, &rep_in, &rep_out, &ex),
+                 LYNX_SUCCESS, "repair_from_slices C11")) return 1;
+    if (memcmp(rec_buf, stripe_mem, 4096u) != 0) return 1;
+
+    memset(rec_buf, 0xAA, 4096u);
+    if (check_rc(lynx_repair_private(plan_out, sched, &rep_in, &rep_out, &ex),
+                 LYNX_SUCCESS, "repair_private C11")) return 1;
+    if (memcmp(rec_buf, stripe_mem, 4096u) != 0) return 1;
+
+    if (check_rc(lynx_repair_batch(plan_out, sched, NULL, 0u, NULL),
+                 LYNX_SUCCESS, "repair_batch empty C11")) return 1;
+
+    /* Nonempty 2-job C11 lynx_repair_batch into two distinct poisoned output buffers. */
+    memset(rec_buf, 0x33, 4096u);
+    memset(rec_buf2, 0x44, 4096u);
+    lynx_rw_t rec2_rw[1] = {{rec_buf2, 4096u}};
+    lynx_out_t rep_out2 = out; rep_out2.buffers = rec2_rw; rep_out2.count = 1u;
+    lynx_job_t c11_j0; memset(&c11_j0, 0, sizeof(c11_j0));
+    c11_j0.struct_size = (uint32_t)sizeof(c11_j0);
+    c11_j0.in = &rep_in; c11_j0.out = &rep_out; c11_j0.exec = &ex;
+    lynx_job_t c11_j1; memset(&c11_j1, 0, sizeof(c11_j1));
+    c11_j1.struct_size = (uint32_t)sizeof(c11_j1);
+    c11_j1.in = &rep_in; c11_j1.out = &rep_out2; c11_j1.exec = &ex;
+    const lynx_job_t *c11_jobs[2] = {&c11_j0, &c11_j1};
+    LynxResult c11_st[2] = {LYNX_INTERNAL_ERROR, LYNX_INTERNAL_ERROR};
+    if (check_rc(lynx_repair_batch(plan_out, sched, c11_jobs, 2u, c11_st),
+                 LYNX_SUCCESS, "repair_batch 2-job C11")) return 1;
+    if (c11_st[0] != LYNX_SUCCESS || c11_st[1] != LYNX_SUCCESS) return 1;
+    if (memcmp(rec_buf, stripe_mem, 4096u) != 0 || memcmp(rec_buf2, stripe_mem, 4096u) != 0) return 1;
+
+    /* Flat repair via single contiguous packed buffer + piece tables. */
+    uint8_t *flat_src = (uint8_t *)lynx_alloc_aligned(8u * 4096u);
+    if (flat_src == NULL) return 1;
+    lynx_piece_t flat_in_pcs[8];
+    for (size_t s = 0u; s < 8u; ++s) {
+        memcpy(flat_src + s * 4096u, src_ro[s].data, 4096u);
+        flat_in_pcs[s].slot = (uint32_t)s; flat_in_pcs[s].buffer = 0u;
+        flat_in_pcs[s].slot_off = 0u; flat_in_pcs[s].buffer_off = (uint64_t)(s * 4096u);
+        flat_in_pcs[s].len = 4096u;
+    }
+    lynx_piece_t flat_out_pcs[1] = {{0u, 0u, 0u, 0u, 4096u}};
+    memset(rec_buf, 0x55, 4096u);
+    if (check_rc(lynx_repair_flat(plan_out, sched, LYNX_SOURCE_SLOTS, &ioinfo.binding_hash,
+                                  flat_src, 8u * 4096u, flat_in_pcs, 8u,
+                                  rec_buf, 4096u, flat_out_pcs, 1u,
+                                  ws_mem, max_ws, 1u, 2u, NULL, 0u, NULL),
+                 LYNX_SUCCESS, "repair_flat C11")) return 1;
+    if (memcmp(rec_buf, stripe_mem, 4096u) != 0) return 1;
+    lynx_free_aligned(flat_src);
+
+    /* Locate & correct a 1-bit silent corruption on shard 3 under BDD + STRIPE_SHA256! */
+    stripe_mem[3u * 4096u + 77u] ^= 0x80u;
+    lynx_ec_t bdd_ec; memset(&bdd_ec, 0, sizeof(bdd_ec));
+    bdd_ec.struct_size = (uint32_t)sizeof(bdd_ec);
+    bdd_ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+    lynx_error_report_t erep; memset(&erep, 0, sizeof(erep));
+    erep.struct_size = (uint32_t)sizeof(erep);
+    ex.auth = &sauth;
+    if (check_rc(lynx_locate(plan_out, &bdd_ec, &ver_in, &erep, &ex), LYNX_SUCCESS, "locate C11 BDD")) return 1;
+    if (erep.errors != 1u || (erep.error_nodes.words[0] & (UINT64_C(1) << 3u)) == 0u || erep.authenticated != 1u) return 1;
+    lynx_out_t cor_out = out; cor_out.buffers = all_rw; cor_out.count = 22u;
+    memset(&erep, 0, sizeof(erep)); erep.struct_size = (uint32_t)sizeof(erep);
+    if (check_rc(lynx_correct(plan_out, &bdd_ec, &cor_out, &erep, &ex), LYNX_SUCCESS, "correct C11 BDD")) return 1;
+    if (erep.errors != 1u || (erep.error_nodes.words[0] & (UINT64_C(1) << 3u)) == 0u) return 1;
+    if (check_rc(lynx_verify(plan_out, &ver_in, &ex), LYNX_SUCCESS, "verify post-correct C11")) return 1;
+    ex.auth = NULL;
+
+    /* Call all remaining deferred Layer-2 entry points with output snapshots verifying 0 mutation! */
+    build.storage_bytes = 0x1234u;
+    build.scratch_bytes = 0x5678u;
+    sres.tested_bytes   = 0xCAFEu;
+    written             = 0xBEEFu;
+    gview.frame_count   = 0xDEADu;
+    acc_out             = dummy_a;
+    const lynx_build_t        build_snap   = build;
+    const lynx_scrub_result_t sres_snap    = sres;
+    const size_t              written_snap = written;
+    const lynx_graph_t        gview_snap   = gview;
+    lynx_accum_t *const       acc_snap     = acc_out;
     if (check_rc(lynx_plan_update(dummy_p, &ureq, NULL, &build), LYNX_UNSUPPORTED, "plan_update")) return 1;
     if (check_rc(lynx_update_delta(dummy_p, dummy_q, &in, &out, &ex), LYNX_UNSUPPORTED, "update_delta")) return 1;
     if (check_rc(lynx_plan_scrub(dummy_p, &sreq, NULL, &build), LYNX_UNSUPPORTED, "plan_scrub")) return 1;
     if (check_rc(lynx_scrub(dummy_p, dummy_q, &in, &sres, &ex), LYNX_UNSUPPORTED, "scrub")) return 1;
-    if (check_rc(lynx_verify(dummy_p, &in, &ex), LYNX_UNSUPPORTED, "verify")) return 1;
     if (check_rc(lynx_plan_encode_range(dummy_p, &treq, NULL, &build), LYNX_UNSUPPORTED, "plan_encode_range")) return 1;
-    if (check_rc(lynx_rebind_io(dummy_p, dummy_q, NULL, &build), LYNX_UNSUPPORTED, "rebind_io")) return 1;
     if (check_rc(lynx_encode_range(dummy_p, dummy_q, &in, &out, &ex), LYNX_UNSUPPORTED, "encode_range")) return 1;
     if (check_rc(lynx_degraded_read_range(dummy_p, dummy_q, &in, &out, &ex), LYNX_UNSUPPORTED, "degraded_read_range")) return 1;
-    if (check_rc(lynx_repair_private(dummy_p, dummy_q, &in, &out, &ex), LYNX_UNSUPPORTED, "repair_private")) return 1;
-    if (check_rc(lynx_digest(dummy_p, &in, 1u, 2u, NULL, &h, &ex), LYNX_UNSUPPORTED, "digest")) return 1;
-    if (check_rc(lynx_repair_batch(dummy_p, dummy_q, NULL, 0u, NULL), LYNX_UNSUPPORTED, "repair_batch")) return 1;
-    if (check_rc(lynx_repair_flat(dummy_p, dummy_q, LYNX_EXACT_SLOTS, NULL, NULL, 0u, NULL, 0u,
-                                  NULL, 0u, NULL, 0u, NULL, 0u, 0u, 0u, NULL, 0u, NULL),
-                 LYNX_UNSUPPORTED, "repair_flat")) return 1;
     if (check_rc(lynx_recipe_export(dummy_q, NULL, 0u, &written), LYNX_UNSUPPORTED, "recipe_export")) return 1;
     if (check_rc(lynx_recipe_import(dummy_p, NULL, 0u, &build), LYNX_UNSUPPORTED, "recipe_import")) return 1;
     if (check_rc(lynx_graph(dummy_q, &gview), LYNX_UNSUPPORTED, "graph")) return 1;
@@ -808,10 +1009,28 @@ static int test_all_47_exported_symbols_callable(void) {
     if (check_rc(lynx_repair_begin(dummy_p, dummy_q, &ep, NULL, 0u, &acc_out), LYNX_UNSUPPORTED, "repair_begin")) return 1;
     if (check_rc(lynx_repair_accumulate(dummy_a, &pid, &in, &ex), LYNX_UNSUPPORTED, "repair_accumulate")) return 1;
     if (check_rc(lynx_repair_finalize(dummy_a, &out, &ex), LYNX_UNSUPPORTED, "repair_finalize")) return 1;
+    if (memcmp(&build, &build_snap, sizeof(build)) != 0 ||
+        memcmp(&sres, &sres_snap, sizeof(sres)) != 0 ||
+        written != written_snap ||
+        memcmp(&gview, &gview_snap, sizeof(gview)) != 0 ||
+        acc_out != acc_snap) {
+        return 1;
+    }
 
+    lynx_io_plan_destroy(sched);
+    if (check_rc(lynx_io_plan_info(sched, &ioinfo), LYNX_NOT_INITIALIZED, "io_plan_info destroyed")) return 1;
+    lynx_plan_destroy(plan_out);
+    if (check_rc(lynx_plan_info(plan_out, &info), LYNX_NOT_INITIALIZED, "plan_info destroyed")) return 1;
     lynx_plan_destroy(NULL);
     lynx_io_plan_destroy(NULL);
     lynx_repair_destroy(NULL);
+    lynx_free_aligned(ws_mem);
+    lynx_free_aligned(rec_buf2);
+    lynx_free_aligned(rec_buf);
+    lynx_free_aligned(stripe_mem);
+    lynx_free_aligned(sched_storage);
+    lynx_free_aligned(sched_scratch);
+    lynx_free_aligned(zero_arena);
     lynx_free_aligned(arena);
     lynx_free_aligned(NULL);
     return 0;
