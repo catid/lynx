@@ -1,0 +1,942 @@
+/*
+ * test_a3_integrity.cpp — NIST FIPS 180-4 SHA-256 KATs, Domain-Separated
+ * "LYNX-STRIPE-V1\0" / "LYNX-LEAF-V1\0" Commitments, Pre-Read LYNX_AUTH_REQUIRED,
+ * Explicitly Sized Read-Only Parity Context & Atomic Verify-Then-Commit (VTC) Tests.
+ */
+
+#include "core/lynx_internal.hpp"
+#include "integrity/lynx_sha256.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+namespace integ = lynx_internal::integrity;
+
+constexpr lynx_ro_t kEmptyCtx = {nullptr, 0u};
+
+/* Test-local callback invocation counter for verifying exact stage ordering. */
+std::size_t g_parity_cb_calls = 0u;
+
+struct ParityCfg {
+    LynxResult mismatch_rc;
+};
+
+/* Real XOR parity re-encode / syndrome verifier for k=2, n=3 test stripes (P == D0 ^ D1). */
+LynxResult xor_parity_verify_cb(
+    const void*      ctx,
+    std::size_t      ctx_bytes,
+    const lynx_ro_t* staged_shards,
+    std::size_t      k,
+    std::size_t      n,
+    std::size_t      shard_bytes) noexcept {
+    ++g_parity_cb_calls;
+    LynxResult mismatch_rc = LYNX_INTEGRITY_FAILURE;
+    if (ctx != nullptr && ctx_bytes == sizeof(ParityCfg)) {
+        mismatch_rc = static_cast<const ParityCfg*>(ctx)->mismatch_rc;
+    }
+    if (k == 0u || n <= k || staged_shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const auto* parity = static_cast<const uint8_t*>(staged_shards[k].data);
+    for (std::size_t i = 0u; i < shard_bytes; ++i) {
+        uint8_t acc = 0u;
+        for (std::size_t d = 0u; d < k; ++d) {
+            acc = static_cast<uint8_t>(acc ^ static_cast<const uint8_t*>(staged_shards[d].data)[i]);
+        }
+        if (parity[i] != acc) {
+            return mismatch_rc;
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+uint8_t hex_nibble(char ch) noexcept {
+    if (ch >= '0' && ch <= '9') return static_cast<uint8_t>(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return static_cast<uint8_t>(10 + (ch - 'a'));
+    if (ch >= 'A' && ch <= 'F') return static_cast<uint8_t>(10 + (ch - 'A'));
+    return 0xFFu;
+}
+
+bool parse_hex32(const char* hex, uint8_t out[LYNX_HASH_BYTES]) noexcept {
+    if (std::strlen(hex) != 64u) return false;
+    for (std::size_t i = 0u; i < 32u; ++i) {
+        const uint8_t hi = hex_nibble(hex[2u * i]);
+        const uint8_t lo = hex_nibble(hex[2u * i + 1u]);
+        if (hi == 0xFFu || lo == 0xFFu) return false;
+        out[i] = static_cast<uint8_t>((hi << 4u) | lo);
+    }
+    return true;
+}
+
+bool check_sha_kat(const void* data, std::size_t len, const char* expected_hex, const char* label) {
+    uint8_t want[32]{};
+    if (!parse_hex32(expected_hex, want)) return false;
+
+    uint8_t got_oneshot[32]{};
+    if (!integ::sha256_oneshot(data, len, got_oneshot) ||
+        !integ::digest_equal_ct(got_oneshot, want)) {
+        std::fprintf(stderr, "FAIL [%s]: oneshot digest mismatch\n", label);
+        return false;
+    }
+
+    uint8_t wire_got[32]{};
+    lynx_internal::sha256_bytes(data, len, wire_got);
+    if (!integ::digest_equal_ct(wire_got, want)) {
+        std::fprintf(stderr, "FAIL [%s]: parity with wire sha256_bytes mismatch\n", label);
+        return false;
+    }
+
+    const std::size_t chunks[] = {1u, 7u, 63u, 64u, 65u};
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (const std::size_t step : chunks) {
+        if (len > 4096u && step == 1u) continue;
+        integ::Sha256Ctx ctx{};
+        integ::sha256_init(&ctx);
+        std::size_t off = 0u;
+        while (off < len) {
+            const std::size_t take = (len - off < step) ? (len - off) : step;
+            if (!integ::sha256_update_checked(&ctx, p + off, take)) {
+                return false;
+            }
+            off += take;
+        }
+        uint8_t got_stream[32]{};
+        if (!integ::sha256_final_checked(&ctx, got_stream) ||
+            !integ::digest_equal_ct(got_stream, want)) {
+            std::fprintf(stderr, "FAIL [%s]: streaming step=%zu mismatch\n", label, step);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool test_nist_sha256_kats() {
+    if (!check_sha_kat("", 0u,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "nist_empty")) return false;
+    if (!check_sha_kat("abc", 3u,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "nist_abc")) return false;
+    const char* msg56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    if (!check_sha_kat(msg56, 56u,
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "nist_448bit")) return false;
+    const char* msg112 =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    if (!check_sha_kat(msg112, 112u,
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            "nist_896bit")) return false;
+    std::vector<uint8_t> b55(55u, static_cast<uint8_t>('a'));
+    std::vector<uint8_t> b64(64u, static_cast<uint8_t>('a'));
+    if (!check_sha_kat(b55.data(), b55.size(),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+            "nist_55a")) return false;
+    if (!check_sha_kat(b64.data(), b64.size(),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            "nist_64a")) return false;
+    std::vector<uint8_t> million_a(1000000u, static_cast<uint8_t>('a'));
+    if (!check_sha_kat(million_a.data(), million_a.size(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            "nist_1M_a")) return false;
+
+    std::vector<uint8_t> mib_a(1048576u, static_cast<uint8_t>('a'));
+    uint8_t h_one[32]{}, h_wire[32]{};
+    if (!integ::sha256_oneshot(mib_a.data(), mib_a.size(), h_one)) return false;
+    lynx_internal::sha256_bytes(mib_a.data(), mib_a.size(), h_wire);
+    if (!integ::digest_equal_ct(h_one, h_wire)) {
+        std::fprintf(stderr, "FAIL [1MiB_a]: mismatch vs wire sha256_bytes\n");
+        return false;
+    }
+
+    for (std::size_t byte_i = 0u; byte_i < 32u; ++byte_i) {
+        for (unsigned bit = 0u; bit < 8u; ++bit) {
+            uint8_t flipped[32];
+            std::memcpy(flipped, h_one, 32u);
+            flipped[byte_i] = static_cast<uint8_t>(flipped[byte_i] ^ static_cast<uint8_t>(1u << bit));
+            if (integ::digest_equal_ct(h_one, flipped)) {
+                std::fprintf(stderr, "FAIL [digest_equal_ct]: missed bit flip (%zu,%u)\n", byte_i, bit);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool test_golden_leaf_and_stripe_domains() {
+    lynx_hash_t wire_hash{};
+    if (!parse_hex32("fd9750b3f4e3fa66396c98b172d2e2298b5ace8fa3ae0f5e3b542a2e4cc0bbfc", wire_hash.bytes)) {
+        return false;
+    }
+    uint8_t exp_leaf[32]{};
+    if (!parse_hex32("0da369bc6ffaf5240d117fe827910fa987803202f83180afaac18d1e810f8653", exp_leaf)) {
+        return false;
+    }
+    uint8_t exp_stripe[32]{};
+    if (!parse_hex32("792c007929872940f37b44f7940c2a0d1e9e1e618c86fc56d471799645dfd430", exp_stripe)) {
+        return false;
+    }
+
+    const std::vector<uint8_t> zero_4k(4096u, 0u);
+    const lynx_range_t leaf_rng = {0u, LYNX_STORED, 0u, 4096u};
+    lynx_hash_t got_leaf{};
+    if (integ::compute_leaf_digest(wire_hash, 1u, 2u, leaf_rng, zero_4k.data(), zero_4k.size(), &got_leaf) != LYNX_SUCCESS ||
+        !integ::digest_equal_ct(got_leaf.bytes, exp_leaf)) {
+        std::fprintf(stderr, "FAIL [golden_leaf_4k]: mismatch vs 0da369bc...\n");
+        return false;
+    }
+
+    std::vector<uint8_t> d0(128u), d1(128u);
+    for (std::size_t i = 0u; i < 128u; ++i) {
+        d0[i] = static_cast<uint8_t>((i * 7u + 1u) & 0xFFu);
+        d1[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+    }
+    const lynx_ro_t shards[2] = {{d0.data(), d0.size()}, {d1.data(), d1.size()}};
+    lynx_hash_t got_stripe{};
+    if (integ::compute_stripe_digest(wire_hash, 42u, 9u, shards, 2u, 128u, &got_stripe) != LYNX_SUCCESS ||
+        !integ::digest_equal_ct(got_stripe.bytes, exp_stripe)) {
+        std::fprintf(stderr, "FAIL [golden_stripe]: mismatch vs 792c0079...\n");
+        return false;
+    }
+
+    uint8_t manual[15u + 32u + 16u + 128u + 128u]{};
+    const char domain_str[15] = {'L','Y','N','X','-','S','T','R','I','P','E','-','V','1','\0'};
+    const uint8_t le_meta[16] = {
+        42u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+        9u,  0u, 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    std::memcpy(manual + 0u, domain_str, 15u);
+    std::memcpy(manual + 15u, wire_hash.bytes, 32u);
+    std::memcpy(manual + 47u, le_meta, 16u);
+    std::memcpy(manual + 63u, d0.data(), 128u);
+    std::memcpy(manual + 191u, d1.data(), 128u);
+    uint8_t manual_hash[32]{};
+    if (!integ::sha256_oneshot(manual, sizeof(manual), manual_hash) ||
+        !integ::digest_equal_ct(got_stripe.bytes, manual_hash)) {
+        std::fprintf(stderr, "FAIL [stripe_preimage]: mismatch vs manual byte preimage\n");
+        return false;
+    }
+
+    lynx_integrity_t auth{};
+    auth.struct_size     = sizeof(auth);
+    auth.scheme          = LYNX_STRIPE_SHA256;
+    auth.stripe_id       = 42u;
+    auth.generation      = 9u;
+    auth.expected_digest = got_stripe;
+    if (integ::verify_stripe_digest(wire_hash, &auth, shards, 2u, 128u) != LYNX_SUCCESS) return false;
+    auth.generation = 8u;
+    if (integ::verify_stripe_digest(wire_hash, &auth, shards, 2u, 128u) != LYNX_INTEGRITY_FAILURE) return false;
+    auth.generation = 9u;
+    auth.stripe_id  = 43u;
+    if (integ::verify_stripe_digest(wire_hash, &auth, shards, 2u, 128u) != LYNX_INTEGRITY_FAILURE) return false;
+    auth.stripe_id = 42u;
+    lynx_hash_t wrong_wire = wire_hash;
+    wrong_wire.bytes[0] ^= 0x01u;
+    if (integ::verify_stripe_digest(wrong_wire, &auth, shards, 2u, 128u) != LYNX_INTEGRITY_FAILURE) return false;
+
+    const lynx_ro_t one_shard[1] = {{zero_4k.data(), zero_4k.size()}};
+    lynx_hash_t one_stripe{};
+    if (integ::compute_stripe_digest(wire_hash, 1u, 2u, one_shard, 1u, 4096u, &one_stripe) != LYNX_SUCCESS ||
+        integ::digest_equal_ct(one_stripe.bytes, got_leaf.bytes)) {
+        std::fprintf(stderr, "FAIL [domain_sep]: stripe and leaf hashes collided!\n");
+        return false;
+    }
+    return true;
+}
+
+bool test_preread_auth_and_vtc_atomicity() {
+    lynx_hash_t wire_hash{};
+    if (!parse_hex32("fd9750b3f4e3fa66396c98b172d2e2298b5ace8fa3ae0f5e3b542a2e4cc0bbfc", wire_hash.bytes)) {
+        return false;
+    }
+
+    const lynx_mask_t empty_mask = {{0u, 0u, 0u, 0u}};
+    const lynx_leaf_t dummy_leaf = {1u, wire_hash};
+
+    /* 1. Pre-read auth acceptance matrix across all modes (incl. unknown mode & BOUNDED_DISTANCE). */
+    if (integ::validate_ec_auth_preread(static_cast<LynxEcMode>(99u), nullptr) != LYNX_INVALID_ARGUMENT ||
+        integ::validate_ec_auth_preread(LYNX_EC_BOUNDED_DISTANCE, nullptr) != LYNX_SUCCESS) {
+        std::fprintf(stderr, "FAIL [preread_matrix_basic]\n");
+        return false;
+    }
+    {
+        lynx_integrity_t bad_sch{};
+        bad_sch.struct_size = sizeof(bad_sch);
+        bad_sch.scheme      = 99u;
+        if (integ::validate_ec_auth_preread(LYNX_EC_BOUNDED_DISTANCE, &bad_sch) != LYNX_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL [preread_bounded_bad_scheme]\n");
+            return false;
+        }
+    }
+
+    const LynxEcMode auth_modes[2] = {LYNX_EC_AUTH_PMDS, LYNX_EC_AUTH_MK};
+    for (const LynxEcMode mode : auth_modes) {
+        if (integ::validate_ec_auth_preread(mode, nullptr) != LYNX_AUTH_REQUIRED ||
+            integ::verify_and_commit_stripe(mode, wire_hash, nullptr, true, 2u, 3u, 64u, nullptr, empty_mask, nullptr, &xor_parity_verify_cb, kEmptyCtx) != LYNX_AUTH_REQUIRED) {
+            std::fprintf(stderr, "FAIL [preread_null_auth]: mode=%u\n", mode);
+            return false;
+        }
+        lynx_integrity_t leaf_auth{};
+        leaf_auth.struct_size = sizeof(leaf_auth);
+        leaf_auth.scheme      = LYNX_LEAF_SHA256;
+        leaf_auth.leaves      = &dummy_leaf;
+        leaf_auth.leaf_count  = 1u;
+        if (integ::validate_ec_auth_preread(mode, &leaf_auth) != LYNX_AUTH_REQUIRED ||
+            integ::verify_and_commit_stripe(mode, wire_hash, &leaf_auth, true, 2u, 3u, 64u, nullptr, empty_mask, nullptr, &xor_parity_verify_cb, kEmptyCtx) != LYNX_AUTH_REQUIRED) {
+            std::fprintf(stderr, "FAIL [preread_leaf_only]: mode=%u\n", mode);
+            return false;
+        }
+        lynx_integrity_t bad_scheme{};
+        bad_scheme.struct_size = sizeof(bad_scheme);
+        bad_scheme.scheme      = 99u;
+        if (integ::validate_ec_auth_preread(mode, &bad_scheme) != LYNX_AUTH_REQUIRED) return false;
+        lynx_integrity_t bad_abi{};
+        bad_abi.struct_size = 8u;
+        bad_abi.scheme      = LYNX_STRIPE_SHA256;
+        if (integ::validate_ec_auth_preread(mode, &bad_abi) != LYNX_ABI_MISMATCH) return false;
+        lynx_integrity_t bad_leaves{};
+        bad_leaves.struct_size = sizeof(bad_leaves);
+        bad_leaves.scheme      = LYNX_STRIPE_SHA256;
+        bad_leaves.leaves      = &dummy_leaf;
+        bad_leaves.leaf_count  = 1u;
+        if (integ::validate_ec_auth_preread(mode, &bad_leaves) != LYNX_INVALID_ARGUMENT) return false;
+    }
+
+    /* 2. Mandatory VTC even on syndrome == 0 (both empty and non-empty commit masks!) + 0 mutation! */
+    const std::size_t S = 128u;
+    std::vector<uint8_t> c0(S, 0x11u), c1(S, 0x22u), c2(S, 0x33u); /* 0x11 ^ 0x22 == 0x33 */
+    std::vector<uint8_t> s0 = c0, s1 = c1, s2 = c2;
+    const lynx_ro_t staged[3] = {{s0.data(), S}, {s1.data(), S}, {s2.data(), S}};
+    const lynx_rw_t caller[3] = {{c0.data(), S}, {c1.data(), S}, {c2.data(), S}};
+
+    lynx_hash_t valid_digest{};
+    if (integ::compute_stripe_digest(wire_hash, 7u, 100u, staged, 2u, S, &valid_digest) != LYNX_SUCCESS) {
+        return false;
+    }
+    lynx_integrity_t good_auth{};
+    good_auth.struct_size     = sizeof(good_auth);
+    good_auth.scheme          = LYNX_STRIPE_SHA256;
+    good_auth.stripe_id       = 7u;
+    good_auth.generation      = 100u;
+    good_auth.expected_digest = valid_digest;
+
+    for (const LynxEcMode mode : {LYNX_EC_BOUNDED_DISTANCE, LYNX_EC_AUTH_MK, LYNX_EC_AUTH_PMDS}) {
+        if (integ::verify_and_commit_stripe(mode, wire_hash, &good_auth, true, 2u, 3u, S, staged, empty_mask, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_SUCCESS) {
+            std::fprintf(stderr, "FAIL [vtc_syn0_ok]: mode=%u\n", mode);
+            return false;
+        }
+    }
+
+    /* Stealth valid-syndrome wrong codeword with BOTH empty & non-empty commit_mask -> LYNX_INTEGRITY_FAILURE + 0 mutations! */
+    lynx_integrity_t bad_auth = good_auth;
+    bad_auth.expected_digest.bytes[31] ^= 0x80u;
+    lynx_mask_t commit_node1{};
+    commit_node1.words[0] = UINT64_C(1) << 1u;
+    for (const LynxEcMode mode : {LYNX_EC_BOUNDED_DISTANCE, LYNX_EC_AUTH_MK, LYNX_EC_AUTH_PMDS}) {
+        const std::vector<uint8_t> sc0 = c0, sc1 = c1, sc2 = c2;
+        if (integ::verify_and_commit_stripe(mode, wire_hash, &bad_auth, true, 2u, 3u, S, staged, empty_mask, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INTEGRITY_FAILURE ||
+            integ::verify_and_commit_stripe(mode, wire_hash, &bad_auth, true, 2u, 3u, S, staged, commit_node1, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INTEGRITY_FAILURE ||
+            c0 != sc0 || c1 != sc1 || c2 != sc2) {
+            std::fprintf(stderr, "FAIL [vtc_syn0_must_reject]: mode=%u\n", mode);
+            return false;
+        }
+    }
+
+    /* 3. Repair commit path (using std::copy so vector pointers in caller[]/staged[] stay 100% valid!). */
+    std::vector<uint8_t> repaired_s1(S, 0x77u);
+    std::vector<uint8_t> repaired_p2(S, static_cast<uint8_t>(0x11u ^ 0x77u));
+    std::copy(repaired_p2.begin(), repaired_p2.end(), c2.begin());
+    std::copy(repaired_p2.begin(), repaired_p2.end(), s2.begin());
+    const lynx_ro_t rep_staged[3] = {{s0.data(), S}, {repaired_s1.data(), S}, {s2.data(), S}};
+    lynx_hash_t rep_digest{};
+    if (integ::compute_stripe_digest(wire_hash, 7u, 101u, rep_staged, 2u, S, &rep_digest) != LYNX_SUCCESS) {
+        return false;
+    }
+    lynx_integrity_t rep_auth{};
+    rep_auth.struct_size     = sizeof(rep_auth);
+    rep_auth.scheme          = LYNX_STRIPE_SHA256;
+    rep_auth.stripe_id       = 7u;
+    rep_auth.generation      = 101u;
+    rep_auth.expected_digest = rep_digest;
+
+    /* 3a. Valid parity + bad digest with non-empty commit_mask isolates digest check cleanly! */
+    const ParityCfg dist_cfg = {LYNX_UNSUPPORTED};
+    const lynx_ro_t dist_ctx = {&dist_cfg, sizeof(dist_cfg)};
+    const std::vector<uint8_t> snap_c0 = c0, snap_c1 = c1, snap_c2 = c2;
+    {
+        lynx_integrity_t bad_rep_auth = rep_auth;
+        bad_rep_auth.expected_digest.bytes[0] ^= 0x01u;
+        g_parity_cb_calls = 0u;
+        if (integ::verify_and_commit_stripe(LYNX_EC_AUTH_PMDS, wire_hash, &bad_rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_INTEGRITY_FAILURE ||
+            g_parity_cb_calls != 1u ||
+            c0 != snap_c0 || c1 != snap_c1 || c2 != snap_c2) {
+            std::fprintf(stderr, "FAIL [vtc_valid_parity_bad_digest]\n");
+            return false;
+        }
+    }
+
+    /* 3b. Flip 1 bit in staged node 1 -> distinct parity-callback error fires BEFORE digest! */
+    repaired_s1[63] ^= 0x01u;
+    g_parity_cb_calls = 0u;
+    if (integ::verify_and_commit_stripe(LYNX_EC_AUTH_PMDS, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_UNSUPPORTED ||
+        g_parity_cb_calls != 1u ||
+        c0 != snap_c0 || c1 != snap_c1 || c2 != snap_c2) {
+        std::fprintf(stderr, "FAIL [vtc_parity_stage_order]\n");
+        return false;
+    }
+
+    /* 3c. Unchanged survivor mismatch: LYNX_INTEGRITY_FAILURE in AUTH_PMDS/MK, LYNX_UNCORRECTABLE in BOUNDED_DISTANCE! */
+    repaired_s1[63] ^= 0x01u;
+    s0[0] ^= 0xFFu;
+    g_parity_cb_calls = 0u;
+    if (integ::verify_and_commit_stripe(LYNX_EC_AUTH_PMDS, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_INTEGRITY_FAILURE ||
+        integ::verify_and_commit_stripe(LYNX_EC_AUTH_MK, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_INTEGRITY_FAILURE ||
+        integ::verify_and_commit_stripe(LYNX_EC_BOUNDED_DISTANCE, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_UNCORRECTABLE ||
+        g_parity_cb_calls != 0u ||
+        c0 != snap_c0 || c1 != snap_c1 || c2 != snap_c2) {
+        std::fprintf(stderr, "FAIL [vtc_unchanged_survivor_reject]\n");
+        return false;
+    }
+
+    /* 3d. Restore s0 -> VTC passes and commits ONLY node 1! */
+    s0[0] ^= 0xFFu;
+    if (integ::verify_and_commit_stripe(LYNX_EC_AUTH_PMDS, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_SUCCESS ||
+        c0 != snap_c0 || c1 != repaired_s1 || c2 != snap_c2) {
+        std::fprintf(stderr, "FAIL [vtc_commit_ok]\n");
+        return false;
+    }
+
+    /* 3e. Erased shard reconstructed to all-zero (syndrome_is_zero == true, commit_mask non-empty). */
+    std::vector<uint8_t> zero_s1(S, 0x00u);
+    std::vector<uint8_t> zero_p2 = s0;
+    std::copy(zero_p2.begin(), zero_p2.end(), c2.begin());
+    const lynx_ro_t z_staged[3] = {{s0.data(), S}, {zero_s1.data(), S}, {zero_p2.data(), S}};
+    lynx_hash_t z_digest{};
+    if (integ::compute_stripe_digest(wire_hash, 7u, 102u, z_staged, 2u, S, &z_digest) != LYNX_SUCCESS) {
+        return false;
+    }
+    lynx_integrity_t z_auth = rep_auth;
+    z_auth.generation      = 102u;
+    z_auth.expected_digest = z_digest;
+    std::fill(c1.begin(), c1.end(), 0xEEu);
+    if (integ::verify_and_commit_stripe(LYNX_EC_AUTH_PMDS, wire_hash, &z_auth, true, 2u, 3u, S, z_staged, commit_node1, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_SUCCESS ||
+        c1 != zero_s1) {
+        std::fprintf(stderr, "FAIL [vtc_syn0_erased_commit]\n");
+        return false;
+    }
+
+    /* 4. Multi-leaf partial-repair VTC atomicity & canonical (node, offset) ordering! */
+    const lynx_range_t ranges[2] = {
+        {0u, LYNX_STORED, 0u,    64u},
+        {0u, LYNX_STORED, 4096u, 64u},
+    };
+    std::vector<uint8_t> lp0(64u, 0xA1u), lp1(64u, 0xB2u);
+    std::vector<uint8_t> out0(64u, 0xCCu), out1(64u, 0xDDu);
+    const lynx_ro_t st_leaves[2]  = {{lp0.data(), 64u}, {lp1.data(), 64u}};
+    const lynx_rw_t dst_leaves[2] = {{out0.data(), 64u}, {out1.data(), 64u}};
+
+    lynx_leaf_t leaves[2]{};
+    leaves[0].generation = 5u;
+    leaves[1].generation = 6u;
+    if (integ::compute_leaf_digest(wire_hash, 99u, 5u, ranges[0], lp0.data(), 64u, &leaves[0].digest) != LYNX_SUCCESS ||
+        integ::compute_leaf_digest(wire_hash, 99u, 6u, ranges[1], lp1.data(), 64u, &leaves[1].digest) != LYNX_SUCCESS) {
+        return false;
+    }
+
+    lynx_integrity_t leaf_auth{};
+    leaf_auth.struct_size = sizeof(leaf_auth);
+    leaf_auth.scheme      = LYNX_LEAF_SHA256;
+    leaf_auth.stripe_id   = 99u;
+    leaf_auth.generation  = 6u;
+    leaf_auth.leaves      = leaves;
+    leaf_auth.leaf_count  = 2u;
+
+    lp1[0] ^= 0x01u;
+    if (integ::verify_and_commit_leaves(wire_hash, &leaf_auth, ranges, st_leaves, dst_leaves, 2u) != LYNX_INTEGRITY_FAILURE ||
+        out0 != std::vector<uint8_t>(64u, 0xCCu) ||
+        out1 != std::vector<uint8_t>(64u, 0xDDu)) {
+        std::fprintf(stderr, "FAIL [leaf_vtc_atomic_abort]\n");
+        return false;
+    }
+    lp1[0] ^= 0x01u;
+
+    const lynx_range_t bad_order[2] = {ranges[1], ranges[0]};
+    if (integ::verify_and_commit_leaves(wire_hash, &leaf_auth, bad_order, st_leaves, dst_leaves, 2u) != LYNX_BAD_SLICE ||
+        out0 != std::vector<uint8_t>(64u, 0xCCu)) {
+        std::fprintf(stderr, "FAIL [leaf_canonical_order]\n");
+        return false;
+    }
+
+    leaf_auth.generation = 5u;
+    if (integ::verify_and_commit_leaves(wire_hash, &leaf_auth, ranges, st_leaves, dst_leaves, 2u) != LYNX_INTEGRITY_FAILURE) {
+        std::fprintf(stderr, "FAIL [leaf_future_gen]\n");
+        return false;
+    }
+    leaf_auth.generation = 6u;
+
+    if (integ::verify_and_commit_leaves(wire_hash, &leaf_auth, ranges, st_leaves, dst_leaves, 2u) != LYNX_SUCCESS ||
+        out0 != lp0 || out1 != lp1) {
+        std::fprintf(stderr, "FAIL [leaf_vtc_commit_ok]\n");
+        return false;
+    }
+
+    return true;
+}
+
+bool test_r2_and_r3_a3_regressions() {
+    lynx_hash_t wire_hash{};
+    if (!parse_hex32("fd9750b3f4e3fa66396c98b172d2e2298b5ace8fa3ae0f5e3b542a2e4cc0bbfc", wire_hash.bytes)) {
+        return false;
+    }
+    const std::size_t S = 64u;
+    std::vector<uint8_t> A(S, 0x12u), B(S, 0x34u), P(S, static_cast<uint8_t>(0x12u ^ 0x34u));
+    std::vector<uint8_t> P_caller_copy = P; /* Distinct copy to isolate survivor-overlap check! */
+    std::vector<uint8_t> out0(S, 0xAAu), out1(S, 0xBBu), out2(S, 0xCCu);
+    const lynx_ro_t staged[3] = {{A.data(), S}, {B.data(), S}, {P.data(), S}};
+
+    lynx_hash_t digest{};
+    if (integ::compute_stripe_digest(wire_hash, 10u, 1u, staged, 2u, S, &digest) != LYNX_SUCCESS) {
+        return false;
+    }
+    lynx_integrity_t auth{};
+    auth.struct_size     = sizeof(auth);
+    auth.scheme          = LYNX_STRIPE_SHA256;
+    auth.stripe_id       = 10u;
+    auth.generation      = 1u;
+    auth.expected_digest = digest;
+
+    /* 1. [P0-1 + A3-P1-1 + A3-P2-7] Cross-buffer, isolated survivor, metadata & parity_ctx overlaps! */
+    {
+        lynx_mask_t mask_01{};
+        mask_01.words[0] = 0x3u;
+        lynx_mask_t mask_0{};
+        mask_0.words[0] = 0x1u;
+
+        /* 1a. caller[0] == staged[1] */
+        const std::vector<uint8_t> snap_B = B, snap_out1 = out1, snap_P = P;
+        const lynx_rw_t ov_staged_b[3] = {{B.data(), S}, {out1.data(), S}, {P_caller_copy.data(), S}};
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                staged, mask_01, ov_staged_b, &xor_parity_verify_cb, kEmptyCtx) != LYNX_OVERLAP ||
+            B != snap_B || out1 != snap_out1) {
+            std::fprintf(stderr, "FAIL [p0_1_stripe_dst_overlaps_next_src]\n");
+            return false;
+        }
+
+        /* 1b. caller[0] == caller[1] */
+        const std::vector<uint8_t> snap_out0 = out0;
+        const lynx_rw_t ov_dst_dst[3] = {{out0.data(), S}, {out0.data(), S}, {P_caller_copy.data(), S}};
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                staged, mask_01, ov_dst_dst, &xor_parity_verify_cb, kEmptyCtx) != LYNX_OVERLAP ||
+            out0 != snap_out0) {
+            std::fprintf(stderr, "FAIL [p0_1_stripe_dst_overlaps_dst]\n");
+            return false;
+        }
+
+        /* 1c. Isolated survivor overlap: caller[0] == caller[2] (P_caller_copy != staged[2] P)! */
+        const std::vector<uint8_t> snap_Pc = P_caller_copy;
+        const lynx_rw_t ov_surv[3] = {{P_caller_copy.data(), S}, {B.data(), S}, {P_caller_copy.data(), S}};
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                staged, mask_0, ov_surv, &xor_parity_verify_cb, kEmptyCtx) != LYNX_OVERLAP ||
+            P_caller_copy != snap_Pc) {
+            std::fprintf(stderr, "FAIL [p0_1_stripe_dst_overlaps_isolated_survivor]\n");
+            return false;
+        }
+
+        /* 1d. Partial self-overlap */
+        std::vector<uint8_t> big(S + 16u, 0x12u);
+        const std::vector<uint8_t> snap_big = big;
+        const lynx_ro_t st_part[3] = {{big.data(), S}, {B.data(), S}, {P.data(), S}};
+        const lynx_rw_t cl_part[3] = {{big.data() + 8u, S}, {B.data(), S}, {P_caller_copy.data(), S}};
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                st_part, mask_0, cl_part, &xor_parity_verify_cb, kEmptyCtx) != LYNX_OVERLAP ||
+            big != snap_big) {
+            std::fprintf(stderr, "FAIL [p0_1_stripe_partial_self_overlap]\n");
+            return false;
+        }
+
+        /* 1e. Live metadata overlaps: caller_shards, staged_shards, &auth, &wire_hash, &commit_mask */
+        {
+            struct MetaWrap {
+                lynx_rw_t        cl[3];
+                lynx_ro_t        st[3];
+                lynx_integrity_t a;
+                lynx_hash_t      wh;
+                lynx_mask_t      cm;
+                uint8_t          pad[S];
+            } mw{};
+            mw.st[0] = staged[0]; mw.st[1] = staged[1]; mw.st[2] = staged[2];
+            mw.a     = auth;
+            mw.wh    = wire_hash;
+            mw.cm    = mask_0;
+            void* meta_targets[5] = {&mw.cl[0], &mw.st[0], &mw.a, &mw.wh, &mw.cm};
+            for (void* tgt : meta_targets) {
+                mw.cl[0] = {tgt, S};
+                mw.cl[1] = {B.data(), S};
+                mw.cl[2] = {P_caller_copy.data(), S};
+                if (integ::verify_and_commit_stripe(
+                        LYNX_EC_AUTH_PMDS, mw.wh, &mw.a, false, 2u, 3u, S,
+                        mw.st, mw.cm, mw.cl, &xor_parity_verify_cb, kEmptyCtx) != LYNX_OVERLAP) {
+                    std::fprintf(stderr, "FAIL [p0_1_stripe_all_metadata_overlaps]\n");
+                    return false;
+                }
+            }
+        }
+
+        /* 1f. [A3-P1-1] parity_ctx overlapping committed destination OR survivor OR partial OR null+len! */
+        {
+            const lynx_rw_t cl_ok[3] = {{out0.data(), S}, {B.data(), S}, {P_caller_copy.data(), S}};
+            const lynx_ro_t ctx_on_dst  = {out0.data(), 1u};
+            const lynx_ro_t ctx_on_part = {out0.data() + 16u, 8u};
+            const lynx_ro_t ctx_on_surv = {P_caller_copy.data(), 1u};
+            const lynx_ro_t ctx_bad_nul = {nullptr, 16u};
+            g_parity_cb_calls = 0u;
+            if (integ::verify_and_commit_stripe(
+                    LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                    staged, mask_0, cl_ok, &xor_parity_verify_cb, ctx_on_dst) != LYNX_OVERLAP ||
+                integ::verify_and_commit_stripe(
+                    LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                    staged, mask_0, cl_ok, &xor_parity_verify_cb, ctx_on_part) != LYNX_OVERLAP ||
+                integ::verify_and_commit_stripe(
+                    LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                    staged, mask_0, cl_ok, &xor_parity_verify_cb, ctx_on_surv) != LYNX_OVERLAP ||
+                integ::verify_and_commit_stripe(
+                    LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                    staged, mask_0, cl_ok, &xor_parity_verify_cb, ctx_bad_nul) != LYNX_INVALID_ARGUMENT ||
+                g_parity_cb_calls != 0u ||
+                out0 != snap_out0 || P_caller_copy != snap_Pc) {
+                std::fprintf(stderr, "FAIL [a3_p1_1_parity_ctx_overlap]\n");
+                return false;
+            }
+        }
+
+        /* 1g. Permitted exact same-index alias + valid disjoint parity_ctx -> LYNX_SUCCESS! */
+        const ParityCfg valid_cfg = {LYNX_INTEGRITY_FAILURE};
+        const lynx_ro_t valid_ctx = {&valid_cfg, sizeof(valid_cfg)};
+        const lynx_rw_t cl_alias_ok[3] = {{A.data(), S}, {out1.data(), S}, {P_caller_copy.data(), S}};
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                staged, mask_01, cl_alias_ok, &xor_parity_verify_cb, valid_ctx) != LYNX_SUCCESS ||
+            out1 != B || P != snap_P) {
+            std::fprintf(stderr, "FAIL [p0_1_stripe_exact_self_alias_ok]\n");
+            return false;
+        }
+    }
+
+    /* 2. [P0-1 + A3-P2-7] Cross-leaf, partial self-overlap & ALL 6 leaf metadata overlaps! */
+    {
+        const lynx_range_t rng[2] = {
+            {0u, LYNX_STORED, 0u,    S},
+            {0u, LYNX_STORED, 4096u, S},
+        };
+        std::vector<uint8_t> lp0(S + 16u, 0x51u), lp1(S, 0x62u);
+        std::vector<uint8_t> d0(S, 0xEEu), d1(S, 0xFFu);
+        const lynx_ro_t st_l[2] = {{lp0.data(), S}, {lp1.data(), S}};
+
+        lynx_leaf_t leaves[2]{};
+        leaves[0].generation = 1u;
+        leaves[1].generation = 1u;
+        if (integ::compute_leaf_digest(wire_hash, 55u, 1u, rng[0], lp0.data(), S, &leaves[0].digest) != LYNX_SUCCESS ||
+            integ::compute_leaf_digest(wire_hash, 55u, 1u, rng[1], lp1.data(), S, &leaves[1].digest) != LYNX_SUCCESS) {
+            return false;
+        }
+        lynx_integrity_t lauth{};
+        lauth.struct_size = sizeof(lauth);
+        lauth.scheme      = LYNX_LEAF_SHA256;
+        lauth.stripe_id   = 55u;
+        lauth.generation  = 1u;
+        lauth.leaves      = leaves;
+        lauth.leaf_count  = 2u;
+
+        const std::vector<uint8_t> snap_lp0 = lp0, snap_lp1 = lp1, snap_d0 = d0, snap_d1 = d1;
+        const lynx_rw_t ov_cross[2] = {{lp1.data(), S}, {d1.data(), S}};
+        const lynx_rw_t ov_dd[2]    = {{d0.data(), S}, {d0.data(), S}};
+        const lynx_rw_t ov_self[2]  = {{lp0.data() + 1u, S}, {d1.data(), S}};
+        if (integ::verify_and_commit_leaves(wire_hash, &lauth, rng, st_l, ov_cross, 2u) != LYNX_OVERLAP ||
+            integ::verify_and_commit_leaves(wire_hash, &lauth, rng, st_l, ov_dd, 2u) != LYNX_OVERLAP ||
+            integ::verify_and_commit_leaves(wire_hash, &lauth, rng, st_l, ov_self, 2u) != LYNX_OVERLAP ||
+            lp0 != snap_lp0 || lp1 != snap_lp1 || d0 != snap_d0 || d1 != snap_d1) {
+            std::fprintf(stderr, "FAIL [p0_1_leaf_overlaps]\n");
+            return false;
+        }
+
+        /* All 6 leaf metadata spans overlapped individually */
+        struct LeafMetaWrap {
+            lynx_hash_t      wh;
+            lynx_integrity_t a;
+            lynx_leaf_t      lv[2];
+            lynx_range_t     rg[2];
+            lynx_ro_t        st[2];
+            lynx_rw_t        ds[2];
+            uint8_t          pad[S];
+        } lmw{};
+        lmw.wh = wire_hash; lmw.lv[0] = leaves[0]; lmw.lv[1] = leaves[1];
+        lmw.a = lauth; lmw.a.leaves = lmw.lv;
+        lmw.rg[0] = rng[0]; lmw.rg[1] = rng[1];
+        lmw.st[0] = st_l[0]; lmw.st[1] = st_l[1];
+        void* lmeta[6] = {&lmw.wh, &lmw.a, &lmw.lv[0], &lmw.rg[0], &lmw.st[0], &lmw.ds[0]};
+        for (void* tgt : lmeta) {
+            lmw.ds[0] = {tgt, S};
+            lmw.ds[1] = {d1.data(), S};
+            if (integ::verify_and_commit_leaves(lmw.wh, &lmw.a, lmw.rg, lmw.st, lmw.ds, 2u) != LYNX_OVERLAP) {
+                std::fprintf(stderr, "FAIL [p0_1_leaf_all_6_metadata_overlaps]\n");
+                return false;
+            }
+        }
+
+        const lynx_rw_t alias_ok[2] = {{lp0.data(), S}, {d1.data(), S}};
+        if (integ::verify_and_commit_leaves(wire_hash, &lauth, rng, st_l, alias_ok, 2u) != LYNX_SUCCESS ||
+            d1 != lp1) {
+            std::fprintf(stderr, "FAIL [p0_1_leaf_exact_self_alias_ok]\n");
+            return false;
+        }
+    }
+
+    /* 3. [P1-8] Parity-only corruption with VALID data digest MUST be rejected before commit! */
+    {
+        std::vector<uint8_t> bad_P = P;
+        bad_P[7] ^= 0x01u;
+        const lynx_ro_t bad_par_staged[3] = {{A.data(), S}, {B.data(), S}, {bad_P.data(), S}};
+        const lynx_rw_t cl[3] = {{A.data(), S}, {B.data(), S}, {out2.data(), S}};
+        lynx_mask_t commit_p{};
+        commit_p.words[0] = UINT64_C(1) << 2u;
+        const std::vector<uint8_t> snap_out2 = out2;
+
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                staged, commit_p, cl, nullptr, kEmptyCtx) != LYNX_INVALID_ARGUMENT ||
+            out2 != snap_out2) {
+            std::fprintf(stderr, "FAIL [p1_8_missing_parity_cb]\n");
+            return false;
+        }
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                bad_par_staged, commit_p, cl, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INTEGRITY_FAILURE ||
+            out2 != snap_out2) {
+            std::fprintf(stderr, "FAIL [p1_8_corrupt_parity_reject]\n");
+            return false;
+        }
+        if (integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, false, 2u, 3u, S,
+                staged, commit_p, cl, &xor_parity_verify_cb, kEmptyCtx) != LYNX_SUCCESS ||
+            out2 != P) {
+            std::fprintf(stderr, "FAIL [p1_8_valid_parity_commit]\n");
+            return false;
+        }
+    }
+
+    /* 4. [A3-P2-1, P2-2, P2-3, P2-4] SHA-256 overflow, invalid oneshot, preflight order & null-before-size! */
+    {
+        /* 4a. Already-invalid ctx.total_bytes = UINT64_MAX must fail and latch overflow! */
+        integ::Sha256Ctx ctx{};
+        integ::sha256_init(&ctx);
+        ctx.total_bytes = UINT64_MAX;
+        ctx.block_len   = 63u;
+        ctx.overflow    = false;
+        const uint8_t one = 1u;
+        uint8_t dummy_out[LYNX_HASH_BYTES];
+        std::memset(dummy_out, 0x5Au, sizeof(dummy_out));
+        if (integ::sha256_update_checked(&ctx, &one, 1u) ||
+            !ctx.overflow ||
+            integ::sha256_final_checked(&ctx, dummy_out)) {
+            std::fprintf(stderr, "FAIL [a3_p2_1_already_invalid_total_bytes]\n");
+            return false;
+        }
+
+        /* 4b. sha256_oneshot(nullptr, 1, out) MUST return false and leave out untouched! */
+        uint8_t sentinel_out[LYNX_HASH_BYTES];
+        std::memset(sentinel_out, 0x5Au, sizeof(sentinel_out));
+        if (integ::sha256_oneshot(nullptr, 1u, dummy_out) ||
+            std::memcmp(dummy_out, sentinel_out, sizeof(dummy_out)) != 0) {
+            std::fprintf(stderr, "FAIL [a3_p2_2_oneshot_invalid_null]\n");
+            return false;
+        }
+
+        /* 4c. Exact header-aware stripe overflow preflight runs BEFORE parity_verify callback! */
+        if (sizeof(std::size_t) >= 8u) {
+            const std::size_t over_by_1 = static_cast<std::size_t>(((integ::kSha256MaxBytes - 63u) / 2u) + 1u);
+            const lynx_ro_t fake_st[3] = {{A.data(), over_by_1}, {B.data(), over_by_1}, {P.data(), over_by_1}};
+            const lynx_rw_t fake_cl[3] = {{A.data(), over_by_1}, {B.data(), over_by_1}, {P.data(), over_by_1}};
+            lynx_hash_t h_out{};
+            const lynx_mask_t empty_m = {{0u, 0u, 0u, 0u}};
+            g_parity_cb_calls = 0u;
+            if (integ::compute_stripe_digest(wire_hash, 1u, 1u, fake_st, 2u, over_by_1, &h_out) != LYNX_OVERFLOW ||
+                integ::verify_and_commit_stripe(
+                    LYNX_EC_AUTH_PMDS, wire_hash, &auth, true, 2u, 3u, over_by_1,
+                    fake_st, empty_m, fake_cl, &xor_parity_verify_cb, kEmptyCtx) != LYNX_OVERFLOW ||
+                g_parity_cb_calls != 0u) {
+                std::fprintf(stderr, "FAIL [a3_p2_3_stripe_overflow_before_parity]\n");
+                return false;
+            }
+            const lynx_range_t huge_rng = {0u, LYNX_STORED, 0u, integ::kSha256MaxBytes};
+            if (integ::compute_leaf_digest(wire_hash, 1u, 1u, huge_rng, A.data(), static_cast<std::size_t>(integ::kSha256MaxBytes), &h_out) != LYNX_OVERFLOW) {
+                std::fprintf(stderr, "FAIL [p2_9_leaf_len_overflow]\n");
+                return false;
+            }
+        }
+
+        /* 4d. [A3-P2-4] Positive-length null buffer returns LYNX_INVALID_ARGUMENT BEFORE LYNX_INVALID_SIZE! */
+        const lynx_range_t rng64 = {0u, LYNX_STORED, 0u, S};
+        lynx_hash_t h_out{};
+        if (integ::compute_leaf_digest(wire_hash, 1u, 1u, rng64, nullptr, S + 1u, &h_out) != LYNX_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL [a3_p2_4_leaf_null_before_size]\n");
+            return false;
+        }
+        const lynx_ro_t bad_null_st[3] = {{nullptr, S + 1u}, {B.data(), S}, {P.data(), S}};
+        const lynx_rw_t cl_ok3[3]      = {{A.data(), S}, {B.data(), S}, {P.data(), S}};
+        const lynx_mask_t empty_m      = {{0u, 0u, 0u, 0u}};
+        if (integ::compute_stripe_digest(wire_hash, 1u, 1u, bad_null_st, 2u, S, &h_out) != LYNX_INVALID_ARGUMENT ||
+            integ::verify_and_commit_stripe(
+                LYNX_EC_AUTH_PMDS, wire_hash, &auth, true, 2u, 3u, S,
+                bad_null_st, empty_m, cl_ok3, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL [a3_p2_4_stripe_null_before_size]\n");
+            return false;
+        }
+    }
+
+    /* 5. [P2-10, P2-11, P2-12, A3-P2-8] Preread, mask boundaries, unified leaf validator & result codes! */
+    {
+        /* 5a. BOUNDED_DISTANCE rejects LYNX_LEAF_SHA256 at preread */
+        const lynx_leaf_t dummy_leaf = {1u, wire_hash};
+        lynx_integrity_t leaf_auth{};
+        leaf_auth.struct_size = sizeof(leaf_auth);
+        leaf_auth.scheme      = LYNX_LEAF_SHA256;
+        leaf_auth.leaves      = &dummy_leaf;
+        leaf_auth.leaf_count  = 1u;
+        const lynx_mask_t empty_mask = {{0u, 0u, 0u, 0u}};
+        if (integ::validate_ec_auth_preread(LYNX_EC_BOUNDED_DISTANCE, &leaf_auth) != LYNX_INVALID_ARGUMENT ||
+            integ::verify_and_commit_stripe(
+                LYNX_EC_BOUNDED_DISTANCE, wire_hash, &leaf_auth, true, 2u, 3u, S,
+                nullptr, empty_mask, nullptr, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "FAIL [p2_10_bounded_reject_leaf_preread]\n");
+            return false;
+        }
+
+        /* 5b. Mask boundaries n=64, 128, 192, 256 (bit n-1 accepted; n<256 bit n rejected) + k=n=1 zero-byte null spans! */
+        {
+            const lynx_ro_t z_st[1] = {{nullptr, 0u}};
+            const lynx_rw_t z_cl[1] = {{nullptr, 0u}};
+            if (integ::verify_and_commit_stripe(
+                    LYNX_EC_BOUNDED_DISTANCE, wire_hash, nullptr, true, 1u, 1u, 0u,
+                    z_st, empty_mask, z_cl, nullptr, kEmptyCtx) != LYNX_SUCCESS) {
+                std::fprintf(stderr, "FAIL [a3_p2_8_k1_n1_zero_bytes]\n");
+                return false;
+            }
+            std::vector<lynx_ro_t> st256(256u, {nullptr, 0u});
+            std::vector<lynx_rw_t> cl256(256u, {nullptr, 0u});
+            for (const std::size_t nb : {std::size_t(64u), std::size_t(128u), std::size_t(192u), std::size_t(256u)}) {
+                lynx_mask_t m_ok{};
+                m_ok.words[(nb - 1u) >> 6u] = UINT64_C(1) << ((nb - 1u) & 63u);
+                if (integ::verify_and_commit_stripe(
+                        LYNX_EC_BOUNDED_DISTANCE, wire_hash, nullptr, true, nb, nb, 0u,
+                        st256.data(), m_ok, cl256.data(), nullptr, kEmptyCtx) != LYNX_SUCCESS) {
+                    std::fprintf(stderr, "FAIL [a3_p2_8_mask_boundary_ok]: n=%zu\n", nb);
+                    return false;
+                }
+                if (nb < 256u) {
+                    lynx_mask_t m_bad{};
+                    m_bad.words[nb >> 6u] = UINT64_C(1) << (nb & 63u);
+                    if (integ::verify_and_commit_stripe(
+                            LYNX_EC_BOUNDED_DISTANCE, wire_hash, nullptr, true, nb, nb, 0u,
+                            st256.data(), m_bad, cl256.data(), nullptr, kEmptyCtx) != LYNX_INVALID_ARGUMENT) {
+                        std::fprintf(stderr, "FAIL [a3_p2_8_mask_boundary_reject]: n=%zu\n", nb);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        /* 5c. LYNX_INVALID_SIZE on stripe & leaf outputs, plus range off+len boundaries & adjacent/overlapping ranges! */
+        {
+            const lynx_ro_t short_st[3] = {{A.data(), S - 1u}, {B.data(), S}, {P.data(), S}};
+            const lynx_rw_t cl3[3]      = {{A.data(), S}, {B.data(), S}, {P.data(), S}};
+            if (integ::verify_and_commit_stripe(
+                    LYNX_EC_AUTH_PMDS, wire_hash, &auth, true, 2u, 3u, S,
+                    short_st, empty_mask, cl3, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INVALID_SIZE) {
+                std::fprintf(stderr, "FAIL [a3_p2_8_stripe_invalid_size]\n");
+                return false;
+            }
+            lynx_hash_t h{};
+            const lynx_range_t ovf_rng  = {0u, LYNX_STORED, UINT64_MAX - 63u, 64u};
+            const lynx_range_t max_rng  = {0u, LYNX_STORED, UINT64_MAX - 64u, 64u};
+            const lynx_range_t bad_node = {256u, LYNX_STORED, 0u, 64u};
+            const lynx_range_t non_st   = {0u, LYNX_NEW_DATA, 0u, S};
+            const lynx_range_t zero_l   = {0u, LYNX_STORED, 0u, 0u};
+            if (integ::compute_leaf_digest(wire_hash, 1u, 0u, ovf_rng, A.data(), S, &h) != LYNX_OVERFLOW ||
+                integ::compute_leaf_digest(wire_hash, 1u, 0u, max_rng, A.data(), S, &h) != LYNX_SUCCESS ||
+                integ::compute_leaf_digest(wire_hash, 1u, 0u, bad_node, A.data(), S, &h) != LYNX_INVALID_ARGUMENT ||
+                integ::compute_leaf_digest(wire_hash, 1u, 0u, non_st, A.data(), S, &h) != LYNX_INVALID_ARGUMENT ||
+                integ::compute_leaf_digest(wire_hash, 1u, 0u, zero_l, A.data(), 0u, &h) != LYNX_BAD_SLICE) {
+                std::fprintf(stderr, "FAIL [a3_p2_8_leaf_range_bounds]\n");
+                return false;
+            }
+
+            /* Adjacent [0,64),[64,128) accepted; overlapping [0,64),[63,127) -> LYNX_BAD_SLICE; short output -> LYNX_INVALID_SIZE */
+            const lynx_range_t adj[2] = {{0u, LYNX_STORED, 0u, S}, {0u, LYNX_STORED, S, S}};
+            const lynx_range_t ovl[2] = {{0u, LYNX_STORED, 0u, S}, {0u, LYNX_STORED, S - 1u, S}};
+            lynx_leaf_t adj_lv[2]{};
+            adj_lv[0].generation = 0u; adj_lv[1].generation = 0u;
+            if (integ::compute_leaf_digest(wire_hash, 1u, 0u, adj[0], A.data(), S, &adj_lv[0].digest) != LYNX_SUCCESS ||
+                integ::compute_leaf_digest(wire_hash, 1u, 0u, adj[1], B.data(), S, &adj_lv[1].digest) != LYNX_SUCCESS) {
+                return false;
+            }
+            lynx_integrity_t g0_auth{};
+            g0_auth.struct_size = sizeof(g0_auth);
+            g0_auth.scheme      = LYNX_LEAF_SHA256;
+            g0_auth.stripe_id   = 1u;
+            g0_auth.generation  = 0u;
+            g0_auth.leaves      = adj_lv;
+            g0_auth.leaf_count  = 2u;
+            const lynx_ro_t pl2[2]    = {{A.data(), S}, {B.data(), S}};
+            const lynx_rw_t short_o[2] = {{out0.data(), S - 1u}, {out1.data(), S}};
+            const lynx_rw_t good_o[2]  = {{out0.data(), S}, {out1.data(), S}};
+            if (integ::verify_leaf_digests(wire_hash, &g0_auth, ovl, pl2, 2u) != LYNX_BAD_SLICE ||
+                integ::verify_and_commit_leaves(wire_hash, &g0_auth, adj, pl2, short_o, 2u) != LYNX_INVALID_SIZE ||
+                integ::verify_and_commit_leaves(wire_hash, &g0_auth, adj, pl2, good_o, 2u) != LYNX_SUCCESS) {
+                std::fprintf(stderr, "FAIL [a3_p2_8_leaf_adj_ovl_size]\n");
+                return false;
+            }
+            /* auth->generation == 0 with leaf.generation == 1 MUST fail LYNX_INTEGRITY_FAILURE! */
+            adj_lv[0].generation = 1u;
+            if (integ::verify_leaf_digests(wire_hash, &g0_auth, adj, pl2, 2u) != LYNX_INTEGRITY_FAILURE) {
+                std::fprintf(stderr, "FAIL [p2_12_gen0_future_leaf_reject]\n");
+                return false;
+            }
+            /* Leaf metadata count overflow -> LYNX_OVERFLOW */
+            if (sizeof(std::size_t) >= 8u) {
+                const std::size_t huge_cnt = (SIZE_MAX / sizeof(lynx_leaf_t)) + 1u;
+                g0_auth.leaf_count = huge_cnt;
+                if (integ::verify_leaf_digests(wire_hash, &g0_auth, adj, pl2, huge_cnt) != LYNX_OVERFLOW) {
+                    std::fprintf(stderr, "FAIL [a3_p2_8_leaf_count_overflow]\n");
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+int main() {
+    if (!test_nist_sha256_kats()) return 1;
+    if (!test_golden_leaf_and_stripe_domains()) return 2;
+    if (!test_preread_auth_and_vtc_atomicity()) return 3;
+    if (!test_r2_and_r3_a3_regressions()) return 4;
+
+    std::printf(
+        "test_a3_integrity (C++20): PASS (NIST FIPS 180-4 SHA-256 KATs incl. 1M/1MiB & 2^61 limit, "
+        "golden Zero-4K 0da369bc... & stripe 792c0079..., pre-read auth, explicitly sized read-only "
+        "parity_ctx, cross-buffer/metadata overlap & zero-mutation VTC atomicity verified)\n");
+    return 0;
+}

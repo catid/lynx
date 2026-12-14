@@ -1,0 +1,378 @@
+{
+  "schema_version": "1.0.0",
+  "lock_purpose": "Pinned upstream competitor revisions, build fairness contracts, and algebraic baseline parameters for the Lynx distributed-storage erasure coding benchmark suite.",
+  "master_seed": 987,
+  "default_sector_bytes": 4096,
+  "mandatory_shard_tiers_bytes": [
+    262144,
+    1048576,
+    4194304,
+    16777216
+  ],
+  "supplemental_shard_tiers_bytes": [
+    65536,
+    524288,
+    13824000
+  ],
+  "mandatory_geometries": [
+    {"id": "G1", "geometry": "8+2", "k": 8, "r_global": 2, "l_local": 0, "n": 10},
+    {"id": "G2", "geometry": "6+3", "k": 6, "r_global": 3, "l_local": 0, "n": 9},
+    {"id": "G3", "geometry": "10+4", "k": 10, "r_global": 4, "l_local": 0, "n": 14},
+    {"id": "G4", "geometry": "12+4", "k": 12, "r_global": 4, "l_local": 0, "n": 16},
+    {"id": "G5", "geometry": "16+4", "k": 16, "r_global": 4, "l_local": 0, "n": 20},
+    {"id": "G6", "geometry": "20+4", "k": 20, "r_global": 4, "l_local": 0, "n": 24},
+    {"id": "G7", "geometry": "(12,2,2)", "k": 12, "r_global": 2, "l_local": 2, "n": 16},
+    {"id": "G8", "geometry": "(16,2,4)", "k": 16, "r_global": 4, "l_local": 2, "n": 22},
+    {"id": "G9", "geometry": "(32,4,4)", "k": 32, "r_global": 4, "l_local": 4, "n": 40},
+    {"id": "G10", "geometry": "64+16", "k": 64, "r_global": 16, "l_local": 0, "n": 80},
+    {"id": "G7B", "geometry": "(12,3,2)", "k": 12, "r_global": 2, "l_local": 3, "n": 17},
+    {"id": "G8B", "geometry": "(16,4,2)", "k": 16, "r_global": 2, "l_local": 4, "n": 22}
+  ],
+  "competitors": [
+    {
+      "id": "isal_rs",
+      "name": "Intel ISA-L Reed-Solomon (Cauchy GF(2^8))",
+      "repo": "https://github.com/intel/isa-l.git",
+      "ref": "v2.32.1",
+      "commit": "7c3479e0a9dac17f448603ec1ad64c7c625f530c",
+      "license": "BSD-3-Clause",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_isal.cpp",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": ["isal_cauchy_gf256"],
+      "matrix_policy": "gf_gen_cauchy1_matrix_only",
+      "fairness_notes": [
+        "Strictly use gf_gen_cauchy1_matrix rather than gf_gen_rs_matrix; gf_gen_rs_matrix is singular on 64+16 when data shards {0,51} are erased and surviving parity rows {0,5} are selected (51 * 5 = 255 in GF(2^8)).",
+        "Precompute gftbls via ec_init_tables outside timed loops."
+      ],
+      "scope": ["8+2", "6+3", "10+4", "12+4", "16+4", "20+4", "32+8", "64+16"]
+    },
+    {
+      "id": "isal_azure_lrc",
+      "name": "ISA-L Parity-Split Normalized Cauchy Azure-LRC",
+      "repo": "https://github.com/intel/isa-l.git",
+      "ref": "v2.32.1",
+      "commit": "7c3479e0a9dac17f448603ec1ad64c7c625f530c",
+      "license": "BSD-3-Clause",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_isal.cpp",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": ["isal_parity_split_cauchy"],
+      "matrix_policy": "rows_1_to_h_of_K_plus_h_plus_1_cauchy",
+      "fairness_notes": [
+        "Uses xor_gen for local group parities and rows 1..h of a [K+h+1, K] Cauchy matrix for global parities, avoiding unit-row-0 distance collapse so d_min = h + 2.",
+        "Report non-MR singular mask rate beyond distance h + 1."
+      ],
+      "scope": ["(12,2,2)", "(12,3,2)", "(16,4,2)", "(16,2,4)", "(32,4,4)"]
+    },
+    {
+      "id": "cheetah_rs_ec",
+      "name": "Cheetah-RS (Fixed-Rate MDS RS and Shard-EC Ceiling)",
+      "repo": "https://github.com/catid/cheetah.git",
+      "ref": "main",
+      "commit": "632893ea3dfe5fd653ca728ffa455b4bf5ec004d",
+      "pinned_revisions": [
+        {"label": "v1.1.0", "commit": "6ec66729c2a00769744c80d5d1c86445b14bcdff"},
+        {"label": "v2.1.0", "commit": "99383d013ca974aad82ab524697254e96ca796ac"},
+        {"label": "v2.1_pre_nw", "commit": "38dd215db6a0a65b87636ad704d07cb369f0b11f"},
+        {"label": "main", "commit": "632893ea3dfe5fd653ca728ffa455b4bf5ec004d"}
+      ],
+      "license": "BSD-3-Clause",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_cheetah.cpp",
+      "build_flags": ["-O3", "-DNDEBUG"],
+      "evidence_kind": "MEASURED",
+      "variants": ["cheetah_auto", "cheetah_direct", "cheetah_gf256_lch", "cheetah_tower_lch"],
+      "fairness_notes": [
+        "Build Cheetah without global -march=native so its per-TU runtime ISA dispatch stays intact.",
+        "Use reusable public CheetahPlan (cheetah_plan_encode, cheetah_plan_decode_ex, cheetah_plan_locate, cheetah_plan_correct) and record separate rows per pinned commit and resolved engine."
+      ],
+      "scope": ["8+2", "6+3", "10+4", "12+4", "16+4", "20+4", "32+8", "64+16"]
+    },
+    {
+      "id": "leopard2",
+      "name": "Leopard2-RS (O(N log N) Additive FFT RS)",
+      "repo": "https://github.com/catid/leopard.git",
+      "ref": "master",
+      "commit": "1f9ef7773a4887b947747a8e2561dbdf5776e5f8",
+      "license": "BSD-3-Clause",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_leopard.cpp",
+      "build_flags": ["-O3", "-DNDEBUG"],
+      "evidence_kind": "MEASURED",
+      "variants": ["leopard2_auto", "leopard2_gfni", "leopard2_avx512"],
+      "fairness_notes": [
+        "Build Leopard2 without global -march=native so its per-TU runtime ISA dispatch stays intact.",
+        "Use reusable prebuilt leo2_context, leo2_codec, and leo2_decode_plan; report data-only recovery separately from full parity restoration."
+      ],
+      "scope": ["10+4", "12+4", "16+4", "20+4", "32+8", "64+16"]
+    },
+    {
+      "id": "ceph_clay",
+      "name": "Ceph Clay Erasure Code Plugin (v19.2.3 Reference)",
+      "repo": "https://github.com/ceph/ceph.git",
+      "ref": "v19.2.3",
+      "commit": "c92aebb279828e9c3c1f5d24613efca272649e62",
+      "subdir": "src/erasure-code/clay",
+      "license": "LGPL-2.1-only",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_clay_ref.cpp",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": [
+        "ceph_clay_is_repair_msb",
+        "ceph_clay_full_decode",
+        "clay_linear_lsb",
+        "clay_balanced_c4_c5",
+        "clay_hot_group"
+      ],
+      "fairness_notes": [
+        "Evaluates both ceph_clay_is_repair (v19.2.3 sliced minimum_to_decode with MSB-first digit order) and explicit ceph_clay_full_decode (matching the v20.2.5 is_repair=0 control).",
+        "Sweeps all n real nodes (every failure group 0..t-1) to avoid single-position cherry-picking.",
+        "Verifies shortened virtual-B coupling invariance and the 10+4 shortened 14-byte golden delta vector."
+      ],
+      "scope": ["6+3", "10+4", "12+4", "16+4", "20+4"]
+    },
+    {
+      "id": "ceph_lrc",
+      "name": "Ceph LRC Plugin (v19.2.3 and d = h + 1 Normalized Vandermonde Reference)",
+      "repo": "https://github.com/ceph/ceph.git",
+      "ref": "v19.2.3",
+      "commit": "c92aebb279828e9c3c1f5d24613efca272649e62",
+      "subdir": "src/erasure-code/lrc",
+      "license": "LGPL-2.1-only",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_less_incidence.cpp",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": ["ceph_lrc_d_h_plus_1_0x11d", "ceph_lrc_mapping_layers"],
+      "ceph_d_h_plus_1_reference": {
+        "field": "GF(2^8)",
+        "primitive_poly": "0x11D",
+        "construction": "normalized_extended_vandermonde_plus_local_xor",
+        "minimum_distance_formula": "d = h + 1",
+        "verified_geometries": [
+          {
+            "geometry": "(12,2,2)",
+            "n": 16,
+            "k": 12,
+            "l_local": 2,
+            "h_global": 2,
+            "last_column": [1, 179],
+            "unrecoverable_h_plus_1_losses": 55
+          },
+          {
+            "geometry": "(16,2,4)",
+            "n": 22,
+            "k": 16,
+            "l_local": 2,
+            "h_global": 4,
+            "last_column": [1, 109, 94, 189],
+            "unrecoverable_h_plus_1_losses": 213
+          },
+          {
+            "geometry": "(32,4,4)",
+            "n": 40,
+            "k": 32,
+            "l_local": 4,
+            "h_global": 4,
+            "last_column": [1, 55, 78, 209],
+            "unrecoverable_h_plus_1_losses": 375
+          },
+          {
+            "geometry": "(64,8,8)",
+            "n": 80,
+            "k": 64,
+            "l_local": 8,
+            "h_global": 8,
+            "last_column": [1, 26, 247, 95, 232, 202, 123, 231],
+            "unrecoverable_h_plus_1_losses": 3390,
+            "loss_partition_counts": [1, 58, 439, 1077, 136, 1049, 498, 132]
+          }
+        ]
+      },
+      "fairness_notes": [
+        "Tests both explicit mapping/layers matching data-only Azure groups and validated native k,m,l (recording actual n, global placement, and d = h + 1 distance collapse)."
+      ],
+      "scope": ["(12,2,2)", "(12,3,2)", "(16,4,2)", "(16,2,4)", "(32,4,4)", "(64,8,8)"]
+    },
+    {
+      "id": "less_fast26",
+      "name": "USENIX FAST '26 LESS (adslabcuhk/less)",
+      "repo": "https://github.com/adslabcuhk/less.git",
+      "ref": "main",
+      "commit": "0db57f7a00f01473dc0618a85a0bffc24cc27329",
+      "subdir": "src/ec-library",
+      "license": "Apache-2.0",
+      "compile_target": true,
+      "adapter": "bench/adapters/bench_adapter_less_incidence.cpp",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": [
+        "less_upstream",
+        "less_plan_cached",
+        "less_reordered_parity",
+        "less_5group_incidence_gf256"
+      ],
+      "mandatory_fairness_patches": [
+        {
+          "id": "patch_1_encode_leak",
+          "location": "LESS.cc:394-499",
+          "summary": "Free delete[] ptrs before return true in LESS::encodeData() to prevent 8*n*alpha byte leak per encode."
+        },
+        {
+          "id": "patch_2_stdout_silencing",
+          "location": "LESS.cc:255-257,541-554,575,667-668",
+          "summary": "Guard uncommented std::cout and jerasure_print_matrix() calls in LESS::LESS(), decodeMultiple(), and decodeMultipleWithSubStripes() behind #ifdef LESS_DEBUG."
+        },
+        {
+          "id": "patch_3_build_parity",
+          "location": "CMakeLists.txt",
+          "summary": "Replace upstream -g -mavx with -O3 -DNDEBUG -march=native linked against pinned ISA-L v2.32.1 (w=8) and Jerasure/GF-Complete (w=16)."
+        },
+        {
+          "id": "patch_4_lifecycle_separation",
+          "location": "LESS.cc:450-464; ErasureCode.cc:76-77",
+          "summary": "Benchmark both less_upstream (Patches 1-3 only) and less_plan_cached (precomputing encode gftbls and decode schedules at plan creation)."
+        },
+        {
+          "id": "patch_5_field_and_reordered_parity",
+          "location": "LESS.cc:180,996-1001",
+          "summary": "Annotate 16+4 alpha=4 w=8->w=16 field transition (0/128 primitive GF(2^8) choices nonsingular under upstream exponent formula) and add verified 12+4 less_reordered_parity control (all 1,820/1,820 16x16 minors nonsingular, cutting 4 KiB write fan-out from 9.5/12 to 7.0/8)."
+        }
+      ],
+      "five_group_incidence_baseline": {
+        "field": "GF(2^8)",
+        "primitive_poly": "0x11B",
+        "alpha": 4,
+        "mother_n": 25,
+        "mother_k": 21,
+        "mother_r": 4,
+        "verified_mds_minors": 12650,
+        "extents_per_helper": 1,
+        "repair_read_16_4_shards": 7.0,
+        "repair_read_20_4_shards_min": 8.0,
+        "repair_read_20_4_shards_max": 8.75,
+        "c_table": [
+          [223, 5, 176, 240, 154],
+          [13, 30, 22, 23, 18],
+          [179, 188, 218, 166, 115],
+          [144, 53, 195, 131, 229],
+          [220, 90, 119, 12, 253]
+        ],
+        "parity_nodes_20_4": [4, 9, 14, 19],
+        "golden_impulse_x00_hex": [
+          "90 00 00 00",
+          "ac 00 00 00",
+          "d0 00 00 00",
+          "d6 00 00 00"
+        ]
+      },
+      "scope": ["6+3", "10+4", "12+4", "16+4", "20+4"]
+    },
+    {
+      "id": "openec_lrc",
+      "name": "OpenEC AzureLRCFlat Native C++ Extract",
+      "repo": "https://github.com/adslabcuhk/openec-lrctradeoff.git",
+      "ref": "master",
+      "commit": "158f69c10e3d7825b9bfb76f25aaa73519abba75",
+      "subdir": "src/ec/AzureLRCFlat.cc",
+      "license": "MIT",
+      "compile_target": true,
+      "adapter": "optional_external_extract",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": ["openec_azure_lrc_flat"],
+      "fairness_notes": [
+        "Standalone native C++ extract with zero JVM/HDFS/Redis dependencies; single-failure only (multi-failure unimplemented upstream)."
+      ],
+      "scope": ["(12,2,2)", "(16,2,4)"]
+    },
+    {
+      "id": "jerasure2",
+      "name": "Jerasure 2.0 + GF-Complete",
+      "repo": "https://github.com/ceph/jerasure.git",
+      "ref": "master",
+      "commit": "de1739cc8483696506829b52e7fda4f6bb195e6a",
+      "companion_repo": {
+        "id": "gf_complete",
+        "repo": "https://github.com/ceph/gf-complete.git",
+        "commit": "a6862d10c9db467148f20eef2c6445ac9afd94d8"
+      },
+      "license": "BSD-3-Clause",
+      "compile_target": true,
+      "adapter": "optional_external_extract",
+      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "evidence_kind": "MEASURED",
+      "variants": ["liberation_w11", "liber8tion_w8", "blaum_roth_w10", "cauchy_orig", "cauchy_good"],
+      "fairness_notes": [
+        "Record w, packet_size, and precomputed bitmatrix schedule caching.",
+        "Liberation/Liber8tion/Blaum-Roth scoped to 8+2; cauchy_orig and cauchy_good on 8+2 and 64+16."
+      ],
+      "scope": ["8+2", "64+16"]
+    },
+    {
+      "id": "klauspost_rs",
+      "name": "klauspost/reedsolomon (Optional Go Ecosystem RS Reference)",
+      "repo": "https://github.com/klauspost/reedsolomon.git",
+      "ref": "v1.14.2",
+      "commit": "af9e2b1b1bad1889954523347758996aafd9c805",
+      "license": "MIT",
+      "compile_target": true,
+      "adapter": "optional_go_harness",
+      "evidence_kind": "MEASURED",
+      "variants": ["klauspost_1t", "klauspost_8t"],
+      "fairness_notes": [
+        "Pin GOMAXPROCS and pass WithMaxGoroutines(1) on 1T runs; record Go GC and allocation counts."
+      ],
+      "scope": ["10+4", "16+4", "64+16"]
+    },
+    {
+      "id": "drboost_fast26",
+      "name": "USENIX FAST '26 DRBoost (Closed-Source Paper & Algorithm-1 Model)",
+      "repo": null,
+      "ref": "FAST-2026-niu-sec4.1-4.3-fig10d",
+      "commit": null,
+      "license": "paper-reference-only",
+      "compile_target": false,
+      "evidence_kind": "PAPER",
+      "model_evidence_kind": "MODEL",
+      "paper_anchors_16_4_16m_fig10d": {
+        "object_bytes": [65536, 262144, 1048576, 4194304],
+        "ceph_baseline_amp_total": [1216.0, 304.0, 76.0, 19.0],
+        "drboost_paper_amp_total": [7.75, 1.94, 1.23, 1.19],
+        "drboost_alg1_model_amp_total": [7.7500, 1.9375, 1.2344, 1.1875],
+        "drboost_alg1_model_amp_extra": [7.7500, 1.1875, 0.2969, 0.2500]
+      },
+      "scope": ["16+4"]
+    },
+    {
+      "id": "ncblob_fast25",
+      "name": "YuchongHu/NCBlob (FAST '25 Qualitative Literature Control)",
+      "repo": "https://github.com/YuchongHu/NCBlob.git",
+      "ref": "paper-qualitative-only",
+      "commit": null,
+      "compile_target": false,
+      "evidence_kind": "PAPER",
+      "fairness_notes": [
+        "Audited checkout comments out _row_idx rotation and lacks erMDS verification on w=8 Vandermonde; cited qualitatively as [PAPER] rather than timing a defective build."
+      ],
+      "scope": ["10+4", "16+4"]
+    },
+    {
+      "id": "nos_osdi25",
+      "name": "IcicleF/Nos (OSDI '25 Qualitative Literature Control)",
+      "repo": "https://github.com/IcicleF/Nos.git",
+      "ref": "paper-qualitative-only",
+      "commit": null,
+      "compile_target": false,
+      "evidence_kind": "PAPER",
+      "fairness_notes": [
+        "Stripeless RDMA in-memory KV replication/XOR digestion over prime-power Singer block designs; outside block/shard erasure-coding library scope."
+      ],
+      "scope": []
+    }
+  ]
+}

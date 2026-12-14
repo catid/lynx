@@ -1,0 +1,975 @@
+/*
+ * test_a1_kernels.cpp — Exhaustive Bit-Exact 7-ISA Differential Tests for
+ * GF(2^8) (0x11B) and GF(2^16) (GF(2^8)[u]/(u^2+u+0x20)) Linear-Algebra Kernels.
+ */
+
+#include "core/lynx_internal.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+constexpr std::size_t kGuard = 64u;
+constexpr uint8_t     kCanary = 0xA5u;
+
+uint64_t splitmix64(uint64_t& state) noexcept {
+    uint64_t z = (state += UINT64_C(0x9E3779B97F4A7C15));
+    z = (z ^ (z >> 30u)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27u)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31u);
+}
+
+void fill_rand(uint8_t* buf, std::size_t n, uint64_t& rng) noexcept {
+    for (std::size_t i = 0u; i < n; ++i) {
+        buf[i] = static_cast<uint8_t>(splitmix64(rng) & 0xFFu);
+    }
+}
+
+uint8_t ref_gf8_mul(uint8_t a, uint8_t b) noexcept {
+    uint8_t r = 0u;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        if ((b & 1u) != 0u) {
+            r = static_cast<uint8_t>(r ^ a);
+        }
+        const bool hi = (a & 0x80u) != 0u;
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) {
+            a = static_cast<uint8_t>(a ^ 0x1Bu);
+        }
+        b = static_cast<uint8_t>(b >> 1u);
+    }
+    return r;
+}
+
+uint16_t ref_gf16_mul(uint16_t a, uint16_t b) noexcept {
+    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
+    const uint8_t a1 = static_cast<uint8_t>((a >> 8u) & 0xFFu);
+    const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((b >> 8u) & 0xFFu);
+    const uint8_t c0 = static_cast<uint8_t>(
+        ref_gf8_mul(a0, b0) ^ ref_gf8_mul(0x20u, ref_gf8_mul(a1, b1)));
+    const uint8_t c1 = static_cast<uint8_t>(
+        ref_gf8_mul(a0, b1) ^ ref_gf8_mul(a1, b0) ^ ref_gf8_mul(a1, b1));
+    return static_cast<uint16_t>(static_cast<uint16_t>(c0) | (static_cast<uint16_t>(c1) << 8u));
+}
+
+bool check_canaries(const std::vector<uint8_t>& buf, std::size_t off, std::size_t len, const char* tag) {
+    for (std::size_t i = 0u; i < off; ++i) {
+        if (buf[i] != kCanary) {
+            std::fprintf(stderr, "FAIL [%s]: pre-canary corrupted at %zu (got 0x%02x)\n", tag, i, buf[i]);
+            return false;
+        }
+    }
+    for (std::size_t i = off + len; i < buf.size(); ++i) {
+        if (buf[i] != kCanary) {
+            std::fprintf(stderr, "FAIL [%s]: post-canary corrupted at %zu (got 0x%02x)\n", tag, i, buf[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+const char* isa_name(LynxCpuIsa isa) noexcept {
+    switch (isa) {
+        case LYNX_ISA_SCALAR:      return "SCALAR";
+        case LYNX_ISA_SSSE3:       return "SSSE3";
+        case LYNX_ISA_AVX2:        return "AVX2";
+        case LYNX_ISA_AVX2_GFNI:   return "AVX2_GFNI";
+        case LYNX_ISA_AVX512:      return "AVX512";
+        case LYNX_ISA_AVX512_GFNI: return "AVX512_GFNI";
+        case LYNX_ISA_NEON:        return "NEON";
+        default:                   return "UNKNOWN";
+    }
+}
+
+uint16_t gf16_pow_via_kernel(const lynx_internal::KernelTable& kt, uint16_t base, uint32_t exp) noexcept {
+    uint8_t acc[2] = {1u, 0u};
+    uint8_t cur[2] = {
+        static_cast<uint8_t>(base & 0xFFu),
+        static_cast<uint8_t>((base >> 8u) & 0xFFu)
+    };
+    while (exp > 0u) {
+        if ((exp & 1u) != 0u) {
+            const uint16_t c = static_cast<uint16_t>(
+                static_cast<uint16_t>(cur[0]) | (static_cast<uint16_t>(cur[1]) << 8u));
+            kt.gf16_mul(acc, acc, c, 2u);
+        }
+        const uint16_t c = static_cast<uint16_t>(
+            static_cast<uint16_t>(cur[0]) | (static_cast<uint16_t>(cur[1]) << 8u));
+        kt.gf16_mul(cur, cur, c, 2u);
+        exp >>= 1u;
+    }
+    return static_cast<uint16_t>(static_cast<uint16_t>(acc[0]) | (static_cast<uint16_t>(acc[1]) << 8u));
+}
+
+bool test_tables() {
+    for (unsigned c = 0u; c < 256u; ++c) {
+        const uint8_t cb = static_cast<uint8_t>(c);
+        if (lynx_internal::kGf8Tables.x20[c] != ref_gf8_mul(0x20u, cb)) {
+            std::fprintf(stderr, "FAIL: kGf8Tables.x20[%u] mismatch\n", c);
+            return false;
+        }
+        for (unsigned x = 0u; x < 256u; ++x) {
+            const uint8_t xb = static_cast<uint8_t>(x);
+            const uint8_t got = static_cast<uint8_t>(
+                lynx_internal::kGf8Tables.lo[c][xb & 0x0Fu] ^
+                lynx_internal::kGf8Tables.hi[c][xb >> 4u]);
+            const uint8_t want = ref_gf8_mul(cb, xb);
+            if (got != want) {
+                std::fprintf(stderr, "FAIL: kGf8Tables mul(%u,%u) got %u want %u\n", c, x, got, want);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::KernelTable& ref_kt) {
+    uint64_t rng = UINT64_C(0x123456789ABCDEF0) ^ (static_cast<uint64_t>(kt.isa) * 997u);
+
+    /* 1. Frozen GF(2^16) tower powers (ARCHITECTURE.md:42-68). */
+    const uint16_t g16 = 0x0108u;
+    if (gf16_pow_via_kernel(kt, g16, 15u) != 0x203Au ||
+        gf16_pow_via_kernel(kt, g16, 255u) != 0xF414u ||
+        gf16_pow_via_kernel(kt, g16, 4369u) != 0x0051u ||
+        gf16_pow_via_kernel(kt, g16, 65535u) != 0x0001u) {
+        std::fprintf(stderr, "FAIL [%s]: frozen GF(2^16) tower powers mismatch\n", isa_name(kt.isa));
+        return false;
+    }
+
+    /* 2. Exhaustive 256x256 GF(2^8) mul verification on 256-byte ramp. */
+    std::vector<uint8_t> ramp(256u);
+    for (std::size_t i = 0u; i < 256u; ++i) {
+        ramp[i] = static_cast<uint8_t>(i);
+    }
+    std::vector<uint8_t> out_256(256u);
+    for (unsigned c = 0u; c < 256u; ++c) {
+        kt.gf8_mul(out_256.data(), ramp.data(), static_cast<uint8_t>(c), 256u);
+        for (unsigned x = 0u; x < 256u; ++x) {
+            if (out_256[x] != ref_gf8_mul(static_cast<uint8_t>(c), static_cast<uint8_t>(x))) {
+                std::fprintf(stderr, "FAIL [%s]: gf8_mul(%u,%u) mismatch\n", isa_name(kt.isa), c, x);
+                return false;
+            }
+        }
+    }
+
+    /* 3. Sweep ALL remainders 0..63 + large lengths + independent alignment offsets + exact aliases. */
+    std::vector<std::size_t> lengths;
+    for (std::size_t r = 0u; r <= 65u; ++r) {
+        lengths.push_back(r);
+    }
+    const std::size_t extra_lengths[] = {
+        127u, 128u, 129u, 255u, 258u, 513u, 4095u, 4096u, 4097u, 8322u
+    };
+    for (const std::size_t el : extra_lengths) {
+        lengths.push_back(el);
+    }
+    const std::size_t aligns[] = {0u, 1u, 3u, 7u};
+    const uint8_t gf8_coeffs[] = {0u, 1u, 2u, 0x1Bu, 0x20u, 0x29u, 0x80u, 0xE1u, 0xFFu};
+    const uint16_t gf16_coeffs[] = {0x0000u, 0x0001u, 0x0002u, 0x0020u, 0x0100u, 0x0108u, 0x0051u, 0x203Au, 0xF414u, 0xFFFFu};
+
+    for (const std::size_t len : lengths) {
+        /* Sweep all 4 alignment offsets independently for key boundary lengths, else rotate. */
+        const bool sweep_all_aligns = (len <= 65u && (len <= 3u || (len % 16u) <= 1u || (len % 16u) == 15u)) ||
+                                      len == 129u || len == 4097u;
+        const std::size_t al_begin = sweep_all_aligns ? 0u : (len % 4u);
+        const std::size_t al_end   = sweep_all_aligns ? 4u : (al_begin + 1u);
+
+        for (std::size_t ai = al_begin; ai < al_end; ++ai) {
+            const std::size_t al = aligns[ai];
+            const std::size_t off = kGuard + al;
+            const std::size_t total = off + len + kGuard;
+
+            std::vector<uint8_t> s0(total, kCanary), s1(total, kCanary), s2(total, kCanary), s3(total, kCanary);
+            std::vector<uint8_t> init_d(total, kCanary);
+            fill_rand(s0.data() + off, len, rng);
+            fill_rand(s1.data() + off, len, rng);
+            fill_rand(s2.data() + off, len, rng);
+            fill_rand(s3.data() + off, len, rng);
+            fill_rand(init_d.data() + off, len, rng);
+
+            /* 3a. xor_acc */
+            {
+                std::vector<uint8_t> got = init_d;
+                std::vector<uint8_t> want = init_d;
+                kt.xor_acc(got.data() + off, s0.data() + off, len);
+                ref_kt.xor_acc(want.data() + off, s0.data() + off, len);
+                if (got != want || !check_canaries(got, off, len, "xor_acc")) {
+                    std::fprintf(stderr, "FAIL [%s]: xor_acc len=%zu al=%zu\n", isa_name(kt.isa), len, al);
+                    return false;
+                }
+                /* In-place dst == src -> zeroes */
+                std::vector<uint8_t> self_buf = init_d;
+                kt.xor_acc(self_buf.data() + off, self_buf.data() + off, len);
+                for (std::size_t i = 0u; i < len; ++i) {
+                    if (self_buf[off + i] != 0u) {
+                        std::fprintf(stderr, "FAIL [%s]: xor_acc self len=%zu\n", isa_name(kt.isa), len);
+                        return false;
+                    }
+                }
+                if (!check_canaries(self_buf, off, len, "xor_acc_self")) return false;
+            }
+
+            /* 3b. xor_diff (disjoint, dst == a, dst == b, a == b) */
+            {
+                std::vector<uint8_t> got(total, kCanary);
+                std::vector<uint8_t> want(total, kCanary);
+                kt.xor_diff(s0.data() + off, s1.data() + off, got.data() + off, len);
+                ref_kt.xor_diff(s0.data() + off, s1.data() + off, want.data() + off, len);
+                if (got != want || !check_canaries(got, off, len, "xor_diff")) {
+                    std::fprintf(stderr, "FAIL [%s]: xor_diff len=%zu\n", isa_name(kt.isa), len);
+                    return false;
+                }
+                std::vector<uint8_t> inplace_a = s0;
+                kt.xor_diff(inplace_a.data() + off, s1.data() + off, inplace_a.data() + off, len);
+                if (inplace_a != want || !check_canaries(inplace_a, off, len, "xor_diff_dst_a")) {
+                    std::fprintf(stderr, "FAIL [%s]: xor_diff dst==a len=%zu\n", isa_name(kt.isa), len);
+                    return false;
+                }
+                std::vector<uint8_t> inplace_b = s1;
+                kt.xor_diff(s0.data() + off, inplace_b.data() + off, inplace_b.data() + off, len);
+                if (inplace_b != want || !check_canaries(inplace_b, off, len, "xor_diff_dst_b")) {
+                    std::fprintf(stderr, "FAIL [%s]: xor_diff dst==b len=%zu\n", isa_name(kt.isa), len);
+                    return false;
+                }
+                std::vector<uint8_t> self_ab(total, kCanary);
+                kt.xor_diff(s0.data() + off, s0.data() + off, self_ab.data() + off, len);
+                for (std::size_t i = 0u; i < len; ++i) {
+                    if (self_ab[off + i] != 0u) return false;
+                }
+            }
+
+            /* 3c. gf8_mul & gf8_muladd (disjoint + exact alias dst == src) */
+            for (const uint8_t coeff : gf8_coeffs) {
+                std::vector<uint8_t> got(total, kCanary);
+                std::vector<uint8_t> want(total, kCanary);
+                kt.gf8_mul(got.data() + off, s0.data() + off, coeff, len);
+                ref_kt.gf8_mul(want.data() + off, s0.data() + off, coeff, len);
+                if (got != want || !check_canaries(got, off, len, "gf8_mul")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf8_mul c=0x%02x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+                std::vector<uint8_t> inplace = s0;
+                kt.gf8_mul(inplace.data() + off, inplace.data() + off, coeff, len);
+                if (inplace != want || !check_canaries(inplace, off, len, "gf8_mul_inplace")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf8_mul inplace c=0x%02x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+
+                got = init_d;
+                want = init_d;
+                kt.gf8_muladd(got.data() + off, s0.data() + off, coeff, len);
+                ref_kt.gf8_muladd(want.data() + off, s0.data() + off, coeff, len);
+                if (got != want || !check_canaries(got, off, len, "gf8_muladd")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf8_muladd c=0x%02x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+                /* Exact alias dst == src on gf8_muladd vs independent reference */
+                std::vector<uint8_t> ma_alias = init_d;
+                std::vector<uint8_t> ma_want = init_d;
+                kt.gf8_muladd(ma_alias.data() + off, ma_alias.data() + off, coeff, len);
+                ref_kt.gf8_muladd(ma_want.data() + off, init_d.data() + off, coeff, len);
+                if (ma_alias != ma_want || !check_canaries(ma_alias, off, len, "gf8_muladd_alias")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf8_muladd dst==src c=0x%02x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+            }
+
+            /* 3d. gf8_muladd_2way & gf8_muladd_4way (disjoint + all dst == src_k aliases!) */
+            {
+                const uint8_t c0 = gf8_coeffs[(len + 1u) % 9u];
+                const uint8_t c1 = gf8_coeffs[(len + 4u) % 9u];
+                const uint8_t c2 = gf8_coeffs[(len + 6u) % 9u];
+                const uint8_t c3 = gf8_coeffs[(len + 8u) % 9u];
+
+                std::vector<uint8_t> got = init_d;
+                std::vector<uint8_t> want = init_d;
+                kt.gf8_muladd_2way(got.data() + off, s0.data() + off, c0, s1.data() + off, c1, len);
+                ref_kt.gf8_muladd_2way(want.data() + off, s0.data() + off, c0, s1.data() + off, c1, len);
+                if (got != want || !check_canaries(got, off, len, "gf8_muladd_2way")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf8_muladd_2way len=%zu\n", isa_name(kt.isa), len);
+                    return false;
+                }
+                /* dst == src0, dst == src1 */
+                std::vector<uint8_t> a2_0 = s0, w2_0 = s0;
+                kt.gf8_muladd_2way(a2_0.data() + off, a2_0.data() + off, c0, s1.data() + off, c1, len);
+                ref_kt.gf8_muladd_2way(w2_0.data() + off, s0.data() + off, c0, s1.data() + off, c1, len);
+                if (a2_0 != w2_0 || !check_canaries(a2_0, off, len, "gf8_muladd_2way_alias0")) return false;
+                std::vector<uint8_t> a2_1 = s1, w2_1 = s1;
+                kt.gf8_muladd_2way(a2_1.data() + off, s0.data() + off, c0, a2_1.data() + off, c1, len);
+                ref_kt.gf8_muladd_2way(w2_1.data() + off, s0.data() + off, c0, s1.data() + off, c1, len);
+                if (a2_1 != w2_1 || !check_canaries(a2_1, off, len, "gf8_muladd_2way_alias1")) return false;
+
+                got = init_d;
+                want = init_d;
+                kt.gf8_muladd_4way(
+                    got.data() + off,
+                    s0.data() + off, c0, s1.data() + off, c1,
+                    s2.data() + off, c2, s3.data() + off, c3, len);
+                ref_kt.gf8_muladd_4way(
+                    want.data() + off,
+                    s0.data() + off, c0, s1.data() + off, c1,
+                    s2.data() + off, c2, s3.data() + off, c3, len);
+                if (got != want || !check_canaries(got, off, len, "gf8_muladd_4way")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf8_muladd_4way len=%zu\n", isa_name(kt.isa), len);
+                    return false;
+                }
+                /* dst == src0, src1, src2, src3 */
+                for (unsigned which = 0u; which < 4u; ++which) {
+                    const std::vector<uint8_t>& base_s = (which == 0u) ? s0 : (which == 1u) ? s1 : (which == 2u) ? s2 : s3;
+                    std::vector<uint8_t> a4 = base_s;
+                    std::vector<uint8_t> w4 = base_s;
+                    kt.gf8_muladd_4way(
+                        a4.data() + off,
+                        (which == 0u ? a4.data() : s0.data()) + off, c0,
+                        (which == 1u ? a4.data() : s1.data()) + off, c1,
+                        (which == 2u ? a4.data() : s2.data()) + off, c2,
+                        (which == 3u ? a4.data() : s3.data()) + off, c3, len);
+                    ref_kt.gf8_muladd_4way(
+                        w4.data() + off,
+                        s0.data() + off, c0, s1.data() + off, c1,
+                        s2.data() + off, c2, s3.data() + off, c3, len);
+                    if (a4 != w4 || !check_canaries(a4, off, len, "gf8_muladd_4way_alias")) {
+                        std::fprintf(stderr, "FAIL [%s]: gf8_muladd_4way dst==src%u len=%zu\n", isa_name(kt.isa), which, len);
+                        return false;
+                    }
+                }
+            }
+
+            /* 3e. gf16_mul & gf16_muladd (verifies odd trailing byte untouched + exact alias dst == src!) */
+            const std::size_t even_len = len & ~std::size_t(1u);
+            for (const uint16_t coeff : gf16_coeffs) {
+                std::vector<uint8_t> got(total, kCanary);
+                std::vector<uint8_t> want(total, kCanary);
+                kt.gf16_mul(got.data() + off, s0.data() + off, coeff, len);
+                ref_kt.gf16_mul(want.data() + off, s0.data() + off, coeff, len);
+                for (std::size_t j = 0u; j < even_len; j += 2u) {
+                    const uint16_t x = static_cast<uint16_t>(
+                        static_cast<uint16_t>(s0[off + j]) |
+                        (static_cast<uint16_t>(s0[off + j + 1u]) << 8u));
+                    const uint16_t y = ref_gf16_mul(coeff, x);
+                    if (got[off + j] != static_cast<uint8_t>(y & 0xFFu) ||
+                        got[off + j + 1u] != static_cast<uint8_t>(y >> 8u)) {
+                        std::fprintf(stderr, "FAIL [%s]: gf16_mul ref check c=0x%04x len=%zu j=%zu\n",
+                                     isa_name(kt.isa), coeff, len, j);
+                        return false;
+                    }
+                }
+                if (got != want || !check_canaries(got, off, even_len, "gf16_mul")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf16_mul c=0x%04x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+                std::vector<uint8_t> inplace = s0;
+                if ((len & 1u) != 0u) {
+                    inplace[off + even_len] = kCanary;
+                }
+                kt.gf16_mul(inplace.data() + off, inplace.data() + off, coeff, len);
+                if (inplace != want || !check_canaries(inplace, off, even_len, "gf16_mul_inplace")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf16_mul inplace c=0x%04x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+
+                got = init_d;
+                want = init_d;
+                if ((len & 1u) != 0u) {
+                    got[off + even_len] = kCanary;
+                    want[off + even_len] = kCanary;
+                }
+                kt.gf16_muladd(got.data() + off, s0.data() + off, coeff, len);
+                ref_kt.gf16_muladd(want.data() + off, s0.data() + off, coeff, len);
+                if (got != want || !check_canaries(got, off, even_len, "gf16_muladd")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf16_muladd c=0x%04x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+                /* Exact alias dst == src on gf16_muladd */
+                std::vector<uint8_t> g16_al = init_d;
+                std::vector<uint8_t> g16_w  = init_d;
+                if ((len & 1u) != 0u) {
+                    g16_al[off + even_len] = kCanary;
+                    g16_w[off + even_len]  = kCanary;
+                }
+                kt.gf16_muladd(g16_al.data() + off, g16_al.data() + off, coeff, len);
+                ref_kt.gf16_muladd(g16_w.data() + off, init_d.data() + off, coeff, len);
+                if (g16_al != g16_w || !check_canaries(g16_al, off, even_len, "gf16_muladd_alias")) {
+                    std::fprintf(stderr, "FAIL [%s]: gf16_muladd dst==src c=0x%04x len=%zu\n", isa_name(kt.isa), coeff, len);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /* 4. gf8_matvec differential tests across shapes, accumulate modes, sparse/zero rows & strip boundaries. */
+    struct Shape { std::size_t rows; std::size_t cols; };
+    const Shape shapes8[] = {
+        {0u, 4u}, {4u, 0u}, {1u, 1u}, {1u, 7u}, {2u, 5u},
+        {3u, 8u}, {4u, 4u}, {5u, 9u}, {7u, 13u}
+    };
+    const std::size_t mv_lens8[] = {0u, 1u, 17u, 63u, 64u, 65u, 129u, 4096u, 4225u};
+
+    for (const Shape sh : shapes8) {
+        std::vector<uint8_t> mat(sh.rows * sh.cols);
+        fill_rand(mat.data(), mat.size(), rng);
+        /* Inject explicit 0 and 1 entries to exercise fast paths + all-zero row. */
+        if (sh.rows >= 5u && sh.cols >= 4u) {
+            for (std::size_t c = 0u; c < sh.cols; ++c) mat[4u * sh.cols + c] = 0u;
+            mat[0u] = 0u;
+            mat[1u] = 1u;
+        }
+        for (const std::size_t len : mv_lens8) {
+            const std::size_t off = kGuard + (len % 5u);
+            const std::size_t total = off + len + kGuard;
+            std::vector<std::vector<uint8_t>> in_vecs(sh.cols, std::vector<uint8_t>(total, kCanary));
+            std::vector<const uint8_t*> in_ptrs(sh.cols);
+            for (std::size_t c = 0u; c < sh.cols; ++c) {
+                fill_rand(in_vecs[c].data() + off, len, rng);
+                in_ptrs[c] = in_vecs[c].data() + off;
+            }
+            for (const bool acc : {false, true}) {
+                std::vector<std::vector<uint8_t>> got_vecs(sh.rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<std::vector<uint8_t>> want_vecs(sh.rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<uint8_t*> got_ptrs(sh.rows), want_ptrs(sh.rows);
+                for (std::size_t r = 0u; r < sh.rows; ++r) {
+                    fill_rand(got_vecs[r].data() + off, len, rng);
+                    want_vecs[r] = got_vecs[r];
+                    got_ptrs[r]  = got_vecs[r].data() + off;
+                    want_ptrs[r] = want_vecs[r].data() + off;
+                }
+                kt.gf8_matvec(mat.data(), sh.rows, sh.cols,
+                              in_ptrs.empty() ? nullptr : in_ptrs.data(),
+                              got_ptrs.empty() ? nullptr : got_ptrs.data(),
+                              len, acc);
+                ref_kt.gf8_matvec(mat.data(), sh.rows, sh.cols,
+                                  in_ptrs.empty() ? nullptr : in_ptrs.data(),
+                                  want_ptrs.empty() ? nullptr : want_ptrs.data(),
+                                  len, acc);
+                for (std::size_t r = 0u; r < sh.rows; ++r) {
+                    if (got_vecs[r] != want_vecs[r] || !check_canaries(got_vecs[r], off, len, "gf8_matvec")) {
+                        std::fprintf(stderr, "FAIL [%s]: gf8_matvec %zux%zu len=%zu acc=%d row=%zu\n",
+                                     isa_name(kt.isa), sh.rows, sh.cols, len, acc ? 1 : 0, r);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 5. gf16_matvec differential tests across shapes, odd lengths, accumulate modes & strip boundaries. */
+    const Shape shapes16[] = {
+        {0u, 4u}, {4u, 0u}, {1u, 1u}, {2u, 5u}, {3u, 6u}, {4u, 8u}, {5u, 7u}
+    };
+    const std::size_t mv_lens16[] = {
+        0u, 1u, 2u, 3u, 17u, 30u, 31u, 32u, 33u, 34u,
+        63u, 64u, 65u, 66u, 127u, 128u, 129u, 130u, 4096u, 4097u, 4226u
+    };
+
+    for (const Shape sh : shapes16) {
+        std::vector<uint16_t> mat(sh.rows * sh.cols);
+        for (std::size_t i = 0u; i < mat.size(); ++i) {
+            mat[i] = static_cast<uint16_t>(splitmix64(rng) & 0xFFFFu);
+        }
+        if (sh.rows >= 4u && sh.cols >= 3u) {
+            for (std::size_t c = 0u; c < sh.cols; ++c) mat[3u * sh.cols + c] = 0u;
+            mat[0u] = 0u;
+            mat[1u] = 1u;
+            mat[2u] = 0x0108u;
+        }
+        for (const std::size_t len : mv_lens16) {
+            const std::size_t even_len = len & ~std::size_t(1u);
+            const std::size_t off = kGuard + (len % 5u);
+            const std::size_t total = off + len + kGuard;
+            std::vector<std::vector<uint8_t>> in_vecs(sh.cols, std::vector<uint8_t>(total, kCanary));
+            std::vector<const uint8_t*> in_ptrs(sh.cols);
+            for (std::size_t c = 0u; c < sh.cols; ++c) {
+                fill_rand(in_vecs[c].data() + off, len, rng);
+                in_ptrs[c] = in_vecs[c].data() + off;
+            }
+            for (const bool acc : {false, true}) {
+                std::vector<std::vector<uint8_t>> got_vecs(sh.rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<std::vector<uint8_t>> want_vecs(sh.rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<uint8_t*> got_ptrs(sh.rows), want_ptrs(sh.rows);
+                for (std::size_t r = 0u; r < sh.rows; ++r) {
+                    fill_rand(got_vecs[r].data() + off, even_len, rng);
+                    want_vecs[r] = got_vecs[r];
+                    got_ptrs[r]  = got_vecs[r].data() + off;
+                    want_ptrs[r] = want_vecs[r].data() + off;
+                }
+                kt.gf16_matvec(mat.data(), sh.rows, sh.cols,
+                               in_ptrs.empty() ? nullptr : in_ptrs.data(),
+                               got_ptrs.empty() ? nullptr : got_ptrs.data(),
+                               len, acc);
+                ref_kt.gf16_matvec(mat.data(), sh.rows, sh.cols,
+                                   in_ptrs.empty() ? nullptr : in_ptrs.data(),
+                                   want_ptrs.empty() ? nullptr : want_ptrs.data(),
+                                   len, acc);
+                for (std::size_t r = 0u; r < sh.rows; ++r) {
+                    if (got_vecs[r] != want_vecs[r] || !check_canaries(got_vecs[r], off, even_len, "gf16_matvec")) {
+                        std::fprintf(stderr, "FAIL [%s]: gf16_matvec %zux%zu len=%zu acc=%d row=%zu\n",
+                                     isa_name(kt.isa), sh.rows, sh.cols, len, acc ? 1 : 0, r);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 6. Sparse all-zero columns with nullptr inputs (MUST never dereference on vector OR scalar tails!). */
+    const std::size_t sparse_lens[] = {1u, 3u, 15u, 17u, 31u, 33u, 63u, 64u, 65u, 129u};
+    for (const std::size_t len : sparse_lens) {
+        const std::size_t off = kGuard + (len % 4u);
+        const std::size_t total = off + len + kGuard;
+        /* 6a. All-zero 1x1 and 5x4 matrices with ALL inputs == nullptr */
+        {
+            const uint8_t z8[20]{};
+            const uint16_t z16[20]{};
+            const uint8_t* null_ins[4] = {nullptr, nullptr, nullptr, nullptr};
+            std::vector<std::vector<uint8_t>> o8(5u, std::vector<uint8_t>(total, kCanary));
+            std::vector<std::vector<uint8_t>> o16(5u, std::vector<uint8_t>(total, kCanary));
+            uint8_t* p8[5]{};
+            uint8_t* p16[5]{};
+            for (std::size_t r = 0u; r < 5u; ++r) {
+                fill_rand(o8[r].data() + off, len, rng);
+                fill_rand(o16[r].data() + off, len & ~std::size_t(1u), rng);
+                p8[r]  = o8[r].data() + off;
+                p16[r] = o16[r].data() + off;
+            }
+            /* Verify 1x1 all-zero sparse results BEFORE running 5x4! */
+            kt.gf8_matvec(z8, 1u, 1u, null_ins, p8, len, false);
+            kt.gf16_matvec(z16, 1u, 1u, null_ins, p16, len, false);
+            for (std::size_t i = 0u; i < len; ++i) {
+                if (o8[0][off + i] != 0u) return false;
+            }
+            for (std::size_t i = 0u; i < (len & ~std::size_t(1u)); ++i) {
+                if (o16[0][off + i] != 0u) return false;
+            }
+            if (!check_canaries(o8[0], off, len, "gf8_sparse_zero_1x1") ||
+                !check_canaries(o16[0], off, len & ~std::size_t(1u), "gf16_sparse_zero_1x1")) {
+                return false;
+            }
+
+            fill_rand(o8[0].data() + off, len, rng);
+            fill_rand(o16[0].data() + off, len & ~std::size_t(1u), rng);
+            kt.gf8_matvec(z8, 5u, 4u, null_ins, p8, len, false);
+            kt.gf16_matvec(z16, 5u, 4u, null_ins, p16, len, false);
+            for (std::size_t r = 0u; r < 5u; ++r) {
+                for (std::size_t i = 0u; i < len; ++i) {
+                    if (o8[r][off + i] != 0u) return false;
+                }
+                for (std::size_t i = 0u; i < (len & ~std::size_t(1u)); ++i) {
+                    if (o16[r][off + i] != 0u) return false;
+                }
+                if (!check_canaries(o8[r], off, len, "gf8_sparse_zero") ||
+                    !check_canaries(o16[r], off, len & ~std::size_t(1u), "gf16_sparse_zero")) {
+                    return false;
+                }
+            }
+        }
+        /* 6b. Mixed 5x6 sparse matrix where cols {0, 2, 5} are identically zero and nullptr */
+        {
+            const std::size_t rows = 5u, cols = 6u;
+            std::vector<uint8_t> m8(rows * cols, 0u);
+            std::vector<uint16_t> m16(rows * cols, 0u);
+            std::vector<std::vector<uint8_t>> in_vecs(cols, std::vector<uint8_t>(total, kCanary));
+            const uint8_t* in_ptrs[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+            for (const std::size_t c : {std::size_t(1u), std::size_t(3u), std::size_t(4u)}) {
+                fill_rand(in_vecs[c].data() + off, len, rng);
+                in_ptrs[c] = in_vecs[c].data() + off;
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    m8[r * cols + c]  = static_cast<uint8_t>((splitmix64(rng) % 255u) + 1u);
+                    m16[r * cols + c] = static_cast<uint16_t>((splitmix64(rng) % 65535u) + 1u);
+                }
+            }
+            for (const bool acc : {false, true}) {
+                std::vector<std::vector<uint8_t>> got8(rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<std::vector<uint8_t>> want8(rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<std::vector<uint8_t>> got16(rows, std::vector<uint8_t>(total, kCanary));
+                std::vector<std::vector<uint8_t>> want16(rows, std::vector<uint8_t>(total, kCanary));
+                uint8_t* pg8[5]{}; uint8_t* pw8[5]{};
+                uint8_t* pg16[5]{}; uint8_t* pw16[5]{};
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    fill_rand(got8[r].data() + off, len, rng);
+                    want8[r] = got8[r];
+                    fill_rand(got16[r].data() + off, len & ~std::size_t(1u), rng);
+                    want16[r] = got16[r];
+                    pg8[r] = got8[r].data() + off; pw8[r] = want8[r].data() + off;
+                    pg16[r] = got16[r].data() + off; pw16[r] = want16[r].data() + off;
+                }
+                kt.gf8_matvec(m8.data(), rows, cols, in_ptrs, pg8, len, acc);
+                ref_kt.gf8_matvec(m8.data(), rows, cols, in_ptrs, pw8, len, acc);
+                kt.gf16_matvec(m16.data(), rows, cols, in_ptrs, pg16, len, acc);
+                ref_kt.gf16_matvec(m16.data(), rows, cols, in_ptrs, pw16, len, acc);
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    if (got8[r] != want8[r] || got16[r] != want16[r]) {
+                        std::fprintf(stderr, "FAIL [%s]: sparse null-col matvec len=%zu acc=%d\n",
+                                     isa_name(kt.isa), len, acc ? 1 : 0);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 7. Checked matvec disjointness enforcement (P1-1: rejects input/output & output/output overlap with 0 mutations). */
+    {
+        std::vector<uint8_t> buf_a(128u, 0x01u), buf_b(128u, 0x02u), buf_out(128u, 0xAAu);
+        const std::vector<uint8_t> snap_b = buf_b;
+        const std::vector<uint8_t> snap_out = buf_out;
+        const uint8_t  m8_12[2]  = {1u, 1u};
+        const uint16_t m16_12[2] = {1u, 1u};
+        const uint8_t* ins[2]    = {buf_a.data(), buf_b.data()};
+
+        /* Exact P1-1 trigger: outputs[0] == inputs[1] */
+        uint8_t* alias_in[1] = {buf_b.data()};
+        if (lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, ins, alias_in, 64u, false) != LYNX_OVERLAP ||
+            buf_b != snap_b ||
+            lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, 2u, ins, alias_in, 64u, false) != LYNX_OVERLAP ||
+            buf_b != snap_b) {
+            std::fprintf(stderr, "FAIL [%s]: matvec_checked failed to reject outputs[0]==inputs[1]\n", isa_name(kt.isa));
+            return false;
+        }
+
+        /* Partial overlap: outputs[0] + 1 overlaps inputs[1] */
+        uint8_t* partial_in[1] = {buf_b.data() + 1u};
+        if (lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, ins, partial_in, 64u, false) != LYNX_OVERLAP ||
+            buf_b != snap_b ||
+            lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, 2u, ins, partial_in, 64u, false) != LYNX_OVERLAP ||
+            buf_b != snap_b) {
+            std::fprintf(stderr, "FAIL [%s]: matvec_checked failed to reject partial input/output overlap\n", isa_name(kt.isa));
+            return false;
+        }
+
+        /* Output/output overlap: outputs[0] overlaps outputs[1] */
+        const uint8_t  m8_22[4]  = {1u, 2u, 3u, 4u};
+        const uint16_t m16_22[4] = {1u, 2u, 3u, 4u};
+        uint8_t* alias_out[2] = {buf_out.data(), buf_out.data() + 8u};
+        if (lynx_internal::gf8_matvec_checked(&kt, m8_22, 2u, 2u, ins, alias_out, 64u, false) != LYNX_OVERLAP ||
+            buf_out != snap_out ||
+            lynx_internal::gf16_matvec_checked(&kt, m16_22, 2u, 2u, ins, alias_out, 64u, false) != LYNX_OVERLAP ||
+            buf_out != snap_out) {
+            std::fprintf(stderr, "FAIL [%s]: matvec_checked failed to reject output/output overlap\n", isa_name(kt.isa));
+            return false;
+        }
+
+        /* Sparse zero column aliased to output IS permitted; verify actual computed output values! */
+        const uint8_t  m8_sp[2]  = {0x02u, 0x00u};
+        const uint16_t m16_sp[2] = {0x0108u, 0x0000u};
+        std::vector<uint8_t> sp_out8(64u), sp_want8(64u);
+        std::vector<uint8_t> sp_out16(64u), sp_want16(64u);
+        const uint8_t* sp_ins8[2]  = {buf_a.data(), sp_out8.data()};
+        const uint8_t* sp_ins16[2] = {buf_a.data(), sp_out16.data()};
+        uint8_t* sp_p8[1]  = {sp_out8.data()};
+        uint8_t* sp_p16[1] = {sp_out16.data()};
+        uint8_t* sp_w8[1]  = {sp_want8.data()};
+        uint8_t* sp_w16[1] = {sp_want16.data()};
+        for (const bool acc : {false, true}) {
+            /* [A1-R3-P2-3] Re-seed destinations inside each iteration so GF(2) acc != 0x00. */
+            std::fill(sp_out8.begin(), sp_out8.end(), uint8_t(0x55u));
+            std::fill(sp_want8.begin(), sp_want8.end(), uint8_t(0x55u));
+            std::fill(sp_out16.begin(), sp_out16.end(), uint8_t(0x66u));
+            std::fill(sp_want16.begin(), sp_want16.end(), uint8_t(0x66u));
+            if (lynx_internal::gf8_matvec_checked(&kt, m8_sp, 1u, 2u, sp_ins8, sp_p8, 64u, acc) != LYNX_SUCCESS ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_sp, 1u, 2u, sp_ins16, sp_p16, 64u, acc) != LYNX_SUCCESS) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked rejected valid sparse zero-col alias\n", isa_name(kt.isa));
+                return false;
+            }
+            ref_kt.gf8_matvec(m8_sp, 1u, 2u, sp_ins8, sp_w8, 64u, acc);
+            ref_kt.gf16_matvec(m16_sp, 1u, 2u, sp_ins16, sp_w16, 64u, acc);
+            const uint8_t expect8 = acc ? 0x57u : 0x02u;
+            const uint8_t expect16_lo = acc ? 0x4Eu : 0x28u;
+            const uint8_t expect16_hi = acc ? 0x6Eu : 0x08u;
+            if (sp_out8 != sp_want8 || sp_out16 != sp_want16 ||
+                sp_out8[0] != expect8 || sp_out16[0] != expect16_lo || sp_out16[1] != expect16_hi) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked output value mismatch acc=%d\n", isa_name(kt.isa), acc ? 1 : 0);
+                return false;
+            }
+        }
+
+        /* 7a. [A1-P1-1 / A1-R3-P1-1 / A1-R3-P2-4] Outputs overlapping KernelTable, matrix, inputs[], or outputs[] -> LYNX_OVERLAP + 0 mutations! */
+        {
+            lynx_internal::KernelTable mut_kt = kt;
+            unsigned char kt_snap[sizeof(lynx_internal::KernelTable)];
+            std::memcpy(kt_snap, &mut_kt, sizeof(kt_snap));
+            uint8_t* out_on_kt8[1]  = {reinterpret_cast<uint8_t*>(&mut_kt.gf8_matvec)};
+            uint8_t* out_on_kt16[1] = {reinterpret_cast<uint8_t*>(&mut_kt.gf16_matvec)};
+            if (lynx_internal::gf8_matvec_checked(&mut_kt, nullptr, 1u, 0u, nullptr, out_on_kt8, sizeof(mut_kt.gf8_matvec), false) != LYNX_OVERLAP ||
+                std::memcmp(&mut_kt, kt_snap, sizeof(kt_snap)) != 0 ||
+                lynx_internal::gf16_matvec_checked(&mut_kt, nullptr, 1u, 0u, nullptr, out_on_kt16, sizeof(mut_kt.gf16_matvec), false) != LYNX_OVERLAP ||
+                std::memcmp(&mut_kt, kt_snap, sizeof(kt_snap)) != 0) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked KernelTable overlap\n", isa_name(kt.isa));
+                return false;
+            }
+
+            uint8_t mut_m8[2] = {1u, 0u};
+            unsigned char m8_snap[sizeof(mut_m8)];
+            std::memcpy(m8_snap, mut_m8, sizeof(m8_snap));
+            const uint8_t in_two[2] = {2u, 0u};
+            const uint8_t* in_m8[2] = {in_two, nullptr};
+            uint8_t* out_on_m8[1] = {&mut_m8[1]};
+            if (lynx_internal::gf8_matvec_checked(&kt, mut_m8, 1u, 2u, in_m8, out_on_m8, 1u, false) != LYNX_OVERLAP ||
+                std::memcmp(mut_m8, m8_snap, sizeof(m8_snap)) != 0) {
+                std::fprintf(stderr, "FAIL [%s]: gf8 matvec_checked matrix overlap\n", isa_name(kt.isa));
+                return false;
+            }
+            uint16_t mut_m16[2] = {1u, 0u};
+            unsigned char m16_snap[sizeof(mut_m16)];
+            std::memcpy(m16_snap, mut_m16, sizeof(m16_snap));
+            uint8_t* out_on_m16[1] = {reinterpret_cast<uint8_t*>(&mut_m16[1])};
+            if (lynx_internal::gf16_matvec_checked(&kt, mut_m16, 1u, 2u, in_m8, out_on_m16, 2u, false) != LYNX_OVERLAP ||
+                std::memcmp(mut_m16, m16_snap, sizeof(m16_snap)) != 0) {
+                std::fprintf(stderr, "FAIL [%s]: gf16 matvec_checked matrix overlap\n", isa_name(kt.isa));
+                return false;
+            }
+
+            const uint8_t* in_desc[2] = {buf_a.data(), buf_b.data()};
+            unsigned char in_desc_snap[sizeof(in_desc)];
+            std::memcpy(in_desc_snap, in_desc, sizeof(in_desc_snap));
+            uint8_t* out_on_in[1] = {reinterpret_cast<uint8_t*>(&in_desc[1])};
+            if (lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, in_desc, out_on_in, sizeof(void*), false) != LYNX_OVERLAP ||
+                std::memcmp(in_desc, in_desc_snap, sizeof(in_desc_snap)) != 0 ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, 2u, in_desc, out_on_in, sizeof(void*), false) != LYNX_OVERLAP ||
+                std::memcmp(in_desc, in_desc_snap, sizeof(in_desc_snap)) != 0) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked inputs[] metadata overlap\n", isa_name(kt.isa));
+                return false;
+            }
+
+            uint8_t* out_desc[2] = {nullptr, buf_out.data()};
+            out_desc[0] = reinterpret_cast<uint8_t*>(&out_desc[1]);
+            unsigned char out_desc_snap[sizeof(out_desc)];
+            std::memcpy(out_desc_snap, out_desc, sizeof(out_desc_snap));
+            if (lynx_internal::gf8_matvec_checked(&kt, nullptr, 2u, 0u, nullptr, out_desc, sizeof(void*), false) != LYNX_OVERLAP ||
+                std::memcmp(out_desc, out_desc_snap, sizeof(out_desc_snap)) != 0 ||
+                buf_out != snap_out ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, 2u, 0u, nullptr, out_desc, sizeof(void*), false) != LYNX_OVERLAP ||
+                std::memcmp(out_desc, out_desc_snap, sizeof(out_desc_snap)) != 0 ||
+                buf_out != snap_out) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked outputs[] metadata overlap\n", isa_name(kt.isa));
+                return false;
+            }
+        }
+
+        /* 7b. [A1-P1-2 / A1-R3-P2-2] Dimension product, metadata byte-size & address-wrap overflow (SIZE_MAX-derived, 32/64-bit)! */
+        {
+            uint8_t* one_out[1] = {buf_out.data()};
+            const std::size_t cols_entry_ovf = (SIZE_MAX / 16u) + 1u;
+            const std::size_t cols_m16_ovf   = (SIZE_MAX / (16u * sizeof(*m16_12))) + 1u;
+            const std::size_t cols_ptr_ovf   = (SIZE_MAX / sizeof(*ins)) + 1u;
+            const std::size_t rows_ptr_ovf   = (SIZE_MAX / sizeof(*one_out)) + 1u;
+            const std::size_t cols_in_wrap   = SIZE_MAX / sizeof(*ins);
+            const std::size_t rows_out_wrap  = SIZE_MAX / sizeof(*one_out);
+            const std::size_t cols_m8_wrap   = SIZE_MAX / (16u * sizeof(*m8_12));
+            const std::size_t cols_m16_wrap  = SIZE_MAX / (16u * sizeof(*m16_12));
+            if (lynx_internal::gf8_matvec_checked(&kt, m8_12, 16u, cols_entry_ovf, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 16u, cols_entry_ovf, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 16u, cols_m16_ovf, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, cols_ptr_ovf, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, cols_ptr_ovf, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf8_matvec_checked(&kt, nullptr, rows_ptr_ovf, 0u, nullptr, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, rows_ptr_ovf, 0u, nullptr, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, cols_in_wrap, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, cols_in_wrap, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf8_matvec_checked(&kt, nullptr, rows_out_wrap, 0u, nullptr, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, rows_out_wrap, 0u, nullptr, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf8_matvec_checked(&kt, m8_12, 16u, cols_m8_wrap, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 16u, cols_m16_wrap, ins, one_out, 2u, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf8_matvec_checked(&kt, nullptr, 1u, 0u, nullptr, one_out, SIZE_MAX, false) != LYNX_OVERFLOW ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, 1u, 0u, nullptr, one_out, SIZE_MAX, false) != LYNX_OVERFLOW ||
+                buf_out != snap_out) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked overflow & address-wrap checks\n", isa_name(kt.isa));
+                return false;
+            }
+        }
+
+        /* 7c. [A1-P2-1 / A1-R3-P2-1 / A1-R3-P2-4] GF16 odd-length full-bytes disjointness (incl. bytes==1) with full snapshots! */
+        {
+            uint8_t odd_buf[8] = {0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};
+            unsigned char odd_snap[sizeof(odd_buf)];
+            std::memcpy(odd_snap, odd_buf, sizeof(odd_snap));
+            uint8_t* adj_out[2] = {odd_buf, odd_buf + 2u};
+            if (lynx_internal::gf16_matvec_checked(&kt, nullptr, 2u, 0u, nullptr, adj_out, 3u, false) != LYNX_OVERLAP ||
+                std::memcmp(odd_buf, odd_snap, sizeof(odd_snap)) != 0) {
+                std::fprintf(stderr, "FAIL [%s]: gf16 odd-byte full-span overlap check\n", isa_name(kt.isa));
+                return false;
+            }
+            /* [A1-R3-P2-1] bytes == 1 must enforce full validation (overlap & null rejection) and preserve byte when valid! */
+            uint8_t one_b = 0x55u;
+            uint8_t* dup_one[2] = {&one_b, &one_b};
+            uint8_t* ok_one[1] = {&one_b};
+            if (lynx_internal::gf16_matvec_checked(&kt, nullptr, 2u, 0u, nullptr, dup_one, 1u, false) != LYNX_OVERLAP ||
+                one_b != 0x55u ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, 1u, 2u, nullptr, nullptr, 1u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, 1u, 0u, nullptr, ok_one, 1u, false) != LYNX_SUCCESS ||
+                one_b != 0x55u) {
+                std::fprintf(stderr, "FAIL [%s]: gf16 bytes==1 full-span contract\n", isa_name(kt.isa));
+                return false;
+            }
+            /* Disjoint 3-byte buffers succeed and preserve trailing odd byte untouched! */
+            uint8_t* disj_out[2] = {odd_buf, odd_buf + 3u};
+            if (lynx_internal::gf16_matvec_checked(&kt, nullptr, 2u, 0u, nullptr, disj_out, 3u, false) != LYNX_SUCCESS ||
+                odd_buf[0] != 0u || odd_buf[1] != 0u || odd_buf[2] != 0x33u ||
+                odd_buf[3] != 0u || odd_buf[4] != 0u || odd_buf[5] != 0x66u ||
+                odd_buf[6] != 0x77u || odd_buf[7] != 0x88u) {
+                std::fprintf(stderr, "FAIL [%s]: gf16 odd-byte disjoint execution\n", isa_name(kt.isa));
+                return false;
+            }
+        }
+
+        /* 7d. [A1-P2-5 / A1-R3-P2-2] Checked-entrypoint null, no-work & kt==nullptr dispatch validation */
+        {
+            const uint8_t* null_active[2] = {buf_a.data(), nullptr};
+            uint8_t* one_out[1] = {buf_out.data()};
+            uint8_t* null_out_el[1] = {nullptr};
+            std::vector<uint8_t> d8(16u, 0x55u), d16(16u, 0x66u);
+            uint8_t* d8_p[1] = {d8.data()};
+            uint8_t* d16_p[1] = {d16.data()};
+            if (lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, ins, nullptr, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf8_matvec_checked(&kt, nullptr, 1u, 2u, ins, one_out, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, nullptr, one_out, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, ins, null_out_el, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf8_matvec_checked(&kt, m8_12, 1u, 2u, null_active, one_out, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, 2u, ins, nullptr, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf16_matvec_checked(&kt, m16_12, 1u, 2u, null_active, one_out, 16u, false) != LYNX_INVALID_ARGUMENT ||
+                lynx_internal::gf8_matvec_checked(&kt, nullptr, 0u, 2u, nullptr, nullptr, 16u, false) != LYNX_SUCCESS ||
+                lynx_internal::gf8_matvec_checked(&kt, nullptr, 2u, 2u, nullptr, nullptr, 0u, false) != LYNX_SUCCESS ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, 0u, 2u, nullptr, nullptr, 16u, false) != LYNX_SUCCESS ||
+                lynx_internal::gf16_matvec_checked(&kt, nullptr, 2u, 2u, nullptr, nullptr, 0u, false) != LYNX_SUCCESS ||
+                lynx_internal::gf8_matvec_checked(nullptr, m8_sp, 1u, 2u, ins, d8_p, 16u, false) != LYNX_SUCCESS ||
+                d8[0] != 0x02u ||
+                lynx_internal::gf16_matvec_checked(nullptr, m16_sp, 1u, 2u, ins, d16_p, 16u, false) != LYNX_SUCCESS ||
+                d16[0] != 0x28u || d16[1] != 0x08u) {
+                std::fprintf(stderr, "FAIL [%s]: matvec_checked null/no-work/kt==nullptr checks\n", isa_name(kt.isa));
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool test_dispatch_wrappers(const lynx_internal::KernelTable& ref_kt) {
+    uint64_t rng = UINT64_C(0xCAFEBABE13370001);
+    const std::size_t len = 258u;
+    std::vector<uint8_t> a(len), b(len), c(len), d(len), dst_got(len), dst_want(len);
+    fill_rand(a.data(), len, rng);
+    fill_rand(b.data(), len, rng);
+    fill_rand(c.data(), len, rng);
+    fill_rand(d.data(), len, rng);
+
+    dst_got = a; dst_want = a;
+    lynx_internal::xor_dispatch(dst_got.data(), b.data(), len);
+    ref_kt.xor_acc(dst_want.data(), b.data(), len);
+    if (dst_got != dst_want) return false;
+
+    lynx_internal::xor_diff_dispatch(a.data(), b.data(), dst_got.data(), len);
+    ref_kt.xor_diff(a.data(), b.data(), dst_want.data(), len);
+    if (dst_got != dst_want) return false;
+
+    lynx_internal::gf8_mul_dispatch(dst_got.data(), a.data(), 0x29u, len);
+    ref_kt.gf8_mul(dst_want.data(), a.data(), 0x29u, len);
+    if (dst_got != dst_want) return false;
+
+    lynx_internal::gf8_muladd_dispatch(dst_got.data(), b.data(), 0xE1u, len);
+    ref_kt.gf8_muladd(dst_want.data(), b.data(), 0xE1u, len);
+    if (dst_got != dst_want) return false;
+
+    lynx_internal::gf8_muladd_2way_dispatch(dst_got.data(), a.data(), 0x03u, b.data(), 0x20u, len);
+    ref_kt.gf8_muladd_2way(dst_want.data(), a.data(), 0x03u, b.data(), 0x20u, len);
+    if (dst_got != dst_want) return false;
+
+    lynx_internal::gf8_muladd_4way_dispatch(
+        dst_got.data(), a.data(), 0x11u, b.data(), 0x22u, c.data(), 0x33u, d.data(), 0x44u, len);
+    ref_kt.gf8_muladd_4way(
+        dst_want.data(), a.data(), 0x11u, b.data(), 0x22u, c.data(), 0x33u, d.data(), 0x44u, len);
+    if (dst_got != dst_want) return false;
+
+    const uint8_t m8[4] = {0x02u, 0x29u, 0xE1u, 0x01u};
+    const uint8_t* ins[2] = {a.data(), b.data()};
+    std::vector<uint8_t> o0(len), o1(len), w0(len), w1(len);
+    uint8_t* outs_g[2] = {o0.data(), o1.data()};
+    uint8_t* outs_w[2] = {w0.data(), w1.data()};
+    lynx_internal::gf8_matvec_dispatch(m8, 2u, 2u, ins, outs_g, len, false);
+    ref_kt.gf8_matvec(m8, 2u, 2u, ins, outs_w, len, false);
+    if (o0 != w0 || o1 != w1) return false;
+
+    lynx_internal::gf16_mul_dispatch(dst_got.data(), a.data(), 0x203Au, len);
+    ref_kt.gf16_mul(dst_want.data(), a.data(), 0x203Au, len);
+    if (dst_got != dst_want) return false;
+
+    lynx_internal::gf16_muladd_dispatch(dst_got.data(), b.data(), 0xF414u, len);
+    ref_kt.gf16_muladd(dst_want.data(), b.data(), 0xF414u, len);
+    if (dst_got != dst_want) return false;
+
+    const uint16_t m16[4] = {0x0108u, 0x203Au, 0xF414u, 0x0051u};
+    lynx_internal::gf16_matvec_dispatch(m16, 2u, 2u, ins, outs_g, len, false);
+    ref_kt.gf16_matvec(m16, 2u, 2u, ins, outs_w, len, false);
+    if (o0 != w0 || o1 != w1) return false;
+
+    return true;
+}
+
+} // namespace
+
+int main() {
+    if (!test_tables()) {
+        return 1;
+    }
+
+    const lynx_internal::KernelTable* scalar_kt =
+        lynx_internal::kernel_table_for_isa(LYNX_ISA_SCALAR);
+    if (scalar_kt == nullptr || scalar_kt->isa != LYNX_ISA_SCALAR) {
+        std::fprintf(stderr, "FAIL: missing SCALAR kernel table\n");
+        return 2;
+    }
+
+    const LynxCpuIsa all_isas[] = {
+        LYNX_ISA_SCALAR,
+        LYNX_ISA_SSSE3,
+        LYNX_ISA_AVX2,
+        LYNX_ISA_AVX2_GFNI,
+        LYNX_ISA_AVX512,
+        LYNX_ISA_AVX512_GFNI,
+        LYNX_ISA_NEON,
+    };
+
+    unsigned tested_count = 0u;
+    for (const LynxCpuIsa isa : all_isas) {
+        const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(isa);
+        if (!lynx_internal::isa_is_supported(isa)) {
+            if (kt != nullptr) {
+                std::fprintf(stderr, "FAIL: unsupported ISA %s returned non-null table\n", isa_name(isa));
+                return 3;
+            }
+            continue;
+        }
+        if (kt == nullptr || kt->isa != isa) {
+            std::fprintf(stderr, "FAIL: supported ISA %s returned null/mismatched table\n", isa_name(isa));
+            return 4;
+        }
+        if (!test_isa_tier(*kt, *scalar_kt)) {
+            return 5;
+        }
+        ++tested_count;
+    }
+
+    const lynx_internal::KernelTable& active = lynx_internal::active_kernel_table();
+    if (active.isa != lynx_internal::detect_host_isa()) {
+        std::fprintf(stderr, "FAIL: active_kernel_table ISA mismatch\n");
+        return 6;
+    }
+    if (lynx_internal::kernel_table_for_isa(LYNX_ISA_AUTO) != &active) {
+        std::fprintf(stderr, "FAIL: LYNX_ISA_AUTO did not resolve to active table\n");
+        return 7;
+    }
+    if (!test_dispatch_wrappers(*scalar_kt)) {
+        std::fprintf(stderr, "FAIL: top-level dispatch wrappers mismatch\n");
+        return 8;
+    }
+
+    std::printf(
+        "test_a1_kernels (C++20): PASS (%u supported ISA tiers verified bit-exact vs scalar, active=%s, GF(2^8) 0x11B & GF(2^16) u^2+u+0x20)\n",
+        tested_count, isa_name(active.isa));
+    return 0;
+}

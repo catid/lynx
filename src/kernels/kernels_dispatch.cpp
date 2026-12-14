@@ -1,5 +1,6 @@
 /*
- * kernels_dispatch.cpp — Strictly Baseline Runtime ISA Kernel Dispatcher.
+ * kernels_dispatch.cpp — Strictly Baseline Runtime ISA Kernel Dispatcher &
+ * Compile-Time Constant GF(2^8) (0x11B) Split-Nibble Tables (.rodata, 0 .init_array).
  */
 
 #define LYNX_ENFORCE_BASELINE_TU 1
@@ -7,46 +8,530 @@
 
 namespace lynx_internal {
 
+namespace {
+
+consteval uint8_t dispatch_gf8_mul_const(uint8_t a, uint8_t b) noexcept {
+    uint8_t res = 0u;
+    uint8_t aa  = a;
+    uint8_t bb  = b;
+    for (unsigned bit = 0u; bit < 8u; ++bit) {
+        if ((bb & 1u) != 0u) {
+            res = static_cast<uint8_t>(res ^ aa);
+        }
+        const bool hi = (aa & 0x80u) != 0u;
+        aa = static_cast<uint8_t>(aa << 1u);
+        if (hi) {
+            aa = static_cast<uint8_t>(aa ^ 0x1Bu); /* AES poly 0x11B */
+        }
+        bb = static_cast<uint8_t>(bb >> 1u);
+    }
+    return res;
+}
+
+consteval Gf8NibbleTables dispatch_build_gf8_tables() noexcept {
+    Gf8NibbleTables tbl{};
+    for (unsigned c = 0u; c < 256u; ++c) {
+        const uint8_t cb = static_cast<uint8_t>(c);
+        tbl.x20[c] = dispatch_gf8_mul_const(0x20u, cb);
+        for (unsigned n = 0u; n < 16u; ++n) {
+            tbl.lo[c][n] = dispatch_gf8_mul_const(cb, static_cast<uint8_t>(n));
+            tbl.hi[c][n] = dispatch_gf8_mul_const(cb, static_cast<uint8_t>(n << 4u));
+        }
+    }
+    return tbl;
+}
+
+constexpr KernelTable kKernelTableScalar = {
+    LYNX_ISA_SCALAR,
+    &xor_scalar,
+    &xor_diff_scalar,
+    &gf8_mul_scalar,
+    &gf8_muladd_scalar,
+    &gf8_muladd_2way_scalar,
+    &gf8_muladd_4way_scalar,
+    &gf8_matvec_scalar,
+    &gf16_mul_scalar,
+    &gf16_muladd_scalar,
+    &gf16_matvec_scalar,
+};
+
+#if defined(LYNX_HAS_SSSE3_KERNELS)
+constexpr KernelTable kKernelTableSsse3 = {
+    LYNX_ISA_SSSE3,
+    &xor_ssse3,
+    &xor_diff_ssse3,
+    &gf8_mul_ssse3,
+    &gf8_muladd_ssse3,
+    &gf8_muladd_2way_ssse3,
+    &gf8_muladd_4way_ssse3,
+    &gf8_matvec_ssse3,
+    &gf16_mul_ssse3,
+    &gf16_muladd_ssse3,
+    &gf16_matvec_ssse3,
+};
+#endif
+
+#if defined(LYNX_HAS_AVX2_KERNELS)
+constexpr KernelTable kKernelTableAvx2 = {
+    LYNX_ISA_AVX2,
+    &xor_avx2,
+    &xor_diff_avx2,
+    &gf8_mul_avx2,
+    &gf8_muladd_avx2,
+    &gf8_muladd_2way_avx2,
+    &gf8_muladd_4way_avx2,
+    &gf8_matvec_avx2,
+    &gf16_mul_avx2,
+    &gf16_muladd_avx2,
+    &gf16_matvec_avx2,
+};
+#endif
+
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+constexpr KernelTable kKernelTableAvx2Gfni = {
+    LYNX_ISA_AVX2_GFNI,
+    &xor_avx2_gfni,
+    &xor_diff_avx2_gfni,
+    &gf8_mul_avx2_gfni,
+    &gf8_muladd_avx2_gfni,
+    &gf8_muladd_2way_avx2_gfni,
+    &gf8_muladd_4way_avx2_gfni,
+    &gf8_matvec_avx2_gfni,
+    &gf16_mul_avx2_gfni,
+    &gf16_muladd_avx2_gfni,
+    &gf16_matvec_avx2_gfni,
+};
+#endif
+
+#if defined(LYNX_HAS_AVX512_KERNELS)
+constexpr KernelTable kKernelTableAvx512 = {
+    LYNX_ISA_AVX512,
+    &xor_avx512,
+    &xor_diff_avx512,
+    &gf8_mul_avx512,
+    &gf8_muladd_avx512,
+    &gf8_muladd_2way_avx512,
+    &gf8_muladd_4way_avx512,
+    &gf8_matvec_avx512,
+    &gf16_mul_avx512,
+    &gf16_muladd_avx512,
+    &gf16_matvec_avx512,
+};
+#endif
+
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+constexpr KernelTable kKernelTableAvx512Gfni = {
+    LYNX_ISA_AVX512_GFNI,
+    &xor_avx512_gfni,
+    &xor_diff_avx512_gfni,
+    &gf8_mul_avx512_gfni,
+    &gf8_muladd_avx512_gfni,
+    &gf8_muladd_2way_avx512_gfni,
+    &gf8_muladd_4way_avx512_gfni,
+    &gf8_matvec_avx512_gfni,
+    &gf16_mul_avx512_gfni,
+    &gf16_muladd_avx512_gfni,
+    &gf16_matvec_avx512_gfni,
+};
+#endif
+
+#if defined(LYNX_HAS_NEON_KERNELS)
+constexpr KernelTable kKernelTableNeon = {
+    LYNX_ISA_NEON,
+    &xor_neon,
+    &xor_diff_neon,
+    &gf8_mul_neon,
+    &gf8_muladd_neon,
+    &gf8_muladd_2way_neon,
+    &gf8_muladd_4way_neon,
+    &gf8_matvec_neon,
+    &gf16_mul_neon,
+    &gf16_muladd_neon,
+    &gf16_matvec_neon,
+};
+#endif
+
+} // namespace
+
+constinit const Gf8NibbleTables kGf8Tables = dispatch_build_gf8_tables();
+
+const KernelTable* kernel_table_for_isa(LynxCpuIsa isa) noexcept {
+    if (isa == LYNX_ISA_AUTO) {
+        isa = detect_host_isa();
+    }
+    if (!isa_is_supported(isa)) {
+        return nullptr;
+    }
+    switch (isa) {
+        case LYNX_ISA_SCALAR:
+            return &kKernelTableScalar;
+#if defined(LYNX_HAS_SSSE3_KERNELS)
+        case LYNX_ISA_SSSE3:
+            return &kKernelTableSsse3;
+#endif
+#if defined(LYNX_HAS_AVX2_KERNELS)
+        case LYNX_ISA_AVX2:
+            return &kKernelTableAvx2;
+#endif
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+        case LYNX_ISA_AVX2_GFNI:
+            return &kKernelTableAvx2Gfni;
+#endif
+#if defined(LYNX_HAS_AVX512_KERNELS)
+        case LYNX_ISA_AVX512:
+            return &kKernelTableAvx512;
+#endif
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+        case LYNX_ISA_AVX512_GFNI:
+            return &kKernelTableAvx512Gfni;
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+        case LYNX_ISA_NEON:
+            return &kKernelTableNeon;
+#endif
+        default:
+            return nullptr;
+    }
+}
+
+const KernelTable& active_kernel_table() noexcept {
+    const KernelTable* tbl = kernel_table_for_isa(detect_host_isa());
+    return (tbl != nullptr) ? *tbl : kKernelTableScalar;
+}
+
+void xor_dispatch(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept {
+    active_kernel_table().xor_acc(dst, src, bytes);
+}
+
 void xor_diff_dispatch(
     const uint8_t* a,
     const uint8_t* b,
     uint8_t*       dst,
     std::size_t    bytes) noexcept {
-    switch (detect_host_isa()) {
-#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-        case LYNX_ISA_AVX512_GFNI:
-            xor_diff_avx512_gfni(a, b, dst, bytes);
-            return;
-#endif
-#if defined(LYNX_HAS_AVX512_KERNELS)
-        case LYNX_ISA_AVX512:
-            xor_diff_avx512(a, b, dst, bytes);
-            return;
-#endif
-#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
-        case LYNX_ISA_AVX2_GFNI:
-            xor_diff_avx2_gfni(a, b, dst, bytes);
-            return;
-#endif
-#if defined(LYNX_HAS_AVX2_KERNELS)
-        case LYNX_ISA_AVX2:
-            xor_diff_avx2(a, b, dst, bytes);
-            return;
-#endif
-#if defined(LYNX_HAS_SSSE3_KERNELS)
-        case LYNX_ISA_SSSE3:
-            xor_diff_ssse3(a, b, dst, bytes);
-            return;
-#endif
-#if defined(LYNX_HAS_NEON_KERNELS)
-        case LYNX_ISA_NEON:
-            xor_diff_neon(a, b, dst, bytes);
-            return;
-#endif
-        default:
-            xor_diff_scalar(a, b, dst, bytes);
-            return;
+    active_kernel_table().xor_diff(a, b, dst, bytes);
+}
+
+void gf8_mul_dispatch(
+    uint8_t*       dst,
+    const uint8_t* src,
+    uint8_t        coeff,
+    std::size_t    bytes) noexcept {
+    active_kernel_table().gf8_mul(dst, src, coeff, bytes);
+}
+
+void gf8_muladd_dispatch(
+    uint8_t*       dst,
+    const uint8_t* src,
+    uint8_t        coeff,
+    std::size_t    bytes) noexcept {
+    active_kernel_table().gf8_muladd(dst, src, coeff, bytes);
+}
+
+void gf8_muladd_2way_dispatch(
+    uint8_t*       dst,
+    const uint8_t* src0,
+    uint8_t        c0,
+    const uint8_t* src1,
+    uint8_t        c1,
+    std::size_t    bytes) noexcept {
+    active_kernel_table().gf8_muladd_2way(dst, src0, c0, src1, c1, bytes);
+}
+
+void gf8_muladd_4way_dispatch(
+    uint8_t*       dst,
+    const uint8_t* src0,
+    uint8_t        c0,
+    const uint8_t* src1,
+    uint8_t        c1,
+    const uint8_t* src2,
+    uint8_t        c2,
+    const uint8_t* src3,
+    uint8_t        c3,
+    std::size_t    bytes) noexcept {
+    active_kernel_table().gf8_muladd_4way(dst, src0, c0, src1, c1, src2, c2, src3, c3, bytes);
+}
+
+void gf8_matvec_dispatch(
+    const uint8_t*        matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf8_matvec(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+}
+
+void gf16_mul_dispatch(
+    uint8_t*       dst,
+    const uint8_t* src,
+    uint16_t       coeff,
+    std::size_t    bytes) noexcept {
+    active_kernel_table().gf16_mul(dst, src, coeff, bytes);
+}
+
+void gf16_muladd_dispatch(
+    uint8_t*       dst,
+    const uint8_t* src,
+    uint16_t       coeff,
+    std::size_t    bytes) noexcept {
+    active_kernel_table().gf16_muladd(dst, src, coeff, bytes);
+}
+
+void gf16_matvec_dispatch(
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf16_matvec(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+}
+
+namespace {
+
+inline bool matvec_span_valid(const void* ptr, std::size_t len, std::uintptr_t* lo, std::uintptr_t* hi) noexcept {
+    if (len == 0u) {
+        *lo = 0u;
+        *hi = 0u;
+        return true;
     }
+    if (ptr == nullptr) {
+        return false;
+    }
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr);
+    if (base > UINTPTR_MAX - len) {
+        return false;
+    }
+    *lo = base;
+    *hi = base + len;
+    return true;
+}
+
+inline bool matvec_spans_overlap(
+    std::uintptr_t a_lo, std::uintptr_t a_hi,
+    std::uintptr_t b_lo, std::uintptr_t b_hi) noexcept {
+    if (a_lo == a_hi || b_lo == b_hi) {
+        return false;
+    }
+    return a_lo < b_hi && b_lo < a_hi;
+}
+
+inline bool gf8_col_is_nonzero(const uint8_t* matrix, std::size_t rows, std::size_t cols, std::size_t c) noexcept {
+    for (std::size_t r = 0u; r < rows; ++r) {
+        if (matrix[r * cols + c] != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool gf16_col_is_nonzero(const uint16_t* matrix, std::size_t rows, std::size_t cols, std::size_t c) noexcept {
+    for (std::size_t r = 0u; r < rows; ++r) {
+        if (matrix[r * cols + c] != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+LynxResult gf8_matvec_checked(
+    const KernelTable*    kt,
+    const uint8_t*        matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (rows == 0u || bytes == 0u) {
+        return LYNX_SUCCESS;
+    }
+    if (outputs == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (cols > 0u && (matrix == nullptr || inputs == nullptr)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (cols > 0u && rows > SIZE_MAX / cols) {
+        return LYNX_OVERFLOW;
+    }
+    const std::size_t entries = rows * cols;
+    if (entries > SIZE_MAX / sizeof(*matrix) ||
+        cols > SIZE_MAX / sizeof(*inputs) ||
+        rows > SIZE_MAX / sizeof(*outputs)) {
+        return LYNX_OVERFLOW;
+    }
+
+    const KernelTable* const table_ptr = (kt != nullptr) ? kt : &active_kernel_table();
+    std::uintptr_t kt_lo = 0u, kt_hi = 0u;
+    std::uintptr_t mat_lo = 0u, mat_hi = 0u;
+    std::uintptr_t in_arr_lo = 0u, in_arr_hi = 0u;
+    std::uintptr_t out_arr_lo = 0u, out_arr_hi = 0u;
+    if (!matvec_span_valid(table_ptr, sizeof(KernelTable), &kt_lo, &kt_hi) ||
+        !matvec_span_valid(matrix, entries * sizeof(*matrix), &mat_lo, &mat_hi) ||
+        !matvec_span_valid(inputs, cols * sizeof(*inputs), &in_arr_lo, &in_arr_hi) ||
+        !matvec_span_valid(outputs, rows * sizeof(*outputs), &out_arr_lo, &out_arr_hi)) {
+        return LYNX_OVERFLOW;
+    }
+    if (table_ptr->gf8_matvec == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    for (std::size_t r = 0u; r < rows; ++r) {
+        if (outputs[r] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        std::uintptr_t r_lo = 0u, r_hi = 0u;
+        if (!matvec_span_valid(outputs[r], bytes, &r_lo, &r_hi)) {
+            return LYNX_OVERFLOW;
+        }
+        if (matvec_spans_overlap(r_lo, r_hi, kt_lo, kt_hi) ||
+            matvec_spans_overlap(r_lo, r_hi, mat_lo, mat_hi) ||
+            matvec_spans_overlap(r_lo, r_hi, in_arr_lo, in_arr_hi) ||
+            matvec_spans_overlap(r_lo, r_hi, out_arr_lo, out_arr_hi)) {
+            return LYNX_OVERLAP;
+        }
+        for (std::size_t r2 = r + 1u; r2 < rows; ++r2) {
+            if (outputs[r2] == nullptr) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+            std::uintptr_t r2_lo = 0u, r2_hi = 0u;
+            if (!matvec_span_valid(outputs[r2], bytes, &r2_lo, &r2_hi)) {
+                return LYNX_OVERFLOW;
+            }
+            if (matvec_spans_overlap(r_lo, r_hi, r2_lo, r2_hi)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    for (std::size_t c = 0u; c < cols; ++c) {
+        if (!gf8_col_is_nonzero(matrix, rows, cols, c)) {
+            continue; /* Sparse zero columns are never dereferenced. */
+        }
+        if (inputs[c] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        std::uintptr_t c_lo = 0u, c_hi = 0u;
+        if (!matvec_span_valid(inputs[c], bytes, &c_lo, &c_hi)) {
+            return LYNX_OVERFLOW;
+        }
+        for (std::size_t r = 0u; r < rows; ++r) {
+            std::uintptr_t r_lo = 0u, r_hi = 0u;
+            (void)matvec_span_valid(outputs[r], bytes, &r_lo, &r_hi);
+            if (matvec_spans_overlap(r_lo, r_hi, c_lo, c_hi)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    table_ptr->gf8_matvec(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+    return LYNX_SUCCESS;
+}
+
+LynxResult gf16_matvec_checked(
+    const KernelTable*    kt,
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (rows == 0u || bytes == 0u) {
+        return LYNX_SUCCESS;
+    }
+    if (outputs == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (cols > 0u && (matrix == nullptr || inputs == nullptr)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (cols > 0u && rows > SIZE_MAX / cols) {
+        return LYNX_OVERFLOW;
+    }
+    const std::size_t entries = rows * cols;
+    if (entries > SIZE_MAX / sizeof(*matrix) ||
+        cols > SIZE_MAX / sizeof(*inputs) ||
+        rows > SIZE_MAX / sizeof(*outputs)) {
+        return LYNX_OVERFLOW;
+    }
+
+    const KernelTable* const table_ptr = (kt != nullptr) ? kt : &active_kernel_table();
+    std::uintptr_t kt_lo = 0u, kt_hi = 0u;
+    std::uintptr_t mat_lo = 0u, mat_hi = 0u;
+    std::uintptr_t in_arr_lo = 0u, in_arr_hi = 0u;
+    std::uintptr_t out_arr_lo = 0u, out_arr_hi = 0u;
+    if (!matvec_span_valid(table_ptr, sizeof(KernelTable), &kt_lo, &kt_hi) ||
+        !matvec_span_valid(matrix, entries * sizeof(*matrix), &mat_lo, &mat_hi) ||
+        !matvec_span_valid(inputs, cols * sizeof(*inputs), &in_arr_lo, &in_arr_hi) ||
+        !matvec_span_valid(outputs, rows * sizeof(*outputs), &out_arr_lo, &out_arr_hi)) {
+        return LYNX_OVERFLOW;
+    }
+    if (table_ptr->gf16_matvec == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    /* Validate disjointness over full supplied `bytes` (incl. `bytes == 1`). */
+    for (std::size_t r = 0u; r < rows; ++r) {
+        if (outputs[r] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        std::uintptr_t r_lo = 0u, r_hi = 0u;
+        if (!matvec_span_valid(outputs[r], bytes, &r_lo, &r_hi)) {
+            return LYNX_OVERFLOW;
+        }
+        if (matvec_spans_overlap(r_lo, r_hi, kt_lo, kt_hi) ||
+            matvec_spans_overlap(r_lo, r_hi, mat_lo, mat_hi) ||
+            matvec_spans_overlap(r_lo, r_hi, in_arr_lo, in_arr_hi) ||
+            matvec_spans_overlap(r_lo, r_hi, out_arr_lo, out_arr_hi)) {
+            return LYNX_OVERLAP;
+        }
+        for (std::size_t r2 = r + 1u; r2 < rows; ++r2) {
+            if (outputs[r2] == nullptr) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+            std::uintptr_t r2_lo = 0u, r2_hi = 0u;
+            if (!matvec_span_valid(outputs[r2], bytes, &r2_lo, &r2_hi)) {
+                return LYNX_OVERFLOW;
+            }
+            if (matvec_spans_overlap(r_lo, r_hi, r2_lo, r2_hi)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    for (std::size_t c = 0u; c < cols; ++c) {
+        if (!gf16_col_is_nonzero(matrix, rows, cols, c)) {
+            continue; /* Sparse zero columns are never dereferenced. */
+        }
+        if (inputs[c] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        std::uintptr_t c_lo = 0u, c_hi = 0u;
+        if (!matvec_span_valid(inputs[c], bytes, &c_lo, &c_hi)) {
+            return LYNX_OVERFLOW;
+        }
+        for (std::size_t r = 0u; r < rows; ++r) {
+            std::uintptr_t r_lo = 0u, r_hi = 0u;
+            (void)matvec_span_valid(outputs[r], bytes, &r_lo, &r_hi);
+            if (matvec_spans_overlap(r_lo, r_hi, c_lo, c_hi)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    const std::size_t n = bytes & ~std::size_t(1u);
+    if (n == 0u) {
+        return LYNX_SUCCESS;
+    }
+
+    table_ptr->gf16_matvec(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+    return LYNX_SUCCESS;
 }
 
 } // namespace lynx_internal

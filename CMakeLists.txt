@@ -437,6 +437,7 @@ set_target_properties(lynx PROPERTIES
     CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
     INTERPROCEDURAL_OPTIMIZATION OFF
+    UNITY_BUILD OFF
 )
 
 target_include_directories(lynx
@@ -465,6 +466,8 @@ if(LYNX_BUILD_SHARED)
         CXX_EXTENSIONS OFF
         POSITION_INDEPENDENT_CODE ON
         INTERPROCEDURAL_OPTIMIZATION OFF
+        WINDOWS_EXPORT_ALL_SYMBOLS OFF
+        UNITY_BUILD OFF
     )
     target_include_directories(lynx_shared
         PUBLIC
@@ -512,6 +515,9 @@ function(lynx_add_sources)
         if(TARGET lynx_shared)
             target_sources(lynx_shared PRIVATE "${_src}")
         endif()
+        set_source_files_properties("${_src}" PROPERTIES
+            SKIP_UNITY_BUILD_INCLUSION ON
+        )
         if(_flags)
             set_source_files_properties("${_src}" PROPERTIES
                 COMPILE_OPTIONS "${_flags}"
@@ -525,11 +531,17 @@ lynx_add_sources(ISA BASELINE
     src/core/lynx_cpu.cpp
     src/core/lynx_alloc.cpp
     src/wire/lynx_wire.cpp
+    src/io/lynx_io_coalescer.cpp
+    src/integrity/lynx_sha256.cpp
     src/api/lynx_api.cpp
 )
 
 include(cmake/kernels.cmake)
 include(cmake/c_api.cmake)
+include(cmake/track_clay.cmake OPTIONAL)
+include(cmake/track_cyclic.cmake OPTIONAL)
+include(cmake/track_lrc.cmake OPTIONAL)
+include(cmake/track_bench.cmake OPTIONAL)
 
 # ----------------------------------------------------------------------------
 # Unit, ABI & API Tests (CTest)
@@ -650,6 +662,63 @@ if(LYNX_BUILD_TESTS)
         target_link_options(test_a0_cpu PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
     add_test(NAME test_a0_cpu COMMAND test_a0_cpu)
+
+    # 6. A1: 7-ISA GF(2^8) & GF(2^16) differential kernel tests (static link)
+    add_executable(test_a1_kernels tests/test_a1_kernels.cpp)
+    set_target_properties(test_a1_kernels PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INTERPROCEDURAL_OPTIMIZATION OFF
+    )
+    target_include_directories(test_a1_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_a1_kernels PRIVATE lynx::lynx)
+    target_compile_options(test_a1_kernels PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
+    if(NOT MSVC)
+        target_compile_options(test_a1_kernels PRIVATE -Wold-style-cast -Wundef)
+    endif()
+    if(LYNX_SANITIZER_FLAGS)
+        target_link_options(test_a1_kernels PRIVATE ${LYNX_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME test_a1_kernels COMMAND test_a1_kernels)
+
+    # 7. A2: 4 KiB-aligned 3-level I/O coalescer unit tests (static link)
+    add_executable(test_a2_io tests/test_a2_io.cpp)
+    set_target_properties(test_a2_io PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INTERPROCEDURAL_OPTIMIZATION OFF
+    )
+    target_include_directories(test_a2_io PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_a2_io PRIVATE lynx::lynx)
+    target_compile_options(test_a2_io PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
+    if(NOT MSVC)
+        target_compile_options(test_a2_io PRIVATE -Wold-style-cast -Wundef)
+    endif()
+    if(LYNX_SANITIZER_FLAGS)
+        target_link_options(test_a2_io PRIVATE ${LYNX_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME test_a2_io COMMAND test_a2_io)
+
+    # 8. A3: Portable SHA-256 KATs & Verify-Then-Commit integrity tests (static link)
+    add_executable(test_a3_integrity tests/test_a3_integrity.cpp)
+    set_target_properties(test_a3_integrity PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INTERPROCEDURAL_OPTIMIZATION OFF
+    )
+    target_include_directories(test_a3_integrity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_a3_integrity PRIVATE lynx::lynx)
+    target_compile_options(test_a3_integrity PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
+    if(NOT MSVC)
+        target_compile_options(test_a3_integrity PRIVATE -Wold-style-cast -Wundef)
+    endif()
+    if(LYNX_SANITIZER_FLAGS)
+        target_link_options(test_a3_integrity PRIVATE ${LYNX_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME test_a3_integrity COMMAND test_a3_integrity)
 endif()
 
 # ----------------------------------------------------------------------------

@@ -1,0 +1,861 @@
+/*
+ * lynx_sha256.cpp — Strictly Baseline Portable FIPS 180-4 SHA-256 &
+ * Atomic Verify-Then-Commit (VTC) Integrity Engine.
+ *
+ * Zero SIMD, zero SHA-NI/MOVBE/BMI/POPCNT, zero hidden malloc,
+ * zero COMDATs, zero .init_array.
+ */
+
+#define LYNX_ENFORCE_BASELINE_TU 1
+#include "core/lynx_internal.hpp"
+#include "integrity/lynx_sha256.hpp"
+
+#include <cstring>
+
+namespace lynx_internal {
+namespace integrity {
+
+namespace {
+
+constexpr uint64_t kStripeDigestHeaderBytes =
+    static_cast<uint64_t>(LYNX_STRIPE_DIGEST_DOMAIN_BYTES) +
+    static_cast<uint64_t>(LYNX_HASH_BYTES) + UINT64_C(16); /* 15 + 32 + 16 = 63 */
+
+constexpr uint64_t kLeafDigestHeaderBytes =
+    static_cast<uint64_t>(LYNX_LEAF_DIGEST_DOMAIN_BYTES) +
+    static_cast<uint64_t>(LYNX_HASH_BYTES) + UINT64_C(36); /* 13 + 32 + 36 = 81 */
+
+constexpr uint32_t kSha256K[64] = {
+    0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u,
+    0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
+    0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u,
+    0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
+    0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu,
+    0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
+    0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u,
+    0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
+    0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u,
+    0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
+    0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u,
+    0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
+    0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u,
+    0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+    0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u,
+    0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u,
+};
+
+inline uint32_t sha_rotr32(uint32_t x, unsigned n) noexcept {
+    return static_cast<uint32_t>((x >> n) | (x << (32u - n)));
+}
+
+inline uint32_t sha_load_be32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24u) |
+           (static_cast<uint32_t>(p[1]) << 16u) |
+           (static_cast<uint32_t>(p[2]) << 8u)  |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline void sha_store_be32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8u)  & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+inline void sha_store_le32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u)  & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline void sha_store_le64(uint8_t* p, uint64_t v) noexcept {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        p[i] = static_cast<uint8_t>((v >> (8u * i)) & 0xFFu);
+    }
+}
+
+inline bool stripe_digest_len_fits(std::size_t k, std::size_t shard_bytes) noexcept {
+    if (k == 0u) {
+        return false;
+    }
+    const uint64_t max_shard_bytes =
+        (kSha256MaxBytes - kStripeDigestHeaderBytes) / static_cast<uint64_t>(k);
+    return static_cast<uint64_t>(shard_bytes) <= max_shard_bytes;
+}
+
+void sha256_compress(uint32_t state[8], const uint8_t block[64]) noexcept {
+    uint32_t w[64];
+    for (unsigned i = 0u; i < 16u; ++i) {
+        w[i] = sha_load_be32(block + i * 4u);
+    }
+    for (unsigned i = 16u; i < 64u; ++i) {
+        const uint32_t s0 = sha_rotr32(w[i - 15u], 7u) ^ sha_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+        const uint32_t s1 = sha_rotr32(w[i - 2u], 17u) ^ sha_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = state[0];
+    uint32_t b = state[1];
+    uint32_t c = state[2];
+    uint32_t d = state[3];
+    uint32_t e = state[4];
+    uint32_t f = state[5];
+    uint32_t g = state[6];
+    uint32_t h = state[7];
+
+    for (unsigned i = 0u; i < 64u; ++i) {
+        const uint32_t S1   = sha_rotr32(e, 6u) ^ sha_rotr32(e, 11u) ^ sha_rotr32(e, 25u);
+        const uint32_t ch   = (e & f) ^ ((~e) & g);
+        const uint32_t tmp1 = h + S1 + ch + kSha256K[i] + w[i];
+        const uint32_t S0   = sha_rotr32(a, 2u) ^ sha_rotr32(a, 13u) ^ sha_rotr32(a, 22u);
+        const uint32_t maj  = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t tmp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + tmp1;
+        d = c;
+        c = b;
+        b = a;
+        a = tmp1 + tmp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+inline bool mask_has_node(const lynx_mask_t& mask, std::size_t idx) noexcept {
+    return (mask.words[idx >> 6u] & (UINT64_C(1) << (idx & 63u))) != 0u;
+}
+
+/* Reject any mask bit at positions [n, LYNX_MAX_NODES) without shifting by 64. */
+bool mask_has_stray_bits(const lynx_mask_t& mask, std::size_t n) noexcept {
+    constexpr std::size_t kMaskWords = sizeof(mask.words) / sizeof(mask.words[0]);
+    for (std::size_t w = 0u; w < kMaskWords; ++w) {
+        const std::size_t base = w * 64u;
+        uint64_t allowed = 0u;
+        if (base < n) {
+            const std::size_t rem = n - base;
+            allowed = (rem >= 64u) ? UINT64_MAX : ((UINT64_C(1) << rem) - UINT64_C(1));
+        }
+        if ((mask.words[w] & ~allowed) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool range_strictly_after(const lynx_range_t& prev, const lynx_range_t& cur) noexcept {
+    if (cur.node > prev.node) {
+        return true;
+    }
+    if (cur.node < prev.node) {
+        return false;
+    }
+    /* Same node: cur must begin at or after prev's end (canonical non-overlapping order). */
+    const uint64_t prev_end = prev.off + prev.len;
+    return cur.off >= prev_end;
+}
+
+/* Shared validator for leaf range + payload used by BOTH compute_leaf_digest & verify_leaf_digests. */
+LynxResult validate_leaf_range_and_payload(
+    const lynx_range_t& range,
+    const void*         payload,
+    std::size_t         payload_bytes) noexcept {
+    if (range.node >= LYNX_MAX_NODES || range.role != LYNX_STORED) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (range.len == 0u) {
+        return LYNX_BAD_SLICE;
+    }
+    if (range.off > UINT64_MAX - range.len) {
+        return LYNX_OVERFLOW;
+    }
+    if (range.len > kSha256MaxBytes - kLeafDigestHeaderBytes) {
+        return LYNX_OVERFLOW;
+    }
+    /* Validate positive-length null payload as LYNX_INVALID_ARGUMENT BEFORE LYNX_INVALID_SIZE. */
+    if (payload_bytes != 0u && payload == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (static_cast<uint64_t>(payload_bytes) != range.len) {
+        return LYNX_INVALID_SIZE;
+    }
+    if (payload == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    return LYNX_SUCCESS;
+}
+
+/* Overflow-safe address interval overlap checking for atomic VTC publishers. */
+struct AddrSpan {
+    std::uintptr_t lo;
+    std::uintptr_t hi; /* Half-open [lo, hi); empty iff lo == hi */
+};
+
+bool make_addr_span(
+    const void* ptr,
+    std::size_t count,
+    std::size_t elem_size,
+    AddrSpan*   out) noexcept {
+    if (count == 0u || elem_size == 0u) {
+        out->lo = 0u;
+        out->hi = 0u;
+        return true;
+    }
+    if (ptr == nullptr) {
+        return false;
+    }
+    if (count > SIZE_MAX / elem_size) {
+        return false;
+    }
+    const std::size_t bytes = count * elem_size;
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(ptr);
+    if (base > UINTPTR_MAX - bytes) {
+        return false;
+    }
+    out->lo = base;
+    out->hi = base + bytes;
+    return true;
+}
+
+inline bool addr_spans_overlap(const AddrSpan& a, const AddrSpan& b) noexcept {
+    if (a.lo == a.hi || b.lo == b.hi) {
+        return false;
+    }
+    return a.lo < b.hi && b.lo < a.hi;
+}
+
+} // namespace
+
+void sha256_init(Sha256Ctx* ctx) noexcept {
+    if (ctx == nullptr) {
+        return;
+    }
+    ctx->state[0] = 0x6A09E667u;
+    ctx->state[1] = 0xBB67AE85u;
+    ctx->state[2] = 0x3C6EF372u;
+    ctx->state[3] = 0xA54FF53Au;
+    ctx->state[4] = 0x510E527Fu;
+    ctx->state[5] = 0x9B05688Cu;
+    ctx->state[6] = 0x1F83D9ABu;
+    ctx->state[7] = 0x5BE0CD19u;
+    ctx->total_bytes = 0u;
+    ctx->block_len   = 0u;
+    ctx->overflow    = false;
+    std::memset(ctx->block, 0, sizeof(ctx->block));
+}
+
+bool sha256_update_checked(Sha256Ctx* ctx, const void* data, std::size_t len) noexcept {
+    if (ctx == nullptr || ctx->overflow) {
+        return false;
+    }
+    if (ctx->total_bytes > kSha256MaxBytes) {
+        ctx->overflow = true;
+        return false;
+    }
+    if (len == 0u) {
+        return true;
+    }
+    if (data == nullptr) {
+        return false;
+    }
+    const uint64_t len64 = static_cast<uint64_t>(len);
+    if (len64 > kSha256MaxBytes - ctx->total_bytes) {
+        ctx->overflow = true;
+        return false;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    ctx->total_bytes += len64;
+
+    if (ctx->block_len > 0u) {
+        const std::size_t space = 64u - ctx->block_len;
+        const std::size_t take  = (len < space) ? len : space;
+        std::memcpy(ctx->block + ctx->block_len, p, take);
+        ctx->block_len += take;
+        p += take;
+        len -= take;
+        if (ctx->block_len == 64u) {
+            sha256_compress(ctx->state, ctx->block);
+            ctx->block_len = 0u;
+        }
+    }
+
+    while (len >= 64u) {
+        sha256_compress(ctx->state, p);
+        p += 64u;
+        len -= 64u;
+    }
+
+    if (len > 0u) {
+        std::memcpy(ctx->block, p, len);
+        ctx->block_len = len;
+    }
+    return true;
+}
+
+bool sha256_final_checked(Sha256Ctx* ctx, uint8_t out[LYNX_HASH_BYTES]) noexcept {
+    if (ctx == nullptr || out == nullptr || ctx->overflow || ctx->total_bytes > kSha256MaxBytes) {
+        return false;
+    }
+    const uint64_t bit_len = ctx->total_bytes << 3u;
+    ctx->block[ctx->block_len++] = 0x80u;
+    if (ctx->block_len > 56u) {
+        std::memset(ctx->block + ctx->block_len, 0, 64u - ctx->block_len);
+        sha256_compress(ctx->state, ctx->block);
+        ctx->block_len = 0u;
+    }
+    std::memset(ctx->block + ctx->block_len, 0, 56u - ctx->block_len);
+    sha_store_be32(ctx->block + 56u, static_cast<uint32_t>(bit_len >> 32u));
+    sha_store_be32(ctx->block + 60u, static_cast<uint32_t>(bit_len & 0xFFFFFFFFu));
+    sha256_compress(ctx->state, ctx->block);
+
+    for (unsigned i = 0u; i < 8u; ++i) {
+        sha_store_be32(out + i * 4u, ctx->state[i]);
+    }
+    ctx->block_len = 0u;
+    return true;
+}
+
+void sha256_update(Sha256Ctx* ctx, const void* data, std::size_t len) noexcept {
+    (void)sha256_update_checked(ctx, data, len);
+}
+
+void sha256_final(Sha256Ctx* ctx, uint8_t out[LYNX_HASH_BYTES]) noexcept {
+    (void)sha256_final_checked(ctx, out);
+}
+
+bool sha256_oneshot(const void* data, std::size_t len, uint8_t out[LYNX_HASH_BYTES]) noexcept {
+    if (out == nullptr) {
+        return false;
+    }
+    Sha256Ctx ctx{};
+    sha256_init(&ctx);
+    return sha256_update_checked(&ctx, data, len) &&
+           sha256_final_checked(&ctx, out);
+}
+
+bool digest_equal_ct(
+    const uint8_t a[LYNX_HASH_BYTES],
+    const uint8_t b[LYNX_HASH_BYTES]) noexcept {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    volatile uint32_t diff = 0u;
+    for (std::size_t i = 0u; i < LYNX_HASH_BYTES; ++i) {
+        diff = static_cast<uint32_t>(diff | static_cast<uint32_t>(a[i] ^ b[i]));
+    }
+    return diff == 0u;
+}
+
+void stripe_digest_begin(
+    Sha256Ctx*         ctx,
+    const lynx_hash_t& wire_hash,
+    uint64_t           stripe_id,
+    uint64_t           generation) noexcept {
+    if (ctx == nullptr) {
+        return;
+    }
+    uint8_t meta[16];
+    sha_store_le64(meta + 0u, stripe_id);
+    sha_store_le64(meta + 8u, generation);
+    sha256_init(ctx);
+    (void)sha256_update_checked(ctx, LYNX_STRIPE_DIGEST_DOMAIN, LYNX_STRIPE_DIGEST_DOMAIN_BYTES);
+    (void)sha256_update_checked(ctx, wire_hash.bytes, LYNX_HASH_BYTES);
+    (void)sha256_update_checked(ctx, meta, sizeof(meta));
+}
+
+LynxResult compute_stripe_digest(
+    const lynx_hash_t& wire_hash,
+    uint64_t           stripe_id,
+    uint64_t           generation,
+    const lynx_ro_t*   data_shards,
+    std::size_t        k,
+    std::size_t        shard_bytes,
+    lynx_hash_t*       out_digest) noexcept {
+    if (out_digest == nullptr || data_shards == nullptr || k == 0u || k > LYNX_MAX_NODES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    /* Preflight SHA-256 2^61-byte message limit BEFORE reading any payload byte. */
+    if (!stripe_digest_len_fits(k, shard_bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    for (std::size_t i = 0u; i < k; ++i) {
+        if (data_shards[i].bytes != 0u && data_shards[i].data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (data_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_SIZE;
+        }
+    }
+
+    Sha256Ctx ctx{};
+    stripe_digest_begin(&ctx, wire_hash, stripe_id, generation);
+    for (std::size_t i = 0u; i < k; ++i) {
+        if (shard_bytes > 0u && !sha256_update_checked(&ctx, data_shards[i].data, shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+    }
+    if (!sha256_final_checked(&ctx, out_digest->bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult verify_stripe_digest(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    const lynx_ro_t*        data_shards,
+    std::size_t             k,
+    std::size_t             shard_bytes) noexcept {
+    if (auth == nullptr) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (auth->struct_size != sizeof(lynx_integrity_t)) {
+        return LYNX_ABI_MISMATCH;
+    }
+    if (auth->scheme != LYNX_STRIPE_SHA256) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (auth->leaves != nullptr || auth->leaf_count != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    lynx_hash_t computed{};
+    const LynxResult rc = compute_stripe_digest(
+        wire_hash, auth->stripe_id, auth->generation,
+        data_shards, k, shard_bytes, &computed);
+    if (rc != LYNX_SUCCESS) {
+        return rc;
+    }
+    return digest_equal_ct(computed.bytes, auth->expected_digest.bytes)
+        ? LYNX_SUCCESS
+        : LYNX_INTEGRITY_FAILURE;
+}
+
+void leaf_digest_begin(
+    Sha256Ctx*          ctx,
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    uint64_t            leaf_generation,
+    const lynx_range_t& range) noexcept {
+    if (ctx == nullptr) {
+        return;
+    }
+    uint8_t meta[36];
+    sha_store_le64(meta + 0u,  stripe_id);
+    sha_store_le64(meta + 8u,  leaf_generation);
+    sha_store_le32(meta + 16u, range.node);
+    sha_store_le64(meta + 20u, range.off);
+    sha_store_le64(meta + 28u, range.len);
+    sha256_init(ctx);
+    (void)sha256_update_checked(ctx, LYNX_LEAF_DIGEST_DOMAIN, LYNX_LEAF_DIGEST_DOMAIN_BYTES);
+    (void)sha256_update_checked(ctx, wire_hash.bytes, LYNX_HASH_BYTES);
+    (void)sha256_update_checked(ctx, meta, sizeof(meta));
+}
+
+LynxResult compute_leaf_digest(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    uint64_t            leaf_generation,
+    const lynx_range_t& range,
+    const void*         payload,
+    std::size_t         payload_bytes,
+    lynx_hash_t*        out_digest) noexcept {
+    if (out_digest == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const LynxResult valid_rc = validate_leaf_range_and_payload(range, payload, payload_bytes);
+    if (valid_rc != LYNX_SUCCESS) {
+        return valid_rc;
+    }
+
+    Sha256Ctx ctx{};
+    leaf_digest_begin(&ctx, wire_hash, stripe_id, leaf_generation, range);
+    if (!sha256_update_checked(&ctx, payload, payload_bytes) ||
+        !sha256_final_checked(&ctx, out_digest->bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult verify_leaf_digests(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    const lynx_range_t*     ranges,
+    const lynx_ro_t*        payloads,
+    std::size_t             count) noexcept {
+    if (auth == nullptr) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (auth->struct_size != sizeof(lynx_integrity_t)) {
+        return LYNX_ABI_MISMATCH;
+    }
+    if (auth->scheme != LYNX_LEAF_SHA256) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if ((auth->leaves == nullptr) != (auth->leaf_count == 0u)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (count == 0u || ranges == nullptr || payloads == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (auth->leaves == nullptr || auth->leaf_count != count) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (count > SIZE_MAX / sizeof(lynx_leaf_t) ||
+        count > SIZE_MAX / sizeof(lynx_range_t) ||
+        count > SIZE_MAX / sizeof(lynx_ro_t)) {
+        return LYNX_OVERFLOW;
+    }
+
+    for (std::size_t i = 0u; i < count; ++i) {
+        const LynxResult valid_rc =
+            validate_leaf_range_and_payload(ranges[i], payloads[i].data, payloads[i].bytes);
+        if (valid_rc != LYNX_SUCCESS) {
+            return valid_rc;
+        }
+        if (i > 0u && !range_strictly_after(ranges[i - 1u], ranges[i])) {
+            return LYNX_BAD_SLICE; /* Must be strictly canonical (node, offset) non-overlapping order. */
+        }
+        if (auth->leaves[i].generation > auth->generation) {
+            return LYNX_INTEGRITY_FAILURE;
+        }
+    }
+
+    bool all_match = true;
+    for (std::size_t i = 0u; i < count; ++i) {
+        lynx_hash_t computed{};
+        const LynxResult rc = compute_leaf_digest(
+            wire_hash,
+            auth->stripe_id,
+            auth->leaves[i].generation,
+            ranges[i],
+            payloads[i].data,
+            payloads[i].bytes,
+            &computed);
+        if (rc != LYNX_SUCCESS) {
+            return rc;
+        }
+        if (!digest_equal_ct(computed.bytes, auth->leaves[i].digest.bytes)) {
+            all_match = false;
+        }
+    }
+    return all_match ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+}
+
+LynxResult validate_ec_auth_preread(
+    LynxEcMode              mode,
+    const lynx_integrity_t* auth) noexcept {
+    if (mode != LYNX_EC_BOUNDED_DISTANCE &&
+        mode != LYNX_EC_AUTH_MK &&
+        mode != LYNX_EC_AUTH_PMDS) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    if (mode == LYNX_EC_AUTH_PMDS || mode == LYNX_EC_AUTH_MK) {
+        if (auth == nullptr) {
+            return LYNX_AUTH_REQUIRED;
+        }
+        if (auth->struct_size != sizeof(lynx_integrity_t)) {
+            return LYNX_ABI_MISMATCH;
+        }
+        if (auth->scheme != LYNX_STRIPE_SHA256) {
+            return LYNX_AUTH_REQUIRED;
+        }
+        if (auth->leaves != nullptr || auth->leaf_count != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        return LYNX_SUCCESS;
+    }
+
+    /* LYNX_EC_BOUNDED_DISTANCE: auth is optional, but full-stripe EC only accepts STRIPE_SHA256. */
+    if (auth == nullptr) {
+        return LYNX_SUCCESS;
+    }
+    if (auth->struct_size != sizeof(lynx_integrity_t)) {
+        return LYNX_ABI_MISMATCH;
+    }
+    if (auth->scheme != LYNX_STRIPE_SHA256) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (auth->leaves != nullptr || auth->leaf_count != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult verify_and_commit_stripe(
+    LynxEcMode              mode,
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    bool                    syndrome_is_zero,
+    std::size_t             k,
+    std::size_t             n,
+    std::size_t             shard_bytes,
+    const lynx_ro_t*        staged_shards,
+    const lynx_mask_t&      commit_mask,
+    const lynx_rw_t*        caller_shards,
+    ParityVerifyFn          parity_verify,
+    lynx_ro_t               parity_ctx) noexcept {
+    /* Step 1: Mandatory pre-read authentication check BEFORE reading any payload byte! */
+    const LynxResult auth_pre_rc = validate_ec_auth_preread(mode, auth);
+    if (auth_pre_rc != LYNX_SUCCESS) {
+        return auth_pre_rc;
+    }
+
+    /* Step 2: Validate shard array, dimensions, parity gate, parity_ctx & stray mask bits [n, 256). */
+    if (k == 0u || n < k || n > LYNX_MAX_NODES ||
+        staged_shards == nullptr || caller_shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (n > k && parity_verify == nullptr) {
+        return LYNX_INVALID_ARGUMENT; /* Fail closed: parity verification callback is mandatory when n > k. */
+    }
+    if (parity_ctx.bytes != 0u && parity_ctx.data == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (mask_has_stray_bits(commit_mask, n)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    /* Preflight SHA-256 2^61-byte message limit BEFORE reading payloads or invoking parity_verify. */
+    if (auth != nullptr && !stripe_digest_len_fits(k, shard_bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    for (std::size_t i = 0u; i < n; ++i) {
+        if ((staged_shards[i].bytes != 0u && staged_shards[i].data == nullptr) ||
+            (caller_shards[i].bytes != 0u && caller_shards[i].data == nullptr)) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (staged_shards[i].bytes != shard_bytes || caller_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_SIZE;
+        }
+    }
+
+    /*
+     * Step 3: Overflow-safe cross-buffer & live-metadata (incl. parity_ctx) overlap
+     * validation BEFORE touching any payload or caller buffer.
+     */
+    AddrSpan meta_spans[6];
+    if (!make_addr_span(&wire_hash, 1u, sizeof(lynx_hash_t), &meta_spans[0]) ||
+        !make_addr_span(auth, (auth != nullptr) ? 1u : 0u, sizeof(lynx_integrity_t), &meta_spans[1]) ||
+        !make_addr_span(staged_shards, n, sizeof(lynx_ro_t), &meta_spans[2]) ||
+        !make_addr_span(&commit_mask, 1u, sizeof(lynx_mask_t), &meta_spans[3]) ||
+        !make_addr_span(caller_shards, n, sizeof(lynx_rw_t), &meta_spans[4]) ||
+        !make_addr_span(parity_ctx.data, parity_ctx.bytes, 1u, &meta_spans[5])) {
+        return LYNX_OVERFLOW;
+    }
+
+    if (shard_bytes > 0u) {
+        for (std::size_t i = 0u; i < n; ++i) {
+            AddrSpan st_check{};
+            AddrSpan cl_check{};
+            if (!make_addr_span(staged_shards[i].data, shard_bytes, 1u, &st_check) ||
+                !make_addr_span(caller_shards[i].data, shard_bytes, 1u, &cl_check)) {
+                return LYNX_OVERFLOW;
+            }
+            /* parity_ctx MUST NOT alias ANY caller shard buffer (committed or survivor). */
+            if (addr_spans_overlap(meta_spans[5], cl_check)) {
+                return LYNX_OVERLAP;
+            }
+        }
+
+        for (std::size_t i = 0u; i < n; ++i) {
+            if (!mask_has_node(commit_mask, i)) {
+                continue;
+            }
+            AddrSpan dst_i{};
+            (void)make_addr_span(caller_shards[i].data, shard_bytes, 1u, &dst_i);
+            for (std::size_t m = 0u; m < 6u; ++m) {
+                if (addr_spans_overlap(dst_i, meta_spans[m])) {
+                    return LYNX_OVERLAP;
+                }
+            }
+            for (std::size_t j = 0u; j < n; ++j) {
+                AddrSpan st_j{};
+                (void)make_addr_span(staged_shards[j].data, shard_bytes, 1u, &st_j);
+                if (j == i) {
+                    if (caller_shards[i].data != staged_shards[i].data &&
+                        addr_spans_overlap(dst_i, st_j)) {
+                        return LYNX_OVERLAP;
+                    }
+                    continue;
+                }
+                AddrSpan cl_j{};
+                (void)make_addr_span(caller_shards[j].data, shard_bytes, 1u, &cl_j);
+                if (addr_spans_overlap(dst_i, st_j) || addr_spans_overlap(dst_i, cl_j)) {
+                    return LYNX_OVERLAP;
+                }
+            }
+        }
+    }
+
+    /* Step 4: Verify unchanged surviving nodes are byte-identical (0 caller mutations on fail). */
+    const LynxResult surv_err =
+        (mode == LYNX_EC_AUTH_PMDS || mode == LYNX_EC_AUTH_MK)
+        ? LYNX_INTEGRITY_FAILURE
+        : LYNX_UNCORRECTABLE;
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (mask_has_node(commit_mask, i)) {
+            continue;
+        }
+        if (shard_bytes > 0u &&
+            staged_shards[i].data != caller_shards[i].data &&
+            std::memcmp(staged_shards[i].data, caller_shards[i].data, shard_bytes) != 0) {
+            return surv_err;
+        }
+    }
+
+    /* Step 5: Mandatory full-lane parity / syndrome replay verification BEFORE commit. */
+    if (parity_verify != nullptr) {
+        const LynxResult par_rc = parity_verify(
+            parity_ctx.data, parity_ctx.bytes, staged_shards, k, n, shard_bytes);
+        if (par_rc != LYNX_SUCCESS) {
+            return par_rc;
+        }
+    }
+
+    /*
+     * Step 6: Mandatory cryptographic full-stripe VTC verification whenever
+     * `auth != nullptr` — EVEN WHEN `syndrome_is_zero == true`!
+     * (Never bypass VTC on zero syndrome; prevents stealth-codeword miscorrection.)
+     */
+    (void)syndrome_is_zero;
+    if (auth != nullptr) {
+        const LynxResult vtc_rc = verify_stripe_digest(
+            wire_hash, auth, staged_shards, k, shard_bytes);
+        if (vtc_rc != LYNX_SUCCESS) {
+            return vtc_rc;
+        }
+    }
+
+    /* Step 7: Non-failing atomic commit of `commit_mask` into caller destination buffers. */
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (!mask_has_node(commit_mask, i)) {
+            continue;
+        }
+        if (shard_bytes > 0u && caller_shards[i].data != staged_shards[i].data) {
+            std::memcpy(caller_shards[i].data, staged_shards[i].data, shard_bytes);
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult verify_and_commit_leaves(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    const lynx_range_t*     ranges,
+    const lynx_ro_t*        staged_payloads,
+    const lynx_rw_t*        caller_outputs,
+    std::size_t             count) noexcept {
+    if (auth == nullptr) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (auth->struct_size != sizeof(lynx_integrity_t)) {
+        return LYNX_ABI_MISMATCH;
+    }
+    if (auth->scheme != LYNX_LEAF_SHA256) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if ((auth->leaves == nullptr) != (auth->leaf_count == 0u)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (count == 0u || ranges == nullptr || staged_payloads == nullptr || caller_outputs == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (auth->leaves == nullptr || auth->leaf_count != count) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    /* Validate all live metadata spans BEFORE indexing elements. */
+    AddrSpan meta_spans[6];
+    if (!make_addr_span(&wire_hash, 1u, sizeof(lynx_hash_t), &meta_spans[0]) ||
+        !make_addr_span(auth, 1u, sizeof(lynx_integrity_t), &meta_spans[1]) ||
+        !make_addr_span(auth->leaves, auth->leaf_count, sizeof(lynx_leaf_t), &meta_spans[2]) ||
+        !make_addr_span(ranges, count, sizeof(lynx_range_t), &meta_spans[3]) ||
+        !make_addr_span(staged_payloads, count, sizeof(lynx_ro_t), &meta_spans[4]) ||
+        !make_addr_span(caller_outputs, count, sizeof(lynx_rw_t), &meta_spans[5])) {
+        return LYNX_OVERFLOW;
+    }
+
+    for (std::size_t i = 0u; i < count; ++i) {
+        const LynxResult valid_rc =
+            validate_leaf_range_and_payload(ranges[i], staged_payloads[i].data, staged_payloads[i].bytes);
+        if (valid_rc != LYNX_SUCCESS) {
+            return valid_rc;
+        }
+        if (i > 0u && !range_strictly_after(ranges[i - 1u], ranges[i])) {
+            return LYNX_BAD_SLICE;
+        }
+        if (caller_outputs[i].bytes != 0u && caller_outputs[i].data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (static_cast<uint64_t>(caller_outputs[i].bytes) != ranges[i].len) {
+            return LYNX_INVALID_SIZE;
+        }
+        if (caller_outputs[i].data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (auth->leaves[i].generation > auth->generation) {
+            return LYNX_INTEGRITY_FAILURE;
+        }
+    }
+
+    /* Cross-leaf & metadata overlap validation (zero stack-array limit for arbitrary count!). */
+    for (std::size_t i = 0u; i < count; ++i) {
+        AddrSpan dst_i{};
+        if (!make_addr_span(caller_outputs[i].data, caller_outputs[i].bytes, 1u, &dst_i)) {
+            return LYNX_OVERFLOW;
+        }
+        for (std::size_t m = 0u; m < 6u; ++m) {
+            if (addr_spans_overlap(dst_i, meta_spans[m])) {
+                return LYNX_OVERLAP;
+            }
+        }
+        for (std::size_t j = 0u; j < count; ++j) {
+            AddrSpan st_j{};
+            if (!make_addr_span(staged_payloads[j].data, staged_payloads[j].bytes, 1u, &st_j)) {
+                return LYNX_OVERFLOW;
+            }
+            if (j == i) {
+                if (caller_outputs[i].data != staged_payloads[i].data &&
+                    addr_spans_overlap(dst_i, st_j)) {
+                    return LYNX_OVERLAP;
+                }
+                continue;
+            }
+            AddrSpan dst_j{};
+            if (!make_addr_span(caller_outputs[j].data, caller_outputs[j].bytes, 1u, &dst_j)) {
+                return LYNX_OVERFLOW;
+            }
+            if (addr_spans_overlap(dst_i, st_j) || addr_spans_overlap(dst_i, dst_j)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    /* Verify ALL leaf digests BEFORE copying a single byte to caller_outputs. */
+    const LynxResult vtc_rc = verify_leaf_digests(
+        wire_hash, auth, ranges, staged_payloads, count);
+    if (vtc_rc != LYNX_SUCCESS) {
+        return vtc_rc;
+    }
+
+    for (std::size_t i = 0u; i < count; ++i) {
+        if (caller_outputs[i].data != staged_payloads[i].data) {
+            std::memcpy(caller_outputs[i].data, staged_payloads[i].data, caller_outputs[i].bytes);
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+} // namespace integrity
+} // namespace lynx_internal
