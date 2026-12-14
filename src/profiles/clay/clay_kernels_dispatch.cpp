@@ -19,6 +19,10 @@ constexpr ClayKernelTable kClayKernelTableScalar = {
     &clay_couple_pair_scalar,
     &clay_couple_one_scalar,
     &clay_lincomb2_scalar,
+    &clay_encode_group_q4_scalar,
+    &clay_uncouple_parity_q4_scalar,
+    &clay_couple_matvec_r4_batch_scalar,
+    &clay_sparse_matvec_4row_batch_scalar,
 };
 
 #if defined(LYNX_HAS_SSSE3_KERNELS)
@@ -27,6 +31,10 @@ constexpr ClayKernelTable kClayKernelTableSsse3 = {
     &clay_couple_pair_ssse3,
     &clay_couple_one_ssse3,
     &clay_lincomb2_ssse3,
+    &clay_encode_group_q4_ssse3,
+    &clay_uncouple_parity_q4_ssse3,
+    &clay_couple_matvec_r4_batch_ssse3,
+    &clay_sparse_matvec_4row_batch_ssse3,
 };
 #endif
 
@@ -36,6 +44,10 @@ constexpr ClayKernelTable kClayKernelTableAvx2 = {
     &clay_couple_pair_avx2,
     &clay_couple_one_avx2,
     &clay_lincomb2_avx2,
+    &clay_encode_group_q4_avx2,
+    &clay_uncouple_parity_q4_avx2,
+    &clay_couple_matvec_r4_batch_avx2,
+    &clay_sparse_matvec_4row_batch_avx2,
 };
 #endif
 
@@ -45,6 +57,10 @@ constexpr ClayKernelTable kClayKernelTableAvx2Gfni = {
     &clay_couple_pair_avx2_gfni,
     &clay_couple_one_avx2_gfni,
     &clay_lincomb2_avx2_gfni,
+    &clay_encode_group_q4_avx2_gfni,
+    &clay_uncouple_parity_q4_avx2_gfni,
+    &clay_couple_matvec_r4_batch_avx2_gfni,
+    &clay_sparse_matvec_4row_batch_avx2_gfni,
 };
 #endif
 
@@ -54,6 +70,10 @@ constexpr ClayKernelTable kClayKernelTableAvx512 = {
     &clay_couple_pair_avx512,
     &clay_couple_one_avx512,
     &clay_lincomb2_avx512,
+    &clay_encode_group_q4_avx512,
+    &clay_uncouple_parity_q4_avx512,
+    &clay_couple_matvec_r4_batch_avx512,
+    &clay_sparse_matvec_4row_batch_avx512,
 };
 #endif
 
@@ -63,6 +83,10 @@ constexpr ClayKernelTable kClayKernelTableAvx512Gfni = {
     &clay_couple_pair_avx512_gfni,
     &clay_couple_one_avx512_gfni,
     &clay_lincomb2_avx512_gfni,
+    &clay_encode_group_q4_avx512_gfni,
+    &clay_uncouple_parity_q4_avx512_gfni,
+    &clay_couple_matvec_r4_batch_avx512_gfni,
+    &clay_sparse_matvec_4row_batch_avx512_gfni,
 };
 #endif
 
@@ -72,6 +96,10 @@ constexpr ClayKernelTable kClayKernelTableNeon = {
     &clay_couple_pair_neon,
     &clay_couple_one_neon,
     &clay_lincomb2_neon,
+    &clay_encode_group_q4_neon,
+    &clay_uncouple_parity_q4_neon,
+    &clay_couple_matvec_r4_batch_neon,
+    &clay_sparse_matvec_4row_batch_neon,
 };
 #endif
 

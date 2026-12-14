@@ -64,84 +64,129 @@ constexpr uint8_t kShared16BaseD1[16] = {
     1u, 1u, 0u, 0u, 3u, 3u, 2u, 2u,
 };
 
-void build_balanced_c4(uint16_t* out_p2l) noexcept {
-    uint32_t i0 = 0u;
-    uint32_t i1 = 0u;
-    uint32_t slot = 0u;
-    for (uint32_t cyc = 0u; cyc < 16u; ++cyc) {
-        for (uint32_t s = 0u; s < 16u; ++s) {
-            const uint32_t z = static_cast<uint32_t>(kGray2[i0]) |
-                               (static_cast<uint32_t>(kGray2[i1]) << 4u);
-            out_p2l[slot++] = static_cast<uint16_t>(z);
-            if (s < 9u) {
-                i0 = (i0 + 1u) & 15u;
-            } else {
-                i1 = (i1 + 1u) & 15u;
-            }
-        }
-    }
-}
+struct ClayStaticLayoutTables {
+    uint16_t linear[kClayMaxAlpha];
+    uint16_t balanced_c4_p2l[256];
+    uint16_t balanced_c4_l2p[256];
+    uint16_t balanced_c5_p2l[1024];
+    uint16_t balanced_c5_l2p[1024];
+    uint16_t sector_q4_t5_p2l[1024];
+    uint16_t sector_q4_t5_l2p[1024];
+    uint16_t shared_rotate_p2l[8][16];
+    uint16_t shared_rotate_l2p[8][16];
+};
 
-void build_balanced_c5(uint16_t* out_p2l) noexcept {
-    uint16_t c4[256];
-    build_balanced_c4(c4);
-    uint32_t k = 0u;
-    uint32_t d4 = 0u;
-    uint32_t slot = 0u;
-    for (uint32_t cyc = 0u; cyc < 256u; ++cyc) {
-        for (uint32_t s = 0u; s < 4u; ++s) {
-            const uint32_t z = static_cast<uint32_t>(c4[k]) | (d4 << 8u);
-            out_p2l[slot++] = static_cast<uint16_t>(z);
-            if (s < 3u) {
-                k = (k + 1u) & 255u;
-            } else {
-                d4 = (d4 + 1u) & 3u;
-            }
-        }
-    }
-}
+consteval ClayStaticLayoutTables make_static_layout_tables() noexcept {
+    ClayStaticLayoutTables tbl{};
 
-/*
- * 32-class 2x2 low-bit block packing for q=4, t=5 (alpha=1024) matching
- * ARCHITECTURE.md:202 (84..92 of 256 4 KiB blocks/helper at 1 MiB shards;
- * distinct from report.md §B.4's 88..90 recursive binary subcube tiling).
- */
-void build_sector_aware_q4_t5(uint16_t* out_p2l) noexcept {
-    uint32_t slot = 0u;
-    for (uint32_t h = 0u; h < 32u; ++h) {
-        const uint32_t a = h % 5u;
-        const uint32_t b = (h + 1u) % 5u;
-        uint32_t fixed[3];
-        uint32_t f_idx = 0u;
-        for (uint32_t g = 0u; g < 5u; ++g) {
-            if (g != a && g != b) {
-                fixed[f_idx++] = g;
-            }
-        }
-        uint32_t hi[5];
-        for (uint32_t g = 0u; g < 5u; ++g) {
-            hi[g] = (h >> g) & 1u;
-        }
-        for (uint32_t m = 0u; m < 8u; ++m) {
-            uint32_t lo[5] = {0u, 0u, 0u, 0u, 0u};
-            for (uint32_t idx = 0u; idx < 3u; ++idx) {
-                lo[fixed[idx]] = (m >> idx) & 1u;
-            }
-            for (uint32_t lb = 0u; lb < 2u; ++lb) {
-                for (uint32_t la = 0u; la < 2u; ++la) {
-                    lo[a] = la;
-                    lo[b] = lb;
-                    uint32_t z = 0u;
-                    for (uint32_t g = 0u; g < 5u; ++g) {
-                        const uint32_t digit = (hi[g] << 1u) | lo[g];
-                        z |= (digit << (2u * g));
-                    }
-                    out_p2l[slot++] = static_cast<uint16_t>(z);
+    for (uint32_t p = 0u; p < kClayMaxAlpha; ++p) {
+        tbl.linear[p] = static_cast<uint16_t>(p);
+    }
+
+    /* Balanced C4 (q=4, t=4, alpha=256). */
+    {
+        uint32_t i0 = 0u;
+        uint32_t i1 = 0u;
+        uint32_t slot = 0u;
+        for (uint32_t cyc = 0u; cyc < 16u; ++cyc) {
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                const uint32_t z = static_cast<uint32_t>(kGray2[i0]) |
+                                   (static_cast<uint32_t>(kGray2[i1]) << 4u);
+                tbl.balanced_c4_p2l[slot] = static_cast<uint16_t>(z);
+                tbl.balanced_c4_l2p[z]    = static_cast<uint16_t>(slot);
+                ++slot;
+                if (s < 9u) {
+                    i0 = (i0 + 1u) & 15u;
+                } else {
+                    i1 = (i1 + 1u) & 15u;
                 }
             }
         }
     }
+
+    /* Balanced C5 (q=4, t=5, alpha=1024). */
+    {
+        uint32_t k = 0u;
+        uint32_t d4 = 0u;
+        uint32_t slot = 0u;
+        for (uint32_t cyc = 0u; cyc < 256u; ++cyc) {
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const uint32_t z = static_cast<uint32_t>(tbl.balanced_c4_p2l[k]) | (d4 << 8u);
+                tbl.balanced_c5_p2l[slot] = static_cast<uint16_t>(z);
+                tbl.balanced_c5_l2p[z]    = static_cast<uint16_t>(slot);
+                ++slot;
+                if (s < 3u) {
+                    k = (k + 1u) & 255u;
+                } else {
+                    d4 = (d4 + 1u) & 3u;
+                }
+            }
+        }
+    }
+
+    /*
+     * 32-class 2x2 low-bit block packing for q=4, t=5 (alpha=1024) matching
+     * ARCHITECTURE.md:202 (84..92 of 256 4 KiB blocks/helper at 1 MiB shards).
+     */
+    {
+        uint32_t slot = 0u;
+        for (uint32_t h = 0u; h < 32u; ++h) {
+            const uint32_t a = h % 5u;
+            const uint32_t b = (h + 1u) % 5u;
+            uint32_t fixed[3] = {0u, 0u, 0u};
+            uint32_t f_idx = 0u;
+            for (uint32_t g = 0u; g < 5u; ++g) {
+                if (g != a && g != b) {
+                    fixed[f_idx++] = g;
+                }
+            }
+            uint32_t hi[5] = {0u, 0u, 0u, 0u, 0u};
+            for (uint32_t g = 0u; g < 5u; ++g) {
+                hi[g] = (h >> g) & 1u;
+            }
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                uint32_t lo[5] = {0u, 0u, 0u, 0u, 0u};
+                for (uint32_t idx = 0u; idx < 3u; ++idx) {
+                    lo[fixed[idx]] = (m >> idx) & 1u;
+                }
+                for (uint32_t lb = 0u; lb < 2u; ++lb) {
+                    for (uint32_t la = 0u; la < 2u; ++la) {
+                        lo[a] = la;
+                        lo[b] = lb;
+                        uint32_t z = 0u;
+                        for (uint32_t g = 0u; g < 5u; ++g) {
+                            const uint32_t digit = (hi[g] << 1u) | lo[g];
+                            z |= (digit << (2u * g));
+                        }
+                        tbl.sector_q4_t5_p2l[slot] = static_cast<uint16_t>(z);
+                        tbl.sector_q4_t5_l2p[z]    = static_cast<uint16_t>(slot);
+                        ++slot;
+                    }
+                }
+            }
+        }
+    }
+
+    /* SHARED_ROTATE (8 distinct tables indexed by ((gh & 1) << 2) | uh). */
+    for (uint32_t odd_group = 0u; odd_group < 2u; ++odd_group) {
+        for (uint32_t uh = 0u; uh < 4u; ++uh) {
+            const uint32_t tid = (odd_group << 2u) | uh;
+            for (uint32_t slot = 0u; slot < 16u; ++slot) {
+                const uint32_t ar = (static_cast<uint32_t>(kShared16BaseD0[slot]) + uh) & 3u;
+                const uint32_t b0 = static_cast<uint32_t>(kShared16BaseD1[slot]);
+                const uint32_t z0 = (odd_group != 0u) ? b0 : ar;
+                const uint32_t z1 = (odd_group != 0u) ? ar : b0;
+                const uint32_t z  = z0 | (z1 << 2u);
+                tbl.shared_rotate_p2l[tid][slot] = static_cast<uint16_t>(z);
+                tbl.shared_rotate_l2p[tid][z]    = static_cast<uint16_t>(slot);
+            }
+        }
+    }
+
+    return tbl;
 }
+
+constexpr ClayStaticLayoutTables kStaticLayouts = make_static_layout_tables();
 
 void build_hot_group(
     uint32_t  q,
@@ -151,9 +196,7 @@ void build_hot_group(
     uint16_t* out_p2l) noexcept {
     const uint32_t msb_g = t - 1u;
     if (hot_g == msb_g) {
-        for (uint32_t p = 0u; p < alpha; ++p) {
-            out_p2l[p] = static_cast<uint16_t>(p);
-        }
+        std::memcpy(out_p2l, kStaticLayouts.linear, static_cast<std::size_t>(alpha) * sizeof(uint16_t));
         return;
     }
     uint32_t w_hot = 1u;
@@ -161,25 +204,36 @@ void build_hot_group(
         w_hot *= q;
     }
     const uint32_t w_msb = alpha / q;
+    if (q == 4u) {
+        const uint32_t sh_hot = 2u * hot_g;
+        const uint32_t sh_msb = 2u * msb_g;
+        const uint32_t keep_mask = ~((3u << sh_hot) | (3u << sh_msb));
+        for (uint32_t p = 0u; p < alpha; ++p) {
+            const uint32_t d_hot = (p >> sh_hot) & 3u;
+            const uint32_t d_msb = (p >> sh_msb) & 3u;
+            out_p2l[p] = static_cast<uint16_t>(
+                (p & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb));
+        }
+        return;
+    }
+    if (q == 2u) {
+        const uint32_t sh_hot = hot_g;
+        const uint32_t sh_msb = msb_g;
+        const uint32_t keep_mask = ~((1u << sh_hot) | (1u << sh_msb));
+        for (uint32_t p = 0u; p < alpha; ++p) {
+            const uint32_t d_hot = (p >> sh_hot) & 1u;
+            const uint32_t d_msb = (p >> sh_msb) & 1u;
+            out_p2l[p] = static_cast<uint16_t>(
+                (p & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb));
+        }
+        return;
+    }
     for (uint32_t p = 0u; p < alpha; ++p) {
         const uint32_t d_hot = (p / w_hot) % q;
         const uint32_t d_msb = p / w_msb;
         const uint32_t z = p - d_hot * w_hot - d_msb * w_msb +
                            d_msb * w_hot + d_hot * w_msb;
         out_p2l[p] = static_cast<uint16_t>(z);
-    }
-}
-
-void build_shared_rotate(uint32_t mother_node, uint16_t* out_p2l) noexcept {
-    const uint32_t gh = mother_node >> 2u;
-    const uint32_t uh = mother_node & 3u;
-    const bool odd_group = ((gh & 1u) != 0u);
-    for (uint32_t slot = 0u; slot < 16u; ++slot) {
-        const uint32_t ar = (static_cast<uint32_t>(kShared16BaseD0[slot]) + uh) & 3u;
-        const uint32_t b0 = static_cast<uint32_t>(kShared16BaseD1[slot]);
-        const uint32_t z0 = odd_group ? b0 : ar;
-        const uint32_t z1 = odd_group ? ar : b0;
-        out_p2l[slot] = static_cast<uint16_t>(z0 | (z1 << 2u));
     }
 }
 
@@ -272,42 +326,37 @@ bool select_minimax_table(
     return false;
 }
 
-/* Sort a small array of <= 16 uint16_t values in ascending order (insertion sort). */
-void sort_u16_small(uint16_t* arr, uint32_t count) noexcept {
-    for (uint32_t i = 1u; i < count; ++i) {
-        const uint16_t key = arr[i];
-        uint32_t j = i;
-        while (j > 0u && arr[j - 1u] > key) {
-            arr[j] = arr[j - 1u];
-            --j;
-        }
-        arr[j] = key;
-    }
-}
-
 /*
  * Expand canonical HELPER_MINIMAX compressed signature table into physical-slot
- * logical plane order for mother node `mother_node` (q = 4, t in {4, 5}).
+ * logical plane order (`out_p2l`, nullable) and/or logical-to-physical slot
+ * order (`out_l2p`, nullable) for mother node `mother_node` (q = 4, t in {4, 5}).
+ *
+ * Strictly zero runtime divisions: axes 0..t-2 are guaranteed full groups
+ * (radix == 4, stride == 4^h, wildcard count <= 1), and only the final axis
+ * h = t - 1 (shortened group t - 2 when k % 4 != 0) can carry > 1 wildcard
+ * digit, whose wildcard list is already strictly ascending so emitted planes
+ * are inherently sorted without any per-entry sort.
  */
-LynxResult build_helper_minimax(
+LynxResult build_helper_minimax_impl(
     const ClayGeometry& geom,
     uint32_t            mother_node,
-    uint16_t*           out_p2l) noexcept {
+    uint16_t*           out_p2l,
+    uint16_t*           out_l2p) noexcept {
     const uint32_t q = 4u;
     const uint32_t t = geom.t;
     const uint32_t k = geom.k;
     const uint32_t k0 = geom.k0;
     const uint32_t n_mother = geom.n_mother;
-    const bool has_short = ((k % q) != 0u);
+    const bool has_short = ((k & 3u) != 0u);
     const uint32_t short_g = t - 2u;
-    const uint32_t self_g = mother_node / q;
+    const uint32_t self_g = mother_node >> 2u;
 
     /* Real requested labels per mother group g excluding self (mother_node). */
     uint8_t grp_vals[5][4];
     uint32_t grp_cnt[5] = {0u, 0u, 0u, 0u, 0u};
     for (uint32_t g = 0u; g < t; ++g) {
         for (uint32_t u = 0u; u < q; ++u) {
-            const uint32_t m = g * q + u;
+            const uint32_t m = (g << 2u) | u;
             const bool is_real = (m < k) || (m >= k0 && m < n_mother);
             if (is_real && m != mother_node) {
                 grp_vals[g][grp_cnt[g]++] = static_cast<uint8_t>(u);
@@ -351,14 +400,8 @@ LynxResult build_helper_minimax(
     }
 
     uint32_t sizes[5] = {0u, 0u, 0u, 0u, 0u};
-    uint32_t radices[5] = {1u, 1u, 1u, 1u, 1u};
-    uint32_t stride[5] = {1u, 1u, 1u, 1u, 1u};
     for (uint32_t h = 0u; h < t; ++h) {
         sizes[h] = grp_cnt[order[h]];
-        radices[h] = (sizes[h] + 1u < q) ? (sizes[h] + 1u) : q;
-        if (h > 0u) {
-            stride[h] = stride[h - 1u] * radices[h - 1u];
-        }
     }
 
     const uint16_t* tbl = nullptr;
@@ -367,7 +410,7 @@ LynxResult build_helper_minimax(
         return LYNX_INTERNAL_ERROR;
     }
 
-    /* Precompute wildcard digit lists (digits in 0..3 not in grp_vals[g]). */
+    /* Precompute strictly ascending wildcard digit lists per group. */
     uint8_t wild_vals[5][4];
     uint32_t wild_cnt[5] = {0u, 0u, 0u, 0u, 0u};
     for (uint32_t g = 0u; g < t; ++g) {
@@ -385,48 +428,169 @@ LynxResult build_helper_minimax(
         }
     }
 
-    /* Expand each signature entry in ascending logical plane order. */
-    uint32_t out_pos = 0u;
-    uint16_t expanded[16]; /* Max wildcard Cartesian product size <= 1 * 4 = 4 (at most 16). */
-    for (uint32_t ti = 0u; ti < tbl_len; ++ti) {
-        const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
-        uint8_t choices[5][4];
-        uint32_t ch_cnt[5] = {0u, 0u, 0u, 0u, 0u};
-        uint32_t prod_cnt = 1u;
-        for (uint32_t h = 0u; h < t; ++h) {
-            const uint32_t g = order[h];
-            const uint32_t v = (sig / stride[h]) % radices[h];
-            if (v < grp_cnt[g]) {
-                choices[h][0] = grp_vals[g][v];
-                ch_cnt[h] = 1u;
-            } else {
-                ch_cnt[h] = wild_cnt[g];
-                for (uint32_t w = 0u; w < wild_cnt[g]; ++w) {
-                    choices[h][w] = wild_vals[g][w];
-                }
-            }
-            prod_cnt *= ch_cnt[h];
-        }
-        if (prod_cnt > 16u || out_pos + prod_cnt > geom.alpha) {
+    /* Build shifted digit LUTs for full-radix axes h = 0..t-2 (guaranteed radix == 4, wild <= 1). */
+    uint16_t lut[5][4]{};
+    const uint32_t h_last = t - 1u;
+    for (uint32_t h = 0u; h < h_last; ++h) {
+        const uint32_t g  = order[h];
+        const uint32_t sh = 2u * g;
+        if (grp_cnt[g] < 3u || wild_cnt[g] > 1u) {
             return LYNX_INTERNAL_ERROR;
         }
-        for (uint32_t pi = 0u; pi < prod_cnt; ++pi) {
-            uint32_t tmp = pi;
-            uint32_t z = 0u;
-            for (uint32_t h = 0u; h < t; ++h) {
-                const uint32_t idx = tmp % ch_cnt[h];
-                tmp /= ch_cnt[h];
-                const uint32_t g = order[h];
-                const uint32_t digit = static_cast<uint32_t>(choices[h][idx]);
-                z |= (digit << (2u * g));
+        for (uint32_t v = 0u; v < 4u; ++v) {
+            const uint32_t digit = (v < grp_cnt[g])
+                                       ? static_cast<uint32_t>(grp_vals[g][v])
+                                       : static_cast<uint32_t>(wild_vals[g][0]);
+            lut[h][v] = static_cast<uint16_t>(digit << sh);
+        }
+    }
+
+    const uint32_t g_last  = order[h_last];
+    const uint32_t sh_last = 2u * g_last;
+    const uint32_t g_lcnt  = grp_cnt[g_last];
+    const uint32_t g_wcnt  = wild_cnt[g_last];
+
+    /* Fast path 1: 1:1 non-wildcard expansion (e.g. 16+4, 12+4, 15+4 non-short, 11+4 non-short). */
+    if (g_wcnt <= 1u) {
+        if (tbl_len != geom.alpha) {
+            return LYNX_INTERNAL_ERROR;
+        }
+        for (uint32_t v = 0u; v < 4u; ++v) {
+            const uint32_t digit = (v < g_lcnt)
+                                       ? static_cast<uint32_t>(grp_vals[g_last][v])
+                                       : static_cast<uint32_t>(wild_vals[g_last][0]);
+            lut[h_last][v] = static_cast<uint16_t>(digit << sh_last);
+        }
+        const uint16_t* const l0 = lut[0];
+        const uint16_t* const l1 = lut[1];
+        const uint16_t* const l2 = lut[2];
+        const uint16_t* const l3 = lut[3];
+        if (t == 5u) {
+            const uint16_t* const l4 = lut[4];
+            if (out_p2l != nullptr && out_l2p != nullptr) {
+                for (uint32_t ti = 0u; ti < 1024u; ++ti) {
+                    const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+                    const uint16_t z = static_cast<uint16_t>(
+                        l0[sig & 3u] |
+                        l1[(sig >> 2u) & 3u] |
+                        l2[(sig >> 4u) & 3u] |
+                        l3[(sig >> 6u) & 3u] |
+                        l4[(sig >> 8u) & 3u]);
+                    out_p2l[ti] = z;
+                    out_l2p[z]  = static_cast<uint16_t>(ti);
+                }
+            } else if (out_p2l != nullptr) {
+                for (uint32_t ti = 0u; ti < 1024u; ++ti) {
+                    const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+                    out_p2l[ti] = static_cast<uint16_t>(
+                        l0[sig & 3u] |
+                        l1[(sig >> 2u) & 3u] |
+                        l2[(sig >> 4u) & 3u] |
+                        l3[(sig >> 6u) & 3u] |
+                        l4[(sig >> 8u) & 3u]);
+                }
+            } else if (out_l2p != nullptr) {
+                for (uint32_t ti = 0u; ti < 1024u; ++ti) {
+                    const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+                    const uint32_t z = static_cast<uint32_t>(
+                        l0[sig & 3u] |
+                        l1[(sig >> 2u) & 3u] |
+                        l2[(sig >> 4u) & 3u] |
+                        l3[(sig >> 6u) & 3u] |
+                        l4[(sig >> 8u) & 3u]);
+                    out_l2p[z] = static_cast<uint16_t>(ti);
+                }
             }
-            expanded[pi] = static_cast<uint16_t>(z);
+            return LYNX_SUCCESS;
         }
-        if (prod_cnt > 1u) {
-            sort_u16_small(expanded, prod_cnt);
+        /* t == 4u (alpha == 256u). */
+        if (out_p2l != nullptr && out_l2p != nullptr) {
+            for (uint32_t ti = 0u; ti < 256u; ++ti) {
+                const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+                const uint16_t z = static_cast<uint16_t>(
+                    l0[sig & 3u] |
+                    l1[(sig >> 2u) & 3u] |
+                    l2[(sig >> 4u) & 3u] |
+                    l3[(sig >> 6u) & 3u]);
+                out_p2l[ti] = z;
+                out_l2p[z]  = static_cast<uint16_t>(ti);
+            }
+        } else if (out_p2l != nullptr) {
+            for (uint32_t ti = 0u; ti < 256u; ++ti) {
+                const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+                out_p2l[ti] = static_cast<uint16_t>(
+                    l0[sig & 3u] |
+                    l1[(sig >> 2u) & 3u] |
+                    l2[(sig >> 4u) & 3u] |
+                    l3[(sig >> 6u) & 3u]);
+            }
+        } else if (out_l2p != nullptr) {
+            for (uint32_t ti = 0u; ti < 256u; ++ti) {
+                const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+                const uint32_t z = static_cast<uint32_t>(
+                    l0[sig & 3u] |
+                    l1[(sig >> 2u) & 3u] |
+                    l2[(sig >> 4u) & 3u] |
+                    l3[(sig >> 6u) & 3u]);
+                out_l2p[z] = static_cast<uint16_t>(ti);
+            }
         }
-        for (uint32_t pi = 0u; pi < prod_cnt; ++pi) {
-            out_p2l[out_pos++] = expanded[pi];
+        return LYNX_SUCCESS;
+    }
+
+    /* Fast path 2: Shortened last axis with wild_cnt in {2, 3, 4} (e.g. 10+4, 14+4). */
+    uint16_t last_grp[4]{};
+    uint16_t last_wild[4]{};
+    for (uint32_t v = 0u; v < g_lcnt; ++v) {
+        last_grp[v] = static_cast<uint16_t>(static_cast<uint32_t>(grp_vals[g_last][v]) << sh_last);
+    }
+    for (uint32_t w = 0u; w < g_wcnt; ++w) {
+        last_wild[w] = static_cast<uint16_t>(static_cast<uint32_t>(wild_vals[g_last][w]) << sh_last);
+    }
+
+    const uint16_t* const l0 = lut[0];
+    const uint16_t* const l1 = lut[1];
+    const uint16_t* const l2 = lut[2];
+    const uint16_t* const l3 = lut[3];
+    const uint32_t sig_last_sh = 2u * h_last;
+    uint32_t out_pos = 0u;
+
+    for (uint32_t ti = 0u; ti < tbl_len; ++ti) {
+        const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
+        uint16_t z_lo = static_cast<uint16_t>(
+            l0[sig & 3u] |
+            l1[(sig >> 2u) & 3u] |
+            l2[(sig >> 4u) & 3u]);
+        if (t == 5u) {
+            z_lo = static_cast<uint16_t>(z_lo | l3[(sig >> 6u) & 3u]);
+        }
+        const uint32_t v_last = sig >> sig_last_sh;
+        if (v_last < g_lcnt) {
+            if (out_pos >= geom.alpha) {
+                return LYNX_INTERNAL_ERROR;
+            }
+            const uint16_t z = static_cast<uint16_t>(z_lo | last_grp[v_last]);
+            if (out_p2l != nullptr) {
+                out_p2l[out_pos] = z;
+            }
+            if (out_l2p != nullptr) {
+                out_l2p[z] = static_cast<uint16_t>(out_pos);
+            }
+            ++out_pos;
+        } else {
+            if (out_pos + g_wcnt > geom.alpha) {
+                return LYNX_INTERNAL_ERROR;
+            }
+            for (uint32_t w = 0u; w < g_wcnt; ++w) {
+                const uint16_t z = static_cast<uint16_t>(z_lo | last_wild[w]);
+                if (out_p2l != nullptr) {
+                    out_p2l[out_pos] = z;
+                }
+                if (out_l2p != nullptr) {
+                    out_l2p[z] = static_cast<uint16_t>(out_pos);
+                }
+                ++out_pos;
+            }
         }
     }
     if (out_pos != geom.alpha) {
@@ -583,6 +747,80 @@ uint32_t clay_external_to_mother(
     return geom.k0 + (ext_node - geom.k);
 }
 
+const uint16_t* clay_layout_static_p2l(
+    const ClayGeometry& geom,
+    uint32_t            ext_node) noexcept {
+    if (ext_node >= geom.n_real || geom.alpha == 0u || geom.alpha > kClayMaxAlpha) {
+        return nullptr;
+    }
+    switch (geom.layout) {
+        case LYNX_LAYOUT_LINEAR:
+            return kStaticLayouts.linear;
+        case LYNX_LAYOUT_BALANCED:
+            if (geom.profile == LYNX_PROFILE_CLAY_STANDARD && geom.r == 4u) {
+                if (geom.t == 4u && geom.alpha == 256u) {
+                    return kStaticLayouts.balanced_c4_p2l;
+                }
+                if (geom.t == 5u && geom.alpha == 1024u) {
+                    return kStaticLayouts.balanced_c5_p2l;
+                }
+            }
+            return nullptr;
+        case LYNX_LAYOUT_SECTOR_AWARE:
+            if (geom.profile == LYNX_PROFILE_CLAY_STANDARD &&
+                geom.r == 4u && geom.t == 5u && geom.alpha == 1024u) {
+                return kStaticLayouts.sector_q4_t5_p2l;
+            }
+            return nullptr;
+        case LYNX_SHARED_ROTATE:
+            if (geom.profile == LYNX_CLAY_SHARED16 && geom.alpha == 16u) {
+                const uint32_t m   = clay_external_to_mother(geom, ext_node);
+                const uint32_t tid = (((m >> 2u) & 1u) << 2u) | (m & 3u);
+                return kStaticLayouts.shared_rotate_p2l[tid];
+            }
+            return nullptr;
+        default:
+            return nullptr;
+    }
+}
+
+const uint16_t* clay_layout_static_l2p(
+    const ClayGeometry& geom,
+    uint32_t            ext_node) noexcept {
+    if (ext_node >= geom.n_real || geom.alpha == 0u || geom.alpha > kClayMaxAlpha) {
+        return nullptr;
+    }
+    switch (geom.layout) {
+        case LYNX_LAYOUT_LINEAR:
+            return kStaticLayouts.linear;
+        case LYNX_LAYOUT_BALANCED:
+            if (geom.profile == LYNX_PROFILE_CLAY_STANDARD && geom.r == 4u) {
+                if (geom.t == 4u && geom.alpha == 256u) {
+                    return kStaticLayouts.balanced_c4_l2p;
+                }
+                if (geom.t == 5u && geom.alpha == 1024u) {
+                    return kStaticLayouts.balanced_c5_l2p;
+                }
+            }
+            return nullptr;
+        case LYNX_LAYOUT_SECTOR_AWARE:
+            if (geom.profile == LYNX_PROFILE_CLAY_STANDARD &&
+                geom.r == 4u && geom.t == 5u && geom.alpha == 1024u) {
+                return kStaticLayouts.sector_q4_t5_l2p;
+            }
+            return nullptr;
+        case LYNX_SHARED_ROTATE:
+            if (geom.profile == LYNX_CLAY_SHARED16 && geom.alpha == 16u) {
+                const uint32_t m   = clay_external_to_mother(geom, ext_node);
+                const uint32_t tid = (((m >> 2u) & 1u) << 2u) | (m & 3u);
+                return kStaticLayouts.shared_rotate_l2p[tid];
+            }
+            return nullptr;
+        default:
+            return nullptr;
+    }
+}
+
 LynxResult clay_layout_phys_to_logical(
     const ClayGeometry& geom,
     uint32_t            ext_node,
@@ -596,27 +834,13 @@ LynxResult clay_layout_phys_to_logical(
         return LYNX_STORAGE_TOO_SMALL;
     }
 
+    const uint16_t* st = clay_layout_static_p2l(geom, ext_node);
+    if (st != nullptr) {
+        std::memcpy(out_p2l, st, static_cast<std::size_t>(geom.alpha) * sizeof(uint16_t));
+        return LYNX_SUCCESS;
+    }
+
     switch (geom.layout) {
-        case LYNX_LAYOUT_LINEAR:
-            for (uint32_t p = 0u; p < geom.alpha; ++p) {
-                out_p2l[p] = static_cast<uint16_t>(p);
-            }
-            return LYNX_SUCCESS;
-
-        case LYNX_LAYOUT_BALANCED:
-            if (geom.profile != LYNX_PROFILE_CLAY_STANDARD || geom.r != 4u) {
-                return LYNX_UNSUPPORTED;
-            }
-            if (geom.t == 4u && geom.alpha == 256u) {
-                build_balanced_c4(out_p2l);
-                return LYNX_SUCCESS;
-            }
-            if (geom.t == 5u && geom.alpha == 1024u) {
-                build_balanced_c5(out_p2l);
-                return LYNX_SUCCESS;
-            }
-            return LYNX_UNSUPPORTED;
-
         case LYNX_LAYOUT_HOT_GROUP:
             if (geom.profile != LYNX_PROFILE_CLAY_STANDARD ||
                 geom.layout_parameter >= geom.t) {
@@ -625,28 +849,13 @@ LynxResult clay_layout_phys_to_logical(
             build_hot_group(geom.r, geom.t, geom.alpha, geom.layout_parameter, out_p2l);
             return LYNX_SUCCESS;
 
-        case LYNX_LAYOUT_SECTOR_AWARE:
-            if (geom.profile != LYNX_PROFILE_CLAY_STANDARD ||
-                geom.r != 4u || geom.t != 5u || geom.alpha != 1024u) {
-                return LYNX_UNSUPPORTED;
-            }
-            build_sector_aware_q4_t5(out_p2l);
-            return LYNX_SUCCESS;
-
         case LYNX_HELPER_MINIMAX:
             if (geom.profile != LYNX_PROFILE_CLAY_STANDARD ||
                 geom.r != 4u || (geom.t != 4u && geom.t != 5u)) {
                 return LYNX_UNSUPPORTED;
             }
-            return build_helper_minimax(
-                geom, clay_external_to_mother(geom, ext_node), out_p2l);
-
-        case LYNX_SHARED_ROTATE:
-            if (geom.profile != LYNX_CLAY_SHARED16 || geom.alpha != 16u) {
-                return LYNX_UNSUPPORTED;
-            }
-            build_shared_rotate(clay_external_to_mother(geom, ext_node), out_p2l);
-            return LYNX_SUCCESS;
+            return build_helper_minimax_impl(
+                geom, clay_external_to_mother(geom, ext_node), out_p2l, nullptr);
 
         default:
             return LYNX_UNSUPPORTED;
@@ -666,19 +875,32 @@ LynxResult clay_layout_logical_to_phys(
         return LYNX_STORAGE_TOO_SMALL;
     }
 
-    uint16_t p2l[kClayMaxAlpha];
-    const LynxResult rc = clay_layout_phys_to_logical(geom, ext_node, p2l, geom.alpha);
-    if (rc != LYNX_SUCCESS) {
-        return rc;
+    const uint16_t* st = clay_layout_static_l2p(geom, ext_node);
+    if (st != nullptr) {
+        std::memcpy(out_l2p, st, static_cast<std::size_t>(geom.alpha) * sizeof(uint16_t));
+        return LYNX_SUCCESS;
     }
-    for (uint32_t slot = 0u; slot < geom.alpha; ++slot) {
-        const uint32_t z = static_cast<uint32_t>(p2l[slot]);
-        if (z >= geom.alpha) {
-            return LYNX_INTERNAL_ERROR;
+
+    if (geom.layout == LYNX_HELPER_MINIMAX) {
+        if (geom.profile != LYNX_PROFILE_CLAY_STANDARD ||
+            geom.r != 4u || (geom.t != 4u && geom.t != 5u)) {
+            return LYNX_UNSUPPORTED;
         }
-        out_l2p[z] = static_cast<uint16_t>(slot);
+        return build_helper_minimax_impl(
+            geom, clay_external_to_mother(geom, ext_node), nullptr, out_l2p);
     }
-    return LYNX_SUCCESS;
+
+    /* HOT_GROUP is an involution (swapping two digits), so l2p == p2l! */
+    if (geom.layout == LYNX_LAYOUT_HOT_GROUP) {
+        if (geom.profile != LYNX_PROFILE_CLAY_STANDARD ||
+            geom.layout_parameter >= geom.t) {
+            return LYNX_INVALID_GEOMETRY;
+        }
+        build_hot_group(geom.r, geom.t, geom.alpha, geom.layout_parameter, out_l2p);
+        return LYNX_SUCCESS;
+    }
+
+    return LYNX_UNSUPPORTED;
 }
 
 LynxResult clay_layout_plane_slot(
@@ -689,22 +911,18 @@ LynxResult clay_layout_plane_slot(
     if (!out_phys_slot || ext_node >= geom.n_real || logical_plane >= geom.alpha) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (geom.layout == LYNX_LAYOUT_LINEAR) {
-        *out_phys_slot = logical_plane;
+    const uint16_t* st = clay_layout_static_l2p(geom, ext_node);
+    if (st != nullptr) {
+        *out_phys_slot = static_cast<uint32_t>(st[logical_plane]);
         return LYNX_SUCCESS;
     }
-    uint16_t p2l[kClayMaxAlpha];
-    const LynxResult rc = clay_layout_phys_to_logical(geom, ext_node, p2l, geom.alpha);
+    uint16_t l2p[kClayMaxAlpha];
+    const LynxResult rc = clay_layout_logical_to_phys(geom, ext_node, l2p, geom.alpha);
     if (rc != LYNX_SUCCESS) {
         return rc;
     }
-    for (uint32_t slot = 0u; slot < geom.alpha; ++slot) {
-        if (static_cast<uint32_t>(p2l[slot]) == logical_plane) {
-            *out_phys_slot = slot;
-            return LYNX_SUCCESS;
-        }
-    }
-    return LYNX_INTERNAL_ERROR;
+    *out_phys_slot = static_cast<uint32_t>(l2p[logical_plane]);
+    return LYNX_SUCCESS;
 }
 
 LynxResult clay_layout_enumerate_runs(
@@ -743,10 +961,14 @@ LynxResult clay_layout_enumerate_runs(
         return LYNX_OVERFLOW;
     }
 
-    uint16_t p2l[kClayMaxAlpha];
-    const LynxResult rc = clay_layout_phys_to_logical(geom, ext_node, p2l, geom.alpha);
-    if (rc != LYNX_SUCCESS) {
-        return rc;
+    uint16_t p2l_stack[kClayMaxAlpha];
+    const uint16_t* p2l = clay_layout_static_p2l(geom, ext_node);
+    if (p2l == nullptr) {
+        const LynxResult rc = clay_layout_phys_to_logical(geom, ext_node, p2l_stack, geom.alpha);
+        if (rc != LYNX_SUCCESS) {
+            return rc;
+        }
+        p2l = p2l_stack;
     }
 
     /* First pass: compute exact logical count, run count, and distinct sectors. */

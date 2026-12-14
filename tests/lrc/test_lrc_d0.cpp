@@ -2615,6 +2615,186 @@ void test_suite8_api_negative() {
     }
 }
 
+/* ========================================================================== */
+/* Suite 9: Cycle-1 Large-Strip, Odd-Tail, Schur, Subfield-Rank & 6-ISA Diff  */
+/* ========================================================================== */
+
+void test_suite9_cycle1_edge_coverage() {
+    std::printf("[9/9] Testing Cycle-1 multi-strip odd-tails, Schur mg=1..4/fallback, AS4 subfield-rank & 6-ISA parity...\n");
+
+    /* 1. Active scalar & 309 profiles with multi-strip + odd-tail lengths (> 8K / 16K / 32K strips!) */
+    {
+        struct ActiveCfg {
+            LrcArenaVariant var;
+            uint32_t k, l, r;
+            std::size_t sb;
+            std::vector<uint32_t> er_single;
+            std::vector<uint32_t> er_pair;
+            std::vector<uint32_t> er_multi;
+        };
+        const ActiveCfg cfgs[] = {
+            {LRC_VAR_P300_SUMRANK,      12u, 2u, 2u, 33024u, {0u}, {0u, 1u}, {0u, 1u, 6u, 13u}},
+            {LRC_VAR_P300_SUMRANK,      16u, 2u, 4u, 33024u, {2u}, {0u, 1u}, {0u, 1u, 8u, 9u, 18u}},
+            {LRC_VAR_P300_SUMRANK,      32u, 4u, 4u, 16512u, {5u}, {0u, 1u}, {0u, 1u, 2u, 8u, 9u, 10u}},
+            {LRC_VAR_P301_CAUCHY,       16u, 2u, 4u, 33024u, {3u}, {0u, 1u}, {0u, 1u, 8u, 9u, 18u}},
+            {LRC_VAR_P305_H3_CERTIFIED, 16u, 2u, 3u, 33024u, {1u}, {0u, 1u}, {0u, 1u, 8u, 18u}},
+            {LRC_VAR_P308_H4_ORBIT,     16u, 2u, 4u, 33024u, {0u}, {0u, 1u}, {0u, 1u, 8u, 9u, 18u}},
+            {LRC_VAR_P309_H4_SHIFT4,    16u, 2u, 4u, 36864u, {0u}, {0u, 1u}, {0u, 1u, 8u, 9u, 18u}},
+            {LRC_VAR_ARENA_SCALAR_64_8_8, 64u, 8u, 8u, 12352u, {0u}, {0u, 1u}, {0u, 1u, 2u, 8u, 9u, 10u}}
+        };
+        for (std::size_t i = 0u; i < sizeof(cfgs) / sizeof(cfgs[0]); ++i) {
+            LrcPlan plan;
+            CHECK(lrc_plan_init(cfgs[i].var, cfgs[i].k, cfgs[i].l, cfgs[i].r, nullptr, &plan) == LYNX_SUCCESS);
+            verify_multi_isa_encode_and_decode(plan, cfgs[i].sb, cfgs[i].er_single, 9000u + 10u * i);
+            verify_multi_isa_encode_and_decode(plan, cfgs[i].sb, cfgs[i].er_pair,   9001u + 10u * i);
+            verify_multi_isa_encode_and_decode(plan, cfgs[i].sb, cfgs[i].er_multi,  9002u + 10u * i);
+        }
+    }
+
+    /* 2. AS_PACK4_LW & AS_PACK4_RF: multi-strip pkt_b = 18464 (16384 + 2080) exercising k_rank=0, 3, 9, 12 + row pad! */
+    {
+        const LrcArenaVariant as_vars[2] = {LRC_VAR_ARENA_AS_PACK4_LW, LRC_VAR_ARENA_AS_PACK4_RF};
+        const std::size_t sb_as = 73856u; /* pkt_b = 18464 B (16 KiB strip + 2080 B odd tail!) */
+        for (std::size_t vi = 0u; vi < 2u; ++vi) {
+            LrcPlan plan;
+            CHECK(lrc_plan_init(as_vars[vi], 16u, 2u, 4u, nullptr, &plan) == LYNX_SUCCESS);
+            verify_multi_isa_encode_and_decode(plan, sb_as, {0u}, 9100u + 20u * vi);
+            verify_multi_isa_encode_and_decode(plan, sb_as, {15u}, 9101u + 20u * vi);
+            verify_multi_isa_encode_and_decode(plan, sb_as, {16u}, 9102u + 20u * vi); /* LW XOR fast path / RF k_rank=0 */
+            verify_multi_isa_encode_and_decode(plan, sb_as, {18u}, 9103u + 20u * vi);
+            verify_multi_isa_encode_and_decode(plan, sb_as, {0u, 1u}, 9104u + 20u * vi);
+            verify_multi_isa_encode_and_decode(plan, sb_as, {0u, 1u, 8u, 9u, 18u}, 9105u + 20u * vi);
+        }
+    }
+
+    /* 3. FROB16_ONDEMAND & FROB16_ORBIT_SORTED (5B & 8B): multi-strip S = 20544 B (16384 + 4160), num_unk = 1..4! */
+    {
+        LrcPlan p_ond, p_orb5, p_orb8;
+        CHECK(lrc_plan_init_frob16(LRC_VAR_ARENA_FROB16_ONDEMAND, FROB16_SEED_KUMMER_VK, nullptr, &p_ond) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init_frob16(LRC_VAR_ARENA_FROB16_ORBIT_SORTED, FROB16_SEED_KUMMER_VK, nullptr, &p_orb5) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init_frob16(LRC_VAR_ARENA_FROB16_ORBIT_SORTED, FROB16_SEED_KUMMER_VK, nullptr, &p_orb8) == LYNX_SUCCESS);
+
+        std::vector<uint8_t> sc(frob16_orbit_build_scratch_bytes(), 0u);
+        std::vector<uint8_t> st5(frob16_orbit_storage_bytes(FROB16_KEY_5B_PACKED), 0u);
+        std::vector<uint8_t> st8(frob16_orbit_storage_bytes(FROB16_KEY_8B_U64), 0u);
+        Frob16OrbitTable tbl5{}, tbl8{};
+        CHECK(frob16_orbit_table_build(FROB16_SEED_KUMMER_VK, FROB16_KEY_5B_PACKED,
+                                       st5.data(), st5.size(), sc.data(), sc.size(), &tbl5, nullptr) == LYNX_SUCCESS);
+        CHECK(frob16_orbit_table_build(FROB16_SEED_KUMMER_VK, FROB16_KEY_8B_U64,
+                                       st8.data(), st8.size(), sc.data(), sc.size(), &tbl8, nullptr) == LYNX_SUCCESS);
+        CHECK(lrc_plan_attach_frob16_orbit_table(&p_orb5, &tbl5) == LYNX_SUCCESS);
+        CHECK(lrc_plan_attach_frob16_orbit_table(&p_orb8, &tbl8) == LYNX_SUCCESS);
+
+        const std::size_t sb_f = 20544u; /* 16384 + 4160 B */
+        const std::vector<std::vector<uint32_t>> f_pats = {
+            {0u, 1u},                        /* num_unk = 1 (pairS pre-fold!) */
+            {0u, 1u, 2u},                    /* num_unk = 2 */
+            {0u, 1u, 8u, 9u, 16u, 17u},      /* num_unk = 3 across 3 groups */
+            {0u, 1u, 2u, 8u, 9u, 10u},       /* num_unk = 4 (multi_er) */
+            {0u, 1u, 36u, 37u}               /* num_unk = 3 with erased globals */
+        };
+        for (std::size_t pi = 0u; pi < f_pats.size(); ++pi) {
+            verify_multi_isa_encode_and_decode(p_ond,  sb_f, f_pats[pi], 9200u + pi);
+            verify_multi_isa_encode_and_decode(p_orb5, sb_f, f_pats[pi], 9200u + pi);
+            verify_multi_isa_encode_and_decode(p_orb8, sb_f, f_pats[pi], 9200u + pi);
+        }
+    }
+
+    /* 4. D32/A32/D64/A64 Transpose: pkt_b = 9248 B (2*4096 + 1056) exercising batched verify, Mode 1/2,
+     *    Mode 3A Schur (mg = 1, 2, 3, 4), and Mode 3B Fallback (erased standalone global + mg = 5)! */
+    {
+        LrcPlan d32, a32, d64, a64;
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_D32_TRANSPOSE, 32u, 4u, 4u, nullptr, &d32) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_A32_TRANSPOSE, 32u, 4u, 4u, nullptr, &a32) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_D64_TRANSPOSE, 64u, 8u, 8u, nullptr, &d64) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_A64_TRANSPOSE, 64u, 8u, 8u, nullptr, &a64) == LYNX_SUCCESS);
+
+        const std::size_t sb32 = 36992u; /* alpha=4 => pkt_b = 9248 B (2*4096 + 1056) */
+        const std::size_t sb64 = 73984u; /* alpha=8 => pkt_b = 9248 B (2*4096 + 1056) */
+
+        /* D32: Mode 1 (data + standalone global), Mode 2 (pair), Mode 3A Schur (mg=1,2,3,4), Mode 3B Fallback (erased global) */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u}, 9300u);
+        verify_multi_isa_encode_and_decode(d32, sb32, {36u}, 9301u);                         /* standalone global */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u, 1u}, 9302u);                      /* Mode 2 */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u, 1u, 2u}, 9303u);                  /* Schur mg=1 */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u, 1u, 2u, 8u, 9u, 10u}, 9304u);     /* Schur mg=2 (hoisted sinv) */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u, 1u, 8u, 9u, 16u, 17u}, 9305u);    /* Schur mg=3 (sdim=9) */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u, 1u, 8u, 9u, 16u, 17u, 24u, 25u}, 9306u); /* Schur mg=4 (sdim=16) */
+        verify_multi_isa_encode_and_decode(d32, sb32, {0u, 1u, 36u}, 9307u);                 /* Fallback (erased global) */
+
+        /* A32: Mode 1, Mode 2, Schur mg=1,2,3,4 using exact plan group_starts! */
+        const uint32_t a32_g0 = a32.group_starts[0], a32_g1 = a32.group_starts[1];
+        const uint32_t a32_g2 = a32.group_starts[2], a32_g3 = a32.group_starts[3];
+        verify_multi_isa_encode_and_decode(a32, sb32, {a32_g1}, 9320u);
+        verify_multi_isa_encode_and_decode(a32, sb32, {a32_g1, a32_g1 + 1u}, 9321u);
+        verify_multi_isa_encode_and_decode(a32, sb32, {a32_g1, a32_g1 + 1u, a32_g1 + 2u}, 9322u);
+        verify_multi_isa_encode_and_decode(a32, sb32, {a32_g1, a32_g1 + 1u, a32_g1 + 2u, a32_g2, a32_g2 + 1u, a32_g2 + 2u}, 9323u);
+        verify_multi_isa_encode_and_decode(a32, sb32, {a32_g1, a32_g1 + 1u, a32_g2, a32_g2 + 1u, a32_g3, a32_g3 + 1u}, 9324u);
+        verify_multi_isa_encode_and_decode(a32, sb32, {a32_g0, 32u, a32_g1, a32_g1 + 1u, a32_g2, a32_g2 + 1u, a32_g3, a32_g3 + 1u}, 9325u);
+
+        /* D64: Mode 1 (data + standalone global), Mode 2, Schur mg=1,2,3,4, Fallback (erased global + mg=5!) */
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u}, 9340u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {72u}, 9341u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u}, 9342u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u, 2u}, 9343u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u, 2u, 8u, 9u, 10u}, 9344u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u, 8u, 9u, 16u, 17u}, 9345u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u, 8u, 9u, 16u, 17u, 24u, 25u}, 9346u);
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u, 72u}, 9347u);                 /* Fallback (erased global) */
+        verify_multi_isa_encode_and_decode(d64, sb64, {0u, 1u, 8u, 9u, 16u, 17u, 24u, 25u, 32u, 33u}, 9348u); /* Fallback mg=5! */
+
+        /* A64: Mode 1, Mode 2, Schur mg=2, Fallback mg=5 using exact plan group_starts! */
+        const uint32_t a64_g1 = a64.group_starts[1], a64_g2 = a64.group_starts[2];
+        const uint32_t a64_g3 = a64.group_starts[3], a64_g4 = a64.group_starts[4], a64_g5 = a64.group_starts[5];
+        verify_multi_isa_encode_and_decode(a64, sb64, {a64_g1}, 9360u);
+        verify_multi_isa_encode_and_decode(a64, sb64, {a64_g1, a64_g1 + 1u}, 9361u);
+        verify_multi_isa_encode_and_decode(a64, sb64, {a64_g1, a64_g1 + 1u, a64_g1 + 2u, a64_g2, a64_g2 + 1u, a64_g2 + 2u}, 9362u);
+        verify_multi_isa_encode_and_decode(a64, sb64, {a64_g1, a64_g1 + 1u, a64_g2, a64_g2 + 1u, a64_g3, a64_g3 + 1u, a64_g4, a64_g4 + 1u, a64_g5, a64_g5 + 1u}, 9363u);
+
+        /* 5. [TD-C1-R1-P1-1] Separate-allocation per-subpacket standalone global repair (strict C++20 provenance / ASan redzone guard!) */
+        const std::vector<LynxCpuIsa> isas = supported_host_isas();
+        const LrcPlan* sep_plans[2] = {&d32, &d64};
+        const std::size_t sep_sbs[2] = {sb32, sb64};
+        const uint32_t sep_globs[2][2] = {{36u, 39u}, {72u, 79u}};
+        for (std::size_t pi = 0u; pi < 2u; ++pi) {
+            const LrcPlan& sp = *sep_plans[pi];
+            const std::size_t sb = sep_sbs[pi];
+            const std::size_t pkt_b = sb / sp.alpha;
+            StripeBuf ref;
+            ref.init(sp, sb, 9400u + pi);
+            std::vector<uint8_t> ws(lrc_workspace_bytes(&sp, LRC_OP_DECODE, sb), 0x5Au);
+
+            for (std::size_t gi = 0u; gi < 2u; ++gi) {
+                const uint32_t er_g = sep_globs[pi][gi];
+                LrcRepairPlan rp;
+                CHECK(lrc_plan_repair(&sp, &er_g, 1u, &rp) == LYNX_SUCCESS);
+
+                /* Independently heap-allocate EVERY active sub-packet with exact pkt_b length! */
+                std::vector<std::vector<uint8_t>> sep_pkts(static_cast<std::size_t>(sp.n) * sp.alpha);
+                std::vector<const uint8_t*> helper_pkts(static_cast<std::size_t>(sp.n) * sp.alpha, nullptr);
+                for (uint32_t nd = 0u; nd < sp.n; ++nd) {
+                    for (uint32_t ps = 0u; ps < sp.alpha; ++ps) {
+                        const std::size_t idx = static_cast<std::size_t>(nd) * sp.alpha + ps;
+                        if (rp.helper_mask[idx] != 0u) {
+                            const uint8_t* src_p = ref.shards[nd].data() + static_cast<std::size_t>(ps) * pkt_b;
+                            sep_pkts[idx].assign(src_p, src_p + pkt_b);
+                            helper_pkts[idx] = sep_pkts[idx].data();
+                        }
+                    }
+                }
+                for (std::size_t ii = 0u; ii < isas.size(); ++ii) {
+                    const KernelTable* kt = kernel_table_for_isa(isas[ii]);
+                    CHECK(kt != nullptr);
+                    std::vector<uint8_t> rec(sb, 0xA5u);
+                    uint8_t* rec_p = rec.data();
+                    CHECK(lrc_repair_subpackets(&sp, kt, &er_g, 1u, helper_pkts.data(), &rec_p, sb, ws.data(), ws.size()) == LYNX_SUCCESS);
+                    CHECK(rec == ref.shards[er_g]);
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2626,6 +2806,7 @@ int main() {
     test_suite6_transpose_and_scalar64();
     test_suite7_e15_security_gate();
     test_suite8_api_negative();
-    std::printf("ALL TRACK D (D0 + D1 + D2) TESTS PASSED (%u assertions verified across all 14 variants)!\n", g_checks);
+    test_suite9_cycle1_edge_coverage();
+    std::printf("ALL TRACK D (D0 + D1 + D2 + Cycle-1) TESTS PASSED (%u assertions verified across all 14 variants)!\n", g_checks);
     return 0;
 }

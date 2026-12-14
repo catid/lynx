@@ -10,6 +10,8 @@
  *   5. Frozen A2 4 KiB-aligned I/O coalescing & max_transfer split-stitching roundtrips
  *   6. Frozen A3 "LYNX-LEAF-V1\0" & "LYNX-STRIPE-V1\0" Verify-Then-Commit (0 mutation on 1-bit flip)
  *   7. Odd-aligned workspaces, overlap/ABI/slice/workspace-too-small error hygiene
+ *   8. Cycle-1 7-ISA fused kernels (encode_group_q4, uncouple_parity_q4, couple_matvec_r4_batch
+ *      modes 0..3 + NT, sparse_matvec_4row_batch) & bit-exact plan_repair fast-path equivalence
  */
 
 #include "core/lynx_internal.hpp"
@@ -325,6 +327,7 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
             }
         }
     }
+
 }
 
 /* ========================================================================== */
@@ -675,6 +678,7 @@ void test_multi_decode_case(
             }
         }
     }
+
 }
 
 void suite_4_multi_decode(const std::vector<LynxCpuIsa>& live_isas) {
@@ -2033,6 +2037,798 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             }
         }
     }
+
+}
+
+/* ========================================================================== */
+/* Suite 8: Cycle-1 Fused 7-ISA Kernels & Bit-Exact plan_repair Fast Path     */
+/* ========================================================================== */
+
+void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& live_isas) {
+    std::printf("[Suite 8] Cycle-1 fused 7-ISA kernels (all modes/tails/NT) & bit-exact plan_repair...\n");
+    const ClayKernelTable* ref_kt = clay_kernel_table_for_isa(LYNX_ISA_SCALAR);
+    REQUIRE(ref_kt != nullptr);
+
+    XorShift64 rng(UINT64_C(0xC1B05F05EDCAFE11));
+
+    /* 8.1 encode_group_q4 across real_cnt=1..4, accum=0..1, slot_perm, plane_map, subpkt_ptrs, odd tails */
+    {
+        const std::size_t lens[] = {
+            0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 513u, 640u
+        };
+        const uint8_t perms[2][4] = { {0u, 1u, 2u, 3u}, {2u, 0u, 3u, 1u} };
+        const uint32_t strides[2] = { 1u, 4u };
+        const uint16_t pmap_arr[16] = {
+            15u, 12u, 9u, 6u, 3u, 0u, 14u, 11u, 8u, 5u, 2u, 13u, 10u, 7u, 4u, 1u
+        };
+        uint16_t l2p[4][16];
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                l2p[j][z] = static_cast<uint16_t>((z * 5u + j * 3u) & 15u);
+            }
+        }
+
+        for (std::size_t len : lens) {
+            const std::size_t sub_b = len + 19u;
+            const std::size_t off_s = 7u;
+            std::vector<std::vector<uint8_t>> shards(4u, std::vector<uint8_t>(16u * sub_b + 3u));
+            std::vector<const uint8_t*> subpkt_tbl[4];
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                rng.fill(shards[j].data(), shards[j].size());
+                subpkt_tbl[j].resize(16u);
+                for (uint32_t s = 0u; s < 16u; ++s) {
+                    subpkt_tbl[j][s] = shards[j].data() + 1u + static_cast<std::size_t>(s) * sub_b;
+                }
+            }
+
+            const std::size_t bpar_sz = 16u * 4u * len;
+            std::vector<uint8_t> init_bpar(bpar_sz + 3u);
+            rng.fill(init_bpar.data(), init_bpar.size());
+
+            for (uint32_t rc = 1u; rc <= 4u; ++rc) {
+                for (uint32_t cfg_i = 0u; cfg_i < 2u; ++cfg_i) {
+                    const uint8_t c_val = (cfg_i == 0u) ? 0x02u : 0x29u;
+                    const uint8_t c1    = static_cast<uint8_t>(1u ^ c_val);
+                    const bool    use_subpkt = (cfg_i == 1u);
+                    const bool    use_pmap   = (cfg_i == 1u);
+
+                    ClayEncodeGroupQ4Args base_args{};
+                    base_args.subpacket_bytes = sub_b;
+                    base_args.len             = len;
+                    base_args.alpha           = 16u;
+                    base_args.dim_stride      = strides[cfg_i];
+                    base_args.real_cnt        = static_cast<uint8_t>(rc);
+                    base_args.coupling_c      = c_val;
+                    base_args.accumulate      = static_cast<uint8_t>((rc + cfg_i) & 1u);
+                    base_args.plane_map       = use_pmap ? pmap_arr : nullptr;
+                    base_args.subpkt_off      = use_subpkt ? off_s : 0u;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        base_args.slot_perm[j] = perms[cfg_i][j];
+                        if (j < rc) {
+                            base_args.l2p_ptrs[j] = l2p[j];
+                            if (use_subpkt) {
+                                base_args.data_ptrs[j]   = nullptr;
+                                base_args.subpkt_ptrs[j] = subpkt_tbl[j].data();
+                            } else {
+                                base_args.data_ptrs[j]   = shards[j].data() + 1u + off_s;
+                                base_args.subpkt_ptrs[j] = nullptr;
+                            }
+                        }
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            const uint8_t h = static_cast<uint8_t>(rng.next_u8() | 1u);
+                            base_args.h_grp[r][j]    = h;
+                            base_args.h_grp_c[r][j]  = oracle_gf256_mul(h, c_val);
+                            base_args.h_grp_c1[r][j] = oracle_gf256_mul(h, c1);
+                        }
+                    }
+
+                    std::vector<uint8_t> ref_bpar = init_bpar;
+                    ClayEncodeGroupQ4Args rargs = base_args;
+                    rargs.b_par = ref_bpar.data() + 1u;
+                    ref_kt->encode_group_q4(&rargs);
+
+                    for (LynxCpuIsa isa : live_isas) {
+                        const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                        REQUIRE(kt != nullptr);
+                        std::vector<uint8_t> got_bpar = init_bpar;
+                        ClayEncodeGroupQ4Args gargs = base_args;
+                        gargs.b_par = got_bpar.data() + 1u;
+                        kt->encode_group_q4(&gargs);
+                        CHECK(got_bpar == ref_bpar);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 8.2 uncouple_parity_q4 across use_nt_stores={0,1}, aligned & unaligned outputs, odd tails & >=2048 NT */
+    {
+        const std::size_t lens[] = {
+            0u, 1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 2048u, 2112u
+        };
+        uint16_t l2p[4][16];
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                l2p[p][z] = static_cast<uint16_t>((z + p * 3u) & 15u);
+            }
+        }
+        for (std::size_t len : lens) {
+            const std::size_t sub_b = (len == 0u) ? 64u : ((len + 63u) & ~static_cast<std::size_t>(63u));
+            std::vector<uint8_t> b_par(16u * 4u * len + 64u);
+            rng.fill(b_par.data(), b_par.size());
+
+            for (uint32_t mode_i = 0u; mode_i < 3u; ++mode_i) {
+                const uint8_t nt_flag = (mode_i == 0u) ? 0u : 1u;
+                const uint8_t c_val   = (mode_i == 0u) ? 0x02u : 0x29u;
+                const std::size_t misalign = (mode_i == 1u) ? 0u : 1u;
+
+                auto run_unc = [&](const ClayKernelTable* kt, std::vector<std::vector<uint8_t>>& outs, std::size_t& base_off) {
+                    outs.assign(4u, std::vector<uint8_t>(16u * sub_b + 128u, 0xA5u));
+                    ClayUncoupleParityQ4Args args{};
+                    args.b_par           = b_par.data() + misalign;
+                    args.subpacket_bytes = sub_b;
+                    args.len             = len;
+                    args.alpha           = 16u;
+                    args.dim_stride      = (mode_i == 0u) ? 1u : 4u;
+                    args.coupling_c      = c_val;
+                    args.use_nt_stores   = nt_flag;
+                    base_off = 0u;
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(outs[p].data());
+                        const std::size_t al_off = ((64u - (addr & 63u)) & 63u) + misalign;
+                        if (p == 0u) base_off = al_off;
+                        args.parity_ptrs[p] = outs[p].data() + al_off;
+                        args.l2p_ptrs[p] = l2p[p];
+                    }
+                    kt->uncouple_parity_q4(&args);
+                };
+
+                std::vector<std::vector<uint8_t>> ref_outs;
+                std::size_t ref_off = 0u;
+                run_unc(ref_kt, ref_outs, ref_off);
+
+                for (LynxCpuIsa isa : live_isas) {
+                    const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                    REQUIRE(kt != nullptr);
+                    std::vector<std::vector<uint8_t>> got_outs;
+                    std::size_t got_off = 0u;
+                    run_unc(kt, got_outs, got_off);
+                    for (uint32_t p = 0u; p < 4u; ++p) {
+                        const std::uintptr_t ra = reinterpret_cast<std::uintptr_t>(ref_outs[p].data());
+                        const std::size_t ro = ((64u - (ra & 63u)) & 63u) + misalign;
+                        const std::uintptr_t ga = reinterpret_cast<std::uintptr_t>(got_outs[p].data());
+                        const std::size_t go = ((64u - (ga & 63u)) & 63u) + misalign;
+                        CHECK(std::memcmp(ref_outs[p].data() + ro, got_outs[p].data() + go, 16u * sub_b) == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /* 8.3 couple_matvec_r4_batch across modes 0, 1 (NT=0/1), 2 (zero & 1-byte flip), 3 (NT=0/1), n_rows=1..4 */
+    {
+        const std::size_t lens[] = {
+            0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 640u, 1024u, 2048u
+        };
+        for (std::size_t len : lens) {
+            const std::size_t n_s = 4u;
+            const std::size_t n_p = 3u;
+            std::vector<std::vector<uint8_t>> s_buf(n_s, std::vector<uint8_t>(len + 64u));
+            std::vector<std::vector<uint8_t>> pa_buf(n_p, std::vector<uint8_t>(len + 64u));
+            std::vector<std::vector<uint8_t>> pb_buf(n_p, std::vector<uint8_t>(len + 64u));
+            std::vector<std::vector<uint8_t>> peer_buf(4u, std::vector<uint8_t>(len + 64u));
+            const uint8_t* s_ptrs[4];
+            const uint8_t* pa_ptrs[3];
+            const uint8_t* pb_ptrs[3];
+            uint8_t s_w[4 * 4u];
+            uint8_t p_w[3 * 4u];
+            for (std::size_t k = 0u; k < n_s; ++k) { rng.fill(s_buf[k].data(), s_buf[k].size()); s_ptrs[k] = s_buf[k].data() + 1u; }
+            for (std::size_t k = 0u; k < n_p; ++k) {
+                rng.fill(pa_buf[k].data(), pa_buf[k].size()); pa_ptrs[k] = pa_buf[k].data() + 1u;
+                rng.fill(pb_buf[k].data(), pb_buf[k].size()); pb_ptrs[k] = pb_buf[k].data() + 1u;
+            }
+            for (uint32_t j = 0u; j < 4u; ++j) rng.fill(peer_buf[j].data(), peer_buf[j].size());
+            rng.fill(s_w, sizeof(s_w));
+            rng.fill(p_w, sizeof(p_w));
+
+            /* Modes 0, 1, 3 (NT=0 unaligned, NT=1 aligned, and NT=1 unaligned fallback) */
+            for (uint8_t mode = 0u; mode <= 3u; ++mode) {
+                if (mode == 2u) continue;
+                const uint32_t min_r = (mode == 0u) ? 1u : 4u;
+                for (uint32_t nr = min_r; nr <= 4u; ++nr) {
+                    for (uint32_t nt_case = 0u; nt_case <= ((mode == 1u || mode == 3u) ? 2u : 0u); ++nt_case) {
+                        const uint8_t nt      = (nt_case == 0u) ? 0u : 1u;
+                        const std::size_t mis = (nt_case == 1u) ? 0u : 1u;
+                        auto run_cm = [&](const ClayKernelTable* kt, std::vector<std::vector<uint8_t>>& outs) {
+                            outs.assign(4u, std::vector<uint8_t>(len + 128u, 0x5Au));
+                            ClayCoupleMatvecR4Args job{};
+                            job.single_ptrs   = s_ptrs;
+                            job.single_w      = s_w;
+                            job.n_single      = (mode == 3u) ? 4u : 3u;
+                            job.pair_a        = pa_ptrs;
+                            job.pair_b        = pb_ptrs;
+                            job.pair_w        = p_w;
+                            job.n_pair        = (mode == 3u) ? 0u : n_p;
+                            job.n_rows        = nr;
+                            job.coupling_c    = (nt == 0u) ? 0x02u : 0x29u;
+                            job.uncouple_mode = mode;
+                            job.uf_slot       = static_cast<uint8_t>(len & 3u);
+                            job.inv_c         = (nt == 0u) ? 0x8Du : 0x0Au;
+                            job.inv_c_c1      = (nt == 0u) ? 0x8Cu : 0x0Bu;
+                            job.reserved[0]   = nt;
+                            job.len           = len;
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(outs[j].data());
+                                const std::size_t off = ((64u - (a & 63u)) & 63u) + mis;
+                                job.out_ptrs[j]  = outs[j].data() + off;
+                                job.peer_ptrs[j] = (j == 2u) ? nullptr : (peer_buf[j].data() + 1u);
+                            }
+                            kt->couple_matvec_r4_batch(&job, 1u);
+                        };
+
+                        std::vector<std::vector<uint8_t>> ref_o;
+                        run_cm(ref_kt, ref_o);
+                        for (LynxCpuIsa isa : live_isas) {
+                            const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                            REQUIRE(kt != nullptr);
+                            std::vector<std::vector<uint8_t>> got_o;
+                            run_cm(kt, got_o);
+                            for (uint32_t j = 0u; j < nr; ++j) {
+                                const std::uintptr_t ra = reinterpret_cast<std::uintptr_t>(ref_o[j].data());
+                                const std::size_t ro = ((64u - (ra & 63u)) & 63u) + mis;
+                                const std::uintptr_t ga = reinterpret_cast<std::uintptr_t>(got_o[j].data());
+                                const std::size_t go = ((64u - (ga & 63u)) & 63u) + mis;
+                                CHECK(std::memcmp(ref_o[j].data() + ro, got_o[j].data() + go, len) == 0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Mode 2 (zero-write verify OR-reduce): exact zero + 1-byte flip at tail */
+            if (len > 0u) {
+                std::vector<uint8_t> zbuf(len + 16u, 0u);
+                const uint8_t* zp[2] = { zbuf.data() + 1u, zbuf.data() + 1u };
+                const uint8_t zw[8]  = { 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u };
+                for (uint32_t nr : {1u, 2u, 3u, 4u}) {
+                    for (uint32_t flip = 0u; flip < 2u; ++flip) {
+                        zbuf[1u + len - 1u] = (flip == 0u) ? 0u : 0x01u;
+                        for (LynxCpuIsa isa : live_isas) {
+                            const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                            uint32_t nz = 0u;
+                            ClayCoupleMatvecR4Args job{};
+                            job.single_ptrs   = zp;
+                            job.single_w      = zw;
+                            job.n_single      = 1u;
+                            job.n_rows        = nr;
+                            job.coupling_c    = 0x02u;
+                            job.uncouple_mode = 2u;
+                            job.out_nonzero   = &nz;
+                            job.len           = len;
+                            kt->couple_matvec_r4_batch(&job, 1u);
+                            CHECK(nz == flip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 8.4 sparse_matvec_4row_batch across n_rows=1..4, n_cols={0,1,2,3,7,16,33}, odd tails */
+    {
+        const std::size_t lens[] = { 0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 513u };
+        const std::size_t cols[] = { 0u, 1u, 2u, 3u, 7u, 16u, 33u };
+        for (std::size_t len : lens) {
+            std::vector<std::vector<uint8_t>> cbuf(33u, std::vector<uint8_t>(len + 4u));
+            const uint8_t* cptrs[33];
+            uint8_t cw[33 * 4u];
+            for (std::size_t c = 0u; c < 33u; ++c) {
+                rng.fill(cbuf[c].data(), cbuf[c].size());
+                cptrs[c] = cbuf[c].data() + 1u;
+            }
+            rng.fill(cw, sizeof(cw));
+
+            for (std::size_t nc : cols) {
+                for (uint32_t nr = 1u; nr <= 4u; ++nr) {
+                    std::vector<std::vector<uint8_t>> ref_o(4u, std::vector<uint8_t>(len + 4u, 0xEEu));
+                    ClaySparse4RowTile rt{};
+                    rt.col_ptrs = cptrs;
+                    rt.col_w    = cw;
+                    rt.n_cols   = nc;
+                    rt.n_rows   = nr;
+                    for (uint32_t r = 0u; r < 4u; ++r) rt.out_ptrs[r] = ref_o[r].data() + 1u;
+                    ref_kt->sparse_matvec_4row_batch(&rt, 1u, len);
+
+                    for (LynxCpuIsa isa : live_isas) {
+                        const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                        std::vector<std::vector<uint8_t>> got_o(4u, std::vector<uint8_t>(len + 4u, 0xEEu));
+                        ClaySparse4RowTile gt = rt;
+                        for (uint32_t r = 0u; r < 4u; ++r) gt.out_ptrs[r] = got_o[r].data() + 1u;
+                        kt->sparse_matvec_4row_batch(&gt, 1u, len);
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            CHECK(got_o[r] == ref_o[r]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 8.5 Bit-exact clay_engine_plan_repair default 4 KiB fast path vs direct A2 coalesce_io_ranges
+     *     + atomic LYNX_STORAGE_TOO_SMALL zero-mutation check across all layouts & geometries! */
+    {
+        struct PlanCase {
+            LynxProfile prof;
+            LynxLayout  lay;
+            uint32_t    k;
+            uint32_t    r;
+            uint32_t    lparam;
+            std::size_t shard_bytes;
+            uint32_t    failed;
+        };
+        const PlanCase cases[] = {
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         10u, 4u, 0u,  65536u,  0u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_BALANCED,       10u, 4u, 0u, 262144u, 11u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP,      10u, 4u, 1u, 1048576u, 5u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 0u,  65536u,  3u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 12u, 4u, 0u, 262144u, 14u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 0u, 262144u,  0u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 0u, 1048576u, 19u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u, 0u, 262144u,  7u },
+            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u, 0u, 1048576u, 18u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,   6u, 4u, 0u,  65536u,  2u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 0u,  16384u,  9u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 0u,  65536u, 17u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  20u, 4u, 0u, 262144u,  4u },
+        };
+        for (const PlanCase& tc : cases) {
+            const lynx_config_t cfg = make_cfg(tc.prof, tc.lay, tc.k, tc.r, tc.shard_bytes, tc.lparam);
+            ClayEnginePlan eng{};
+            REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
+            const ClayGeometry& g = eng.base.geom;
+            const std::size_t sub = tc.shard_bytes / static_cast<std::size_t>(g.alpha);
+
+            ClayRepairPlanRequest req{};
+            req.erased_nodes    = &tc.failed;
+            req.num_erased      = 1u;
+            req.request_flags   = 0u;
+            req.subpacket_bytes = sub;
+            req.limits          = nullptr; /* Exercises O(raw) 4 KiB default fast path! */
+            req.node_racks      = nullptr;
+            req.node_rack_count = 0u;
+
+            std::vector<uint8_t> pws(clay_engine_plan_repair_workspace_bytes(&eng, nullptr, 0u));
+            lynx_internal::io::CoalesceOutputs fast_io{};
+            REQUIRE(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &fast_io) == LYNX_STORAGE_TOO_SMALL);
+            std::vector<lynx_range_t>  f_ex(fast_io.exact_count);
+            std::vector<lynx_source_t> f_src(fast_io.source_count);
+            std::vector<lynx_piece_t>  f_map(fast_io.map_count);
+            fast_io.exact = f_ex.data();     fast_io.exact_cap   = f_ex.size();
+            fast_io.sources = f_src.data();  fast_io.sources_cap = f_src.size();
+            fast_io.map = f_map.data();      fast_io.map_cap     = f_map.size();
+            REQUIRE(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &fast_io) == LYNX_SUCCESS);
+
+            /* Independently construct raw ranges and run generic A2 coalesce_io_ranges directly! */
+            std::vector<lynx_range_t> raw;
+            const uint32_t mf = clay_external_to_mother(g, tc.failed);
+            const uint32_t gf = mf / g.r;
+            const uint32_t uf = mf % g.r;
+            std::vector<uint16_t> l2p(g.alpha);
+            for (uint32_t h = 0u; h < g.n_real; ++h) {
+                if (h == tc.failed) continue;
+                REQUIRE(clay_layout_logical_to_phys(g, h, l2p.data(), g.alpha) == LYNX_SUCCESS);
+                bool full_h = false;
+                if (g.profile == LYNX_CLAY_SHARED16) {
+                    const uint32_t mh = clay_external_to_mother(g, h);
+                    if (((mh >> 2u) & 1u) == (gf & 1u) && (mh & 3u) == uf) full_h = true;
+                }
+                for (uint32_t z = 0u; z < g.alpha; ++z) {
+                    const uint32_t d = (g.profile == LYNX_CLAY_SHARED16)
+                        ? ((z >> (2u * (gf & 1u))) & 3u)
+                        : ((z / eng.base.dim_stride[gf]) % g.r);
+                    if (full_h || d == uf) {
+                        lynx_range_t rr{};
+                        rr.node = h;
+                        rr.role = LYNX_STORED;
+                        rr.off  = static_cast<uint64_t>(l2p[z]) * static_cast<uint64_t>(sub);
+                        rr.len  = static_cast<uint64_t>(sub);
+                        raw.push_back(rr);
+                    }
+                }
+            }
+            lynx_internal::io::CoalesceRequest cin{};
+            cin.ranges       = raw.data();
+            cin.range_count  = raw.size();
+            cin.shard_bytes  = static_cast<uint64_t>(tc.shard_bytes);
+            cin.limits       = nullptr;
+            const std::size_t cws_need = lynx_internal::io::coalesce_scratch_bytes(raw.size(), 0u, 0u, 0u);
+            std::vector<uint8_t> cws(cws_need + 64u);
+            const std::uintptr_t cws_a = reinterpret_cast<std::uintptr_t>(cws.data());
+            uint8_t* cws_p = cws.data() + ((64u - (cws_a & 63u)) & 63u);
+            lynx_internal::io::CoalesceOutputs ref_io{};
+            REQUIRE(lynx_internal::io::coalesce_io_ranges(&cin, cws_p, cws_need, &ref_io) == LYNX_STORAGE_TOO_SMALL);
+            std::vector<lynx_range_t>  r_ex(ref_io.exact_count);
+            std::vector<lynx_source_t> r_src(ref_io.source_count);
+            std::vector<lynx_piece_t>  r_map(ref_io.map_count);
+            ref_io.exact = r_ex.data();     ref_io.exact_cap   = r_ex.size();
+            ref_io.sources = r_src.data();  ref_io.sources_cap = r_src.size();
+            ref_io.map = r_map.data();      ref_io.map_cap     = r_map.size();
+            REQUIRE(lynx_internal::io::coalesce_io_ranges(&cin, cws_p, cws_need, &ref_io) == LYNX_SUCCESS);
+
+            CHECK(fast_io.exact_count  == ref_io.exact_count);
+            CHECK(fast_io.source_count == ref_io.source_count);
+            CHECK(fast_io.map_count    == ref_io.map_count);
+            CHECK(std::memcmp(&fast_io.stats, &ref_io.stats, sizeof(lynx_internal::io::CoalesceStats)) == 0);
+            if (fast_io.exact_count == ref_io.exact_count) {
+                CHECK(std::memcmp(f_ex.data(), r_ex.data(), f_ex.size() * sizeof(lynx_range_t)) == 0);
+            }
+            if (fast_io.source_count == ref_io.source_count) {
+                CHECK(std::memcmp(f_src.data(), r_src.data(), f_src.size() * sizeof(lynx_source_t)) == 0);
+            }
+            if (fast_io.map_count == ref_io.map_count) {
+                CHECK(std::memcmp(f_map.data(), r_map.data(), f_map.size() * sizeof(lynx_piece_t)) == 0);
+            }
+
+            /* Atomic LYNX_STORAGE_TOO_SMALL zero-mutation check for each output array! */
+            for (int which = 0; which < 3; ++which) {
+                std::vector<lynx_range_t>  c_ex(fast_io.exact_count);
+                std::vector<lynx_source_t> c_src(fast_io.source_count);
+                std::vector<lynx_piece_t>  c_map(fast_io.map_count);
+                std::memset(c_ex.data(),  0xA1, c_ex.size()  * sizeof(lynx_range_t));
+                std::memset(c_src.data(), 0xB2, c_src.size() * sizeof(lynx_source_t));
+                std::memset(c_map.data(), 0xC3, c_map.size() * sizeof(lynx_piece_t));
+                const std::vector<lynx_range_t>  s_ex  = c_ex;
+                const std::vector<lynx_source_t> s_src = c_src;
+                const std::vector<lynx_piece_t>  s_map = c_map;
+
+                lynx_internal::io::CoalesceOutputs small_io{};
+                small_io.exact       = c_ex.data();
+                small_io.exact_cap   = (which == 0) ? (c_ex.size() - 1u) : c_ex.size();
+                small_io.sources     = c_src.data();
+                small_io.sources_cap = (which == 1) ? (c_src.size() - 1u) : c_src.size();
+                small_io.map         = c_map.data();
+                small_io.map_cap     = (which == 2) ? (c_map.size() - 1u) : c_map.size();
+                CHECK(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &small_io) == LYNX_STORAGE_TOO_SMALL);
+                CHECK(small_io.exact_count  == fast_io.exact_count);
+                CHECK(small_io.source_count == fast_io.source_count);
+                CHECK(small_io.map_count    == fast_io.map_count);
+                CHECK(std::memcmp(c_ex.data(),  s_ex.data(),  c_ex.size()  * sizeof(lynx_range_t))  == 0);
+                CHECK(std::memcmp(c_src.data(), s_src.data(), c_src.size() * sizeof(lynx_source_t)) == 0);
+                CHECK(std::memcmp(c_map.data(), s_map.data(), c_map.size() * sizeof(lynx_piece_t))  == 0);
+            }
+        }
+    }
+
+    /* 8.6 R2 regression suite (P1-1..P1-5 + SIZE_MAX workspace overflow check) */
+    {
+        /* P1-1 + P1-2: mixed NT + mode-2 batch sfence & null out_nonzero parity across all live ISAs */
+        const std::size_t b_lens[] = { 1u, 17u, 64u, 129u, 2048u };
+        for (std::size_t blen : b_lens) {
+            std::vector<uint8_t> nz_in(blen + 16u, 0u);
+            nz_in[1u + blen - 1u] = 0x5Au;
+            const uint8_t* zp[1] = { nz_in.data() + 1u };
+            const uint8_t  zw[4] = { 1u, 1u, 1u, 1u };
+
+            /* P1-2a: {mode=2 nonzero out_nonzero=nullptr, mode=2 nonzero out_nonzero=&flag} -> flag == 1 on ALL ISAs */
+            for (uint32_t nr = 1u; nr <= 4u; ++nr) {
+                for (LynxCpuIsa isa : live_isas) {
+                    const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                    REQUIRE(kt != nullptr);
+                    uint32_t flag = 0u;
+                    ClayCoupleMatvecR4Args jobs[2]{};
+                    for (int ji = 0; ji < 2; ++ji) {
+                        jobs[ji].single_ptrs   = zp;
+                        jobs[ji].single_w      = zw;
+                        jobs[ji].n_single      = 1u;
+                        jobs[ji].n_rows        = nr;
+                        jobs[ji].coupling_c    = 0x02u;
+                        jobs[ji].uncouple_mode = 2u;
+                        jobs[ji].out_nonzero   = (ji == 0) ? nullptr : &flag;
+                        jobs[ji].len           = blen;
+                    }
+                    kt->couple_matvec_r4_batch(jobs, 2u);
+                    CHECK(flag == 1u);
+
+                    /* P1-2b: non-null first job MUST still early-exit before second job */
+                    uint32_t flag0 = 0u;
+                    uint32_t flag1 = 0u;
+                    jobs[0].out_nonzero = &flag0;
+                    jobs[1].out_nonzero = &flag1;
+                    kt->couple_matvec_r4_batch(jobs, 2u);
+                    CHECK(flag0 == 1u);
+                    CHECK(flag1 == 0u);
+                }
+            }
+        }
+
+        /* P1-1: 3-job batch {mode=1/3 aligned NT (2048B), mode=2 nonzero 4-row, mode=0 sentinel} */
+        {
+            constexpr std::size_t kNtLen = 2048u;
+            std::vector<std::vector<uint8_t>> s_in(4u, std::vector<uint8_t>(kNtLen + 64u));
+            std::vector<std::vector<uint8_t>> p_in(4u, std::vector<uint8_t>(kNtLen + 64u));
+            const uint8_t* sp[4];
+            uint8_t sw[16];
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                rng.fill(s_in[k].data(), s_in[k].size());
+                rng.fill(p_in[k].data(), p_in[k].size());
+                sp[k] = s_in[k].data() + 1u;
+            }
+            rng.fill(sw, sizeof(sw));
+            std::vector<uint8_t> nz_in(kNtLen + 16u, 0u);
+            nz_in[kNtLen - 1u] = 0x33u;
+            const uint8_t* nzp[1] = { nz_in.data() };
+            const uint8_t  nzw[4] = { 1u, 1u, 1u, 1u };
+
+            for (uint8_t nt_mode : { uint8_t{1u}, uint8_t{3u} }) {
+                auto run_mixed = [&](const ClayKernelTable* kt,
+                                     std::vector<std::vector<uint8_t>>& nt_outs,
+                                     std::vector<uint8_t>& sent_out,
+                                     uint32_t& out_nz) {
+                    nt_outs.assign(4u, std::vector<uint8_t>(kNtLen + 128u, 0xA5u));
+                    sent_out.assign(kNtLen, 0x7Eu);
+                    out_nz = 0u;
+                    ClayCoupleMatvecR4Args jobs[3]{};
+                    jobs[0].single_ptrs   = sp;
+                    jobs[0].single_w      = sw;
+                    jobs[0].n_single      = 4u;
+                    jobs[0].n_rows        = 4u;
+                    jobs[0].coupling_c    = 0x29u;
+                    jobs[0].uncouple_mode = nt_mode;
+                    jobs[0].uf_slot       = 1u;
+                    jobs[0].inv_c         = 0x0Au;
+                    jobs[0].inv_c_c1      = 0x0Bu;
+                    jobs[0].reserved[0]   = 1u; /* Enable aligned NT stores */
+                    jobs[0].len           = kNtLen;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(nt_outs[j].data());
+                        const std::size_t off  = (64u - (a & 63u)) & 63u;
+                        jobs[0].out_ptrs[j]    = nt_outs[j].data() + off;
+                        jobs[0].peer_ptrs[j]   = p_in[j].data() + 1u;
+                    }
+                    jobs[1].single_ptrs   = nzp;
+                    jobs[1].single_w      = nzw;
+                    jobs[1].n_single      = 1u;
+                    jobs[1].n_rows        = 4u;
+                    jobs[1].coupling_c    = 0x02u;
+                    jobs[1].uncouple_mode = 2u;
+                    jobs[1].out_nonzero   = &out_nz;
+                    jobs[1].len           = kNtLen;
+
+                    jobs[2].single_ptrs   = nzp;
+                    jobs[2].single_w      = nzw;
+                    jobs[2].n_single      = 1u;
+                    jobs[2].n_rows        = 1u;
+                    jobs[2].coupling_c    = 0x02u;
+                    jobs[2].uncouple_mode = 0u;
+                    jobs[2].out_ptrs[0]   = sent_out.data();
+                    jobs[2].len           = kNtLen;
+                    kt->couple_matvec_r4_batch(jobs, 3u);
+                };
+
+                std::vector<std::vector<uint8_t>> ref_o;
+                std::vector<uint8_t> ref_sent;
+                uint32_t ref_nz = 0u;
+                run_mixed(ref_kt, ref_o, ref_sent, ref_nz);
+                CHECK(ref_nz == 1u);
+                for (LynxCpuIsa isa : live_isas) {
+                    const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
+                    REQUIRE(kt != nullptr);
+                    std::vector<std::vector<uint8_t>> got_o;
+                    std::vector<uint8_t> got_sent;
+                    uint32_t got_nz = 0u;
+                    run_mixed(kt, got_o, got_sent, got_nz);
+                    CHECK(got_nz == 1u);
+                    CHECK(std::memcmp(got_sent.data(), ref_sent.data(), kNtLen) == 0);
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const std::uintptr_t ra = reinterpret_cast<std::uintptr_t>(ref_o[j].data());
+                        const std::size_t ro    = (64u - (ra & 63u)) & 63u;
+                        const std::uintptr_t ga = reinterpret_cast<std::uintptr_t>(got_o[j].data());
+                        const std::size_t go    = (64u - (ga & 63u)) & 63u;
+                        CHECK(std::memcmp(ref_o[j].data() + ro, got_o[j].data() + go, kNtLen) == 0);
+                    }
+                }
+            }
+        }
+
+        /* P1-3: aggregate uint64_t logical/physical overflow in 4 KiB default planner fast path */
+        if (sizeof(std::size_t) >= 8u) {
+            const lynx_config_t cfg = make_cfg(
+                LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 0u, 0u);
+            ClayEnginePlan eng{};
+            REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
+            const uint32_t erased4[4] = { 0u, 1u, 2u, 3u };
+            std::vector<uint8_t> pws(clay_engine_plan_repair_workspace_bytes(&eng, nullptr, 0u));
+
+            /* Case A: total_logical == 16 * 1024 * 2^50 == 2^64 (logical & physical overflow)
+             * Case B: total_logical == 2^64 - 16384 (fits), total_physical == 2^64 (physical-only overflow) */
+            const std::size_t ov_subs[2] = {
+                static_cast<std::size_t>(UINT64_C(1) << 50),
+                static_cast<std::size_t>((UINT64_C(1) << 50) - UINT64_C(1))
+            };
+            for (std::size_t ov_sub : ov_subs) {
+                ClayRepairPlanRequest req{};
+                req.erased_nodes    = erased4;
+                req.num_erased      = 4u;
+                req.request_flags   = 0u;
+                req.subpacket_bytes = ov_sub;
+                req.limits          = nullptr;
+
+                std::vector<lynx_range_t>  ex(32u);
+                std::vector<lynx_source_t> sc(32u);
+                std::vector<lynx_piece_t>  mp(32u);
+                std::memset(ex.data(), 0x51, ex.size() * sizeof(lynx_range_t));
+                std::memset(sc.data(), 0x62, sc.size() * sizeof(lynx_source_t));
+                std::memset(mp.data(), 0x73, mp.size() * sizeof(lynx_piece_t));
+                const auto ex_snap = ex;
+                const auto sc_snap = sc;
+                const auto mp_snap = mp;
+
+                lynx_internal::io::CoalesceOutputs io{};
+                io.exact        = ex.data();
+                io.exact_cap    = ex.size();
+                io.sources      = sc.data();
+                io.sources_cap  = sc.size();
+                io.map          = mp.data();
+                io.map_cap      = mp.size();
+                io.exact_count  = 77u;
+                io.source_count = 88u;
+                io.map_count    = 99u;
+                CHECK(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &io) == LYNX_OVERFLOW);
+                CHECK(io.exact_count  == 77u);
+                CHECK(io.source_count == 88u);
+                CHECK(io.map_count    == 99u);
+                CHECK(std::memcmp(ex.data(), ex_snap.data(), ex.size() * sizeof(lynx_range_t))  == 0);
+                CHECK(std::memcmp(sc.data(), sc_snap.data(), sc.size() * sizeof(lynx_source_t)) == 0);
+                CHECK(std::memcmp(mp.data(), mp_snap.data(), mp.size() * sizeof(lynx_piece_t))  == 0);
+            }
+        }
+
+        /* P1-4: validate_single_repair_exact_ranges LYNX_BAD_SLICE precedes LYNX_NEED_MORE_DATA across words */
+        {
+            const lynx_config_t cfg = make_cfg(
+                LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR, 10u, 4u, 65536u, 0u);
+            ClayEnginePlan eng{};
+            REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
+            const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
+            const uint32_t failed = 0u;
+
+            ClayRepairPlanRequest req{};
+            req.erased_nodes    = &failed;
+            req.num_erased      = 1u;
+            req.subpacket_bytes = sub;
+            std::vector<uint8_t> pws(clay_engine_plan_repair_workspace_bytes(&eng, nullptr, 0u));
+            lynx_internal::io::CoalesceOutputs io{};
+            REQUIRE(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &io) == LYNX_STORAGE_TOO_SMALL);
+            std::vector<lynx_range_t>  ex(io.exact_count);
+            std::vector<lynx_source_t> sc(io.source_count);
+            std::vector<lynx_piece_t>  mp(io.map_count);
+            io.exact = ex.data();    io.exact_cap   = ex.size();
+            io.sources = sc.data();  io.sources_cap = sc.size();
+            io.map = mp.data();      io.map_cap     = mp.size();
+            REQUIRE(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &io) == LYNX_SUCCESS);
+
+            std::vector<std::vector<uint8_t>> sbufs(io.source_count);
+            std::vector<lynx_ro_t> sviews(io.source_count);
+            for (std::size_t i = 0u; i < io.source_count; ++i) {
+                sbufs[i].assign(static_cast<std::size_t>(sc[i].len), 0u);
+                sviews[i] = { sbufs[i].data(), sbufs[i].size() };
+            }
+            std::vector<uint8_t> out_rec(65536u, 0u);
+            uint8_t* out_ptrs[1] = { out_rec.data() };
+            std::vector<uint8_t> rws(
+                clay_engine_coalesced_repair_workspace_bytes(&eng, sub, 1u, io.exact_count, 0u, false),
+                0xA5u);
+
+            /* Helper 1 requires slots {0, 4, 8, ..., 252}.
+             * Replace slot 0 (word 0) with surplus slot 65 (word 1, 65 % 4 == 1):
+             * word 0 now has a missing slot while word 1 has a surplus slot -> MUST return LYNX_BAD_SLICE! */
+            std::vector<lynx_range_t> ex_bad = ex;
+            REQUIRE(ex_bad[0].node == 1u);
+            REQUIRE(ex_bad[0].off == 0u);
+            REQUIRE(ex_bad[0].len == sub);
+            ex_bad[0].off = static_cast<uint64_t>(65u) * static_cast<uint64_t>(sub);
+            lynx_internal::io::CoalesceOutputs io_bad = io;
+            io_bad.exact = ex_bad.data();
+            CHECK(clay_engine_repair_from_coalesced(
+                      &eng, &failed, 1u, &io_bad, sviews.data(), sviews.size(),
+                      out_ptrs, sub, nullptr, nullptr, rws.data(), rws.size()) == LYNX_BAD_SLICE);
+
+            /* Missing slot 0 with NO surplus slot anywhere -> MUST return LYNX_NEED_MORE_DATA! */
+            lynx_internal::io::CoalesceOutputs io_miss = io;
+            io_miss.exact       = ex.data() + 1u;
+            io_miss.exact_count = ex.size() - 1u;
+            CHECK(clay_engine_repair_from_coalesced(
+                      &eng, &failed, 1u, &io_miss, sviews.data(), sviews.size(),
+                      out_ptrs, sub, nullptr, nullptr, rws.data(), rws.size()) == LYNX_NEED_MORE_DATA);
+        }
+
+        /* P1-5: dynamic layouts (HELPER_MINIMAX & HOT_GROUP) MUST NOT mutate workspace on validation failure */
+        {
+            const uint32_t dyn_layouts[2] = { LYNX_LAYOUT_HELPER_MINIMAX, LYNX_LAYOUT_HOT_GROUP };
+            const uint32_t dyn_params[2]  = { 0u, 1u };
+            for (int li = 0; li < 2; ++li) {
+                const lynx_config_t cfg = make_cfg(
+                    LYNX_PROFILE_CLAY_STANDARD, dyn_layouts[li], 10u, 4u, 65536u, dyn_params[li]);
+                ClayEnginePlan eng{};
+                REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
+                const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
+                const uint32_t failed = 0u;
+
+                ClayRepairPlanRequest req{};
+                req.erased_nodes    = &failed;
+                req.num_erased      = 1u;
+                req.subpacket_bytes = sub;
+                std::vector<uint8_t> pws(clay_engine_plan_repair_workspace_bytes(&eng, nullptr, 0u));
+                lynx_internal::io::CoalesceOutputs io{};
+                REQUIRE(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &io) == LYNX_STORAGE_TOO_SMALL);
+                std::vector<lynx_range_t>  ex(io.exact_count);
+                std::vector<lynx_source_t> sc(io.source_count);
+                std::vector<lynx_piece_t>  mp(io.map_count);
+                io.exact = ex.data();    io.exact_cap   = ex.size();
+                io.sources = sc.data();  io.sources_cap = sc.size();
+                io.map = mp.data();      io.map_cap     = mp.size();
+                REQUIRE(clay_engine_plan_repair(&eng, &req, pws.data(), pws.size(), &io) == LYNX_SUCCESS);
+
+                std::vector<std::vector<uint8_t>> sbufs(io.source_count);
+                std::vector<lynx_ro_t> sviews(io.source_count);
+                for (std::size_t i = 0u; i < io.source_count; ++i) {
+                    sbufs[i].assign(static_cast<std::size_t>(sc[i].len), 0u);
+                    sviews[i] = { sbufs[i].data(), sbufs[i].size() };
+                }
+                std::vector<uint8_t> out_rec(65536u, 0u);
+                uint8_t* out_ptrs[1] = { out_rec.data() };
+                const std::size_t ws_sz = clay_engine_coalesced_repair_workspace_bytes(
+                    &eng, sub, 1u, io.exact_count, 0u, false);
+                std::vector<uint8_t> rws(ws_sz, 0xC7u);
+                const std::vector<uint8_t> rws_snap = rws;
+
+                /* Missing exact range -> LYNX_NEED_MORE_DATA with 0 bytes written to workspace */
+                lynx_internal::io::CoalesceOutputs io_miss = io;
+                io_miss.exact_count = ex.size() - 1u;
+                CHECK(clay_engine_repair_from_coalesced(
+                          &eng, &failed, 1u, &io_miss, sviews.data(), sviews.size(),
+                          out_ptrs, sub, nullptr, nullptr, rws.data(), rws.size()) == LYNX_NEED_MORE_DATA);
+                CHECK(std::memcmp(rws.data(), rws_snap.data(), rws.size()) == 0);
+
+                /* Duplicate exact range -> LYNX_BAD_SLICE with 0 bytes written to workspace */
+                std::vector<lynx_range_t> ex_dup = ex;
+                ex_dup.push_back(ex[0]);
+                lynx_internal::io::CoalesceOutputs io_dup = io;
+                io_dup.exact       = ex_dup.data();
+                io_dup.exact_count = ex_dup.size();
+                io_dup.exact_cap   = ex_dup.size();
+                CHECK(clay_engine_repair_from_coalesced(
+                          &eng, &failed, 1u, &io_dup, sviews.data(), sviews.size(),
+                          out_ptrs, sub, nullptr, nullptr, rws.data(), rws.size()) == LYNX_BAD_SLICE);
+                CHECK(std::memcmp(rws.data(), rws_snap.data(), rws.size()) == 0);
+
+                /* Bad map[] piece -> LYNX_BAD_SLICE with 0 bytes written to workspace */
+                std::vector<lynx_piece_t> mp_bad = mp;
+                mp_bad[0].len = 0u;
+                lynx_internal::io::CoalesceOutputs io_mbad = io;
+                io_mbad.map = mp_bad.data();
+                CHECK(clay_engine_repair_from_coalesced(
+                          &eng, &failed, 1u, &io_mbad, sviews.data(), sviews.size(),
+                          out_ptrs, sub, nullptr, nullptr, rws.data(), rws.size()) == LYNX_BAD_SLICE);
+                CHECK(std::memcmp(rws.data(), rws_snap.data(), rws.size()) == 0);
+            }
+        }
+
+        /* Optional P2 (#2833): SIZE_MAX workspace_bytes in repair_single returns LYNX_OVERFLOW cleanly */
+        {
+            const lynx_config_t cfg = make_cfg(
+                LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 65536u, 0u);
+            ClayEnginePlan eng{};
+            REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
+            const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
+            std::vector<uint8_t> out_rec(65536u, 0u);
+            uint8_t dummy_ws[64]{};
+            const uint8_t* hshards[14]{};
+            CHECK(clay_engine_repair_single_shards(
+                      &eng, 0u, hshards, out_rec.data(), sub,
+                      dummy_ws, SIZE_MAX) == LYNX_OVERFLOW);
+        }
+    }
 }
 
 } // namespace
@@ -2053,6 +2849,7 @@ int main() {
     suite_5_a2_coalescer(live_isas);
     suite_6_a3_vtc(live_isas);
     suite_7_adversarial_and_alignment(live_isas);
+    suite_8_cycle1_fused_kernels_and_planner(live_isas);
 
     std::printf("test_clay_b1 summary: %" PRIu64 " checks, %" PRIu64 " failures\n", g_checks, g_fails);
     return (g_fails == 0u) ? 0 : 1;

@@ -246,6 +246,13 @@ Gf64Elem gf64_scale_b(uint16_t c, const Gf64Elem& a) noexcept {
 }
 
 Gf64Elem gf64_mul(const Gf64Elem& a, const Gf64Elem& b) noexcept {
+    /* Fast paths for base-field GF(2^16) scalars (limb[1..3] == 0). */
+    if ((a.limb[1] | a.limb[2] | a.limb[3]) == 0u) {
+        return gf64_scale_b(a.limb[0], b);
+    }
+    if ((b.limb[1] | b.limb[2] | b.limb[3]) == 0u) {
+        return gf64_scale_b(b.limb[0], a);
+    }
     /* Level 2 over Level 1: d_1 = (0, 0x2000) */
     uint16_t p0[2], p1[2], sa[2], sb[2], pm[2], dp1[2];
     const uint16_t d1[2] = {0u, 0x2000u};
@@ -322,6 +329,32 @@ Gf256Elem gf256_scale_b(uint32_t c, const Gf256Elem& a) noexcept {
 }
 
 Gf256Elem gf256_mul(const Gf256Elem& a, const Gf256Elem& b) noexcept {
+    /* Fast paths for base-field GF(2^32) scalars & zero upper half (huge win in transpose solvers!). */
+    const uint32_t a_hi = a.limb[4] | a.limb[5] | a.limb[6] | a.limb[7];
+    const uint32_t b_hi = b.limb[4] | b.limb[5] | b.limb[6] | b.limb[7];
+    if ((a.limb[1] | a.limb[2] | a.limb[3] | a_hi) == 0u) {
+        return gf256_scale_b(a.limb[0], b);
+    }
+    if ((b.limb[1] | b.limb[2] | b.limb[3] | b_hi) == 0u) {
+        return gf256_scale_b(b.limb[0], a);
+    }
+    if (a_hi == 0u && b_hi == 0u) {
+        Gf256Elem out{};
+        gf256_mul_lvl2(a.limb, b.limb, out.limb);
+        return out;
+    }
+    if (a_hi == 0u) {
+        Gf256Elem out{};
+        gf256_mul_lvl2(a.limb, b.limb, out.limb);
+        gf256_mul_lvl2(a.limb, b.limb + 4, out.limb + 4);
+        return out;
+    }
+    if (b_hi == 0u) {
+        Gf256Elem out{};
+        gf256_mul_lvl2(a.limb, b.limb, out.limb);
+        gf256_mul_lvl2(a.limb + 4, b.limb, out.limb + 4);
+        return out;
+    }
     /* Level 3 over Level 2: d_2 = (0, 0, 0, 0x20000000) */
     const uint32_t d2[4] = {0u, 0u, 0u, 0x20000000u};
     uint32_t p0[4], p1[4], sa[4], sb[4], pm[4], dp1[4];
@@ -568,95 +601,188 @@ bool solve_rowspace_gf16(
         return false;
     }
     /*
-     * Reduce B_rows [num_helpers x cols] to RREF tracking linear combinations
-     * in comb[num_helpers x num_helpers] so basis_row[r] = sum_h comb[r][h] * B_rows[h].
+     * Fast unit-vector peeling + sparse RREF over GF(2^16):
+     *   Pass 1: Detect systematic unit-vector helper rows (exactly 1 non-zero
+     *           entry at column c). Record unit_helper[c] / unit_scale[c] in O(1)
+     *           so non-unit parity rows only invert a tiny 4x4..16x16 core instead
+     *           of a dense 64x64 system (~200x faster on AS_PACK4!).
+     *   Pass 2: Peel unit columns out of remaining non-unit helper rows and RREF
+     *           ONLY the non-unit basis with strict zero-skipping.
+     *   Pass 3: Peel unit columns out of targets, then reduce against the small
+     *           non-unit basis.
      */
+    uint8_t  is_unit_helper[64];
+    uint8_t  has_unit_col[64];
+    uint8_t  unit_helper_for_col[64];
+    uint16_t unit_scale_for_col[64];
+    std::memset(is_unit_helper, 0, num_helpers);
+    std::memset(has_unit_col, 0, cols);
+
+    for (std::size_t h = 0u; h < num_helpers; ++h) {
+        const uint16_t* const br = b_rows + h * cols;
+        std::size_t nz_col = cols;
+        std::size_t nz_cnt = 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            if (br[c] != 0u) {
+                nz_col = c;
+                ++nz_cnt;
+                if (nz_cnt > 1u) {
+                    break;
+                }
+            }
+        }
+        if (nz_cnt == 1u && has_unit_col[nz_col] == 0u) {
+            const uint16_t v = br[nz_col];
+            is_unit_helper[h]           = 1u;
+            has_unit_col[nz_col]        = 1u;
+            unit_helper_for_col[nz_col] = static_cast<uint8_t>(h);
+            unit_scale_for_col[nz_col]  = (v == 1u) ? 1u : gf16_inv_s(v);
+        }
+    }
+
+    /* Non-unit columns compacted to avoid scanning peeled systematic columns in RREF. */
+    uint8_t active_cols[64];
+    std::size_t n_act = 0u;
+    for (std::size_t c = 0u; c < cols; ++c) {
+        if (has_unit_col[c] == 0u) {
+            active_cols[n_act++] = static_cast<uint8_t>(c);
+        }
+    }
+
     uint16_t basis[64][64];
     uint16_t comb[64][64];
-    std::size_t piv_col[64];
+    std::size_t piv_idx[64]; /* index inside active_cols[0..n_act-1] */
     std::size_t rank = 0u;
 
     for (std::size_t h = 0u; h < num_helpers; ++h) {
-        uint16_t row[64];
-        uint16_t w[64];
-        for (std::size_t c = 0u; c < cols; ++c) {
-            row[c] = b_rows[h * cols + c];
-        }
-        for (std::size_t k = 0u; k < num_helpers; ++k) {
-            w[k] = (k == h) ? 1u : 0u;
-        }
-        for (std::size_t r = 0u; r < rank; ++r) {
-            const uint16_t f = row[piv_col[r]];
-            if (f == 0u) {
-                continue;
-            }
-            for (std::size_t c = 0u; c < cols; ++c) {
-                row[c] ^= gf16_mul_s(f, basis[r][c]);
-            }
-            for (std::size_t k = 0u; k < num_helpers; ++k) {
-                w[k] ^= gf16_mul_s(f, comb[r][k]);
-            }
-        }
-        std::size_t pc = 0u;
-        while (pc < cols && row[pc] == 0u) {
-            ++pc;
-        }
-        if (pc == cols) {
+        if (is_unit_helper[h] != 0u) {
             continue;
         }
-        const uint16_t iv = gf16_inv_s(row[pc]);
+        const uint16_t* const br = b_rows + h * cols;
+        uint16_t row[64];
+        uint16_t w[64];
+        std::memset(w, 0, num_helpers * sizeof(uint16_t));
+        w[h] = 1u;
+
+        /* Peel unit columns directly into w[]; copy remaining active columns into compact row[0..n_act-1]. */
         for (std::size_t c = 0u; c < cols; ++c) {
-            row[c] = gf16_mul_s(row[c], iv);
+            const uint16_t v = br[c];
+            if (v != 0u && has_unit_col[c] != 0u) {
+                const uint16_t sc = unit_scale_for_col[c];
+                const uint16_t contrib = (sc == 1u) ? v : gf16_mul_s(v, sc);
+                w[unit_helper_for_col[c]] = static_cast<uint16_t>(w[unit_helper_for_col[c]] ^ contrib);
+            }
         }
-        for (std::size_t k = 0u; k < num_helpers; ++k) {
-            w[k] = gf16_mul_s(w[k], iv);
+        for (std::size_t a = 0u; a < n_act; ++a) {
+            row[a] = br[active_cols[a]];
         }
-        /* Back-eliminate existing basis rows at column pc. */
+
         for (std::size_t r = 0u; r < rank; ++r) {
-            const uint16_t f = basis[r][pc];
+            const uint16_t f = row[piv_idx[r]];
             if (f == 0u) {
                 continue;
             }
-            for (std::size_t c = 0u; c < cols; ++c) {
-                basis[r][c] ^= gf16_mul_s(f, row[c]);
+            for (std::size_t a = 0u; a < n_act; ++a) {
+                const uint16_t bv = basis[r][a];
+                if (bv != 0u) {
+                    row[a] = static_cast<uint16_t>(row[a] ^ gf16_mul_s(f, bv));
+                }
             }
             for (std::size_t k = 0u; k < num_helpers; ++k) {
-                comb[r][k] ^= gf16_mul_s(f, w[k]);
+                const uint16_t cv = comb[r][k];
+                if (cv != 0u) {
+                    w[k] = static_cast<uint16_t>(w[k] ^ gf16_mul_s(f, cv));
+                }
             }
         }
-        for (std::size_t c = 0u; c < cols; ++c) {
-            basis[rank][c] = row[c];
+
+        std::size_t pa = 0u;
+        while (pa < n_act && row[pa] == 0u) {
+            ++pa;
+        }
+        if (pa == n_act) {
+            continue;
+        }
+        const uint16_t pv = row[pa];
+        if (pv != 1u) {
+            const uint16_t iv = gf16_inv_s(pv);
+            for (std::size_t a = 0u; a < n_act; ++a) {
+                if (row[a] != 0u) {
+                    row[a] = gf16_mul_s(row[a], iv);
+                }
+            }
+            for (std::size_t k = 0u; k < num_helpers; ++k) {
+                if (w[k] != 0u) {
+                    w[k] = gf16_mul_s(w[k], iv);
+                }
+            }
+        }
+        /* Back-eliminate existing non-unit basis rows at column pa. */
+        for (std::size_t r = 0u; r < rank; ++r) {
+            const uint16_t f = basis[r][pa];
+            if (f == 0u) {
+                continue;
+            }
+            for (std::size_t a = 0u; a < n_act; ++a) {
+                const uint16_t rv = row[a];
+                if (rv != 0u) {
+                    basis[r][a] = static_cast<uint16_t>(basis[r][a] ^ gf16_mul_s(f, rv));
+                }
+            }
+            for (std::size_t k = 0u; k < num_helpers; ++k) {
+                const uint16_t wk = w[k];
+                if (wk != 0u) {
+                    comb[r][k] = static_cast<uint16_t>(comb[r][k] ^ gf16_mul_s(f, wk));
+                }
+            }
+        }
+        for (std::size_t a = 0u; a < n_act; ++a) {
+            basis[rank][a] = row[a];
         }
         for (std::size_t k = 0u; k < num_helpers; ++k) {
             comb[rank][k] = w[k];
         }
-        piv_col[rank] = pc;
+        piv_idx[rank] = pa;
         ++rank;
     }
 
     for (std::size_t ti = 0u; ti < num_targets; ++ti) {
+        const uint16_t* const tr = t_rows + ti * cols;
         uint16_t rem[64];
         uint16_t coef[64];
+        std::memset(coef, 0, num_helpers * sizeof(uint16_t));
+
         for (std::size_t c = 0u; c < cols; ++c) {
-            rem[c] = t_rows[ti * cols + c];
+            const uint16_t v = tr[c];
+            if (v != 0u && has_unit_col[c] != 0u) {
+                const uint16_t sc = unit_scale_for_col[c];
+                const uint16_t contrib = (sc == 1u) ? v : gf16_mul_s(v, sc);
+                coef[unit_helper_for_col[c]] = static_cast<uint16_t>(coef[unit_helper_for_col[c]] ^ contrib);
+            }
         }
-        for (std::size_t k = 0u; k < num_helpers; ++k) {
-            coef[k] = 0u;
+        for (std::size_t a = 0u; a < n_act; ++a) {
+            rem[a] = tr[active_cols[a]];
         }
         for (std::size_t r = 0u; r < rank; ++r) {
-            const uint16_t f = rem[piv_col[r]];
+            const uint16_t f = rem[piv_idx[r]];
             if (f == 0u) {
                 continue;
             }
-            for (std::size_t c = 0u; c < cols; ++c) {
-                rem[c] ^= gf16_mul_s(f, basis[r][c]);
+            for (std::size_t a = 0u; a < n_act; ++a) {
+                const uint16_t bv = basis[r][a];
+                if (bv != 0u) {
+                    rem[a] = static_cast<uint16_t>(rem[a] ^ gf16_mul_s(f, bv));
+                }
             }
             for (std::size_t k = 0u; k < num_helpers; ++k) {
-                coef[k] ^= gf16_mul_s(f, comb[r][k]);
+                const uint16_t cv = comb[r][k];
+                if (cv != 0u) {
+                    coef[k] = static_cast<uint16_t>(coef[k] ^ gf16_mul_s(f, cv));
+                }
             }
         }
-        for (std::size_t c = 0u; c < cols; ++c) {
-            if (rem[c] != 0u) {
+        for (std::size_t a = 0u; a < n_act; ++a) {
+            if (rem[a] != 0u) {
                 return false;
             }
         }
@@ -675,6 +801,65 @@ const KernelTable& resolve_kt(const KernelTable* kt) noexcept {
     return (kt != nullptr) ? *kt : active_kernel_table();
 }
 
+void bulk_gf32_matvec(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (rows == 0u || bytes == 0u) {
+        return;
+    }
+    if (cols == 0u) {
+        if (!accumulate) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(outputs[r], 0, bytes);
+            }
+        }
+        return;
+    }
+    const std::size_t full_b = bytes & ~std::size_t(4095u);
+    if (full_b > 0u) {
+        kt.gf32_split_matvec(matrix, rows, cols, inputs, outputs, 2048u, full_b / 4096u, accumulate);
+    }
+    const std::size_t rem = bytes - full_b;
+    if (rem > 0u) {
+        const uint8_t* in_tail[80];
+        uint8_t* out_tail[16];
+        if (cols <= 80u && rows <= 16u) {
+            for (std::size_t c = 0u; c < cols; ++c) {
+                in_tail[c] = (inputs[c] != nullptr) ? (inputs[c] + full_b) : nullptr;
+            }
+            for (std::size_t r = 0u; r < rows; ++r) {
+                out_tail[r] = outputs[r] + full_b;
+            }
+            kt.gf32_split_matvec(matrix, rows, cols, in_tail, out_tail, rem / 2u, 1u, accumulate);
+        } else {
+            /* Generic tail fallback for larger matrices (chunked in <= 8 rows x <= 64 cols). */
+            for (std::size_t r0 = 0u; r0 < rows; r0 += 8u) {
+                const std::size_t rb = (rows - r0 < 8u) ? (rows - r0) : 8u;
+                for (std::size_t r = 0u; r < rb; ++r) {
+                    out_tail[r] = outputs[r0 + r] + full_b;
+                }
+                for (std::size_t c0 = 0u; c0 < cols; c0 += 64u) {
+                    const std::size_t cb = (cols - c0 < 64u) ? (cols - c0) : 64u;
+                    uint32_t sub_m[8 * 64];
+                    for (std::size_t r = 0u; r < rb; ++r) {
+                        std::memcpy(&sub_m[r * cb], &matrix[(r0 + r) * cols + c0], cb * sizeof(uint32_t));
+                    }
+                    for (std::size_t c = 0u; c < cb; ++c) {
+                        in_tail[c] = (inputs[c0 + c] != nullptr) ? (inputs[c0 + c] + full_b) : nullptr;
+                    }
+                    kt.gf32_split_matvec(sub_m, rb, cb, in_tail, out_tail, rem / 2u, 1u, accumulate || (c0 > 0u));
+                }
+            }
+        }
+    }
+}
+
 void bulk_gf32_mul(
     const KernelTable& kt,
     uint8_t*           dst,
@@ -682,6 +867,7 @@ void bulk_gf32_mul(
     uint32_t           coeff,
     std::size_t        bytes,
     uint8_t*           tmp_plane) noexcept {
+    (void)tmp_plane;
     if (bytes == 0u) {
         return;
     }
@@ -695,33 +881,9 @@ void bulk_gf32_mul(
         }
         return;
     }
-    const uint16_t c0   = static_cast<uint16_t>(coeff & 0xFFFFu);
-    const uint16_t c1   = static_cast<uint16_t>((coeff >> 16u) & 0xFFFFu);
-    const uint16_t c01  = static_cast<uint16_t>(c0 ^ c1);
-    const uint16_t c1_x = gf16_mul_s(0x2000u, c1);
-    /*
-     * 4 KiB sector-tiled GF(2^32) multiply: keeps [lo | hi] limb planes co-located
-     * inside each physical 4 KiB sector so single-sector updates never fan out.
-     */
-    for (std::size_t off = 0u; off < bytes; ) {
-        const std::size_t rem    = bytes - off;
-        const std::size_t tile_b = (rem >= 4096u) ? 4096u : rem;
-        const std::size_t half   = tile_b / 2u;
-        uint8_t* d0              = dst + off;
-        uint8_t* d1              = dst + off + half;
-        const uint8_t* s0        = src + off;
-        const uint8_t* s1        = src + off + half;
-        kt.gf16_mul(tmp_plane, s0, c0, half);
-        if (c1_x != 0u) {
-            kt.gf16_muladd(tmp_plane, s1, c1_x, half);
-        }
-        kt.gf16_mul(d1, s1, c01, half);
-        if (c1 != 0u) {
-            kt.gf16_muladd(d1, s0, c1, half);
-        }
-        std::memcpy(d0, tmp_plane, half);
-        off += tile_b;
-    }
+    const uint8_t* in1[1] = {src};
+    uint8_t* out1[1]      = {dst};
+    bulk_gf32_matvec(kt, &coeff, 1u, 1u, in1, out1, bytes, false);
 }
 
 void bulk_gf32_muladd(
@@ -732,6 +894,8 @@ void bulk_gf32_muladd(
     std::size_t        bytes,
     uint8_t*           tmp_a,
     uint8_t*           tmp_b) noexcept {
+    (void)tmp_a;
+    (void)tmp_b;
     if (bytes == 0u || coeff == 0u) {
         return;
     }
@@ -739,37 +903,9 @@ void bulk_gf32_muladd(
         kt.xor_acc(dst, src, bytes);
         return;
     }
-    const uint16_t c0  = static_cast<uint16_t>(coeff & 0xFFFFu);
-    const uint16_t c1  = static_cast<uint16_t>((coeff >> 16u) & 0xFFFFu);
-    const uint16_t c01 = static_cast<uint16_t>(c0 ^ c1);
-    const uint16_t c1x = gf16_mul_s(0x2000u, c1);
-    for (std::size_t off = 0u; off < bytes; ) {
-        const std::size_t rem    = bytes - off;
-        const std::size_t tile_b = (rem >= 4096u) ? 4096u : rem;
-        const std::size_t half   = tile_b / 2u;
-        const uint8_t* s0        = src + off;
-        const uint8_t* s1        = src + off + half;
-
-        if (c0 != 0u) {
-            kt.gf16_mul(tmp_a, s0, c0, half);
-        } else {
-            std::memset(tmp_a, 0, half);
-        }
-        if (c1x != 0u) {
-            kt.gf16_muladd(tmp_a, s1, c1x, half);
-        }
-        if (c1 != 0u) {
-            kt.gf16_mul(tmp_b, s0, c1, half);
-        } else {
-            std::memset(tmp_b, 0, half);
-        }
-        if (c01 != 0u) {
-            kt.gf16_muladd(tmp_b, s1, c01, half);
-        }
-        kt.xor_acc(dst + off, tmp_a, half);
-        kt.xor_acc(dst + off + half, tmp_b, half);
-        off += tile_b;
-    }
+    const uint8_t* in1[1] = {src};
+    uint8_t* out1[1]      = {dst};
+    bulk_gf32_matvec(kt, &coeff, 1u, 1u, in1, out1, bytes, true);
 }
 
 void bulk_gf64_scale_b_add(
@@ -811,18 +947,59 @@ void bulk_gf64_mul_z_add(
         const std::size_t limb_bytes = tile_b / 4u;
         const uint8_t* s             = src + off;
         uint8_t* d                   = dst + off;
-        const uint8_t* a0            = s;
-        const uint8_t* a1            = s + limb_bytes;
         const uint8_t* a2            = s + 2u * limb_bytes;
         const uint8_t* a3            = s + 3u * limb_bytes;
 
         kt.gf16_muladd(d, a3, c_2000s, limb_bytes);
         kt.xor_diff(a2, a3, tmp_limb, limb_bytes);
         kt.gf16_muladd(d + limb_bytes, tmp_limb, c_2000, limb_bytes);
-        kt.xor_diff(a0, a2, tmp_limb, limb_bytes);
-        kt.gf16_muladd(d + 2u * limb_bytes, tmp_limb, scale_gf16, limb_bytes);
-        kt.xor_diff(a1, a3, tmp_limb, limb_bytes);
-        kt.gf16_muladd(d + 3u * limb_bytes, tmp_limb, scale_gf16, limb_bytes);
+
+        /* High two limbs [d2 | d3] = scale * ([a0 | a1] ^ [a2 | a3]) in one fused pass! */
+        if (scale_gf16 == 1u) {
+            const uint8_t* srcs2[2] = {s, a2};
+            kt.xor_multi_region(d + 2u * limb_bytes, srcs2, 2u, 2u * limb_bytes, true);
+        } else {
+            kt.xor_diff(s, a2, tmp_limb, 2u * limb_bytes);
+            kt.gf16_muladd(d + 2u * limb_bytes, tmp_limb, scale_gf16, 2u * limb_bytes);
+        }
+        off += tile_b;
+    }
+}
+
+void gf64_elem_to_mat16(const Gf64Elem& coeff, uint16_t out_mat16[16]) noexcept {
+    for (std::size_t col = 0u; col < 4u; ++col) {
+        Gf64Elem basis = gf64_zero();
+        basis.limb[col] = 1u;
+        const Gf64Elem prod = gf64_mul(coeff, basis);
+        for (std::size_t row = 0u; row < 4u; ++row) {
+            out_mat16[row * 4u + col] = prod.limb[row];
+        }
+    }
+}
+
+void bulk_gf64_mul_mat16(
+    const KernelTable& kt,
+    uint8_t*           dst,
+    const uint8_t*     src,
+    const uint16_t     mat16[16],
+    std::size_t        bytes,
+    bool               accumulate) noexcept {
+    if (bytes == 0u) {
+        return;
+    }
+    for (std::size_t off = 0u; off < bytes; ) {
+        const std::size_t rem        = bytes - off;
+        const std::size_t tile_b     = (rem >= 4096u) ? 4096u : rem;
+        const std::size_t limb_bytes = tile_b / 4u;
+        const uint8_t* s             = src + off;
+        uint8_t* d                   = dst + off;
+        const uint8_t* in_ptrs[4] = {
+            s, s + limb_bytes, s + 2u * limb_bytes, s + 3u * limb_bytes
+        };
+        uint8_t* out_ptrs[4] = {
+            d, d + limb_bytes, d + 2u * limb_bytes, d + 3u * limb_bytes
+        };
+        kt.gf16_matvec(mat16, 4u, 4u, in_ptrs, out_ptrs, limb_bytes, accumulate);
         off += tile_b;
     }
 }
@@ -837,30 +1014,148 @@ void bulk_gf64_mul_elem(
     if (bytes == 0u) {
         return;
     }
-    /* Represent multiplication by `coeff` as a 4x4 matrix over GF(2^16) on 4 KiB sector-tiled limb planes. */
     uint16_t mat[16];
-    for (std::size_t col = 0u; col < 4u; ++col) {
-        Gf64Elem basis = gf64_zero();
-        basis.limb[col] = 1u;
-        const Gf64Elem prod = gf64_mul(coeff, basis);
-        for (std::size_t row = 0u; row < 4u; ++row) {
-            mat[row * 4u + col] = prod.limb[row];
+    gf64_elem_to_mat16(coeff, mat);
+    bulk_gf64_mul_mat16(kt, dst, src, mat, bytes, accumulate);
+}
+
+void bulk_gf64_matvec_elems(
+    const KernelTable&    kt,
+    const Gf64Elem*       elems,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (rows == 0u || bytes == 0u) {
+        return;
+    }
+    if (cols == 0u) {
+        if (!accumulate) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(outputs[r], 0, bytes);
+            }
+        }
+        return;
+    }
+    /* Tile in <= 8 rows x <= 8 cols blocks -> <= 32x32 GF16 block matrix (2 KiB stack!). */
+    for (std::size_t r0 = 0u; r0 < rows; r0 += 8u) {
+        const std::size_t rb = (rows - r0 < 8u) ? (rows - r0) : 8u;
+        for (std::size_t c0 = 0u; c0 < cols; c0 += 8u) {
+            const std::size_t cb = (cols - c0 < 8u) ? (cols - c0) : 8u;
+            uint16_t blk_mat[32 * 32];
+            const std::size_t m_rows = 4u * rb;
+            const std::size_t m_cols = 4u * cb;
+            for (std::size_t r = 0u; r < rb; ++r) {
+                for (std::size_t c = 0u; c < cb; ++c) {
+                    uint16_t m16[16];
+                    const Gf64Elem& el = elems[(r0 + r) * cols + (c0 + c)];
+                    if (inputs[c0 + c] == nullptr || gf64_is_zero(el)) {
+                        std::memset(m16, 0, sizeof(m16));
+                    } else {
+                        gf64_elem_to_mat16(el, m16);
+                    }
+                    for (std::size_t lr = 0u; lr < 4u; ++lr) {
+                        for (std::size_t lc = 0u; lc < 4u; ++lc) {
+                            blk_mat[(4u * r + lr) * m_cols + (4u * c + lc)] = m16[lr * 4u + lc];
+                        }
+                    }
+                }
+            }
+            const bool acc_here = accumulate || (c0 > 0u);
+            for (std::size_t off = 0u; off < bytes; ) {
+                const std::size_t rem        = bytes - off;
+                const std::size_t tile_b     = (rem >= 4096u) ? 4096u : rem;
+                const std::size_t limb_bytes = tile_b / 4u;
+                const uint8_t* in_ptrs[32];
+                uint8_t* out_ptrs[32];
+                for (std::size_t c = 0u; c < cb; ++c) {
+                    const uint8_t* raw = inputs[c0 + c];
+                    if (raw != nullptr) {
+                        const uint8_t* s = raw + off;
+                        in_ptrs[4u * c + 0u] = s;
+                        in_ptrs[4u * c + 1u] = s + limb_bytes;
+                        in_ptrs[4u * c + 2u] = s + 2u * limb_bytes;
+                        in_ptrs[4u * c + 3u] = s + 3u * limb_bytes;
+                    } else {
+                        in_ptrs[4u * c + 0u] = nullptr;
+                        in_ptrs[4u * c + 1u] = nullptr;
+                        in_ptrs[4u * c + 2u] = nullptr;
+                        in_ptrs[4u * c + 3u] = nullptr;
+                    }
+                }
+                for (std::size_t r = 0u; r < rb; ++r) {
+                    uint8_t* d = outputs[r0 + r] + off;
+                    out_ptrs[4u * r + 0u] = d;
+                    out_ptrs[4u * r + 1u] = d + limb_bytes;
+                    out_ptrs[4u * r + 2u] = d + 2u * limb_bytes;
+                    out_ptrs[4u * r + 3u] = d + 3u * limb_bytes;
+                }
+                kt.gf16_matvec(blk_mat, m_rows, m_cols, in_ptrs, out_ptrs, limb_bytes, acc_here);
+                off += tile_b;
+            }
         }
     }
-    for (std::size_t off = 0u; off < bytes; ) {
-        const std::size_t rem        = bytes - off;
-        const std::size_t tile_b     = (rem >= 4096u) ? 4096u : rem;
-        const std::size_t limb_bytes = tile_b / 4u;
-        const uint8_t* s             = src + off;
-        uint8_t* d                   = dst + off;
-        const uint8_t* in_ptrs[4] = {
-            s, s + limb_bytes, s + 2u * limb_bytes, s + 3u * limb_bytes
-        };
-        uint8_t* out_ptrs[4] = {
-            d, d + limb_bytes, d + 2u * limb_bytes, d + 3u * limb_bytes
-        };
-        kt.gf16_matvec(mat, 4u, 4u, in_ptrs, out_ptrs, limb_bytes, accumulate);
-        off += tile_b;
+}
+
+void bulk_gf256_scale_matvec(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (rows == 0u || bytes == 0u) {
+        return;
+    }
+    if (cols == 0u) {
+        if (!accumulate) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(outputs[r], 0, bytes);
+            }
+        }
+        return;
+    }
+    /* Every full 4 KiB sector is 8 contiguous 512 B GF(2^32) limbs ([256 B lo | 256 B hi]). */
+    const std::size_t full_b = bytes & ~std::size_t(4095u);
+    if (full_b > 0u) {
+        kt.gf32_split_matvec(matrix, rows, cols, inputs, outputs, 256u, full_b / 512u, accumulate);
+    }
+    const std::size_t rem = bytes - full_b;
+    if (rem > 0u) {
+        const uint8_t* in_tail[80];
+        uint8_t* out_tail[16];
+        const std::size_t plane_b = rem / 16u;
+        if (cols <= 80u && rows <= 16u) {
+            for (std::size_t c = 0u; c < cols; ++c) {
+                in_tail[c] = (inputs[c] != nullptr) ? (inputs[c] + full_b) : nullptr;
+            }
+            for (std::size_t r = 0u; r < rows; ++r) {
+                out_tail[r] = outputs[r] + full_b;
+            }
+            kt.gf32_split_matvec(matrix, rows, cols, in_tail, out_tail, plane_b, 8u, accumulate);
+        } else {
+            for (std::size_t r0 = 0u; r0 < rows; r0 += 8u) {
+                const std::size_t rb = (rows - r0 < 8u) ? (rows - r0) : 8u;
+                for (std::size_t r = 0u; r < rb; ++r) {
+                    out_tail[r] = outputs[r0 + r] + full_b;
+                }
+                for (std::size_t c0 = 0u; c0 < cols; c0 += 64u) {
+                    const std::size_t cb = (cols - c0 < 64u) ? (cols - c0) : 64u;
+                    uint32_t sub_m[8 * 64];
+                    for (std::size_t r = 0u; r < rb; ++r) {
+                        std::memcpy(&sub_m[r * cb], &matrix[(r0 + r) * cols + c0], cb * sizeof(uint32_t));
+                    }
+                    for (std::size_t c = 0u; c < cb; ++c) {
+                        in_tail[c] = (inputs[c0 + c] != nullptr) ? (inputs[c0 + c] + full_b) : nullptr;
+                    }
+                    kt.gf32_split_matvec(sub_m, rb, cb, in_tail, out_tail, plane_b, 8u, accumulate || (c0 > 0u));
+                }
+            }
+        }
     }
 }
 
@@ -872,6 +1167,8 @@ void bulk_gf256_scale_b_add(
     std::size_t        bytes,
     uint8_t*           tmp_a,
     uint8_t*           tmp_b) noexcept {
+    (void)tmp_a;
+    (void)tmp_b;
     if (bytes == 0u || c_gf32 == 0u) {
         return;
     }
@@ -879,23 +1176,9 @@ void bulk_gf256_scale_b_add(
         kt.xor_acc(dst, src, bytes);
         return;
     }
-    /* 4 KiB sector-tiled: 8 GF(2^32) limbs (= 16 GF(2^16) planes of 256 B) per 4096 B tile! */
-    for (std::size_t off = 0u; off < bytes; ) {
-        const std::size_t rem          = bytes - off;
-        const std::size_t tile_b       = (rem >= 4096u) ? 4096u : rem;
-        const std::size_t limb32_bytes = tile_b / 8u;
-        for (std::size_t i = 0u; i < 8u; ++i) {
-            bulk_gf32_muladd(
-                kt,
-                dst + off + i * limb32_bytes,
-                src + off + i * limb32_bytes,
-                c_gf32,
-                limb32_bytes,
-                tmp_a,
-                tmp_b);
-        }
-        off += tile_b;
-    }
+    const uint8_t* in1[1] = {src};
+    uint8_t* out1[1]      = {dst};
+    bulk_gf256_scale_matvec(kt, &c_gf32, 1u, 1u, in1, out1, bytes, true);
 }
 
 void bulk_gf256_mul_z_add(
@@ -910,9 +1193,96 @@ void bulk_gf256_mul_z_add(
     if (bytes == 0u || scale_gf32 == 0u) {
         return;
     }
-    const Gf256Elem elem = gf256_scale_b(scale_gf32, gf256_z());
-    (void)tmp_c;
-    bulk_gf256_mul_elem(kt, dst, src, elem, bytes, true, tmp_a, tmp_b);
+    /*
+     * Exact sparse GF(2^256) multiply-by-(scale * z) and accumulate (0 gf256_mul calls!):
+     *   d0 ^= (scale * d^3) * (a6 ^ a7)
+     *   d1 ^= (scale * d^2) * (a6 ^ a7) ^ (scale * d^3) * a7
+     *   d2 ^= (scale * d^2) * (a5 ^ a7)
+     *   d3 ^= (scale * d^1) * (a4 ^ a5 ^ a6 ^ a7)
+     *   d[4..7] ^= scale * (a[0..3] ^ a[4..7])
+     * where d = 0x20000000, d^2 = 0x6C2FB897, d^3 = 0x2FD39744 in GF(2^32).
+     */
+    const uint32_t c_d1 = gf32_mul_s(scale_gf32, 0x20000000u);
+    const uint32_t c_d2 = gf32_mul_s(scale_gf32, 0x6C2FB897u);
+    const uint32_t c_d3 = gf32_mul_s(scale_gf32, 0x2FD39744u);
+    const uint32_t lo_mat[4 * 4] = {
+        c_d3,   0u,   0u,   0u,
+        c_d2, c_d3,   0u,   0u,
+          0u,   0u, c_d2,   0u,
+          0u,   0u,   0u, c_d1
+    };
+
+    for (std::size_t off = 0u; off < bytes; ) {
+        const std::size_t rem     = bytes - off;
+        const std::size_t tile_b  = (rem >= 4096u) ? 4096u : rem;
+        const std::size_t limb_b  = tile_b / 8u;
+        const std::size_t plane_b = limb_b / 2u;
+        const uint8_t* s          = src + off;
+        uint8_t* d                = dst + off;
+        const uint8_t* a4         = s + 4u * limb_b;
+        const uint8_t* a5         = s + 5u * limb_b;
+        const uint8_t* a6         = s + 6u * limb_b;
+        const uint8_t* a7         = s + 7u * limb_b;
+
+        /* Compute t67 -> tmp_a, t57 -> tmp_b, t4567 -> tmp_c (each limb_b <= 512 B, L1D-hot!). */
+        kt.xor_diff(a6, a7, tmp_a, limb_b);
+        kt.xor_diff(a5, a7, tmp_b, limb_b);
+        const uint8_t* s4567[3] = {a4, a5, tmp_a};
+        kt.xor_multi_region(tmp_c, s4567, 3u, limb_b, false);
+
+        const uint8_t* lo_in[4] = {tmp_a, a7, tmp_b, tmp_c};
+        uint8_t* lo_out[4]      = {d, d + limb_b, d + 2u * limb_b, d + 3u * limb_b};
+        kt.gf32_split_matvec(lo_mat, 4u, 4u, lo_in, lo_out, plane_b, 1u, true);
+
+        /* High 4 limbs [d4..d7] = scale * ([a0..a3] ^ [a4..a7]) across 4 contiguous blocks! */
+        if (scale_gf32 == 1u) {
+            const uint8_t* hi_srcs[2] = {s, a4};
+            kt.xor_multi_region(d + 4u * limb_b, hi_srcs, 2u, 4u * limb_b, true);
+        } else {
+            kt.xor_diff(s, a4, tmp_a, 4u * limb_b);
+            const uint8_t* hi_in[1] = {tmp_a};
+            uint8_t* hi_out[1]      = {d + 4u * limb_b};
+            kt.gf32_split_matvec(&scale_gf32, 1u, 1u, hi_in, hi_out, plane_b, 4u, true);
+        }
+        off += tile_b;
+    }
+}
+
+void gf256_elem_to_mat32(const Gf256Elem& coeff, uint32_t out_mat32[64]) noexcept {
+    for (std::size_t col = 0u; col < 8u; ++col) {
+        Gf256Elem basis = gf256_zero();
+        basis.limb[col] = 1u;
+        const Gf256Elem prod = gf256_mul(coeff, basis);
+        for (std::size_t row = 0u; row < 8u; ++row) {
+            out_mat32[row * 8u + col] = prod.limb[row];
+        }
+    }
+}
+
+void bulk_gf256_mul_mat32(
+    const KernelTable& kt,
+    uint8_t*           dst,
+    const uint8_t*     src,
+    const uint32_t     mat32[64],
+    std::size_t        bytes,
+    bool               accumulate) noexcept {
+    if (bytes == 0u) {
+        return;
+    }
+    for (std::size_t off = 0u; off < bytes; ) {
+        const std::size_t rem     = bytes - off;
+        const std::size_t tile_b  = (rem >= 4096u) ? 4096u : rem;
+        const std::size_t limb_b  = tile_b / 8u;
+        const std::size_t plane_b = limb_b / 2u;
+        const uint8_t* in_ptrs[8];
+        uint8_t* out_ptrs[8];
+        for (std::size_t i = 0u; i < 8u; ++i) {
+            in_ptrs[i]  = src + off + i * limb_b;
+            out_ptrs[i] = dst + off + i * limb_b;
+        }
+        kt.gf32_split_matvec(mat32, 8u, 8u, in_ptrs, out_ptrs, plane_b, 1u, accumulate);
+        off += tile_b;
+    }
 }
 
 void bulk_gf256_mul_elem(
@@ -924,35 +1294,91 @@ void bulk_gf256_mul_elem(
     bool               accumulate,
     uint8_t*           tmp_a,
     uint8_t*           tmp_b) noexcept {
+    (void)tmp_a;
+    (void)tmp_b;
     if (bytes == 0u) {
         return;
     }
-    /* Build 16x16 GF(2^16) matrix on 4 KiB sector-tiled limb planes (256 B/plane on 4 KiB tiles). */
-    uint16_t mat[256];
-    for (std::size_t col = 0u; col < 16u; ++col) {
-        Gf256Elem basis = gf256_zero();
-        const std::size_t l32 = col / 2u;
-        basis.limb[l32] = ((col & 1u) == 0u) ? 1u : 0x00010000u;
-        const Gf256Elem prod = gf256_mul(coeff, basis);
-        for (std::size_t row32 = 0u; row32 < 8u; ++row32) {
-            mat[(2u * row32) * 16u + col]       = static_cast<uint16_t>(prod.limb[row32] & 0xFFFFu);
-            mat[(2u * row32 + 1u) * 16u + col]  = static_cast<uint16_t>((prod.limb[row32] >> 16u) & 0xFFFFu);
-        }
+    uint32_t mat32[64];
+    gf256_elem_to_mat32(coeff, mat32);
+    bulk_gf256_mul_mat32(kt, dst, src, mat32, bytes, accumulate);
+}
+
+void bulk_gf256_matvec_elems(
+    const KernelTable&    kt,
+    const Gf256Elem*      elems,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate,
+    uint32_t*             mat32_scratch) noexcept {
+    if (rows == 0u || bytes == 0u) {
+        return;
     }
-    (void)tmp_a;
-    (void)tmp_b;
-    for (std::size_t off = 0u; off < bytes; ) {
-        const std::size_t rem           = bytes - off;
-        const std::size_t tile_b        = (rem >= 4096u) ? 4096u : rem;
-        const std::size_t plane16_bytes = tile_b / 16u;
-        const uint8_t* in_ptrs[16];
-        uint8_t* out_ptrs[16];
-        for (std::size_t i = 0u; i < 16u; ++i) {
-            in_ptrs[i]  = src + off + i * plane16_bytes;
-            out_ptrs[i] = dst + off + i * plane16_bytes;
+    if (cols == 0u) {
+        if (!accumulate) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(outputs[r], 0, bytes);
+            }
         }
-        kt.gf16_matvec(mat, 16u, 16u, in_ptrs, out_ptrs, plane16_bytes, accumulate);
-        off += tile_b;
+        return;
+    }
+    /* Tile in <= 8 rows x <= 8 cols blocks -> <= 64x64 GF32 matrix (16 KiB in mat32_scratch, 0 stack bloat). */
+    for (std::size_t r0 = 0u; r0 < rows; r0 += 8u) {
+        const std::size_t rb = (rows - r0 < 8u) ? (rows - r0) : 8u;
+        for (std::size_t c0 = 0u; c0 < cols; c0 += 8u) {
+            const std::size_t cb = (cols - c0 < 8u) ? (cols - c0) : 8u;
+            const std::size_t m_rows = 8u * rb;
+            const std::size_t m_cols = 8u * cb;
+            for (std::size_t r = 0u; r < rb; ++r) {
+                for (std::size_t c = 0u; c < cb; ++c) {
+                    uint32_t m32[64];
+                    const Gf256Elem& el = elems[(r0 + r) * cols + (c0 + c)];
+                    if (inputs[c0 + c] == nullptr || gf256_is_zero(el)) {
+                        std::memset(m32, 0, sizeof(m32));
+                    } else {
+                        gf256_elem_to_mat32(el, m32);
+                    }
+                    for (std::size_t lr = 0u; lr < 8u; ++lr) {
+                        for (std::size_t lc = 0u; lc < 8u; ++lc) {
+                            mat32_scratch[(8u * r + lr) * m_cols + (8u * c + lc)] = m32[lr * 8u + lc];
+                        }
+                    }
+                }
+            }
+            const bool acc_here = accumulate || (c0 > 0u);
+            for (std::size_t off = 0u; off < bytes; ) {
+                const std::size_t rem     = bytes - off;
+                const std::size_t tile_b  = (rem >= 4096u) ? 4096u : rem;
+                const std::size_t limb_b  = tile_b / 8u;
+                const std::size_t plane_b = limb_b / 2u;
+                const uint8_t* in_ptrs[64];
+                uint8_t* out_ptrs[64];
+                for (std::size_t c = 0u; c < cb; ++c) {
+                    const uint8_t* raw = inputs[c0 + c];
+                    if (raw != nullptr) {
+                        const uint8_t* s = raw + off;
+                        for (std::size_t l = 0u; l < 8u; ++l) {
+                            in_ptrs[8u * c + l] = s + l * limb_b;
+                        }
+                    } else {
+                        for (std::size_t l = 0u; l < 8u; ++l) {
+                            in_ptrs[8u * c + l] = nullptr;
+                        }
+                    }
+                }
+                for (std::size_t r = 0u; r < rb; ++r) {
+                    uint8_t* d = outputs[r0 + r] + off;
+                    for (std::size_t l = 0u; l < 8u; ++l) {
+                        out_ptrs[8u * r + l] = d + l * limb_b;
+                    }
+                }
+                kt.gf32_split_matvec(mat32_scratch, m_rows, m_cols, in_ptrs, out_ptrs, plane_b, 1u, acc_here);
+                off += tile_b;
+            }
+        }
     }
 }
 

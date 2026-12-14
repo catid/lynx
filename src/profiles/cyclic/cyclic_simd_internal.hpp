@@ -43,7 +43,9 @@ LynxResult dft_encode_simd(const DftPlan&                    plan,
 LynxResult dft_verify_simd(const DftPlan&                    plan,
                            const lynx_internal::KernelTable& kt,
                            const uint8_t* const*             shards,
-                           size_t                            subpacket_bytes) noexcept;
+                           size_t                            subpacket_bytes,
+                           void*                             ws,
+                           size_t                            ws_bytes) noexcept;
 
 LynxResult dft_repair_single_subpackets_simd(const DftPlan&                    plan,
                                              const lynx_internal::KernelTable& kt,
@@ -64,6 +66,9 @@ LynxResult dft_repair_single_simd(const DftPlan&                    plan,
                                   uint64_t*                         out_subpackets_read) noexcept;
 
 // Reconstruct erased shards into `staged_outs[0..erasure_count-1]` (NEVER mutates `shards`).
+// When `skip_final_verify` is false, always runs full-stripe parity verification (including at
+// `erasure_count == plan.r`). When `skip_final_verify` is true, caller MUST immediately run
+// full-lane parity replay (e.g. via A3 `verify_and_commit_stripe`) before committing any bytes.
 LynxResult dft_decode_erasures_staged_simd(const DftPlan&                    plan,
                                            const lynx_internal::KernelTable& kt,
                                            const uint8_t* const*             shards,
@@ -72,7 +77,8 @@ LynxResult dft_decode_erasures_staged_simd(const DftPlan&                    pla
                                            size_t                            subpacket_bytes,
                                            uint8_t* const*                   staged_outs,
                                            void*                             ws,
-                                           size_t                            ws_bytes) noexcept;
+                                           size_t                            ws_bytes,
+                                           bool                              skip_final_verify) noexcept;
 
 // Full-radius BDD into caller-staged buffers `staged_outs[0..union_count-1]`.
 // Outputs `out_union_pos[0..*out_union_count-1]` (erasures first, then real errors)
@@ -110,7 +116,9 @@ LynxResult f2_encode_simd(const F2Plan&                     plan,
 LynxResult f2_verify_simd(const F2Plan&                     plan,
                           const lynx_internal::KernelTable& kt,
                           const uint8_t* const*             shards,
-                          size_t                            subpacket_bytes) noexcept;
+                          size_t                            subpacket_bytes,
+                          void*                             ws,
+                          size_t                            ws_bytes) noexcept;
 
 LynxResult f2_repair_single_subpackets_simd(const F2Plan&                     plan,
                                             const lynx_internal::KernelTable& kt,
@@ -120,7 +128,8 @@ LynxResult f2_repair_single_subpackets_simd(const F2Plan&                     pl
                                             size_t                            subpacket_bytes,
                                             void*                             ws,
                                             size_t                            ws_bytes,
-                                            uint64_t*                         out_subpackets_read) noexcept;
+                                            uint64_t*                         out_subpackets_read,
+                                            const uint8_t* const*             whole_shards = nullptr) noexcept;
 
 LynxResult f2_repair_single_simd(const F2Plan&                     plan,
                                  const lynx_internal::KernelTable& kt,
@@ -140,7 +149,8 @@ LynxResult f2_decode_erasures_staged_simd(const F2Plan&                     plan
                                           size_t                            subpacket_bytes,
                                           uint8_t* const*                   staged_outs,
                                           void*                             ws,
-                                          size_t                            ws_bytes) noexcept;
+                                          size_t                            ws_bytes,
+                                          bool                              skip_final_verify) noexcept;
 
 LynxResult f2_decode_bdd_staged_simd(const F2Plan&                     plan,
                                      const lynx_internal::KernelTable& kt,
@@ -175,7 +185,9 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
 LynxResult t16_verify_simd(const FlatT16Plan&                plan,
                            const lynx_internal::KernelTable& kt,
                            const uint8_t* const*             shards,
-                           size_t                            subpacket_bytes) noexcept;
+                           size_t                            subpacket_bytes,
+                           void*                             ws,
+                           size_t                            ws_bytes) noexcept;
 
 LynxResult t16_repair_single_planes_simd(const FlatT16Plan&                plan,
                                          const lynx_internal::KernelTable& kt,
@@ -219,7 +231,8 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                                            size_t                            subpacket_bytes,
                                            uint8_t* const*                   staged_outs,
                                            void*                             ws,
-                                           size_t                            ws_bytes) noexcept;
+                                           size_t                            ws_bytes,
+                                           bool                              skip_final_verify) noexcept;
 
 } // namespace detail
 } // namespace cyclic

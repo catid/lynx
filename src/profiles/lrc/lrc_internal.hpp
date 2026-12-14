@@ -117,9 +117,26 @@ void bulk_gf32_muladd(
     uint8_t*           tmp_b) noexcept;
 
 /*
+ * Batched 4 KiB sector-tiled GF(2^32) matvec via KernelTable::gf32_split_matvec.
+ * `bytes` MUST be a multiple of 4 (and when tiling externally, `off` MUST be a
+ * multiple of 4096 B so sector boundaries align identically).
+ */
+void bulk_gf32_matvec(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept;
+
+/*
  * Bulk GF(2^64) (4 KiB sector-tiled into 4 contiguous GF(2^16) limb planes per
  * <= 4096 B tile; bytes % 8 == 0) routed through A1 KernelTable::gf16_* & xor_acc.
  * Precondition: `dst`, `src`, and `tmp_limb` buffers MUST be pairwise disjoint.
+ * Scratch capacity: `bulk_gf64_mul_z_add` requires `tmp_limb` >= min(bytes, 4096) / 2
+ * bytes (2048 B for bytes >= 4096; 1024 B when scale_gf16 == 1u).
  */
 void bulk_gf64_scale_b_add(
     const KernelTable& kt,
@@ -136,6 +153,16 @@ void bulk_gf64_mul_z_add(
     std::size_t        bytes,
     uint8_t*           tmp_limb) noexcept;
 
+void gf64_elem_to_mat16(const Gf64Elem& coeff, uint16_t out_mat16[16]) noexcept;
+
+void bulk_gf64_mul_mat16(
+    const KernelTable& kt,
+    uint8_t*           dst,
+    const uint8_t*     src,
+    const uint16_t     mat16[16],
+    std::size_t        bytes,
+    bool               accumulate) noexcept;
+
 void bulk_gf64_mul_elem(
     const KernelTable& kt,
     uint8_t*           dst,
@@ -145,9 +172,27 @@ void bulk_gf64_mul_elem(
     bool               accumulate) noexcept;
 
 /*
- * Bulk GF(2^256) (4 KiB sector-tiled into 16 contiguous GF(2^16) limb planes per
- * <= 4096 B tile; bytes % 32 == 0) routed through A1 KernelTable::gf16_* & xor_acc.
+ * Batched rows x cols matrix-vector product over GF(2^64).
+ * Tiles in <= 8x8 element blocks, expanding each block once into a <= 32x32
+ * GF(2^16) matrix and running KernelTable::gf16_matvec per 4 KiB sector tile.
+ */
+void bulk_gf64_matvec_elems(
+    const KernelTable&    kt,
+    const Gf64Elem*       elems,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept;
+
+/*
+ * Bulk GF(2^256) (4 KiB sector-tiled into 8 contiguous GF(2^32) limbs = 16
+ * GF(2^16) planes per <= 4096 B tile; bytes % 32 == 0) via A1 KernelTable.
  * Precondition: `dst`, `src`, and `tmp_*` buffers MUST be pairwise disjoint.
+ * Scratch capacity: `bulk_gf256_mul_z_add` requires `tmp_a` >= min(bytes, 4096) / 2
+ * bytes (2048 B for bytes >= 4096; 512 B when scale_gf32 == 1u), and `tmp_b`,
+ * `tmp_c` >= min(bytes, 4096) / 8 bytes (512 B for bytes >= 4096).
  */
 void bulk_gf256_scale_b_add(
     const KernelTable& kt,
@@ -157,6 +202,17 @@ void bulk_gf256_scale_b_add(
     std::size_t        bytes,
     uint8_t*           tmp_a,
     uint8_t*           tmp_b) noexcept;
+
+/* Batched 4 KiB sector-tiled base-field GF(2^32) matvec across all 8 limbs of GF(2^256). */
+void bulk_gf256_scale_matvec(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept;
 
 void bulk_gf256_mul_z_add(
     const KernelTable& kt,
@@ -168,6 +224,16 @@ void bulk_gf256_mul_z_add(
     uint8_t*           tmp_b,
     uint8_t*           tmp_c) noexcept;
 
+void gf256_elem_to_mat32(const Gf256Elem& coeff, uint32_t out_mat32[64]) noexcept;
+
+void bulk_gf256_mul_mat32(
+    const KernelTable& kt,
+    uint8_t*           dst,
+    const uint8_t*     src,
+    const uint32_t     mat32[64],
+    std::size_t        bytes,
+    bool               accumulate) noexcept;
+
 void bulk_gf256_mul_elem(
     const KernelTable& kt,
     uint8_t*           dst,
@@ -177,6 +243,23 @@ void bulk_gf256_mul_elem(
     bool               accumulate,
     uint8_t*           tmp_a,
     uint8_t*           tmp_b) noexcept;
+
+/*
+ * Batched rows x cols matrix-vector product over GF(2^256).
+ * Tiles in <= 8x8 element blocks, expanding each block once into a <= 64x64
+ * GF(2^32) matrix inside caller-provided `mat32_scratch` (4096 uint32_t entries)
+ * and executing KernelTable::gf32_split_matvec per 4 KiB sector tile.
+ */
+void bulk_gf256_matvec_elems(
+    const KernelTable&    kt,
+    const Gf256Elem*      elems,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate,
+    uint32_t*             mat32_scratch) noexcept;
 
 /* ========================================================================== */
 /* Overflow-Safe Span, Alignment, Overlap & Node-Mapping Utilities            */

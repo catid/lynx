@@ -53,6 +53,16 @@ constexpr KernelTable kKernelTableScalar = {
     &gf16_mul_scalar,
     &gf16_muladd_scalar,
     &gf16_matvec_scalar,
+    &xor_multi_region_scalar,
+    &gf8_lincomb_scalar,
+    &gf16_lincomb_scalar,
+    &gf32_lincomb_scalar,
+    &gf8_mul_add_batch_scalar,
+    &gf16_mul_add_batch_scalar,
+    &gf32_mul_add_batch_scalar,
+    &gf32_split_matvec_scalar,
+    &aos16_to_soa16_scalar,
+    &soa16_to_aos16_scalar,
 };
 
 #if defined(LYNX_HAS_SSSE3_KERNELS)
@@ -68,6 +78,16 @@ constexpr KernelTable kKernelTableSsse3 = {
     &gf16_mul_ssse3,
     &gf16_muladd_ssse3,
     &gf16_matvec_ssse3,
+    &xor_multi_region_ssse3,
+    &gf8_lincomb_ssse3,
+    &gf16_lincomb_ssse3,
+    &gf32_lincomb_ssse3,
+    &gf8_mul_add_batch_ssse3,
+    &gf16_mul_add_batch_ssse3,
+    &gf32_mul_add_batch_ssse3,
+    &gf32_split_matvec_ssse3,
+    &aos16_to_soa16_ssse3,
+    &soa16_to_aos16_ssse3,
 };
 #endif
 
@@ -84,6 +104,16 @@ constexpr KernelTable kKernelTableAvx2 = {
     &gf16_mul_avx2,
     &gf16_muladd_avx2,
     &gf16_matvec_avx2,
+    &xor_multi_region_avx2,
+    &gf8_lincomb_avx2,
+    &gf16_lincomb_avx2,
+    &gf32_lincomb_avx2,
+    &gf8_mul_add_batch_avx2,
+    &gf16_mul_add_batch_avx2,
+    &gf32_mul_add_batch_avx2,
+    &gf32_split_matvec_avx2,
+    &aos16_to_soa16_avx2,
+    &soa16_to_aos16_avx2,
 };
 #endif
 
@@ -100,6 +130,16 @@ constexpr KernelTable kKernelTableAvx2Gfni = {
     &gf16_mul_avx2_gfni,
     &gf16_muladd_avx2_gfni,
     &gf16_matvec_avx2_gfni,
+    &xor_multi_region_avx2_gfni,
+    &gf8_lincomb_avx2_gfni,
+    &gf16_lincomb_avx2_gfni,
+    &gf32_lincomb_avx2_gfni,
+    &gf8_mul_add_batch_avx2_gfni,
+    &gf16_mul_add_batch_avx2_gfni,
+    &gf32_mul_add_batch_avx2_gfni,
+    &gf32_split_matvec_avx2_gfni,
+    &aos16_to_soa16_avx2_gfni,
+    &soa16_to_aos16_avx2_gfni,
 };
 #endif
 
@@ -116,6 +156,16 @@ constexpr KernelTable kKernelTableAvx512 = {
     &gf16_mul_avx512,
     &gf16_muladd_avx512,
     &gf16_matvec_avx512,
+    &xor_multi_region_avx512,
+    &gf8_lincomb_avx512,
+    &gf16_lincomb_avx512,
+    &gf32_lincomb_avx512,
+    &gf8_mul_add_batch_avx512,
+    &gf16_mul_add_batch_avx512,
+    &gf32_mul_add_batch_avx512,
+    &gf32_split_matvec_avx512,
+    &aos16_to_soa16_avx512,
+    &soa16_to_aos16_avx512,
 };
 #endif
 
@@ -132,6 +182,16 @@ constexpr KernelTable kKernelTableAvx512Gfni = {
     &gf16_mul_avx512_gfni,
     &gf16_muladd_avx512_gfni,
     &gf16_matvec_avx512_gfni,
+    &xor_multi_region_avx512_gfni,
+    &gf8_lincomb_avx512_gfni,
+    &gf16_lincomb_avx512_gfni,
+    &gf32_lincomb_avx512_gfni,
+    &gf8_mul_add_batch_avx512_gfni,
+    &gf16_mul_add_batch_avx512_gfni,
+    &gf32_mul_add_batch_avx512_gfni,
+    &gf32_split_matvec_avx512_gfni,
+    &aos16_to_soa16_avx512_gfni,
+    &soa16_to_aos16_avx512_gfni,
 };
 #endif
 
@@ -148,6 +208,16 @@ constexpr KernelTable kKernelTableNeon = {
     &gf16_mul_neon,
     &gf16_muladd_neon,
     &gf16_matvec_neon,
+    &xor_multi_region_neon,
+    &gf8_lincomb_neon,
+    &gf16_lincomb_neon,
+    &gf32_lincomb_neon,
+    &gf8_mul_add_batch_neon,
+    &gf16_mul_add_batch_neon,
+    &gf32_mul_add_batch_neon,
+    &gf32_split_matvec_neon,
+    &aos16_to_soa16_neon,
+    &soa16_to_aos16_neon,
 };
 #endif
 
@@ -287,6 +357,105 @@ void gf16_matvec_dispatch(
     std::size_t           bytes,
     bool                  accumulate) noexcept {
     active_kernel_table().gf16_matvec(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+}
+
+void xor_multi_region_dispatch(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().xor_multi_region(dst, srcs, src_count, bytes, accumulate);
+}
+
+void gf8_lincomb_dispatch(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint8_t*        coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf8_lincomb(dst, srcs, coeffs, src_count, bytes, accumulate);
+}
+
+void gf16_lincomb_dispatch(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint16_t*       coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf16_lincomb(dst, srcs, coeffs, src_count, bytes, accumulate);
+}
+
+void gf32_lincomb_dispatch(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint32_t*       coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf32_lincomb(dst, srcs, coeffs, src_count, bytes, accumulate);
+}
+
+void gf8_mul_add_batch_dispatch(
+    const uint8_t*        matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf8_mul_add_batch(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+}
+
+void gf16_mul_add_batch_dispatch(
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf16_mul_add_batch(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+}
+
+void gf32_mul_add_batch_dispatch(
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf32_mul_add_batch(matrix, rows, cols, inputs, outputs, bytes, accumulate);
+}
+
+void gf32_split_matvec_dispatch(
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           plane_bytes,
+    std::size_t           num_blocks,
+    bool                  accumulate) noexcept {
+    active_kernel_table().gf32_split_matvec(
+        matrix, rows, cols, inputs, outputs, plane_bytes, num_blocks, accumulate);
+}
+
+void aos16_to_soa16_dispatch(
+    const uint8_t*  src,
+    uint8_t* const* dst_lanes,
+    std::size_t     n_stripes) noexcept {
+    active_kernel_table().aos16_to_soa16(src, dst_lanes, n_stripes);
+}
+
+void soa16_to_aos16_dispatch(
+    const uint8_t* const* src_lanes,
+    uint8_t*              dst,
+    std::size_t           n_stripes) noexcept {
+    active_kernel_table().soa16_to_aos16(src_lanes, dst, n_stripes);
 }
 
 namespace {

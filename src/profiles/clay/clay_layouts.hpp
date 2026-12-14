@@ -95,6 +95,20 @@ LynxResult clay_layout_logical_to_phys(
     std::size_t         cap) noexcept;
 
 /*
+ * Return a direct pointer to an immutable static `.rodata` physical-to-logical
+ * or logical-to-physical table of length `geom.alpha` for static layouts
+ * (`LINEAR`, `BALANCED`, `SECTOR_AWARE`, `SHARED_ROTATE`), or nullptr for
+ * dynamic layouts (`HOT_GROUP`, `HELPER_MINIMAX`) or invalid arguments.
+ */
+const uint16_t* clay_layout_static_p2l(
+    const ClayGeometry& geom,
+    uint32_t            ext_node) noexcept;
+
+const uint16_t* clay_layout_static_l2p(
+    const ClayGeometry& geom,
+    uint32_t            ext_node) noexcept;
+
+/*
  * Query physical slot for a single `(ext_node, logical_plane)` matching
  * `lynx_plane_slot` semantics.
  */

@@ -76,11 +76,125 @@ using clay_lincomb2_fn = void (*)(
     uint8_t        c1,
     std::size_t    bytes) noexcept;
 
+/*
+ * Fused full-group Stage 1 + Stage 2 Clay encoder descriptor (q == 4):
+ * processes all alpha/4 fibers of one data group in a single leaf call with
+ * zero intermediate fiber_buf memory traffic and interleaved B_P[(z*4+r)*len].
+ * Precondition: b_par (alpha * 4 * len bytes) must be disjoint from all
+ * active data_ptrs[] / subpkt_ptrs[][], l2p_ptrs[], and plane_map spans.
+ */
+struct ClayEncodeGroupQ4Args {
+    const uint8_t*        data_ptrs[4];
+    const uint8_t* const* subpkt_ptrs[4];
+    const uint16_t*       l2p_ptrs[4];
+    const uint16_t*       plane_map;
+    uint8_t*              b_par;
+    std::size_t           subpacket_bytes;
+    std::size_t           subpkt_off;
+    std::size_t           len;
+    uint32_t              alpha;
+    uint32_t              dim_stride;
+    uint8_t               h_grp[4][4];
+    uint8_t               h_grp_c[4][4];
+    uint8_t               h_grp_c1[4][4];
+    uint8_t               slot_perm[4];
+    uint8_t               coupling_c;
+    uint8_t               real_cnt;
+    uint8_t               accumulate;
+    uint8_t               reserved0;
+};
+
+using clay_encode_group_q4_fn = void (*)(const ClayEncodeGroupQ4Args* args) noexcept;
+
+/*
+ * Fused full-group Stage 3 Clay parity uncoupler descriptor (q == 4):
+ * reads interleaved B_P[(z*4+r)*len] and writes directly into parity_ptrs[0..3].
+ * Precondition: parity_ptrs[0..3] must be pairwise disjoint and disjoint from
+ * b_par and l2p_ptrs[0..3] over their full accessed spans.
+ */
+struct ClayUncoupleParityQ4Args {
+    uint8_t*        parity_ptrs[4];
+    const uint16_t* l2p_ptrs[4];
+    const uint8_t*  b_par;
+    std::size_t     subpacket_bytes;
+    std::size_t     len;
+    uint32_t        alpha;
+    uint32_t        dim_stride;
+    uint8_t         coupling_c;
+    uint8_t         use_nt_stores;
+    uint8_t         reserved[2];
+};
+
+using clay_uncouple_parity_q4_fn = void (*)(const ClayUncoupleParityQ4Args* args) noexcept;
+
+/*
+ * Batched fused couple_one + 1..4-row GF(2^8) matvec descriptor:
+ *   uncouple_mode == 0: write acc[0..n_rows-1] directly to out_ptrs[0..n_rows-1]
+ *   uncouple_mode == 1: single-node repair output uncouple (n_rows == 4):
+ *                       out[uf] = acc[uf];
+ *                       out[j]  = inv_c * acc[j] ^ (peer[j] ? inv_c_c1 * peer[j] : 0)
+ *   uncouple_mode == 2: verify-only OR-reduce into *out_nonzero (0 output writes)
+ *   uncouple_mode == 3: Stage-2 repair output uncouple from precomputed
+ *                       bf[0..3] in single_ptrs[0..3] (n_rows == 4, same formula
+ *                       as mode 1, reserved[0] != 0 enables aligned NT stores)
+ * Precondition: for modes 0/1/3, active out_ptrs[0..n_rows-1] must be pairwise
+ * disjoint and disjoint from all single_ptrs[], pair_a[], pair_b[], peer_ptrs[],
+ * weight arrays, and jobs[] over their accessed spans.
+ */
+struct ClayCoupleMatvecR4Args {
+    const uint8_t* const* single_ptrs;
+    const uint8_t*        single_w;
+    std::size_t           n_single;
+    const uint8_t* const* pair_a;
+    const uint8_t* const* pair_b;
+    const uint8_t*        pair_w;
+    std::size_t           n_pair;
+    uint8_t*              out_ptrs[4];
+    const uint8_t*        peer_ptrs[4];
+    uint32_t              n_rows;
+    uint8_t               coupling_c;
+    uint8_t               uncouple_mode;
+    uint8_t               uf_slot;
+    uint8_t               inv_c;
+    uint8_t               inv_c_c1;
+    uint8_t               reserved[3];
+    uint32_t*             out_nonzero;
+    std::size_t           len;
+};
+
+using clay_couple_matvec_r4_batch_fn = void (*)(
+    const ClayCoupleMatvecR4Args* jobs,
+    std::size_t                   job_count) noexcept;
+
+/*
+ * Batched compacted sparse 1..4-row GF(2^8) matvec tile (SHARED16 left_inv):
+ *   out_ptrs[r][i] = XOR_{c=0..n_cols-1} col_w[c*4 + r] * col_ptrs[c][i].
+ * Precondition: active out_ptrs[0..n_rows-1] must be pairwise disjoint and
+ * disjoint from all col_ptrs[0..n_cols-1], col_w, and tiles[] over their spans.
+ */
+struct ClaySparse4RowTile {
+    const uint8_t* const* col_ptrs;
+    const uint8_t*        col_w;
+    uint8_t*              out_ptrs[4];
+    std::size_t           n_cols;
+    uint32_t              n_rows;
+    uint32_t              reserved;
+};
+
+using clay_sparse_matvec_4row_batch_fn = void (*)(
+    const ClaySparse4RowTile* tiles,
+    std::size_t               tile_count,
+    std::size_t               len) noexcept;
+
 struct ClayKernelTable {
-    LynxCpuIsa          isa;
-    clay_couple_pair_fn couple_pair;
-    clay_couple_one_fn  couple_one;
-    clay_lincomb2_fn    lincomb2;
+    LynxCpuIsa                       isa;
+    clay_couple_pair_fn              couple_pair;
+    clay_couple_one_fn               couple_one;
+    clay_lincomb2_fn                 lincomb2;
+    clay_encode_group_q4_fn          encode_group_q4;
+    clay_uncouple_parity_q4_fn       uncouple_parity_q4;
+    clay_couple_matvec_r4_batch_fn   couple_matvec_r4_batch;
+    clay_sparse_matvec_4row_batch_fn sparse_matvec_4row_batch;
 };
 
 /* Strictly baseline runtime dispatcher (src/profiles/clay/clay_kernels_dispatch.cpp). */
@@ -99,7 +213,18 @@ const ClayKernelTable* clay_kernel_table_for_isa(LynxCpuIsa isa) noexcept;
         uint8_t* out,                                                          \
         const uint8_t* src0, uint8_t c0,                                       \
         const uint8_t* src1, uint8_t c1,                                       \
-        std::size_t bytes) noexcept
+        std::size_t bytes) noexcept;                                           \
+    void clay_encode_group_q4_##suffix(                                        \
+        const ClayEncodeGroupQ4Args* args) noexcept;                           \
+    void clay_uncouple_parity_q4_##suffix(                                     \
+        const ClayUncoupleParityQ4Args* args) noexcept;                        \
+    void clay_couple_matvec_r4_batch_##suffix(                                 \
+        const ClayCoupleMatvecR4Args* jobs,                                    \
+        std::size_t job_count) noexcept;                                       \
+    void clay_sparse_matvec_4row_batch_##suffix(                               \
+        const ClaySparse4RowTile* tiles,                                       \
+        std::size_t tile_count,                                                \
+        std::size_t len) noexcept
 
 LYNX_DECLARE_CLAY_KERNELS(scalar);
 

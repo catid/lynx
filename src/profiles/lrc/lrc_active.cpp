@@ -75,56 +75,6 @@ constexpr uint8_t kP305_16_4_3[16][3] = {
     {0x5Eu, 0x03u, 0xEDu}, {0x12u, 0x5Eu, 0xA0u}, {0x3Eu, 0x25u, 0xD5u}, {0x25u, 0x16u, 0xB4u},
 };
 
-/* Part 1 28-map per-group transposed circuit for Profile 309 (14 GF8 gates/group * 2 = 28G;
- * explicit bit-exact wire evaluation here — CSE XOR-count reduction deferred to Cycle-1 perf). */
-constexpr uint8_t  kP309GateC[14] = {
-    0xBDu, 0xBDu, 0xE0u, 0xECu, 0xF8u, 0x6Du, 0x53u,
-    0x6Bu, 0x16u, 0x50u, 0x9Du, 0x17u, 0x09u, 0xE8u,
-};
-constexpr uint32_t kP309GateM[14] = {
-    0x00002u, 0x00001u, 0x00011u, 0x00011u, 0x00041u, 0x00130u, 0x00130u,
-    0x0000Cu, 0x00800u, 0x0000Cu, 0x00808u, 0x04000u, 0x08008u, 0x11000u,
-};
-constexpr uint32_t kP309OutM[8] = {
-    0x4450Fu, 0x7AEC8u, 0x644C5u, 0x4AA40u, 0x7088Fu, 0x4A65Au, 0x55474u, 0x782E0u,
-};
-
-void eval_28g_group_plane(
-    const KernelTable&    kt,
-    const uint8_t* const* in8,
-    uint8_t* const*       out_g4,
-    uint8_t*              out_loc,
-    std::size_t           bytes,
-    uint8_t*              wires19_base,
-    uint8_t*              tmp_gate) noexcept {
-    const std::size_t stride = round_up_64(bytes);
-    for (uint32_t w = 0u; w < 19u; ++w) {
-        std::memset(wires19_base + w * stride, 0, bytes);
-    }
-    for (uint32_t idx = 0u; idx < 8u; ++idx) {
-        const uint32_t m = kP309OutM[idx];
-        for (uint32_t w = 0u; w < 19u; ++w) {
-            if (((m >> w) & 1u) != 0u) {
-                kt.xor_acc(wires19_base + w * stride, in8[idx], bytes);
-            }
-        }
-    }
-    for (int g_idx = 13; g_idx >= 0; --g_idx) {
-        const uint8_t  c = kP309GateC[g_idx];
-        const uint32_t m = kP309GateM[g_idx];
-        kt.gf8_mul(tmp_gate, wires19_base + static_cast<std::size_t>(4 + g_idx) * stride, c, bytes);
-        for (uint32_t w = 0u; w < static_cast<uint32_t>(4 + g_idx); ++w) {
-            if (((m >> w) & 1u) != 0u) {
-                kt.xor_acc(wires19_base + w * stride, tmp_gate, bytes);
-            }
-        }
-    }
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        std::memcpy(out_g4[r], wires19_base + r * stride, bytes);
-    }
-    std::memcpy(out_loc, wires19_base + 18u * stride, bytes);
-}
-
 /* Sum-Rank Moore operator over GF(2^8) (Q = 16). */
 void moore_gf8(uint8_t a_g, uint8_t v, uint32_t h, uint8_t out[4]) noexcept {
     uint8_t acc_a = 1u;
@@ -280,21 +230,23 @@ LynxResult verify_scalar_lrc(
     uint8_t*              ws) noexcept {
     const std::size_t stride = round_up_64(shard_bytes);
     uint8_t* acc = ws;
-    uint8_t* tmp_a = ws + stride;
-    uint8_t* tmp_b = ws + 2u * stride;
 
-    /* 1. Check all l local XOR parity equations. */
+    /* 1. Check all l local XOR parity equations via fused xor_multi_region. */
     for (uint32_t g = 0u; g < plan->l; ++g) {
-        std::memcpy(acc, all_shards[plan->k + g], shard_bytes);
         const uint32_t start = plan->group_starts[g];
         const uint32_t sz    = plan->group_sizes[g];
+        const uint8_t* srcs[kLrcMaxNodes];
+        srcs[0] = all_shards[plan->k + g];
         for (uint32_t i = 0u; i < sz; ++i) {
-            kt.xor_acc(acc, all_shards[start + i], shard_bytes);
+            srcs[1u + i] = all_shards[start + i];
         }
+        kt.xor_multi_region(acc, srcs, static_cast<std::size_t>(sz) + 1u, shard_bytes, false);
+        uint8_t diff = 0u;
         for (std::size_t b = 0u; b < shard_bytes; ++b) {
-            if (acc[b] != 0u) {
-                return LYNX_INTEGRITY_FAILURE;
-            }
+            diff = static_cast<uint8_t>(diff | acc[b]);
+        }
+        if (diff != 0u) {
+            return LYNX_INTEGRITY_FAILURE;
         }
     }
 
@@ -306,9 +258,7 @@ LynxResult verify_scalar_lrc(
         }
         uint8_t mat[4 * 256];
         for (uint32_t row = 0u; row < plan->r; ++row) {
-            for (uint32_t col = 0u; col < plan->k; ++col) {
-                mat[row * plan->k + col] = plan->c8[row][col];
-            }
+            std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
         }
         kt.gf8_matvec(mat, plan->r, plan->k, all_shards, g_outs, shard_bytes, false);
         for (uint32_t row = 0u; row < plan->r; ++row) {
@@ -323,9 +273,7 @@ LynxResult verify_scalar_lrc(
         }
         uint16_t mat[4 * 256];
         for (uint32_t row = 0u; row < plan->r; ++row) {
-            for (uint32_t col = 0u; col < plan->k; ++col) {
-                mat[row * plan->k + col] = plan->c16[row][col];
-            }
+            std::memcpy(&mat[row * plan->k], plan->c16[row], static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
         }
         kt.gf16_matvec(mat, plan->r, plan->k, all_shards, g_outs, shard_bytes, false);
         for (uint32_t row = 0u; row < plan->r; ++row) {
@@ -334,16 +282,17 @@ LynxResult verify_scalar_lrc(
             }
         }
     } else {
-        /* GF(2^32) SCALAR_64_8_8 */
+        /* GF(2^32) SCALAR_64_8_8: compute all r global parities in one batched gf32_split_matvec! */
+        uint8_t* g_outs[8];
+        uint32_t mat[8 * 64];
         for (uint32_t row = 0u; row < plan->r; ++row) {
-            std::memcpy(acc, all_shards[plan->k + plan->l + row], shard_bytes);
-            for (uint32_t col = 0u; col < plan->k; ++col) {
-                bulk_gf32_muladd(kt, acc, all_shards[col], plan->c32[row][col], shard_bytes, tmp_a, tmp_b);
-            }
-            for (std::size_t b = 0u; b < shard_bytes; ++b) {
-                if (acc[b] != 0u) {
-                    return LYNX_INTEGRITY_FAILURE;
-                }
+            g_outs[row] = ws + row * stride;
+            std::memcpy(&mat[row * plan->k], plan->c32[row], static_cast<std::size_t>(plan->k) * sizeof(uint32_t));
+        }
+        bulk_gf32_matvec(kt, mat, plan->r, plan->k, all_shards, g_outs, shard_bytes, false);
+        for (uint32_t row = 0u; row < plan->r; ++row) {
+            if (std::memcmp(g_outs[row], all_shards[plan->k + plan->l + row], shard_bytes) != 0) {
+                return LYNX_INTEGRITY_FAILURE;
             }
         }
     }
@@ -372,9 +321,9 @@ LynxResult decode_scalar_erased(
     }
 
     /* Group classification: single-erased groups repair via pure local XOR! */
-    uint32_t grp_erased[kLrcMaxGroups][kLrcMaxGlobalR + 1u];
-    uint32_t grp_ecnt[kLrcMaxGroups];
-    std::memset(grp_ecnt, 0, sizeof(grp_ecnt));
+    uint16_t grp_erased[kLrcMaxGroups][kLrcMaxGlobalR + 1u];
+    uint8_t  grp_ecnt[kLrcMaxGroups];
+    std::memset(grp_ecnt, 0, plan->l);
 
     uint32_t glob_erased[kLrcMaxGlobalR];
     uint32_t glob_ecnt = 0u;
@@ -389,7 +338,7 @@ LynxResult decode_scalar_erased(
                 if (grp_ecnt[g] > plan->r) {
                     return LYNX_UNCORRECTABLE;
                 }
-                grp_erased[g][grp_ecnt[g]++] = nd;
+                grp_erased[g][grp_ecnt[g]++] = static_cast<uint16_t>(nd);
             }
         }
         const uint32_t loc_nd = plan->k + g;
@@ -397,10 +346,10 @@ LynxResult decode_scalar_erased(
             if (grp_ecnt[g] > plan->r) {
                 return LYNX_UNCORRECTABLE;
             }
-            grp_erased[g][grp_ecnt[g]++] = loc_nd;
+            grp_erased[g][grp_ecnt[g]++] = static_cast<uint16_t>(loc_nd);
         }
         if (grp_ecnt[g] > 1u) {
-            excess_total += (grp_ecnt[g] - 1u);
+            excess_total += static_cast<uint32_t>(grp_ecnt[g] - 1u);
         }
     }
     for (uint32_t j = 0u; j < plan->r; ++j) {
@@ -419,36 +368,32 @@ LynxResult decode_scalar_erased(
         node_ptr[nd] = (is_erased[nd] == 0u) ? helper_packets[nd] : nullptr;
     }
 
-    /* Stage 1: Recover every single-erased group immediately via pure local XOR. */
+    /* Stage 1: Recover every single-erased group immediately via fused xor_multi_region (0 RMW!). */
     for (uint32_t g = 0u; g < plan->l; ++g) {
         if (grp_ecnt[g] != 1u) {
             continue;
         }
         const uint32_t target = grp_erased[g][0];
         uint8_t* dst = out_recovered[erased_to_out[target]];
-        std::memset(dst, 0, shard_bytes);
         const uint32_t start = plan->group_starts[g];
         const uint32_t sz    = plan->group_sizes[g];
+        const uint8_t* srcs[kLrcMaxNodes];
+        std::size_t scnt = 0u;
         for (uint32_t i = 0u; i < sz; ++i) {
             const uint32_t nd = start + i;
             if (nd != target) {
-                kt.xor_acc(dst, node_ptr[nd], shard_bytes);
+                srcs[scnt++] = node_ptr[nd];
             }
         }
         const uint32_t loc_nd = plan->k + g;
         if (loc_nd != target) {
-            kt.xor_acc(dst, node_ptr[loc_nd], shard_bytes);
+            srcs[scnt++] = node_ptr[loc_nd];
         }
+        kt.xor_multi_region(dst, srcs, scnt, shard_bytes, false);
         node_ptr[target] = dst;
     }
 
-    /* Stage 2: If excess_total > 0, solve the reduced m x m global system (m = excess_total <= r - glob_ecnt). */
-    const std::size_t stride = round_up_64(shard_bytes);
-    uint8_t* loc_sums = ws;                                   /* l local XOR sums */
-    uint8_t* rhs_buf  = ws + static_cast<std::size_t>(plan->l) * stride; /* r surviving global rows */
-    uint8_t* tmp_a    = rhs_buf + static_cast<std::size_t>(plan->r) * stride;
-    uint8_t* tmp_b    = tmp_a + stride;
-
+    /* Stage 2: If excess_total > 0, solve the reduced m x m global system via associative pre-fold + L2 tiling! */
     uint32_t surv_rows[kLrcMaxGlobalR];
     uint32_t surv_row_cnt = 0u;
     for (uint32_t row = 0u; row < plan->r; ++row) {
@@ -462,7 +407,8 @@ LynxResult decode_scalar_erased(
         if (surv_row_cnt < excess_total) {
             return LYNX_UNCORRECTABLE;
         }
-        /* For each multi-erased group g: pivot = grp_erased[g][0], unknowns = grp_erased[g][1..grp_ecnt[g]-1]. */
+        uint32_t multi_grps[kLrcMaxGlobalR];
+        uint32_t multi_grp_cnt = 0u;
         uint32_t unk_nodes[kLrcMaxGlobalR];
         uint32_t unk_pivots[kLrcMaxGlobalR];
         uint32_t m = 0u;
@@ -471,21 +417,7 @@ LynxResult decode_scalar_erased(
             if (grp_ecnt[g] <= 1u) {
                 continue;
             }
-            /* Compute local survivor sum S_g = XOR_{u in G_g \ E} shard[u]. */
-            uint8_t* sg = loc_sums + g * stride;
-            std::memset(sg, 0, shard_bytes);
-            const uint32_t start = plan->group_starts[g];
-            const uint32_t sz    = plan->group_sizes[g];
-            for (uint32_t i = 0u; i < sz; ++i) {
-                const uint32_t nd = start + i;
-                if (is_erased[nd] == 0u) {
-                    kt.xor_acc(sg, node_ptr[nd], shard_bytes);
-                }
-            }
-            const uint32_t loc_nd = plan->k + g;
-            if (is_erased[loc_nd] == 0u) {
-                kt.xor_acc(sg, node_ptr[loc_nd], shard_bytes);
-            }
+            multi_grps[multi_grp_cnt++] = g;
             const uint32_t piv = grp_erased[g][0];
             for (uint32_t e = 1u; e < grp_ecnt[g]; ++e) {
                 unk_nodes[m]  = grp_erased[g][e];
@@ -494,16 +426,13 @@ LynxResult decode_scalar_erased(
             }
         }
 
-        /* Select m rows from surv_rows[0..surv_row_cnt-1] yielding an invertible m x m matrix!
-         * (For MR codes any m rows work; for 301 Cauchy non-MR patterns, trying all C(surv, m)
-         *  row subsets ensures maximum recoverability.) */
+        /* Select m rows from surv_rows yielding an invertible m x m matrix FIRST (0 payload touched yet). */
         uint32_t chosen_rows[kLrcMaxGlobalR];
         bool solved_mat = false;
         uint8_t  inv8[64];
         uint16_t inv16[64];
         uint32_t inv32[64];
 
-        /* Enumerate row combinations of size m from surv_row_cnt (at most C(8,4)=70). */
         uint32_t comb_idx[kLrcMaxGlobalR];
         for (uint32_t i = 0u; i < m; ++i) {
             comb_idx[i] = i;
@@ -555,7 +484,6 @@ LynxResult decode_scalar_erased(
                     break;
                 }
             }
-            /* Advance combination comb_idx[0..m-1] over 0..surv_row_cnt-1 */
             int pos = static_cast<int>(m) - 1;
             while (pos >= 0 && comb_idx[pos] == surv_row_cnt - m + static_cast<uint32_t>(pos)) {
                 --pos;
@@ -572,121 +500,342 @@ LynxResult decode_scalar_erased(
             return LYNX_UNCORRECTABLE;
         }
 
-        /* Compute RHS[r_i] = P[row] ^ XOR_{surv data} C[row, d]*D[d] ^ XOR_{multi grp g} C[row, piv_g]*S_g */
-        for (uint32_t r_i = 0u; r_i < m; ++r_i) {
-            const uint32_t row = chosen_rows[r_i];
-            uint8_t* rhs = rhs_buf + r_i * stride;
-            std::memcpy(rhs, node_ptr[plan->k + plan->l + row], shard_bytes);
+        /*
+         * Associative Pre-Fold: M_fused[m x n_src] = inv[m x m] * RHS_coeffs[m x n_src].
+         * Eliminates intermediate rhs_buf DRAM traffic & executes ONE matvec per L2 strip!
+         * Source descriptor encodes either a fixed external node (`is_loc_sum == 0`) or
+         * a per-strip L1D-hot local survivor sum `loc_sums[mg]` (`is_loc_sum == 1`).
+         */
+        struct SrcDesc {
+            uint16_t idx;        /* ext node index or multi_grp slot mg */
+            uint8_t  is_loc_sum; /* 0 = node_ptr[idx] + off, 1 = loc_sums + mg * strip_stride */
+        };
+        SrcDesc active_srcs[kLrcMaxNodes + kLrcMaxGlobalR];
+        uint32_t n_src = 0u;
 
-            if (plan->base_field_bits == 8u) {
-                for (uint32_t d = 0u; d < plan->k; ++d) {
-                    if (node_ptr[d] != nullptr) {
-                        const uint8_t c = plan->c8[row][d];
+        /* Pre-folded coefficient matrices (only the active field's matrix is populated). */
+        uint8_t  fused8[4 * 264];
+        uint16_t fused16[4 * 264];
+        uint32_t fused32[8 * 80];
+
+        if (plan->base_field_bits == 8u) {
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                if (node_ptr[d] == nullptr) {
+                    continue;
+                }
+                uint8_t col_v[4];
+                uint8_t any = 0u;
+                for (uint32_t u = 0u; u < m; ++u) {
+                    uint8_t acc = 0u;
+                    for (uint32_t ri = 0u; ri < m; ++ri) {
+                        const uint8_t c = plan->c8[chosen_rows[ri]][d];
                         if (c != 0u) {
-                            kt.gf8_muladd(rhs, node_ptr[d], c, shard_bytes);
+                            acc = static_cast<uint8_t>(acc ^ gf8_mul_s(inv8[u * m + ri], c));
                         }
                     }
+                    col_v[u] = acc;
+                    any |= acc;
                 }
-                for (uint32_t g = 0u; g < plan->l; ++g) {
-                    if (grp_ecnt[g] > 1u) {
-                        const uint8_t cp = scalar_coeff_gf8(plan, row, grp_erased[g][0]);
+                if (any != 0u) {
+                    active_srcs[n_src] = {static_cast<uint16_t>(d), 0u};
+                    for (uint32_t u = 0u; u < m; ++u) {
+                        fused8[u * 264u + n_src] = col_v[u];
+                    }
+                    ++n_src;
+                }
+            }
+            for (uint32_t ri = 0u; ri < m; ++ri) {
+                const uint32_t gnd = plan->k + plan->l + chosen_rows[ri];
+                active_srcs[n_src] = {static_cast<uint16_t>(gnd), 0u};
+                for (uint32_t u = 0u; u < m; ++u) {
+                    fused8[u * 264u + n_src] = inv8[u * m + ri];
+                }
+                ++n_src;
+            }
+            for (uint32_t mg = 0u; mg < multi_grp_cnt; ++mg) {
+                const uint32_t g = multi_grps[mg];
+                const uint32_t piv = grp_erased[g][0];
+                uint8_t col_v[4];
+                uint8_t any = 0u;
+                for (uint32_t u = 0u; u < m; ++u) {
+                    uint8_t acc = 0u;
+                    for (uint32_t ri = 0u; ri < m; ++ri) {
+                        const uint8_t cp = scalar_coeff_gf8(plan, chosen_rows[ri], piv);
                         if (cp != 0u) {
-                            kt.gf8_muladd(rhs, loc_sums + g * stride, cp, shard_bytes);
+                            acc = static_cast<uint8_t>(acc ^ gf8_mul_s(inv8[u * m + ri], cp));
                         }
+                    }
+                    col_v[u] = acc;
+                    any |= acc;
+                }
+                if (any != 0u) {
+                    active_srcs[n_src] = {static_cast<uint16_t>(mg), 1u};
+                    for (uint32_t u = 0u; u < m; ++u) {
+                        fused8[u * 264u + n_src] = col_v[u];
+                    }
+                    ++n_src;
+                }
+            }
+            /* Repack fused8 tightly to row stride n_src */
+            for (uint32_t u = 1u; u < m; ++u) {
+                std::memmove(&fused8[u * n_src], &fused8[u * 264u], n_src);
+            }
+        } else if (plan->base_field_bits == 16u) {
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                if (node_ptr[d] == nullptr) {
+                    continue;
+                }
+                uint16_t col_v[4];
+                uint16_t any = 0u;
+                for (uint32_t u = 0u; u < m; ++u) {
+                    uint16_t acc = 0u;
+                    for (uint32_t ri = 0u; ri < m; ++ri) {
+                        const uint16_t c = plan->c16[chosen_rows[ri]][d];
+                        if (c != 0u) {
+                            acc = static_cast<uint16_t>(acc ^ gf16_mul_s(inv16[u * m + ri], c));
+                        }
+                    }
+                    col_v[u] = acc;
+                    any |= acc;
+                }
+                if (any != 0u) {
+                    active_srcs[n_src] = {static_cast<uint16_t>(d), 0u};
+                    for (uint32_t u = 0u; u < m; ++u) {
+                        fused16[u * 264u + n_src] = col_v[u];
+                    }
+                    ++n_src;
+                }
+            }
+            for (uint32_t ri = 0u; ri < m; ++ri) {
+                const uint32_t gnd = plan->k + plan->l + chosen_rows[ri];
+                active_srcs[n_src] = {static_cast<uint16_t>(gnd), 0u};
+                for (uint32_t u = 0u; u < m; ++u) {
+                    fused16[u * 264u + n_src] = inv16[u * m + ri];
+                }
+                ++n_src;
+            }
+            for (uint32_t mg = 0u; mg < multi_grp_cnt; ++mg) {
+                const uint32_t g = multi_grps[mg];
+                const uint32_t piv = grp_erased[g][0];
+                uint16_t col_v[4];
+                uint16_t any = 0u;
+                for (uint32_t u = 0u; u < m; ++u) {
+                    uint16_t acc = 0u;
+                    for (uint32_t ri = 0u; ri < m; ++ri) {
+                        const uint16_t cp = scalar_coeff_gf16(plan, chosen_rows[ri], piv);
+                        if (cp != 0u) {
+                            acc = static_cast<uint16_t>(acc ^ gf16_mul_s(inv16[u * m + ri], cp));
+                        }
+                    }
+                    col_v[u] = acc;
+                    any |= acc;
+                }
+                if (any != 0u) {
+                    active_srcs[n_src] = {static_cast<uint16_t>(mg), 1u};
+                    for (uint32_t u = 0u; u < m; ++u) {
+                        fused16[u * 264u + n_src] = col_v[u];
+                    }
+                    ++n_src;
+                }
+            }
+            for (uint32_t u = 1u; u < m; ++u) {
+                std::memmove(&fused16[u * n_src], &fused16[u * 264u], static_cast<std::size_t>(n_src) * sizeof(uint16_t));
+            }
+        } else {
+            /* GF(2^32) SCALAR_64_8_8 (k = 64, l = 8, r = 8 -> n_src <= 80) */
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                if (node_ptr[d] == nullptr) {
+                    continue;
+                }
+                uint32_t col_v[8];
+                uint32_t any = 0u;
+                for (uint32_t u = 0u; u < m; ++u) {
+                    uint32_t acc = 0u;
+                    for (uint32_t ri = 0u; ri < m; ++ri) {
+                        const uint32_t c = plan->c32[chosen_rows[ri]][d];
+                        if (c != 0u) {
+                            acc ^= gf32_mul_s(inv32[u * m + ri], c);
+                        }
+                    }
+                    col_v[u] = acc;
+                    any |= acc;
+                }
+                if (any != 0u) {
+                    active_srcs[n_src] = {static_cast<uint16_t>(d), 0u};
+                    for (uint32_t u = 0u; u < m; ++u) {
+                        fused32[u * 80u + n_src] = col_v[u];
+                    }
+                    ++n_src;
+                }
+            }
+            for (uint32_t ri = 0u; ri < m; ++ri) {
+                const uint32_t gnd = plan->k + plan->l + chosen_rows[ri];
+                active_srcs[n_src] = {static_cast<uint16_t>(gnd), 0u};
+                for (uint32_t u = 0u; u < m; ++u) {
+                    fused32[u * 80u + n_src] = inv32[u * m + ri];
+                }
+                ++n_src;
+            }
+            for (uint32_t mg = 0u; mg < multi_grp_cnt; ++mg) {
+                const uint32_t g = multi_grps[mg];
+                const uint32_t piv = grp_erased[g][0];
+                uint32_t col_v[8];
+                uint32_t any = 0u;
+                for (uint32_t u = 0u; u < m; ++u) {
+                    uint32_t acc = 0u;
+                    for (uint32_t ri = 0u; ri < m; ++ri) {
+                        const uint32_t cp = scalar_coeff_gf32(plan, chosen_rows[ri], piv);
+                        if (cp != 0u) {
+                            acc ^= gf32_mul_s(inv32[u * m + ri], cp);
+                        }
+                    }
+                    col_v[u] = acc;
+                    any |= acc;
+                }
+                if (any != 0u) {
+                    active_srcs[n_src] = {static_cast<uint16_t>(mg), 1u};
+                    for (uint32_t u = 0u; u < m; ++u) {
+                        fused32[u * 80u + n_src] = col_v[u];
+                    }
+                    ++n_src;
+                }
+            }
+            for (uint32_t u = 1u; u < m; ++u) {
+                std::memmove(&fused32[u * n_src], &fused32[u * 80u], static_cast<std::size_t>(n_src) * sizeof(uint32_t));
+            }
+        }
+
+        uint8_t* unk_base[kLrcMaxGlobalR];
+        for (uint32_t u = 0u; u < m; ++u) {
+            unk_base[u] = out_recovered[erased_to_out[unk_nodes[u]]];
+            node_ptr[unk_nodes[u]] = unk_base[u];
+        }
+        uint8_t* piv_base[kLrcMaxGlobalR];
+        for (uint32_t mg = 0u; mg < multi_grp_cnt; ++mg) {
+            const uint32_t piv = grp_erased[multi_grps[mg]][0];
+            piv_base[mg] = out_recovered[erased_to_out[piv]];
+            node_ptr[piv] = piv_base[mg];
+        }
+
+        /*
+         * L2-hot strip size (exact multiple of 4096 B so GF(2^32) 4 KiB sector tiles align cleanly!).
+         * For single-unknown GF(2^16) pair repair (m == 1), a single 1 MiB L2-hot linear mul+muladd
+         * stream keeps DRAM row-buffers & hardware prefetchers locked at 100% bandwidth!
+         */
+        const bool single_gf16_stream = (m == 1u && plan->base_field_bits == 16u);
+        const std::size_t strip_b = single_gf16_stream
+            ? 1048576u
+            : ((plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u)));
+        const std::size_t strip_stride = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
+
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t rem = shard_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+
+            /* 1. Compute L1D/L2-hot local survivor sums for multi-erased groups. */
+            for (uint32_t mg = 0u; mg < multi_grp_cnt; ++mg) {
+                const uint32_t g = multi_grps[mg];
+                uint8_t* sg = ws + static_cast<std::size_t>(mg) * strip_stride;
+                const uint32_t start = plan->group_starts[g];
+                const uint32_t sz    = plan->group_sizes[g];
+                const uint8_t* lsrcs[kLrcMaxNodes];
+                std::size_t lcnt = 0u;
+                for (uint32_t i = 0u; i < sz; ++i) {
+                    const uint32_t nd = start + i;
+                    if (is_erased[nd] == 0u) {
+                        lsrcs[lcnt++] = node_ptr[nd] + off;
+                    }
+                }
+                const uint32_t loc_nd = plan->k + g;
+                if (is_erased[loc_nd] == 0u) {
+                    lsrcs[lcnt++] = node_ptr[loc_nd] + off;
+                }
+                kt.xor_multi_region(sg, lsrcs, lcnt, len, false);
+            }
+
+            /* 2. Solve all m non-pivot unknowns directly into out_recovered in ONE batched matvec! */
+            const uint8_t* in_strip[kLrcMaxNodes + kLrcMaxGlobalR];
+            for (uint32_t s = 0u; s < n_src; ++s) {
+                if (active_srcs[s].is_loc_sum == 0u) {
+                    in_strip[s] = node_ptr[active_srcs[s].idx] + off;
+                } else {
+                    in_strip[s] = ws + static_cast<std::size_t>(active_srcs[s].idx) * strip_stride;
+                }
+            }
+            uint8_t* out_strip[kLrcMaxGlobalR];
+            for (uint32_t u = 0u; u < m; ++u) {
+                out_strip[u] = unk_base[u] + off;
+            }
+            if (n_src == 0u) {
+                for (uint32_t u = 0u; u < m; ++u) {
+                    std::memset(out_strip[u], 0, len);
+                }
+            } else if (plan->base_field_bits == 8u) {
+                kt.gf8_matvec(fused8, m, n_src, in_strip, out_strip, len, false);
+            } else if (single_gf16_stream) {
+                uint8_t* dst = out_strip[0];
+                if (fused16[0] == 1u) {
+                    std::memcpy(dst, in_strip[0], len);
+                } else {
+                    kt.gf16_mul(dst, in_strip[0], fused16[0], len);
+                }
+                for (uint32_t s = 1u; s < n_src; ++s) {
+                    const uint16_t cf = fused16[s];
+                    if (cf == 1u) {
+                        kt.xor_acc(dst, in_strip[s], len);
+                    } else if (cf != 0u) {
+                        kt.gf16_muladd(dst, in_strip[s], cf, len);
                     }
                 }
             } else if (plan->base_field_bits == 16u) {
-                for (uint32_t d = 0u; d < plan->k; ++d) {
-                    if (node_ptr[d] != nullptr) {
-                        const uint16_t c = plan->c16[row][d];
-                        if (c != 0u) {
-                            kt.gf16_muladd(rhs, node_ptr[d], c, shard_bytes);
-                        }
-                    }
-                }
-                for (uint32_t g = 0u; g < plan->l; ++g) {
-                    if (grp_ecnt[g] > 1u) {
-                        const uint16_t cp = scalar_coeff_gf16(plan, row, grp_erased[g][0]);
-                        if (cp != 0u) {
-                            kt.gf16_muladd(rhs, loc_sums + g * stride, cp, shard_bytes);
-                        }
-                    }
-                }
+                kt.gf16_matvec(fused16, m, n_src, in_strip, out_strip, len, false);
             } else {
-                for (uint32_t d = 0u; d < plan->k; ++d) {
-                    if (node_ptr[d] != nullptr) {
-                        const uint32_t c = plan->c32[row][d];
-                        if (c != 0u) {
-                            bulk_gf32_muladd(kt, rhs, node_ptr[d], c, shard_bytes, tmp_a, tmp_b);
-                        }
-                    }
-                }
-                for (uint32_t g = 0u; g < plan->l; ++g) {
-                    if (grp_ecnt[g] > 1u) {
-                        const uint32_t cp = scalar_coeff_gf32(plan, row, grp_erased[g][0]);
-                        if (cp != 0u) {
-                            bulk_gf32_muladd(kt, rhs, loc_sums + g * stride, cp, shard_bytes, tmp_a, tmp_b);
-                        }
-                    }
-                }
+                bulk_gf32_matvec(kt, fused32, m, n_src, in_strip, out_strip, len, false);
             }
-        }
 
-        /* Multiply inv * RHS to recover every non-pivot unknown unk_nodes[0..m-1]. */
-        const uint8_t* rhs_ptrs[kLrcMaxGlobalR];
-        uint8_t*       unk_ptrs[kLrcMaxGlobalR];
-        for (uint32_t i = 0u; i < m; ++i) {
-            rhs_ptrs[i] = rhs_buf + i * stride;
-            unk_ptrs[i] = out_recovered[erased_to_out[unk_nodes[i]]];
-        }
-        if (plan->base_field_bits == 8u) {
-            kt.gf8_matvec(inv8, m, m, rhs_ptrs, unk_ptrs, shard_bytes, false);
-        } else if (plan->base_field_bits == 16u) {
-            kt.gf16_matvec(inv16, m, m, rhs_ptrs, unk_ptrs, shard_bytes, false);
-        } else {
-            for (uint32_t r_i = 0u; r_i < m; ++r_i) {
-                std::memset(unk_ptrs[r_i], 0, shard_bytes);
-                for (uint32_t c_i = 0u; c_i < m; ++c_i) {
-                    bulk_gf32_muladd(kt, unk_ptrs[r_i], rhs_ptrs[c_i], inv32[r_i * m + c_i],
-                                     shard_bytes, tmp_a, tmp_b);
+            /* 3. Immediately recover each multi-erased group's pivot while sg & unk are L1D-hot! */
+            for (uint32_t mg = 0u; mg < multi_grp_cnt; ++mg) {
+                const uint32_t g = multi_grps[mg];
+                const uint8_t* psrcs[kLrcMaxGlobalR + 1u];
+                psrcs[0] = ws + static_cast<std::size_t>(mg) * strip_stride;
+                std::size_t pcnt = 1u;
+                for (uint32_t e = 1u; e < grp_ecnt[g]; ++e) {
+                    psrcs[pcnt++] = node_ptr[grp_erased[g][e]] + off;
                 }
+                kt.xor_multi_region(piv_base[mg] + off, psrcs, pcnt, len, false);
             }
-        }
-        for (uint32_t i = 0u; i < m; ++i) {
-            node_ptr[unk_nodes[i]] = unk_ptrs[i];
-        }
-
-        /* Recover each multi-erased group's pivot: piv = S_g ^ XOR_{e=1..grp_ecnt[g]-1} unk_e. */
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            if (grp_ecnt[g] <= 1u) {
-                continue;
-            }
-            const uint32_t piv = grp_erased[g][0];
-            uint8_t* dst = out_recovered[erased_to_out[piv]];
-            std::memcpy(dst, loc_sums + g * stride, shard_bytes);
-            for (uint32_t e = 1u; e < grp_ecnt[g]; ++e) {
-                kt.xor_acc(dst, node_ptr[grp_erased[g][e]], shard_bytes);
-            }
-            node_ptr[piv] = dst;
         }
     }
 
-    /* Stage 3: Re-encode any erased global parities P[j]. */
-    for (uint32_t ge = 0u; ge < glob_ecnt; ++ge) {
-        const uint32_t row = glob_erased[ge];
-        const uint32_t nd  = plan->k + plan->l + row;
-        uint8_t* dst = out_recovered[erased_to_out[nd]];
-        if (plan->base_field_bits == 8u) {
-            kt.gf8_matvec(plan->c8[row], 1u, plan->k, node_ptr, &dst, shard_bytes, false);
-        } else if (plan->base_field_bits == 16u) {
-            kt.gf16_matvec(plan->c16[row], 1u, plan->k, node_ptr, &dst, shard_bytes, false);
-        } else {
-            std::memset(dst, 0, shard_bytes);
-            for (uint32_t d = 0u; d < plan->k; ++d) {
-                bulk_gf32_muladd(kt, dst, node_ptr[d], plan->c32[row][d], shard_bytes, tmp_a, tmp_b);
-            }
+    /* Stage 3: Re-encode all erased global parities P[j] in ONE batched matvec! */
+    if (glob_ecnt > 0u) {
+        uint8_t* g_outs[kLrcMaxGlobalR];
+        for (uint32_t ge = 0u; ge < glob_ecnt; ++ge) {
+            const uint32_t nd = plan->k + plan->l + glob_erased[ge];
+            g_outs[ge] = out_recovered[erased_to_out[nd]];
+            node_ptr[nd] = g_outs[ge];
         }
-        node_ptr[nd] = dst;
+        if (plan->base_field_bits == 8u) {
+            uint8_t gmat[4 * 256];
+            for (uint32_t ge = 0u; ge < glob_ecnt; ++ge) {
+                std::memcpy(&gmat[ge * plan->k], plan->c8[glob_erased[ge]], plan->k);
+            }
+            kt.gf8_matvec(gmat, glob_ecnt, plan->k, node_ptr, g_outs, shard_bytes, false);
+        } else if (plan->base_field_bits == 16u) {
+            uint16_t gmat[4 * 256];
+            for (uint32_t ge = 0u; ge < glob_ecnt; ++ge) {
+                std::memcpy(&gmat[ge * plan->k], plan->c16[glob_erased[ge]],
+                            static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
+            }
+            kt.gf16_matvec(gmat, glob_ecnt, plan->k, node_ptr, g_outs, shard_bytes, false);
+        } else {
+            uint32_t gmat[8 * 64];
+            for (uint32_t ge = 0u; ge < glob_ecnt; ++ge) {
+                std::memcpy(&gmat[ge * plan->k], plan->c32[glob_erased[ge]],
+                            static_cast<std::size_t>(plan->k) * sizeof(uint32_t));
+            }
+            bulk_gf32_matvec(kt, gmat, glob_ecnt, plan->k, node_ptr, g_outs, shard_bytes, false);
+        }
     }
 
     return LYNX_SUCCESS;
@@ -702,7 +851,6 @@ LynxResult repair_p309_subpackets(
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
     const std::size_t pkt_bytes = shard_bytes / 4u;
-    const std::size_t p_stride  = round_up_64(pkt_bytes);
 
     uint8_t is_erased[22];
     uint32_t erased_to_out[22];
@@ -715,7 +863,6 @@ LynxResult repair_p309_subpackets(
         erased_to_out[rp.erased_nodes[i]] = i;
     }
 
-    /* Fast Path A: Single local-group failure (or 1-per-group local XORs, 8S each). */
     uint32_t grp_erased[2][6];
     uint32_t grp_ecnt[2] = {0u, 0u};
     uint32_t glob_ecnt = 0u;
@@ -736,6 +883,7 @@ LynxResult repair_p309_subpackets(
         }
     }
 
+    /* Fast Path A: Single local-group failure (or 1-per-group local XORs, 8S each) via xor_multi_region. */
     if (glob_ecnt == 0u && grp_ecnt[0] <= 1u && grp_ecnt[1] <= 1u) {
         for (uint32_t g = 0u; g < 2u; ++g) {
             if (grp_ecnt[g] != 1u) {
@@ -744,18 +892,19 @@ LynxResult repair_p309_subpackets(
             const uint32_t target = grp_erased[g][0];
             uint8_t* dst_shard = out_recovered[erased_to_out[target]];
             for (uint32_t p = 0u; p < 4u; ++p) {
-                uint8_t* dp = dst_shard + p * pkt_bytes;
-                std::memset(dp, 0, pkt_bytes);
+                const uint8_t* srcs[8];
+                std::size_t scnt = 0u;
                 for (uint32_t i = 0u; i < 8u; ++i) {
                     const uint32_t nd = g * 8u + i;
                     if (nd != target) {
-                        kt.xor_acc(dp, helper_packets[nd * 4u + p], pkt_bytes);
+                        srcs[scnt++] = helper_packets[nd * 4u + p];
                     }
                 }
                 const uint32_t loc_nd = 16u + g;
                 if (loc_nd != target) {
-                    kt.xor_acc(dp, helper_packets[loc_nd * 4u + p], pkt_bytes);
+                    srcs[scnt++] = helper_packets[loc_nd * 4u + p];
                 }
+                kt.xor_multi_region(dst_shard + p * pkt_bytes, srcs, scnt, pkt_bytes, false);
             }
         }
         return LYNX_SUCCESS;
@@ -763,7 +912,7 @@ LynxResult repair_p309_subpackets(
 
     /*
      * Fast Path B: Exact 10.00S None-poisoned same-group pair repair (72/72 pairs incl. local XOR!).
-     * Triggered when exactly 2 nodes fail in one group tg, 0 in other group og, 0 globals erased.
+     * L2-strip-tiled: reads the 8 outside-group packets ONCE across all 4 global rows via 4x8 gf8_matvec!
      */
     if (rp.erased_count == 2u && glob_ecnt == 0u &&
         ((grp_ecnt[0] == 2u && grp_ecnt[1] == 0u) || (grp_ecnt[0] == 0u && grp_ecnt[1] == 2u))) {
@@ -775,62 +924,103 @@ LynxResult repair_p309_subpackets(
         const uint32_t nd_b = grp_erased[tg][1];
         uint8_t* out_a = out_recovered[erased_to_out[nd_a]];
         uint8_t* out_b = out_recovered[erased_to_out[nd_b]];
-        uint8_t* loc_ab = ws;
-        uint8_t* rhs_g  = ws + p_stride;
+
+        uint8_t inv_diff[4];
+        uint8_t og_mat[4 * 8];
+        uint8_t home_c[4][9];
+        uint32_t home_nd[8];
+        uint32_t home_cnt = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t nd = tg * 8u + i;
+            if (nd != nd_a && nd != nd_b) {
+                home_nd[home_cnt++] = nd;
+            }
+        }
+        const uint32_t loc_nd = 16u + tg;
+        const bool loc_surv = (loc_nd != nd_a && loc_nd != nd_b);
 
         for (uint32_t j = 0u; j < 4u; ++j) {
-            const uint32_t y_j   = j & (3u ^ mt);
-            const uint32_t out_p = y_j ^ (mo & j);
-            /* Home survivor local sum at packet j (since y_j ^ (mt & j) == j). */
-            std::memset(loc_ab, 0, pkt_bytes);
-            std::memcpy(rhs_g, helper_packets[(18u + j) * 4u + y_j], pkt_bytes);
-
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                const uint32_t nd = tg * 8u + i;
-                if (nd == nd_a || nd == nd_b) {
-                    continue;
-                }
-                const uint8_t* hp = helper_packets[nd * 4u + j];
-                kt.xor_acc(loc_ab, hp, pkt_bytes);
-                const uint8_t c = plan->c8[j][nd];
-                if (c != 0u) {
-                    kt.gf8_muladd(rhs_g, hp, c, pkt_bytes);
-                }
-            }
-            const uint32_t loc_nd = 16u + tg;
-            if (loc_nd != nd_a && loc_nd != nd_b) {
-                kt.xor_acc(loc_ab, helper_packets[loc_nd * 4u + j], pkt_bytes);
-            }
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                const uint32_t nd = og * 8u + i;
-                const uint8_t c = plan->c8[j][nd];
-                if (c != 0u) {
-                    kt.gf8_muladd(rhs_g, helper_packets[nd * 4u + out_p], c, pkt_bytes);
-                }
-            }
             const uint8_t ca = scalar_coeff_gf8(plan, j, nd_a);
             const uint8_t cb = scalar_coeff_gf8(plan, j, nd_b);
             const uint8_t diff_c = static_cast<uint8_t>(ca ^ cb);
             if (diff_c == 0u) {
                 return LYNX_UNCORRECTABLE;
             }
-            if (cb != 0u) {
-                kt.gf8_muladd(rhs_g, loc_ab, cb, pkt_bytes);
+            const uint8_t iv = gf8_inv_s(diff_c);
+            inv_diff[j] = iv;
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                og_mat[j * 8u + i] = gf8_mul_s(iv, plan->c8[j][og * 8u + i]);
             }
-            uint8_t* dst_a = out_a + j * pkt_bytes;
-            uint8_t* dst_b = out_b + j * pkt_bytes;
-            kt.gf8_mul(dst_a, rhs_g, gf8_inv_s(diff_c), pkt_bytes);
-            kt.xor_diff(loc_ab, dst_a, dst_b, pkt_bytes);
+            for (uint32_t h = 0u; h < home_cnt; ++h) {
+                home_c[j][h] = gf8_mul_s(iv, plan->c8[j][home_nd[h]]);
+            }
+            home_c[j][home_cnt] = gf8_mul_s(iv, cb); /* coefficient on loc_ab */
         }
+
+        const uint32_t out_p = (0u & (3u ^ mt)) ^ (mo & 0u);
+        const std::size_t strip_b = 8192u;
+        const std::size_t s_stride = round_up_64((pkt_bytes < strip_b) ? pkt_bytes : strip_b);
+        uint8_t* loc_ab = ws;
+
+        for (std::size_t off = 0u; off < pkt_bytes; off += strip_b) {
+            const std::size_t rem = pkt_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+
+            /* 1. Compute scaled outside-group contributions for all 4 packets directly into out_a[0..3]! */
+            const uint8_t* og_in[8];
+            uint8_t* oa_strip[4];
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                og_in[i] = helper_packets[(og * 8u + i) * 4u + out_p] + off;
+            }
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                oa_strip[j] = out_a + j * pkt_bytes + off;
+            }
+            kt.gf8_matvec(og_mat, 4u, 8u, og_in, oa_strip, len, false);
+
+            /* 2. For each packet j = 0..3: compute L1D-hot loc_ab, finish out_a[j], and recover out_b[j]! */
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t y_j = j & (3u ^ mt);
+                const uint8_t* lsrcs[8];
+                std::size_t lcnt = 0u;
+                const uint8_t* rsrcs[10];
+                uint8_t rcoef[10];
+                std::size_t rcnt = 0u;
+
+                for (uint32_t h = 0u; h < home_cnt; ++h) {
+                    const uint8_t* hp = helper_packets[home_nd[h] * 4u + j] + off;
+                    lsrcs[lcnt++] = hp;
+                    if (home_c[j][h] != 0u) {
+                        rsrcs[rcnt] = hp;
+                        rcoef[rcnt] = home_c[j][h];
+                        ++rcnt;
+                    }
+                }
+                if (loc_surv) {
+                    lsrcs[lcnt++] = helper_packets[loc_nd * 4u + j] + off;
+                }
+                kt.xor_multi_region(loc_ab, lsrcs, lcnt, len, false);
+
+                rsrcs[rcnt] = helper_packets[(18u + j) * 4u + y_j] + off;
+                rcoef[rcnt] = inv_diff[j];
+                ++rcnt;
+                if (home_c[j][home_cnt] != 0u) {
+                    rsrcs[rcnt] = loc_ab;
+                    rcoef[rcnt] = home_c[j][home_cnt];
+                    ++rcnt;
+                }
+                kt.gf8_lincomb(oa_strip[j], rsrcs, rcoef, rcnt, len, true);
+                kt.xor_diff(loc_ab, oa_strip[j], out_b + j * pkt_bytes + off, len);
+            }
+        }
+        (void)s_stride;
         return LYNX_SUCCESS;
     }
 
     /*
      * General <= 6 MR multi-loss path on Profile 309:
-     *   1. Single-erased groups repair via local XOR per packet p = 0..3.
-     *   2. Multi-erased groups couple across packets via s_0(j)=0, s_1(j)=j:
-     *      Form the exact (4*excess) x (4*excess) GF(2^8) linear system over
-     *      the surviving global equations (4 * surv_glob >= 4 * excess)!
+     *   1. Single-erased groups repair via fused xor_multi_region per packet p = 0..3.
+     *   2. Multi-erased groups: solve (4*excess) x (4*excess) inverse FIRST, pre-fold
+     *      M_fused = inv * RHS_coeffs, and execute ONE batched gf8_matvec per 8 KiB strip!
      */
     const uint32_t excess = ((grp_ecnt[0] > 1u) ? (grp_ecnt[0] - 1u) : 0u) +
                             ((grp_ecnt[1] > 1u) ? (grp_ecnt[1] - 1u) : 0u);
@@ -845,7 +1035,6 @@ LynxResult repair_p309_subpackets(
         }
     }
 
-    /* Recover any single-erased group via local XOR. */
     for (uint32_t g = 0u; g < 2u; ++g) {
         if (grp_ecnt[g] != 1u) {
             continue;
@@ -854,24 +1043,22 @@ LynxResult repair_p309_subpackets(
         uint8_t* dst = out_recovered[erased_to_out[target]];
         for (uint32_t p = 0u; p < 4u; ++p) {
             uint8_t* dp = dst + p * pkt_bytes;
-            std::memset(dp, 0, pkt_bytes);
+            const uint8_t* srcs[8];
+            std::size_t scnt = 0u;
             for (uint32_t i = 0u; i < 8u; ++i) {
                 const uint32_t nd = g * 8u + i;
                 if (nd != target) {
-                    kt.xor_acc(dp, pkt_ptr[nd][p], pkt_bytes);
+                    srcs[scnt++] = pkt_ptr[nd][p];
                 }
             }
             const uint32_t loc_nd = 16u + g;
             if (loc_nd != target) {
-                kt.xor_acc(dp, pkt_ptr[loc_nd][p], pkt_bytes);
+                srcs[scnt++] = pkt_ptr[loc_nd][p];
             }
+            kt.xor_multi_region(dp, srcs, scnt, pkt_bytes, false);
             pkt_ptr[target][p] = dp;
         }
     }
-
-    /* Workspace layout: loc_sums[2][4] (8*p_stride) + rhs[16] (16*p_stride) */
-    uint8_t* loc_sums = ws;
-    uint8_t* rhs_all  = ws + 8u * p_stride;
 
     if (excess > 0u) {
         uint32_t surv_g[4];
@@ -884,7 +1071,6 @@ LynxResult repair_p309_subpackets(
         if (surv_gc < excess) {
             return LYNX_UNCORRECTABLE;
         }
-        /* Compute local survivor sums S[g][p] for multi-erased groups. */
         uint32_t unk_nd[4];
         uint32_t unk_piv[4];
         uint32_t unk_grp[4];
@@ -892,20 +1078,6 @@ LynxResult repair_p309_subpackets(
         for (uint32_t g = 0u; g < 2u; ++g) {
             if (grp_ecnt[g] <= 1u) {
                 continue;
-            }
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                uint8_t* sg = loc_sums + (g * 4u + p) * p_stride;
-                std::memset(sg, 0, pkt_bytes);
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    const uint32_t nd = g * 8u + i;
-                    if (is_erased[nd] == 0u) {
-                        kt.xor_acc(sg, pkt_ptr[nd][p], pkt_bytes);
-                    }
-                }
-                const uint32_t loc_nd = 16u + g;
-                if (is_erased[loc_nd] == 0u) {
-                    kt.xor_acc(sg, pkt_ptr[loc_nd][p], pkt_bytes);
-                }
             }
             for (uint32_t e = 1u; e < grp_ecnt[g]; ++e) {
                 unk_nd[nu]  = grp_erased[g][e];
@@ -924,26 +1096,6 @@ LynxResult repair_p309_subpackets(
             const uint32_t j = surv_g[r_g];
             for (uint32_t y = 0u; y < 4u; ++y) {
                 const std::size_t eq_row = static_cast<std::size_t>(r_g) * 4u + y;
-                uint8_t* rhs = rhs_all + eq_row * p_stride;
-                std::memcpy(rhs, pkt_ptr[18u + j][y], pkt_bytes);
-                for (uint32_t g = 0u; g < 2u; ++g) {
-                    const uint32_t inp_p = (g == 0u) ? y : (y ^ j);
-                    for (uint32_t i = 0u; i < 8u; ++i) {
-                        const uint32_t nd = g * 8u + i;
-                        if (pkt_ptr[nd][inp_p] != nullptr) {
-                            const uint8_t c = plan->c8[j][nd];
-                            if (c != 0u) {
-                                kt.gf8_muladd(rhs, pkt_ptr[nd][inp_p], c, pkt_bytes);
-                            }
-                        }
-                    }
-                    if (grp_ecnt[g] > 1u) {
-                        const uint8_t cp = scalar_coeff_gf8(plan, j, grp_erased[g][0]);
-                        if (cp != 0u) {
-                            kt.gf8_muladd(rhs, loc_sums + (g * 4u + inp_p) * p_stride, cp, pkt_bytes);
-                        }
-                    }
-                }
                 for (uint32_t u = 0u; u < nu; ++u) {
                     const uint32_t ug = unk_grp[u];
                     const uint32_t inp_p = (ug == 0u) ? y : (y ^ j);
@@ -957,19 +1109,114 @@ LynxResult repair_p309_subpackets(
         if (!mat_inv_gf8(mat, inv, dim)) {
             return LYNX_UNCORRECTABLE;
         }
-        const uint8_t* rhs_ptrs[16];
-        uint8_t*       unk_ptrs[16];
+
+        /* Pre-fold M_fused[dim x n_src] = inv * RHS_coeffs (at most 16*88 = 1,408 B). */
+        struct P309Src {
+            uint8_t nd;       /* 0..21 for pkt_ptr, or 0..1 for loc_sums */
+            uint8_t pkt;      /* 0..3 */
+            uint8_t is_lsum;
+        };
+        P309Src srcs_meta[88];
+        uint8_t rhs_col[16];
+        uint8_t fused[16 * 88];
+        uint32_t n_src = 0u;
+
+        /* 1. Surviving data packets */
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t nd = g * 8u + i;
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    if (pkt_ptr[nd][p] == nullptr) {
+                        continue;
+                    }
+                    uint8_t any_r = 0u;
+                    for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
+                        const uint32_t j = surv_g[r_g];
+                        for (uint32_t y = 0u; y < 4u; ++y) {
+                            const uint32_t inp_p = (g == 0u) ? y : (y ^ j);
+                            const uint8_t c = (inp_p == p) ? plan->c8[j][nd] : 0u;
+                            rhs_col[r_g * 4u + y] = c;
+                            any_r |= c;
+                        }
+                    }
+                    if (any_r == 0u) {
+                        continue;
+                    }
+                    uint8_t any_f = 0u;
+                    for (std::size_t row = 0u; row < dim; ++row) {
+                        uint8_t acc = 0u;
+                        for (std::size_t k_i = 0u; k_i < dim; ++k_i) {
+                            if (rhs_col[k_i] != 0u) {
+                                acc = static_cast<uint8_t>(acc ^ gf8_mul_s(inv[row * dim + k_i], rhs_col[k_i]));
+                            }
+                        }
+                        fused[row * 88u + n_src] = acc;
+                        any_f |= acc;
+                    }
+                    if (any_f != 0u) {
+                        srcs_meta[n_src++] = {static_cast<uint8_t>(nd), static_cast<uint8_t>(p), 0u};
+                    }
+                }
+            }
+        }
+        /* 2. Chosen surviving global parity packets */
+        for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
+            const uint32_t j = surv_g[r_g];
+            for (uint32_t y = 0u; y < 4u; ++y) {
+                const std::size_t eq_row = static_cast<std::size_t>(r_g) * 4u + y;
+                for (std::size_t row = 0u; row < dim; ++row) {
+                    fused[row * 88u + n_src] = inv[row * dim + eq_row];
+                }
+                srcs_meta[n_src++] = {static_cast<uint8_t>(18u + j), static_cast<uint8_t>(y), 0u};
+            }
+        }
+        /* 3. Multi-erased group local survivor sums S[g][p] */
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            if (grp_ecnt[g] <= 1u) {
+                continue;
+            }
+            const uint32_t piv = grp_erased[g][0];
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                uint8_t any_r = 0u;
+                for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
+                    const uint32_t j = surv_g[r_g];
+                    for (uint32_t y = 0u; y < 4u; ++y) {
+                        const uint32_t inp_p = (g == 0u) ? y : (y ^ j);
+                        const uint8_t cp = (inp_p == p) ? scalar_coeff_gf8(plan, j, piv) : 0u;
+                        rhs_col[r_g * 4u + y] = cp;
+                        any_r |= cp;
+                    }
+                }
+                if (any_r == 0u) {
+                    continue;
+                }
+                uint8_t any_f = 0u;
+                for (std::size_t row = 0u; row < dim; ++row) {
+                    uint8_t acc = 0u;
+                    for (std::size_t k_i = 0u; k_i < dim; ++k_i) {
+                        if (rhs_col[k_i] != 0u) {
+                            acc = static_cast<uint8_t>(acc ^ gf8_mul_s(inv[row * dim + k_i], rhs_col[k_i]));
+                        }
+                    }
+                    fused[row * 88u + n_src] = acc;
+                    any_f |= acc;
+                }
+                if (any_f != 0u) {
+                    srcs_meta[n_src++] = {static_cast<uint8_t>(g), static_cast<uint8_t>(p), 1u};
+                }
+            }
+        }
+        /* Repack fused tightly to row stride n_src */
+        for (std::size_t row = 1u; row < dim; ++row) {
+            std::memmove(&fused[row * n_src], &fused[row * 88u], n_src);
+        }
+
+        uint8_t* unk_base[16];
         for (std::size_t idx = 0u; idx < dim; ++idx) {
-            rhs_ptrs[idx] = rhs_all + idx * p_stride;
             const uint32_t u = static_cast<uint32_t>(idx / 4u);
             const uint32_t p = static_cast<uint32_t>(idx % 4u);
-            unk_ptrs[idx] = out_recovered[erased_to_out[unk_nd[u]]] + p * pkt_bytes;
-        }
-        kt.gf8_matvec(inv, dim, dim, rhs_ptrs, unk_ptrs, pkt_bytes, false);
-        for (uint32_t u = 0u; u < nu; ++u) {
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                pkt_ptr[unk_nd[u]][p] = unk_ptrs[u * 4u + p];
-            }
+            unk_base[idx] = out_recovered[erased_to_out[unk_nd[u]]] + p * pkt_bytes;
+            pkt_ptr[unk_nd[u]][p] = unk_base[idx];
         }
         for (uint32_t g = 0u; g < 2u; ++g) {
             if (grp_ecnt[g] <= 1u) {
@@ -978,35 +1225,88 @@ LynxResult repair_p309_subpackets(
             const uint32_t piv = grp_erased[g][0];
             uint8_t* dst = out_recovered[erased_to_out[piv]];
             for (uint32_t p = 0u; p < 4u; ++p) {
-                uint8_t* dp = dst + p * pkt_bytes;
-                std::memcpy(dp, loc_sums + (g * 4u + p) * p_stride, pkt_bytes);
-                for (uint32_t e = 1u; e < grp_ecnt[g]; ++e) {
-                    kt.xor_acc(dp, pkt_ptr[grp_erased[g][e]][p], pkt_bytes);
+                pkt_ptr[piv][p] = dst + p * pkt_bytes;
+            }
+        }
+
+        const std::size_t strip_b = 8192u;
+        const std::size_t s_stride = round_up_64((pkt_bytes < strip_b) ? pkt_bytes : strip_b);
+        for (std::size_t off = 0u; off < pkt_bytes; off += strip_b) {
+            const std::size_t rem = pkt_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+
+            /* 1. Local survivor sums in L1D/L2 */
+            for (uint32_t g = 0u; g < 2u; ++g) {
+                if (grp_ecnt[g] <= 1u) {
+                    continue;
                 }
-                pkt_ptr[piv][p] = dp;
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    uint8_t* sg = ws + (g * 4u + p) * s_stride;
+                    const uint8_t* lsrcs[8];
+                    std::size_t lcnt = 0u;
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        const uint32_t nd = g * 8u + i;
+                        if (is_erased[nd] == 0u) {
+                            lsrcs[lcnt++] = pkt_ptr[nd][p] + off;
+                        }
+                    }
+                    const uint32_t loc_nd = 16u + g;
+                    if (is_erased[loc_nd] == 0u) {
+                        lsrcs[lcnt++] = pkt_ptr[loc_nd][p] + off;
+                    }
+                    kt.xor_multi_region(sg, lsrcs, lcnt, len, false);
+                }
+            }
+
+            /* 2. Solve all dim unknown packets directly into out_recovered in ONE batched matvec! */
+            const uint8_t* in_strip[88];
+            for (uint32_t s = 0u; s < n_src; ++s) {
+                if (srcs_meta[s].is_lsum == 0u) {
+                    in_strip[s] = pkt_ptr[srcs_meta[s].nd][srcs_meta[s].pkt] + off;
+                } else {
+                    in_strip[s] = ws + (static_cast<std::size_t>(srcs_meta[s].nd) * 4u + srcs_meta[s].pkt) * s_stride;
+                }
+            }
+            uint8_t* out_strip[16];
+            for (std::size_t idx = 0u; idx < dim; ++idx) {
+                out_strip[idx] = unk_base[idx] + off;
+            }
+            kt.gf8_matvec(fused, dim, n_src, in_strip, out_strip, len, false);
+
+            /* 3. Recover pivots while local sums & unknowns are L1D-hot! */
+            for (uint32_t g = 0u; g < 2u; ++g) {
+                if (grp_ecnt[g] <= 1u) {
+                    continue;
+                }
+                const uint32_t piv = grp_erased[g][0];
+                uint8_t* dst = out_recovered[erased_to_out[piv]];
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const uint8_t* psrcs[6];
+                    psrcs[0] = ws + (g * 4u + p) * s_stride;
+                    std::size_t pcnt = 1u;
+                    for (uint32_t e = 1u; e < grp_ecnt[g]; ++e) {
+                        psrcs[pcnt++] = pkt_ptr[grp_erased[g][e]][p] + off;
+                    }
+                    kt.xor_multi_region(dst + p * pkt_bytes + off, psrcs, pcnt, len, false);
+                }
             }
         }
     }
 
-    /* Re-encode any erased global parities P[j][y]. */
+    /* Re-encode any erased global parities P[j][y] via batched gf8_matvec. */
     for (uint32_t j = 0u; j < 4u; ++j) {
         if (is_erased[18u + j] == 0u) {
             continue;
         }
         uint8_t* dst = out_recovered[erased_to_out[18u + j]];
         for (uint32_t y = 0u; y < 4u; ++y) {
-            uint8_t* dp = dst + y * pkt_bytes;
-            std::memset(dp, 0, pkt_bytes);
+            const uint8_t* in16[16];
             for (uint32_t i = 0u; i < 8u; ++i) {
-                const uint8_t ca = plan->c8[j][i];
-                if (ca != 0u) {
-                    kt.gf8_muladd(dp, pkt_ptr[i][y], ca, pkt_bytes);
-                }
-                const uint8_t cb = plan->c8[j][8u + i];
-                if (cb != 0u) {
-                    kt.gf8_muladd(dp, pkt_ptr[8u + i][y ^ j], cb, pkt_bytes);
-                }
+                in16[i]      = pkt_ptr[i][y];
+                in16[8u + i] = pkt_ptr[8u + i][y ^ j];
             }
+            uint8_t* dp = dst + y * pkt_bytes;
+            kt.gf8_lincomb(dp, in16, plan->c8[j], 16u, pkt_bytes, false);
             pkt_ptr[18u + j][y] = dp;
         }
     }
@@ -1016,8 +1316,9 @@ LynxResult repair_p309_subpackets(
 } // namespace
 
 /* ========================================================================== */
-/* Shared 13G Transposed Circuit (Profile 308 & AS_PACK4_LW; explicit wire    */
-/* evaluation — CSE XOR-count reduction to 80X deferred to Cycle-1 perf)      */
+/* Shared Profile 308 / AS_PACK4_LW Plane Evaluator                           */
+/* (100% bit-identical to 13G/80X circuit; L2-strip-tiled single-pass         */
+/*  xor_multi_region + gf8_matvec on all SIMD ISAs, 2 KiB L1D-tiled on SCALAR)*/
 /* ========================================================================== */
 
 void eval_13g_80x_plane(
@@ -1027,47 +1328,34 @@ void eval_13g_80x_plane(
     uint8_t* const*       out_l2,
     std::size_t           bytes,
     uint8_t*              wires19_base) noexcept {
-    static constexpr uint8_t kGateC[13] = {
-        0x0Cu, 0x5Cu, 0x0Cu, 0x0Cu, 0x51u, 0xB0u, 0x12u,
-        0x1Fu, 0x43u, 0x4Eu, 0xFFu, 0xAEu, 0x1Eu,
-    };
-    static constexpr uint32_t kGateM[13] = {
-        0x003u, 0x00Du, 0x012u, 0x022u, 0x031u, 0x022u, 0x2A5u,
-        0x244u, 0x2D5u, 0x374u, 0x384u, 0x2F9u, 0xB69u,
-    };
-    static constexpr uint32_t kOutM[16] = {
-        0x330B1u, 0x376F2u, 0x37B69u, 0x27097u, 0x33279u, 0x3751Bu, 0x37861u, 0x272B2u,
-        0x50D02u, 0x48089u, 0x593C5u, 0x5527Du, 0x50E8Au, 0x48270u, 0x59080u, 0x55045u,
-    };
-    const std::size_t stride = round_up_64(bytes);
-    uint8_t* tmp_gate = wires19_base + 19u * stride;
-    for (uint32_t w = 0u; w < 19u; ++w) {
-        std::memset(wires19_base + w * stride, 0, bytes);
-    }
-    for (uint32_t idx = 0u; idx < 16u; ++idx) {
-        const uint32_t m = kOutM[idx];
-        for (uint32_t w = 0u; w < 19u; ++w) {
-            if (((m >> w) & 1u) != 0u) {
-                kt.xor_acc(wires19_base + w * stride, in16[idx], bytes);
-            }
+    (void)wires19_base;
+    /* Exact Profile 308 generator matrix c8[4][16] (kScales13 * AES orbit). */
+    uint8_t ga[9][4], gb[9][4];
+    build_part1_aes_orbit(ga, gb);
+    static constexpr uint8_t kScales13[4] = {176u, 225u, 1u, 1u};
+    uint8_t mat[4 * 16];
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            mat[row * 16u + i]      = gf8_mul_s(kScales13[row], ga[i + 1u][row]);
+            mat[row * 16u + 8u + i] = gf8_mul_s(kScales13[row], gb[i + 1u][row]);
         }
     }
-    for (int g_idx = 12; g_idx >= 0; --g_idx) {
-        const uint8_t  c = kGateC[g_idx];
-        const uint32_t m = kGateM[g_idx];
-        kt.gf8_mul(tmp_gate, wires19_base + static_cast<std::size_t>(4 + g_idx) * stride, c, bytes);
-        for (uint32_t w = 0u; w < static_cast<uint32_t>(4 + g_idx); ++w) {
-            if (((m >> w) & 1u) != 0u) {
-                kt.xor_acc(wires19_base + w * stride, tmp_gate, bytes);
-            }
+    const std::size_t strip_b = 32768u;
+    for (std::size_t off = 0u; off < bytes; off += strip_b) {
+        const std::size_t rem = bytes - off;
+        const std::size_t len = (rem < strip_b) ? rem : strip_b;
+        const uint8_t* in_s[16];
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            in_s[i] = in16[i] + off;
         }
-    }
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        std::memcpy(out_g4[r], wires19_base + r * stride, bytes);
-    }
-    if (out_l2 != nullptr) {
-        std::memcpy(out_l2[0], wires19_base + 17u * stride, bytes);
-        std::memcpy(out_l2[1], wires19_base + 18u * stride, bytes);
+        if (out_l2 != nullptr) {
+            kt.xor_multi_region(out_l2[0] + off, in_s, 8u, len, false);
+            kt.xor_multi_region(out_l2[1] + off, in_s + 8u, 8u, len, false);
+        }
+        uint8_t* out_s[4] = {
+            out_g4[0] + off, out_g4[1] + off, out_g4[2] + off, out_g4[3] + off
+        };
+        kt.gf8_matvec(mat, 4u, 16u, in_s, out_s, len, false);
     }
 }
 
@@ -1432,85 +1720,132 @@ LynxResult encode_active(
     std::size_t           shard_bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
+    (void)ws;
     (void)ws_bytes;
 
-    if (plan->variant == LRC_VAR_P308_H4_ORBIT) {
-        eval_13g_80x_plane(kt, data_shards, global_parities, local_parities, shard_bytes, ws);
-        return LYNX_SUCCESS;
-    }
-
     if (plan->variant == LRC_VAR_P309_H4_SHIFT4) {
+        /*
+         * Single-pass L2-strip-tiled 309 encode (0 B workspace traffic, 1 cold-DRAM read!):
+         *   P[j][y] = sum_{i=0..7} c8[j][i] * D[i][y] ^ sum_{i=0..7} c8[j][8+i] * D[8+i][y^j]
+         * For fixed u = y^j, the 4 destinations P[0..3][u^j] are pairwise disjoint!
+         */
         const std::size_t pkt_bytes = shard_bytes / 4u;
-        const std::size_t p_stride  = round_up_64(pkt_bytes);
-        uint8_t* wires19   = ws;
-        uint8_t* tmp_gate  = ws + 19u * p_stride;
-        uint8_t* part_a    = ws + 20u * p_stride; /* 16 * p_stride */
-        uint8_t* part_b    = ws + 36u * p_stride; /* 16 * p_stride */
-
-        for (uint32_t p = 0u; p < 4u; ++p) {
-            const uint8_t* in_a[8];
-            const uint8_t* in_b[8];
-            uint8_t* out_a4[4];
-            uint8_t* out_b4[4];
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                in_a[i] = data_shards[i]      + p * pkt_bytes;
-                in_b[i] = data_shards[8u + i] + p * pkt_bytes;
-            }
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                out_a4[j] = part_a + (p * 4u + j) * p_stride;
-                out_b4[j] = part_b + (p * 4u + j) * p_stride;
-            }
-            eval_28g_group_plane(kt, in_a, out_a4, local_parities[0] + p * pkt_bytes,
-                                 pkt_bytes, wires19, tmp_gate);
-            eval_28g_group_plane(kt, in_b, out_b4, local_parities[1] + p * pkt_bytes,
-                                 pkt_bytes, wires19, tmp_gate);
+        uint8_t c8_g0[4 * 8];
+        uint8_t c8_g1[4 * 8];
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            std::memcpy(&c8_g0[j * 8u], &plan->c8[j][0], 8u);
+            std::memcpy(&c8_g1[j * 8u], &plan->c8[j][8], 8u);
         }
-        for (uint32_t y = 0u; y < 4u; ++y) {
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint8_t* pa = part_a + (y * 4u + j) * p_stride;
-                const uint8_t* pb = part_b + ((y ^ j) * 4u + (j ^ 1u)) * p_stride;
-                kt.xor_diff(pa, pb, global_parities[j] + y * pkt_bytes, pkt_bytes);
+        const std::size_t strip_b = 8192u;
+        for (std::size_t off = 0u; off < pkt_bytes; off += strip_b) {
+            const std::size_t rem = pkt_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+            for (uint32_t y = 0u; y < 4u; ++y) {
+                const uint8_t* in_a[8];
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    in_a[i] = data_shards[i] + y * pkt_bytes + off;
+                }
+                kt.xor_multi_region(local_parities[0] + y * pkt_bytes + off, in_a, 8u, len, false);
+                uint8_t* out_g[4] = {
+                    global_parities[0] + y * pkt_bytes + off,
+                    global_parities[1] + y * pkt_bytes + off,
+                    global_parities[2] + y * pkt_bytes + off,
+                    global_parities[3] + y * pkt_bytes + off
+                };
+                kt.gf8_matvec(c8_g0, 4u, 8u, in_a, out_g, len, false);
+            }
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint8_t* in_b[8];
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    in_b[i] = data_shards[8u + i] + u * pkt_bytes + off;
+                }
+                kt.xor_multi_region(local_parities[1] + u * pkt_bytes + off, in_b, 8u, len, false);
+                uint8_t* out_g[4] = {
+                    global_parities[0] + (u ^ 0u) * pkt_bytes + off,
+                    global_parities[1] + (u ^ 1u) * pkt_bytes + off,
+                    global_parities[2] + (u ^ 2u) * pkt_bytes + off,
+                    global_parities[3] + (u ^ 3u) * pkt_bytes + off
+                };
+                kt.gf8_matvec(c8_g1, 4u, 8u, in_b, out_g, len, true);
             }
         }
         return LYNX_SUCCESS;
     }
 
-    /* Scalar active profiles (300, 301, 305, SCALAR_64_8_8): */
-    for (uint32_t g = 0u; g < plan->l; ++g) {
-        const uint32_t start = plan->group_starts[g];
-        const uint32_t sz    = plan->group_sizes[g];
-        std::memcpy(local_parities[g], data_shards[start], shard_bytes);
-        for (uint32_t i = 1u; i < sz; ++i) {
-            kt.xor_acc(local_parities[g], data_shards[start + i], shard_bytes);
-        }
-    }
+    /*
+     * Single-pass L2-strip-tiled encode for ALL scalar active profiles (300, 301, 305, 308, SCALAR_64_8_8):
+     * Keeps all k input shard strips inside L2 (<= 512 KiB) so local xor_multi_region AND global matvec
+     * read each input shard from cold DRAM EXACTLY ONCE and write every parity shard ONCE (0 RMW!).
+     * Strip size is an exact multiple of 4096 B so GF(2^32) 4 KiB sector tiles align identically.
+     */
+    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const uint8_t* in_strip[kLrcMaxNodes];
+    uint8_t* glob_strip[kLrcMaxGlobalR];
 
     if (plan->base_field_bits == 8u) {
         uint8_t mat[4 * 256];
         for (uint32_t row = 0u; row < plan->r; ++row) {
-            for (uint32_t col = 0u; col < plan->k; ++col) {
-                mat[row * plan->k + col] = plan->c8[row][col];
-            }
+            std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
         }
-        kt.gf8_matvec(mat, plan->r, plan->k, data_shards, global_parities, shard_bytes, false);
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t rem = shard_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                in_strip[d] = data_shards[d] + off;
+            }
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                kt.xor_multi_region(local_parities[g] + off,
+                                    in_strip + plan->group_starts[g],
+                                    plan->group_sizes[g], len, false);
+            }
+            for (uint32_t row = 0u; row < plan->r; ++row) {
+                glob_strip[row] = global_parities[row] + off;
+            }
+            kt.gf8_matvec(mat, plan->r, plan->k, in_strip, glob_strip, len, false);
+        }
     } else if (plan->base_field_bits == 16u) {
         uint16_t mat[4 * 256];
         for (uint32_t row = 0u; row < plan->r; ++row) {
-            for (uint32_t col = 0u; col < plan->k; ++col) {
-                mat[row * plan->k + col] = plan->c16[row][col];
-            }
+            std::memcpy(&mat[row * plan->k], plan->c16[row],
+                        static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
         }
-        kt.gf16_matvec(mat, plan->r, plan->k, data_shards, global_parities, shard_bytes, false);
-    } else {
-        const std::size_t stride = round_up_64(shard_bytes);
-        uint8_t* tmp_a = ws;
-        uint8_t* tmp_b = ws + stride;
-        for (uint32_t row = 0u; row < plan->r; ++row) {
-            std::memset(global_parities[row], 0, shard_bytes);
-            for (uint32_t col = 0u; col < plan->k; ++col) {
-                bulk_gf32_muladd(kt, global_parities[row], data_shards[col],
-                                 plan->c32[row][col], shard_bytes, tmp_a, tmp_b);
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t rem = shard_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                in_strip[d] = data_shards[d] + off;
             }
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                kt.xor_multi_region(local_parities[g] + off,
+                                    in_strip + plan->group_starts[g],
+                                    plan->group_sizes[g], len, false);
+            }
+            for (uint32_t row = 0u; row < plan->r; ++row) {
+                glob_strip[row] = global_parities[row] + off;
+            }
+            kt.gf16_matvec(mat, plan->r, plan->k, in_strip, glob_strip, len, false);
+        }
+    } else {
+        uint32_t mat[8 * 64];
+        for (uint32_t row = 0u; row < plan->r; ++row) {
+            std::memcpy(&mat[row * plan->k], plan->c32[row],
+                        static_cast<std::size_t>(plan->k) * sizeof(uint32_t));
+        }
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t rem = shard_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                in_strip[d] = data_shards[d] + off;
+            }
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                kt.xor_multi_region(local_parities[g] + off,
+                                    in_strip + plan->group_starts[g],
+                                    plan->group_sizes[g], len, false);
+            }
+            for (uint32_t row = 0u; row < plan->r; ++row) {
+                glob_strip[row] = global_parities[row] + off;
+            }
+            bulk_gf32_matvec(kt, mat, plan->r, plan->k, in_strip, glob_strip, len, false);
         }
     }
     return LYNX_SUCCESS;
