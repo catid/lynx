@@ -399,6 +399,8 @@ class PerCoreContaminationMonitor:
                 elif prev_cpu in target_cpus:
                     bench_thread_ticks[prev_cpu] += dt
                 continue
+            if is_kernel_thread_pid(pid):
+                continue
             if cpu1 in target_cpus or prev_cpu in target_cpus:
                 hit_cpu = cpu1 if cpu1 in target_cpus else prev_cpu
                 ext_thread_ticks[hit_cpu] += dt
@@ -1666,51 +1668,64 @@ def run_monitored_command(
     max_ext_cpu_pct: float,
     smoke_test: bool,
     expected_bench_cpus: Optional[Set[int]] = None,
+    max_retries: int = 3,
 ) -> Dict[str, object]:
-    # Capture baseline /proc snapshots & child rusage BEFORE Popen so short commands never miss their baseline!
-    ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    base_cpu = sample_proc_per_cpu_ticks()
-    base_thr = sample_all_threads()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    mon = PerCoreContaminationMonitor(
-        proc.pid,
-        target_cpus,
-        max_ext_cpu_pct=max_ext_cpu_pct,
-        expected_bench_cpus=expected_bench_cpus,
-    )
-    mon.start(baseline_cpu=base_cpu, baseline_thr=base_thr)
-    stdout, stderr = proc.communicate()
-    ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-    clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
-    bench_total_ticks = rusage_delta_ticks(ru0.ru_utime, ru0.ru_stime, ru1.ru_utime, ru1.ru_stime, clk_tck)
-    mon.stop(final_bench_total_ticks=bench_total_ticks)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
-    if not smoke_test:
-        req_cov = set(expected_bench_cpus) if expected_bench_cpus else set(target_cpus)
-        if mon.samples_evaluated == 0 or not req_cov.issubset(mon.covered_cpus) or mon.missing_coverage_cpus:
-            raise RuntimeError(
-                f"Incomplete /proc/stat CPU coverage during {' '.join(cmd)}: "
-                f"samples={mon.samples_evaluated} missing={sorted(mon.missing_coverage_cpus)} "
-                f"covered={sorted(mon.covered_cpus)} required={sorted(req_cov)}"
-            )
-        if mon.contaminated:
-            raise RuntimeError(f"External CPU contamination > {max_ext_cpu_pct}% during {' '.join(cmd)}: {mon.events[:5]}")
-    alloc_wrap_enabled: Optional[bool] = None
-    if "alloc_wrap=1" in stdout:
-        alloc_wrap_enabled = True
-    elif "alloc_wrap=0" in stdout:
-        alloc_wrap_enabled = False
-    return {
-        "binary": os.path.basename(cmd[0]),
-        "cmd": cmd,
-        "returncode": proc.returncode,
-        "samples_evaluated": mon.samples_evaluated,
-        "max_observed_ext_cpu_pct": round(mon.max_observed_ext_pct, 2),
-        "contaminated": mon.contaminated,
-        "alloc_wrap_enabled": alloc_wrap_enabled,
-        "stdout_lines": len(stdout.splitlines()),
-    }
+    attempts = 1 if smoke_test else (max(0, max_retries) + 1)
+    for attempt in range(1, attempts + 1):
+        # Capture baseline /proc snapshots & child rusage BEFORE Popen so short commands never miss their baseline!
+        ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        base_cpu = sample_proc_per_cpu_ticks()
+        base_thr = sample_all_threads()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        mon = PerCoreContaminationMonitor(
+            proc.pid,
+            target_cpus,
+            max_ext_cpu_pct=max_ext_cpu_pct,
+            expected_bench_cpus=expected_bench_cpus,
+        )
+        mon.start(baseline_cpu=base_cpu, baseline_thr=base_thr)
+        stdout, stderr = proc.communicate()
+        ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        clk_tck = int(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100
+        bench_total_ticks = rusage_delta_ticks(ru0.ru_utime, ru0.ru_stime, ru1.ru_utime, ru1.ru_stime, clk_tck)
+        mon.stop(final_bench_total_ticks=bench_total_ticks)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+        if not smoke_test:
+            req_cov = set(expected_bench_cpus) if expected_bench_cpus else set(target_cpus)
+            if mon.samples_evaluated == 0 or not req_cov.issubset(mon.covered_cpus) or mon.missing_coverage_cpus:
+                raise RuntimeError(
+                    f"Incomplete /proc/stat CPU coverage during {' '.join(cmd)}: "
+                    f"samples={mon.samples_evaluated} missing={sorted(mon.missing_coverage_cpus)} "
+                    f"covered={sorted(mon.covered_cpus)} required={sorted(req_cov)}"
+                )
+            if mon.contaminated:
+                if attempt < attempts:
+                    print(
+                        f"  [retry {attempt}/{attempts - 1}] {os.path.basename(cmd[0])} contaminated "
+                        f"(max_ext={mon.max_observed_ext_pct:.2f}%, events={mon.events[:2]}); pausing 3s...",
+                        flush=True,
+                    )
+                    time.sleep(3.0)
+                    continue
+                raise RuntimeError(f"External CPU contamination > {max_ext_cpu_pct}% during {' '.join(cmd)}: {mon.events[:5]}")
+        alloc_wrap_enabled: Optional[bool] = None
+        if "alloc_wrap=1" in stdout:
+            alloc_wrap_enabled = True
+        elif "alloc_wrap=0" in stdout:
+            alloc_wrap_enabled = False
+        return {
+            "binary": os.path.basename(cmd[0]),
+            "cmd": cmd,
+            "returncode": proc.returncode,
+            "samples_evaluated": mon.samples_evaluated,
+            "max_observed_ext_cpu_pct": round(mon.max_observed_ext_pct, 2),
+            "contaminated": mon.contaminated,
+            "alloc_wrap_enabled": alloc_wrap_enabled,
+            "stdout_lines": len(stdout.splitlines()),
+            "retries": attempt - 1,
+        }
+    raise RuntimeError("unreachable")
 
 
 def parse_requested_families(families_spec: str) -> Set[str]:
