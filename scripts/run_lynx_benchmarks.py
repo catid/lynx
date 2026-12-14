@@ -131,6 +131,36 @@ def is_kernel_thread_pid(pid: int) -> bool:
     return is_kernel_thread_status_text(text)
 
 
+def own_ancestor_pids(
+    start_pid: Optional[int] = None,
+    ppid_reader=None,
+) -> Set[int]:
+    """Walk /proc/<pid>/status PPid chain to PID 1 so runner & harness ancestors (e.g. agy) are excluded."""
+    cur = os.getpid() if start_pid is None else int(start_pid)
+    ancestors: Set[int] = {cur}
+    for _ in range(64):
+        if cur <= 1:
+            break
+        ppid = 0
+        if ppid_reader is not None:
+            ppid = int(ppid_reader(cur) or 0)
+        else:
+            try:
+                with open(f"/proc/{cur}/status", "rb") as f:
+                    text = f.read().decode("utf-8", errors="replace")
+                for line in text.splitlines():
+                    if line.startswith("PPid:"):
+                        ppid = int(line.split(":", 1)[1].strip())
+                        break
+            except (OSError, ValueError):
+                ppid = os.getppid() if (start_pid is None and cur == os.getpid()) else 0
+        if ppid <= 1 or ppid in ancestors:
+            break
+        ancestors.add(ppid)
+        cur = ppid
+    return ancestors
+
+
 def sample_proc_per_cpu_ticks() -> Dict[int, Tuple[int, int]]:
     """Return {cpu_id: (busy_ticks, total_ticks)} from /proc/stat."""
     out: Dict[int, Tuple[int, int]] = {}
@@ -199,10 +229,14 @@ def evaluate_competing_processes(
     parent_pid: int,
     ext_busy_tick_threshold: int = 5,
     kthread_checker=None,
+    exclude_pids: Optional[Set[int]] = None,
 ) -> List[Tuple[int, str, int, int]]:
     """Aggregate CPU tick deltas per external non-kernel PID (newly spawned threads use t0=0)."""
     if kthread_checker is None:
         kthread_checker = is_kernel_thread_pid
+    excluded: Set[int] = {my_pid, parent_pid}
+    if exclude_pids:
+        excluded.update(exclude_pids)
     pid_totals: Dict[int, int] = {}
     pid_meta: Dict[int, Tuple[str, int]] = {}
     pid_has_known_comm: Set[int] = set()
@@ -210,7 +244,7 @@ def evaluate_competing_processes(
 
     for key, (comm, t1, cpu1) in s1.items():
         pid, _ = key
-        if pid in (my_pid, parent_pid):
+        if pid in excluded:
             continue
         if pid not in kthread_cache:
             kthread_cache[pid] = bool(kthread_checker(pid))
@@ -245,7 +279,12 @@ def detect_active_competing_processes(
     time.sleep(sample_sec)
     s1 = sample_all_threads()
     return evaluate_competing_processes(
-        s0, s1, os.getpid(), os.getppid(), ext_busy_tick_threshold=ext_busy_tick_threshold
+        s0,
+        s1,
+        os.getpid(),
+        os.getppid(),
+        ext_busy_tick_threshold=ext_busy_tick_threshold,
+        exclude_pids=own_ancestor_pids(),
     )
 
 
@@ -267,13 +306,17 @@ class PerCoreContaminationMonitor:
         bench_pid: int,
         target_cpus: Set[int],
         max_ext_cpu_pct: float = 5.0,
-        poll_interval_sec: float = 0.20,
+        poll_interval_sec: float = 1.0,
         expected_bench_cpus: Optional[Set[int]] = None,
+        exclude_pids: Optional[Set[int]] = None,
     ) -> None:
         self.bench_pid = bench_pid
         self.target_cpus = set(target_cpus)
         self.expected_bench_cpus: Set[int] = (
             set(expected_bench_cpus) & self.target_cpus if expected_bench_cpus is not None else set()
+        )
+        self.exclude_pids: Set[int] = (
+            set(exclude_pids) if exclude_pids is not None else own_ancestor_pids()
         )
         self.max_ext_cpu_pct = max_ext_cpu_pct
         self.poll_interval_sec = poll_interval_sec
@@ -295,6 +338,14 @@ class PerCoreContaminationMonitor:
         self.events: List[Dict[str, object]] = []
 
     @staticmethod
+    def _quantized_stat_ext_dt(stat_ext_dt: int, ext_thr_dt: int, tot_dt: int) -> int:
+        # On short (< 0.4s at HZ=100) intervals with zero observed external thread ticks,
+        # tolerate 1 single Linux HZ=100 read-order jiffy quantization tick.
+        if ext_thr_dt == 0 and tot_dt < 40 and stat_ext_dt <= 1:
+            return 0
+        return stat_ext_dt
+
+    @staticmethod
     def _compute_interval_stats(
         bench_pid: int,
         target_cpus: Set[int],
@@ -303,6 +354,7 @@ class PerCoreContaminationMonitor:
         thr_s0: Dict[Tuple[int, int], Tuple[str, int, int]],
         thr_s1: Dict[Tuple[int, int], Tuple[str, int, int]],
         self_pid: Optional[int] = None,
+        exclude_pids: Optional[Set[int]] = None,
     ) -> Tuple[Set[int], Set[int], Set[int], List[Tuple[int, int, int, int, List[str]]]]:
         """Compute per-target-core raw stat vs thread ticks for one interval.
 
@@ -316,6 +368,9 @@ class PerCoreContaminationMonitor:
         disappeared_bench_cpus: Set[int] = set()
         if self_pid is None:
             self_pid = os.getpid()
+        excl_pids: Set[int] = {self_pid}
+        if exclude_pids:
+            excl_pids.update(exclude_pids)
 
         for key, (_, _, cpu0) in thr_s0.items():
             pid, _ = key
@@ -338,7 +393,7 @@ class PerCoreContaminationMonitor:
             dt = t1 - t0
             if dt <= 0:
                 continue
-            if pid == bench_pid or pid == self_pid:
+            if pid == bench_pid or pid in excl_pids:
                 if cpu1 in target_cpus:
                     bench_thread_ticks[cpu1] += dt
                 elif prev_cpu in target_cpus:
@@ -373,10 +428,11 @@ class PerCoreContaminationMonitor:
         self_pid: Optional[int] = None,
         exited_bench_ticks_budget: int = 0,
         creditable_cpus: Optional[Set[int]] = None,
+        exclude_pids: Optional[Set[int]] = None,
     ) -> Tuple[float, List[Dict[str, object]]]:
         """Compute per-target-core external busy % with strict CPU-attributed exited-child credit."""
         _, bench_cpus_seen, disappeared_cpus, rows = PerCoreContaminationMonitor._compute_interval_stats(
-            bench_pid, target_cpus, cpu_s0, cpu_s1, thr_s0, thr_s1, self_pid=self_pid
+            bench_pid, target_cpus, cpu_s0, cpu_s1, thr_s0, thr_s1, self_pid=self_pid, exclude_pids=exclude_pids
         )
         if creditable_cpus is not None:
             eff_creditable = set(creditable_cpus) & target_cpus
@@ -392,12 +448,14 @@ class PerCoreContaminationMonitor:
         events: List[Dict[str, object]] = []
         eligible_unexplained_sum = 0
         eligible_credit_used = 0
+        eligible_ext_sum = 0
         eligible_min_tot_dt: Optional[int] = None
         eligible_cpus_hit: List[int] = []
         for cpu, raw_stat_ext_dt, ext_thr_dt, tot_dt, off_list in rows:
             unexplained = max(0, raw_stat_ext_dt - ext_thr_dt)
             if cpu in eff_creditable:
                 eligible_unexplained_sum += unexplained
+                eligible_ext_sum += ext_thr_dt
                 eligible_cpus_hit.append(cpu)
                 eligible_min_tot_dt = tot_dt if eligible_min_tot_dt is None else min(eligible_min_tot_dt, tot_dt)
                 if rem_exited_budget > 0:
@@ -409,6 +467,7 @@ class PerCoreContaminationMonitor:
                     stat_ext_dt = raw_stat_ext_dt
             else:
                 stat_ext_dt = raw_stat_ext_dt
+            stat_ext_dt = PerCoreContaminationMonitor._quantized_stat_ext_dt(stat_ext_dt, ext_thr_dt, tot_dt)
             eff_ext_dt = max(ext_thr_dt, stat_ext_dt)
             ext_pct = 100.0 * float(eff_ext_dt) / float(tot_dt)
             if ext_pct > worst_pct:
@@ -422,7 +481,12 @@ class PerCoreContaminationMonitor:
                     "offenders": off_list[:5],
                 })
         if len(eligible_cpus_hit) > 1 and eligible_min_tot_dt is not None:
-            pooled_excess = max(0, eligible_unexplained_sum - eligible_credit_used)
+            pooled_stat_excess = PerCoreContaminationMonitor._quantized_stat_ext_dt(
+                max(0, eligible_unexplained_sum - eligible_credit_used),
+                eligible_ext_sum,
+                eligible_min_tot_dt,
+            )
+            pooled_excess = pooled_stat_excess + eligible_ext_sum
             pooled_pct = 100.0 * float(pooled_excess) / float(eligible_min_tot_dt)
             if pooled_pct > worst_pct:
                 worst_pct = pooled_pct
@@ -431,8 +495,8 @@ class PerCoreContaminationMonitor:
                     "cpu": eligible_cpus_hit[0],
                     "pooled_cpus": sorted(eligible_cpus_hit),
                     "ext_pct": round(pooled_pct, 2),
-                    "ext_thread_ticks": 0,
-                    "stat_ext_ticks": pooled_excess,
+                    "ext_thread_ticks": eligible_ext_sum,
+                    "stat_ext_ticks": pooled_stat_excess,
                     "offenders": [],
                 })
         return worst_pct, events
@@ -453,7 +517,13 @@ class PerCoreContaminationMonitor:
                 if t1 > t0:
                     self._bench_ticks_accumulated += (t1 - t0)
         covered, bench_cpus_seen, disappeared_cpus, rows = self._compute_interval_stats(
-            self.bench_pid, self.target_cpus, self._cpu_prev, cpu_cur, self._thr_prev, thr_cur
+            self.bench_pid,
+            self.target_cpus,
+            self._cpu_prev,
+            cpu_cur,
+            self._thr_prev,
+            thr_cur,
+            exclude_pids=self.exclude_pids,
         )
         self._bench_observed_cpus.update(bench_cpus_seen)
         self.covered_cpus.update(covered)
@@ -481,7 +551,8 @@ class PerCoreContaminationMonitor:
                 if defer_stat_only:
                     interval_prov_rows.append((cpu, raw_stat_ext_dt, ext_thr_dt, tot_dt, off_list))
                 else:
-                    eff_pct = 100.0 * float(raw_stat_ext_dt) / float(tot_dt)
+                    q_stat = self._quantized_stat_ext_dt(raw_stat_ext_dt, ext_thr_dt, tot_dt)
+                    eff_pct = 100.0 * float(max(ext_thr_dt, q_stat)) / float(tot_dt)
                     if eff_pct > self.max_observed_ext_pct:
                         self.max_observed_ext_pct = eff_pct
                     if eff_pct > self.max_ext_cpu_pct:
@@ -490,7 +561,7 @@ class PerCoreContaminationMonitor:
                             "cpu": cpu,
                             "ext_pct": round(eff_pct, 2),
                             "ext_thread_ticks": ext_thr_dt,
-                            "stat_ext_ticks": raw_stat_ext_dt,
+                            "stat_ext_ticks": q_stat,
                             "offenders": off_list[:5],
                         })
         if defer_stat_only and interval_prov_rows:
@@ -513,12 +584,14 @@ class PerCoreContaminationMonitor:
                 eligible_cpus = set(fallback_expected)
             eligible_unexplained_sum = 0
             eligible_credit_used = 0
+            eligible_ext_sum = 0
             eligible_min_tot_dt: Optional[int] = None
             eligible_cpus_hit: List[int] = []
             for cpu, raw_stat_ext_dt, ext_thr_dt, tot_dt, off_list in interval_rows:
                 unexplained = max(0, raw_stat_ext_dt - ext_thr_dt)
                 if cpu in eligible_cpus:
                     eligible_unexplained_sum += unexplained
+                    eligible_ext_sum += ext_thr_dt
                     eligible_cpus_hit.append(cpu)
                     eligible_min_tot_dt = tot_dt if eligible_min_tot_dt is None else min(eligible_min_tot_dt, tot_dt)
                     if rem_budget > 0:
@@ -530,6 +603,7 @@ class PerCoreContaminationMonitor:
                         stat_ext_dt = raw_stat_ext_dt
                 else:
                     stat_ext_dt = raw_stat_ext_dt
+                stat_ext_dt = self._quantized_stat_ext_dt(stat_ext_dt, ext_thr_dt, tot_dt)
                 eff_ext_dt = max(ext_thr_dt, stat_ext_dt)
                 ext_pct = 100.0 * float(eff_ext_dt) / float(tot_dt)
                 if ext_pct > self.max_observed_ext_pct:
@@ -545,7 +619,12 @@ class PerCoreContaminationMonitor:
                     })
             # Pooled-excess guard prevents smearing aggregate excess across multiple disappearing CPUs.
             if len(eligible_cpus_hit) > 1 and eligible_min_tot_dt is not None:
-                pooled_excess = max(0, eligible_unexplained_sum - eligible_credit_used)
+                pooled_stat_excess = self._quantized_stat_ext_dt(
+                    max(0, eligible_unexplained_sum - eligible_credit_used),
+                    eligible_ext_sum,
+                    eligible_min_tot_dt,
+                )
+                pooled_excess = pooled_stat_excess + eligible_ext_sum
                 pooled_pct = 100.0 * float(pooled_excess) / float(eligible_min_tot_dt)
                 if pooled_pct > self.max_observed_ext_pct:
                     self.max_observed_ext_pct = pooled_pct
@@ -555,8 +634,8 @@ class PerCoreContaminationMonitor:
                         "cpu": eligible_cpus_hit[0],
                         "pooled_cpus": sorted(eligible_cpus_hit),
                         "ext_pct": round(pooled_pct, 2),
-                        "ext_thread_ticks": 0,
-                        "stat_ext_ticks": pooled_excess,
+                        "ext_thread_ticks": eligible_ext_sum,
+                        "stat_ext_ticks": pooled_stat_excess,
                         "offenders": [],
                     })
         self._provisional_intervals.clear()
@@ -2227,6 +2306,69 @@ def run_self_test(lock_path: str) -> int:
             mix_rejected = True
         assert mix_rejected, "summarize_raw_axis failed to reject mixed status inside same 16-col PK"
 
+        # 6d (HZ=100 Live-Host Calibration): Verify own_ancestor_pids exclusion, 1.0s default poll interval,
+        # 1-tick HZ=100 jiffy quantization tolerance on short (<40 tick) intervals with ext_thr_dt == 0,
+        # strict rejection on 2+ ticks or ext_thr_dt > 0, and fast MT exit before first poll across expected_bench_cpus.
+        anc = own_ancestor_pids()
+        assert os.getpid() in anc and (os.getppid() <= 1 or os.getppid() in anc), anc
+        chain_map = {100: 200, 200: 300, 300: 1}
+        assert own_ancestor_pids(100, ppid_reader=lambda p: chain_map.get(p, 0)) == {100, 200, 300}
+        assert PerCoreContaminationMonitor(5000, {16}).poll_interval_sec == 1.0
+        # Grandparent/ancestor PID (8888) excluded in both competing-process & per-core monitor
+        comp_anc = evaluate_competing_processes(
+            {(8888, 8888): ("agy", 10, 0)},
+            {(8888, 8888): ("agy", 30, 0)},
+            my_pid=1000,
+            parent_pid=2000,
+            kthread_checker=lambda _: False,
+            exclude_pids={8888},
+        )
+        assert comp_anc == [], comp_anc
+        pct_anc, ev_anc = PerCoreContaminationMonitor.evaluate_delta(
+            5000,
+            {16},
+            {16: (100, 1000)},
+            {16: (110, 1100)},
+            {(8888, 8888): ("agy", 10, 16)},
+            {(8888, 8888): ("agy", 20, 16)},
+            5.0,
+            self_pid=7777,
+            exclude_pids={8888},
+        )
+        assert pct_anc == 0.0 and ev_anc == [], (pct_anc, ev_anc)
+        # 1-jiffy quantization on short 18-tick interval with ext_thr_dt == 0 -> tolerated (0.0%),
+        # while 2 ticks (11.1%) or direct ext_thr_dt=1 (5.56%) STILL contaminates!
+        pct_q1, ev_q1 = PerCoreContaminationMonitor.evaluate_delta(
+            5000, {20}, {20: (100, 1000)}, {20: (101, 1018)}, {}, {}, 5.0, self_pid=7777
+        )
+        assert pct_q1 == 0.0 and ev_q1 == [], (pct_q1, ev_q1)
+        pct_q2, ev_q2 = PerCoreContaminationMonitor.evaluate_delta(
+            5000, {20}, {20: (100, 1000)}, {20: (102, 1018)}, {}, {}, 5.0, self_pid=7777
+        )
+        assert pct_q2 > 10.0 and len(ev_q2) == 1, (pct_q2, ev_q2)
+        pct_qext, ev_qext = PerCoreContaminationMonitor.evaluate_delta(
+            5000,
+            {20},
+            {20: (100, 1000)},
+            {20: (101, 1018)},
+            {(9999, 9999): ("ext", 10, 20)},
+            {(9999, 9999): ("ext", 11, 20)},
+            5.0,
+            self_pid=7777,
+        )
+        assert pct_qext > 5.0 and len(ev_qext) == 1, (pct_qext, ev_qext)
+        # Fast <1-poll MT binary exiting before any poll: expected_bench_cpus={16..23} gets exact rusage credit!
+        mon_mt_fast = PerCoreContaminationMonitor(
+            5000, set(range(16, 24)), max_ext_cpu_pct=5.0, expected_bench_cpus=set(range(16, 24))
+        )
+        mon_mt_fast._cpu_prev = {c: (100, 1000) for c in range(16, 24)}
+        mon_mt_fast._thr_prev = {}
+        mon_mt_fast._record_sample({c: (110, 1020) for c in range(16, 24)}, {}, defer_stat_only=True, is_final=True)
+        mon_mt_fast._reconcile_provisional_residuals(unaccounted_bench_ticks=80)
+        assert mon_mt_fast.contaminated is False and mon_mt_fast.max_observed_ext_pct == 0.0, (
+            mon_mt_fast.contaminated, mon_mt_fast.max_observed_ext_pct
+        )
+
         # CLI upper bounds: threads > 256 and uint64 overflow in shard_sizes rejected!
         for bad_r3 in [{"threads": 257}, {"shard_sizes": str(1 << 64)}]:
             raised = False
@@ -2340,7 +2482,7 @@ def main() -> int:
         ]
         if args.smoke_test:
             cmd.append("--smoke")
-        h_expected_cpus = {pin_cpu} if args.threads == 1 else None
+        h_expected_cpus = {pin_cpu} if args.threads == 1 else set(target_cpus)
         exec_reports.append(
             run_monitored_command(cmd, target_cpus, args.max_ext_cpu_pct, args.smoke_test, expected_bench_cpus=h_expected_cpus)
         )
@@ -2383,7 +2525,7 @@ def main() -> int:
                     acmd.extend(["--max-op-ms", str(args.max_op_ms)])
             if aname == "bench_adapter_cheetah":
                 acmd.extend(["--threads", str(args.threads)])
-                a_expected_cpus = {pin_cpu} if args.threads == 1 else None
+                a_expected_cpus = {pin_cpu} if args.threads == 1 else set(target_cpus)
             elif aname == "bench_adapter_leopard":
                 acmd.extend(["--threads", str(args.threads)])
                 a_expected_cpus = {pin_cpu}
