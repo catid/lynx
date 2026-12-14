@@ -642,7 +642,8 @@ LynxResult compute_plan_repair_ws_layout(const CyclicEnginePlan&        plan,
 }
 
 // Atomic A3 leaf VTC commit helper for 1..R target shards.
-LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
+// Kept noinline so its [kMaxParity] hash buffers do not stack onto callers in Clang -O2!
+LYNX_NOINLINE LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
                                    const uint32_t*         targets,
                                    uint32_t                target_count,
                                    uint8_t* const*         staged_targets,
@@ -754,6 +755,7 @@ struct FromSourcesWsLayout {
     size_t backend_off;
     size_t backend_bytes;
     size_t total_bytes;
+    bool   fast_all_direct;
 };
 
 LynxResult compute_from_sources_ws_layout(const CyclicEnginePlan&                   plan,
@@ -908,9 +910,772 @@ LynxResult compute_from_sources_ws_layout(const CyclicEnginePlan&               
     lay.backend_off   = off;
     lay.backend_bytes = backend_ws;
     if (!detail::checked_add_sz(off, backend_ws, &off)) return LYNX_OVERFLOW;
-    lay.total_bytes = off;
+    lay.total_bytes     = off;
+    lay.fast_all_direct = fast_all_direct;
     *out = lay;
     return LYNX_SUCCESS;
+}
+
+// ============================================================================
+// Cycle-2 O(raw) 4 KiB Default Coalescer & Closed-Form F2 Range Emitters
+// ============================================================================
+
+inline bool f2_bit_test(const uint64_t* words, uint32_t bit) noexcept {
+    return ((words[bit >> 6u] >> (bit & 63u)) & uint64_t{1u}) != 0u;
+}
+
+// Emit sorted maximal logical ranges for F2 single-node repair without scanning 4096-byte masks!
+void emit_f2_single_raw_ranges(const F2Plan& plan,
+                               uint32_t      target,
+                               size_t        sub_bytes,
+                               size_t        shard_bytes,
+                               lynx_range_t* raw_ranges,
+                               size_t*       out_count) noexcept {
+    size_t cnt = 0u;
+    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+    const uint64_t shb = static_cast<uint64_t>(shard_bytes);
+    if (plan.p == 4369u) {
+        const uint32_t max_a = (4095u - (plan.n - 1u)) / 2u;
+        const uint32_t m_end = target + 2u * max_a;
+        for (uint32_t j = 0u; j < plan.n; ++j) {
+            if (j == target) {
+                continue;
+            }
+            if (((j ^ target) & 1u) == 0u) {
+                raw_ranges[cnt++] = {j, LYNX_STORED, 0u, shb};
+            } else {
+                if (target > 0u) {
+                    raw_ranges[cnt++] = {j, LYNX_STORED, 0u, static_cast<uint64_t>(target) * sb};
+                }
+                for (uint32_t a = 0u; a < max_a; ++a) {
+                    const uint32_t u = target + 2u * a + 1u;
+                    raw_ranges[cnt++] = {j, LYNX_STORED, static_cast<uint64_t>(u) * sb, sb};
+                }
+                if (m_end + 1u < 4096u) {
+                    raw_ranges[cnt++] = {j, LYNX_STORED,
+                                         static_cast<uint64_t>(m_end + 1u) * sb,
+                                         static_cast<uint64_t>(4095u - m_end) * sb};
+                }
+            }
+        }
+    } else if (plan.p == 255u) {
+        for (uint32_t j = 0u; j < plan.n; ++j) {
+            if (j == target) {
+                continue;
+            }
+            const uint32_t d17 = (j + 17u * 16u - target) % 17u;
+            uint32_t cur_start = 0u;
+            for (uint32_t a = 0u; a < 8u; ++a) {
+                const uint32_t shifted = (a + d17) % 17u;
+                if (shifted >= 8u && shifted <= 15u) {
+                    const uint32_t hole_s = 15u * a;
+                    const uint32_t hole_e = hole_s + 8u;
+                    if (hole_s > cur_start) {
+                        raw_ranges[cnt++] = {j, LYNX_STORED,
+                                             static_cast<uint64_t>(cur_start) * sb,
+                                             static_cast<uint64_t>(hole_s - cur_start) * sb};
+                    }
+                    cur_start = hole_e;
+                }
+            }
+            if (cur_start < 128u) {
+                raw_ranges[cnt++] = {j, LYNX_STORED,
+                                     static_cast<uint64_t>(cur_start) * sb,
+                                     static_cast<uint64_t>(128u - cur_start) * sb};
+            }
+        }
+    } else {
+        // p == 257: direct bit-test on plan.is_qr257_bits (no 4096 B mask buffer!).
+        for (uint32_t j = 0u; j < plan.n; ++j) {
+            if (j == target) {
+                continue;
+            }
+            const uint32_t d = (j + 257u - target) % 257u;
+            bool in_run = false;
+            uint32_t run_s = 0u;
+            for (uint32_t a = 0u; a < 256u; ++a) {
+                const uint32_t x = a + 1u;
+                bool need = true;
+                if (f2_bit_test(plan.is_qr257_bits, x)) {
+                    const uint32_t y = (x + d >= 257u) ? (x + d - 257u) : (x + d);
+                    if (y != 0u && !f2_bit_test(plan.is_qr257_bits, y)) {
+                        need = false;
+                    }
+                }
+                if (need && !in_run) {
+                    in_run = true;
+                    run_s = a;
+                } else if (!need && in_run) {
+                    raw_ranges[cnt++] = {j, LYNX_STORED,
+                                         static_cast<uint64_t>(run_s) * sb,
+                                         static_cast<uint64_t>(a - run_s) * sb};
+                    in_run = false;
+                }
+            }
+            if (in_run) {
+                raw_ranges[cnt++] = {j, LYNX_STORED,
+                                     static_cast<uint64_t>(run_s) * sb,
+                                     static_cast<uint64_t>(256u - run_s) * sb};
+            }
+        }
+    }
+    *out_count = cnt;
+}
+
+// Validate default-4KiB CoalesceOutputs pointer pairing & pairwise output overlap
+// (bit-exact match to lynx_internal::io::coalesce_io_ranges Stage 0).
+LynxResult validate_fast_coalesce_outputs(const lynx_internal::io::CoalesceOutputs* out,
+                                          size_t                                    exact_cap_bytes,
+                                          size_t                                    sources_cap_bytes,
+                                          size_t                                    map_cap_bytes) noexcept {
+    if ((out->exact == nullptr && out->exact_cap > 0u) ||
+        (out->sources == nullptr && out->sources_cap > 0u) ||
+        (out->map == nullptr && out->map_cap > 0u)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const ByteSpan w_spans[4] = {
+        {out, sizeof(*out)},
+        {out->exact, (out->exact != nullptr) ? exact_cap_bytes : 0u},
+        {out->sources, (out->sources != nullptr) ? sources_cap_bytes : 0u},
+        {out->map, (out->map != nullptr) ? map_cap_bytes : 0u},
+    };
+    if (spans_pairwise_overlap(w_spans, 4u)) {
+        return LYNX_OVERLAP;
+    }
+    return LYNX_SUCCESS;
+}
+
+// Bit-exact O(raw_count) fast path for default 4 KiB LYNX_IO_MIN_BYTES coalescing
+// (limits == nullptr, request_flags == 0, node_racks == nullptr).
+// Precondition: `raw_ranges[0..raw_count-1]` is strictly sorted by (node, off),
+// disjoint, non-empty, within shard_bytes, and `LYNX_STORED`.
+LYNX_NOINLINE LynxResult fast_default_4k_coalesce(const lynx_range_t*                 raw_ranges,
+                                                  size_t                              raw_count,
+                                                  uint32_t                            n_nodes,
+                                                  lynx_internal::io::CoalesceOutputs* out) noexcept {
+    if (raw_count >= UINT32_MAX) {
+        return LYNX_OVERFLOW;
+    }
+    static constexpr uint64_t kAlign = UINT64_C(4096);
+    static constexpr uint64_t kMask  = kAlign - UINT64_C(1);
+
+    // Pass 1: count coalesced 4 KiB physical sources & check aggregate byte sums atomically.
+    size_t   src_count        = 0u;
+    uint32_t cur_node         = UINT32_MAX;
+    uint64_t cur_hi           = 0u;
+    uint64_t total_logical    = 0u;
+    uint64_t total_physical   = 0u;
+    uint64_t cur_helper_bytes = 0u;
+    for (size_t s = 0u; s < raw_count; ++s) {
+        const lynx_range_t& ex = raw_ranges[s];
+        if (ex.off > UINT64_MAX - ex.len) {
+            return LYNX_OVERFLOW;
+        }
+        const uint64_t end = ex.off + ex.len;
+        if (end > UINT64_MAX - kMask || ex.len > UINT64_MAX - total_logical) {
+            return LYNX_OVERFLOW;
+        }
+        total_logical += ex.len;
+
+        const uint64_t lo = ex.off & ~kMask;
+        const uint64_t hi = (end + kMask) & ~kMask;
+        uint64_t add_phys = 0u;
+        if (src_count > 0u && ex.node == cur_node && lo <= cur_hi) {
+            if (hi > cur_hi) {
+                add_phys = hi - cur_hi;
+                cur_hi   = hi;
+            }
+        } else {
+            if (ex.node != cur_node) {
+                cur_helper_bytes = 0u;
+            }
+            ++src_count;
+            cur_node = ex.node;
+            cur_hi   = hi;
+            add_phys = hi - lo;
+        }
+        if (add_phys > UINT64_MAX - total_physical ||
+            add_phys > UINT64_MAX - cur_helper_bytes) {
+            return LYNX_OVERFLOW;
+        }
+        total_physical   += add_phys;
+        cur_helper_bytes += add_phys;
+    }
+
+    if (out->exact_cap < raw_count ||
+        out->sources_cap < src_count ||
+        out->map_cap < raw_count) {
+        out->exact_count  = raw_count;
+        out->source_count = src_count;
+        out->map_count    = raw_count;
+        return LYNX_STORAGE_TOO_SMALL;
+    }
+
+    memcpy(out->exact, raw_ranges, raw_count * sizeof(lynx_range_t));
+
+    lynx_internal::io::CoalesceStats stats{};
+    memset(&stats, 0, sizeof(stats));
+    uint64_t helper_bytes[kMaxNodes];
+    uint32_t helper_extents[kMaxNodes];
+    memset(helper_bytes, 0, static_cast<size_t>(n_nodes) * sizeof(uint64_t));
+    memset(helper_extents, 0, static_cast<size_t>(n_nodes) * sizeof(uint32_t));
+
+    size_t si = 0u;
+    for (size_t s = 0u; s < raw_count; ++s) {
+        const lynx_range_t& ex = raw_ranges[s];
+        stats.logical_bytes += ex.len;
+        const uint64_t hbit = UINT64_C(1) << (ex.node & 63u);
+        if ((stats.helpers.words[ex.node >> 6u] & hbit) == 0u) {
+            stats.helpers.words[ex.node >> 6u] |= hbit;
+            ++stats.helper_count;
+        }
+
+        const uint64_t lo = ex.off & ~kMask;
+        const uint64_t hi = (ex.off + ex.len + kMask) & ~kMask;
+        if (si > 0u && out->sources[si - 1u].node == ex.node &&
+            lo <= out->sources[si - 1u].off + out->sources[si - 1u].len) {
+            lynx_source_t& prev = out->sources[si - 1u];
+            const uint64_t prev_hi = prev.off + prev.len;
+            if (hi > prev_hi) {
+                prev.len = hi - prev.off;
+            }
+        } else {
+            out->sources[si] = {
+                LYNX_READ,
+                ex.node,
+                LYNX_NONE,
+                static_cast<uint32_t>(kAlign),
+                lo,
+                hi - lo
+            };
+            ++si;
+        }
+        const size_t cur_si = si - 1u;
+        out->map[s] = {
+            static_cast<uint32_t>(s),
+            static_cast<uint32_t>(cur_si),
+            0u,
+            ex.off - out->sources[cur_si].off,
+            ex.len
+        };
+    }
+
+    for (size_t i = 0u; i < si; ++i) {
+        const lynx_source_t& sc = out->sources[i];
+        stats.physical_bytes    += sc.len;
+        helper_bytes[sc.node]   += sc.len;
+        helper_extents[sc.node] += 1u;
+    }
+    stats.read_count     = static_cast<uint32_t>(si);
+    stats.cached_bytes   = 0u;
+    stats.overread_bytes = (stats.physical_bytes >= stats.logical_bytes)
+                               ? (stats.physical_bytes - stats.logical_bytes)
+                               : 0u;
+    for (uint32_t nd = 0u; nd < n_nodes; ++nd) {
+        if (helper_bytes[nd] > stats.max_helper_bytes) {
+            stats.max_helper_bytes = helper_bytes[nd];
+        }
+        if (helper_extents[nd] > stats.max_helper_extents) {
+            stats.max_helper_extents = helper_extents[nd];
+        }
+    }
+
+    out->exact_count  = raw_count;
+    out->source_count = si;
+    out->map_count    = raw_count;
+    out->stats        = stats;
+    return LYNX_SUCCESS;
+}
+
+// Zero-copy single-pass default 4 KiB emitter for F2 p=4369 single-node repair when sub_bytes < 4096
+// (all 79 helpers coalesce to 1 single 4 KiB source each; writes out->exact/sources/map ONCE directly!).
+LYNX_NOINLINE LynxResult fast_default_4k_f2_4369(const F2Plan&                       plan,
+                                                 uint32_t                            target,
+                                                 size_t                              sub_bytes,
+                                                 size_t                              shard_bytes,
+                                                 lynx_internal::io::CoalesceOutputs* out) noexcept {
+    static constexpr uint64_t kAlign = UINT64_C(4096);
+    static constexpr uint64_t kMask  = kAlign - UINT64_C(1);
+
+    const uint32_t max_a = (4095u - (plan.n - 1u)) / 2u;
+    const uint32_t m_end = target + 2u * max_a;
+    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+    const uint64_t shb = static_cast<uint64_t>(shard_bytes);
+    if (shb > UINT64_MAX - kMask) {
+        return LYNX_OVERFLOW;
+    }
+
+    const size_t opp_runs = (target > 0u ? size_t{1u} : size_t{0u}) +
+                            static_cast<size_t>(max_a) +
+                            ((m_end + 1u < 4096u) ? size_t{1u} : size_t{0u});
+    const uint64_t opp_first_u = (target > 0u) ? 0u : 1u;
+    const uint64_t opp_last_end_u = (m_end + 1u < 4096u) ? 4096u : static_cast<uint64_t>(m_end);
+    const uint64_t opp_lo = (opp_first_u * sb) & ~kMask;
+    const uint64_t opp_hi = (opp_last_end_u * sb + kMask) & ~kMask;
+    const uint64_t opp_phys = opp_hi - opp_lo;
+    const uint64_t same_phys = (shb + kMask) & ~kMask;
+
+    size_t raw_count = 0u;
+    size_t src_count = static_cast<size_t>(plan.n - 1u);
+    uint64_t total_logical = 0u;
+    uint64_t total_physical = 0u;
+    uint64_t max_hb = 0u;
+    const uint64_t opp_log = static_cast<uint64_t>(4096u - (max_a + 1u)) * sb;
+
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        if (j == target) {
+            continue;
+        }
+        const bool same = (((j ^ target) & 1u) == 0u);
+        raw_count += same ? size_t{1u} : opp_runs;
+        const uint64_t add_log = same ? shb : opp_log;
+        const uint64_t add_phy = same ? same_phys : opp_phys;
+        if (add_log > UINT64_MAX - total_logical || add_phy > UINT64_MAX - total_physical) {
+            return LYNX_OVERFLOW;
+        }
+        total_logical  += add_log;
+        total_physical += add_phy;
+        if (add_phy > max_hb) {
+            max_hb = add_phy;
+        }
+    }
+    if (raw_count >= UINT32_MAX) {
+        return LYNX_OVERFLOW;
+    }
+    if (out->exact_cap < raw_count ||
+        out->sources_cap < src_count ||
+        out->map_cap < raw_count) {
+        out->exact_count  = raw_count;
+        out->source_count = src_count;
+        out->map_count    = raw_count;
+        return LYNX_STORAGE_TOO_SMALL;
+    }
+
+    lynx_internal::io::CoalesceStats stats{};
+    memset(&stats, 0, sizeof(stats));
+    stats.helper_count       = plan.n - 1u;
+    stats.read_count         = plan.n - 1u;
+    stats.logical_bytes      = total_logical;
+    stats.cached_bytes       = 0u;
+    stats.physical_bytes     = total_physical;
+    stats.overread_bytes     = (total_physical >= total_logical) ? (total_physical - total_logical) : 0u;
+    stats.max_helper_bytes   = max_hb;
+    stats.max_helper_extents = 1u;
+
+    lynx_range_t*  ex_p = out->exact;
+    lynx_source_t* sc_p = out->sources;
+    lynx_piece_t*  mp_p = out->map;
+    uint32_t s_idx = 0u;
+    uint32_t e_idx = 0u;
+
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        if (j == target) {
+            continue;
+        }
+        stats.helpers.words[j >> 6u] |= (UINT64_C(1) << (j & 63u));
+        const bool same = (((j ^ target) & 1u) == 0u);
+        if (same) {
+            sc_p[s_idx] = {LYNX_READ, j, LYNX_NONE, static_cast<uint32_t>(kAlign), 0u, same_phys};
+            ex_p[e_idx] = {j, LYNX_STORED, 0u, shb};
+            mp_p[e_idx] = {e_idx, s_idx, 0u, 0u, shb};
+            ++e_idx;
+            ++s_idx;
+        } else {
+            sc_p[s_idx] = {LYNX_READ, j, LYNX_NONE, static_cast<uint32_t>(kAlign), opp_lo, opp_phys};
+            if (target > 0u) {
+                const uint64_t len = static_cast<uint64_t>(target) * sb;
+                ex_p[e_idx] = {j, LYNX_STORED, 0u, len};
+                mp_p[e_idx] = {e_idx, s_idx, 0u, 0u, len};
+                ++e_idx;
+            }
+            uint64_t cur_off = static_cast<uint64_t>(target + 1u) * sb;
+            const uint64_t step2 = 2u * sb;
+            for (uint32_t a = 0u; a < max_a; ++a) {
+                ex_p[e_idx] = {j, LYNX_STORED, cur_off, sb};
+                mp_p[e_idx] = {e_idx, s_idx, 0u, cur_off - opp_lo, sb};
+                ++e_idx;
+                cur_off += step2;
+            }
+            if (m_end + 1u < 4096u) {
+                const uint64_t tail_off = static_cast<uint64_t>(m_end + 1u) * sb;
+                const uint64_t tail_len = static_cast<uint64_t>(4095u - m_end) * sb;
+                ex_p[e_idx] = {j, LYNX_STORED, tail_off, tail_len};
+                mp_p[e_idx] = {e_idx, s_idx, 0u, tail_off - opp_lo, tail_len};
+                ++e_idx;
+            }
+            ++s_idx;
+        }
+    }
+
+    out->exact_count  = raw_count;
+    out->source_count = src_count;
+    out->map_count    = raw_count;
+    out->stats        = stats;
+    return LYNX_SUCCESS;
+}
+
+// Verify sorted disjoint exact[] ranges for node `j` cover every required subpacket of F2 single repair.
+bool exact_covers_f2_helper(const F2Plan&       plan,
+                            uint32_t            target,
+                            uint32_t            j,
+                            const lynx_range_t* exact,
+                            size_t              e_begin,
+                            size_t              e_end,
+                            size_t              sub_bytes) noexcept {
+    if (e_begin >= e_end) {
+        return false;
+    }
+    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+    size_t cur = e_begin;
+    auto check_u = [&](uint32_t u) noexcept -> bool {
+        const uint64_t u_lo = static_cast<uint64_t>(u) * sb;
+        const uint64_t u_hi = u_lo + sb;
+        while (cur < e_end && exact[cur].off + exact[cur].len < u_hi) {
+            ++cur;
+        }
+        return (cur < e_end && exact[cur].off <= u_lo && exact[cur].off + exact[cur].len >= u_hi);
+    };
+
+    if (plan.p == 4369u) {
+        if (((j ^ target) & 1u) == 0u) {
+            const uint64_t need_len = static_cast<uint64_t>(4096u) * sb;
+            if (exact[e_begin].off == 0u && exact[e_begin].len >= need_len) {
+                return true;
+            }
+            for (uint32_t u = 0u; u < 4096u; ++u) {
+                if (!check_u(u)) return false;
+            }
+            return true;
+        }
+        const uint32_t max_a = (4095u - (plan.n - 1u)) / 2u;
+        const uint32_t m_end = target + 2u * max_a;
+        for (uint32_t u = 0u; u < target; ++u) {
+            if (!check_u(u)) return false;
+        }
+        for (uint32_t a = 0u; a < max_a; ++a) {
+            if (!check_u(target + 2u * a + 1u)) return false;
+        }
+        for (uint32_t u = m_end + 1u; u < 4096u; ++u) {
+            if (!check_u(u)) return false;
+        }
+        return true;
+    }
+    if (plan.p == 255u) {
+        const uint32_t d17 = (j + 17u * 16u - target) % 17u;
+        uint32_t cur_u = 0u;
+        for (uint32_t a = 0u; a < 8u; ++a) {
+            const uint32_t shifted = (a + d17) % 17u;
+            if (shifted >= 8u && shifted <= 15u) {
+                const uint32_t hole_s = 15u * a;
+                for (uint32_t u = cur_u; u < hole_s; ++u) {
+                    if (!check_u(u)) return false;
+                }
+                cur_u = hole_s + 8u;
+            }
+        }
+        for (uint32_t u = cur_u; u < 128u; ++u) {
+            if (!check_u(u)) return false;
+        }
+        return true;
+    }
+    // p == 257
+    const uint32_t d = (j + 257u - target) % 257u;
+    for (uint32_t a = 0u; a < 256u; ++a) {
+        const uint32_t x = a + 1u;
+        bool need = true;
+        if (f2_bit_test(plan.is_qr257_bits, x)) {
+            const uint32_t y = (x + d >= 257u) ? (x + d - 257u) : (x + d);
+            if (y != 0u && !f2_bit_test(plan.is_qr257_bits, y)) {
+                need = false;
+            }
+        }
+        if (need && !check_u(a)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fast zero-sub_grid F2 single repair when every helper has a single contiguous [0, shard_bytes) source!
+LYNX_NOINLINE LynxResult repair_from_sources_f2_contig(
+    const CyclicEnginePlan&                   plan,
+    uint32_t                                  target,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const uint8_t* const*                     contig_base,
+    const size_t*                             node_e_begin,
+    const size_t*                             node_e_end,
+    uint8_t*                                  out_target,
+    size_t                                    sub_bytes,
+    void*                                     backend_ws,
+    size_t                                    backend_ws_bytes) noexcept {
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        if (j == target) {
+            continue;
+        }
+        if (!exact_covers_f2_helper(plan.impl.f2, target, j, io_plan->exact,
+                                    node_e_begin[j], node_e_end[j], sub_bytes)) {
+            return LYNX_BAD_SLICE;
+        }
+    }
+    return detail::f2_repair_single_simd(
+        plan.impl.f2, *plan.kt, target, contig_base, out_target,
+        sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+}
+
+// Fast zero-sub_grid DFT single repair when every helper has <= 2 direct contiguous exact[] spans!
+LYNX_NOINLINE LynxResult repair_from_sources_dft_spans(
+    const CyclicEnginePlan&                   plan,
+    uint32_t                                  target,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    const size_t*                             node_e_begin,
+    const size_t*                             node_e_end,
+    uint8_t*                                  out_target,
+    size_t                                    sub_bytes,
+    bool                                      verify_witness) noexcept {
+    detail::DftHelperSpan spans[kMaxNodes];
+    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        spans[j].span_count = 0u;
+        if (j == target) {
+            continue;
+        }
+        const size_t eb = node_e_begin[j];
+        const size_t ee = node_e_end[j];
+        uint8_t sc = 0u;
+        for (size_t e = eb; e < ee; ++e) {
+            const lynx_range_t& er = io_plan->exact[e];
+            const lynx_piece_t& mp = io_plan->map[e];
+            const uint64_t u_begin = (er.off == 0u) ? 0u : (1u + (er.off - 1u) / sb);
+            const uint64_t u_end   = (er.off + er.len) / sb;
+            if (u_end <= u_begin || u_begin >= static_cast<uint64_t>(plan.alpha)) {
+                continue;
+            }
+            const uint64_t clamped_end = (u_end > static_cast<uint64_t>(plan.alpha))
+                                             ? static_cast<uint64_t>(plan.alpha)
+                                             : u_end;
+            if (sc >= 2u) {
+                return LYNX_BAD_SLICE;
+            }
+            const uint8_t* src_base = static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
+            const uint8_t* exact_ptr = src_base + static_cast<size_t>(mp.buffer_off);
+            const uint64_t rel_off = u_begin * sb - er.off;
+            spans[j].ptr[sc]        = exact_ptr + static_cast<size_t>(rel_off);
+            spans[j].start_phys[sc] = static_cast<uint16_t>(u_begin);
+            spans[j].count[sc]      = static_cast<uint16_t>(clamped_end - u_begin);
+            ++sc;
+        }
+        spans[j].span_count = sc;
+    }
+    const LynxResult rc = detail::dft_repair_single_spans_simd(
+        plan.impl.dft, *plan.kt, target, spans, out_target,
+        sub_bytes, verify_witness, nullptr);
+    return (rc == LYNX_INVALID_ARGUMENT) ? LYNX_BAD_SLICE : rc;
+}
+
+// Fast zero-sub_grid T16 single/pair repair directly from sorted 1:1 exact[] ranges!
+LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
+    const CyclicEnginePlan&                   plan,
+    const uint32_t*                           targets_local,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    uint8_t* const*                           out_targets,
+    size_t                                    sub_bytes,
+    void*                                     backend_ws,
+    size_t                                    backend_ws_bytes) noexcept {
+    const uint8_t* helper_planes[kT16N][kT16Alpha];
+    memset(helper_planes, 0, sizeof(helper_planes));
+    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+    for (size_t e = 0u; e < io_plan->exact_count; ++e) {
+        const lynx_range_t& er = io_plan->exact[e];
+        const lynx_piece_t& mp = io_plan->map[e];
+        const uint8_t* exact_ptr =
+            static_cast<const uint8_t*>(source_buffers[mp.buffer].data) +
+            static_cast<size_t>(mp.buffer_off);
+        const uint64_t u_begin = (er.off == 0u) ? 0u : (1u + (er.off - 1u) / sb);
+        const uint64_t u_end   = (er.off + er.len) / sb;
+        for (uint64_t u = u_begin; u < u_end && u < static_cast<uint64_t>(kT16Alpha); ++u) {
+            helper_planes[er.node][static_cast<size_t>(u)] =
+                exact_ptr + static_cast<size_t>(u * sb - er.off);
+        }
+    }
+
+    if (target_count == 1u) {
+        const uint32_t t = targets_local[0];
+        const uint32_t g = t16_ext_group(t);
+        for (uint32_t j = 0u; j < kT16N; ++j) {
+            for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                const bool need = (j != t) && (t16_ext_group(j) == g || pl == g);
+                if (need && helper_planes[j][pl] == nullptr) {
+                    return LYNX_BAD_SLICE;
+                }
+                if (!need) {
+                    helper_planes[j][pl] = nullptr;
+                }
+            }
+        }
+        return detail::t16_repair_single_planes_simd(
+            plan.impl.t16, *plan.kt, t, helper_planes, out_targets[0],
+            sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+    }
+
+    const uint32_t t1 = targets_local[0];
+    const uint32_t t2 = targets_local[1];
+    const uint32_t g1 = t16_ext_group(t1);
+    const uint32_t g2 = t16_ext_group(t2);
+    if (g1 != g2) {
+        for (uint32_t j = 0u; j < kT16N; ++j) {
+            const uint32_t gj = t16_ext_group(j);
+            for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                const bool need = (j != t1 && j != t2) &&
+                                  (gj == g1 || gj == g2 || pl == g1 || pl == g2);
+                if (need && helper_planes[j][pl] == nullptr) {
+                    return LYNX_BAD_SLICE;
+                }
+                if (!need) {
+                    helper_planes[j][pl] = nullptr;
+                }
+            }
+        }
+        return detail::t16_repair_two_cross_group_planes_simd(
+            plan.impl.t16, *plan.kt, t1, t2, helper_planes, out_targets[0], out_targets[1],
+            sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+    }
+
+    uint16_t masks[kT16N];
+    build_t16_same_group_plane_masks(t1, t2, masks);
+    for (uint32_t j = 0u; j < kT16N; ++j) {
+        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+            const bool need = (((masks[j] >> pl) & 1u) != 0u);
+            if (need && helper_planes[j][pl] == nullptr) {
+                return LYNX_BAD_SLICE;
+            }
+            if (!need) {
+                helper_planes[j][pl] = nullptr;
+            }
+        }
+    }
+    return detail::t16_repair_two_same_group_planes_simd(
+        plan.impl.t16, *plan.kt, t1, t2, helper_planes, out_targets[0], out_targets[1],
+        sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+}
+
+// Out-of-line fast direct-mapped dispatcher so its [kMaxNodes] index arrays never stack
+// onto cyclic_engine_repair_from_sources (keeps frame < 10 KiB with commit_repaired_targets noinline).
+// Returns true if handled (result stored in *out_rc), false to fall back to general path.
+LYNX_NOINLINE bool try_repair_from_sources_direct(
+    const CyclicEnginePlan&                   plan,
+    const uint32_t*                           targets_local,
+    uint32_t                                  target_count,
+    const uint8_t*                            is_target,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    uint8_t* const*                           staged,
+    uint8_t* const*                           target_outs,
+    size_t                                    shard_bytes,
+    size_t                                    sub_bytes,
+    bool                                      verify_witness,
+    const lynx_integrity_t*                   auth,
+    void*                                     backend_ws,
+    size_t                                    backend_ws_bytes,
+    LynxResult*                               out_rc) noexcept {
+    size_t node_e_begin[kMaxNodes];
+    size_t node_e_end[kMaxNodes];
+    const uint8_t* contig_base[kMaxNodes];
+    uint32_t contig_src[kMaxNodes];
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        node_e_begin[j] = 0u;
+        node_e_end[j]   = 0u;
+        contig_base[j]  = nullptr;
+        contig_src[j]   = UINT32_MAX;
+    }
+    bool all_contig = true;
+    bool all_le2_spans = true;
+    for (size_t e = 0u; e < io_plan->exact_count; ++e) {
+        const lynx_range_t& er = io_plan->exact[e];
+        if (is_target[er.node] != 0u) {
+            *out_rc = LYNX_BAD_SLICE;
+            return true;
+        }
+        if (e > 0u) {
+            const lynx_range_t& prev = io_plan->exact[e - 1u];
+            if (prev.node > er.node ||
+                (prev.node == er.node && prev.off + prev.len > er.off)) {
+                return false;
+            }
+        }
+        const uint32_t nd = er.node;
+        if (node_e_end[nd] == 0u) {
+            node_e_begin[nd] = e;
+        }
+        node_e_end[nd] = e + 1u;
+        if (node_e_end[nd] - node_e_begin[nd] > 2u) {
+            all_le2_spans = false;
+        }
+        const uint32_t sidx = io_plan->map[e].buffer;
+        if (contig_src[nd] == UINT32_MAX) {
+            const lynx_source_t& sc = io_plan->sources[sidx];
+            if (sc.region == LYNX_NONE && sc.off == 0u &&
+                sc.len >= static_cast<uint64_t>(shard_bytes)) {
+                contig_src[nd]  = sidx;
+                contig_base[nd] = static_cast<const uint8_t*>(source_buffers[sidx].data);
+            } else {
+                contig_src[nd] = UINT32_MAX - 1u;
+                all_contig = false;
+            }
+        } else if (contig_src[nd] != sidx) {
+            contig_base[nd] = nullptr;
+            all_contig = false;
+        }
+    }
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        if (is_target[j] == 0u && contig_base[j] == nullptr) {
+            all_contig = false;
+            break;
+        }
+    }
+
+    uint8_t* direct_outs[kMaxParity];
+    const bool write_direct = (auth == nullptr && !verify_witness);
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        direct_outs[i] = write_direct ? target_outs[i] : staged[i];
+    }
+
+    if (target_count == 1u && is_f2_profile(plan.profile) &&
+        f2_supports_sub_k_single_repair(plan.impl.f2) && all_contig) {
+        const LynxResult rc = repair_from_sources_f2_contig(
+            plan, targets_local[0], io_plan, contig_base,
+            node_e_begin, node_e_end, direct_outs[0],
+            sub_bytes, backend_ws, backend_ws_bytes);
+        *out_rc = (rc != LYNX_SUCCESS)
+                      ? rc
+                      : commit_repaired_targets(
+                            plan, targets_local, target_count, direct_outs, target_outs, shard_bytes, auth);
+        return true;
+    }
+    if ((target_count == 1u || target_count == 2u) && is_t16_profile(plan.profile)) {
+        const LynxResult rc = repair_from_sources_t16_direct(
+            plan, targets_local, target_count, io_plan, source_buffers,
+            direct_outs, sub_bytes, backend_ws, backend_ws_bytes);
+        *out_rc = (rc != LYNX_SUCCESS)
+                      ? rc
+                      : commit_repaired_targets(
+                            plan, targets_local, target_count, direct_outs, target_outs, shard_bytes, auth);
+        return true;
+    }
+    if (target_count == 1u && is_dft_profile(plan.profile) && all_le2_spans) {
+        const LynxResult rc = repair_from_sources_dft_spans(
+            plan, targets_local[0], io_plan, source_buffers,
+            node_e_begin, node_e_end, direct_outs[0],
+            sub_bytes, verify_witness);
+        *out_rc = (rc != LYNX_SUCCESS)
+                      ? rc
+                      : commit_repaired_targets(
+                            plan, targets_local, target_count, direct_outs, target_outs, shard_bytes, auth);
+        return true;
+    }
+    return false;
 }
 
 // Kept noinline so `mask[4096]` and `helper_planes[80][16]` never stack inside `cyclic_engine_repair_from_sources`!
@@ -1599,11 +2364,32 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
         return LYNX_OVERLAP;
     }
 
+    const bool is_default_4k = (req->limits == nullptr &&
+                                req->request_flags == 0u &&
+                                req->node_racks == nullptr);
+    if (is_default_4k) {
+        const LynxResult ov_rc = validate_fast_coalesce_outputs(
+            out, exact_cap_bytes, sources_cap_bytes, map_cap_bytes);
+        if (ov_rc != LYNX_SUCCESS) {
+            return ov_rc;
+        }
+    }
+
+    const bool force_full = (req->method == LYNX_FULL);
+
+    // Ultra-fast zero-copy single-pass default 4 KiB path for F2 p=4369 (sub_bytes < 4096):
+    // skips writing & copying ~80,000 intermediate raw_ranges (~1.9 MiB)!
+    if (is_default_4k && !force_full && req->target_count == 1u &&
+        plan.profile == LYNX_PROFILE_CYCLIC_F2_4369 &&
+        f2_supports_sub_k_single_repair(plan.impl.f2) &&
+        sub_bytes < 4096u) {
+        return fast_default_4k_f2_4369(plan.impl.f2, targets_local[0], sub_bytes, shard_bytes, out);
+    }
+
     uint8_t* ws_u8 = static_cast<uint8_t*>(workspace);
     lynx_range_t* raw_ranges = start_range_array(ws_u8 + lay.ranges_off, lay.max_raw_ranges);
     size_t raw_count = 0u;
 
-    const bool force_full = (req->method == LYNX_FULL);
     if (!force_full && req->target_count == 1u && is_dft_profile(plan.profile)) {
         DftHelperReadPlan* h_plans = start_dft_helper_array(ws_u8 + lay.dft_helpers_off, plan.n);
         DftExtent* ext_buf = start_dft_extent_array(ws_u8 + lay.dft_extents_off, lay.dft_max_extents);
@@ -1628,34 +2414,8 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
         }
     } else if (!force_full && req->target_count == 1u && is_f2_profile(plan.profile) &&
                f2_supports_sub_k_single_repair(plan.impl.f2)) {
-        uint8_t mask[kF2MaxAlpha];
-        for (uint32_t j = 0u; j < plan.n; ++j) {
-            if (j == targets_local[0]) {
-                continue;
-            }
-            const LynxResult mr = f2_single_repair_helper_mask(
-                plan.impl.f2, targets_local[0], j, mask, nullptr);
-            if (mr != LYNX_SUCCESS) {
-                return mr;
-            }
-            uint32_t u = 0u;
-            while (u < plan.alpha) {
-                if (mask[u] == 0u) {
-                    ++u;
-                    continue;
-                }
-                const uint32_t start = u;
-                while (u < plan.alpha && mask[u] != 0u) {
-                    ++u;
-                }
-                lynx_range_t r{};
-                r.node = j;
-                r.role = LYNX_STORED;
-                r.off  = static_cast<uint64_t>(start) * static_cast<uint64_t>(sub_bytes);
-                r.len  = static_cast<uint64_t>(u - start) * static_cast<uint64_t>(sub_bytes);
-                raw_ranges[raw_count++] = r;
-            }
-        }
+        emit_f2_single_raw_ranges(plan.impl.f2, targets_local[0], sub_bytes, shard_bytes,
+                                  raw_ranges, &raw_count);
     } else if (!force_full && req->target_count == 1u && is_t16_profile(plan.profile)) {
         const uint32_t t = targets_local[0];
         const uint32_t g = t16_ext_group(t);
@@ -1716,6 +2476,10 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
             r.len  = static_cast<uint64_t>(shard_bytes);
             raw_ranges[raw_count++] = r;
         }
+    }
+
+    if (is_default_4k && raw_count > 0u) {
+        return fast_default_4k_coalesce(raw_ranges, raw_count, plan.n, out);
     }
 
     lynx_internal::io::CoalesceRequest creq{};
@@ -1862,8 +2626,19 @@ LynxResult cyclic_engine_repair(const CyclicEnginePlan& plan,
 
     uint8_t* ws_u8 = static_cast<uint8_t*>(workspace);
     uint8_t* staged[kMaxParity];
+    // Write directly to caller's target_outs on infallible sub-K paths when auth == nullptr
+    // and !verify_witness (all preflight/overlap/pointer validation has already succeeded!).
+    const bool can_direct_out =
+        (auth == nullptr && !verify_witness) &&
+        ((target_count == 1u &&
+          (is_dft_profile(plan.profile) ||
+           (is_f2_profile(plan.profile) && f2_supports_sub_k_single_repair(plan.impl.f2)) ||
+           is_t16_profile(plan.profile))) ||
+         (target_count == 2u && is_t16_profile(plan.profile)));
     for (uint32_t i = 0u; i < target_count; ++i) {
-        staged[i] = ws_u8 + static_cast<size_t>(i) * staged_stride;
+        staged[i] = can_direct_out
+                        ? target_outs[i]
+                        : (ws_u8 + static_cast<size_t>(i) * staged_stride);
     }
     void* backend_ws = ws_u8 + staged_total;
     const size_t backend_ws_bytes = workspace_bytes - staged_total;
@@ -1884,59 +2659,59 @@ LynxResult cyclic_engine_repair(const CyclicEnginePlan& plan,
             plan.impl.f2, *plan.kt, targets_local[0], shards, staged[0],
             sub_bytes, backend_ws, backend_ws_bytes, &sub_read);
         logical_bytes_read = sub_read * static_cast<uint64_t>(sub_bytes);
-    } else if (target_count == 1u && is_t16_profile(plan.profile)) {
+    } else if ((target_count == 1u || target_count == 2u) && is_t16_profile(plan.profile)) {
+        // Shared helper_planes table across 1- and 2-target T16 repair keeps Clang -O0 frame < 16 KiB!
         const uint8_t* helper_planes[kT16N][kT16Alpha];
-        const uint32_t t = targets_local[0];
-        const uint32_t g = t16_ext_group(t);
-        for (uint32_t j = 0u; j < kT16N; ++j) {
-            for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                if (j != t && (t16_ext_group(j) == g || pl == g)) {
-                    helper_planes[j][pl] = shards[j] + static_cast<size_t>(pl) * sub_bytes;
-                } else {
-                    helper_planes[j][pl] = nullptr;
-                }
-            }
-        }
         uint32_t planes_read = 0u;
-        rec_rc = detail::t16_repair_single_planes_simd(
-            plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
-            sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
-        logical_bytes_read = static_cast<uint64_t>(planes_read) * static_cast<uint64_t>(sub_bytes);
-    } else if (target_count == 2u && is_t16_profile(plan.profile)) {
-        const uint8_t* helper_planes[kT16N][kT16Alpha];
-        const uint32_t t1 = targets_local[0];
-        const uint32_t t2 = targets_local[1];
-        const uint32_t g1 = t16_ext_group(t1);
-        const uint32_t g2 = t16_ext_group(t2);
-        uint32_t planes_read = 0u;
-        if (g1 != g2) {
+        if (target_count == 1u) {
+            const uint32_t t = targets_local[0];
+            const uint32_t g = t16_ext_group(t);
             for (uint32_t j = 0u; j < kT16N; ++j) {
-                const uint32_t gj = t16_ext_group(j);
                 for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                    const bool need = (j != t1 && j != t2) &&
-                                      (gj == g1 || gj == g2 || pl == g1 || pl == g2);
-                    helper_planes[j][pl] = need
-                        ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
-                        : nullptr;
+                    if (j != t && (t16_ext_group(j) == g || pl == g)) {
+                        helper_planes[j][pl] = shards[j] + static_cast<size_t>(pl) * sub_bytes;
+                    } else {
+                        helper_planes[j][pl] = nullptr;
+                    }
                 }
             }
-            rec_rc = detail::t16_repair_two_cross_group_planes_simd(
-                plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+            rec_rc = detail::t16_repair_single_planes_simd(
+                plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
                 sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
         } else {
-            uint16_t masks[kT16N];
-            build_t16_same_group_plane_masks(t1, t2, masks);
-            for (uint32_t j = 0u; j < kT16N; ++j) {
-                for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                    const bool need = (((masks[j] >> pl) & 1u) != 0u);
-                    helper_planes[j][pl] = need
-                        ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
-                        : nullptr;
+            const uint32_t t1 = targets_local[0];
+            const uint32_t t2 = targets_local[1];
+            const uint32_t g1 = t16_ext_group(t1);
+            const uint32_t g2 = t16_ext_group(t2);
+            if (g1 != g2) {
+                for (uint32_t j = 0u; j < kT16N; ++j) {
+                    const uint32_t gj = t16_ext_group(j);
+                    for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                        const bool need = (j != t1 && j != t2) &&
+                                          (gj == g1 || gj == g2 || pl == g1 || pl == g2);
+                        helper_planes[j][pl] = need
+                            ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
+                            : nullptr;
+                    }
                 }
+                rec_rc = detail::t16_repair_two_cross_group_planes_simd(
+                    plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+                    sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
+            } else {
+                uint16_t masks[kT16N];
+                build_t16_same_group_plane_masks(t1, t2, masks);
+                for (uint32_t j = 0u; j < kT16N; ++j) {
+                    for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                        const bool need = (((masks[j] >> pl) & 1u) != 0u);
+                        helper_planes[j][pl] = need
+                            ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
+                            : nullptr;
+                    }
+                }
+                rec_rc = detail::t16_repair_two_same_group_planes_simd(
+                    plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+                    sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
             }
-            rec_rc = detail::t16_repair_two_same_group_planes_simd(
-                plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-                sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
         }
         logical_bytes_read = static_cast<uint64_t>(planes_read) * static_cast<uint64_t>(sub_bytes);
     } else {
@@ -2110,6 +2885,19 @@ LynxResult cyclic_engine_repair_from_sources(
     for (uint32_t i = 0u; i < target_count; ++i) {
         staged[i] = ws_u8 + lay.staged_off + static_cast<size_t>(i) * lay.staged_stride;
     }
+    void* backend_ws = ws_u8 + lay.backend_off;
+    const size_t backend_ws_bytes = lay.backend_bytes;
+
+    // Fast 1:1 direct-mapped path (zero sub_grid 2.6 MiB memmove/zero, zero slot_meta 1.28 MiB!):
+    if (lay.fast_all_direct) {
+        LynxResult fast_rc = LYNX_INTERNAL_ERROR;
+        if (try_repair_from_sources_direct(
+                plan, targets_local, target_count, is_target, io_plan, source_buffers,
+                staged, target_outs, shard_bytes, sub_bytes, verify_witness, auth,
+                backend_ws, backend_ws_bytes, &fast_rc)) {
+            return fast_rc;
+        }
+    }
 
     // Start C++20 P0593R6 implicit-lifetime typed arrays cleanly in workspace (0 COMDAT at -O0).
     const size_t total_sub_ptrs = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha);
@@ -2245,8 +3033,6 @@ LynxResult cyclic_engine_repair_from_sources(
         }
     }
 
-    void* backend_ws = ws_u8 + lay.backend_off;
-    const size_t backend_ws_bytes = lay.backend_bytes;
     LynxResult rec_rc = LYNX_INTERNAL_ERROR;
 
     // Check if every surviving node has a whole shard [0, shard_bytes) available.
@@ -2449,8 +3235,13 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
     for (uint32_t i = 0u; i < plan.r; ++i) {
         staged_pool[i] = ws_u8 + static_cast<size_t>(i) * staged_stride;
     }
-    void* backend_ws = ws_u8 + staged_total;
-    const size_t backend_ws_bytes = workspace_bytes - staged_total;
+    // Reclaim idle (plan.r - erasure_count) * staged_stride workspace when !allow_silent_errors
+    // (+0 B API workspace; 100% disjoint from active staged_pool[0..erasure_count-1])!
+    const size_t active_staged = allow_silent_errors
+                                     ? staged_total
+                                     : (static_cast<size_t>(erasure_count) * staged_stride);
+    void* backend_ws = ws_u8 + active_staged;
+    const size_t backend_ws_bytes = workspace_bytes - active_staged;
 
     const uint8_t* const* ro_shards = const_cast<const uint8_t* const*>(shards);
     lynx_ro_t staged_shards[kMaxNodes];

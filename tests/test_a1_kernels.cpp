@@ -1473,6 +1473,340 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
         }
     }
 
+    /* 13. Cycle-2 regression coverage:
+     *   13a. gf32_split_matvec small-plane coalescing (16..128B planes, 1..64 blocks, rows=1..9)
+     *        + direct equivalence vs gf32_mul_add_batch on 16B/32B/64B planes.
+     *   13b. xor_multi_region 4 KiB strip boundaries & 2..17-way + multi-strip self-alias (cnt==1).
+     *   13c. gf8_lincomb mixed {0, 1, >1} split thresholds & multi-strip boundaries (>4 KiB).
+     *   13d. gf16_lincomb & gf16_mul_add_batch 4 KiB strip boundaries, mixed coeffs & odd tails. */
+    {
+        /* 13a. gf32_split_matvec small-plane sweep (incl. 1007 32Bx64 & 1008 16Bx64 + full+tail chunk geometries) */
+        const std::size_t sp_planes[] = {16u, 32u, 33u, 48u, 64u, 80u, 96u, 112u, 128u};
+        const Shape sp_c2_shapes[]    = {
+            {1u, 1u}, {1u, 8u}, {2u, 5u}, {3u, 7u}, {4u, 8u},
+            {5u, 11u}, {7u, 6u}, {8u, 9u}, {9u, 5u}
+        };
+        for (const Shape sh : sp_c2_shapes) {
+            std::vector<uint32_t> mat(sh.rows * sh.cols);
+            for (std::size_t i = 0u; i < mat.size(); ++i) {
+                mat[i] = static_cast<uint32_t>(splitmix64(rng));
+            }
+            if (sh.cols >= 5u) {
+                for (std::size_t r = 0u; r < sh.rows; ++r) {
+                    mat[r * sh.cols + 2u] = 0u; /* sparse zero column -> nullptr */
+                }
+                mat[0u] = 0x00000001u;
+                mat[1u] = 0x00010000u;
+                mat[3u] = 0x00000053u;
+            }
+            if (sh.rows >= 5u && sh.cols >= 2u) {
+                for (std::size_t c = 0u; c < sh.cols; ++c) {
+                    mat[3u * sh.cols + c] = 0u; /* all-zero row */
+                }
+            }
+            if (sh.rows >= 7u && sh.cols >= 2u) {
+                for (std::size_t c = 0u; c < sh.cols; ++c) {
+                    mat[2u * sh.cols + c] = 0u;               /* all-zero row-pair (2, 3) */
+                    mat[(sh.rows - 1u) * sh.cols + c] = 0u;   /* all-zero trailing odd row */
+                }
+            }
+            const std::size_t sp_blks_ext[] = {1u, 2u, 3u, 5u, 8u, 9u, 17u, 33u, 64u, 65u, 129u};
+            for (const std::size_t pb : sp_planes) {
+                for (const std::size_t nb : sp_blks_ext) {
+                    if (nb == 33u  && (pb != 64u || (sh.rows != 4u && sh.rows != 9u))) continue;
+                    if (nb == 64u  && pb != 16u && pb != 32u && pb != 64u) continue;
+                    if (nb == 64u  && sh.rows != 4u && sh.rows != 8u && sh.rows != 9u) continue;
+                    if (nb == 65u  && (pb != 32u || (sh.rows != 4u && sh.rows != 9u))) continue;
+                    if (nb == 129u && (pb != 16u || (sh.rows != 4u && sh.rows != 9u))) continue;
+                    if (nb == 17u  && pb > 64u && sh.rows >= 7u) continue;
+                    const std::size_t stride = pb * 2u;
+                    const std::size_t span   = stride * nb;
+                    const std::size_t off    = kGuard + ((sh.rows + pb + nb) % 7u);
+                    const std::size_t total  = off + span + kGuard;
+                    std::vector<std::vector<uint8_t>> iv(sh.cols, std::vector<uint8_t>(total, kCanary));
+                    std::vector<const uint8_t*> ip(sh.cols, nullptr);
+                    for (std::size_t c = 0u; c < sh.cols; ++c) {
+                        bool col_nz = false;
+                        for (std::size_t r = 0u; r < sh.rows; ++r) {
+                            if (mat[r * sh.cols + c] != 0u) { col_nz = true; break; }
+                        }
+                        if (col_nz) {
+                            fill_rand(iv[c].data() + off, span, rng);
+                            ip[c] = iv[c].data() + off;
+                        }
+                    }
+                    for (const bool acc : {false, true}) {
+                        std::vector<std::vector<uint8_t>> gv(sh.rows, std::vector<uint8_t>(total, kCanary));
+                        std::vector<std::vector<uint8_t>> wv(sh.rows, std::vector<uint8_t>(total, kCanary));
+                        std::vector<uint8_t*> gp(sh.rows), wp(sh.rows);
+                        const std::size_t half_n = pb & ~std::size_t(1u);
+                        for (std::size_t r = 0u; r < sh.rows; ++r) {
+                            for (std::size_t b = 0u; b < nb; ++b) {
+                                fill_rand(gv[r].data() + off + b * stride, half_n, rng);
+                                fill_rand(gv[r].data() + off + b * stride + pb, half_n, rng);
+                            }
+                            wv[r] = gv[r];
+                            gp[r] = gv[r].data() + off;
+                            wp[r] = wv[r].data() + off;
+                        }
+                        kt.gf32_split_matvec(mat.data(), sh.rows, sh.cols, ip.data(), gp.data(), pb, nb, acc);
+                        ref_kt.gf32_split_matvec(mat.data(), sh.rows, sh.cols, ip.data(), wp.data(), pb, nb, acc);
+                        for (std::size_t r = 0u; r < sh.rows; ++r) {
+                            if (gv[r] != wv[r] || !check_canaries(gv[r], off, span, "c2_gf32_split_small")) {
+                                std::fprintf(stderr, "FAIL [%s]: c2 gf32_split_matvec %zux%zu pb=%zu nb=%zu acc=%d r=%zu\n",
+                                             isa_name(kt.isa), sh.rows, sh.cols, pb, nb, acc ? 1 : 0, r);
+                                return false;
+                            }
+                            if ((pb & 1u) != 0u) {
+                                for (std::size_t b = 0u; b < nb; ++b) {
+                                    const std::size_t bbase = off + b * stride;
+                                    if (gv[r][bbase + pb - 1u] != kCanary ||
+                                        gv[r][bbase + 2u * pb - 1u] != kCanary) {
+                                        std::fprintf(stderr, "FAIL [%s]: c2 gf32_split odd byte clobbered pb=%zu\n",
+                                                     isa_name(kt.isa), pb);
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 13a-ii. Small-plane mathematical equivalence: gf32_split_matvec == gf32_mul_add_batch */
+        const std::size_t eq_planes[] = {16u, 32u, 64u};
+        for (const std::size_t pb : eq_planes) {
+            const std::size_t rows = 5u, cols = 6u, nb = 17u;
+            const std::size_t total_b = pb * 2u * nb;
+            std::vector<uint32_t> mat(rows * cols);
+            for (std::size_t i = 0u; i < mat.size(); ++i) mat[i] = static_cast<uint32_t>(splitmix64(rng));
+            std::vector<std::vector<uint8_t>> p_in(cols, std::vector<uint8_t>(total_b));
+            std::vector<std::vector<uint8_t>> s_in(cols, std::vector<uint8_t>(total_b));
+            std::vector<const uint8_t*> pip(cols), sip(cols);
+            for (std::size_t c = 0u; c < cols; ++c) {
+                fill_rand(p_in[c].data(), total_b, rng);
+                for (std::size_t b = 0u; b < nb; ++b) {
+                    const std::size_t boff = b * pb * 2u;
+                    for (std::size_t e = 0u; e < pb / 2u; ++e) {
+                        s_in[c][boff + e * 2u]           = p_in[c][boff + e * 4u];
+                        s_in[c][boff + e * 2u + 1u]      = p_in[c][boff + e * 4u + 1u];
+                        s_in[c][boff + pb + e * 2u]      = p_in[c][boff + e * 4u + 2u];
+                        s_in[c][boff + pb + e * 2u + 1u] = p_in[c][boff + e * 4u + 3u];
+                    }
+                }
+                pip[c] = p_in[c].data();
+                sip[c] = s_in[c].data();
+            }
+            for (const bool acc : {false, true}) {
+                std::vector<std::vector<uint8_t>> p_out(rows, std::vector<uint8_t>(total_b));
+                std::vector<std::vector<uint8_t>> s_out(rows, std::vector<uint8_t>(total_b));
+                std::vector<uint8_t*> pop(rows), sop(rows);
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    fill_rand(p_out[r].data(), total_b, rng);
+                    for (std::size_t b = 0u; b < nb; ++b) {
+                        const std::size_t boff = b * pb * 2u;
+                        for (std::size_t e = 0u; e < pb / 2u; ++e) {
+                            s_out[r][boff + e * 2u]           = p_out[r][boff + e * 4u];
+                            s_out[r][boff + e * 2u + 1u]      = p_out[r][boff + e * 4u + 1u];
+                            s_out[r][boff + pb + e * 2u]      = p_out[r][boff + e * 4u + 2u];
+                            s_out[r][boff + pb + e * 2u + 1u] = p_out[r][boff + e * 4u + 3u];
+                        }
+                    }
+                    pop[r] = p_out[r].data();
+                    sop[r] = s_out[r].data();
+                }
+                kt.gf32_mul_add_batch(mat.data(), rows, cols, pip.data(), pop.data(), total_b, acc);
+                kt.gf32_split_matvec(mat.data(), rows, cols, sip.data(), sop.data(), pb, nb, acc);
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    for (std::size_t b = 0u; b < nb; ++b) {
+                        const std::size_t boff = b * pb * 2u;
+                        for (std::size_t e = 0u; e < pb / 2u; ++e) {
+                            if (s_out[r][boff + e * 2u]           != p_out[r][boff + e * 4u] ||
+                                s_out[r][boff + e * 2u + 1u]      != p_out[r][boff + e * 4u + 1u] ||
+                                s_out[r][boff + pb + e * 2u]      != p_out[r][boff + e * 4u + 2u] ||
+                                s_out[r][boff + pb + e * 2u + 1u] != p_out[r][boff + e * 4u + 3u]) {
+                                std::fprintf(stderr, "FAIL [%s]: c2 gf32 small-plane equiv pb=%zu acc=%d r=%zu b=%zu\n",
+                                             isa_name(kt.isa), pb, acc ? 1 : 0, r, b);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 13b. xor_multi_region 4 KiB multi-strip sweep (cnt=2..17, distinct per-source canaries) + multi-strip cnt==1 self-alias */
+        const std::size_t xm_cnts[] = {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 17u};
+        const std::size_t xm_lens[] = {4095u, 4096u, 4097u, 8192u, 8257u, 16449u};
+        for (const std::size_t cnt : xm_cnts) {
+            for (const std::size_t len : xm_lens) {
+                if (len == 16449u && cnt != 4u && cnt != 8u && cnt != 9u && cnt != 17u) continue;
+                const std::size_t off   = kGuard + ((cnt + len) % 7u);
+                const std::size_t total = off + len + kGuard;
+                std::vector<std::vector<uint8_t>> sv(cnt);
+                std::vector<const uint8_t*> sp(cnt);
+                for (std::size_t k = 0u; k < cnt; ++k) {
+                    const uint8_t src_canary = static_cast<uint8_t>(0x31u + 17u * k);
+                    sv[k].assign(total, src_canary);
+                    fill_rand(sv[k].data() + off, len, rng);
+                    sp[k] = sv[k].data() + off;
+                }
+                for (const bool acc : {false, true}) {
+                    std::vector<uint8_t> got(total, kCanary), want(total, kCanary);
+                    fill_rand(got.data() + off, len, rng);
+                    want = got;
+                    kt.xor_multi_region(got.data() + off, sp.data(), cnt, len, acc);
+                    ref_kt.xor_multi_region(want.data() + off, sp.data(), cnt, len, acc);
+                    if (got != want || !check_canaries(got, off, len, "c2_xor_multi_strip")) {
+                        std::fprintf(stderr, "FAIL [%s]: c2 xor_multi_region cnt=%zu len=%zu acc=%d\n",
+                                     isa_name(kt.isa), cnt, len, acc ? 1 : 0);
+                        return false;
+                    }
+                }
+            }
+        }
+        {
+            const std::size_t len = 8257u;
+            const std::size_t off = kGuard + 3u;
+            const std::size_t total = off + len + kGuard;
+            std::vector<uint8_t> orig(total, kCanary);
+            fill_rand(orig.data() + off, len, rng);
+            std::vector<uint8_t> s_copy = orig;
+            const uint8_t* sp[1] = {s_copy.data() + off};
+            kt.xor_multi_region(s_copy.data() + off, sp, 1u, len, false);
+            if (s_copy != orig || !check_canaries(s_copy, off, len, "c2_xor_multi_self_ow")) return false;
+            kt.xor_multi_region(s_copy.data() + off, sp, 1u, len, true);
+            for (std::size_t i = 0u; i < len; ++i) {
+                if (s_copy[off + i] != 0u) return false;
+            }
+            if (!check_canaries(s_copy, off, len, "c2_xor_multi_self_acc")) return false;
+        }
+
+        /* 13c. gf8_lincomb mixed {0, 1, >1} split thresholds & multi-strip boundaries */
+        const std::size_t lc8_lens[] = {1u, 15u, 16u, 31u, 32u, 63u, 64u, 65u, 129u, 4095u, 4096u, 4097u, 8257u};
+        for (const std::size_t len : lc8_lens) {
+            const std::size_t cnt = 13u;
+            const std::size_t off = kGuard + (len % 7u);
+            const std::size_t total = off + len + kGuard;
+            std::vector<std::vector<uint8_t>> sv(cnt, std::vector<uint8_t>(total, kCanary));
+            std::vector<const uint8_t*> base_sp(cnt);
+            for (std::size_t k = 0u; k < cnt; ++k) {
+                fill_rand(sv[k].data() + off, len, rng);
+                base_sp[k] = sv[k].data() + off;
+            }
+            /* 4 coeff patterns:
+             *   0: ones_n==1, mul_n==5 (below non-GFNI 2-pass threshold)
+             *   1: ones_n==2, mul_n==5 (at non-GFNI 2-pass threshold)
+             *   2: ones_n==6, mul_n==4 + 3 sparse zero nullptr cols
+             *   3: ones_n==0, mul_n==13 (pure general >8-way chunking) */
+            for (unsigned pat = 0u; pat < 4u; ++pat) {
+                std::vector<const uint8_t*> sp = base_sp;
+                std::vector<uint8_t> cf(cnt, 0u);
+                if (pat == 0u) {
+                    cf[0] = 1u;
+                    for (std::size_t k = 1u; k < 6u; ++k) cf[k] = static_cast<uint8_t>(0x11u * k + 2u);
+                    for (std::size_t k = 6u; k < cnt; ++k) { cf[k] = 0u; sp[k] = nullptr; }
+                } else if (pat == 1u) {
+                    cf[0] = 1u; cf[3] = 1u;
+                    cf[1] = 0x29u; cf[2] = 0xE1u; cf[4] = 0x03u; cf[5] = 0x80u; cf[6] = 0xFFu;
+                    for (std::size_t k = 7u; k < cnt; ++k) { cf[k] = 0u; sp[k] = nullptr; }
+                } else if (pat == 2u) {
+                    for (std::size_t k = 0u; k < 6u; ++k) cf[k] = 1u;
+                    cf[6] = 0u; sp[6] = nullptr; cf[7] = 0u; sp[7] = nullptr; cf[8] = 0u; sp[8] = nullptr;
+                    cf[9] = 0x02u; cf[10] = 0x1Bu; cf[11] = 0x7Fu; cf[12] = 0xC3u;
+                } else {
+                    for (std::size_t k = 0u; k < cnt; ++k) cf[k] = static_cast<uint8_t>(0x13u * (k + 1u) + 2u);
+                }
+                for (const bool acc : {false, true}) {
+                    std::vector<uint8_t> got(total, kCanary), want(total, kCanary);
+                    fill_rand(got.data() + off, len, rng);
+                    want = got;
+                    kt.gf8_lincomb(got.data() + off, sp.data(), cf.data(), cnt, len, acc);
+                    ref_kt.gf8_lincomb(want.data() + off, sp.data(), cf.data(), cnt, len, acc);
+                    if (got != want || !check_canaries(got, off, len, "c2_gf8_lincomb_mix")) {
+                        std::fprintf(stderr, "FAIL [%s]: c2 gf8_lincomb pat=%u len=%zu acc=%d\n",
+                                     isa_name(kt.isa), pat, len, acc ? 1 : 0);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        /* 13d. gf16_lincomb & gf16_mul_add_batch 4 KiB multi-strip + odd trailing byte */
+        const std::size_t lc16_c2_lens[] = {3u, 33u, 65u, 129u, 4094u, 4096u, 4097u, 4098u, 8259u};
+        for (const std::size_t len : lc16_c2_lens) {
+            const std::size_t even_len = len & ~std::size_t(1u);
+            const std::size_t cnt = 11u;
+            const std::size_t off = kGuard + (len % 5u);
+            const std::size_t total = off + len + kGuard;
+            std::vector<std::vector<uint8_t>> sv(cnt, std::vector<uint8_t>(total, kCanary));
+            std::vector<const uint8_t*> sp(cnt);
+            std::vector<uint16_t> cf(cnt);
+            for (std::size_t k = 0u; k < cnt; ++k) {
+                fill_rand(sv[k].data() + off, len, rng);
+                sp[k] = sv[k].data() + off;
+                cf[k] = static_cast<uint16_t>(splitmix64(rng) & 0xFFFFu);
+            }
+            cf[0] = 0u; sp[0] = nullptr;
+            cf[1] = 1u;
+            cf[2] = 0x0053u;
+            cf[3] = 0x0100u;
+            cf[4] = 0x203Au;
+            for (const bool acc : {false, true}) {
+                std::vector<uint8_t> got(total, kCanary), want(total, kCanary);
+                fill_rand(got.data() + off, even_len, rng);
+                want = got;
+                kt.gf16_lincomb(got.data() + off, sp.data(), cf.data(), cnt, len, acc);
+                ref_kt.gf16_lincomb(want.data() + off, sp.data(), cf.data(), cnt, len, acc);
+                if (got != want || !check_canaries(got, off, even_len, "c2_gf16_lincomb_strip")) {
+                    std::fprintf(stderr, "FAIL [%s]: c2 gf16_lincomb len=%zu acc=%d\n",
+                                 isa_name(kt.isa), len, acc ? 1 : 0);
+                    return false;
+                }
+            }
+        }
+        const Shape b16_c2_shapes[] = {{1u, 9u}, {2u, 8u}, {3u, 11u}, {4u, 9u}, {5u, 7u}, {8u, 11u}};
+        const std::size_t b16_c2_lens[] = {33u, 4096u, 4097u, 8259u};
+        for (const Shape sh : b16_c2_shapes) {
+            std::vector<uint16_t> mat(sh.rows * sh.cols);
+            for (std::size_t i = 0u; i < mat.size(); ++i) mat[i] = static_cast<uint16_t>(splitmix64(rng) & 0xFFFFu);
+            for (std::size_t r = 0u; r < sh.rows; ++r) mat[r * sh.cols + 2u] = 0u;
+            for (const std::size_t len : b16_c2_lens) {
+                const std::size_t even_len = len & ~std::size_t(1u);
+                const std::size_t off = kGuard + ((sh.rows + len) % 5u);
+                const std::size_t total = off + len + kGuard;
+                std::vector<std::vector<uint8_t>> iv(sh.cols, std::vector<uint8_t>(total, kCanary));
+                std::vector<const uint8_t*> ip(sh.cols, nullptr);
+                for (std::size_t c = 0u; c < sh.cols; ++c) {
+                    if (c == 2u) continue;
+                    fill_rand(iv[c].data() + off, len, rng);
+                    ip[c] = iv[c].data() + off;
+                }
+                for (const bool acc : {false, true}) {
+                    std::vector<std::vector<uint8_t>> gv(sh.rows, std::vector<uint8_t>(total, kCanary));
+                    std::vector<std::vector<uint8_t>> wv(sh.rows, std::vector<uint8_t>(total, kCanary));
+                    std::vector<uint8_t*> gp(sh.rows), wp(sh.rows);
+                    for (std::size_t r = 0u; r < sh.rows; ++r) {
+                        fill_rand(gv[r].data() + off, even_len, rng);
+                        wv[r] = gv[r];
+                        gp[r] = gv[r].data() + off;
+                        wp[r] = wv[r].data() + off;
+                    }
+                    kt.gf16_mul_add_batch(mat.data(), sh.rows, sh.cols, ip.data(), gp.data(), len, acc);
+                    ref_kt.gf16_mul_add_batch(mat.data(), sh.rows, sh.cols, ip.data(), wp.data(), len, acc);
+                    for (std::size_t r = 0u; r < sh.rows; ++r) {
+                        if (gv[r] != wv[r] || !check_canaries(gv[r], off, even_len, "c2_gf16_batch_strip")) {
+                            std::fprintf(stderr, "FAIL [%s]: c2 gf16_mul_add_batch %zux%zu len=%zu acc=%d r=%zu\n",
+                                         isa_name(kt.isa), sh.rows, sh.cols, len, acc ? 1 : 0, r);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     return true;
 }
 

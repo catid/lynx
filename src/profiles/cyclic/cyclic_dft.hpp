@@ -91,6 +91,14 @@ LynxResult dft_plan_init(DftPlan* plan,
 uint16_t dft_phys_of_logical(const DftPlan& plan, uint32_t group, uint32_t logical_w) noexcept;
 uint16_t dft_logical_of_phys(const DftPlan& plan, uint32_t group, uint32_t phys_p) noexcept;
 
+// O(1) Gray-bucket physical run extents for foreign helper group `helper_grp` repairing `target_grp`
+// (returns 1 or 2 runs; `start_out`/`count_out` receive inclusive physical subpacket starts/counts).
+uint32_t dft_gray_foreign_runs(uint32_t dims,
+                               uint32_t helper_grp,
+                               uint32_t target_grp,
+                               uint32_t start_out[2],
+                               uint32_t count_out[2]) noexcept;
+
 // Required scratch bytes for dft_decode_erasures() / dft_decode_bdd().
 size_t dft_scratch_bytes(const DftPlan& plan) noexcept;
 

@@ -186,6 +186,91 @@ def sample_proc_per_cpu_ticks() -> Dict[int, Tuple[int, int]]:
     return out
 
 
+MAX_LINUX_CPU_ID = 65535
+
+
+def parse_linux_cpu_list(spec: str) -> Set[int]:
+    """Parse a Linux sysfs cpulist string such as '16,80' or '0-3,64-67'."""
+    s = spec.strip()
+    if not s:
+        raise ValueError("Empty Linux CPU list")
+    cpus: Set[int] = set()
+    for part in s.split(","):
+        tok = part.strip()
+        if not tok:
+            raise ValueError(f"Empty token in Linux CPU list: {spec!r}")
+        if "-" in tok:
+            bounds = tok.split("-")
+            if len(bounds) != 2 or not (bounds[0].isascii() and bounds[0].isdigit()) or not (bounds[1].isascii() and bounds[1].isdigit()):
+                raise ValueError(f"Invalid range in Linux CPU list: {tok!r}")
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if lo > hi or hi > MAX_LINUX_CPU_ID:
+                raise ValueError(f"Invalid or out-of-bounds range in Linux CPU list: {tok!r}")
+            cpus.update(range(lo, hi + 1))
+        else:
+            if not (tok.isascii() and tok.isdigit()):
+                raise ValueError(f"Invalid CPU id in Linux CPU list: {tok!r}")
+            cid = int(tok)
+            if cid > MAX_LINUX_CPU_ID:
+                raise ValueError(f"Out-of-bounds CPU id in Linux CPU list: {tok!r}")
+            cpus.add(cid)
+    return cpus
+
+
+def discover_smt_siblings(cpu_id: int, sysfs_root: str = "/sys/devices/system/cpu") -> Optional[Set[int]]:
+    """Return {cpu_id} union its SMT thread siblings from Linux sysfs topology, or None on discovery failure."""
+    cid = int(cpu_id)
+    topo_path = os.path.join(sysfs_root, f"cpu{cid}", "topology", "thread_siblings_list")
+    try:
+        with open(topo_path, "r", encoding="utf-8") as f:
+            parsed = parse_linux_cpu_list(f.read())
+    except (OSError, ValueError):
+        return None
+    if cid not in parsed:
+        return None
+    return parsed
+
+
+def resolve_monitored_cpus(
+    affinity_cpus: Set[int],
+    pin_cpu: int,
+    threads: int,
+    monitor_all_cpus: bool = False,
+    smt_resolver=None,
+    online_cpus: Optional[Set[int]] = None,
+) -> Tuple[Set[int], Optional[bool]]:
+    """Select the CPU set monitored by PerCoreContaminationMonitor and SMT discovery status.
+
+    Returns `(monitored_cpus, smt_topology_discovered)`:
+    - When `monitor_all_cpus` is True or `threads > 1`, monitors `set(affinity_cpus)` and
+      returns `smt_topology_discovered = None` (narrowing not requested).
+    - For 1T runs (`threads == 1` and not `monitor_all_cpus`), after global quiet-host
+      preflight has passed, monitors strictly `{pin_cpu, smt_sibling}` when sysfs topology
+      discovery succeeds (`smt_topology_discovered = True`), and fails CLOSED conservatively
+      to `set(affinity_cpus)` (`smt_topology_discovered = False`) whenever sysfs topology is
+      missing, unreadable, or malformed.
+    """
+    if monitor_all_cpus or threads > 1:
+        return set(affinity_cpus), None
+    cid = int(pin_cpu)
+    resolver = smt_resolver if smt_resolver is not None else discover_smt_siblings
+    try:
+        raw = resolver(cid)
+    except Exception:
+        return set(affinity_cpus), False
+    if raw is None:
+        return set(affinity_cpus), False
+    try:
+        core_cpus: Set[int] = {int(c) for c in raw}
+    except (TypeError, ValueError):
+        return set(affinity_cpus), False
+    if cid not in core_cpus:
+        return set(affinity_cpus), False
+    if online_cpus is not None and online_cpus:
+        core_cpus = (core_cpus & set(online_cpus)) | {cid}
+    return core_cpus, True
+
+
 def sample_all_threads() -> Dict[Tuple[int, int], Tuple[str, int, int]]:
     """Sample {(pid, tid): (comm, cpu_ticks, processor)} from /proc/<pid>/task/<tid>/stat.
 
@@ -361,9 +446,11 @@ class PerCoreContaminationMonitor:
         Returns (covered_cpus, bench_cpus_seen, disappeared_bench_cpus, per_cpu_rows) where each row is
         (cpu, raw_stat_ext_dt, ext_thread_dt, tot_dt, offenders).
         """
-        ext_thread_ticks: Dict[int, int] = {c: 0 for c in target_cpus}
+        stationary_ext_ticks: Dict[int, int] = {c: 0 for c in target_cpus}
+        migrated_ext_ticks: Dict[int, int] = {c: 0 for c in target_cpus}
         bench_thread_ticks: Dict[int, int] = {c: 0 for c in target_cpus}
-        offenders: Dict[int, List[str]] = {c: [] for c in target_cpus}
+        stationary_offenders: Dict[int, List[str]] = {c: [] for c in target_cpus}
+        migrated_offenders: Dict[int, List[str]] = {c: [] for c in target_cpus}
         bench_cpus_seen: Set[int] = set()
         disappeared_bench_cpus: Set[int] = set()
         if self_pid is None:
@@ -402,9 +489,16 @@ class PerCoreContaminationMonitor:
             if is_kernel_thread_pid(pid):
                 continue
             if cpu1 in target_cpus or prev_cpu in target_cpus:
-                hit_cpu = cpu1 if cpu1 in target_cpus else prev_cpu
-                ext_thread_ticks[hit_cpu] += dt
-                offenders[hit_cpu].append(f"{comm}({pid}):+{dt}t")
+                if cpu1 in target_cpus and prev_cpu == cpu1:
+                    stationary_ext_ticks[cpu1] += dt
+                    stationary_offenders[cpu1].append(f"{comm}({pid}):+{dt}t")
+                else:
+                    if cpu1 in target_cpus:
+                        migrated_ext_ticks[cpu1] += dt
+                        migrated_offenders[cpu1].append(f"{comm}({pid}):+{dt}t")
+                    if prev_cpu in target_cpus and prev_cpu != cpu1:
+                        migrated_ext_ticks[prev_cpu] += dt
+                        migrated_offenders[prev_cpu].append(f"{comm}({pid}):+{dt}t")
 
         rows: List[Tuple[int, int, int, int, List[str]]] = []
         covered: Set[int] = set()
@@ -415,7 +509,14 @@ class PerCoreContaminationMonitor:
             busy_dt = max(0, cpu_s1[cpu][0] - cpu_s0[cpu][0])
             tot_dt = max(1, cpu_s1[cpu][1] - cpu_s0[cpu][1])
             raw_stat_ext_dt = max(0, busy_dt - bench_thread_ticks[cpu])
-            rows.append((cpu, raw_stat_ext_dt, ext_thread_ticks[cpu], tot_dt, offenders[cpu]))
+            stat_dt = stationary_ext_ticks[cpu]
+            mig_room = max(0, raw_stat_ext_dt - stat_dt)
+            mig_charged = min(migrated_ext_ticks[cpu], mig_room)
+            ext_dt = stat_dt + mig_charged
+            off_list = list(stationary_offenders[cpu])
+            if mig_charged > 0:
+                off_list.extend(migrated_offenders[cpu])
+            rows.append((cpu, raw_stat_ext_dt, ext_dt, tot_dt, off_list))
         return covered, bench_cpus_seen, disappeared_bench_cpus, rows
 
     @staticmethod
@@ -2384,6 +2485,103 @@ def run_self_test(lock_path: str) -> int:
             mon_mt_fast.contaminated, mon_mt_fast.max_observed_ext_pct
         )
 
+        # 6e (Cycle-2 1T Isolated Core + SMT Sibling Monitoring): Verify cpulist parser,
+        # resolve_monitored_cpus defaults for 1T vs MT vs --monitor-all-cpus, offline sibling
+        # filtering, and contamination isolation from unrelated-CCD ticks while catching SMT sibling!
+        assert parse_linux_cpu_list("16,80") == {16, 80}
+        assert parse_linux_cpu_list("0-2,64-65\n") == {0, 1, 2, 64, 65}
+        for bad_cpulist in ["", "16,,80", "5-2", "abc", "-1", "0-4294967295", "70000"]:
+            bad_raised = False
+            try:
+                parse_linux_cpu_list(bad_cpulist)
+            except ValueError:
+                bad_raised = True
+            assert bad_raised, f"parse_linux_cpu_list failed to reject {bad_cpulist!r}"
+
+        all_128 = set(range(128))
+        assert resolve_monitored_cpus(
+            all_128, 16, threads=1, monitor_all_cpus=False, smt_resolver=lambda _: {16, 80}, online_cpus=all_128
+        ) == ({16, 80}, True)
+        assert resolve_monitored_cpus(
+            all_128, 16, threads=1, monitor_all_cpus=True, smt_resolver=lambda _: {16, 80}, online_cpus=all_128
+        ) == (all_128, None)
+        assert resolve_monitored_cpus(
+            set(range(16, 24)), 16, threads=8, monitor_all_cpus=False, smt_resolver=lambda _: {16, 80}, online_cpus=all_128
+        ) == (set(range(16, 24)), None)
+        assert resolve_monitored_cpus(
+            all_128, 16, threads=1, monitor_all_cpus=False, smt_resolver=lambda _: {16, 80}, online_cpus={16}
+        ) == ({16}, True)
+        # Missing, unreadable, or malformed sysfs topology fails CLOSED to full affinity_cpus!
+        assert discover_smt_siblings(16, sysfs_root=os.path.join(td, "nonexistent_sysfs")) is None
+        bad_sysfs = os.path.join(td, "bad_sysfs", "cpu16", "topology")
+        os.makedirs(bad_sysfs, exist_ok=True)
+        with open(os.path.join(bad_sysfs, "thread_siblings_list"), "w", encoding="utf-8") as f:
+            f.write("not-a-cpulist\n")
+        assert discover_smt_siblings(16, sysfs_root=os.path.join(td, "bad_sysfs")) is None
+        assert resolve_monitored_cpus(
+            all_128, 16, threads=1, monitor_all_cpus=False,
+            smt_resolver=lambda c: discover_smt_siblings(c, sysfs_root=os.path.join(td, "nonexistent_sysfs")),
+            online_cpus=all_128,
+        ) == (all_128, False)
+        assert resolve_monitored_cpus(
+            all_128, 16, threads=1, monitor_all_cpus=False,
+            smt_resolver=lambda c: discover_smt_siblings(c, sysfs_root=os.path.join(td, "bad_sysfs")),
+            online_cpus=all_128,
+        ) == (all_128, False)
+        assert resolve_monitored_cpus(
+            all_128, 16, threads=1, monitor_all_cpus=False,
+            smt_resolver=lambda _: {80},  # malformed: missing pin_cpu itself
+            online_cpus=all_128,
+        ) == (all_128, False)
+        # Unrelated CCD CPU 32 spiking 50% does NOT contaminate 1T monitor watching {16, 80},
+        # while SMT sibling CPU 80 spiking 20% DOES immediately contaminate!
+        pct_unrel, ev_unrel = PerCoreContaminationMonitor.evaluate_delta(
+            5000,
+            {16, 80},
+            {16: (100, 1000), 80: (100, 1000), 32: (100, 1000)},
+            {16: (180, 1100), 80: (100, 1100), 32: (150, 1100)},
+            {(5000, 5000): ("lynx_bench", 10, 16), (9999, 9999): ("bg", 10, 32)},
+            {(5000, 5000): ("lynx_bench", 90, 16), (9999, 9999): ("bg", 60, 32)},
+            5.0,
+            self_pid=7777,
+        )
+        assert pct_unrel == 0.0 and ev_unrel == [], (pct_unrel, ev_unrel)
+        # Off-core migration from idle SMT sibling (prev_cpu=80 -> cpu1=32, cpu80 busy_dt=0)
+        # MUST NOT cause a false abort, while genuine pre-migration work on cpu80 IS caught!
+        pct_mig_idle, ev_mig_idle = PerCoreContaminationMonitor.evaluate_delta(
+            5000,
+            {16, 80},
+            {16: (100, 1000), 80: (100, 1000), 32: (100, 1000)},
+            {16: (180, 1100), 80: (100, 1100), 32: (150, 1100)},
+            {(5000, 5000): ("lynx_bench", 10, 16), (9999, 9999): ("bg_migrated", 10, 80)},
+            {(5000, 5000): ("lynx_bench", 90, 16), (9999, 9999): ("bg_migrated", 60, 32)},
+            5.0,
+            self_pid=7777,
+        )
+        assert pct_mig_idle == 0.0 and ev_mig_idle == [], (pct_mig_idle, ev_mig_idle)
+        pct_mig_real, ev_mig_real = PerCoreContaminationMonitor.evaluate_delta(
+            5000,
+            {16, 80},
+            {16: (100, 1000), 80: (100, 1000), 32: (100, 1000)},
+            {16: (180, 1100), 80: (120, 1100), 32: (130, 1100)},
+            {(5000, 5000): ("lynx_bench", 10, 16), (9999, 9999): ("bg_migrated", 10, 80)},
+            {(5000, 5000): ("lynx_bench", 90, 16), (9999, 9999): ("bg_migrated", 60, 32)},
+            5.0,
+            self_pid=7777,
+        )
+        assert pct_mig_real == 20.0 and len(ev_mig_real) == 1 and ev_mig_real[0]["cpu"] == 80, (pct_mig_real, ev_mig_real)
+        pct_smt, ev_smt = PerCoreContaminationMonitor.evaluate_delta(
+            5000,
+            {16, 80},
+            {16: (100, 1000), 80: (100, 1000)},
+            {16: (180, 1100), 80: (120, 1100)},
+            {(5000, 5000): ("lynx_bench", 10, 16), (9999, 9999): ("smt_noisy", 10, 80)},
+            {(5000, 5000): ("lynx_bench", 90, 16), (9999, 9999): ("smt_noisy", 30, 80)},
+            5.0,
+            self_pid=7777,
+        )
+        assert pct_smt == 20.0 and len(ev_smt) == 1 and ev_smt[0]["cpu"] == 80, (pct_smt, ev_smt)
+
         # CLI upper bounds: threads > 256 and uint64 overflow in shard_sizes rejected!
         for bad_r3 in [{"threads": 257}, {"shard_sizes": str(1 << 64)}]:
             raised = False
@@ -2424,6 +2622,11 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=0, help="Override timed repetition count for bench_adapter_lynx")
     ap.add_argument("--max-ring-mib", type=int, default=0, help="Optional cold-DRAM ring memory cap in MiB for bench_adapter_lynx (0=default)")
     ap.add_argument("--max-op-ms", type=int, default=-1, help="Optional per-op adaptive timing cap in ms for bench_adapter_lynx (-1=default)")
+    ap.add_argument(
+        "--monitor-all-cpus",
+        action="store_true",
+        help="Monitor every CPU in process affinity mask even for 1T runs (default for 1T monitors {pin_cpu, smt_sibling} after global quiet-host preflight)",
+    )
     ap.add_argument("--smoke-test", action="store_true", help="Mode-A untimed correctness/schema smoke run")
     ap.add_argument("--self-test", action="store_true", help="Run built-in unit self-tests and exit")
     args = ap.parse_args()
@@ -2457,6 +2660,14 @@ def main() -> int:
 
     target_cpus: Set[int] = set(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else {0}
     pin_cpu = min(target_cpus)
+    online_cpus = set(sample_proc_per_cpu_ticks().keys())
+    monitored_cpus, smt_topology_discovered = resolve_monitored_cpus(
+        target_cpus,
+        pin_cpu,
+        args.threads,
+        monitor_all_cpus=args.monitor_all_cpus,
+        online_cpus=online_cpus if online_cpus else None,
+    )
 
     bin_search_dirs = [
         args.build_dir,
@@ -2499,7 +2710,7 @@ def main() -> int:
             cmd.append("--smoke")
         h_expected_cpus = {pin_cpu} if args.threads == 1 else set(target_cpus)
         exec_reports.append(
-            run_monitored_command(cmd, target_cpus, args.max_ext_cpu_pct, args.smoke_test, expected_bench_cpus=h_expected_cpus)
+            run_monitored_command(cmd, monitored_cpus, args.max_ext_cpu_pct, args.smoke_test, expected_bench_cpus=h_expected_cpus)
         )
         ax1_parts.append(os.path.join(h_dir, "axis1_io_extents_obs.csv"))
         ax2_parts.append(os.path.join(h_dir, "axis2_rebuild_walltime_obs.csv"))
@@ -2549,7 +2760,7 @@ def main() -> int:
             if args.smoke_test:
                 acmd.append("--smoke")
             exec_reports.append(
-                run_monitored_command(acmd, target_cpus, args.max_ext_cpu_pct, args.smoke_test, expected_bench_cpus=a_expected_cpus)
+                run_monitored_command(acmd, monitored_cpus, args.max_ext_cpu_pct, args.smoke_test, expected_bench_cpus=a_expected_cpus)
             )
             ax1_parts.append(p1)
             ax2_parts.append(p2)
@@ -2623,6 +2834,10 @@ def main() -> int:
             "platform": platform.platform(),
             "machine": platform.machine(),
             "cpu_affinity_cpuset": sorted(target_cpus),
+            "pin_cpu": pin_cpu,
+            "monitored_cpus": sorted(monitored_cpus),
+            "monitor_all_cpus": bool(args.monitor_all_cpus),
+            "smt_topology_discovered": smt_topology_discovered,
         },
         "preflight": preflight,
         "alloc_wrap_enabled": any_alloc_wrap,

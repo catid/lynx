@@ -15,6 +15,17 @@ option(LYNX_BUILD_SHARED "Build liblynx shared library with strict 47-symbol exp
 option(LYNX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(LYNX_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LYNX_INSTALL "Enable CMake install targets" ON)
+set(LYNX_PGO_MODE "OFF" CACHE STRING
+    "Deterministic Multi-ISA -fno-lto PGO mode: OFF, GENERATE (or GEN), or USE")
+set_property(CACHE LYNX_PGO_MODE PROPERTY STRINGS OFF GENERATE GEN USE)
+set(LYNX_PGO_DIR "${CMAKE_BINARY_DIR}/pgo_data" CACHE PATH
+    "Directory for GCC .gcda or Clang .profraw/merged.profdata PGO profiles")
+set(LYNX_PGO_PROFILE "" CACHE FILEPATH
+    "Optional explicit Clang .profdata file for LYNX_PGO_MODE=USE (defaults to ${LYNX_PGO_DIR}/merged.profdata)")
+option(LYNX_PGO_EXCLUDE_ZMM_LEAVES
+    "Exclude AVX-512 / AVX-512+GFNI ZMM leaf TUs from PGO instrumentation/use (prevents PGO ZMM stack spills)" ON)
+option(LYNX_BUILD_PGO_TRAIN
+    "Build the deterministic multi-ISA PGO trainer (tools/pgo_train_lynx.cpp)" OFF)
 
 if(NOT BUILD_TESTING)
     set(LYNX_BUILD_TESTS OFF)
@@ -515,6 +526,10 @@ function(lynx_add_sources)
         if(TARGET lynx_shared)
             target_sources(lynx_shared PRIVATE "${_src}")
         endif()
+        set_property(GLOBAL APPEND PROPERTY _LYNX_PGO_ALL_SOURCES "${_src}")
+        if(ARG_ISA STREQUAL "AVX512" OR ARG_ISA STREQUAL "AVX512_GFNI")
+            set_property(GLOBAL APPEND PROPERTY _LYNX_PGO_AVX512_SOURCES "${_src}")
+        endif()
         set_source_files_properties("${_src}" PROPERTIES
             SKIP_UNITY_BUILD_INCLUSION ON
         )
@@ -719,6 +734,259 @@ if(LYNX_BUILD_TESTS)
         target_link_options(test_a3_integrity PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
     add_test(NAME test_a3_integrity COMMAND test_a3_integrity)
+endif()
+
+# ----------------------------------------------------------------------------
+# Deterministic Multi-ISA -fno-lto PGO Configuration & PGO Trainer Target
+#   - Zero added compiler/linker flags when LYNX_PGO_MODE=OFF (default).
+#   - Strict -fno-lto per-TU ISA isolation; GCC (.gcda + -dumpbase) vs
+#     Clang (.profraw / merged.profdata, zero GCC-only flags on Clang).
+#   - LYNX_PGO_EXCLUDE_ZMM_LEAVES=ON (default) excludes AVX-512 ZMM leaves.
+# ----------------------------------------------------------------------------
+function(_lynx_disable_ipo_all_configs _tgt)
+    set_target_properties("${_tgt}" PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION OFF
+        INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+        INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF
+        INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL OFF
+    )
+    if(CMAKE_BUILD_TYPE)
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _cfg_uc)
+        set_target_properties("${_tgt}" PROPERTIES
+            "INTERPROCEDURAL_OPTIMIZATION_${_cfg_uc}" OFF
+        )
+    endif()
+endfunction()
+
+string(TOUPPER "${LYNX_PGO_MODE}" _lynx_pgo_mode)
+if(_lynx_pgo_mode STREQUAL "GEN")
+    set(_lynx_pgo_mode "GENERATE")
+endif()
+if(NOT _lynx_pgo_mode MATCHES "^(OFF|GENERATE|USE)$")
+    message(FATAL_ERROR
+        "Invalid LYNX_PGO_MODE='${LYNX_PGO_MODE}'; expected OFF, GENERATE (or GEN), or USE")
+endif()
+
+if(LYNX_BUILD_PGO_TRAIN OR _lynx_pgo_mode STREQUAL "GENERATE")
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo_train_lynx.cpp")
+        message(FATAL_ERROR
+            "pgo_train_lynx requested (LYNX_BUILD_PGO_TRAIN=${LYNX_BUILD_PGO_TRAIN}, LYNX_PGO_MODE=${_lynx_pgo_mode}) "
+            "but '${CMAKE_CURRENT_SOURCE_DIR}/tools/pgo_train_lynx.cpp' is missing")
+    endif()
+    add_executable(pgo_train_lynx tools/pgo_train_lynx.cpp)
+    set_target_properties(pgo_train_lynx PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INTERPROCEDURAL_OPTIMIZATION OFF
+        UNITY_BUILD OFF
+    )
+    target_include_directories(pgo_train_lynx PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(pgo_train_lynx PRIVATE lynx::lynx)
+    target_compile_options(pgo_train_lynx PRIVATE
+        ${LYNX_COMMON_CXX_FLAGS}
+        ${LYNX_BASELINE_FLAGS}
+        ${LYNX_SANITIZER_FLAGS}
+    )
+    if(NOT MSVC)
+        target_compile_options(pgo_train_lynx PRIVATE -Wold-style-cast -Wundef)
+    endif()
+    if(LYNX_SANITIZER_FLAGS)
+        target_link_options(pgo_train_lynx PRIVATE ${LYNX_SANITIZER_FLAGS})
+    endif()
+endif()
+
+if(NOT _lynx_pgo_mode STREQUAL "OFF")
+    get_property(_lynx_is_multiconfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_lynx_is_multiconfig)
+        message(FATAL_ERROR
+            "LYNX_PGO_MODE=${_lynx_pgo_mode} requires a single-config generator (e.g. Ninja or Unix Makefiles); "
+            "multi-config generators share one LYNX_PGO_DIR across configs and collide profile data")
+    endif()
+
+    set(_lynx_pgo_is_gcc FALSE)
+    set(_lynx_pgo_is_clang FALSE)
+    if(MSVC)
+        message(FATAL_ERROR
+            "LYNX_PGO_MODE=${_lynx_pgo_mode} is supported only with GCC or Clang (not MSVC/clang-cl)")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(_lynx_pgo_is_gcc TRUE)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+        set(_lynx_pgo_is_clang TRUE)
+    else()
+        message(FATAL_ERROR
+            "LYNX_PGO_MODE=${_lynx_pgo_mode} requires GCC or Clang (got CMAKE_CXX_COMPILER_ID='${CMAKE_CXX_COMPILER_ID}')")
+    endif()
+
+    set(_lynx_pgo_dir "")
+    if(NOT "${LYNX_PGO_DIR}" STREQUAL "")
+        set(_lynx_pgo_dir "${LYNX_PGO_DIR}")
+        cmake_path(ABSOLUTE_PATH _lynx_pgo_dir BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+    endif()
+    set(_lynx_pgo_profile "")
+
+    if(_lynx_pgo_mode STREQUAL "GENERATE")
+        if("${_lynx_pgo_dir}" STREQUAL "")
+            message(FATAL_ERROR
+                "LYNX_PGO_MODE=GENERATE requires -DLYNX_PGO_DIR=<path>")
+        endif()
+        file(MAKE_DIRECTORY "${_lynx_pgo_dir}")
+    elseif(_lynx_pgo_mode STREQUAL "USE")
+        if(_lynx_pgo_is_gcc)
+            if("${_lynx_pgo_dir}" STREQUAL "" OR NOT IS_DIRECTORY "${_lynx_pgo_dir}")
+                message(FATAL_ERROR
+                    "LYNX_PGO_MODE=USE (GCC) requires an existing -DLYNX_PGO_DIR=<dir> containing .gcda files (got '${_lynx_pgo_dir}')")
+            endif()
+            file(GLOB_RECURSE _lynx_pgo_gcda_files CONFIGURE_DEPENDS "${_lynx_pgo_dir}/*.gcda")
+            if(NOT _lynx_pgo_gcda_files)
+                message(FATAL_ERROR
+                    "LYNX_PGO_MODE=USE (GCC): no .gcda profile files found in '${_lynx_pgo_dir}'. "
+                    "Run pgo_train_lynx from a LYNX_PGO_MODE=GENERATE build first.")
+            endif()
+        elseif(_lynx_pgo_is_clang)
+            if(NOT "${LYNX_PGO_PROFILE}" STREQUAL "")
+                set(_lynx_pgo_profile "${LYNX_PGO_PROFILE}")
+                cmake_path(ABSOLUTE_PATH _lynx_pgo_profile BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+            elseif(NOT "${_lynx_pgo_dir}" STREQUAL "")
+                set(_lynx_pgo_profile "${_lynx_pgo_dir}/merged.profdata")
+            else()
+                message(FATAL_ERROR
+                    "LYNX_PGO_MODE=USE (Clang) requires -DLYNX_PGO_DIR=<dir> (with merged.profdata) or -DLYNX_PGO_PROFILE=<file.profdata>")
+            endif()
+            if(NOT EXISTS "${_lynx_pgo_profile}" OR IS_DIRECTORY "${_lynx_pgo_profile}")
+                message(FATAL_ERROR
+                    "LYNX_PGO_MODE=USE (Clang): profile file not found: '${_lynx_pgo_profile}'. "
+                    "Merge raw profiles first with: llvm-profdata-20 merge -output=\"${_lynx_pgo_profile}\" \"${_lynx_pgo_dir}\"/*.profraw")
+            endif()
+        endif()
+    endif()
+
+    get_property(_lynx_pgo_sources GLOBAL PROPERTY _LYNX_PGO_ALL_SOURCES)
+    if(_lynx_pgo_sources)
+        list(REMOVE_DUPLICATES _lynx_pgo_sources)
+    endif()
+    if(LYNX_PGO_EXCLUDE_ZMM_LEAVES)
+        get_property(_lynx_pgo_avx512_sources GLOBAL PROPERTY _LYNX_PGO_AVX512_SOURCES)
+        if(_lynx_pgo_avx512_sources)
+            list(REMOVE_ITEM _lynx_pgo_sources ${_lynx_pgo_avx512_sources})
+        endif()
+    endif()
+
+    set(_lynx_pgo_src_flags "")
+    set(_lynx_pgo_runtime_link_flags "")
+    set(_lynx_pgo_link_private_flags "")
+    if(_lynx_pgo_is_gcc)
+        if(_lynx_pgo_mode STREQUAL "GENERATE")
+            set(_lynx_pgo_src_flags
+                "-fprofile-generate=${_lynx_pgo_dir}"
+                "-fprofile-update=atomic"
+                "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+            )
+            set(_lynx_pgo_runtime_link_flags "-fprofile-generate=${_lynx_pgo_dir}")
+            set(_lynx_pgo_link_private_flags "-fno-lto" "${_lynx_pgo_runtime_link_flags}")
+        else()
+            set(_lynx_pgo_src_flags
+                "-fprofile-use=${_lynx_pgo_dir}"
+                "-fprofile-correction"
+                "-fprofile-prefix-path=${CMAKE_BINARY_DIR}"
+                "-Werror=missing-profile"
+                "-Werror=coverage-mismatch"
+                "-Wno-stringop-overflow"
+            )
+            set(_lynx_pgo_link_private_flags "-fno-lto")
+        endif()
+    elseif(_lynx_pgo_is_clang)
+        if(_lynx_pgo_mode STREQUAL "GENERATE")
+            set(_lynx_pgo_src_flags
+                "-fprofile-instr-generate=${_lynx_pgo_dir}/%p_%m.profraw"
+                "-fprofile-update=atomic"
+            )
+            set(_lynx_pgo_runtime_link_flags "-fprofile-instr-generate")
+            set(_lynx_pgo_link_private_flags "-fno-lto" "${_lynx_pgo_runtime_link_flags}")
+        else()
+            set(_lynx_pgo_src_flags
+                "-fprofile-instr-use=${_lynx_pgo_profile}"
+                "-Werror=profile-instr-out-of-date"
+            )
+            set(_lynx_pgo_link_private_flags "-fno-lto")
+        endif()
+    endif()
+
+    # Scope source PGO flags strictly to lynx and lynx_shared.
+    set(_lynx_pgo_tgt_cond
+        "$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,lynx>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,lynx_shared>>"
+    )
+    set(_lynx_pgo_genex_flags "")
+    foreach(_pgo_f IN LISTS _lynx_pgo_src_flags)
+        list(APPEND _lynx_pgo_genex_flags
+            "$<${_lynx_pgo_tgt_cond}:${_pgo_f}>"
+        )
+    endforeach()
+
+    if(_lynx_pgo_is_gcc)
+        foreach(_pgo_src IN LISTS _lynx_pgo_sources)
+            set_property(SOURCE "${_pgo_src}" APPEND PROPERTY COMPILE_OPTIONS
+                ${_lynx_pgo_genex_flags}
+                "$<${_lynx_pgo_tgt_cond}:-dumpbase>"
+                "$<${_lynx_pgo_tgt_cond}:${_pgo_src}>"
+            )
+            if(_lynx_pgo_mode STREQUAL "USE")
+                string(REPLACE "/" "#" _lynx_gcda_rel "${_pgo_src}")
+                set(_lynx_gcda_file "${_lynx_pgo_dir}/${_lynx_gcda_rel}.gcda")
+                if(NOT EXISTS "${_lynx_gcda_file}" OR IS_DIRECTORY "${_lynx_gcda_file}")
+                    message(FATAL_ERROR
+                        "LYNX_PGO_MODE=USE (GCC): missing required profile '${_lynx_gcda_file}' for '${_pgo_src}'. "
+                        "Run pgo_train_lynx from a LYNX_PGO_MODE=GENERATE build first.")
+                endif()
+                set_property(SOURCE "${_pgo_src}" APPEND PROPERTY
+                    OBJECT_DEPENDS "${_lynx_gcda_file}"
+                )
+            endif()
+        endforeach()
+    else()
+        set_property(SOURCE ${_lynx_pgo_sources} APPEND PROPERTY
+            COMPILE_OPTIONS ${_lynx_pgo_genex_flags}
+        )
+        if(_lynx_pgo_mode STREQUAL "USE")
+            set_property(SOURCE ${_lynx_pgo_sources} APPEND PROPERTY
+                OBJECT_DEPENDS "${_lynx_pgo_profile}"
+            )
+        endif()
+    endif()
+
+    _lynx_disable_ipo_all_configs(lynx)
+    target_compile_options(lynx PRIVATE -fno-lto)
+    if(_lynx_pgo_mode STREQUAL "GENERATE")
+        target_link_options(lynx INTERFACE
+            "$<BUILD_INTERFACE:${_lynx_pgo_runtime_link_flags}>"
+        )
+    endif()
+    if(TARGET lynx_shared)
+        _lynx_disable_ipo_all_configs(lynx_shared)
+        target_compile_options(lynx_shared PRIVATE -fno-lto)
+        target_link_options(lynx_shared PRIVATE ${_lynx_pgo_link_private_flags})
+    endif()
+    foreach(_pgo_tgt IN ITEMS pgo_train_lynx lynx_bench_harness bench_adapter_lynx)
+        if(TARGET "${_pgo_tgt}")
+            _lynx_disable_ipo_all_configs("${_pgo_tgt}")
+            target_compile_options("${_pgo_tgt}" PRIVATE -fno-lto)
+            target_link_options("${_pgo_tgt}" PRIVATE -fno-lto)
+        endif()
+    endforeach()
+
+    if(_lynx_pgo_is_gcc)
+        message(STATUS "Lynx PGO: mode=${_lynx_pgo_mode} compiler=GNU dir=${_lynx_pgo_dir} exclude_zmm=${LYNX_PGO_EXCLUDE_ZMM_LEAVES}")
+    else()
+        if(_lynx_pgo_mode STREQUAL "GENERATE")
+            message(STATUS "Lynx PGO: mode=GENERATE compiler=Clang dir=${_lynx_pgo_dir} exclude_zmm=${LYNX_PGO_EXCLUDE_ZMM_LEAVES}")
+        else()
+            message(STATUS "Lynx PGO: mode=USE compiler=Clang profile=${_lynx_pgo_profile} exclude_zmm=${LYNX_PGO_EXCLUDE_ZMM_LEAVES}")
+        endif()
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------

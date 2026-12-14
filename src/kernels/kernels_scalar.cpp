@@ -1,7 +1,8 @@
 /*
  * kernels_scalar.cpp — Strictly Non-Vectorized Portable Scalar Kernel Leaf.
  * Compiled with -fno-tree-vectorize / -fno-vectorize (-mno-mmx -mno-sse -mno-sse2
- * on x86-64; -mgeneral-regs-only on ARM64) so it emits 0 SIMD instructions.
+ * on x86-64; -mgeneral-regs-only on ARM64) so it emits 0 SIMD instructions,
+ * 0 COMDATs, 0 weak funcs, 0 .init_array, and 0 heap allocations.
  */
 
 #define LYNX_ENFORCE_BASELINE_TU 1
@@ -13,12 +14,57 @@ namespace lynx_internal {
 
 namespace {
 
-inline uint8_t scalar_gf8_mul_byte(uint8_t c, uint8_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+#define LYNX_SCALAR_FORCEINLINE __attribute__((always_inline)) inline
+#else
+#define LYNX_SCALAR_FORCEINLINE inline
+#endif
+
+LYNX_SCALAR_FORCEINLINE uint64_t scalar_load_u64(const uint8_t* p) noexcept {
+    uint64_t v = 0u;
+    std::memcpy(&v, p, 8u);
+    return v;
+}
+
+LYNX_SCALAR_FORCEINLINE void scalar_store_u64(uint8_t* p, uint64_t v) noexcept {
+    std::memcpy(p, &v, 8u);
+}
+
+LYNX_SCALAR_FORCEINLINE uint8_t scalar_gf8_mul_byte(uint8_t c, uint8_t x) noexcept {
     return static_cast<uint8_t>(
         kGf8Tables.lo[c][x & 0x0Fu] ^ kGf8Tables.hi[c][x >> 4u]);
 }
 
-inline void scalar_gf16_mul_pair(
+/* Build full 256-byte GF(2^8) multiplication table on the stack in 32 word ops
+ * (endian-independent because every byte of `hv` carries the same `hi[h]`). */
+LYNX_SCALAR_FORCEINLINE void scalar_build_gf8_lut256(uint8_t c, uint8_t tbl[256]) noexcept {
+    const uint64_t lo0 = scalar_load_u64(&kGf8Tables.lo[c][0]);
+    const uint64_t lo1 = scalar_load_u64(&kGf8Tables.lo[c][8]);
+    const uint8_t* const hi = kGf8Tables.hi[c];
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t h = 0u; h < 16u; ++h) {
+        const uint64_t hv = static_cast<uint64_t>(hi[h]) * UINT64_C(0x0101010101010101);
+        scalar_store_u64(tbl + h * 16u, lo0 ^ hv);
+        scalar_store_u64(tbl + h * 16u + 8u, lo1 ^ hv);
+    }
+}
+
+/* Apply a 256-byte per-byte LUT across all 8 bytes of a 64-bit word (endian-independent). */
+LYNX_SCALAR_FORCEINLINE uint64_t scalar_gf8_apply_u64(uint64_t w, const uint8_t tbl[256]) noexcept {
+    const uint64_t b0 = static_cast<uint64_t>(tbl[w & 0xFFu]);
+    const uint64_t b1 = static_cast<uint64_t>(tbl[(w >> 8u) & 0xFFu]) << 8u;
+    const uint64_t b2 = static_cast<uint64_t>(tbl[(w >> 16u) & 0xFFu]) << 16u;
+    const uint64_t b3 = static_cast<uint64_t>(tbl[(w >> 24u) & 0xFFu]) << 24u;
+    const uint64_t b4 = static_cast<uint64_t>(tbl[(w >> 32u) & 0xFFu]) << 32u;
+    const uint64_t b5 = static_cast<uint64_t>(tbl[(w >> 40u) & 0xFFu]) << 40u;
+    const uint64_t b6 = static_cast<uint64_t>(tbl[(w >> 48u) & 0xFFu]) << 48u;
+    const uint64_t b7 = static_cast<uint64_t>(tbl[w >> 56u]) << 56u;
+    return (b0 | b1) | (b2 | b3) | (b4 | b5) | (b6 | b7);
+}
+
+LYNX_SCALAR_FORCEINLINE void scalar_gf16_mul_pair(
     uint8_t k0,
     uint8_t k1b,
     uint8_t k01,
@@ -33,7 +79,7 @@ inline void scalar_gf16_mul_pair(
     y1 = static_cast<uint8_t>(t2 ^ t0);
 }
 
-inline uint16_t scalar_gf16_mul_u16(uint16_t a, uint16_t b) noexcept {
+LYNX_SCALAR_FORCEINLINE uint16_t scalar_gf16_mul_u16(uint16_t a, uint16_t b) noexcept {
     const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
     const uint8_t a1 = static_cast<uint8_t>((a >> 8u) & 0xFFu);
     const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
@@ -46,7 +92,7 @@ inline uint16_t scalar_gf16_mul_u16(uint16_t a, uint16_t b) noexcept {
     return static_cast<uint16_t>(static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8u));
 }
 
-inline uint16_t scalar_gf16_x2000(uint16_t a) noexcept {
+LYNX_SCALAR_FORCEINLINE uint16_t scalar_gf16_x2000(uint16_t a) noexcept {
     const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
     const uint8_t a1 = static_cast<uint8_t>((a >> 8u) & 0xFFu);
     const uint8_t lo = kGf8Tables.x20[kGf8Tables.x20[a1]];
@@ -54,7 +100,7 @@ inline uint16_t scalar_gf16_x2000(uint16_t a) noexcept {
     return static_cast<uint16_t>(static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8u));
 }
 
-inline void scalar_gf32_mul_u16pair(
+LYNX_SCALAR_FORCEINLINE void scalar_gf32_mul_u16pair(
     uint16_t  k0,
     uint16_t  k1x,
     uint16_t  k01,
@@ -79,7 +125,390 @@ inline void scalar_store_u16_le(uint8_t* p, uint16_t v) noexcept {
     p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
 }
 
-constexpr std::size_t kScalarStripBytes = 4096u;
+constexpr std::size_t kScalarXorStripBytes = 8192u;
+constexpr std::size_t kScalarStripBytes    = 8192u;
+constexpr std::size_t kScalarLutThreshold  = 64u;
+
+/* Fused compile-time N-way 64-bit word XOR (2x unrolled, zero dst RMWs when !Acc). */
+template <std::size_t N, bool Acc>
+LYNX_NOINLINE void scalar_xor_nway_impl(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    std::size_t           src_off,
+    std::size_t           len) noexcept {
+    const uint8_t* const s0 = srcs[0] + src_off;
+    const uint8_t* const s1 = (N > 1u) ? (srcs[1] + src_off) : s0;
+    const uint8_t* const s2 = (N > 2u) ? (srcs[2] + src_off) : s0;
+    const uint8_t* const s3 = (N > 3u) ? (srcs[3] + src_off) : s0;
+    const uint8_t* const s4 = (N > 4u) ? (srcs[4] + src_off) : s0;
+    const uint8_t* const s5 = (N > 5u) ? (srcs[5] + src_off) : s0;
+    const uint8_t* const s6 = (N > 6u) ? (srcs[6] + src_off) : s0;
+    const uint8_t* const s7 = (N > 7u) ? (srcs[7] + src_off) : s0;
+
+    std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i + 16u <= len; i += 16u) {
+        uint64_t a0 = scalar_load_u64(s0 + i);
+        uint64_t a1 = scalar_load_u64(s0 + i + 8u);
+        if constexpr (N > 1u) {
+            a0 ^= scalar_load_u64(s1 + i);
+            a1 ^= scalar_load_u64(s1 + i + 8u);
+        }
+        if constexpr (N > 2u) {
+            uint64_t b0 = scalar_load_u64(s2 + i);
+            uint64_t b1 = scalar_load_u64(s2 + i + 8u);
+            if constexpr (N > 3u) {
+                b0 ^= scalar_load_u64(s3 + i);
+                b1 ^= scalar_load_u64(s3 + i + 8u);
+            }
+            a0 ^= b0;
+            a1 ^= b1;
+        }
+        if constexpr (N > 4u) {
+            uint64_t c0 = scalar_load_u64(s4 + i);
+            uint64_t c1 = scalar_load_u64(s4 + i + 8u);
+            if constexpr (N > 5u) {
+                c0 ^= scalar_load_u64(s5 + i);
+                c1 ^= scalar_load_u64(s5 + i + 8u);
+            }
+            a0 ^= c0;
+            a1 ^= c1;
+        }
+        if constexpr (N > 6u) {
+            uint64_t d0 = scalar_load_u64(s6 + i);
+            uint64_t d1 = scalar_load_u64(s6 + i + 8u);
+            if constexpr (N > 7u) {
+                d0 ^= scalar_load_u64(s7 + i);
+                d1 ^= scalar_load_u64(s7 + i + 8u);
+            }
+            a0 ^= d0;
+            a1 ^= d1;
+        }
+        if constexpr (Acc) {
+            a0 ^= scalar_load_u64(dst + i);
+            a1 ^= scalar_load_u64(dst + i + 8u);
+        }
+        scalar_store_u64(dst + i, a0);
+        scalar_store_u64(dst + i + 8u, a1);
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t v = scalar_load_u64(s0 + i);
+        if constexpr (N > 1u) v ^= scalar_load_u64(s1 + i);
+        if constexpr (N > 2u) v ^= scalar_load_u64(s2 + i);
+        if constexpr (N > 3u) v ^= scalar_load_u64(s3 + i);
+        if constexpr (N > 4u) v ^= scalar_load_u64(s4 + i);
+        if constexpr (N > 5u) v ^= scalar_load_u64(s5 + i);
+        if constexpr (N > 6u) v ^= scalar_load_u64(s6 + i);
+        if constexpr (N > 7u) v ^= scalar_load_u64(s7 + i);
+        if constexpr (Acc)    v ^= scalar_load_u64(dst + i);
+        scalar_store_u64(dst + i, v);
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i < len; ++i) {
+        uint8_t v = s0[i];
+        if constexpr (N > 1u) v = static_cast<uint8_t>(v ^ s1[i]);
+        if constexpr (N > 2u) v = static_cast<uint8_t>(v ^ s2[i]);
+        if constexpr (N > 3u) v = static_cast<uint8_t>(v ^ s3[i]);
+        if constexpr (N > 4u) v = static_cast<uint8_t>(v ^ s4[i]);
+        if constexpr (N > 5u) v = static_cast<uint8_t>(v ^ s5[i]);
+        if constexpr (N > 6u) v = static_cast<uint8_t>(v ^ s6[i]);
+        if constexpr (N > 7u) v = static_cast<uint8_t>(v ^ s7[i]);
+        if constexpr (Acc)    v = static_cast<uint8_t>(v ^ dst[i]);
+        dst[i] = v;
+    }
+}
+
+inline void scalar_xor_chunk(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    std::size_t           src_off,
+    std::size_t           cnt,
+    std::size_t           len,
+    bool                  acc) noexcept {
+    switch (cnt) {
+        case 2u:
+            if (acc) scalar_xor_nway_impl<2u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<2u, false>(dst, srcs, src_off, len);
+            return;
+        case 3u:
+            if (acc) scalar_xor_nway_impl<3u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<3u, false>(dst, srcs, src_off, len);
+            return;
+        case 4u:
+            if (acc) scalar_xor_nway_impl<4u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<4u, false>(dst, srcs, src_off, len);
+            return;
+        case 5u:
+            if (acc) scalar_xor_nway_impl<5u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<5u, false>(dst, srcs, src_off, len);
+            return;
+        case 6u:
+            if (acc) scalar_xor_nway_impl<6u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<6u, false>(dst, srcs, src_off, len);
+            return;
+        case 7u:
+            if (acc) scalar_xor_nway_impl<7u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<7u, false>(dst, srcs, src_off, len);
+            return;
+        case 8u:
+            if (acc) scalar_xor_nway_impl<8u, true>(dst, srcs, src_off, len);
+            else     scalar_xor_nway_impl<8u, false>(dst, srcs, src_off, len);
+            return;
+        default:
+            if (cnt == 1u) {
+                if (acc) scalar_xor_nway_impl<1u, true>(dst, srcs, src_off, len);
+                else if (dst != srcs[0] + src_off) std::memmove(dst, srcs[0] + src_off, len);
+            }
+            return;
+    }
+}
+
+/* Fused 256-byte LUT GF(2^8) multi-source chunk (1..4 sources, 8 B/iter). */
+template <std::size_t CNT, bool Acc>
+LYNX_NOINLINE void scalar_gf8_lincomb_lut_impl(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint8_t         cf[4],
+    std::size_t           len) noexcept {
+    uint8_t t0[256];
+    uint8_t t1[256];
+    uint8_t t2[256];
+    uint8_t t3[256];
+    scalar_build_gf8_lut256(cf[0], t0);
+    if constexpr (CNT > 1u) scalar_build_gf8_lut256(cf[1], t1);
+    if constexpr (CNT > 2u) scalar_build_gf8_lut256(cf[2], t2);
+    if constexpr (CNT > 3u) scalar_build_gf8_lut256(cf[3], t3);
+
+    const uint8_t* const s0 = srcs[0];
+    const uint8_t* const s1 = (CNT > 1u) ? srcs[1] : s0;
+    const uint8_t* const s2 = (CNT > 2u) ? srcs[2] : s0;
+    const uint8_t* const s3 = (CNT > 3u) ? srcs[3] : s0;
+
+    std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t acc_w = scalar_gf8_apply_u64(scalar_load_u64(s0 + i), t0);
+        if constexpr (CNT > 1u) acc_w ^= scalar_gf8_apply_u64(scalar_load_u64(s1 + i), t1);
+        if constexpr (CNT > 2u) acc_w ^= scalar_gf8_apply_u64(scalar_load_u64(s2 + i), t2);
+        if constexpr (CNT > 3u) acc_w ^= scalar_gf8_apply_u64(scalar_load_u64(s3 + i), t3);
+        if constexpr (Acc)      acc_w ^= scalar_load_u64(dst + i);
+        scalar_store_u64(dst + i, acc_w);
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i < len; ++i) {
+        uint8_t v = t0[s0[i]];
+        if constexpr (CNT > 1u) v = static_cast<uint8_t>(v ^ t1[s1[i]]);
+        if constexpr (CNT > 2u) v = static_cast<uint8_t>(v ^ t2[s2[i]]);
+        if constexpr (CNT > 3u) v = static_cast<uint8_t>(v ^ t3[s3[i]]);
+        if constexpr (Acc)      v = static_cast<uint8_t>(v ^ dst[i]);
+        dst[i] = v;
+    }
+}
+
+/* Fused RB-row x 1-col GF(2^8) tile reading src ONCE across RB in {2, 3, 4} rows. */
+template <std::size_t RB, bool Acc>
+LYNX_NOINLINE void scalar_gf8_tile_rx1_impl(
+    uint8_t* const outs[4],
+    const uint8_t* src,
+    const uint8_t  cm[4],
+    std::size_t    len) noexcept {
+    uint8_t t0[256];
+    uint8_t t1[256];
+    uint8_t t2[256];
+    uint8_t t3[256];
+    scalar_build_gf8_lut256(cm[0], t0);
+    if constexpr (RB > 1u) scalar_build_gf8_lut256(cm[1], t1);
+    if constexpr (RB > 2u) scalar_build_gf8_lut256(cm[2], t2);
+    if constexpr (RB > 3u) scalar_build_gf8_lut256(cm[3], t3);
+
+    uint8_t* const o0 = outs[0];
+    uint8_t* const o1 = (RB > 1u) ? outs[1] : o0;
+    uint8_t* const o2 = (RB > 2u) ? outs[2] : o0;
+    uint8_t* const o3 = (RB > 3u) ? outs[3] : o0;
+
+    std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i + 8u <= len; i += 8u) {
+        const uint64_t x = scalar_load_u64(src + i);
+        uint64_t w0 = scalar_gf8_apply_u64(x, t0);
+        if constexpr (Acc) w0 ^= scalar_load_u64(o0 + i);
+        scalar_store_u64(o0 + i, w0);
+        if constexpr (RB > 1u) {
+            uint64_t w1 = scalar_gf8_apply_u64(x, t1);
+            if constexpr (Acc) w1 ^= scalar_load_u64(o1 + i);
+            scalar_store_u64(o1 + i, w1);
+        }
+        if constexpr (RB > 2u) {
+            uint64_t w2 = scalar_gf8_apply_u64(x, t2);
+            if constexpr (Acc) w2 ^= scalar_load_u64(o2 + i);
+            scalar_store_u64(o2 + i, w2);
+        }
+        if constexpr (RB > 3u) {
+            uint64_t w3 = scalar_gf8_apply_u64(x, t3);
+            if constexpr (Acc) w3 ^= scalar_load_u64(o3 + i);
+            scalar_store_u64(o3 + i, w3);
+        }
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i < len; ++i) {
+        const uint8_t b = src[i];
+        o0[i] = Acc ? static_cast<uint8_t>(o0[i] ^ t0[b]) : t0[b];
+        if constexpr (RB > 1u) o1[i] = Acc ? static_cast<uint8_t>(o1[i] ^ t1[b]) : t1[b];
+        if constexpr (RB > 2u) o2[i] = Acc ? static_cast<uint8_t>(o2[i] ^ t2[b]) : t2[b];
+        if constexpr (RB > 3u) o3[i] = Acc ? static_cast<uint8_t>(o3[i] ^ t3[b]) : t3[b];
+    }
+}
+
+/* 256-byte Karatsuba LUT GF(2^16) multiply/muladd (3 tables = 768 B, 4 symbols/iter). */
+template <bool Acc>
+LYNX_NOINLINE void scalar_gf16_lut_impl(
+    uint8_t*       dst,
+    const uint8_t* src,
+    uint16_t       coeff,
+    std::size_t    n) noexcept {
+    const uint8_t k0  = static_cast<uint8_t>(coeff & 0xFFu);
+    const uint8_t k1  = static_cast<uint8_t>((coeff >> 8u) & 0xFFu);
+    const uint8_t k1b = kGf8Tables.x20[k1];
+    const uint8_t k01 = static_cast<uint8_t>(k0 ^ k1);
+    uint8_t t0[256];
+    uint8_t t1b[256];
+    uint8_t t01[256];
+    scalar_build_gf8_lut256(k0, t0);
+    scalar_build_gf8_lut256(k1b, t1b);
+    scalar_build_gf8_lut256(k01, t01);
+
+    std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i + 8u <= n; i += 8u) {
+        const uint8_t a0 = src[i + 0u], a1 = src[i + 1u];
+        const uint8_t b0 = src[i + 2u], b1 = src[i + 3u];
+        const uint8_t c0 = src[i + 4u], c1 = src[i + 5u];
+        const uint8_t d0 = src[i + 6u], d1 = src[i + 7u];
+
+        const uint8_t pa0 = t0[a0];
+        const uint8_t ya0 = static_cast<uint8_t>(pa0 ^ t1b[a1]);
+        const uint8_t ya1 = static_cast<uint8_t>(pa0 ^ t01[static_cast<uint8_t>(a0 ^ a1)]);
+
+        const uint8_t pb0 = t0[b0];
+        const uint8_t yb0 = static_cast<uint8_t>(pb0 ^ t1b[b1]);
+        const uint8_t yb1 = static_cast<uint8_t>(pb0 ^ t01[static_cast<uint8_t>(b0 ^ b1)]);
+
+        const uint8_t pc0 = t0[c0];
+        const uint8_t yc0 = static_cast<uint8_t>(pc0 ^ t1b[c1]);
+        const uint8_t yc1 = static_cast<uint8_t>(pc0 ^ t01[static_cast<uint8_t>(c0 ^ c1)]);
+
+        const uint8_t pd0 = t0[d0];
+        const uint8_t yd0 = static_cast<uint8_t>(pd0 ^ t1b[d1]);
+        const uint8_t yd1 = static_cast<uint8_t>(pd0 ^ t01[static_cast<uint8_t>(d0 ^ d1)]);
+
+        if constexpr (Acc) {
+            dst[i + 0u] = static_cast<uint8_t>(dst[i + 0u] ^ ya0);
+            dst[i + 1u] = static_cast<uint8_t>(dst[i + 1u] ^ ya1);
+            dst[i + 2u] = static_cast<uint8_t>(dst[i + 2u] ^ yb0);
+            dst[i + 3u] = static_cast<uint8_t>(dst[i + 3u] ^ yb1);
+            dst[i + 4u] = static_cast<uint8_t>(dst[i + 4u] ^ yc0);
+            dst[i + 5u] = static_cast<uint8_t>(dst[i + 5u] ^ yc1);
+            dst[i + 6u] = static_cast<uint8_t>(dst[i + 6u] ^ yd0);
+            dst[i + 7u] = static_cast<uint8_t>(dst[i + 7u] ^ yd1);
+        } else {
+            dst[i + 0u] = ya0; dst[i + 1u] = ya1;
+            dst[i + 2u] = yb0; dst[i + 3u] = yb1;
+            dst[i + 4u] = yc0; dst[i + 5u] = yc1;
+            dst[i + 6u] = yd0; dst[i + 7u] = yd1;
+        }
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (; i < n; i += 2u) {
+        const uint8_t x0 = src[i];
+        const uint8_t x1 = src[i + 1u];
+        const uint8_t p0 = t0[x0];
+        const uint8_t y0 = static_cast<uint8_t>(p0 ^ t1b[x1]);
+        const uint8_t y1 = static_cast<uint8_t>(p0 ^ t01[static_cast<uint8_t>(x0 ^ x1)]);
+        if constexpr (Acc) {
+            dst[i]      = static_cast<uint8_t>(dst[i] ^ y0);
+            dst[i + 1u] = static_cast<uint8_t>(dst[i + 1u] ^ y1);
+        } else {
+            dst[i]      = y0;
+            dst[i + 1u] = y1;
+        }
+    }
+}
+
+/* 9-table Karatsuba GF(2^32) LUT block (2,304 B on stack -> 9 loads vs 18 nibble lookups + 40 shifts). */
+struct ScalarGf32Lut {
+    uint8_t a0[256], a1b[256], a01[256]; /* k0  */
+    uint8_t b0[256], b1b[256], b01[256]; /* k1x */
+    uint8_t c0[256], c1b[256], c01[256]; /* k01 */
+};
+
+inline void scalar_build_gf32_lut(uint32_t cf, ScalarGf32Lut& lut) noexcept {
+    const uint16_t k0  = static_cast<uint16_t>(cf & 0xFFFFu);
+    const uint16_t k1  = static_cast<uint16_t>((cf >> 16u) & 0xFFFFu);
+    const uint16_t k1x = scalar_gf16_x2000(k1);
+    const uint16_t k01 = static_cast<uint16_t>(k0 ^ k1);
+
+    const uint8_t k0_0  = static_cast<uint8_t>(k0 & 0xFFu);
+    const uint8_t k0_1  = static_cast<uint8_t>((k0 >> 8u) & 0xFFu);
+    const uint8_t k1x_0 = static_cast<uint8_t>(k1x & 0xFFu);
+    const uint8_t k1x_1 = static_cast<uint8_t>((k1x >> 8u) & 0xFFu);
+    const uint8_t k01_0 = static_cast<uint8_t>(k01 & 0xFFu);
+    const uint8_t k01_1 = static_cast<uint8_t>((k01 >> 8u) & 0xFFu);
+
+    scalar_build_gf8_lut256(k0_0, lut.a0);
+    scalar_build_gf8_lut256(kGf8Tables.x20[k0_1], lut.a1b);
+    scalar_build_gf8_lut256(static_cast<uint8_t>(k0_0 ^ k0_1), lut.a01);
+
+    scalar_build_gf8_lut256(k1x_0, lut.b0);
+    scalar_build_gf8_lut256(kGf8Tables.x20[k1x_1], lut.b1b);
+    scalar_build_gf8_lut256(static_cast<uint8_t>(k1x_0 ^ k1x_1), lut.b01);
+
+    scalar_build_gf8_lut256(k01_0, lut.c0);
+    scalar_build_gf8_lut256(kGf8Tables.x20[k01_1], lut.c1b);
+    scalar_build_gf8_lut256(static_cast<uint8_t>(k01_0 ^ k01_1), lut.c01);
+}
+
+inline void scalar_gf32_apply_lut_4bytes(
+    const ScalarGf32Lut& lut,
+    uint8_t x0, uint8_t x1, uint8_t x2, uint8_t x3,
+    uint8_t& y0, uint8_t& y1, uint8_t& y2, uint8_t& y3) noexcept {
+    const uint8_t pa = lut.a0[x0];
+    const uint8_t t0_0 = static_cast<uint8_t>(pa ^ lut.a1b[x1]);
+    const uint8_t t0_1 = static_cast<uint8_t>(pa ^ lut.a01[static_cast<uint8_t>(x0 ^ x1)]);
+
+    const uint8_t pb = lut.b0[x2];
+    const uint8_t t1_0 = static_cast<uint8_t>(pb ^ lut.b1b[x3]);
+    const uint8_t t1_1 = static_cast<uint8_t>(pb ^ lut.b01[static_cast<uint8_t>(x2 ^ x3)]);
+
+    const uint8_t s0 = static_cast<uint8_t>(x0 ^ x2);
+    const uint8_t s1 = static_cast<uint8_t>(x1 ^ x3);
+    const uint8_t pc = lut.c0[s0];
+    const uint8_t t2_0 = static_cast<uint8_t>(pc ^ lut.c1b[s1]);
+    const uint8_t t2_1 = static_cast<uint8_t>(pc ^ lut.c01[static_cast<uint8_t>(s0 ^ s1)]);
+
+    y0 = static_cast<uint8_t>(t0_0 ^ t1_0);
+    y1 = static_cast<uint8_t>(t0_1 ^ t1_1);
+    y2 = static_cast<uint8_t>(t2_0 ^ t0_0);
+    y3 = static_cast<uint8_t>(t2_1 ^ t0_1);
+}
 
 } // namespace
 
@@ -91,13 +520,21 @@ LYNX_NOINLINE void xor_scalar(
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
 #endif
+    for (; i + 32u <= bytes; i += 32u) {
+        const uint64_t d0 = scalar_load_u64(dst + i) ^ scalar_load_u64(src + i);
+        const uint64_t d1 = scalar_load_u64(dst + i + 8u) ^ scalar_load_u64(src + i + 8u);
+        const uint64_t d2 = scalar_load_u64(dst + i + 16u) ^ scalar_load_u64(src + i + 16u);
+        const uint64_t d3 = scalar_load_u64(dst + i + 24u) ^ scalar_load_u64(src + i + 24u);
+        scalar_store_u64(dst + i, d0);
+        scalar_store_u64(dst + i + 8u, d1);
+        scalar_store_u64(dst + i + 16u, d2);
+        scalar_store_u64(dst + i + 24u, d3);
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
     for (; i + 8u <= bytes; i += 8u) {
-        uint64_t vd = 0u;
-        uint64_t vs = 0u;
-        std::memcpy(&vd, dst + i, 8u);
-        std::memcpy(&vs, src + i, 8u);
-        const uint64_t out = vd ^ vs;
-        std::memcpy(dst + i, &out, 8u);
+        scalar_store_u64(dst + i, scalar_load_u64(dst + i) ^ scalar_load_u64(src + i));
     }
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
@@ -116,13 +553,21 @@ LYNX_NOINLINE void xor_diff_scalar(
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
 #endif
+    for (; i + 32u <= bytes; i += 32u) {
+        const uint64_t c0 = scalar_load_u64(a + i) ^ scalar_load_u64(b + i);
+        const uint64_t c1 = scalar_load_u64(a + i + 8u) ^ scalar_load_u64(b + i + 8u);
+        const uint64_t c2 = scalar_load_u64(a + i + 16u) ^ scalar_load_u64(b + i + 16u);
+        const uint64_t c3 = scalar_load_u64(a + i + 24u) ^ scalar_load_u64(b + i + 24u);
+        scalar_store_u64(dst + i, c0);
+        scalar_store_u64(dst + i + 8u, c1);
+        scalar_store_u64(dst + i + 16u, c2);
+        scalar_store_u64(dst + i + 24u, c3);
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
     for (; i + 8u <= bytes; i += 8u) {
-        uint64_t va = 0u;
-        uint64_t vb = 0u;
-        std::memcpy(&va, a + i, 8u);
-        std::memcpy(&vb, b + i, 8u);
-        const uint64_t vc = va ^ vb;
-        std::memcpy(dst + i, &vc, 8u);
+        scalar_store_u64(dst + i, scalar_load_u64(a + i) ^ scalar_load_u64(b + i));
     }
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
@@ -150,6 +595,24 @@ LYNX_NOINLINE void gf8_mul_scalar(
         }
         return;
     }
+    if (bytes >= kScalarLutThreshold) {
+        uint8_t tbl[256];
+        scalar_build_gf8_lut256(coeff, tbl);
+        std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+        for (; i + 8u <= bytes; i += 8u) {
+            scalar_store_u64(dst + i, scalar_gf8_apply_u64(scalar_load_u64(src + i), tbl));
+        }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+        for (; i < bytes; ++i) {
+            dst[i] = tbl[src[i]];
+        }
+        return;
+    }
     const uint8_t* const lo = kGf8Tables.lo[coeff];
     const uint8_t* const hi = kGf8Tables.hi[coeff];
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -173,6 +636,25 @@ LYNX_NOINLINE void gf8_muladd_scalar(
         xor_scalar(dst, src, bytes);
         return;
     }
+    if (bytes >= kScalarLutThreshold) {
+        uint8_t tbl[256];
+        scalar_build_gf8_lut256(coeff, tbl);
+        std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+        for (; i + 8u <= bytes; i += 8u) {
+            const uint64_t out = scalar_load_u64(dst + i) ^ scalar_gf8_apply_u64(scalar_load_u64(src + i), tbl);
+            scalar_store_u64(dst + i, out);
+        }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+        for (; i < bytes; ++i) {
+            dst[i] = static_cast<uint8_t>(dst[i] ^ tbl[src[i]]);
+        }
+        return;
+    }
     const uint8_t* const lo = kGf8Tables.lo[coeff];
     const uint8_t* const hi = kGf8Tables.hi[coeff];
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -192,6 +674,30 @@ LYNX_NOINLINE void gf8_muladd_2way_scalar(
     uint8_t        c1,
     std::size_t    bytes) noexcept {
     if (bytes == 0u) {
+        return;
+    }
+    if (bytes >= kScalarLutThreshold) {
+        uint8_t t0[256];
+        uint8_t t1[256];
+        scalar_build_gf8_lut256(c0, t0);
+        scalar_build_gf8_lut256(c1, t1);
+        std::size_t i = 0u;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+        for (; i + 8u <= bytes; i += 8u) {
+            const uint64_t w =
+                scalar_load_u64(dst + i) ^
+                scalar_gf8_apply_u64(scalar_load_u64(src0 + i), t0) ^
+                scalar_gf8_apply_u64(scalar_load_u64(src1 + i), t1);
+            scalar_store_u64(dst + i, w);
+        }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+        for (; i < bytes; ++i) {
+            dst[i] = static_cast<uint8_t>(dst[i] ^ t0[src0[i]] ^ t1[src1[i]]);
+        }
         return;
     }
     const uint8_t* const lo0 = kGf8Tables.lo[c0];
@@ -224,6 +730,12 @@ LYNX_NOINLINE void gf8_muladd_4way_scalar(
     if (bytes == 0u) {
         return;
     }
+    if (bytes >= kScalarLutThreshold) {
+        const uint8_t* const srcs[4] = {src0, src1, src2, src3};
+        const uint8_t cf[4] = {c0, c1, c2, c3};
+        scalar_gf8_lincomb_lut_impl<4u, true>(dst, srcs, cf, bytes);
+        return;
+    }
     const uint8_t* const lo0 = kGf8Tables.lo[c0];
     const uint8_t* const hi0 = kGf8Tables.hi[c0];
     const uint8_t* const lo1 = kGf8Tables.lo[c1];
@@ -249,6 +761,190 @@ LYNX_NOINLINE void gf8_muladd_4way_scalar(
     }
 }
 
+LYNX_NOINLINE void xor_multi_region_scalar(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (bytes == 0u) {
+        return;
+    }
+    if (src_count == 0u) {
+        if (!accumulate) {
+            std::memset(dst, 0, bytes);
+        }
+        return;
+    }
+    if (src_count == 1u) {
+        if (accumulate) {
+            xor_scalar(dst, srcs[0], bytes);
+        } else if (dst != srcs[0]) {
+            std::memmove(dst, srcs[0], bytes);
+        }
+        return;
+    }
+    if (src_count == 2u && !accumulate) {
+        xor_diff_scalar(srcs[0], srcs[1], dst, bytes);
+        return;
+    }
+    if (src_count <= 8u && bytes <= kScalarXorStripBytes) {
+        scalar_xor_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
+        return;
+    }
+    std::size_t self_cnt = 0u;
+    for (std::size_t k = 0u; k < src_count; ++k) {
+        if (srcs[k] == dst) ++self_cnt;
+    }
+    const bool eff_acc = accumulate ^ ((self_cnt & 1u) != 0u);
+    if (self_cnt == src_count) {
+        if (!eff_acc) std::memset(dst, 0, bytes);
+        return;
+    }
+    for (std::size_t off = 0u; off < bytes; off += kScalarXorStripBytes) {
+        const std::size_t rem = bytes - off;
+        const std::size_t len = (rem < kScalarXorStripBytes) ? rem : kScalarXorStripBytes;
+        uint8_t* const d = dst + off;
+        bool acc = eff_acc;
+        std::size_t k = 0u;
+        while (k < src_count) {
+            if (self_cnt == 0u) {
+                const std::size_t cnt = (src_count - k >= 8u) ? 8u : (src_count - k);
+                scalar_xor_chunk(d, srcs + k, off, cnt, len, acc);
+                acc = true;
+                k += cnt;
+            } else {
+                const uint8_t* batch[8];
+                std::size_t cnt = 0u;
+                while (k < src_count && cnt < 8u) {
+                    if (srcs[k] != dst) batch[cnt++] = srcs[k];
+                    ++k;
+                }
+                if (cnt == 0u) break;
+                scalar_xor_chunk(d, batch, off, cnt, len, acc);
+                acc = true;
+            }
+        }
+    }
+}
+
+LYNX_NOINLINE void gf8_lincomb_scalar(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint8_t*        coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (bytes == 0u) {
+        return;
+    }
+    if (src_count == 0u) {
+        if (!accumulate) {
+            std::memset(dst, 0, bytes);
+        }
+        return;
+    }
+    uint8_t c_self = accumulate ? 1u : 0u;
+    bool has_self = false;
+    std::size_t ones_n = 0u, mul_n = 0u;
+    for (std::size_t k = 0u; k < src_count; ++k) {
+        const uint8_t c = coeffs[k];
+        if (c == 0u) continue;
+        if (srcs[k] == dst) { c_self = static_cast<uint8_t>(c_self ^ c); has_self = true; continue; }
+        if (c == 1u) ++ones_n;
+        else ++mul_n;
+    }
+    if (has_self) {
+        if (c_self > 1u) gf8_mul_scalar(dst, dst, c_self, bytes);
+        accumulate = (c_self != 0u);
+    }
+    if ((ones_n | mul_n) == 0u) {
+        if (!accumulate) std::memset(dst, 0, bytes);
+        return;
+    }
+    if (bytes < kScalarLutThreshold) {
+        bool initialized = accumulate;
+        for (std::size_t k = 0u; k < src_count; ++k) {
+            const uint8_t c = coeffs[k];
+            if (c == 0u || (has_self && srcs[k] == dst)) continue;
+            if (!initialized) {
+                gf8_mul_scalar(dst, srcs[k], c, bytes);
+                initialized = true;
+            } else {
+                gf8_muladd_scalar(dst, srcs[k], c, bytes);
+            }
+        }
+        if (!initialized) {
+            std::memset(dst, 0, bytes);
+        }
+        return;
+    }
+
+    const std::size_t strip_b = kScalarStripBytes;
+    for (std::size_t off = 0u; off < bytes; off += strip_b) {
+        const std::size_t rem = bytes - off;
+        const std::size_t len = (rem < strip_b) ? rem : strip_b;
+        uint8_t* const d = dst + off;
+        bool acc = accumulate;
+
+        /* Pass 1: Fuse all coeff == 1 sources via up-to-8-way 64-bit XOR (0 LUT builds!). */
+        if (ones_n > 0u) {
+            std::size_t k = 0u;
+            while (k < src_count) {
+                const uint8_t* ones[8];
+                std::size_t oc = 0u;
+                while (k < src_count && oc < 8u) {
+                    if (coeffs[k] == 1u && (!has_self || srcs[k] != dst)) {
+                        ones[oc++] = srcs[k];
+                    }
+                    ++k;
+                }
+                if (oc > 0u) {
+                    scalar_xor_chunk(d, ones, off, oc, len, acc);
+                    acc = true;
+                }
+            }
+        }
+
+        /* Pass 2: Fuse remaining coeff > 1 sources in 4-way 256-byte LUT chunks. */
+        if (mul_n > 0u) {
+            std::size_t k = 0u;
+            while (k < src_count) {
+                const uint8_t* sp[4];
+                uint8_t cf[4];
+                std::size_t cnt = 0u;
+                while (k < src_count && cnt < 4u) {
+                    const uint8_t c = coeffs[k];
+                    if (c > 1u && (!has_self || srcs[k] != dst)) {
+                        sp[cnt] = srcs[k] + off;
+                        cf[cnt] = c;
+                        ++cnt;
+                    }
+                    ++k;
+                }
+                if (cnt == 0u) break;
+                if (cnt == 4u) {
+                    if (acc) scalar_gf8_lincomb_lut_impl<4u, true>(d, sp, cf, len);
+                    else     scalar_gf8_lincomb_lut_impl<4u, false>(d, sp, cf, len);
+                } else if (cnt == 3u) {
+                    if (acc) scalar_gf8_lincomb_lut_impl<3u, true>(d, sp, cf, len);
+                    else     scalar_gf8_lincomb_lut_impl<3u, false>(d, sp, cf, len);
+                } else if (cnt == 2u) {
+                    if (acc) scalar_gf8_lincomb_lut_impl<2u, true>(d, sp, cf, len);
+                    else     scalar_gf8_lincomb_lut_impl<2u, false>(d, sp, cf, len);
+                } else {
+                    if (acc) scalar_gf8_lincomb_lut_impl<1u, true>(d, sp, cf, len);
+                    else     scalar_gf8_lincomb_lut_impl<1u, false>(d, sp, cf, len);
+                }
+                acc = true;
+            }
+        }
+        if (!acc) {
+            std::memset(d, 0, len);
+        }
+    }
+}
+
 LYNX_NOINLINE void gf8_matvec_scalar(
     const uint8_t*        matrix,
     std::size_t           rows,
@@ -268,29 +964,121 @@ LYNX_NOINLINE void gf8_matvec_scalar(
         }
         return;
     }
+    if (rows == 1u) {
+        gf8_lincomb_scalar(outputs[0], inputs, matrix, cols, bytes, accumulate);
+        return;
+    }
+    if (bytes < kScalarLutThreshold) {
+        for (std::size_t r = 0u; r < rows; ++r) {
+            gf8_lincomb_scalar(outputs[r], inputs, matrix + r * cols, cols, bytes, accumulate);
+        }
+        return;
+    }
 
     for (std::size_t off = 0u; off < bytes; off += kScalarStripBytes) {
         const std::size_t rem = bytes - off;
         const std::size_t len = (rem < kScalarStripBytes) ? rem : kScalarStripBytes;
-        for (std::size_t r = 0u; r < rows; ++r) {
-            uint8_t* const dst = outputs[r] + off;
-            const uint8_t* const row = matrix + r * cols;
-            bool initialized = accumulate;
+        std::size_t r = 0u;
+        while (r < rows) {
+            const std::size_t rb = (rows - r >= 4u) ? 4u : (rows - r);
+            if (rb == 1u) {
+                const uint8_t* const row0 = matrix + r * cols;
+                uint8_t* const d = outputs[r] + off;
+                bool acc = accumulate;
+                std::size_t c = 0u;
+                while (c < cols) {
+                    const uint8_t* ones[8];
+                    std::size_t oc = 0u;
+                    while (c < cols && oc < 8u) {
+                        if (row0[c] == 1u) ones[oc++] = inputs[c];
+                        ++c;
+                    }
+                    if (oc > 0u) {
+                        scalar_xor_chunk(d, ones, off, oc, len, acc);
+                        acc = true;
+                    }
+                }
+                c = 0u;
+                while (c < cols) {
+                    const uint8_t* sp[4];
+                    uint8_t cf[4];
+                    std::size_t cnt = 0u;
+                    while (c < cols && cnt < 4u) {
+                        if (row0[c] > 1u) {
+                            sp[cnt] = inputs[c] + off;
+                            cf[cnt] = row0[c];
+                            ++cnt;
+                        }
+                        ++c;
+                    }
+                    if (cnt == 0u) break;
+                    if (cnt == 4u) {
+                        if (acc) scalar_gf8_lincomb_lut_impl<4u, true>(d, sp, cf, len);
+                        else     scalar_gf8_lincomb_lut_impl<4u, false>(d, sp, cf, len);
+                    } else if (cnt == 3u) {
+                        if (acc) scalar_gf8_lincomb_lut_impl<3u, true>(d, sp, cf, len);
+                        else     scalar_gf8_lincomb_lut_impl<3u, false>(d, sp, cf, len);
+                    } else if (cnt == 2u) {
+                        if (acc) scalar_gf8_lincomb_lut_impl<2u, true>(d, sp, cf, len);
+                        else     scalar_gf8_lincomb_lut_impl<2u, false>(d, sp, cf, len);
+                    } else {
+                        if (acc) scalar_gf8_lincomb_lut_impl<1u, true>(d, sp, cf, len);
+                        else     scalar_gf8_lincomb_lut_impl<1u, false>(d, sp, cf, len);
+                    }
+                    acc = true;
+                }
+                if (!acc) std::memset(d, 0, len);
+                r += 1u;
+                continue;
+            }
+
+            uint8_t* outs[4];
+            for (std::size_t j = 0u; j < rb; ++j) {
+                outs[j] = outputs[r + j] + off;
+            }
+            bool row_init[4] = {accumulate, accumulate, accumulate, accumulate};
             for (std::size_t c = 0u; c < cols; ++c) {
-                const uint8_t coeff = row[c];
-                if (coeff == 0u) {
-                    continue;
+                uint8_t cm[4] = {0u, 0u, 0u, 0u};
+                uint8_t any = 0u;
+                bool all_gt1 = true;
+                bool all_same_init = true;
+                for (std::size_t j = 0u; j < rb; ++j) {
+                    cm[j] = matrix[(r + j) * cols + c];
+                    any = static_cast<uint8_t>(any | cm[j]);
+                    if (cm[j] <= 1u) all_gt1 = false;
+                    if (row_init[j] != row_init[0]) all_same_init = false;
                 }
-                if (!initialized) {
-                    gf8_mul_scalar(dst, inputs[c] + off, coeff, len);
-                    initialized = true;
+                if (any == 0u) continue;
+                const uint8_t* const inp = inputs[c] + off;
+                if (all_gt1 && all_same_init) {
+                    const bool acc = row_init[0];
+                    if (rb == 4u) {
+                        if (acc) scalar_gf8_tile_rx1_impl<4u, true>(outs, inp, cm, len);
+                        else     scalar_gf8_tile_rx1_impl<4u, false>(outs, inp, cm, len);
+                    } else if (rb == 3u) {
+                        if (acc) scalar_gf8_tile_rx1_impl<3u, true>(outs, inp, cm, len);
+                        else     scalar_gf8_tile_rx1_impl<3u, false>(outs, inp, cm, len);
+                    } else {
+                        if (acc) scalar_gf8_tile_rx1_impl<2u, true>(outs, inp, cm, len);
+                        else     scalar_gf8_tile_rx1_impl<2u, false>(outs, inp, cm, len);
+                    }
+                    for (std::size_t j = 0u; j < rb; ++j) row_init[j] = true;
                 } else {
-                    gf8_muladd_scalar(dst, inputs[c] + off, coeff, len);
+                    for (std::size_t j = 0u; j < rb; ++j) {
+                        if (cm[j] == 0u) continue;
+                        if (!row_init[j]) {
+                            gf8_mul_scalar(outs[j], inp, cm[j], len);
+                            row_init[j] = true;
+                        } else {
+                            gf8_muladd_scalar(outs[j], inp, cm[j], len);
+                        }
+                    }
                 }
             }
-            if (!initialized) {
-                std::memset(dst, 0, len);
+            for (std::size_t j = 0u; j < rb; ++j) {
+                if (!row_init[j]) std::memset(outs[j], 0, len);
             }
+            r += rb;
         }
     }
 }
@@ -312,6 +1100,14 @@ LYNX_NOINLINE void gf16_mul_scalar(
         if (dst != src) {
             std::memmove(dst, src, n);
         }
+        return;
+    }
+    if ((coeff >> 8u) == 0u) {
+        gf8_mul_scalar(dst, src, static_cast<uint8_t>(coeff & 0xFFu), n);
+        return;
+    }
+    if (n >= kScalarLutThreshold) {
+        scalar_gf16_lut_impl<false>(dst, src, coeff, n);
         return;
     }
     const uint8_t k0  = static_cast<uint8_t>(coeff & 0xFFu);
@@ -345,6 +1141,14 @@ LYNX_NOINLINE void gf16_muladd_scalar(
         xor_scalar(dst, src, n);
         return;
     }
+    if ((coeff >> 8u) == 0u) {
+        gf8_muladd_scalar(dst, src, static_cast<uint8_t>(coeff & 0xFFu), n);
+        return;
+    }
+    if (n >= kScalarLutThreshold) {
+        scalar_gf16_lut_impl<true>(dst, src, coeff, n);
+        return;
+    }
     const uint8_t k0  = static_cast<uint8_t>(coeff & 0xFFu);
     const uint8_t k1  = static_cast<uint8_t>((coeff >> 8u) & 0xFFu);
     const uint8_t k1b = kGf8Tables.x20[k1];
@@ -360,6 +1164,59 @@ LYNX_NOINLINE void gf16_muladd_scalar(
         scalar_gf16_mul_pair(k0, k1b, k01, x0, x1, y0, y1);
         dst[i]      = static_cast<uint8_t>(dst[i] ^ y0);
         dst[i + 1u] = static_cast<uint8_t>(dst[i + 1u] ^ y1);
+    }
+}
+
+LYNX_NOINLINE void gf16_lincomb_scalar(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint16_t*       coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    const std::size_t n = bytes & ~std::size_t(1u);
+    if (n == 0u) {
+        return;
+    }
+    if (src_count == 0u) {
+        if (!accumulate) std::memset(dst, 0, n);
+        return;
+    }
+    for (std::size_t off = 0u; off < n; off += kScalarStripBytes) {
+        const std::size_t rem = n - off;
+        const std::size_t len = (rem < kScalarStripBytes) ? rem : kScalarStripBytes;
+        uint8_t* const d = dst + off;
+        bool initialized = accumulate;
+
+        /* Pass 1: Fuse all coeff == 1 sources via multi-way 64-bit XOR. */
+        std::size_t k = 0u;
+        while (k < src_count) {
+            const uint8_t* ones[8];
+            std::size_t oc = 0u;
+            while (k < src_count && oc < 8u) {
+                if (coeffs[k] == 1u) ones[oc++] = srcs[k];
+                ++k;
+            }
+            if (oc > 0u) {
+                scalar_xor_chunk(d, ones, off, oc, len, initialized);
+                initialized = true;
+            }
+        }
+
+        /* Pass 2: Remaining GF(2^8) (1 < c < 256) and general GF(2^16) sources. */
+        for (k = 0u; k < src_count; ++k) {
+            const uint16_t c = coeffs[k];
+            if (c <= 1u) continue;
+            if (!initialized) {
+                gf16_mul_scalar(d, srcs[k] + off, c, len);
+                initialized = true;
+            } else {
+                gf16_muladd_scalar(d, srcs[k] + off, c, len);
+            }
+        }
+        if (!initialized) {
+            std::memset(d, 0, len);
+        }
     }
 }
 
@@ -383,6 +1240,10 @@ LYNX_NOINLINE void gf16_matvec_scalar(
         }
         return;
     }
+    if (rows == 1u) {
+        gf16_lincomb_scalar(outputs[0], inputs, matrix, cols, n, accumulate);
+        return;
+    }
 
     for (std::size_t off = 0u; off < n; off += kScalarStripBytes) {
         const std::size_t rem = n - off;
@@ -391,11 +1252,22 @@ LYNX_NOINLINE void gf16_matvec_scalar(
             uint8_t* const dst = outputs[r] + off;
             const uint16_t* const row = matrix + r * cols;
             bool initialized = accumulate;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                const uint16_t coeff = row[c];
-                if (coeff == 0u) {
-                    continue;
+            std::size_t c = 0u;
+            while (c < cols) {
+                const uint8_t* ones[8];
+                std::size_t oc = 0u;
+                while (c < cols && oc < 8u) {
+                    if (row[c] == 1u) ones[oc++] = inputs[c];
+                    ++c;
                 }
+                if (oc > 0u) {
+                    scalar_xor_chunk(dst, ones, off, oc, len, initialized);
+                    initialized = true;
+                }
+            }
+            for (c = 0u; c < cols; ++c) {
+                const uint16_t coeff = row[c];
+                if (coeff <= 1u) continue;
                 if (!initialized) {
                     gf16_mul_scalar(dst, inputs[c] + off, coeff, len);
                     initialized = true;
@@ -410,111 +1282,6 @@ LYNX_NOINLINE void gf16_matvec_scalar(
     }
 }
 
-LYNX_NOINLINE void xor_multi_region_scalar(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    if (bytes == 0u) {
-        return;
-    }
-    if (src_count == 0u) {
-        if (!accumulate) {
-            std::memset(dst, 0, bytes);
-        }
-        return;
-    }
-    if (src_count == 1u) {
-        if (accumulate) {
-            xor_scalar(dst, srcs[0], bytes);
-        } else if (dst != srcs[0]) {
-            std::memmove(dst, srcs[0], bytes);
-        }
-        return;
-    }
-    for (std::size_t off = 0u; off < bytes; off += kScalarStripBytes) {
-        const std::size_t rem = bytes - off;
-        const std::size_t len = (rem < kScalarStripBytes) ? rem : kScalarStripBytes;
-        uint8_t* const d = dst + off;
-        std::size_t k = 0u;
-        if (!accumulate) {
-            std::memcpy(d, srcs[0] + off, len);
-            k = 1u;
-        }
-        for (; k < src_count; ++k) {
-            xor_scalar(d, srcs[k] + off, len);
-        }
-    }
-}
-
-LYNX_NOINLINE void gf8_lincomb_scalar(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint8_t*        coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    if (bytes == 0u) {
-        return;
-    }
-    for (std::size_t off = 0u; off < bytes; off += kScalarStripBytes) {
-        const std::size_t rem = bytes - off;
-        const std::size_t len = (rem < kScalarStripBytes) ? rem : kScalarStripBytes;
-        uint8_t* const d = dst + off;
-        bool initialized = accumulate;
-        for (std::size_t k = 0u; k < src_count; ++k) {
-            const uint8_t c = coeffs[k];
-            if (c == 0u) {
-                continue;
-            }
-            if (!initialized) {
-                gf8_mul_scalar(d, srcs[k] + off, c, len);
-                initialized = true;
-            } else {
-                gf8_muladd_scalar(d, srcs[k] + off, c, len);
-            }
-        }
-        if (!initialized) {
-            std::memset(d, 0, len);
-        }
-    }
-}
-
-LYNX_NOINLINE void gf16_lincomb_scalar(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint16_t*       coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    const std::size_t n = bytes & ~std::size_t(1u);
-    if (n == 0u) {
-        return;
-    }
-    for (std::size_t off = 0u; off < n; off += kScalarStripBytes) {
-        const std::size_t rem = n - off;
-        const std::size_t len = (rem < kScalarStripBytes) ? rem : kScalarStripBytes;
-        uint8_t* const d = dst + off;
-        bool initialized = accumulate;
-        for (std::size_t k = 0u; k < src_count; ++k) {
-            const uint16_t c = coeffs[k];
-            if (c == 0u) {
-                continue;
-            }
-            if (!initialized) {
-                gf16_mul_scalar(d, srcs[k] + off, c, len);
-                initialized = true;
-            } else {
-                gf16_muladd_scalar(d, srcs[k] + off, c, len);
-            }
-        }
-        if (!initialized) {
-            std::memset(d, 0, len);
-        }
-    }
-}
-
 LYNX_NOINLINE void gf32_lincomb_scalar(
     uint8_t*              dst,
     const uint8_t* const* srcs,
@@ -524,6 +1291,10 @@ LYNX_NOINLINE void gf32_lincomb_scalar(
     bool                  accumulate) noexcept {
     const std::size_t n = bytes & ~std::size_t(3u);
     if (n == 0u) {
+        return;
+    }
+    if (src_count == 0u) {
+        if (!accumulate) std::memset(dst, 0, n);
         return;
     }
     for (std::size_t off = 0u; off < n; off += kScalarStripBytes) {
@@ -545,6 +1316,54 @@ LYNX_NOINLINE void gf32_lincomb_scalar(
                     initialized = true;
                 } else {
                     xor_scalar(d, s, len);
+                }
+                continue;
+            }
+            if ((cf >> 8u) == 0u) {
+                const uint8_t c8 = static_cast<uint8_t>(cf & 0xFFu);
+                if (!initialized) {
+                    gf8_mul_scalar(d, s, c8, len);
+                    initialized = true;
+                } else {
+                    gf8_muladd_scalar(d, s, c8, len);
+                }
+                continue;
+            }
+            if ((cf >> 16u) == 0u) {
+                const uint16_t c16 = static_cast<uint16_t>(cf & 0xFFFFu);
+                if (!initialized) {
+                    gf16_mul_scalar(d, s, c16, len);
+                    initialized = true;
+                } else {
+                    gf16_muladd_scalar(d, s, c16, len);
+                }
+                continue;
+            }
+            if (len >= kScalarLutThreshold) {
+                ScalarGf32Lut lut;
+                scalar_build_gf32_lut(cf, lut);
+                if (!initialized) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+                    for (std::size_t i = 0u; i < len; i += 4u) {
+                        uint8_t y0 = 0u, y1 = 0u, y2 = 0u, y3 = 0u;
+                        scalar_gf32_apply_lut_4bytes(lut, s[i], s[i + 1u], s[i + 2u], s[i + 3u], y0, y1, y2, y3);
+                        d[i] = y0; d[i + 1u] = y1; d[i + 2u] = y2; d[i + 3u] = y3;
+                    }
+                    initialized = true;
+                } else {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+                    for (std::size_t i = 0u; i < len; i += 4u) {
+                        uint8_t y0 = 0u, y1 = 0u, y2 = 0u, y3 = 0u;
+                        scalar_gf32_apply_lut_4bytes(lut, s[i], s[i + 1u], s[i + 2u], s[i + 3u], y0, y1, y2, y3);
+                        d[i]      = static_cast<uint8_t>(d[i] ^ y0);
+                        d[i + 1u] = static_cast<uint8_t>(d[i + 1u] ^ y1);
+                        d[i + 2u] = static_cast<uint8_t>(d[i + 2u] ^ y2);
+                        d[i + 3u] = static_cast<uint8_t>(d[i + 3u] ^ y3);
+                    }
                 }
                 continue;
             }
@@ -629,6 +1448,10 @@ LYNX_NOINLINE void gf32_mul_add_batch_scalar(
         }
         return;
     }
+    if (rows == 1u) {
+        gf32_lincomb_scalar(outputs[0], inputs, matrix, cols, n, accumulate);
+        return;
+    }
     for (std::size_t r = 0u; r < rows; ++r) {
         gf32_lincomb_scalar(outputs[r], inputs, matrix + r * cols, cols, n, accumulate);
     }
@@ -647,40 +1470,131 @@ LYNX_NOINLINE void gf32_split_matvec_scalar(
     if (rows == 0u || num_blocks == 0u || half_n == 0u) {
         return;
     }
-    const std::size_t block_stride = plane_bytes * 2u;
-    for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
-        const std::size_t base_off = blk * block_stride;
-        for (std::size_t r = 0u; r < rows; ++r) {
-            uint8_t* const d0 = outputs[r] + base_off;
-            uint8_t* const d1 = d0 + plane_bytes;
-            const uint32_t* const row = matrix + r * cols;
-            bool initialized = accumulate;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                const uint32_t cf = row[c];
-                if (cf == 0u) {
-                    continue;
+    if (cols == 0u) {
+        if (!accumulate) {
+            const std::size_t block_stride = plane_bytes * 2u;
+            for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                const std::size_t base_off = blk * block_stride;
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    std::memset(outputs[r] + base_off, 0, half_n);
+                    std::memset(outputs[r] + base_off + plane_bytes, 0, half_n);
                 }
-                const uint8_t* const s0 = inputs[c] + base_off;
-                const uint8_t* const s1 = s0 + plane_bytes;
-                if (cf == 1u) {
+            }
+        }
+        return;
+    }
+    const std::size_t block_stride = plane_bytes * 2u;
+    const bool use_lut = (half_n * num_blocks >= kScalarLutThreshold);
+    for (std::size_t r = 0u; r < rows; ++r) {
+        const uint32_t* const row = matrix + r * cols;
+        bool initialized = accumulate;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint32_t cf = row[c];
+            if (cf == 0u) {
+                continue;
+            }
+            if (cf == 1u) {
+                for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                    const std::size_t base_off = blk * block_stride;
+                    uint8_t* const d0 = outputs[r] + base_off;
+                    uint8_t* const d1 = d0 + plane_bytes;
+                    const uint8_t* const s0 = inputs[c] + base_off;
+                    const uint8_t* const s1 = s0 + plane_bytes;
                     if (!initialized) {
-                        if (d0 != s0) {
-                            std::memmove(d0, s0, half_n);
-                        }
-                        if (d1 != s1) {
-                            std::memmove(d1, s1, half_n);
-                        }
-                        initialized = true;
+                        if (d0 != s0) std::memmove(d0, s0, half_n);
+                        if (d1 != s1) std::memmove(d1, s1, half_n);
                     } else {
                         xor_scalar(d0, s0, half_n);
                         xor_scalar(d1, s1, half_n);
                     }
-                    continue;
                 }
-                const uint16_t k0  = static_cast<uint16_t>(cf & 0xFFFFu);
-                const uint16_t k1  = static_cast<uint16_t>((cf >> 16u) & 0xFFFFu);
-                const uint16_t k1x = scalar_gf16_x2000(k1);
-                const uint16_t k01 = static_cast<uint16_t>(k0 ^ k1);
+                initialized = true;
+                continue;
+            }
+            if ((cf >> 8u) == 0u) {
+                const uint8_t c8 = static_cast<uint8_t>(cf & 0xFFu);
+                for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                    const std::size_t base_off = blk * block_stride;
+                    uint8_t* const d0 = outputs[r] + base_off;
+                    uint8_t* const d1 = d0 + plane_bytes;
+                    const uint8_t* const s0 = inputs[c] + base_off;
+                    const uint8_t* const s1 = s0 + plane_bytes;
+                    if (!initialized) {
+                        gf8_mul_scalar(d0, s0, c8, half_n);
+                        gf8_mul_scalar(d1, s1, c8, half_n);
+                    } else {
+                        gf8_muladd_scalar(d0, s0, c8, half_n);
+                        gf8_muladd_scalar(d1, s1, c8, half_n);
+                    }
+                }
+                initialized = true;
+                continue;
+            }
+            if ((cf >> 16u) == 0u) {
+                const uint16_t c16 = static_cast<uint16_t>(cf & 0xFFFFu);
+                for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                    const std::size_t base_off = blk * block_stride;
+                    uint8_t* const d0 = outputs[r] + base_off;
+                    uint8_t* const d1 = d0 + plane_bytes;
+                    const uint8_t* const s0 = inputs[c] + base_off;
+                    const uint8_t* const s1 = s0 + plane_bytes;
+                    if (!initialized) {
+                        gf16_mul_scalar(d0, s0, c16, half_n);
+                        gf16_mul_scalar(d1, s1, c16, half_n);
+                    } else {
+                        gf16_muladd_scalar(d0, s0, c16, half_n);
+                        gf16_muladd_scalar(d1, s1, c16, half_n);
+                    }
+                }
+                initialized = true;
+                continue;
+            }
+            if (use_lut) {
+                ScalarGf32Lut lut;
+                scalar_build_gf32_lut(cf, lut);
+                for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                    const std::size_t base_off = blk * block_stride;
+                    uint8_t* const d0 = outputs[r] + base_off;
+                    uint8_t* const d1 = d0 + plane_bytes;
+                    const uint8_t* const s0 = inputs[c] + base_off;
+                    const uint8_t* const s1 = s0 + plane_bytes;
+                    if (!initialized) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+                        for (std::size_t i = 0u; i < half_n; i += 2u) {
+                            uint8_t y0 = 0u, y1 = 0u, y2 = 0u, y3 = 0u;
+                            scalar_gf32_apply_lut_4bytes(lut, s0[i], s0[i + 1u], s1[i], s1[i + 1u], y0, y1, y2, y3);
+                            d0[i] = y0; d0[i + 1u] = y1;
+                            d1[i] = y2; d1[i + 1u] = y3;
+                        }
+                    } else {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+                        for (std::size_t i = 0u; i < half_n; i += 2u) {
+                            uint8_t y0 = 0u, y1 = 0u, y2 = 0u, y3 = 0u;
+                            scalar_gf32_apply_lut_4bytes(lut, s0[i], s0[i + 1u], s1[i], s1[i + 1u], y0, y1, y2, y3);
+                            d0[i]      = static_cast<uint8_t>(d0[i] ^ y0);
+                            d0[i + 1u] = static_cast<uint8_t>(d0[i + 1u] ^ y1);
+                            d1[i]      = static_cast<uint8_t>(d1[i] ^ y2);
+                            d1[i + 1u] = static_cast<uint8_t>(d1[i + 1u] ^ y3);
+                        }
+                    }
+                }
+                initialized = true;
+                continue;
+            }
+            const uint16_t k0  = static_cast<uint16_t>(cf & 0xFFFFu);
+            const uint16_t k1  = static_cast<uint16_t>((cf >> 16u) & 0xFFFFu);
+            const uint16_t k1x = scalar_gf16_x2000(k1);
+            const uint16_t k01 = static_cast<uint16_t>(k0 ^ k1);
+            for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                const std::size_t base_off = blk * block_stride;
+                uint8_t* const d0 = outputs[r] + base_off;
+                uint8_t* const d1 = d0 + plane_bytes;
+                const uint8_t* const s0 = inputs[c] + base_off;
+                const uint8_t* const s1 = s0 + plane_bytes;
                 if (!initialized) {
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
@@ -694,7 +1608,6 @@ LYNX_NOINLINE void gf32_split_matvec_scalar(
                         scalar_store_u16_le(d0 + i, y0);
                         scalar_store_u16_le(d1 + i, y1);
                     }
-                    initialized = true;
                 } else {
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma loop(no_vector)
@@ -710,9 +1623,13 @@ LYNX_NOINLINE void gf32_split_matvec_scalar(
                     }
                 }
             }
-            if (!initialized) {
-                std::memset(d0, 0, half_n);
-                std::memset(d1, 0, half_n);
+            initialized = true;
+        }
+        if (!initialized) {
+            for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
+                const std::size_t base_off = blk * block_stride;
+                std::memset(outputs[r] + base_off, 0, half_n);
+                std::memset(outputs[r] + base_off + plane_bytes, 0, half_n);
             }
         }
     }

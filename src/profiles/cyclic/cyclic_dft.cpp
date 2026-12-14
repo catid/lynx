@@ -167,30 +167,34 @@ constexpr GrayTableG4 make_gray_g4() noexcept {
         }
         uint32_t counts[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         uint8_t ranks[kDftAlphaG4] = {};
-        for (uint32_t w = 0u; w < kDftAlphaG4; ++w) {
-            uint32_t z[3] = {0u, 0u, 0u};
-            unpack_coords_ce(3u, w, z);
-            const uint32_t sum_mod = (z[0] + z[1] + z[2]) % kDftM;
-            uint32_t sig = 0u;
-            for (uint32_t bi = 0u; bi < 3u; ++bi) {
-                const uint32_t b = other[bi];
-                const bool pred = (b < 3u) ? (z[b] == 0u) : (sum_mod == 0u);
-                if (pred) {
-                    sig |= (1u << (2u - bi));
+        uint32_t w = 0u;
+        for (uint32_t z2 = 0u; z2 < kDftM; ++z2) {
+            for (uint32_t z1 = 0u; z1 < kDftM; ++z1) {
+                for (uint32_t z0 = 0u; z0 < kDftM; ++z0, ++w) {
+                    const uint32_t z[3] = {z0, z1, z2};
+                    const uint32_t sum_mod = (z0 + z1 + z2) % kDftM;
+                    uint32_t sig = 0u;
+                    for (uint32_t bi = 0u; bi < 3u; ++bi) {
+                        const uint32_t b = other[bi];
+                        const bool pred = (b < 3u) ? (z[b] == 0u) : (sum_mod == 0u);
+                        if (pred) {
+                            sig |= (1u << (2u - bi));
+                        }
+                    }
+                    const uint8_t rk = kGrayRank3[sig];
+                    ranks[w] = rk;
+                    ++counts[rk];
                 }
             }
-            const uint8_t rk = kGrayRank3[sig];
-            ranks[w] = rk;
-            ++counts[rk];
         }
         uint32_t off[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         for (uint32_t r = 1u; r < 8u; ++r) {
             off[r] = off[r - 1u] + counts[r - 1u];
         }
-        for (uint32_t w = 0u; w < kDftAlphaG4; ++w) {
-            const uint32_t p = off[ranks[w]]++;
-            tbl.phys[a][w] = static_cast<uint16_t>(p);
-            tbl.logi[a][p] = static_cast<uint16_t>(w);
+        for (uint32_t wi = 0u; wi < kDftAlphaG4; ++wi) {
+            const uint32_t p = off[ranks[wi]]++;
+            tbl.phys[a][wi] = static_cast<uint16_t>(p);
+            tbl.logi[a][p] = static_cast<uint16_t>(wi);
         }
     }
     return tbl;
@@ -199,6 +203,128 @@ constexpr GrayTableG4 make_gray_g4() noexcept {
 // Pure .rodata shared Gray-bucket lookup tables (zero .init_array, zero COMDAT).
 constinit const GrayTableG3 kGrayG3 = make_gray_g3();
 constinit const GrayTableG4 kGrayG4 = make_gray_g4();
+
+// Pure .rodata O(1) Gray-bucket foreign-helper extent table (<= 2 runs per (helper_g, target_g)!).
+struct GrayExtPair {
+    uint16_t start[2];
+    uint16_t count[2];
+    uint8_t  num_ext;
+};
+
+struct GrayExtentTable {
+    GrayExtPair g3[3][3];
+    GrayExtPair g4[4][4];
+};
+
+// Closed-form bucket-level builder (< 1,000 constexpr steps — well under Clang's 1M default!):
+// Every subset of d <= dims predicates over (Z/15Z)^dims is linearly independent, so a bucket
+// with popcount(sig) == p has exact size (15 - 1)^(dims - p) = 14^(dims - p)!
+constexpr GrayExtentTable make_gray_extent_table() noexcept {
+    GrayExtentTable t{};
+
+    // dims == 2 (G3): sig_of_rk2 is the inverse of kGrayRank2 = {0, 1, 3, 2}.
+    constexpr uint8_t kSigOfRk2[4]  = {0u, 1u, 3u, 2u};
+    constexpr uint16_t kCntOfRk2[4] = {196u, 14u, 1u, 14u};
+    constexpr uint16_t kOffOfRk2[4] = {0u, 196u, 210u, 211u};
+    for (uint32_t gj = 0u; gj < 3u; ++gj) {
+        uint32_t other[2] = {0u, 0u};
+        uint32_t oi = 0u;
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            if (b != gj) {
+                other[oi++] = b;
+            }
+        }
+        for (uint32_t tg = 0u; tg < 3u; ++tg) {
+            if (gj == tg) {
+                t.g3[gj][tg].start[0] = 0u;
+                t.g3[gj][tg].count[0] = static_cast<uint16_t>(kDftAlphaG3);
+                t.g3[gj][tg].num_ext  = 1u;
+                continue;
+            }
+            const uint32_t bit_mask = (tg == other[0]) ? 2u : 1u;
+            uint8_t n = 0u;
+            bool in_run = false;
+            uint16_t run_s = 0u;
+            uint16_t run_c = 0u;
+            for (uint32_t rk = 0u; rk < 4u; ++rk) {
+                const bool need = (kSigOfRk2[rk] & bit_mask) != 0u;
+                if (need) {
+                    if (!in_run) {
+                        in_run = true;
+                        run_s = kOffOfRk2[rk];
+                        run_c = kCntOfRk2[rk];
+                    } else {
+                        run_c = static_cast<uint16_t>(run_c + kCntOfRk2[rk]);
+                    }
+                } else if (in_run) {
+                    t.g3[gj][tg].start[n] = run_s;
+                    t.g3[gj][tg].count[n] = run_c;
+                    ++n;
+                    in_run = false;
+                }
+            }
+            if (in_run) {
+                t.g3[gj][tg].start[n] = run_s;
+                t.g3[gj][tg].count[n] = run_c;
+                ++n;
+            }
+            t.g3[gj][tg].num_ext = n;
+        }
+    }
+
+    // dims == 3 (G4): sig_of_rk3 is the inverse of kGrayRank3 = {0, 1, 3, 2, 7, 6, 4, 5}.
+    constexpr uint8_t kSigOfRk3[8]  = {0u, 1u, 3u, 2u, 6u, 7u, 5u, 4u};
+    constexpr uint16_t kCntOfRk3[8] = {2744u, 196u, 14u, 196u, 14u, 1u, 14u, 196u};
+    constexpr uint16_t kOffOfRk3[8] = {0u, 2744u, 2940u, 2954u, 3150u, 3164u, 3165u, 3179u};
+    for (uint32_t gj = 0u; gj < 4u; ++gj) {
+        uint32_t other[3] = {0u, 0u, 0u};
+        uint32_t oi = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            if (b != gj) {
+                other[oi++] = b;
+            }
+        }
+        for (uint32_t tg = 0u; tg < 4u; ++tg) {
+            if (gj == tg) {
+                t.g4[gj][tg].start[0] = 0u;
+                t.g4[gj][tg].count[0] = static_cast<uint16_t>(kDftAlphaG4);
+                t.g4[gj][tg].num_ext  = 1u;
+                continue;
+            }
+            const uint32_t bit_mask = (tg == other[0]) ? 4u : ((tg == other[1]) ? 2u : 1u);
+            uint8_t n = 0u;
+            bool in_run = false;
+            uint16_t run_s = 0u;
+            uint16_t run_c = 0u;
+            for (uint32_t rk = 0u; rk < 8u; ++rk) {
+                const bool need = (kSigOfRk3[rk] & bit_mask) != 0u;
+                if (need) {
+                    if (!in_run) {
+                        in_run = true;
+                        run_s = kOffOfRk3[rk];
+                        run_c = kCntOfRk3[rk];
+                    } else {
+                        run_c = static_cast<uint16_t>(run_c + kCntOfRk3[rk]);
+                    }
+                } else if (in_run) {
+                    t.g4[gj][tg].start[n] = run_s;
+                    t.g4[gj][tg].count[n] = run_c;
+                    ++n;
+                    in_run = false;
+                }
+            }
+            if (in_run) {
+                t.g4[gj][tg].start[n] = run_s;
+                t.g4[gj][tg].count[n] = run_c;
+                ++n;
+            }
+            t.g4[gj][tg].num_ext = n;
+        }
+    }
+    return t;
+}
+
+constinit const GrayExtentTable kGrayExt = make_gray_extent_table();
 
 inline uint16_t phys_of_log_fast(const DftPlan& plan, uint32_t grp, uint32_t w) noexcept {
     if (plan.layout == static_cast<uint32_t>(LYNX_LAYOUT_LINEAR)) {
@@ -570,6 +696,27 @@ uint16_t dft_logical_of_phys(const DftPlan& plan, uint32_t group, uint32_t phys_
     return log_of_phys_fast(plan, group, phys_p);
 }
 
+uint32_t dft_gray_foreign_runs(uint32_t dims,
+                               uint32_t helper_grp,
+                               uint32_t target_grp,
+                               uint32_t start_out[2],
+                               uint32_t count_out[2]) noexcept {
+    if (dims != 2u && dims != 3u) {
+        return 0u;
+    }
+    const uint32_t max_g = (dims == 2u) ? 3u : 4u;
+    if (helper_grp >= max_g || target_grp >= max_g) {
+        return 0u;
+    }
+    const GrayExtPair& ep = (dims == 2u) ? kGrayExt.g3[helper_grp][target_grp]
+                                         : kGrayExt.g4[helper_grp][target_grp];
+    for (uint32_t i = 0u; i < ep.num_ext; ++i) {
+        start_out[i] = ep.start[i];
+        count_out[i] = ep.count[i];
+    }
+    return ep.num_ext;
+}
+
 size_t dft_scratch_bytes(const DftPlan& plan) noexcept {
     const size_t inv_bytes = static_cast<size_t>(plan.alpha) *
                              static_cast<size_t>(plan.r) *
@@ -891,6 +1038,22 @@ LynxResult dft_plan_single_repair(const DftPlan& plan,
     const uint32_t a_star = plan.node_group[target];
 
     // Pass 1: Count exact total extents needed BEFORE touching any output buffer.
+    // Under GRAY_BUCKET, lookup per-(gj, a_star) extent counts in O(1) from kGrayExt!
+    // Under LINEAR, foreign extents are independent of gj so compute once in O(alpha) instead of O(n * alpha)!
+    const bool is_gray = (plan.layout != static_cast<uint32_t>(LYNX_LAYOUT_LINEAR));
+    uint32_t linear_foreign_ext_cnt = 0u;
+    if (!is_gray) {
+        bool in_run = false;
+        for (uint32_t phys = 0u; phys < plan.alpha; ++phys) {
+            const bool need = eval_predicate_ce(plan.dims, phys, a_star);
+            if (need && !in_run) {
+                in_run = true;
+                ++linear_foreign_ext_cnt;
+            } else if (!need && in_run) {
+                in_run = false;
+            }
+        }
+    }
     size_t needed_extents = 0u;
     for (uint32_t j = 0u; j < plan.n; ++j) {
         if (j == target) {
@@ -899,18 +1062,12 @@ LynxResult dft_plan_single_repair(const DftPlan& plan,
         const uint32_t gj = plan.node_group[j];
         if (gj == a_star) {
             needed_extents += 1u;
+        } else if (is_gray) {
+            const GrayExtPair& ep = (plan.g == 3u) ? kGrayExt.g3[gj][a_star]
+                                                   : kGrayExt.g4[gj][a_star];
+            needed_extents += ep.num_ext;
         } else {
-            bool in_run = false;
-            for (uint32_t phys = 0u; phys < plan.alpha; ++phys) {
-                const uint32_t w = log_of_phys_fast(plan, gj, phys);
-                const bool need = eval_predicate_ce(plan.dims, w, a_star);
-                if (need && !in_run) {
-                    in_run = true;
-                    ++needed_extents;
-                } else if (!need && in_run) {
-                    in_run = false;
-                }
-            }
+            needed_extents += linear_foreign_ext_cnt;
         }
     }
     if (needed_extents > 0u && extents_buf == nullptr) {
@@ -937,6 +1094,9 @@ LynxResult dft_plan_single_repair(const DftPlan& plan,
     size_t ext_cursor = 0u;
     uint64_t total_subpkts = 0u;
     uint32_t max_extents = 0u;
+    const uint32_t foreign_sub_cnt = plan.alpha / kDftM;
+    bool linear_first_done = false;
+    size_t linear_first_off = 0u;
 
     for (uint32_t j = 0u; j < plan.n; ++j) {
         if (j == target) {
@@ -953,14 +1113,31 @@ LynxResult dft_plan_single_repair(const DftPlan& plan,
             extents_buf[ext_cursor].start_phys = 0u;
             extents_buf[ext_cursor].count = static_cast<uint16_t>(plan.alpha);
             ++ext_cursor;
+        } else if (is_gray) {
+            const GrayExtPair& ep = (plan.g == 3u) ? kGrayExt.g3[gj][a_star]
+                                                   : kGrayExt.g4[gj][a_star];
+            hp.subpacket_count = foreign_sub_cnt;
+            hp.extent_count = ep.num_ext;
+            for (uint32_t e = 0u; e < ep.num_ext; ++e) {
+                extents_buf[ext_cursor].start_phys = ep.start[e];
+                extents_buf[ext_cursor].count = ep.count[e];
+                ++ext_cursor;
+            }
+        } else if (linear_first_done) {
+            memcpy(extents_buf + ext_cursor,
+                   extents_buf + linear_first_off,
+                   static_cast<size_t>(linear_foreign_ext_cnt) * sizeof(DftExtent));
+            ext_cursor += linear_foreign_ext_cnt;
+            hp.subpacket_count = foreign_sub_cnt;
+            hp.extent_count = linear_foreign_ext_cnt;
         } else {
+            linear_first_off = ext_cursor;
             uint32_t ext_cnt = 0u;
             uint32_t sub_cnt = 0u;
             bool in_run = false;
             uint32_t run_start = 0u;
             for (uint32_t phys = 0u; phys < plan.alpha; ++phys) {
-                const uint32_t w = log_of_phys_fast(plan, gj, phys);
-                const bool need = eval_predicate_ce(plan.dims, w, a_star);
+                const bool need = eval_predicate_ce(plan.dims, phys, a_star);
                 if (need) {
                     ++sub_cnt;
                     if (!in_run) {
@@ -983,6 +1160,7 @@ LynxResult dft_plan_single_repair(const DftPlan& plan,
             }
             hp.subpacket_count = sub_cnt;
             hp.extent_count = ext_cnt;
+            linear_first_done = true;
         }
         total_subpkts += hp.subpacket_count;
         if (hp.extent_count > max_extents) {

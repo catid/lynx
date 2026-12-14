@@ -2795,6 +2795,128 @@ void test_suite9_cycle1_edge_coverage() {
     }
 }
 
+/* ========================================================================== */
+/* Suite 10: Cycle-2 Moore-Butterfly, Decoupled Schur, Local-Peeled AS4 & 6-ISA */
+/* ========================================================================== */
+
+void test_suite10_cycle2_edge_coverage() {
+    std::printf("[10/10] Testing Cycle-2 Moore-Butterfly, Decoupled Schur, Local-Peeled AS4 & 6-ISA parity...\n");
+
+    /* 1. 1009 SCALAR_64_8_8: field-split m==1, singleton+multi, hi4 extra8 & compact fallback, non-hi4 & glob_ecnt>=2 */
+    {
+        LrcPlan s64;
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_SCALAR_64_8_8, 64u, 8u, 8u, nullptr, &s64) == LYNX_SUCCESS);
+        const std::size_t sbs[4] = {4096u, 4100u, 8224u, 16384u};
+        for (std::size_t si = 0u; si < 4u; ++si) {
+            const std::size_t sb = sbs[si];
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 1u}, 10000u + 20u * si);                         /* m==1 field-split */
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 64u}, 10001u + 20u * si);                        /* m==1 local erased */
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 1u, 8u}, 10002u + 20u * si);                     /* singleton + m==1 */
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 1u, 2u, 8u, 9u, 10u}, 10003u + 20u * si);        /* hi4 extra8 (mg=2) */
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 1u, 8u, 9u, 16u, 17u, 24u, 25u}, 10004u + 20u * si); /* hi4 mg=4 (compact on 4K!) */
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 1u, 76u, 77u, 78u, 79u}, 10005u + 20u * si);     /* globals 4..7 erased -> non-hi4 + glob_ecnt=4 */
+            verify_multi_isa_encode_and_decode(s64, sb, {0u, 1u, 8u, 9u, 76u, 77u, 78u, 79u}, 10006u + 20u * si); /* non-hi4 m=2 + glob_ecnt=4 */
+            verify_multi_isa_encode_and_decode(s64, sb, {72u}, 10007u + 20u * si);                            /* single global row 0 */
+            verify_multi_isa_encode_and_decode(s64, sb, {79u}, 10008u + 20u * si);                            /* single global row 7 */
+        }
+    }
+
+    /* 2. D64 / A64 Transpose: S=4096 (plane_b=32 < 128 cliff), S=20480 (plane_b=160 tail), S=65536 (multi-strip),
+     *    all_hi4 + decoupled Schur, all_hi4 + coupled Schur (groups 4,5), !all_hi4 (U=6), local pivot erased! */
+    {
+        LrcPlan d64, a64;
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_D64_TRANSPOSE, 64u, 8u, 8u, nullptr, &d64) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_A64_TRANSPOSE, 64u, 8u, 8u, nullptr, &a64) == LYNX_SUCCESS);
+        const std::size_t sbs[3] = {4096u, 20480u, 65536u};
+        for (std::size_t si = 0u; si < 3u; ++si) {
+            const std::size_t sb = sbs[si];
+            verify_multi_isa_encode_and_decode(d64, sb, {64u, 0u}, 10100u + 20u * si);                        /* Mode 2 sa==0 (L0 erased) */
+            verify_multi_isa_encode_and_decode(d64, sb, {0u, 1u, 2u, 8u, 9u, 10u}, 10101u + 20u * si);        /* hi4 + decoupled Schur */
+            verify_multi_isa_encode_and_decode(d64, sb, {32u, 33u, 34u, 40u, 41u, 42u}, 10102u + 20u * si);   /* hi4 + COUPLED Schur (groups 4,5!) */
+            verify_multi_isa_encode_and_decode(d64, sb, {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u}, 10103u + 20u * si); /* !all_hi4 (U=6 -> all8!) */
+            verify_multi_isa_encode_and_decode(d64, sb, {64u, 0u, 1u, 65u, 8u, 9u}, 10104u + 20u * si);       /* piv_slot==0 (local erased in Mode 3A) */
+
+            const uint32_t g1 = a64.group_starts[1], g2 = a64.group_starts[2];
+            const uint32_t g4 = a64.group_starts[4], g5 = a64.group_starts[5];
+            verify_multi_isa_encode_and_decode(a64, sb, {65u, g1 + 8u}, 10110u + 20u * si);                   /* A64 Mode 2 L1 + s==8 erased */
+            verify_multi_isa_encode_and_decode(a64, sb, {g1, g1 + 1u, g1 + 2u, g2, g2 + 1u, g2 + 2u}, 10111u + 20u * si); /* hi4 + decoupled */
+            verify_multi_isa_encode_and_decode(a64, sb, {g4, g4 + 1u, g4 + 2u, g5, g5 + 1u, g5 + 2u}, 10112u + 20u * si); /* hi4 + COUPLED (groups 4,5!) */
+            verify_multi_isa_encode_and_decode(a64, sb, {g1, g1 + 1u, g1 + 2u, g1 + 3u, g2, g2 + 1u, g2 + 2u, g2 + 3u}, 10113u + 20u * si); /* !all_hi4 U=6 */
+            verify_multi_isa_encode_and_decode(a64, sb, {0u, 72u, g1, g1 + 1u}, 10114u + 20u * si);           /* A64 group 0 (data+global) + group 1 */
+        }
+    }
+
+    /* 3. D32 / A32 Transpose: S=4096 (eo4 enc / eo16 dec), S=32768 (4K eo16), S=65536 (8K eo16),
+     *    decoupled (U=2, mg=1) vs coupled (U=4, mg=2), Mode 2 sa==0, piv_slot==0! */
+    {
+        LrcPlan d32, a32;
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_D32_TRANSPOSE, 32u, 4u, 4u, nullptr, &d32) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_ARENA_A32_TRANSPOSE, 32u, 4u, 4u, nullptr, &a32) == LYNX_SUCCESS);
+        const std::size_t sbs[3] = {4096u, 32768u, 65536u};
+        for (std::size_t si = 0u; si < 3u; ++si) {
+            const std::size_t sb = sbs[si];
+            verify_multi_isa_encode_and_decode(d32, sb, {32u, 0u}, 10200u + 20u * si);                        /* Mode 2 sa==0 */
+            verify_multi_isa_encode_and_decode(d32, sb, {0u, 1u, 2u}, 10201u + 20u * si);                     /* Mode 3A decoupled (U=2, mg=1) */
+            verify_multi_isa_encode_and_decode(d32, sb, {0u, 1u, 2u, 8u, 9u, 10u}, 10202u + 20u * si);        /* Mode 3A coupled (U=4, mg=2) */
+            verify_multi_isa_encode_and_decode(d32, sb, {32u, 0u, 1u, 33u, 8u, 9u}, 10203u + 20u * si);       /* Mode 3A piv_slot==0 */
+
+            const uint32_t g0 = a32.group_starts[0], g1 = a32.group_starts[1];
+            verify_multi_isa_encode_and_decode(a32, sb, {32u, g0}, 10210u + 20u * si);                        /* A32 Mode 2 g0 L0+data */
+            verify_multi_isa_encode_and_decode(a32, sb, {36u, g0}, 10211u + 20u * si);                        /* A32 Mode 2 g0 global+data */
+            verify_multi_isa_encode_and_decode(a32, sb, {g1, g1 + 1u, g1 + 2u}, 10212u + 20u * si);           /* A32 decoupled (U=2, mg=1) */
+            verify_multi_isa_encode_and_decode(a32, sb, {g0, g0 + 1u, g0 + 2u, g1, g1 + 1u, g1 + 2u}, 10213u + 20u * si); /* A32 coupled */
+        }
+    }
+
+    /* 4. AS_PACK4_LW & AS_PACK4_RF: local-peeled multi-loss (n_np=0, RF flip=true & false, local erased, 6-loss, sparse B_hi) */
+    {
+        const LrcArenaVariant as_vars[2] = {LRC_VAR_ARENA_AS_PACK4_LW, LRC_VAR_ARENA_AS_PACK4_RF};
+        const std::size_t sbs[2] = {4096u, 65536u};
+        for (std::size_t vi = 0u; vi < 2u; ++vi) {
+            LrcPlan plan;
+            CHECK(lrc_plan_init(as_vars[vi], 16u, 2u, 4u, nullptr, &plan) == LYNX_SUCCESS);
+            for (std::size_t si = 0u; si < 2u; ++si) {
+                const std::size_t sb = sbs[si];
+                const std::size_t seed = 10300u + 40u * vi + 20u * si;
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 8u, 18u}, seed + 0u);                       /* n_np == 0 (piv < 4) */
+                verify_multi_isa_encode_and_decode(plan, sb, {5u, 13u, 18u, 19u}, seed + 1u);                 /* n_np == 0 (RF piv >= 4 B_g flip!) */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 5u, 8u, 13u, 18u}, seed + 2u);              /* RF flip==true (piv<4, np>=4) */
+                verify_multi_isa_encode_and_decode(plan, sb, {4u, 5u, 12u, 13u, 18u}, seed + 3u);             /* RF piv>=4, np>=4 (flip==false) */
+                verify_multi_isa_encode_and_decode(plan, sb, {4u, 0u, 12u, 8u, 18u}, seed + 4u);              /* RF piv>=4, np<4 (reversed order) */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 1u, 16u, 8u, 9u, 17u}, seed + 5u);          /* BOTH locals erased (has_hl={F,F}) */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 1u, 16u, 8u, 9u}, seed + 6u);               /* L0 erased, L1 peeled */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 1u, 2u, 8u, 9u, 10u}, seed + 7u);           /* 6-loss max MR (data only) */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 1u, 2u, 3u, 4u, 8u}, seed + 8u);            /* 5 in g0 + 1 in g1 */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 1u, 16u, 18u, 19u}, seed + 9u);             /* 2 data + L0 + 2 globals (excess=4) */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 1u, 8u, 18u, 19u, 20u}, seed + 12u);        /* 2 in g0 + 1 in g1 + 3 globals (6-loss!) */
+                verify_multi_isa_encode_and_decode(plan, sb, {0u, 16u}, seed + 10u);                          /* pairS data+L0 */
+                verify_multi_isa_encode_and_decode(plan, sb, {18u, 19u}, seed + 11u);                         /* pair globals (K=6) */
+            }
+        }
+    }
+
+    /* 5. Profile 308 (SCALAR 13G/80X L1D-tiled parity) & Profile 309 (2-stage factored decode_multi nu=1..4) */
+    {
+        LrcPlan p308, p309;
+        CHECK(lrc_plan_init(LRC_VAR_P308_H4_ORBIT, 16u, 2u, 4u, nullptr, &p308) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_P309_H4_SHIFT4, 16u, 2u, 4u, nullptr, &p309) == LYNX_SUCCESS);
+        verify_multi_isa_encode_and_decode(p308, 2048u,  {0u, 1u, 8u, 9u, 18u}, 10400u);
+        verify_multi_isa_encode_and_decode(p308, 2080u,  {0u, 1u, 8u, 9u, 18u}, 10401u); /* odd tail > 2K L1D tile */
+        verify_multi_isa_encode_and_decode(p308, 65536u, {0u, 1u, 8u, 9u, 18u}, 10402u);
+
+        const std::size_t sbs9[3] = {64u, 4096u, 65536u};
+        for (std::size_t si = 0u; si < 3u; ++si) {
+            const std::size_t sb = sbs9[si];
+            verify_multi_isa_encode_and_decode(p309, sb, {0u, 1u, 8u}, 10410u + 10u * si);                    /* singleton + nu=1 */
+            verify_multi_isa_encode_and_decode(p309, sb, {0u, 1u, 18u}, 10411u + 10u * si);                   /* nu=1 + global */
+            verify_multi_isa_encode_and_decode(p309, sb, {0u, 1u, 8u, 9u, 18u}, 10412u + 10u * si);           /* nu=2 + global */
+            verify_multi_isa_encode_and_decode(p309, sb, {0u, 1u, 2u, 8u, 9u, 18u}, 10413u + 10u * si);       /* nu=3 + global */
+            verify_multi_isa_encode_and_decode(p309, sb, {0u, 1u, 2u, 8u, 9u, 10u}, 10414u + 10u * si);       /* nu=4 max MR */
+            verify_multi_isa_encode_and_decode(p309, sb, {0u, 1u, 16u, 18u}, 10415u + 10u * si);              /* local + global */
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2807,6 +2929,7 @@ int main() {
     test_suite7_e15_security_gate();
     test_suite8_api_negative();
     test_suite9_cycle1_edge_coverage();
-    std::printf("ALL TRACK D (D0 + D1 + D2 + Cycle-1) TESTS PASSED (%u assertions verified across all 14 variants)!\n", g_checks);
+    test_suite10_cycle2_edge_coverage();
+    std::printf("ALL TRACK D (D0 + D1 + D2 + Cycle-1 + Cycle-2) TESTS PASSED (%u assertions verified across all 14 variants)!\n", g_checks);
     return 0;
 }

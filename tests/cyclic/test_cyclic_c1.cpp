@@ -2288,6 +2288,543 @@ void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isa
     printf("  PASS: Cycle-1 +0 B WS contracts, partial tiles, r>16, & R2 regressions passed.\n");
 }
 
+// ============================================================================
+// Test 7: Cycle-2 Fast 4KiB Planner Parity, Direct Repair, T4/B_Q, Axis-Pruned
+//         DFT + PFA-15, Rader-NTT255, Paired-ZMM, spec_in_staged, & bp_8way Verify
+// ============================================================================
+void test_cycle2_optimizations_and_edge_cases(const std::vector<LynxCpuIsa>& isas) {
+    printf("[Test 7] Cycle-2 fast 4KiB planner parity, T4/B_Q, axis-pruned DFT, Rader-NTT255 & bp_8way...\n");
+
+    // 7a) Bit-exact differential parity: default 4 KiB planner fast path (limits == nullptr)
+    //     vs generic coalesce_io_ranges (explicit identical 4 KiB LYNX_IO_MIN_BYTES limits)
+    //     across ALL 6 Cyclic profiles, multiple targets, and multiple shard sizes!
+    {
+        struct PlanCase {
+            LynxProfile prof;
+            LynxLayout  layout;
+            uint32_t    k;
+            uint32_t    r;
+            size_t      sb;
+            uint32_t    targets[3];
+        };
+        static const PlanCase kPlanCases[7] = {
+            {LYNX_PROFILE_CYCLIC_DFT_G3,      LYNX_LAYOUT_GRAY_BUCKET, 44u, 16u,   72000u, {0u, 22u, 44u}},
+            {LYNX_PROFILE_CYCLIC_DFT_G4,      LYNX_LAYOUT_GRAY_BUCKET, 64u, 16u,  216000u, {0u, 21u, 64u}},
+            {LYNX_PROFILE_CYCLIC_F2_255,      LYNX_LAYOUT_AUTO,        64u, 16u,   65536u, {0u, 17u, 64u}},
+            {LYNX_PROFILE_CYCLIC_F2_257,      LYNX_LAYOUT_AUTO,        64u, 16u,   65536u, {0u, 13u, 64u}},
+            {LYNX_PROFILE_CYCLIC_F2_257,      LYNX_LAYOUT_AUTO,        64u, 16u, 1048576u, {0u, 33u, 64u}},
+            {LYNX_PROFILE_CYCLIC_F2_4369,     LYNX_LAYOUT_AUTO,        64u, 16u,  262144u, {0u, 15u, 64u}},
+            {LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_AUTO,        64u, 16u,   65536u, {0u, 16u, 64u}},
+        };
+
+        lynx_io_limits_t ref_lim{};
+        ref_lim.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
+        ref_lim.policy       = LYNX_IO_MIN_BYTES;
+        ref_lim.sector_bytes = 4096u;
+        ref_lim.max_transfer = UINT64_MAX;
+
+        for (size_t ci = 0u; ci < 7u; ++ci) {
+            const PlanCase& pc = kPlanCases[ci];
+            const lynx_config_t cfg = make_cfg(pc.prof, pc.layout, pc.k, pc.r, 0u);
+            CyclicEnginePlan pl{};
+            CHECK_EQ(cyclic_engine_init(&pl, &cfg, LYNX_ISA_AUTO), LYNX_SUCCESS);
+
+            size_t me = 0u, ms = 0u, mm = 0u;
+            CHECK_EQ(cyclic_engine_plan_repair_bounds(pl, 1u, &me, &ms, &mm), LYNX_SUCCESS);
+
+            for (uint32_t ti = 0u; ti < 3u; ++ti) {
+                const uint32_t tgt = pc.targets[ti];
+                CyclicRepairPlanRequest r_fast{};
+                r_fast.targets      = &tgt;
+                r_fast.target_count = 1u;
+                r_fast.method       = LYNX_REPAIR_AUTO;
+                r_fast.limits       = nullptr;
+
+                CyclicRepairPlanRequest r_ref = r_fast;
+                r_ref.limits = &ref_lim;
+
+                size_t pws_f = 0u, pws_r = 0u;
+                CHECK_EQ(cyclic_engine_plan_repair_workspace_bytes(pl, pc.sb, &r_fast, &pws_f), LYNX_SUCCESS);
+                CHECK_EQ(cyclic_engine_plan_repair_workspace_bytes(pl, pc.sb, &r_ref,  &pws_r), LYNX_SUCCESS);
+                AlignedBuf ws_f(pws_f);
+                AlignedBuf ws_r(pws_r);
+
+                std::vector<lynx_range_t>  ex_f(me), ex_r(me);
+                std::vector<lynx_source_t> sr_f(ms), sr_r(ms);
+                std::vector<lynx_piece_t>  mp_f(mm), mp_r(mm);
+                lynx_internal::io::CoalesceOutputs io_f{}, io_r{};
+                io_f.exact = ex_f.data(); io_f.exact_cap = me;
+                io_f.sources = sr_f.data(); io_f.sources_cap = ms;
+                io_f.map = mp_f.data(); io_f.map_cap = mm;
+                io_r.exact = ex_r.data(); io_r.exact_cap = me;
+                io_r.sources = sr_r.data(); io_r.sources_cap = ms;
+                io_r.map = mp_r.data(); io_r.map_cap = mm;
+
+                CHECK_EQ(cyclic_engine_plan_repair(pl, pc.sb, &r_fast, ws_f.ptr, ws_f.bytes, &io_f), LYNX_SUCCESS);
+                CHECK_EQ(cyclic_engine_plan_repair(pl, pc.sb, &r_ref,  ws_r.ptr, ws_r.bytes, &io_r), LYNX_SUCCESS);
+
+                CHECK_EQ(io_f.exact_count,  io_r.exact_count);
+                CHECK_EQ(io_f.source_count, io_r.source_count);
+                CHECK_EQ(io_f.map_count,    io_r.map_count);
+                CHECK_EQ(io_f.stats.logical_bytes,       io_r.stats.logical_bytes);
+                CHECK_EQ(io_f.stats.cached_bytes,        io_r.stats.cached_bytes);
+                CHECK_EQ(io_f.stats.physical_bytes,      io_r.stats.physical_bytes);
+                CHECK_EQ(io_f.stats.overread_bytes,      io_r.stats.overread_bytes);
+                CHECK_EQ(io_f.stats.helper_count,        io_r.stats.helper_count);
+                CHECK_EQ(io_f.stats.read_count,          io_r.stats.read_count);
+                CHECK_EQ(io_f.stats.max_helper_bytes,    io_r.stats.max_helper_bytes);
+                CHECK_EQ(io_f.stats.max_helper_extents,  io_r.stats.max_helper_extents);
+                CHECK(memcmp(&io_f.stats.helpers, &io_r.stats.helpers, sizeof(lynx_mask_t)) == 0);
+                // Independent logical-range sanity check: sorted, disjoint, non-empty, in-bounds!
+                CHECK(io_f.exact_count > 0u);
+                uint64_t sum_logical = 0u;
+                for (size_t ei = 0u; ei < io_f.exact_count; ++ei) {
+                    CHECK(ex_f[ei].len > 0u);
+                    CHECK(ex_f[ei].off + ex_f[ei].len <= pc.sb);
+                    sum_logical += ex_f[ei].len;
+                    if (ei > 0u) {
+                        CHECK(ex_f[ei - 1u].node < ex_f[ei].node ||
+                              (ex_f[ei - 1u].node == ex_f[ei].node &&
+                               ex_f[ei - 1u].off + ex_f[ei - 1u].len <= ex_f[ei].off));
+                    }
+                }
+                CHECK_EQ(sum_logical, io_f.stats.logical_bytes);
+                if (io_f.exact_count == io_r.exact_count) {
+                    CHECK(memcmp(ex_f.data(), ex_r.data(), io_f.exact_count * sizeof(lynx_range_t)) == 0);
+                }
+                if (io_f.source_count == io_r.source_count) {
+                    CHECK(memcmp(sr_f.data(), sr_r.data(), io_f.source_count * sizeof(lynx_source_t)) == 0);
+                }
+                if (io_f.map_count == io_r.map_count) {
+                    CHECK(memcmp(mp_f.data(), mp_r.data(), io_f.map_count * sizeof(lynx_piece_t)) == 0);
+                }
+
+                // Atomicity & error guards on fast path (ti == 0): STORAGE_TOO_SMALL + INVALID_ARGUMENT!
+                if (ti == 0u && io_f.exact_count > 1u && io_f.source_count > 1u) {
+                    std::vector<lynx_range_t>  ex_s(me), ex_ref_s(me);
+                    std::vector<lynx_source_t> sr_s(ms), sr_ref_s(ms);
+                    std::vector<lynx_piece_t>  mp_s(mm), mp_ref_s(mm);
+                    memset(ex_s.data(), 0xA5, ex_s.size() * sizeof(lynx_range_t));
+                    memset(sr_s.data(), 0xA5, sr_s.size() * sizeof(lynx_source_t));
+                    memset(mp_s.data(), 0xA5, mp_s.size() * sizeof(lynx_piece_t));
+                    ex_ref_s = ex_s;
+                    sr_ref_s = sr_s;
+                    mp_ref_s = mp_s;
+                    lynx_internal::io::CoalesceOutputs small_io = io_f;
+                    small_io.exact = ex_s.data();
+                    small_io.sources = sr_s.data();
+                    small_io.map = mp_s.data();
+                    small_io.sources_cap = io_f.source_count - 1u;
+                    small_io.exact_count = 777u;
+                    small_io.source_count = 888u;
+                    small_io.map_count = 999u;
+                    memset(&small_io.stats, 0x5A, sizeof(small_io.stats));
+                    const lynx_internal::io::CoalesceStats stats_sent = small_io.stats;
+                    CHECK_EQ(cyclic_engine_plan_repair(pl, pc.sb, &r_fast, ws_f.ptr, ws_f.bytes, &small_io),
+                             LYNX_STORAGE_TOO_SMALL);
+                    CHECK_EQ(small_io.exact_count,  io_f.exact_count);
+                    CHECK_EQ(small_io.source_count, io_f.source_count);
+                    CHECK_EQ(small_io.map_count,    io_f.map_count);
+                    CHECK(memcmp(ex_s.data(), ex_ref_s.data(), ex_s.size() * sizeof(lynx_range_t)) == 0);
+                    CHECK(memcmp(sr_s.data(), sr_ref_s.data(), sr_s.size() * sizeof(lynx_source_t)) == 0);
+                    CHECK(memcmp(mp_s.data(), mp_ref_s.data(), mp_s.size() * sizeof(lynx_piece_t)) == 0);
+                    CHECK(memcmp(&small_io.stats, &stats_sent, sizeof(stats_sent)) == 0);
+
+                    lynx_internal::io::CoalesceOutputs bad_ptr = io_f;
+                    bad_ptr.map = nullptr;
+                    CHECK_EQ(cyclic_engine_plan_repair(pl, pc.sb, &r_fast, ws_f.ptr, ws_f.bytes, &bad_ptr),
+                             LYNX_INVALID_ARGUMENT);
+                }
+            }
+        }
+    }
+
+    // 7b) 230_flat_t16: T4_N encode/128-stripe verify + closed-form B_Q across 8 same-group
+    //     pairs (g <= 2 and g > 2, reversed order, parity group, partial tile S = 66560)!
+    {
+        const size_t sb_list[2] = {65536u, 66560u}; // 4096 and 4160 bytes/plane (partial tile!)
+        for (size_t si = 0u; si < 2u; ++si) {
+            const size_t sb = sb_list[si];
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
+            CyclicEnginePlan pl_ref{};
+            CHECK_EQ(cyclic_engine_init(&pl_ref, &cfg, LYNX_ISA_SCALAR), LYNX_SUCCESS);
+
+            std::vector<std::vector<uint8_t>> sh_ref(80u, std::vector<uint8_t>(sb, 0u));
+            for (uint32_t d = 0u; d < 64u; ++d) fill_pattern(sh_ref[d].data(), sb, 0x230C20u + static_cast<uint32_t>(si) * 97u + d);
+            std::vector<const uint8_t*> dp(64u);
+            std::vector<uint8_t*> pp(16u);
+            for (uint32_t d = 0u; d < 64u; ++d) dp[d] = sh_ref[d].data();
+            for (uint32_t p = 0u; p < 16u; ++p) pp[p] = sh_ref[64u + p].data();
+
+            size_t ews = 0u, dws = 0u, rws = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl_ref, CYCLIC_OP_ENCODE, sb, &ews), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl_ref, CYCLIC_OP_DECODE_ERASURES, sb, &dws), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl_ref, CYCLIC_OP_REPAIR, sb, &rws), LYNX_SUCCESS);
+            AlignedBuf ws(dws > ews ? dws : ews);
+            CHECK_EQ(cyclic_engine_encode(pl_ref, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+
+            for (size_t ii = 0u; ii < isas.size(); ++ii) {
+                CyclicEnginePlan pl{};
+                CHECK_EQ(cyclic_engine_init(&pl, &cfg, isas[ii]), LYNX_SUCCESS);
+
+                // Bit-exact encode across ALL 6 ISAs
+                std::vector<std::vector<uint8_t>> par(16u, std::vector<uint8_t>(sb, 0u));
+                for (uint32_t p = 0u; p < 16u; ++p) pp[p] = par[p].data();
+                CHECK_EQ(cyclic_engine_encode(pl, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+                for (uint32_t p = 0u; p < 16u; ++p) {
+                    CHECK(memcmp(par[p].data(), sh_ref[64u + p].data(), sb) == 0);
+                }
+
+                // 128-stripe & 64-stripe verify + 1-bit tamper catch (last byte of partial tile!)
+                std::vector<const uint8_t*> ro(80u);
+                for (uint32_t j = 0u; j < 80u; ++j) ro[j] = sh_ref[j].data();
+                CHECK_EQ(detail::t16_verify_simd(pl.impl.t16, *pl.kt, ro.data(), sb / 16u, ws.ptr, dws),
+                         LYNX_SUCCESS);
+                std::vector<uint8_t> bad_sh = sh_ref[79];
+                bad_sh[sb - 1u] ^= 0x01u;
+                ro[79] = bad_sh.data();
+                CHECK_EQ(detail::t16_verify_simd(pl.impl.t16, *pl.kt, ro.data(), sb / 16u, ws.ptr, dws),
+                         LYNX_INTEGRITY_FAILURE);
+                ro[79] = sh_ref[79].data();
+
+                // Closed-form B_Q same-group pair repair across g=0,1,2,3,7,15 (normal & reversed!)
+                static const uint32_t kSamePairs[8][2] = {
+                    {0u, 16u}, {16u, 0u}, {1u, 65u}, {2u, 34u},
+                    {3u, 19u}, {7u, 71u}, {15u, 47u}, {64u, 32u}
+                };
+                std::vector<uint8_t> o0(sb), o1(sb);
+                uint8_t* ops[2] = {o0.data(), o1.data()};
+                for (size_t pi = 0u; pi < 8u; ++pi) {
+                    CHECK_EQ(cyclic_engine_repair(pl, kSamePairs[pi], 2u, ro.data(), ops, sb,
+                                                  false, nullptr, ws.ptr, rws, nullptr),
+                             LYNX_SUCCESS);
+                    CHECK(memcmp(o0.data(), sh_ref[kSamePairs[pi][0]].data(), sb) == 0);
+                    CHECK(memcmp(o1.data(), sh_ref[kSamePairs[pi][1]].data(), sb) == 0);
+                }
+            }
+        }
+    }
+
+    // 7c) 201_g3 (S=72000) & 202_g4 (S=216000): 0-D spatial, 1-D/2-D/3-D axis-pruned DFT,
+    //     PFA-15 (non-GFNI) + row-major verify + physical-run repair in EVERY group!
+    {
+        const LynxCpuIsa pick_isas[2] = {LYNX_ISA_SCALAR, isas.back()};
+        // 201 (44+16, groups: 0=[0..19], 1=[20..39], 2=[40..59], alpha=225, sub=320)
+        {
+            const size_t sb = 72000u;
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CYCLIC_DFT_G3, LYNX_LAYOUT_GRAY_BUCKET, 44u, 16u, 0u);
+            CyclicEnginePlan pl0{};
+            CHECK_EQ(cyclic_engine_init(&pl0, &cfg, isas.back()), LYNX_SUCCESS);
+            std::vector<std::vector<uint8_t>> sh(60u, std::vector<uint8_t>(sb, 0u));
+            for (uint32_t d = 0u; d < 44u; ++d) fill_pattern(sh[d].data(), sb, 0x201C2u + d);
+            std::vector<const uint8_t*> dp(44u);
+            std::vector<uint8_t*> pp(16u);
+            for (uint32_t d = 0u; d < 44u; ++d) dp[d] = sh[d].data();
+            for (uint32_t p = 0u; p < 16u; ++p) pp[p] = sh[44u + p].data();
+            size_t ews = 0u, dws = 0u, rws = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl0, CYCLIC_OP_ENCODE, sb, &ews), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl0, CYCLIC_OP_DECODE_ERASURES, sb, &dws), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl0, CYCLIC_OP_REPAIR, sb, &rws), LYNX_SUCCESS);
+            AlignedBuf ws(dws > ews ? dws : ews);
+            CHECK_EQ(cyclic_engine_encode(pl0, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+
+            // Single-node repair in EVERY group (a_star = 0, 1, 2)
+            std::vector<const uint8_t*> ro(60u);
+            for (uint32_t j = 0u; j < 60u; ++j) ro[j] = sh[j].data();
+            const uint32_t g_tgts[3] = {0u, 20u, 44u};
+            for (uint32_t ti = 0u; ti < 3u; ++ti) {
+                std::vector<uint8_t> out(sb, 0xCCu);
+                uint8_t* op[1] = {out.data()};
+                CHECK_EQ(cyclic_engine_repair(pl0, &g_tgts[ti], 1u, ro.data(), op, sb,
+                                              true, nullptr, ws.ptr, rws, nullptr),
+                         LYNX_SUCCESS);
+                CHECK(memcmp(out.data(), sh[g_tgts[ti]].data(), sb) == 0);
+            }
+
+            // 0-D (group 0 only, group 2 only), 1-D ({0,2}, {1,2}), 2-D ({0,1,2})
+            const uint32_t patterns[5][4] = {
+                {0u, 1u, 2u, 3u},       // 0-D (g=0)
+                {44u, 45u, 46u, 47u},   // 0-D (g=dims)
+                {0u, 5u, 44u, 59u},     // 1-D (ax0)
+                {20u, 25u, 45u, 58u},   // 1-D (ax1)
+                {0u, 20u, 44u, 59u},    // 2-D (ax0+ax1)
+            };
+            for (int ii = 0; ii < 2; ++ii) {
+                CyclicEnginePlan pl{};
+                CHECK_EQ(cyclic_engine_init(&pl, &cfg, pick_isas[ii]), LYNX_SUCCESS);
+                for (int pi = 0; pi < 5; ++pi) {
+                    auto wk = sh;
+                    std::vector<uint8_t*> rw(60u);
+                    for (uint32_t j = 0u; j < 60u; ++j) rw[j] = wk[j].data();
+                    for (int e = 0; e < 4; ++e) memset(wk[patterns[pi][e]].data(), 0xEE, sb);
+                    CHECK_EQ(cyclic_engine_decode(pl, rw.data(), patterns[pi], 4u, sb,
+                                                  LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
+                                                  ws.ptr, dws, nullptr, nullptr),
+                             LYNX_SUCCESS);
+                    for (int e = 0; e < 4; ++e) {
+                        CHECK(memcmp(wk[patterns[pi][e]].data(), sh[patterns[pi][e]].data(), sb) == 0);
+                    }
+                }
+            }
+        }
+        // 202 (64+16, groups 0=[0..19], 1=[20..39], 2=[40..59], 3=[60..79], alpha=3375, sub=64)
+        {
+            const size_t sb = 216000u;
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CYCLIC_DFT_G4, LYNX_LAYOUT_GRAY_BUCKET, 64u, 16u, 0u);
+            CyclicEnginePlan pl0{};
+            CHECK_EQ(cyclic_engine_init(&pl0, &cfg, isas.back()), LYNX_SUCCESS);
+            std::vector<std::vector<uint8_t>> sh(80u, std::vector<uint8_t>(sb, 0u));
+            for (uint32_t d = 0u; d < 64u; ++d) fill_pattern(sh[d].data(), sb, 0x202C2u + d);
+            std::vector<const uint8_t*> dp(64u);
+            std::vector<uint8_t*> pp(16u);
+            for (uint32_t d = 0u; d < 64u; ++d) dp[d] = sh[d].data();
+            for (uint32_t p = 0u; p < 16u; ++p) pp[p] = sh[64u + p].data();
+            size_t ews = 0u, dws = 0u, rws = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl0, CYCLIC_OP_ENCODE, sb, &ews), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl0, CYCLIC_OP_DECODE_ERASURES, sb, &dws), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl0, CYCLIC_OP_REPAIR, sb, &rws), LYNX_SUCCESS);
+            AlignedBuf ws(dws > ews ? dws : ews);
+            CHECK_EQ(cyclic_engine_encode(pl0, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+
+            // Single-node repair in EVERY group (a_star = 0, 1, 2, 3)
+            std::vector<const uint8_t*> ro(80u);
+            for (uint32_t j = 0u; j < 80u; ++j) ro[j] = sh[j].data();
+            const uint32_t g_tgts[4] = {0u, 20u, 40u, 64u};
+            for (uint32_t ti = 0u; ti < 4u; ++ti) {
+                std::vector<uint8_t> out(sb, 0xCCu);
+                uint8_t* op[1] = {out.data()};
+                CHECK_EQ(cyclic_engine_repair(pl0, &g_tgts[ti], 1u, ro.data(), op, sb,
+                                              true, nullptr, ws.ptr, rws, nullptr),
+                         LYNX_SUCCESS);
+                CHECK(memcmp(out.data(), sh[g_tgts[ti]].data(), sb) == 0);
+            }
+
+            // 0-D, 1-D (ax2), 2-D (ax0+ax2), 3-D (ax0+ax1+ax2) + row-major verify 1-bit tamper!
+            const uint32_t pats202[4][4] = {
+                {0u, 1u, 2u, 3u},       // 0-D (g=0)
+                {40u, 41u, 64u, 79u},   // 1-D (ax2)
+                {0u, 40u, 64u, 79u},    // 2-D (ax0+ax2)
+                {0u, 20u, 40u, 64u},    // 3-D (ax0+ax1+ax2)
+            };
+            for (int pi = 0; pi < 4; ++pi) {
+                auto wk = sh;
+                std::vector<uint8_t*> rw(80u);
+                for (uint32_t j = 0u; j < 80u; ++j) rw[j] = wk[j].data();
+                for (int e = 0; e < 4; ++e) memset(wk[pats202[pi][e]].data(), 0xDD, sb);
+                CHECK_EQ(cyclic_engine_decode(pl0, rw.data(), pats202[pi], 4u, sb,
+                                              LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
+                                              ws.ptr, dws, nullptr, nullptr),
+                         LYNX_SUCCESS);
+                for (int e = 0; e < 4; ++e) {
+                    CHECK(memcmp(wk[pats202[pi][e]].data(), sh[pats202[pi][e]].data(), sb) == 0);
+                }
+            }
+            // Row-major verify 1-bit tamper catch
+            std::vector<uint8_t> bad = sh[79];
+            bad[sb - 1u] ^= 0x80u;
+            ro[79] = bad.data();
+            CHECK_EQ(detail::dft_verify_simd(pl0.impl.dft, *pl0.kt, ro.data(), 64u, ws.ptr, dws),
+                     LYNX_INTEGRITY_FAILURE);
+        }
+    }
+
+    // 7d) F2 211/212/213: spec_in_staged (64K), Rader-NTT255 vs SCALAR 5,683-mul Karatsuba,
+    //     Paired-ZMM (213 256K), multi-row bp_8way verify (including row-0-cancelled tamper!),
+    //     and repair_single_4369 with subpacket_bytes > 64 (S = 524288, sub = 128)!
+    {
+        struct F2Case { LynxProfile prof; size_t sb; };
+        static const F2Case kF2Cases[3] = {
+            {LYNX_PROFILE_CYCLIC_F2_255,   65536u},
+            {LYNX_PROFILE_CYCLIC_F2_257,   65536u},
+            {LYNX_PROFILE_CYCLIC_F2_4369, 262144u},
+        };
+        for (size_t ci = 0u; ci < 3u; ++ci) {
+            const size_t sb = kF2Cases[ci].sb;
+            const lynx_config_t cfg = make_cfg(kF2Cases[ci].prof, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
+            CyclicEnginePlan pl_sc{};
+            CHECK_EQ(cyclic_engine_init(&pl_sc, &cfg, LYNX_ISA_SCALAR), LYNX_SUCCESS);
+
+            std::vector<std::vector<uint8_t>> sh_ref(80u, std::vector<uint8_t>(sb, 0u));
+            for (uint32_t d = 0u; d < 64u; ++d) fill_pattern(sh_ref[d].data(), sb, 0xF2C20u + static_cast<uint32_t>(ci) * 100u + d);
+            std::vector<const uint8_t*> dp(64u);
+            std::vector<uint8_t*> pp(16u);
+            for (uint32_t d = 0u; d < 64u; ++d) dp[d] = sh_ref[d].data();
+            for (uint32_t p = 0u; p < 16u; ++p) pp[p] = sh_ref[64u + p].data();
+
+            size_t ews = 0u, dws = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl_sc, CYCLIC_OP_ENCODE, sb, &ews), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl_sc, CYCLIC_OP_DECODE_ERASURES, sb, &dws), LYNX_SUCCESS);
+            AlignedBuf ws(dws > ews ? dws : ews);
+            CHECK_EQ(cyclic_engine_encode(pl_sc, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+
+            // Check EVERY live ISA matches SCALAR bit-for-bit on encode + 4-erasure decode!
+            const uint32_t e4[4] = {0u, 17u, 42u, 73u};
+            for (size_t ii = 0u; ii < isas.size(); ++ii) {
+                CyclicEnginePlan pl{};
+                CHECK_EQ(cyclic_engine_init(&pl, &cfg, isas[ii]), LYNX_SUCCESS);
+
+                std::vector<std::vector<uint8_t>> par(16u, std::vector<uint8_t>(sb, 0u));
+                for (uint32_t p = 0u; p < 16u; ++p) pp[p] = par[p].data();
+                CHECK_EQ(cyclic_engine_encode(pl, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+                for (uint32_t p = 0u; p < 16u; ++p) {
+                    CHECK(memcmp(par[p].data(), sh_ref[64u + p].data(), sb) == 0);
+                }
+
+                auto wk = sh_ref;
+                std::vector<uint8_t*> rw(80u);
+                for (uint32_t j = 0u; j < 80u; ++j) rw[j] = wk[j].data();
+                for (int e = 0; e < 4; ++e) memset(wk[e4[e]].data(), 0xAA, sb);
+                CHECK_EQ(cyclic_engine_decode(pl, rw.data(), e4, 4u, sb,
+                                              LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
+                                              ws.ptr, dws, nullptr, nullptr),
+                         LYNX_SUCCESS);
+                for (int e = 0; e < 4; ++e) {
+                    CHECK(memcmp(wk[e4[e]].data(), sh_ref[e4[e]].data(), sb) == 0);
+                }
+
+                // Multi-row bp_8way verify: 2-shard cancellation tamper passes row-0 XOR check
+                // and MUST be caught by row >= 1 CRT zero-check!
+                std::vector<uint8_t> t0 = sh_ref[0];
+                std::vector<uint8_t> t1 = sh_ref[1];
+                t0[sb - 1u] ^= 0x01u;
+                t1[sb - 1u] ^= 0x01u;
+                std::vector<const uint8_t*> ro(80u);
+                for (uint32_t j = 0u; j < 80u; ++j) ro[j] = sh_ref[j].data();
+                ro[0] = t0.data();
+                ro[1] = t1.data();
+                CHECK_EQ(detail::f2_verify_simd(pl.impl.f2, *pl.kt, ro.data(),
+                                                sb / pl.alpha, ws.ptr, dws),
+                         LYNX_INTEGRITY_FAILURE);
+            }
+        }
+
+        // 213 repair_single_4369 forced chunk=64 (< sub=128) + odd sub=65 (1B tail) +
+        // multi-row B>=2 bp_8way row-0-cancelled tamper check (stripe_bytes = 40 MiB > 24 MiB)!
+        {
+            const size_t sb = 524288u; // 4096 * 128 => stripe = 80 * 512 KiB = 40 MiB > 24 MiB!
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CYCLIC_F2_4369, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
+            CyclicEnginePlan pl{};
+            CHECK_EQ(cyclic_engine_init(&pl, &cfg, isas.back()), LYNX_SUCCESS);
+            std::vector<std::vector<uint8_t>> sh(80u, std::vector<uint8_t>(sb, 0u));
+            for (uint32_t d = 0u; d < 64u; ++d) fill_pattern(sh[d].data(), sb, 0x436980u + d);
+            std::vector<const uint8_t*> dp(64u), ro(80u);
+            std::vector<uint8_t*> pp(16u);
+            for (uint32_t d = 0u; d < 64u; ++d) dp[d] = sh[d].data();
+            for (uint32_t p = 0u; p < 16u; ++p) pp[p] = sh[64u + p].data();
+            for (uint32_t j = 0u; j < 80u; ++j) ro[j] = sh[j].data();
+            size_t ews = 0u, dws = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl, CYCLIC_OP_ENCODE, sb, &ews), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl, CYCLIC_OP_DECODE_ERASURES, sb, &dws), LYNX_SUCCESS);
+            const size_t min_rws = detail::f2_simd_repair_ws_bytes(pl.impl.f2); // exact 4369 * 64 = 279,616 B
+            const size_t big_ws  = (dws > ews ? dws : ews) + 4369u * 128u;
+            AlignedBuf ws(big_ws);
+            CHECK_EQ(cyclic_engine_encode(pl, dp.data(), pp.data(), sb, ws.ptr, ews), LYNX_SUCCESS);
+
+            // (i) Direct multi-row B>=2 bp_8way verify on 213 (stripe=40 MiB > 24 MiB, ws >= 4*4369*128):
+            CHECK_EQ(detail::f2_verify_simd(pl.impl.f2, *pl.kt, ro.data(), 128u, ws.ptr, big_ws),
+                     LYNX_SUCCESS);
+            std::vector<uint8_t> t0 = sh[0];
+            std::vector<uint8_t> t1 = sh[1];
+            t0[sb - 1u] ^= 0x01u;
+            t1[sb - 1u] ^= 0x01u;
+            ro[0] = t0.data();
+            ro[1] = t1.data();
+            CHECK_EQ(detail::f2_verify_simd(pl.impl.f2, *pl.kt, ro.data(), 128u, ws.ptr, big_ws),
+                     LYNX_INTEGRITY_FAILURE);
+            ro[0] = sh[0].data();
+            ro[1] = sh[1].data();
+
+            // (ii) Forced chunk=64 split-strip path (exact min_rws = 279,616 B) vs full-width chunk=128:
+            const uint32_t tgts[3] = {0u, 1u, 65u};
+            std::vector<uint8_t> out(sb, 0x55u);
+            for (int ti = 0; ti < 3; ++ti) {
+                memset(out.data(), 0x55, sb);
+                CHECK_EQ(detail::f2_repair_single_simd(pl.impl.f2, *pl.kt, tgts[ti], ro.data(),
+                                                       out.data(), 128u, ws.ptr, min_rws, nullptr),
+                         LYNX_SUCCESS);
+                CHECK(memcmp(out.data(), sh[tgts[ti]].data(), sb) == 0);
+                memset(out.data(), 0x66, sb);
+                CHECK_EQ(detail::f2_repair_single_simd(pl.impl.f2, *pl.kt, tgts[ti], ro.data(),
+                                                       out.data(), 128u, ws.ptr, big_ws, nullptr),
+                         LYNX_SUCCESS);
+                CHECK(memcmp(out.data(), sh[tgts[ti]].data(), sb) == 0);
+            }
+
+            // (iii) Odd sub=65 (64 + 1B remainder under forced chunk=64):
+            const size_t sb_odd = 4096u * 65u;
+            std::vector<std::vector<uint8_t>> sh_odd(80u, std::vector<uint8_t>(sb_odd, 0u));
+            for (uint32_t d = 0u; d < 64u; ++d) fill_pattern(sh_odd[d].data(), sb_odd, 0x436965u + d);
+            for (uint32_t d = 0u; d < 64u; ++d) dp[d] = sh_odd[d].data();
+            for (uint32_t p = 0u; p < 16u; ++p) pp[p] = sh_odd[64u + p].data();
+            for (uint32_t j = 0u; j < 80u; ++j) ro[j] = sh_odd[j].data();
+            CHECK_EQ(detail::f2_encode_simd(pl.impl.f2, *pl.kt, dp.data(), pp.data(), 65u, ws.ptr, big_ws),
+                     LYNX_SUCCESS);
+            std::vector<uint8_t> out_odd(sb_odd, 0x77u);
+            for (int ti = 0; ti < 2; ++ti) {
+                memset(out_odd.data(), 0x77, sb_odd);
+                CHECK_EQ(detail::f2_repair_single_simd(pl.impl.f2, *pl.kt, tgts[ti], ro.data(),
+                                                       out_odd.data(), 65u, ws.ptr, min_rws, nullptr),
+                         LYNX_SUCCESS);
+                CHECK(memcmp(out_odd.data(), sh_odd[tgts[ti]].data(), sb_odd) == 0);
+            }
+        }
+    }
+
+    // 7e) Zero/invalid subpacket_bytes guards across ALL 3 internal SIMD backends (0 div-by-zero!).
+    {
+        AlignedBuf ws(2u * 1024u * 1024u);
+        uint8_t dummy = 0u;
+        const uint8_t* ro[80];
+        uint8_t* rw[16];
+        for (uint32_t i = 0u; i < 80u; ++i) ro[i] = &dummy;
+        for (uint32_t i = 0u; i < 16u; ++i) rw[i] = &dummy;
+        const uint32_t e1[1] = {0u};
+        uint32_t u_pos[16] = {}, u_cnt = 0u, err_pos[16] = {}, err_cnt = 0u;
+
+        // DFT (201)
+        {
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CYCLIC_DFT_G3, LYNX_LAYOUT_GRAY_BUCKET, 44u, 16u, 0u);
+            CyclicEnginePlan pl{};
+            CHECK_EQ(cyclic_engine_init(&pl, &cfg, isas.back()), LYNX_SUCCESS);
+            CHECK_EQ(detail::dft_encode_simd(pl.impl.dft, *pl.kt, ro, rw, 0u, ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::dft_verify_simd(pl.impl.dft, *pl.kt, ro, 0u, ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::dft_repair_single_simd(pl.impl.dft, *pl.kt, 0u, ro, &dummy, 0u, false, nullptr), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::dft_decode_erasures_staged_simd(pl.impl.dft, *pl.kt, ro, e1, 1u, 0u, rw, ws.ptr, ws.bytes, false), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::dft_decode_bdd_staged_simd(pl.impl.dft, *pl.kt, ro, e1, 1u, 0u, rw, u_pos, &u_cnt, err_pos, &err_cnt, ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+        }
+        // F2 (211, 212, 213)
+        const LynxProfile f2_profs[3] = {LYNX_PROFILE_CYCLIC_F2_255, LYNX_PROFILE_CYCLIC_F2_257, LYNX_PROFILE_CYCLIC_F2_4369};
+        for (int pi = 0; pi < 3; ++pi) {
+            const lynx_config_t cfg = make_cfg(f2_profs[pi], LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
+            CyclicEnginePlan pl{};
+            CHECK_EQ(cyclic_engine_init(&pl, &cfg, isas.back()), LYNX_SUCCESS);
+            CHECK_EQ(detail::f2_encode_simd(pl.impl.f2, *pl.kt, ro, rw, 0u, ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::f2_verify_simd(pl.impl.f2, *pl.kt, ro, 0u, ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::f2_repair_single_simd(pl.impl.f2, *pl.kt, 0u, ro, &dummy, 0u, ws.ptr, ws.bytes, nullptr), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::f2_decode_erasures_staged_simd(pl.impl.f2, *pl.kt, ro, e1, 1u, 0u, rw, ws.ptr, ws.bytes, false), LYNX_INVALID_ARGUMENT);
+            CHECK_EQ(detail::f2_decode_bdd_staged_simd(pl.impl.f2, *pl.kt, ro, e1, 1u, 0u, rw, u_pos, &u_cnt, err_pos, &err_cnt, ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+        }
+        // T16 (230): 0 and non-multiple of 16
+        {
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
+            CyclicEnginePlan pl{};
+            CHECK_EQ(cyclic_engine_init(&pl, &cfg, isas.back()), LYNX_SUCCESS);
+            const uint8_t* hp[kT16N][kT16Alpha] = {};
+            const size_t bad_subs[2] = {0u, 8u};
+            for (int bi = 0; bi < 2; ++bi) {
+                CHECK_EQ(detail::t16_encode_simd(pl.impl.t16, *pl.kt, ro, rw, bad_subs[bi], ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+                CHECK_EQ(detail::t16_verify_simd(pl.impl.t16, *pl.kt, ro, bad_subs[bi], ws.ptr, ws.bytes), LYNX_INVALID_ARGUMENT);
+                CHECK_EQ(detail::t16_repair_single_planes_simd(pl.impl.t16, *pl.kt, 0u, hp, &dummy, bad_subs[bi], ws.ptr, ws.bytes, nullptr), LYNX_INVALID_ARGUMENT);
+                CHECK_EQ(detail::t16_repair_two_cross_group_planes_simd(pl.impl.t16, *pl.kt, 0u, 1u, hp, &dummy, &dummy, bad_subs[bi], ws.ptr, ws.bytes, nullptr), LYNX_INVALID_ARGUMENT);
+                CHECK_EQ(detail::t16_repair_two_same_group_planes_simd(pl.impl.t16, *pl.kt, 0u, 16u, hp, &dummy, &dummy, bad_subs[bi], ws.ptr, ws.bytes, nullptr), LYNX_INVALID_ARGUMENT);
+                CHECK_EQ(detail::t16_decode_erasures_staged_simd(pl.impl.t16, *pl.kt, ro, e1, 1u, bad_subs[bi], rw, ws.ptr, ws.bytes, false), LYNX_INVALID_ARGUMENT);
+            }
+        }
+    }
+
+    printf("  PASS: Cycle-2 planner parity, T4/B_Q, axis-pruned DFT, Rader-NTT255 & bp_8way passed.\n");
+}
+
 } // namespace
 
 int main() {
@@ -2311,6 +2848,7 @@ int main() {
     test_a3_vtc_zero_mutation();
     test_edge_and_hygiene_guards();
     test_cycle1_regressions_and_ws_contracts(isas);
+    test_cycle2_optimizations_and_edge_cases(isas);
 
     if (g_failures != 0) {
         fprintf(stderr, "test_cyclic_c1: FAILED with %d error(s)\n", g_failures);

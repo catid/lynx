@@ -47,6 +47,22 @@ LynxResult dft_verify_simd(const DftPlan&                    plan,
                            void*                             ws,
                            size_t                            ws_bytes) noexcept;
 
+struct DftHelperSpan {
+    const uint8_t* ptr[2];
+    uint16_t       start_phys[2];
+    uint16_t       count[2];
+    uint8_t        span_count;
+};
+
+LynxResult dft_repair_single_spans_simd(const DftPlan&                    plan,
+                                        const lynx_internal::KernelTable& kt,
+                                        uint32_t                          target,
+                                        const DftHelperSpan*              helper_spans,
+                                        uint8_t*                          target_out,
+                                        size_t                            subpacket_bytes,
+                                        bool                              verify_row15_witness,
+                                        uint64_t*                         out_subpackets_read) noexcept;
+
 LynxResult dft_repair_single_subpackets_simd(const DftPlan&                    plan,
                                              const lynx_internal::KernelTable& kt,
                                              uint32_t                          target,

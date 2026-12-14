@@ -262,6 +262,120 @@ void bulk_gf256_matvec_elems(
     uint32_t*             mat32_scratch) noexcept;
 
 /* ========================================================================== */
+/* Algebraic Moore-Butterfly & Subfield-Split Bulk Helpers (Baseline GPR+KT)  */
+/* ========================================================================== */
+
+/* Term descriptor for 1009 S64, 1007 D64, 1008 A64 Moore-Butterfly evaluation.
+ * Callers must pass unique (g, s) pairs within each call (g in 0..7; s in 0..7, or 8 on A64). */
+struct Moore64Term {
+    const uint8_t* ptr;
+    uint8_t        g; /* group index 0..7 */
+    uint8_t        s; /* basis slot 0..7 (kB8[s]), or 8 (A64 all-ones slot) */
+};
+
+/* In-place 4-point W^{-1} Moore butterfly over GF(2^16) (requires bytes % 2 == 0). */
+void moore_bfly4_gf16_inplace(
+    const KernelTable& kt,
+    uint8_t*           r4[4],
+    uint8_t*           tmp2[2],
+    std::size_t        bytes) noexcept;
+
+/* Accumulate (v + g16) * src into dst over split-GF(2^32).
+ * Contract: bytes % 4 == 0 (S64 layout) or bytes % 32 == 0 (is_gf256_layout == true). */
+void moore_mul_vg16_add_split(
+    const KernelTable& kt,
+    uint8_t*           dst,
+    const uint8_t*     src,
+    uint16_t           g16,
+    std::size_t        bytes,
+    bool               is_gf256_layout) noexcept;
+
+/* Scale src by kB8[kb8_idx] ({1,0x12,u,0x12u,v,0x12v,uv,0x12uv}) over split-GF(2^32).
+ * Contract: bytes % 4 == 0 (S64) or bytes % 32 == 0 (GF(2^256)); tmp requires >= bytes when kb8_idx >= 4. */
+void moore_scale_kb8_split(
+    const KernelTable& kt,
+    uint8_t*           dst,
+    const uint8_t*     src,
+    uint32_t           kb8_idx,
+    std::size_t        bytes,
+    bool               is_gf256_layout,
+    bool               accumulate,
+    uint8_t*           tmp) noexcept;
+
+/* In-place 8-point W^{-1} Moore butterfly over split-GF(2^32) (0 GF(2^32) muls!).
+ * Contract: bytes % 4 == 0 (S64) or bytes % 32 == 0 (GF(2^256)). */
+void moore_bfly8_gf32_split_inplace(
+    const KernelTable& kt,
+    uint8_t*           r8[8],
+    uint8_t*           tmp2[2],
+    std::size_t        bytes,
+    bool               is_gf256_layout) noexcept;
+
+/* Full 8-row P[0..7] = W^{-1} * M_raw * terms for 1009 S64, 1007 D64, 1008 A64.
+ * Contract: unique (g,s) terms; bytes % 4 == 0 (S64) or bytes % 32 == 0 (GF(2^256)). */
+void moore64_eval_all8_strip(
+    const KernelTable& kt,
+    bool               is_a64,
+    bool               is_gf256_layout,
+    const Moore64Term* terms,
+    std::size_t        num_terms,
+    uint8_t*           out_p8[8],
+    uint8_t*           q_tmp8[8],
+    uint8_t*           tmp2[2],
+    std::size_t        bytes) noexcept;
+
+/* Half-cost 4-row P[4..7] = W^{-1}[4..7] * M_raw * terms.
+ * Contract: unique (g,s) terms; bytes % 4 == 0 (S64) or bytes % 32 == 0 (GF(2^256));
+ * when extra8 != nullptr (8 scratch strips for single-read slots 4..7), tmp2 is unused. */
+void moore64_eval_hi4_strip(
+    const KernelTable& kt,
+    bool               is_a64,
+    bool               is_gf256_layout,
+    const Moore64Term* terms,
+    std::size_t        num_terms,
+    uint8_t*           out_p47[4],
+    uint8_t*           q_tmp4[4],
+    uint8_t*           tmp2[2],
+    uint8_t* const*    extra8,
+    std::size_t        bytes) noexcept;
+
+/* Fast sum_{s=0..7} kB8[s]*slot_ptrs[s] (^ 0x13131313*slot_ptrs[8] on A64), ISA-adaptive.
+ * Contract: bytes % 4 == 0 (S64) or bytes % 32 == 0 (GF(2^256)); slot_ptrs[8] ignored when !is_a64. */
+void fast_gf32_tr_rawb_strip(
+    const KernelTable&    kt,
+    bool                  is_a64,
+    bool                  is_gf256_layout,
+    const uint8_t* const  slot_ptrs[9],
+    uint8_t*              out,
+    uint8_t*              tmp3[3],
+    std::size_t           bytes) noexcept;
+
+/* Field-split 1 x cols GF(2^32) dot product (unit XOR + GF(2^8) + GF(2^16) + GF(2^32)).
+ * Contract: bytes % 4 == 0; supports arbitrary cols via 80-column chunking. */
+void fast_gf32_row1_field_split(
+    const KernelTable&    kt,
+    const uint32_t*       coeffs,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              dst,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept;
+
+/* Factored 4-group GF(2^8) + 4-pt Moore-Butterfly for 1005 D32 & 1006 A32.
+ * Contract: bytes % 2 == 0; when eo16 != nullptr (16 scratch strips), eo16[0..1] is reused as
+ * 4-point butterfly scratch and eo4 is unused. */
+void moore32_group_eval_strip(
+    const KernelTable&    kt,
+    bool                  is_a32,
+    const uint8_t* const  grp_ptrs[4][9],
+    uint8_t*              out_p4[4],
+    uint8_t*              out_l4[4],
+    uint8_t*              q_hi4[4],
+    uint8_t*              eo4[4],
+    uint8_t* const*       eo16,
+    std::size_t           bytes) noexcept;
+
+/* ========================================================================== */
 /* Overflow-Safe Span, Alignment, Overlap & Node-Mapping Utilities            */
 /* ========================================================================== */
 
@@ -363,14 +477,14 @@ LynxResult repair_challenger_subpackets(
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept;
 
-/* Shared part-1 13-map GF(2^8) circuit helper used by 308 and AS_PACK4_LW */
+/* Shared part-1 13-map GF(2^8) circuit helper used by 308 and AS_PACK4_LW (ws >= 20 * strip_stride) */
 void eval_13g_80x_plane(
     const KernelTable&    kt,
     const uint8_t* const* in16,
     uint8_t* const*       out_g4,
     uint8_t* const*       out_l2,
     std::size_t           bytes,
-    uint8_t*              wires19_base) noexcept;
+    uint8_t*              wires20_base) noexcept;
 
 /* Exact FROB16 chart builder shared by plan_init & orbit table builder */
 void build_frob16_chart(Frob16SeedKind seed_kind, uint16_t out_chart[4][9][4]) noexcept;

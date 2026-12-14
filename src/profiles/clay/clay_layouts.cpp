@@ -186,59 +186,8 @@ consteval ClayStaticLayoutTables make_static_layout_tables() noexcept {
     return tbl;
 }
 
-constexpr ClayStaticLayoutTables kStaticLayouts = make_static_layout_tables();
-
-void build_hot_group(
-    uint32_t  q,
-    uint32_t  t,
-    uint32_t  alpha,
-    uint32_t  hot_g,
-    uint16_t* out_p2l) noexcept {
-    const uint32_t msb_g = t - 1u;
-    if (hot_g == msb_g) {
-        std::memcpy(out_p2l, kStaticLayouts.linear, static_cast<std::size_t>(alpha) * sizeof(uint16_t));
-        return;
-    }
-    uint32_t w_hot = 1u;
-    for (uint32_t i = 0u; i < hot_g; ++i) {
-        w_hot *= q;
-    }
-    const uint32_t w_msb = alpha / q;
-    if (q == 4u) {
-        const uint32_t sh_hot = 2u * hot_g;
-        const uint32_t sh_msb = 2u * msb_g;
-        const uint32_t keep_mask = ~((3u << sh_hot) | (3u << sh_msb));
-        for (uint32_t p = 0u; p < alpha; ++p) {
-            const uint32_t d_hot = (p >> sh_hot) & 3u;
-            const uint32_t d_msb = (p >> sh_msb) & 3u;
-            out_p2l[p] = static_cast<uint16_t>(
-                (p & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb));
-        }
-        return;
-    }
-    if (q == 2u) {
-        const uint32_t sh_hot = hot_g;
-        const uint32_t sh_msb = msb_g;
-        const uint32_t keep_mask = ~((1u << sh_hot) | (1u << sh_msb));
-        for (uint32_t p = 0u; p < alpha; ++p) {
-            const uint32_t d_hot = (p >> sh_hot) & 1u;
-            const uint32_t d_msb = (p >> sh_msb) & 1u;
-            out_p2l[p] = static_cast<uint16_t>(
-                (p & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb));
-        }
-        return;
-    }
-    for (uint32_t p = 0u; p < alpha; ++p) {
-        const uint32_t d_hot = (p / w_hot) % q;
-        const uint32_t d_msb = p / w_msb;
-        const uint32_t z = p - d_hot * w_hot - d_msb * w_msb +
-                           d_msb * w_hot + d_hot * w_msb;
-        out_p2l[p] = static_cast<uint16_t>(z);
-    }
-}
-
 /* Look up immutable canonical compressed signature table for HELPER_MINIMAX. */
-bool select_minimax_table(
+constexpr bool select_minimax_table(
     uint32_t         t,
     const uint32_t   sizes[5],
     const uint16_t** out_tbl,
@@ -330,14 +279,8 @@ bool select_minimax_table(
  * Expand canonical HELPER_MINIMAX compressed signature table into physical-slot
  * logical plane order (`out_p2l`, nullable) and/or logical-to-physical slot
  * order (`out_l2p`, nullable) for mother node `mother_node` (q = 4, t in {4, 5}).
- *
- * Strictly zero runtime divisions: axes 0..t-2 are guaranteed full groups
- * (radix == 4, stride == 4^h, wildcard count <= 1), and only the final axis
- * h = t - 1 (shortened group t - 2 when k % 4 != 0) can carry > 1 wildcard
- * digit, whose wildcard list is already strictly ascending so emitted planes
- * are inherently sorted without any per-entry sort.
  */
-LynxResult build_helper_minimax_impl(
+constexpr LynxResult build_helper_minimax_impl(
     const ClayGeometry& geom,
     uint32_t            mother_node,
     uint16_t*           out_p2l,
@@ -351,8 +294,7 @@ LynxResult build_helper_minimax_impl(
     const uint32_t short_g = t - 2u;
     const uint32_t self_g = mother_node >> 2u;
 
-    /* Real requested labels per mother group g excluding self (mother_node). */
-    uint8_t grp_vals[5][4];
+    uint8_t grp_vals[5][4]{};
     uint32_t grp_cnt[5] = {0u, 0u, 0u, 0u, 0u};
     for (uint32_t g = 0u; g < t; ++g) {
         for (uint32_t u = 0u; u < q; ++u) {
@@ -364,14 +306,8 @@ LynxResult build_helper_minimax_impl(
         }
     }
 
-    /*
-     * Canonical axis order:
-     *   priority 0: helper's own full group (unless shortened group)
-     *   priority 1: remaining full groups in ascending g
-     *   priority 2: shortened group t - 2 (when k % q != 0), ALWAYS last
-     */
-    uint32_t order[5];
-    uint32_t key_pri[5];
+    uint32_t order[5]{};
+    uint32_t key_pri[5]{};
     for (uint32_t g = 0u; g < t; ++g) {
         order[g] = g;
         if (has_short && g == short_g) {
@@ -410,8 +346,7 @@ LynxResult build_helper_minimax_impl(
         return LYNX_INTERNAL_ERROR;
     }
 
-    /* Precompute strictly ascending wildcard digit lists per group. */
-    uint8_t wild_vals[5][4];
+    uint8_t wild_vals[5][4]{};
     uint32_t wild_cnt[5] = {0u, 0u, 0u, 0u, 0u};
     for (uint32_t g = 0u; g < t; ++g) {
         for (uint32_t d = 0u; d < q; ++d) {
@@ -428,7 +363,6 @@ LynxResult build_helper_minimax_impl(
         }
     }
 
-    /* Build shifted digit LUTs for full-radix axes h = 0..t-2 (guaranteed radix == 4, wild <= 1). */
     uint16_t lut[5][4]{};
     const uint32_t h_last = t - 1u;
     for (uint32_t h = 0u; h < h_last; ++h) {
@@ -450,7 +384,6 @@ LynxResult build_helper_minimax_impl(
     const uint32_t g_lcnt  = grp_cnt[g_last];
     const uint32_t g_wcnt  = wild_cnt[g_last];
 
-    /* Fast path 1: 1:1 non-wildcard expansion (e.g. 16+4, 12+4, 15+4 non-short, 11+4 non-short). */
     if (g_wcnt <= 1u) {
         if (tbl_len != geom.alpha) {
             return LYNX_INTERNAL_ERROR;
@@ -503,7 +436,6 @@ LynxResult build_helper_minimax_impl(
             }
             return LYNX_SUCCESS;
         }
-        /* t == 4u (alpha == 256u). */
         if (out_p2l != nullptr && out_l2p != nullptr) {
             for (uint32_t ti = 0u; ti < 256u; ++ti) {
                 const uint32_t sig = static_cast<uint32_t>(tbl[ti]);
@@ -538,7 +470,6 @@ LynxResult build_helper_minimax_impl(
         return LYNX_SUCCESS;
     }
 
-    /* Fast path 2: Shortened last axis with wild_cnt in {2, 3, 4} (e.g. 10+4, 14+4). */
     uint16_t last_grp[4]{};
     uint16_t last_wild[4]{};
     for (uint32_t v = 0u; v < g_lcnt; ++v) {
@@ -597,6 +528,92 @@ LynxResult build_helper_minimax_impl(
         return LYNX_INTERNAL_ERROR;
     }
     return LYNX_SUCCESS;
+}
+
+template <uint32_t kNodes, uint32_t kAlpha>
+struct ClayStaticMinimaxTable {
+    uint16_t p2l[kNodes][kAlpha];
+    uint16_t l2p[kNodes][kAlpha];
+    bool     ok;
+};
+
+template <uint32_t kData, uint32_t kT, uint32_t kAlpha>
+consteval ClayStaticMinimaxTable<kData + 4u, kAlpha> make_static_minimax_table() noexcept {
+    ClayStaticMinimaxTable<kData + 4u, kAlpha> out{};
+    out.ok = true;
+    ClayGeometry g{};
+    g.profile  = LYNX_PROFILE_CLAY_STANDARD;
+    g.layout   = LYNX_HELPER_MINIMAX;
+    g.k        = kData;
+    g.r        = 4u;
+    g.t        = kT;
+    g.n_real   = kData + 4u;
+    g.n_mother = 4u * kT;
+    g.k0       = 4u * (kT - 1u);
+    g.alpha    = kAlpha;
+    for (uint32_t ext = 0u; ext < kData + 4u; ++ext) {
+        const uint32_t m = (ext < kData) ? ext : (g.k0 + (ext - kData));
+        if (build_helper_minimax_impl(g, m, out.p2l[ext], out.l2p[ext]) != LYNX_SUCCESS) {
+            out.ok = false;
+        }
+    }
+    return out;
+}
+
+constexpr ClayStaticLayoutTables kStaticLayouts = make_static_layout_tables();
+constexpr ClayStaticMinimaxTable<14u, 256u>  kStaticMinimax10_4 = make_static_minimax_table<10u, 4u, 256u>();
+constexpr ClayStaticMinimaxTable<16u, 256u>  kStaticMinimax12_4 = make_static_minimax_table<12u, 4u, 256u>();
+constexpr ClayStaticMinimaxTable<20u, 1024u> kStaticMinimax16_4 = make_static_minimax_table<16u, 5u, 1024u>();
+static_assert(kStaticMinimax10_4.ok && kStaticMinimax12_4.ok && kStaticMinimax16_4.ok,
+              "consteval HELPER_MINIMAX table generation failed");
+
+void build_hot_group(
+    uint32_t  q,
+    uint32_t  t,
+    uint32_t  alpha,
+    uint32_t  hot_g,
+    uint16_t* out_p2l) noexcept {
+    const uint32_t msb_g = t - 1u;
+    if (hot_g == msb_g) {
+        std::memcpy(out_p2l, kStaticLayouts.linear, static_cast<std::size_t>(alpha) * sizeof(uint16_t));
+        return;
+    }
+    uint32_t w_hot = 1u;
+    for (uint32_t i = 0u; i < hot_g; ++i) {
+        w_hot *= q;
+    }
+    const uint32_t w_msb = alpha / q;
+    if (q == 4u) {
+        const uint32_t sh_hot = 2u * hot_g;
+        const uint32_t sh_msb = 2u * msb_g;
+        const uint32_t keep_mask = ~((3u << sh_hot) | (3u << sh_msb));
+        for (uint32_t p = 0u; p < alpha; ++p) {
+            const uint32_t d_hot = (p >> sh_hot) & 3u;
+            const uint32_t d_msb = (p >> sh_msb) & 3u;
+            out_p2l[p] = static_cast<uint16_t>(
+                (p & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb));
+        }
+        return;
+    }
+    if (q == 2u) {
+        const uint32_t sh_hot = hot_g;
+        const uint32_t sh_msb = msb_g;
+        const uint32_t keep_mask = ~((1u << sh_hot) | (1u << sh_msb));
+        for (uint32_t p = 0u; p < alpha; ++p) {
+            const uint32_t d_hot = (p >> sh_hot) & 1u;
+            const uint32_t d_msb = (p >> sh_msb) & 1u;
+            out_p2l[p] = static_cast<uint16_t>(
+                (p & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb));
+        }
+        return;
+    }
+    for (uint32_t p = 0u; p < alpha; ++p) {
+        const uint32_t d_hot = (p / w_hot) % q;
+        const uint32_t d_msb = p / w_msb;
+        const uint32_t z = p - d_hot * w_hot - d_msb * w_msb +
+                           d_msb * w_hot + d_hot * w_msb;
+        out_p2l[p] = static_cast<uint16_t>(z);
+    }
 }
 
 } // namespace
@@ -772,6 +789,19 @@ const uint16_t* clay_layout_static_p2l(
                 return kStaticLayouts.sector_q4_t5_p2l;
             }
             return nullptr;
+        case LYNX_HELPER_MINIMAX:
+            if (geom.profile == LYNX_PROFILE_CLAY_STANDARD && geom.r == 4u) {
+                if (geom.k == 10u && geom.t == 4u && geom.alpha == 256u && ext_node < 14u) {
+                    return kStaticMinimax10_4.p2l[ext_node];
+                }
+                if (geom.k == 12u && geom.t == 4u && geom.alpha == 256u && ext_node < 16u) {
+                    return kStaticMinimax12_4.p2l[ext_node];
+                }
+                if (geom.k == 16u && geom.t == 5u && geom.alpha == 1024u && ext_node < 20u) {
+                    return kStaticMinimax16_4.p2l[ext_node];
+                }
+            }
+            return nullptr;
         case LYNX_SHARED_ROTATE:
             if (geom.profile == LYNX_CLAY_SHARED16 && geom.alpha == 16u) {
                 const uint32_t m   = clay_external_to_mother(geom, ext_node);
@@ -807,6 +837,19 @@ const uint16_t* clay_layout_static_l2p(
             if (geom.profile == LYNX_PROFILE_CLAY_STANDARD &&
                 geom.r == 4u && geom.t == 5u && geom.alpha == 1024u) {
                 return kStaticLayouts.sector_q4_t5_l2p;
+            }
+            return nullptr;
+        case LYNX_HELPER_MINIMAX:
+            if (geom.profile == LYNX_PROFILE_CLAY_STANDARD && geom.r == 4u) {
+                if (geom.k == 10u && geom.t == 4u && geom.alpha == 256u && ext_node < 14u) {
+                    return kStaticMinimax10_4.l2p[ext_node];
+                }
+                if (geom.k == 12u && geom.t == 4u && geom.alpha == 256u && ext_node < 16u) {
+                    return kStaticMinimax12_4.l2p[ext_node];
+                }
+                if (geom.k == 16u && geom.t == 5u && geom.alpha == 1024u && ext_node < 20u) {
+                    return kStaticMinimax16_4.l2p[ext_node];
+                }
             }
             return nullptr;
         case LYNX_SHARED_ROTATE:
@@ -969,6 +1012,40 @@ LynxResult clay_layout_enumerate_runs(
             return rc;
         }
         p2l = p2l_stack;
+    }
+
+    /* Single-pass fast path when sector accounting is off and runs_cap >= alpha (cannot overflow). */
+    if (sector_bytes == 0u && out_runs != nullptr && runs_cap >= static_cast<std::size_t>(geom.alpha)) {
+        uint32_t logical_planes = 0u;
+        uint32_t r_idx          = 0u;
+        uint32_t cur_start      = 0u;
+        uint32_t cur_len        = 0u;
+        for (uint32_t slot = 0u; slot < geom.alpha; ++slot) {
+            if (logical_mask[p2l[slot]] != 0u) {
+                ++logical_planes;
+                if (cur_len == 0u) {
+                    cur_start = slot;
+                }
+                ++cur_len;
+            } else if (cur_len > 0u) {
+                out_runs[r_idx].start_slot = static_cast<uint16_t>(cur_start);
+                out_runs[r_idx].slot_count = static_cast<uint16_t>(cur_len);
+                ++r_idx;
+                cur_len = 0u;
+            }
+        }
+        if (cur_len > 0u) {
+            out_runs[r_idx].start_slot = static_cast<uint16_t>(cur_start);
+            out_runs[r_idx].slot_count = static_cast<uint16_t>(cur_len);
+            ++r_idx;
+        }
+        if (out_stats != nullptr) {
+            out_stats->node           = ext_node;
+            out_stats->logical_planes = static_cast<uint16_t>(logical_planes);
+            out_stats->run_count      = static_cast<uint16_t>(r_idx);
+            out_stats->sector_count   = 0u;
+        }
+        return LYNX_SUCCESS;
     }
 
     /* First pass: compute exact logical count, run count, and distinct sectors. */
