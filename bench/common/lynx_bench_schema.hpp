@@ -6,7 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__)
@@ -176,6 +179,14 @@ inline std::string axis2_header() {
            "model_ppr_state_bytes,model_wall_ppr_us,direct_io_measured_us";
 }
 
+inline std::string axis4_header() {
+    return std::string(common_key_header()) +
+           ",window_mode,data_node,write_offset_bytes,write_length_bytes,"
+           "r_touched,elementary_packets_touched,parity_sectors_bP,parity_extents_mP,"
+           "amp_total_parity,amp_touched_parity,rmw_disk_bytes,"
+           "net_compact_delta_bytes,net_expanded_patch_bytes,delta_sched_ns,delta_exec_ns";
+}
+
 inline std::string axis5_header() {
     return std::string(common_key_header()) +
            ",operation,plan_mode,pool_stripes,distinct_accessed_bytes,"
@@ -183,6 +194,16 @@ inline std::string axis5_header() {
            "plan_bytes,concurrent_sched_bytes,worker_workspace_bytes,total_live_bytes_all_workers,"
            "alloc_control_count,hot_path_alloc_count,hot_path_mmap_sbrk_count,"
            "hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix";
+}
+
+inline std::string axis7_header() {
+    return std::string(common_key_header()) +
+           ",sub_axis,scrub_mode,scrub_group,scrub_label_or_plane,scrub_target_node,scrub_check_row,"
+           "fault_pattern,fault_coords_json,e_injected,s_injected,syndrome_rank,auth_enabled,"
+           "expected_status,actual_status,eligible_positions,logical_read_bytes,phys_read_bytes,"
+           "phys_overread_unchecked_bytes,detected_count,read_but_invisible_count,unread_count,"
+           "witness_extra_phys_bytes,locate_ns,correct_ns,verify_eq_ns,sha256_ns,commit_ns,"
+           "changed_payload_bytes,changed_report_bytes,false_accept,false_reject";
 }
 
 class CsvFileWriter {
@@ -195,6 +216,7 @@ public:
 
     bool open(const std::string& path, const std::string& header, bool append = false) noexcept {
         close();
+        write_ok_ = true;
         if (path.empty()) {
             return true;
         }
@@ -211,37 +233,58 @@ public:
         }
         fp_ = std::fopen(path.c_str(), append ? "ab" : "wb");
         if (!fp_) {
+            write_ok_ = false;
             return false;
         }
         if (write_hdr) {
-            std::fprintf(fp_, "%s\n", header.c_str());
+            if (std::fprintf(fp_, "%s\n", header.c_str()) < 0) {
+                write_ok_ = false;
+                return false;
+            }
         }
         return true;
     }
 
     void write_line(const std::string& line) noexcept {
         if (fp_) {
-            std::fprintf(fp_, "%s\n", line.c_str());
+            if (std::fprintf(fp_, "%s\n", line.c_str()) < 0) {
+                write_ok_ = false;
+            }
         }
     }
 
-    void flush() noexcept {
+    bool flush() noexcept {
         if (fp_) {
-            std::fflush(fp_);
+            if (std::fflush(fp_) != 0 || std::ferror(fp_) != 0) {
+                write_ok_ = false;
+            }
         }
+        return write_ok_;
+    }
+
+    bool close_checked() noexcept {
+        if (fp_) {
+            if (std::fflush(fp_) != 0 || std::ferror(fp_) != 0) {
+                write_ok_ = false;
+            }
+            if (std::fclose(fp_) != 0) {
+                write_ok_ = false;
+            }
+            fp_ = nullptr;
+        }
+        return write_ok_;
     }
 
     void close() noexcept {
-        if (fp_) {
-            std::fclose(fp_);
-            fp_ = nullptr;
-        }
+        (void)close_checked();
     }
 
+    bool ok() const noexcept { return write_ok_; }
     bool is_open() const noexcept { return fp_ != nullptr; }
 
 private:
     FILE* fp_ = nullptr;
+    bool write_ok_ = true;
 };
 
 inline uint64_t steady_now_ns() noexcept {
@@ -335,6 +378,155 @@ inline bool set_thread_cpu_mask(const std::vector<int>& cpus) noexcept {
     (void)cpus;
     return true;
 #endif
+}
+
+inline std::string sha256_hex_prefix_16(const uint8_t* data, size_t len) {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t st[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) noexcept -> uint32_t {
+        return (x >> n) | (x << (32U - n));
+    };
+    auto compress = [&](const uint8_t blk[64]) noexcept {
+        uint32_t w[64];
+        for (size_t i = 0U; i < 16U; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i * 4U]) << 24U) |
+                   (static_cast<uint32_t>(blk[i * 4U + 1U]) << 16U) |
+                   (static_cast<uint32_t>(blk[i * 4U + 2U]) << 8U) |
+                   static_cast<uint32_t>(blk[i * 4U + 3U]);
+        }
+        for (size_t i = 16U; i < 64U; ++i) {
+            const uint32_t s0 = rotr(w[i - 15U], 7U) ^ rotr(w[i - 15U], 18U) ^ (w[i - 15U] >> 3U);
+            const uint32_t s1 = rotr(w[i - 2U], 17U) ^ rotr(w[i - 2U], 19U) ^ (w[i - 2U] >> 10U);
+            w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+        }
+        uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+        for (size_t i = 0U; i < 64U; ++i) {
+            const uint32_t S1 = rotr(e, 6U) ^ rotr(e, 11U) ^ rotr(e, 25U);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = rotr(a, 2U) ^ rotr(a, 13U) ^ rotr(a, 22U);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    };
+    size_t pos = 0U;
+    while (data && pos + 64U <= len) {
+        compress(data + pos);
+        pos += 64U;
+    }
+    uint8_t tail[128]{};
+    const size_t rem = len - pos;
+    if (data && rem > 0U) std::memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    const size_t total_blk = (rem < 56U) ? 64U : 128U;
+    const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
+    for (size_t i = 0U; i < 8U; ++i) {
+        tail[total_blk - 1U - i] = static_cast<uint8_t>((bit_len >> (i * 8U)) & 0xFFu);
+    }
+    compress(tail);
+    if (total_blk == 128U) compress(tail + 64U);
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%08x%08x", st[0], st[1]);
+    return std::string(hex);
+}
+
+template <typename T>
+inline bool parse_strict_int(const char* s, T& out) noexcept {
+    if (!s || *s == '\0') return false;
+    bool neg = false;
+    const char* p = s;
+    if constexpr (std::is_signed_v<T>) {
+        if (*p == '-') {
+            neg = true;
+            ++p;
+            if (*p == '\0') return false;
+        }
+    }
+    uint64_t acc = 0ULL;
+    const uint64_t max_u = std::is_signed_v<T>
+        ? (neg ? (static_cast<uint64_t>(std::numeric_limits<T>::max()) + 1ULL)
+               : static_cast<uint64_t>(std::numeric_limits<T>::max()))
+        : static_cast<uint64_t>(std::numeric_limits<T>::max());
+    for (; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (acc > (max_u - d) / 10ULL) return false;
+        acc = acc * 10ULL + d;
+    }
+    if constexpr (std::is_signed_v<T>) {
+        if (neg) {
+            if (acc == static_cast<uint64_t>(std::numeric_limits<T>::max()) + 1ULL) {
+                out = std::numeric_limits<T>::min();
+            } else {
+                out = static_cast<T>(-static_cast<int64_t>(acc));
+            }
+        } else {
+            out = static_cast<T>(acc);
+        }
+    } else {
+        out = static_cast<T>(acc);
+    }
+    return true;
+}
+
+inline std::string detect_l3_domain_key(int cpu_id) {
+#if defined(__linux__)
+    if (cpu_id >= 0) {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", cpu_id);
+        FILE* f = std::fopen(path, "rb");
+        if (f) {
+            char buf[128]{};
+            const bool ok = (std::fgets(buf, sizeof(buf), f) != nullptr);
+            std::fclose(f);
+            if (ok) {
+                std::string s(buf);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+                    s.pop_back();
+                }
+                if (!s.empty()) {
+                    return s;
+                }
+            }
+        }
+    }
+#endif
+    return "cpu_" + std::to_string(cpu_id);
+}
+
+// Compute the minimum number of active worker threads sharing any active L3 cache domain (CCD).
+// Ensures multi-CCD systems size per-worker cold rings so EVEN the least-loaded active CCD exceeds 4*LLC!
+inline uint32_t min_workers_per_l3_domain(const std::vector<int>& worker_cpus) {
+    if (worker_cpus.empty()) {
+        return 1U;
+    }
+    std::map<std::string, uint32_t> counts;
+    for (int cpu : worker_cpus) {
+        ++counts[detect_l3_domain_key(cpu)];
+    }
+    uint32_t min_w = std::numeric_limits<uint32_t>::max();
+    for (const auto& kv : counts) {
+        if (kv.second < min_w) {
+            min_w = kv.second;
+        }
+    }
+    return (min_w == 0U || min_w == std::numeric_limits<uint32_t>::max()) ? 1U : min_w;
 }
 
 inline bool pin_thread_to_cpu(int cpu_id) noexcept {

@@ -1,5 +1,7 @@
 #include "lynx/lynx.h"
 
+#define LYNX_BENCH_DEFINE_ALLOC_WRAP_IMPL 1
+#include "lynx_bench_alloc_audit.hpp"
 #include "lynx_bench_io_metrics.hpp"
 #include "lynx_bench_prng.hpp"
 #include "lynx_bench_schema.hpp"
@@ -7,203 +9,82 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <new>
+#include <limits>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
-
-#if defined(LYNX_BENCH_WRAP_ALLOC) && LYNX_BENCH_WRAP_ALLOC && defined(__linux__)
-#include <sys/mman.h>
-#include <sys/types.h>
-
-namespace {
-std::atomic<bool> g_alloc_track_active{false};
-std::atomic<uint64_t> g_heap_alloc_count{0ULL};
-std::atomic<uint64_t> g_vm_syscall_count{0ULL};
-std::atomic<uint64_t> g_heap_peak_bytes{0ULL};
-std::atomic<uint64_t> g_heap_live_bytes{0ULL};
-std::atomic<uintptr_t> g_probe_sink{0U};
-} // namespace
-
-extern "C" {
-void* __real_malloc(size_t sz);
-void* __real_calloc(size_t n, size_t sz);
-void* __real_realloc(void* p, size_t sz);
-void* __real_reallocarray(void* p, size_t nmemb, size_t sz);
-void __real_free(void* p);
-int __real_posix_memalign(void** memptr, size_t alignment, size_t sz);
-void* __real_aligned_alloc(size_t alignment, size_t sz);
-void* __real_memalign(size_t alignment, size_t sz);
-void* __real_valloc(size_t sz);
-void* __real_pvalloc(size_t sz);
-void* __real__Znwm(size_t sz);
-void* __real__Znam(size_t sz);
-void* __real__ZnwmSt11align_val_t(size_t sz, size_t align);
-void* __real__ZnamSt11align_val_t(size_t sz, size_t align);
-void* __real__ZnwmRKSt9nothrow_t(size_t sz, const void* tag);
-void* __real__ZnamRKSt9nothrow_t(size_t sz, const void* tag);
-void* __real__ZnwmSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag);
-void* __real__ZnamSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag);
-void* __real_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off);
-int __real_munmap(void* addr, size_t len);
-void* __real_mremap(void* old_addr, size_t old_sz, size_t new_sz, int flags, ...);
-int __real_brk(void* addr);
-void* __real_sbrk(intptr_t inc);
-
-static void record_alloc_bytes(size_t bytes) noexcept {
-    if (g_alloc_track_active.load(std::memory_order_relaxed)) {
-        g_heap_alloc_count.fetch_add(1ULL, std::memory_order_relaxed);
-        const uint64_t now = g_heap_live_bytes.fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed) +
-                             static_cast<uint64_t>(bytes);
-        uint64_t prev = g_heap_peak_bytes.load(std::memory_order_relaxed);
-        while (now > prev && !g_heap_peak_bytes.compare_exchange_weak(prev, now, std::memory_order_relaxed)) {
-        }
-    }
-}
-
-void* __wrap_malloc(size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_malloc(sz);
-}
-
-void* __wrap_calloc(size_t n, size_t sz) {
-    record_alloc_bytes(n * sz);
-    return __real_calloc(n, sz);
-}
-
-void* __wrap_realloc(void* p, size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_realloc(p, sz);
-}
-
-void* __wrap_reallocarray(void* p, size_t nmemb, size_t sz) {
-    record_alloc_bytes(nmemb * sz);
-    return __real_reallocarray(p, nmemb, sz);
-}
-
-void __wrap_free(void* p) {
-    __real_free(p);
-}
-
-int __wrap_posix_memalign(void** memptr, size_t alignment, size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_posix_memalign(memptr, alignment, sz);
-}
-
-void* __wrap_aligned_alloc(size_t alignment, size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_aligned_alloc(alignment, sz);
-}
-
-void* __wrap_memalign(size_t alignment, size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_memalign(alignment, sz);
-}
-
-void* __wrap_valloc(size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_valloc(sz);
-}
-
-void* __wrap_pvalloc(size_t sz) {
-    record_alloc_bytes(sz);
-    return __real_pvalloc(sz);
-}
-
-void* __wrap__Znwm(size_t sz) {
-    record_alloc_bytes(sz);
-    return __real__Znwm(sz);
-}
-
-void* __wrap__Znam(size_t sz) {
-    record_alloc_bytes(sz);
-    return __real__Znam(sz);
-}
-
-void* __wrap__ZnwmSt11align_val_t(size_t sz, size_t align) {
-    record_alloc_bytes(sz);
-    return __real__ZnwmSt11align_val_t(sz, align);
-}
-
-void* __wrap__ZnamSt11align_val_t(size_t sz, size_t align) {
-    record_alloc_bytes(sz);
-    return __real__ZnamSt11align_val_t(sz, align);
-}
-
-void* __wrap__ZnwmRKSt9nothrow_t(size_t sz, const void* tag) {
-    record_alloc_bytes(sz);
-    return __real__ZnwmRKSt9nothrow_t(sz, tag);
-}
-
-void* __wrap__ZnamRKSt9nothrow_t(size_t sz, const void* tag) {
-    record_alloc_bytes(sz);
-    return __real__ZnamRKSt9nothrow_t(sz, tag);
-}
-
-void* __wrap__ZnwmSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag) {
-    record_alloc_bytes(sz);
-    return __real__ZnwmSt11align_val_tRKSt9nothrow_t(sz, align, tag);
-}
-
-void* __wrap__ZnamSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag) {
-    record_alloc_bytes(sz);
-    return __real__ZnamSt11align_val_tRKSt9nothrow_t(sz, align, tag);
-}
-
-void* __wrap_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
-    if (g_alloc_track_active.load(std::memory_order_relaxed)) {
-        g_vm_syscall_count.fetch_add(1ULL, std::memory_order_relaxed);
-    }
-    return __real_mmap(addr, len, prot, flags, fd, off);
-}
-
-int __wrap_munmap(void* addr, size_t len) {
-    if (g_alloc_track_active.load(std::memory_order_relaxed)) {
-        g_vm_syscall_count.fetch_add(1ULL, std::memory_order_relaxed);
-    }
-    return __real_munmap(addr, len);
-}
-
-void* __wrap_mremap(void* old_addr, size_t old_sz, size_t new_sz, int flags, ...) {
-    if (g_alloc_track_active.load(std::memory_order_relaxed)) {
-        g_vm_syscall_count.fetch_add(1ULL, std::memory_order_relaxed);
-    }
-#if defined(MREMAP_FIXED)
-    if ((flags & MREMAP_FIXED) != 0) {
-        va_list ap;
-        va_start(ap, flags);
-        void* new_addr = va_arg(ap, void*);
-        va_end(ap);
-        return __real_mremap(old_addr, old_sz, new_sz, flags, new_addr);
-    }
-#endif
-    return __real_mremap(old_addr, old_sz, new_sz, flags);
-}
-
-int __wrap_brk(void* addr) {
-    if (g_alloc_track_active.load(std::memory_order_relaxed)) {
-        g_vm_syscall_count.fetch_add(1ULL, std::memory_order_relaxed);
-    }
-    return __real_brk(addr);
-}
-
-void* __wrap_sbrk(intptr_t inc) {
-    if (g_alloc_track_active.load(std::memory_order_relaxed) && inc != 0) {
-        g_vm_syscall_count.fetch_add(1ULL, std::memory_order_relaxed);
-    }
-    return __real_sbrk(inc);
-}
-} // extern "C"
-#endif
 
 namespace {
 
 using namespace lynx_bench;
+
+// Compute canonical 3-bit BRGC Gray-bucket slot_of_w[a_help][wid] for 64+16 GROUPED_DFT G4.
+void build_dft_g4_gray_tables(std::vector<uint32_t> slot_of_w[4]) {
+    static constexpr uint32_t kGray3[8] = {0U, 1U, 3U, 2U, 6U, 7U, 5U, 4U};
+    auto psi = [](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t b) noexcept -> uint32_t {
+        if (b == 0U) return (w0 == 0U) ? 1U : 0U;
+        if (b == 1U) return (w1 == 0U) ? 1U : 0U;
+        if (b == 2U) return (w2 == 0U) ? 1U : 0U;
+        return ((w0 + w1 + w2) % 15U == 0U) ? 1U : 0U;
+    };
+    for (uint32_t a_help = 0U; a_help < 4U; ++a_help) {
+        uint32_t others[3];
+        uint32_t oi = 0U;
+        for (uint32_t b = 0U; b < 4U; ++b) {
+            if (b != a_help) others[oi++] = b;
+        }
+        std::vector<uint32_t> buckets[8];
+        for (uint32_t w0 = 0U; w0 < 15U; ++w0) {
+            for (uint32_t w1 = 0U; w1 < 15U; ++w1) {
+                for (uint32_t w2 = 0U; w2 < 15U; ++w2) {
+                    const uint32_t sig = (psi(w0, w1, w2, others[0]) << 2U) |
+                                         (psi(w0, w1, w2, others[1]) << 1U) |
+                                         psi(w0, w1, w2, others[2]);
+                    buckets[sig].push_back((w0 * 15U + w1) * 15U + w2);
+                }
+            }
+        }
+        slot_of_w[a_help].assign(3375U, 0U);
+        uint32_t slot = 0U;
+        for (uint32_t gi = 0U; gi < 8U; ++gi) {
+            for (uint32_t wid : buckets[kGray3[gi]]) {
+                slot_of_w[a_help][wid] = slot++;
+            }
+        }
+    }
+}
+
+std::vector<ByteInterval> build_dft_g4_partial_intervals(
+    const std::vector<uint32_t> slot_of_w[4],
+    uint32_t a_star,
+    uint32_t a_help,
+    uint64_t sub_len) {
+    auto psi = [](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t b) noexcept -> uint32_t {
+        if (b == 0U) return (w0 == 0U) ? 1U : 0U;
+        if (b == 1U) return (w1 == 0U) ? 1U : 0U;
+        if (b == 2U) return (w2 == 0U) ? 1U : 0U;
+        return ((w0 + w1 + w2) % 15U == 0U) ? 1U : 0U;
+    };
+    std::vector<ByteInterval> ivs;
+    ivs.reserve(225U);
+    for (uint32_t w0 = 0U; w0 < 15U; ++w0) {
+        for (uint32_t w1 = 0U; w1 < 15U; ++w1) {
+            for (uint32_t w2 = 0U; w2 < 15U; ++w2) {
+                if (psi(w0, w1, w2, a_star) != 0U) {
+                    const uint32_t wid = (w0 * 15U + w1) * 15U + w2;
+                    const uint32_t sl = slot_of_w[a_help][wid];
+                    ivs.push_back(ByteInterval{static_cast<uint64_t>(sl) * sub_len, sub_len});
+                }
+            }
+        }
+    }
+    return ivs;
+}
 
 struct AllocAuditResult {
     bool hooks_compiled = false;
@@ -222,55 +103,21 @@ AllocAuditResult run_positive_control_zero_malloc_audit(
     uint8_t* out,
     size_t bytes) noexcept {
     AllocAuditResult res{};
-#if defined(LYNX_BENCH_WRAP_ALLOC) && LYNX_BENCH_WRAP_ALLOC && defined(__linux__)
-    res.hooks_compiled = true;
-
-    // Step 1: Mandatory pre-window positive control across malloc, aligned_alloc, and C++20 aligned operator new.
-    auto probe_once = [](auto&& alloc_fn, auto&& free_fn) -> uint64_t {
-        g_heap_alloc_count.store(0ULL, std::memory_order_relaxed);
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        g_alloc_track_active.store(true, std::memory_order_release);
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        void* p = alloc_fn();
-        g_probe_sink.store(reinterpret_cast<uintptr_t>(p), std::memory_order_relaxed);
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        g_alloc_track_active.store(false, std::memory_order_release);
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        const uint64_t cnt = g_heap_alloc_count.load(std::memory_order_acquire);
-        free_fn(p);
-        return cnt;
-    };
-
-    using MallocFn = void* (*)(size_t);
-    using AlignedAllocFn = void* (*)(size_t, size_t);
-    using AlignedNewFn = void* (*)(size_t, std::align_val_t);
-    using FreeFn = void (*)(void*);
-    using AlignedDelFn = void (*)(void*, std::align_val_t);
-    MallocFn volatile fn_malloc = &std::malloc;
-    AlignedAllocFn volatile fn_aligned_alloc = &std::aligned_alloc;
-    AlignedNewFn volatile fn_aligned_new = static_cast<AlignedNewFn>(&::operator new);
-    FreeFn volatile fn_free = &std::free;
-    AlignedDelFn volatile fn_aligned_del = static_cast<AlignedDelFn>(&::operator delete);
-
-    res.alloc_control_malloc = probe_once(
-        [&]() { return fn_malloc(64U); },
-        [&](void* p) { fn_free(p); });
-    res.alloc_control_aligned_alloc = probe_once(
-        [&]() { return fn_aligned_alloc(64U, 128U); },
-        [&](void* p) { fn_free(p); });
-    res.alloc_control_aligned_new = probe_once(
-        [&]() { return fn_aligned_new(64U, std::align_val_t{64U}); },
-        [&](void* p) { fn_aligned_del(p, std::align_val_t{64U}); });
-    if (res.alloc_control_malloc >= 1ULL &&
-        res.alloc_control_aligned_alloc >= 1ULL &&
-        res.alloc_control_aligned_new >= 1ULL) {
-        res.alloc_control_count =
-            res.alloc_control_malloc + res.alloc_control_aligned_alloc + res.alloc_control_aligned_new;
-    } else {
-        res.alloc_control_count = 0ULL;
+    const AllocPositiveControl pc = run_alloc_positive_control();
+    res.hooks_compiled = pc.hooks_compiled;
+    res.alloc_control_count = pc.total_count;
+    res.alloc_control_malloc = pc.malloc_count;
+    res.alloc_control_aligned_alloc = pc.aligned_alloc_count;
+    res.alloc_control_aligned_new = pc.aligned_new_count;
+    if (!pc.hooks_compiled) {
+        (void)a;
+        (void)b;
+        (void)out;
+        (void)bytes;
+        return res;
     }
 
-    // Step 2: Execute lynx hot-path calls under active allocation + VM syscall tracking.
+    // Step 2: Execute lynx hot-path calls under active 23-symbol allocation + VM syscall tracking.
     lynx_config_t cfg{};
     cfg.struct_size = sizeof(cfg);
     cfg.family = LYNX_CODE_CLAY;
@@ -282,32 +129,21 @@ AllocAuditResult run_positive_control_zero_malloc_audit(
     lynx_info_t info{};
     info.struct_size = sizeof(info);
 
-    g_heap_alloc_count.store(0ULL, std::memory_order_relaxed);
-    g_vm_syscall_count.store(0ULL, std::memory_order_relaxed);
-    g_heap_live_bytes.store(0ULL, std::memory_order_relaxed);
-    g_heap_peak_bytes.store(0ULL, std::memory_order_relaxed);
-    g_alloc_track_active.store(true, std::memory_order_release);
-
+    alloc_audit_begin();
     const LynxResult dr = lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info);
     lynx_wire_header_t hdr{};
     const LynxResult ur = lynx_wire_unpack(&info.wire, &hdr);
     lynx_wire_descriptor_t wd{};
     const LynxResult pr = lynx_wire_pack(&hdr, &wd);
     const LynxResult xr = lynx_xor_diff(a, b, out, bytes);
+    const AllocWindowCounts wc = alloc_audit_end();
 
-    g_alloc_track_active.store(false, std::memory_order_release);
-    res.hot_path_alloc_count = g_heap_alloc_count.load(std::memory_order_acquire);
-    res.hot_path_mmap_sbrk_count = g_vm_syscall_count.load(std::memory_order_acquire);
-    res.hot_path_alloc_peak_bytes = g_heap_peak_bytes.load(std::memory_order_acquire);
+    res.hot_path_alloc_count = wc.heap_allocs;
+    res.hot_path_mmap_sbrk_count = wc.vm_syscalls;
+    res.hot_path_alloc_peak_bytes = wc.cumulative_requested_bytes;
     if (dr != LYNX_SUCCESS || ur != LYNX_SUCCESS || pr != LYNX_SUCCESS || xr != LYNX_SUCCESS) {
         res.hot_path_alloc_count = UINT64_MAX;
     }
-#else
-    (void)a;
-    (void)b;
-    (void)out;
-    (void)bytes;
-#endif
     return res;
 }
 
@@ -364,48 +200,13 @@ bool verify_dual_io_spec_anchors() {
     // (ARCHITECTURE.md section 2.2.1): 3-bit BRGC membership signature across all 4 groups gives exact
     // 94,686 mean 4 KiB sectors (387,833,856 B, 2.7802x eff / 2.7686x req) at 16 MiB and 64/23 = 2.7826x at 13,824,000 B!
     auto eval_dft_g4_cut = [](uint64_t s_req, double& out_eff_cut, double& out_req_cut, uint64_t& out_mean_sectors) {
-        static constexpr uint32_t kGray3[8] = {0U, 1U, 3U, 2U, 6U, 7U, 5U, 4U};
         const uint64_t alpha = 3375ULL;
         const uint64_t s_eff = align_shard_up(s_req, 64ULL * alpha);
         const uint64_t sub_len = s_eff / alpha;
         const HelperIoStats full_h = compute_helper_io_stats(0U, {ByteInterval{0ULL, s_eff}}, 4096U, 0ULL, 0ULL, 131072ULL);
 
-        auto psi = [](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t b) noexcept -> uint32_t {
-            if (b == 0U) return (w0 == 0U) ? 1U : 0U;
-            if (b == 1U) return (w1 == 0U) ? 1U : 0U;
-            if (b == 2U) return (w2 == 0U) ? 1U : 0U;
-            return ((w0 + w1 + w2) % 15U == 0U) ? 1U : 0U;
-        };
-
-        // Precompute Gray-bucket physical slot ordering for each helper group a_help in 0..3.
         std::vector<uint32_t> slot_of_w[4];
-        for (uint32_t a_help = 0U; a_help < 4U; ++a_help) {
-            uint32_t others[3];
-            uint32_t oi = 0U;
-            for (uint32_t b = 0U; b < 4U; ++b) {
-                if (b != a_help) {
-                    others[oi++] = b;
-                }
-            }
-            std::vector<uint32_t> buckets[8];
-            for (uint32_t w0 = 0U; w0 < 15U; ++w0) {
-                for (uint32_t w1 = 0U; w1 < 15U; ++w1) {
-                    for (uint32_t w2 = 0U; w2 < 15U; ++w2) {
-                        const uint32_t sig = (psi(w0, w1, w2, others[0]) << 2U) |
-                                             (psi(w0, w1, w2, others[1]) << 1U) |
-                                             psi(w0, w1, w2, others[2]);
-                        buckets[sig].push_back((w0 * 15U + w1) * 15U + w2);
-                    }
-                }
-            }
-            slot_of_w[a_help].assign(3375U, 0U);
-            uint32_t slot = 0U;
-            for (uint32_t gi = 0U; gi < 8U; ++gi) {
-                for (uint32_t wid : buckets[kGray3[gi]]) {
-                    slot_of_w[a_help][wid] = slot++;
-                }
-            }
-        }
+        build_dft_g4_gray_tables(slot_of_w);
 
         double sum_phys = 0.0;
         for (uint32_t a_star = 0U; a_star < 4U; ++a_star) {
@@ -414,19 +215,7 @@ bool verify_dual_io_spec_anchors() {
                 if (a_help == a_star) {
                     continue;
                 }
-                std::vector<ByteInterval> ivs;
-                ivs.reserve(225U);
-                for (uint32_t w0 = 0U; w0 < 15U; ++w0) {
-                    for (uint32_t w1 = 0U; w1 < 15U; ++w1) {
-                        for (uint32_t w2 = 0U; w2 < 15U; ++w2) {
-                            if (psi(w0, w1, w2, a_star) != 0U) {
-                                const uint32_t wid = (w0 * 15U + w1) * 15U + w2;
-                                const uint32_t sl = slot_of_w[a_help][wid];
-                                ivs.push_back(ByteInterval{static_cast<uint64_t>(sl) * sub_len, sub_len});
-                            }
-                        }
-                    }
-                }
+                const std::vector<ByteInterval> ivs = build_dft_g4_partial_intervals(slot_of_w, a_star, a_help, sub_len);
                 const HelperIoStats hst = compute_helper_io_stats(a_help, ivs, 4096U, 0ULL, 0ULL, 131072ULL);
                 total_phys += 20ULL * hst.sector_4k_bytes;
             }
@@ -491,17 +280,29 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         if (a == "--smoke") {
             cli.smoke = true;
         } else if (a == "--threads" && i + 1 < argc) {
-            cli.threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            if (!parse_strict_int<uint32_t>(argv[++i], cli.threads) || cli.threads == 0U || cli.threads > 1024U) {
+                std::fprintf(stderr, "[lynx_bench_harness] Invalid --threads value\n");
+                return false;
+            }
         } else if (a == "--reps" && i + 1 < argc) {
-            cli.reps = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            if (!parse_strict_int<uint32_t>(argv[++i], cli.reps) || cli.reps == 0U || cli.reps > 100000U) {
+                std::fprintf(stderr, "[lynx_bench_harness] Invalid --reps value\n");
+                return false;
+            }
         } else if (a == "--shard-bytes" && i + 1 < argc) {
-            cli.shard_bytes = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+            if (!parse_strict_int<uint64_t>(argv[++i], cli.shard_bytes) || cli.shard_bytes == 0ULL) {
+                std::fprintf(stderr, "[lynx_bench_harness] Invalid --shard-bytes value\n");
+                return false;
+            }
         } else if (a == "--run-id" && i + 1 < argc) {
             cli.run_id = argv[++i];
         } else if (a == "--out-dir" && i + 1 < argc) {
             cli.out_dir = argv[++i];
         } else if (a == "--pin-cpu" && i + 1 < argc) {
-            cli.pin_cpu = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+            if (!parse_strict_int<int>(argv[++i], cli.pin_cpu) || cli.pin_cpu < 0) {
+                std::fprintf(stderr, "[lynx_bench_harness] Invalid --pin-cpu value\n");
+                return false;
+            }
         } else if (a == "--help" || a == "-h") {
             std::printf(
                 "Usage: %s [--smoke] [--threads N] [--reps N] [--shard-bytes B] [--run-id ID] [--out-dir DIR] [--pin-cpu N]\n",
@@ -511,12 +312,6 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
             std::fprintf(stderr, "[lynx_bench_harness] Unknown arg: %s\n", a.c_str());
             return false;
         }
-    }
-    if (cli.threads == 0U) {
-        cli.threads = 1U;
-    }
-    if (cli.reps == 0U) {
-        cli.reps = 1U;
     }
     return true;
 }
@@ -545,7 +340,10 @@ int main(int argc, char** argv) {
     const std::vector<int> allowed_cpus = discover_allowed_cpus();
     const uint32_t max_threads = std::min<uint32_t>(cli.threads, static_cast<uint32_t>(allowed_cpus.size()));
     const int main_cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed_cpus[0];
-    (void)pin_thread_to_cpu(main_cpu);
+    if (!pin_thread_to_cpu(main_cpu)) {
+        std::fprintf(stderr, "[lynx_bench_harness] Failed to pin main thread to CPU %d\n", main_cpu);
+        return 2;
+    }
 
     if (lynx_abi_version() != LYNX_ABI_VERSION) {
         std::fprintf(stderr, "[lynx_bench_harness] ABI version mismatch\n");
@@ -557,6 +355,10 @@ int main(int argc, char** argv) {
 
     // Run positive-control 0-malloc hot-path audit on live lynx C11 entry points.
     const size_t xor_bytes = static_cast<size_t>(align_shard_up(cli.shard_bytes, 64ULL));
+    if (xor_bytes == 0U) {
+        std::fprintf(stderr, "[lynx_bench_harness] xor_bytes must be > 0\n");
+        return 2;
+    }
     AlignedBuffer buf_a;
     AlignedBuffer buf_b;
     AlignedBuffer buf_out;
@@ -570,10 +372,10 @@ int main(int argc, char** argv) {
     const AllocAuditResult audit = run_positive_control_zero_malloc_audit(
         buf_a.data(), buf_b.data(), buf_out.data(), xor_bytes);
     if (audit.hooks_compiled) {
-        if (audit.alloc_control_count < 3ULL ||
-            audit.alloc_control_malloc < 1ULL ||
-            audit.alloc_control_aligned_alloc < 1ULL ||
-            audit.alloc_control_aligned_new < 1ULL ||
+        if (audit.alloc_control_count != 3ULL ||
+            audit.alloc_control_malloc != 1ULL ||
+            audit.alloc_control_aligned_alloc != 1ULL ||
+            audit.alloc_control_aligned_new != 1ULL ||
             audit.hot_path_alloc_count != 0ULL ||
             audit.hot_path_mmap_sbrk_count != 0ULL) {
             std::fprintf(
@@ -624,10 +426,26 @@ int main(int argc, char** argv) {
     uint64_t obs5_seq = 0ULL;
 
     // Reference Axis 1 dual-metric row emission across ALL 80 nodes (0..63 data, 64..79 parity)
-    // for 64+16 GROUPED_DFT G4 at 13,824,000 B (exact 23.000S = 2.7826x 4 KiB cut on every node!).
+    // for 64+16 GROUPED_DFT G4 at 13,824,000 B using actual multi-run Gray-bucket intervals!
     if (w1.is_open()) {
         const uint64_t s_exact = 13824000ULL;
-        const uint64_t slice_bytes = s_exact / 15ULL; // 921,600 B = 225 * 4096 B
+        const uint64_t sub_len = s_exact / 3375ULL; // 4096 B exact
+        std::vector<uint32_t> slot_of_w[4];
+        build_dft_g4_gray_tables(slot_of_w);
+        HelperIoStats g4_pair_stats[4][4]{};
+        for (uint32_t a_star = 0U; a_star < 4U; ++a_star) {
+            for (uint32_t a_help = 0U; a_help < 4U; ++a_help) {
+                if (a_help == a_star) {
+                    g4_pair_stats[a_star][a_help] =
+                        compute_helper_io_stats(0U, {ByteInterval{0ULL, s_exact}}, 4096U, 0ULL, 0ULL, 131072ULL);
+                } else {
+                    const std::vector<ByteInterval> ivs =
+                        build_dft_g4_partial_intervals(slot_of_w, a_star, a_help, sub_len);
+                    g4_pair_stats[a_star][a_help] =
+                        compute_helper_io_stats(0U, ivs, 4096U, 0ULL, 0ULL, 131072ULL);
+                }
+            }
+        }
         for (uint32_t target = 0U; target < 80U; ++target) {
             const uint32_t g_target = target / 20U;
             const std::string fmask = single_node_failure_mask(target);
@@ -636,8 +454,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const uint32_t g_h = h / 20U;
-                const uint64_t len = (g_h == g_target) ? s_exact : slice_bytes;
-                const HelperIoStats hst = compute_helper_io_stats(h, {ByteInterval{0ULL, len}}, 4096U, 0ULL, 0ULL, 131072ULL);
+                HelperIoStats hst = g4_pair_stats[g_target][g_h];
+                hst.helper_node = h;
                 CommonKey ck;
                 ck.run_id = cli.run_id;
                 ck.cell_id = canonical_cell_id("64+16", s_exact);
@@ -702,21 +520,40 @@ int main(int argc, char** argv) {
     const uint64_t llc_bytes = discover_llc_bytes();
 
     for (uint32_t nt : thread_sweep) {
+        std::vector<int> worker_cpus;
+        worker_cpus.reserve(nt);
+        if (nt == 1U) {
+            worker_cpus.push_back(main_cpu);
+        } else {
+            for (uint32_t w = 0U; w < nt; ++w) {
+                worker_cpus.push_back(allowed_cpus[w % allowed_cpus.size()]);
+            }
+        }
+        const uint32_t min_w_ccd = min_workers_per_l3_domain(worker_cpus);
         const uint64_t distinct_per_rep = static_cast<uint64_t>(nt) * 3ULL * xor_bytes;
-        const uint32_t pool_stripes = cli.smoke ? 1U : compute_cold_dram_pool_stripes(llc_bytes, distinct_per_rep);
-        const std::string cache_reg = cli.smoke ? "smoke_unwarmed" : (pool_stripes >= 16U ? "cold_dram" : "warm_cache");
+        const uint64_t min_ccd_distinct = static_cast<uint64_t>(min_w_ccd) * 3ULL * xor_bytes;
+        const uint32_t min_cold = compute_cold_dram_pool_stripes(llc_bytes, min_ccd_distinct);
+        const uint32_t pool_stripes = cli.smoke ? 1U : min_cold;
+        const bool is_cold_ok = (!cli.smoke) && (pool_stripes >= 16U) &&
+                                (static_cast<uint64_t>(pool_stripes) * min_ccd_distinct > 4ULL * llc_bytes);
+        const std::string cache_reg = cli.smoke ? "smoke_unwarmed" : (is_cold_ok ? "cold_dram" : "warm_cache");
 
         std::vector<AlignedBuffer> wa(static_cast<size_t>(nt) * pool_stripes);
         std::vector<AlignedBuffer> wb(static_cast<size_t>(nt) * pool_stripes);
         std::vector<AlignedBuffer> wo(static_cast<size_t>(nt) * pool_stripes);
+        std::vector<AlignedBuffer> wref(static_cast<size_t>(nt) * pool_stripes);
         for (uint32_t p = 0U; p < pool_stripes; ++p) {
             for (uint32_t w = 0U; w < nt; ++w) {
                 const size_t idx = static_cast<size_t>(p) * nt + w;
-                if (!wa[idx].allocate(xor_bytes, 64U) || !wb[idx].allocate(xor_bytes, 64U) || !wo[idx].allocate(xor_bytes, 64U)) {
+                if (!wa[idx].allocate(xor_bytes, 64U) || !wb[idx].allocate(xor_bytes, 64U) ||
+                    !wo[idx].allocate(xor_bytes, 64U) || !wref[idx].allocate(xor_bytes, 64U)) {
                     return 2;
                 }
                 fill_deterministic_payload(wa[idx].data(), xor_bytes, kMasterSeed, kStreamPayloadFill, 1000ULL + idx);
                 fill_deterministic_payload(wb[idx].data(), xor_bytes, kMasterSeed, kStreamPayloadFill, 2000ULL + idx);
+                for (size_t b = 0U; b < xor_bytes; ++b) {
+                    wref[idx].data()[b] = static_cast<uint8_t>(wa[idx].data()[b] ^ wb[idx].data()[b]);
+                }
                 wo[idx].poison(0x33);
             }
         }
@@ -732,13 +569,19 @@ int main(int argc, char** argv) {
         std::atomic<uint32_t> done_count{0U};
         std::atomic<bool> stop_flag{false};
         std::atomic<bool> ok_all{true};
+        std::atomic<bool> pin_ok{true};
         std::vector<std::thread> workers;
-        (void)pin_thread_to_cpu((nt == 1U) ? main_cpu : allowed_cpus[0]);
+        if (!pin_thread_to_cpu((nt == 1U) ? main_cpu : allowed_cpus[0])) {
+            std::fprintf(stderr, "[lynx_bench_harness] Failed to pin main thread for nt=%u\n", nt);
+            return 2;
+        }
         if (nt > 1U) {
             workers.reserve(nt - 1U);
             for (uint32_t w = 1U; w < nt; ++w) {
                 workers.emplace_back([&, w]() {
-                    (void)pin_thread_to_cpu(allowed_cpus[w % allowed_cpus.size()]);
+                    if (!pin_thread_to_cpu(allowed_cpus[w % allowed_cpus.size()])) {
+                        pin_ok.store(false, std::memory_order_relaxed);
+                    }
                     ready_count.fetch_add(1U, std::memory_order_release);
                     uint64_t seen_epoch = 0ULL;
                     for (;;) {
@@ -760,6 +603,12 @@ int main(int argc, char** argv) {
                 });
             }
             while (ready_count.load(std::memory_order_acquire) < (nt - 1U)) {
+            }
+            if (!pin_ok.load(std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[lynx_bench_harness] Worker CPU pinning failed for nt=%u\n", nt);
+                stop_flag.store(true, std::memory_order_release);
+                for (auto& th : workers) th.join();
+                return 2;
             }
         }
 
@@ -791,28 +640,55 @@ int main(int argc, char** argv) {
             return dt;
         };
 
+        // Dedicated pre-timing allocation/VM audit of the live nt-thread dispatch path!
+        uint32_t ring_cursor = 0U;
+        AllocWindowCounts wc_dispatch{};
+        {
+            const uint32_t audit_slot = ring_cursor++ % pool_stripes;
+            alloc_audit_begin();
+            (void)run_once(audit_slot);
+            wc_dispatch = alloc_audit_end();
+            if (audit.hooks_compiled && (wc_dispatch.heap_allocs != 0ULL || wc_dispatch.vm_syscalls != 0ULL)) {
+                std::fprintf(stderr, "[lynx_bench_harness] Hot-path dispatch audit FAILED nt=%u alloc=%llu vm=%llu\n",
+                             nt, static_cast<unsigned long long>(wc_dispatch.heap_allocs),
+                             static_cast<unsigned long long>(wc_dispatch.vm_syscalls));
+                stop_flag.store(true, std::memory_order_release);
+                for (auto& th : workers) th.join();
+                return 2;
+            }
+            for (uint32_t w = 0U; w < nt; ++w) {
+                wo[static_cast<size_t>(audit_slot) * nt + w].poison(0x33);
+            }
+        }
+
         for (uint32_t u = 0U; u < warmups; ++u) {
-            (void)run_once(u % pool_stripes);
+            const uint32_t slot = ring_cursor++ % pool_stripes;
+            (void)run_once(slot);
+            for (uint32_t w = 0U; w < nt; ++w) {
+                wo[static_cast<size_t>(slot) * nt + w].poison(0x33);
+            }
         }
 
         std::vector<double> ns_samples;
         ns_samples.reserve(reps);
         for (uint32_t rep = 0U; rep < reps; ++rep) {
-            const uint32_t stripe_idx = rep % pool_stripes;
+            const uint32_t stripe_idx = ring_cursor++ % pool_stripes;
             const uint64_t dt_ns = run_once(stripe_idx);
             ns_samples.push_back(static_cast<double>(dt_ns));
 
-            // Verify bit-exact output on every timed worker!
+            // Full byte-for-byte memcmp verification on every timed worker, then re-poison for future wrap-around!
             for (uint32_t w = 0U; w < nt; ++w) {
                 const size_t idx = static_cast<size_t>(stripe_idx) * nt + w;
-                if (wo[idx].data()[0] != static_cast<uint8_t>(wa[idx].data()[0] ^ wb[idx].data()[0]) ||
-                    wo[idx].data()[xor_bytes - 1U] !=
-                        static_cast<uint8_t>(wa[idx].data()[xor_bytes - 1U] ^ wb[idx].data()[xor_bytes - 1U])) {
-                    std::fprintf(stderr, "[lynx_bench_harness] MT xor verification failed on worker %u\n", w);
+                if (std::memcmp(wo[idx].data(), wref[idx].data(), xor_bytes) != 0) {
+                    std::fprintf(stderr, "[lynx_bench_harness] MT xor full-buffer memcmp failed on worker %u\n", w);
                     stop_flag.store(true, std::memory_order_release);
                     for (auto& th : workers) th.join();
                     return 2;
                 }
+            }
+            const std::string kat_hex = sha256_hex_prefix_16(wo[static_cast<size_t>(stripe_idx) * nt].data(), xor_bytes);
+            for (uint32_t w = 0U; w < nt; ++w) {
+                wo[static_cast<size_t>(stripe_idx) * nt + w].poison(0x33);
             }
 
             if (w5.is_open()) {
@@ -842,18 +718,30 @@ int main(int argc, char** argv) {
                 ck.failure_mask = "0";
                 ck.failure_class = "encode";
                 ck.evidence_kind = "MEASURED";
-                char tail[256];
-                std::snprintf(
-                    tail, sizeof(tail),
-                    ",xor_diff_micro,warm_plan,%u,%llu,0,%llu,0,0,0,0,%llu,%llu,%llu,%llu,%llu,0,kat_ok",
-                    pool_stripes,
-                    static_cast<unsigned long long>(distinct_per_rep),
-                    static_cast<unsigned long long>(dt_ns),
-                    static_cast<unsigned long long>(distinct_per_rep * pool_stripes),
-                    static_cast<unsigned long long>(audit.hooks_compiled ? audit.alloc_control_count : 0ULL),
-                    static_cast<unsigned long long>(audit.hot_path_alloc_count),
-                    static_cast<unsigned long long>(audit.hot_path_mmap_sbrk_count),
-                    static_cast<unsigned long long>(audit.hot_path_alloc_peak_bytes));
+                char tail[320];
+                if (audit.hooks_compiled) {
+                    std::snprintf(
+                        tail, sizeof(tail),
+                        ",xor_diff_micro,warm_plan,%u,%llu,0,%llu,0,0,0,0,%llu,%llu,%llu,%llu,%llu,0,%s",
+                        pool_stripes,
+                        static_cast<unsigned long long>(distinct_per_rep),
+                        static_cast<unsigned long long>(dt_ns),
+                        static_cast<unsigned long long>(distinct_per_rep * pool_stripes),
+                        static_cast<unsigned long long>(audit.alloc_control_count),
+                        static_cast<unsigned long long>(wc_dispatch.heap_allocs),
+                        static_cast<unsigned long long>(wc_dispatch.vm_syscalls),
+                        static_cast<unsigned long long>(wc_dispatch.cumulative_requested_bytes),
+                        kat_hex.c_str());
+                } else {
+                    std::snprintf(
+                        tail, sizeof(tail),
+                        ",xor_diff_micro,warm_plan,%u,%llu,0,%llu,0,0,0,0,%llu,,,,,,%s",
+                        pool_stripes,
+                        static_cast<unsigned long long>(distinct_per_rep),
+                        static_cast<unsigned long long>(dt_ns),
+                        static_cast<unsigned long long>(distinct_per_rep * pool_stripes),
+                        kat_hex.c_str());
+                }
                 w5.write_line(format_common_key(ck) + tail);
             }
 
@@ -890,7 +778,7 @@ int main(int argc, char** argv) {
                 char tail_m[256];
                 std::snprintf(
                     tail_m, sizeof(tail_m),
-                    ",repair_xor_micro,warm_plan,%u,%llu,0,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,",
+                    ",repair_xor_micro,warm_plan,%u,%llu,0,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,,",
                     pool_stripes,
                     static_cast<unsigned long long>(3ULL * xor_bytes),
                     static_cast<unsigned long long>(dt_ns),
@@ -963,11 +851,19 @@ int main(int argc, char** argv) {
             p50_ns * 1e-3, out_gbs, eff_mem_bw_gbs, roofline_pct, ref_roofline_gbs);
     }
 
-    std::printf(
-        "[lynx_bench_harness] PASS dual_io_anchors=1 alloc_wrap=%d alloc_control=%llu hot_alloc=%llu hot_vm=%llu\n",
-        audit.hooks_compiled ? 1 : 0,
-        static_cast<unsigned long long>(audit.alloc_control_count),
-        static_cast<unsigned long long>(audit.hot_path_alloc_count),
-        static_cast<unsigned long long>(audit.hot_path_mmap_sbrk_count));
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[lynx_bench_harness] CSV write/flush/close error\n");
+        return 2;
+    }
+
+    if (audit.hooks_compiled) {
+        std::printf(
+            "[lynx_bench_harness] PASS dual_io_anchors=1 alloc_wrap=1 alloc_control=%llu hot_alloc=%llu hot_vm=%llu\n",
+            static_cast<unsigned long long>(audit.alloc_control_count),
+            static_cast<unsigned long long>(audit.hot_path_alloc_count),
+            static_cast<unsigned long long>(audit.hot_path_mmap_sbrk_count));
+    } else {
+        std::printf("[lynx_bench_harness] PASS dual_io_anchors=1 alloc_wrap=0 alloc_control=NA hot_alloc=NA hot_vm=NA\n");
+    }
     return 0;
 }

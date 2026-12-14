@@ -85,13 +85,51 @@ inline uint64_t lcm_u64(uint64_t a, uint64_t b) noexcept {
     return (a / gcd_u64(a, b)) * b;
 }
 
-// Strict upward alignment: S_eff = A_align * ceil(S_tier / A_align).
-inline uint64_t align_shard_up(uint64_t s_requested, uint64_t a_codec, uint64_t a_adapter = 1ULL) noexcept {
-    const uint64_t a_align = lcm_u64(a_codec == 0ULL ? 1ULL : a_codec, a_adapter == 0ULL ? 1ULL : a_adapter);
-    if (s_requested == 0ULL) {
-        return a_align;
+// Overflow-checked uint64_t multiplication.
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a == 0ULL || b == 0ULL) {
+        out = 0ULL;
+        return true;
     }
-    return ((s_requested + a_align - 1ULL) / a_align) * a_align;
+    if (a > std::numeric_limits<uint64_t>::max() / b) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+// Strict upward alignment: S_eff = A_align * ceil(S_tier / A_align).
+inline bool align_shard_up_checked(
+    uint64_t s_requested, uint64_t a_codec, uint64_t& out, uint64_t a_adapter = 1ULL) noexcept {
+    const uint64_t c = (a_codec == 0ULL) ? 1ULL : a_codec;
+    const uint64_t d = (a_adapter == 0ULL) ? 1ULL : a_adapter;
+    uint64_t a_align = 0ULL;
+    if (!checked_mul_u64(c / gcd_u64(c, d), d, a_align) || a_align == 0ULL) {
+        return false;
+    }
+    if (s_requested == 0ULL) {
+        out = a_align;
+        return true;
+    }
+    const uint64_t rem = s_requested % a_align;
+    if (rem == 0ULL) {
+        out = s_requested;
+        return true;
+    }
+    const uint64_t pad = a_align - rem;
+    if (s_requested > std::numeric_limits<uint64_t>::max() - pad) {
+        return false;
+    }
+    out = s_requested + pad;
+    return true;
+}
+
+inline uint64_t align_shard_up(uint64_t s_requested, uint64_t a_codec, uint64_t a_adapter = 1ULL) noexcept {
+    uint64_t out = 0ULL;
+    if (!align_shard_up_checked(s_requested, a_codec, out, a_adapter)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return out;
 }
 
 // Cold-DRAM ring buffer sizing: N_pool = max(16, floor(4.0 * LLC_active / A_distinct) + 1).

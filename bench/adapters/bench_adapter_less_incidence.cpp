@@ -580,7 +580,10 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         } else if (a == "--out-axis5" && i + 1 < argc) {
             cli.out_axis5 = argv[++i];
         } else if (a == "--pin-cpu" && i + 1 < argc) {
-            cli.pin_cpu = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+            if (!parse_strict_int<int>(argv[++i], cli.pin_cpu) || cli.pin_cpu < 0) {
+                std::fprintf(stderr, "[bench_adapter_less_incidence] Invalid --pin-cpu value\n");
+                return false;
+            }
         } else if (a == "--help" || a == "-h") {
             std::printf("Usage: %s [--smoke] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
@@ -602,7 +605,10 @@ int main(int argc, char** argv) {
     }
     const std::vector<int> allowed = discover_allowed_cpus();
     const int cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed[0];
-    (void)pin_thread_to_cpu(cpu);
+    if (!pin_thread_to_cpu(cpu)) {
+        std::fprintf(stderr, "[bench_adapter_less_incidence] Failed to pin thread to CPU %d\n", cpu);
+        return 2;
+    }
 
     if (!verify_less_5group_golden()) {
         return 2;
@@ -661,6 +667,7 @@ int main(int argc, char** argv) {
         const uint64_t enc_ns = steady_now_ns() - e0;
 
         if (w5.is_open()) {
+            const std::string kat_hex = sha256_hex_prefix_16(shards[code.k].data(), static_cast<size_t>(s_eff));
             CommonKey ck;
             ck.run_id = cli.run_id;
             ck.cell_id = canonical_cell_id(geom, s_req);
@@ -689,10 +696,11 @@ int main(int argc, char** argv) {
             char tail[256];
             std::snprintf(
                 tail, sizeof(tail),
-                ",encode,warm_plan,1,%llu,0,%llu,0,0,0,0,%llu,1,0,0,0,0,kat_ok",
+                ",encode,warm_plan,1,%llu,0,%llu,0,0,0,0,%llu,,,,,,%s",
                 static_cast<unsigned long long>(static_cast<uint64_t>(code.n) * s_eff),
                 static_cast<unsigned long long>(enc_ns),
-                static_cast<unsigned long long>(static_cast<uint64_t>(code.n) * s_eff));
+                static_cast<unsigned long long>(static_cast<uint64_t>(code.n) * s_eff),
+                kat_hex.c_str());
             w5.write_line(format_common_key(ck) + tail);
         }
 
@@ -810,7 +818,7 @@ int main(int argc, char** argv) {
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
-                    ",repair_single,warm_plan,1,%llu,0,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,",
+                    ",repair_single,warm_plan,1,%llu,0,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,,",
                     static_cast<unsigned long long>(io.logical_bytes + s_eff),
                     static_cast<unsigned long long>(r_ns),
                     static_cast<unsigned long long>(r_ns),
@@ -897,6 +905,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_less_incidence] Failed to flush/close CSV outputs\n");
+        return 2;
+    }
     std::printf("[bench_adapter_less_incidence] PASS 5group_golden=1 ceph_d_h_plus_1_4geoms=1 repairs=%u\n",
                 verified_repairs);
     return 0;

@@ -132,7 +132,10 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         } else if (a == "--out-axis5" && i + 1 < argc) {
             cli.out_axis5 = argv[++i];
         } else if (a == "--pin-cpu" && i + 1 < argc) {
-            cli.pin_cpu = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+            if (!parse_strict_int<int>(argv[++i], cli.pin_cpu) || cli.pin_cpu < 0) {
+                std::fprintf(stderr, "[bench_adapter_isal] Invalid --pin-cpu value\n");
+                return false;
+            }
         } else if (a == "--help" || a == "-h") {
             std::printf("Usage: %s [--smoke] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
@@ -154,7 +157,10 @@ int main(int argc, char** argv) {
     }
     const std::vector<int> allowed = discover_allowed_cpus();
     const int cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed[0];
-    (void)pin_thread_to_cpu(cpu);
+    if (!pin_thread_to_cpu(cpu)) {
+        std::fprintf(stderr, "[bench_adapter_isal] Failed to pin thread to CPU %d\n", cpu);
+        return 2;
+    }
 
     if (!verify_isal_matrix_contracts()) {
         return 2;
@@ -200,7 +206,11 @@ int main(int argc, char** argv) {
         ck.evidence_kind = "MEASURED";
         ck.status = "UNSUPPORTED";
         ck.unsupported_reason = "not_installed";
-        w5.write_line(format_common_key(ck) + ",encode,warm_plan,0,0,0,0,0,0,0,0,0,0,0,0,0,0,");
+        w5.write_line(format_common_key(ck) + ",encode,warm_plan,0,0,0,0,0,0,0,0,0,,,,,,");
+    }
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_isal] Failed to flush/close CSV outputs\n");
+        return 2;
     }
     return 0;
 #else
@@ -289,6 +299,7 @@ int main(int argc, char** argv) {
         ++verified;
 
         if (w5.is_open()) {
+            const std::string kat_hex = sha256_hex_prefix_16(par_bufs[0].data(), static_cast<size_t>(s_eff));
             CommonKey ck;
             ck.run_id = cli.run_id;
             ck.cell_id = canonical_cell_id(gs.name, gs.s_req);
@@ -315,12 +326,13 @@ int main(int argc, char** argv) {
             char tail[256];
             std::snprintf(
                 tail, sizeof(tail),
-                ",encode,warm_plan,1,%llu,%llu,%llu,0,0,0,%llu,%llu,1,0,0,0,0,kat_ok",
+                ",encode,warm_plan,1,%llu,%llu,%llu,0,0,0,%llu,%llu,,,,,,%s",
                 static_cast<unsigned long long>(static_cast<uint64_t>(m) * s_eff),
                 static_cast<unsigned long long>(plan_ns),
                 static_cast<unsigned long long>(enc_ns),
                 static_cast<unsigned long long>(g_tbls.size()),
-                static_cast<unsigned long long>(g_tbls.size()));
+                static_cast<unsigned long long>(g_tbls.size()),
+                kat_hex.c_str());
             w5.write_line(format_common_key(ck) + tail);
         }
         if (w2.is_open()) {
@@ -352,7 +364,7 @@ int main(int argc, char** argv) {
             char tail[256];
             std::snprintf(
                 tail, sizeof(tail),
-                ",repair_single,warm_plan,1,%llu,%llu,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,",
+                ",repair_single,warm_plan,1,%llu,%llu,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,,",
                 static_cast<unsigned long long>(static_cast<uint64_t>(gs.k + 1U) * s_eff),
                 static_cast<unsigned long long>(plan_ns),
                 static_cast<unsigned long long>(dec_ns),
@@ -363,6 +375,10 @@ int main(int argc, char** argv) {
         std::printf("[bench_adapter_isal] geom=%-5s isa=ISAL_AUTO verified=1\n", gs.name);
     }
 
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_isal] Failed to flush/close CSV outputs\n");
+        return 2;
+    }
     std::printf("[bench_adapter_isal] PASS matrix_contracts=1 verified=%u\n", verified);
     return 0;
 #endif

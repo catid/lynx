@@ -38,7 +38,10 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         if (a == "--smoke") {
             cli.smoke = true;
         } else if (a == "--threads" && i + 1 < argc) {
-            cli.threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            if (!parse_strict_int<uint32_t>(argv[++i], cli.threads) || cli.threads == 0U || cli.threads > 256U) {
+                std::fprintf(stderr, "[bench_adapter_leopard] Invalid --threads value\n");
+                return false;
+            }
         } else if (a == "--run-id" && i + 1 < argc) {
             cli.run_id = argv[++i];
         } else if (a == "--out-axis1" && i + 1 < argc) {
@@ -48,7 +51,10 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         } else if (a == "--out-axis5" && i + 1 < argc) {
             cli.out_axis5 = argv[++i];
         } else if (a == "--pin-cpu" && i + 1 < argc) {
-            cli.pin_cpu = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+            if (!parse_strict_int<int>(argv[++i], cli.pin_cpu) || cli.pin_cpu < 0) {
+                std::fprintf(stderr, "[bench_adapter_leopard] Invalid --pin-cpu value\n");
+                return false;
+            }
         } else if (a == "--help" || a == "-h") {
             std::printf("Usage: %s [--smoke] [--threads N] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
@@ -86,9 +92,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::vector<int> allowed = discover_allowed_cpus();
-    if (cli.threads == 1U) {
-        const int cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed[0];
-        (void)pin_thread_to_cpu(cpu);
+    const int init_pin_cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed[0];
+    if (!pin_thread_to_cpu(init_pin_cpu)) {
+        std::fprintf(stderr, "[bench_adapter_leopard] Failed to pin thread to CPU %d\n", init_pin_cpu);
+        return 2;
     }
 
     CsvFileWriter w1;
@@ -121,22 +128,27 @@ int main(int argc, char** argv) {
         ck.adapter_variant = "leopard2_auto";
         ck.profile_id = "rs_alpha1";
         ck.layout_id = "linear";
+        ck.field_id = "GF256_0x11D";
         ck.isa_actual = "NONE";
-        ck.threads = cli.threads;
+        ck.threads = 1U;
         ck.cache_regime = cli.smoke ? "smoke_unwarmed" : "warm_cache";
         ck.failure_mask = "0";
         ck.failure_class = "encode";
         ck.evidence_kind = "MEASURED";
         ck.status = "UNSUPPORTED";
         ck.unsupported_reason = "not_installed";
-        w5.write_line(format_common_key(ck) + ",encode,warm_plan,0,0,0,0,0,0,0,0,0,0,0,0,0,0,");
+        w5.write_line(format_common_key(ck) + ",encode,warm_plan,0,0,0,0,0,0,0,0,0,,,,,,");
+    }
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_leopard] Failed to flush/close CSV outputs\n");
+        return 2;
     }
     return 0;
 #else
-    const int pin_cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed[0];
-    const std::vector<uint32_t> thread_list = (cli.threads > 1U)
-        ? std::vector<uint32_t>{1U, cli.threads}
-        : std::vector<uint32_t>{1U};
+    const int pin_cpu = init_pin_cpu;
+    // Leopard2 single-item encode/decode executes strictly on 1 OS thread (worker threads only activate
+    // on multi-item batches per leopard2.h), so execute and report threads=1 honestly.
+    const std::vector<uint32_t> thread_list = {1U};
     const uint64_t llc_bytes = discover_llc_bytes();
 
     struct GeomSpec {
@@ -165,20 +177,20 @@ int main(int argc, char** argv) {
     uint32_t verified_cases = 0U;
 
     for (uint32_t nthreads : thread_list) {
-        if (nthreads == 1U) {
-            (void)pin_thread_to_cpu(pin_cpu);
-        } else {
-            (void)set_thread_cpu_mask(allowed);
+        (void)nthreads;
+        if (!pin_thread_to_cpu(pin_cpu)) {
+            std::fprintf(stderr, "[bench_adapter_leopard] Failed to pin 1T thread to CPU %d\n", pin_cpu);
+            return 2;
         }
         leo2_context_options copts{};
         copts.struct_size = sizeof(copts);
         copts.backend = static_cast<uint32_t>(LEO2_BACKEND_AUTO);
-        copts.thread_count = nthreads;
+        copts.thread_count = 1U;
         copts.reserved = 0U;
 
         leo2_context* ctx = nullptr;
         if (leo2_context_create(&copts, &ctx) != LEO2_SUCCESS || !ctx) {
-            std::fprintf(stderr, "[bench_adapter_leopard] leo2_context_create failed T=%u\n", nthreads);
+            std::fprintf(stderr, "[bench_adapter_leopard] leo2_context_create failed T=1\n");
             return 2;
         }
 
@@ -214,12 +226,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
 
+            const uint64_t repair_dist = static_cast<uint64_t>(gs.k + 1U) * s_eff;
             const uint32_t pool_stripes = cli.smoke
                 ? 1U
-                : compute_cold_dram_pool_stripes(llc_bytes, static_cast<uint64_t>(n) * s_eff);
+                : compute_cold_dram_pool_stripes(llc_bytes, repair_dist);
+            const bool is_cold = (!cli.smoke) && (static_cast<uint64_t>(pool_stripes) * repair_dist > 4ULL * llc_bytes);
             const std::string cache_reg = cli.smoke
                 ? "smoke_unwarmed"
-                : (pool_stripes >= 16U ? "cold_dram" : "warm_cache");
+                : (is_cold ? "cold_dram" : "warm_cache");
 
             std::vector<AlignedBuffer> data_bufs(static_cast<size_t>(pool_stripes) * gs.k);
             std::vector<AlignedBuffer> par_bufs(static_cast<size_t>(pool_stripes) * gs.r);
@@ -313,7 +327,8 @@ int main(int argc, char** argv) {
             }
             recovered.poison(0x66);
 
-            const uint32_t active_ps = pool_stripes - 1U;
+            // Time repair on slot 0 (furthest from last-encoded slot pool_stripes-1) for cold-DRAM fidelity!
+            const uint32_t active_ps = 0U;
             std::vector<const void*> dec_orig(gs.k, nullptr);
             std::vector<const void*> dec_par(gs.r, nullptr);
             std::vector<void*> out_orig(gs.k, nullptr);
@@ -384,9 +399,10 @@ int main(int argc, char** argv) {
                         ck.adapter_variant = "leopard2_auto_data_only";
                         ck.profile_id = "rs_alpha1";
                         ck.layout_id = "linear";
+                        ck.field_id = "GF256_0x11D";
                         ck.alpha = 1U;
                         ck.isa_actual = isa_actual;
-                        ck.threads = leo2_context_thread_count(ctx);
+                        ck.threads = 1U;
                         ck.cache_regime = "io_geometry";
                         ck.failure_mask = fmask;
                         ck.failure_class = "single";
@@ -430,9 +446,10 @@ int main(int argc, char** argv) {
                 ck.adapter_variant = "leopard2_auto_data_only";
                 ck.profile_id = "rs_alpha1";
                 ck.layout_id = "linear";
+                ck.field_id = "GF256_0x11D";
                 ck.alpha = 1U;
                 ck.isa_actual = isa_actual;
-                ck.threads = leo2_context_thread_count(ctx);
+                ck.threads = 1U;
                 ck.cache_regime = cache_reg;
                 ck.failure_mask = "0x1";
                 ck.failure_class = "single";
@@ -442,17 +459,18 @@ int main(int argc, char** argv) {
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
-                    ",repair_single_data_only,warm_plan,%u,%llu,%llu,%llu,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,",
+                    ",repair_single_data_only,warm_plan,%u,%llu,%llu,%llu,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,,",
                     pool_stripes,
                     static_cast<unsigned long long>(io.logical_bytes + s_eff),
                     static_cast<unsigned long long>(plan_ns),
                     static_cast<unsigned long long>(sched_ns),
                     static_cast<unsigned long long>(dec_ns),
-                    static_cast<unsigned long long>(dec_ns),
+                    static_cast<unsigned long long>(sched_ns + dec_ns),
                     static_cast<unsigned long long>(s_eff));
                 w2.write_line(format_common_key(ck) + tail);
             }
             if (w5.is_open()) {
+                const std::string kat_hex = sha256_hex_prefix_16(par_bufs[0].data(), static_cast<size_t>(s_eff));
                 CommonKey ck;
                 ck.run_id = cli.run_id;
                 ck.cell_id = cid;
@@ -470,9 +488,10 @@ int main(int argc, char** argv) {
                 ck.adapter_variant = "leopard2_auto_data_only";
                 ck.profile_id = "rs_alpha1";
                 ck.layout_id = "linear";
+                ck.field_id = "GF256_0x11D";
                 ck.alpha = 1U;
                 ck.isa_actual = isa_actual;
-                ck.threads = leo2_context_thread_count(ctx);
+                ck.threads = 1U;
                 ck.cache_regime = cache_reg;
                 ck.failure_mask = "0";
                 ck.failure_class = "encode";
@@ -480,18 +499,19 @@ int main(int argc, char** argv) {
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
-                    ",encode,warm_plan,%u,%llu,%llu,%llu,0,0,0,%llu,%llu,1,0,0,0,0,kat_ok",
+                    ",encode,warm_plan,%u,%llu,%llu,%llu,0,0,0,%llu,%llu,,,,,,%s",
                     pool_stripes,
                     static_cast<unsigned long long>(static_cast<uint64_t>(n) * s_eff),
                     static_cast<unsigned long long>(plan_ns),
                     static_cast<unsigned long long>(enc_ns),
                     static_cast<unsigned long long>(enc_ws_bytes),
-                    static_cast<unsigned long long>(enc_ws_bytes));
+                    static_cast<unsigned long long>(enc_ws_bytes),
+                    kat_hex.c_str());
                 w5.write_line(format_common_key(ck) + tail);
             }
 
-            std::printf("[bench_adapter_leopard] geom=%-5s T=%2u isa=%-10s log=%.2fS phys4k=%.2fS verified=1\n",
-                        gs.name, leo2_context_thread_count(ctx), isa_actual.c_str(),
+            std::printf("[bench_adapter_leopard] geom=%-5s T=%2u (req=%u single_item) isa=%-10s log=%.2fS phys4k=%.2fS verified=1\n",
+                        gs.name, 1U, cli.threads, isa_actual.c_str(),
                         static_cast<double>(io.logical_bytes) / static_cast<double>(gs.s_req),
                         static_cast<double>(io.sector_4k_bytes) / static_cast<double>(gs.s_req));
 
@@ -502,6 +522,10 @@ int main(int argc, char** argv) {
         leo2_context_destroy(ctx);
     }
 
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_leopard] Failed to flush/close CSV outputs\n");
+        return 2;
+    }
     std::printf("[bench_adapter_leopard] PASS verified_cases=%u\n", verified_cases);
     return 0;
 #endif

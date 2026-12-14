@@ -38,7 +38,10 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         if (a == "--smoke") {
             cli.smoke = true;
         } else if (a == "--threads" && i + 1 < argc) {
-            cli.threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            if (!parse_strict_int<uint32_t>(argv[++i], cli.threads) || cli.threads == 0U || cli.threads > 256U) {
+                std::fprintf(stderr, "[bench_adapter_cheetah] Invalid --threads value\n");
+                return false;
+            }
         } else if (a == "--run-id" && i + 1 < argc) {
             cli.run_id = argv[++i];
         } else if (a == "--out-axis1" && i + 1 < argc) {
@@ -48,7 +51,10 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         } else if (a == "--out-axis5" && i + 1 < argc) {
             cli.out_axis5 = argv[++i];
         } else if (a == "--pin-cpu" && i + 1 < argc) {
-            cli.pin_cpu = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+            if (!parse_strict_int<int>(argv[++i], cli.pin_cpu) || cli.pin_cpu < 0) {
+                std::fprintf(stderr, "[bench_adapter_cheetah] Invalid --pin-cpu value\n");
+                return false;
+            }
         } else if (a == "--help" || a == "-h") {
             std::printf("Usage: %s [--smoke] [--threads N] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
@@ -74,8 +80,9 @@ int main(int argc, char** argv) {
 
     const std::vector<int> allowed = discover_allowed_cpus();
     const int pin_cpu = (cli.pin_cpu >= 0) ? cli.pin_cpu : allowed[0];
-    if (cli.threads == 1U) {
-        (void)pin_thread_to_cpu(pin_cpu);
+    if ((cli.pin_cpu >= 0 || cli.threads == 1U) && !pin_thread_to_cpu(pin_cpu)) {
+        std::fprintf(stderr, "[bench_adapter_cheetah] Failed to pin thread to CPU %d\n", pin_cpu);
+        return 2;
     }
 
     CsvFileWriter w1;
@@ -116,7 +123,11 @@ int main(int argc, char** argv) {
         ck.evidence_kind = "MEASURED";
         ck.status = "UNSUPPORTED";
         ck.unsupported_reason = "not_installed";
-        w5.write_line(format_common_key(ck) + ",encode,warm_plan,0,0,0,0,0,0,0,0,0,0,0,0,0,0,");
+        w5.write_line(format_common_key(ck) + ",encode,warm_plan,0,0,0,0,0,0,0,0,0,,,,,,");
+    }
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_cheetah] Failed to flush/close CSV outputs\n");
+        return 2;
     }
     return 0;
 #else
@@ -160,9 +171,15 @@ int main(int argc, char** argv) {
 
     for (uint32_t nthreads : thread_list) {
         if (nthreads == 1U) {
-            (void)pin_thread_to_cpu(pin_cpu);
+            if (!pin_thread_to_cpu(pin_cpu)) {
+                std::fprintf(stderr, "[bench_adapter_cheetah] Failed to pin 1T thread to CPU %d\n", pin_cpu);
+                return 2;
+            }
         } else {
-            (void)set_thread_cpu_mask(allowed);
+            if (!set_thread_cpu_mask(allowed)) {
+                std::fprintf(stderr, "[bench_adapter_cheetah] Failed to set MT CPU affinity mask\n");
+                return 2;
+            }
         }
         for (const auto& gs : geoms) {
             const uint32_t n = gs.k + gs.r;
@@ -190,12 +207,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
 
+            const uint64_t repair_dist = static_cast<uint64_t>(gs.k + 1U) * s_eff;
             const uint32_t pool_stripes = cli.smoke
                 ? 1U
-                : compute_cold_dram_pool_stripes(llc_bytes, static_cast<uint64_t>(n) * s_eff);
+                : compute_cold_dram_pool_stripes(llc_bytes, repair_dist);
+            const bool is_cold = (!cli.smoke) && (static_cast<uint64_t>(pool_stripes) * repair_dist > 4ULL * llc_bytes);
             const std::string cache_reg = cli.smoke
                 ? "smoke_unwarmed"
-                : (pool_stripes >= 16U ? "cold_dram" : "warm_cache");
+                : (is_cold ? "cold_dram" : "warm_cache");
 
             std::vector<AlignedBuffer> data_bufs(static_cast<size_t>(pool_stripes) * gs.k);
             std::vector<AlignedBuffer> par_bufs(static_cast<size_t>(pool_stripes) * gs.r);
@@ -254,8 +273,9 @@ int main(int argc, char** argv) {
                 cheetah_plan_destroy(plan);
                 return 2;
             }
+            // Time repair on slot 0 (furthest from last-encoded slot pool_stripes-1) for cold-DRAM fidelity!
             uint64_t dec_data_ns = 0ULL;
-            const uint32_t active_ps = pool_stripes - 1U;
+            const uint32_t active_ps = 0U;
             for (uint32_t target : {0U, gs.k}) {
                 std::vector<const void*> dec_orig(gs.k, nullptr);
                 std::vector<const void*> dec_par(gs.r, nullptr);
@@ -406,7 +426,7 @@ int main(int argc, char** argv) {
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
-                    ",repair_single,warm_plan,%u,%llu,%llu,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,",
+                    ",repair_single,warm_plan,%u,%llu,%llu,0,0,%llu,0,%llu,%llu,1,4096,8,131072,,,,,,,",
                     pool_stripes,
                     static_cast<unsigned long long>(io.logical_bytes + s_eff),
                     static_cast<unsigned long long>(plan_ns),
@@ -443,6 +463,7 @@ int main(int argc, char** argv) {
             }
 
             if (w5.is_open()) {
+                const std::string kat_hex = sha256_hex_prefix_16(par_bufs[0].data(), static_cast<size_t>(s_eff));
                 CommonKey ck;
                 ck.run_id = cli.run_id;
                 ck.cell_id = cid;
@@ -470,13 +491,14 @@ int main(int argc, char** argv) {
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
-                    ",encode,warm_plan,%u,%llu,%llu,%llu,0,0,0,%llu,%llu,1,0,0,0,0,kat_ok",
+                    ",encode,warm_plan,%u,%llu,%llu,%llu,0,0,0,%llu,%llu,,,,,,%s",
                     pool_stripes,
                     static_cast<unsigned long long>(static_cast<uint64_t>(n) * s_eff),
                     static_cast<unsigned long long>(plan_ns),
                     static_cast<unsigned long long>(enc_ns),
                     static_cast<unsigned long long>(ws_bytes),
-                    static_cast<unsigned long long>(ws_bytes));
+                    static_cast<unsigned long long>(ws_bytes),
+                    kat_hex.c_str());
                 w5.write_line(format_common_key(ck) + tail);
             }
 
@@ -488,6 +510,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
+        std::fprintf(stderr, "[bench_adapter_cheetah] Failed to flush/close CSV outputs\n");
+        return 2;
+    }
     std::printf("[bench_adapter_cheetah] PASS verified_cases=%u\n", verified_cases);
     return 0;
 #endif

@@ -13,6 +13,8 @@
 #   - Isolates standalone competitor adapters into separate executables so upstream symbols
 #     (Cheetah, Leopard2, ISA-L, Clay reference, 5-Group LESS-Incidence) never collide.
 
+include_guard(GLOBAL)
+
 option(LYNX_BUILD_BENCHMARKS "Build Lynx dual-metric benchmark harness and competitor adapters" OFF)
 option(LYNX_BENCH_ENABLE_ALLOC_WRAP "Enable link-time malloc/mmap/sbrk zero-alloc audit hooks on Linux non-sanitizer builds" ON)
 
@@ -86,41 +88,115 @@ if(LYNX_BUILD_BENCHMARKS)
         target_link_options(lynx_bench_harness PRIVATE ${_lynx_bench_san_flags})
     endif()
 
-    # Enable positive-control link-time allocation, C++ operator new, and VM syscall wrap on Linux when sanitizers are OFF.
-    if(UNIX AND NOT APPLE AND LYNX_BENCH_ENABLE_ALLOC_WRAP AND NOT LYNX_ENABLE_SANITIZERS)
-        target_compile_definitions(lynx_bench_harness PRIVATE LYNX_BENCH_WRAP_ALLOC=1)
-        target_link_options(lynx_bench_harness PRIVATE
-            -Wl,--wrap=malloc
-            -Wl,--wrap=calloc
-            -Wl,--wrap=realloc
-            -Wl,--wrap=reallocarray
-            -Wl,--wrap=free
-            -Wl,--wrap=posix_memalign
-            -Wl,--wrap=aligned_alloc
-            -Wl,--wrap=memalign
-            -Wl,--wrap=valloc
-            -Wl,--wrap=pvalloc
-            -Wl,--wrap=_Znwm
-            -Wl,--wrap=_Znam
-            -Wl,--wrap=_ZnwmSt11align_val_t
-            -Wl,--wrap=_ZnamSt11align_val_t
-            -Wl,--wrap=_ZnwmRKSt9nothrow_t
-            -Wl,--wrap=_ZnamRKSt9nothrow_t
-            -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
-            -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
-            -Wl,--wrap=mmap
-            -Wl,--wrap=munmap
-            -Wl,--wrap=mremap
-            -Wl,--wrap=brk
-            -Wl,--wrap=sbrk
+    # Shared 23-symbol link-time allocation, C++20 operator new, and OS VM syscall wrap flags
+    # (enabled on Linux non-sanitizer builds for both lynx_bench_harness and bench_adapter_lynx).
+    set(_lynx_bench_wrap_link_flags
+        -Wl,--wrap=malloc
+        -Wl,--wrap=calloc
+        -Wl,--wrap=realloc
+        -Wl,--wrap=reallocarray
+        -Wl,--wrap=free
+        -Wl,--wrap=posix_memalign
+        -Wl,--wrap=aligned_alloc
+        -Wl,--wrap=memalign
+        -Wl,--wrap=valloc
+        -Wl,--wrap=pvalloc
+        -Wl,--wrap=_Znwm
+        -Wl,--wrap=_Znam
+        -Wl,--wrap=_ZnwmSt11align_val_t
+        -Wl,--wrap=_ZnamSt11align_val_t
+        -Wl,--wrap=_ZnwmRKSt9nothrow_t
+        -Wl,--wrap=_ZnamRKSt9nothrow_t
+        -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
+        -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
+        -Wl,--wrap=mmap
+        -Wl,--wrap=munmap
+        -Wl,--wrap=mremap
+        -Wl,--wrap=brk
+        -Wl,--wrap=sbrk
+    )
+
+    set(_lynx_bench_has_san_in_flags FALSE)
+    set(_lynx_bench_all_flag_vars
+        "${CMAKE_CXX_FLAGS}"
+        "${CMAKE_C_FLAGS}"
+        "${CMAKE_EXE_LINKER_FLAGS}"
+    )
+    if(CMAKE_CONFIGURATION_TYPES)
+        foreach(_lynx_cfg IN LISTS CMAKE_CONFIGURATION_TYPES)
+            string(TOUPPER "${_lynx_cfg}" _lynx_cfg_up)
+            list(APPEND _lynx_bench_all_flag_vars
+                "${CMAKE_CXX_FLAGS_${_lynx_cfg_up}}"
+                "${CMAKE_C_FLAGS_${_lynx_cfg_up}}"
+                "${CMAKE_EXE_LINKER_FLAGS_${_lynx_cfg_up}}"
+            )
+        endforeach()
+    elseif(CMAKE_BUILD_TYPE)
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _lynx_bt_up)
+        list(APPEND _lynx_bench_all_flag_vars
+            "${CMAKE_CXX_FLAGS_${_lynx_bt_up}}"
+            "${CMAKE_C_FLAGS_${_lynx_bt_up}}"
+            "${CMAKE_EXE_LINKER_FLAGS_${_lynx_bt_up}}"
         )
+    else()
+        foreach(_lynx_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+            list(APPEND _lynx_bench_all_flag_vars
+                "${CMAKE_CXX_FLAGS_${_lynx_cfg}}"
+                "${CMAKE_C_FLAGS_${_lynx_cfg}}"
+                "${CMAKE_EXE_LINKER_FLAGS_${_lynx_cfg}}"
+            )
+        endforeach()
+    endif()
+    string(JOIN " " _lynx_bench_joined_flags ${_lynx_bench_all_flag_vars})
+    if(_lynx_bench_san_flags)
+        set(_lynx_bench_has_san_in_flags TRUE)
+    elseif("${_lynx_bench_joined_flags}" MATCHES "-fsanitize=")
+        set(_lynx_bench_has_san_in_flags TRUE)
+    endif()
+    set(_lynx_bench_can_wrap FALSE)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LYNX_BENCH_ENABLE_ALLOC_WRAP AND NOT LYNX_ENABLE_SANITIZERS AND NOT _lynx_bench_has_san_in_flags)
+        set(_lynx_bench_can_wrap TRUE)
+    endif()
+
+    if(_lynx_bench_can_wrap)
+        target_compile_definitions(lynx_bench_harness PRIVATE LYNX_BENCH_WRAP_ALLOC=1)
+        target_link_options(lynx_bench_harness PRIVATE ${_lynx_bench_wrap_link_flags})
     else()
         target_compile_definitions(lynx_bench_harness PRIVATE LYNX_BENCH_WRAP_ALLOC=0)
     endif()
 
     # ------------------------------------------------------------------------
-    # 2. Lynx C11 ABI Adapter (bench_adapter_lynx)
+    # 2. Lynx Anti-Greedy Optimization Arena Adapter (bench_adapter_lynx)
+    #    Wires Family 1 (Clay 100/101), Family 2 (Cyclic 201..213 + Flat T16 230),
+    #    and Family 3 (Unified LRC Arena: 300..309 + ARENA-PROMOTE 1001..1009).
     # ------------------------------------------------------------------------
+    set(_lynx_src_dir "${_lynx_repo_root}/src")
+    set(_lynx_linked_srcs "")
+    if(TARGET lynx)
+        get_target_property(_lynx_linked_srcs lynx SOURCES)
+    endif()
+    set(_lynx_has_clay_engine 0)
+    set(_lynx_has_cyclic_engine 0)
+    set(_lynx_has_lrc_arena 0)
+    set(_lynx_has_frob16_attach 0)
+    if(EXISTS "${_lynx_src_dir}/profiles/clay/clay_engine.hpp" AND
+       (("${_lynx_linked_srcs}" MATCHES "clay_engine\\.cpp") OR (NOT TARGET lynx AND EXISTS "${_lynx_repo_root}/cmake/track_clay.cmake")))
+        set(_lynx_has_clay_engine 1)
+    endif()
+    if(EXISTS "${_lynx_src_dir}/profiles/cyclic/cyclic_engine.hpp" AND
+       (("${_lynx_linked_srcs}" MATCHES "cyclic_engine\\.cpp") OR (NOT TARGET lynx AND EXISTS "${_lynx_repo_root}/cmake/track_cyclic.cmake")))
+        set(_lynx_has_cyclic_engine 1)
+    endif()
+    if(EXISTS "${_lynx_src_dir}/profiles/lrc/lrc_arena.hpp" AND
+       (("${_lynx_linked_srcs}" MATCHES "lrc_arena\\.cpp") OR (NOT TARGET lynx AND EXISTS "${_lynx_repo_root}/cmake/track_lrc.cmake")))
+        set(_lynx_has_lrc_arena 1)
+        file(READ "${_lynx_src_dir}/profiles/lrc/lrc_arena.hpp" _lynx_lrc_hdr_content)
+        string(FIND "${_lynx_lrc_hdr_content}" "lrc_plan_attach_frob16_orbit_table" _lynx_frob16_attach_pos)
+        if(NOT _lynx_frob16_attach_pos EQUAL -1)
+            set(_lynx_has_frob16_attach 1)
+        endif()
+    endif()
+
     add_executable(bench_adapter_lynx "${_lynx_bench_dir}/adapters/bench_adapter_lynx.cpp")
     set_target_properties(bench_adapter_lynx PROPERTIES
         CXX_STANDARD 20
@@ -129,11 +205,27 @@ if(LYNX_BUILD_BENCHMARKS)
         INTERPROCEDURAL_OPTIMIZATION OFF
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bench/adapters"
     )
-    target_include_directories(bench_adapter_lynx PRIVATE "${_lynx_bench_common_dir}")
+    target_include_directories(bench_adapter_lynx PRIVATE
+        "${_lynx_bench_common_dir}"
+        "${_lynx_src_dir}"
+        "${_lynx_src_dir}/profiles/cyclic"
+    )
+    target_compile_definitions(bench_adapter_lynx PRIVATE
+        LYNX_BENCH_HAS_CLAY_ENGINE=${_lynx_has_clay_engine}
+        LYNX_BENCH_HAS_CYCLIC_ENGINE=${_lynx_has_cyclic_engine}
+        LYNX_BENCH_HAS_LRC_ARENA=${_lynx_has_lrc_arena}
+        LYNX_BENCH_HAS_FROB16_ATTACH=${_lynx_has_frob16_attach}
+    )
     target_link_libraries(bench_adapter_lynx PRIVATE lynx::lynx Threads::Threads)
     target_compile_options(bench_adapter_lynx PRIVATE ${_lynx_bench_base_cxx_flags} ${_lynx_bench_san_flags})
     if(_lynx_bench_san_flags)
         target_link_options(bench_adapter_lynx PRIVATE ${_lynx_bench_san_flags})
+    endif()
+    if(_lynx_bench_can_wrap)
+        target_compile_definitions(bench_adapter_lynx PRIVATE LYNX_BENCH_WRAP_ALLOC=1)
+        target_link_options(bench_adapter_lynx PRIVATE ${_lynx_bench_wrap_link_flags})
+    else()
+        target_compile_definitions(bench_adapter_lynx PRIVATE LYNX_BENCH_WRAP_ALLOC=0)
     endif()
 
     # ------------------------------------------------------------------------
