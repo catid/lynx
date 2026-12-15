@@ -2,7 +2,7 @@
 
 **Storage-native C11 & C++20 erasure coding that cuts `4 KiB` physical disk-repair reads by up to `7.37x` in `1–2` contiguous NVMe extents — with zero hot-path allocations and cryptographic silent bit-rot healing.**
 
-Standard Reed-Solomon codes read $K$ full shards across the network just to heal a single failed drive (`16 MiB` for one `1 MiB` shard in `16+4`; `64 MiB` in `64+16`), while naive Minimum-Storage Regenerating (CLAY) codes shatter `4 KiB` physical SSD sectors into `64` scattered extents per drive and `20 MiB` workspaces. **Lynx** co-designs sub-packetized MSR, wide-stripe Transposed-Parity & Cyclic MDS, and Maximally Recoverable Locally Repairable Codes (LRC) around **`4 KiB` block alignment**, **7-ISA SIMD dispatch** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON`, `Scalar`), **caller-owned 64 B arenas (`0` heap/mmap calls)**, and **Verify-Then-Commit (VTC) `SHA-256` integrity**.
+Standard Reed-Solomon codes read $`K`$ full shards across the network just to heal a single failed drive (`16 MiB` for one `1 MiB` shard in `16+4`; `64 MiB` in `64+16`), while naive Minimum-Storage Regenerating (CLAY) codes shatter `4 KiB` physical SSD sectors into `64` scattered extents per drive and `20 MiB` workspaces. **Lynx** co-designs sub-packetized MSR, wide-stripe Transposed-Parity & Cyclic MDS, and Maximally Recoverable Locally Repairable Codes (LRC) around **`4 KiB` block alignment**, **7-ISA SIMD dispatch** (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON`, `Scalar`), **caller-owned 64 B arenas (`0` heap/mmap calls)**, and **Verify-Then-Commit (VTC) `SHA-256` integrity**.
 
 ---
 
@@ -15,7 +15,7 @@ Verified on an idle **AMD Ryzen Threadripper 9980X** (`1T` pinned core, `AVX-512
 | **Object Storage MSR (`10+4`, `256 KiB` / `1 MiB`)** | **`Clay101 Shared16`** (`101`) | **`2.57x` `4 KiB` cut in `2` extents** (`3.08x` on `Clay100`); **`41.5 GB/s` warm / `18.0 GB/s` cold enc**; **`2.81x` faster 1-repair** than Intel ISA-L & **`2.3x–2.7x` faster `25G` NVMe rebuild** than RS |
 | **Object Storage MSR (`16+4`, `256 KiB` / `1 MiB`)** | **`Clay101 Shared16`** & **`Clay100 Sector4K`** | **`2.69x` `4 KiB` cut in `2` extents** (vs Ceph CLAY `2.11x` / `0.84x` worst-target / `64` extents); **`19.2 GB/s` cold / `50.8 GB/s` warm enc** in **`152.6 KiB` RAM** (`21.9x` faster & `134x` leaner than Ceph CLAY) |
 | **Wide-Stripe MDS (`64+16`, `256 KiB` / `1 MiB`)** | **`Cyc230 Flat-t16`** (`230`) & **`Cyc201/202`** | **`7.37x` `4 KiB` cut in `1` extent** (`19` Lean 4 theorems); **`8.48 GB/s` cold enc**, **`4.8x` faster 1-repair** & **`7.1x` faster `25G` NVMe rebuild** than RS (`7.3 KiB` RAM on `DFT-g3/g4`) |
-| **Cluster LRC (`(12,2,2)` .. `(64,8,8)`, `1 MiB`)** | **`18` LRC Contenders** (`300..309`, `1001..1009`) | **`1.69x–7.11x` `4 KiB` cut in `1` extent**; up to **`26.5 GB/s` cold (`63.4 GB/s` warm) enc**, **`7.32 GB/s` cold 1-repair**, **`0.60–0.89 ms` `100G` Gen5 NVMe rebuild**, and optimal $b_P = r + 1$ `4K` small writes |
+| **Cluster LRC (`(12,2,2)` .. `(64,8,8)`, `1 MiB`)** | **`18` LRC Contenders** (`300..309`, `1001..1009`) | **`1.69x–7.11x` `4 KiB` cut in `1` extent**; up to **`26.5 GB/s` cold (`63.4 GB/s` warm) enc**, **`7.32 GB/s` cold 1-repair**, **`0.60–0.89 ms` `100G` Gen5 NVMe rebuild**, and optimal $`b_P = r + 1`$ `4K` small writes |
 | **Silent Bit-Rot & Forgery Gate (Axis 7)** | **All `29` Contenders** | **`100%` corruption/forgery detection**, **`0%` clean false positives**, **`0%` `4K` overread blind spot**, **`0 B` mutated output** on rejected digests |
 
 | MDS / CLAY `4 KiB` Physical Cut & Extents | Wide `64+16` & LRC `4 KiB` Repair Cut |
@@ -26,7 +26,7 @@ Verified on an idle **AMD Ryzen Threadripper 9980X** (`1T` pinned core, `AVX-512
 
 ![Lynx Complete 29-Contender Multi-Axis Decision Matrix](docs/charts/08_lynx_29_contender_decision_matrix.png)
 
-Full 8-chart suite (`25G`/`100G` NVMe rebuild latency, `4 KiB` small-write fanout $b_P$, encode vs memory Pareto, VTC latency, and 6-ISA scaling) plus regimes where scalar RS (`Cheetah-RS`, `Intel ISA-L`, `Leopard 2`) leads raw encode/multi-decode: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[docs/benchmark_tables.md](docs/benchmark_tables.md)**.
+Full 8-chart suite (`25G`/`100G` NVMe rebuild latency, `4 KiB` small-write fanout $`b_P`$, encode vs memory Pareto, VTC latency, and 6-ISA scaling) plus regimes where scalar RS (`Cheetah-RS`, `Intel ISA-L`, `Leopard 2`) leads raw encode/multi-decode: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[docs/benchmark_tables.md](docs/benchmark_tables.md)**.
 
 ---
 
@@ -47,11 +47,11 @@ Mathematical overview & full profile equations: **[math.md](math.md)** · **[mat
 | :--- | :---: | :--- | :--- |
 | **1 (`CLAY`)** | `100` (`layouts 4, 6`) | `LYNX_PROFILE_CLAY_STANDARD` | Coupled-layer Clay MSR (`10+4`, `16+4`; `HELPER_MINIMAX` & `4 KiB` `SECTOR_AWARE`) |
 | **1 (`CLAY`)** | `101` (`layout 7`) | `LYNX_CLAY_SHARED16` | 16-subpacket shared coupled-layer MSR (`2.57x–2.69x` `4K` cut in `<= 2` extents, `152.6 KiB` RAM) |
-| **2 (`WIDE`)** | `201`, `202` (`layout 5`) | `LYNX_PROFILE_CYCLIC_DFT_G3 / G4` | Odd-Abelian grouped cyclic MDS (`64+16`, $\alpha = 225 / 3375$, `1–2` extents, `7.3 KiB` RAM) |
-| **2 (`WIDE`)** | `211`, `212`, `213` | `LYNX_PROFILE_CYCLIC_F2_255 / 257 / 4369` | Pure-XOR cyclotomic binary ring MDS over $\mathbb{F}_2[x]/(x^p - 1)$ (`64+16`) |
+| **2 (`WIDE`)** | `201`, `202` (`layout 5`) | `LYNX_PROFILE_CYCLIC_DFT_G3 / G4` | Odd-Abelian grouped cyclic MDS (`64+16`, $`\alpha = 225 / 3375`$, `1–2` extents, `7.3 KiB` RAM) |
+| **2 (`WIDE`)** | `211`, `212`, `213` | `LYNX_PROFILE_CYCLIC_F2_255 / 257 / 4369` | Pure-XOR cyclotomic binary ring MDS over $`\mathbb{F}_2[x]/(x^p - 1)`$ (`64+16`) |
 | **2 (`WIDE`)** | `230` | `LYNX_PROFILE_TRANSPOSE_FLAT_T16` | Lean-4-proved flat 16-plane transposed-parity MDS (`64+16`, **`7.37x` `4K` cut in `1` extent**) |
-| **3 (`LRC`)** | `300`, `301` | `LYNX_LRC_MR_SUMRANK / CAUCHY_OPT_DIST` | Maximally recoverable Sum-Rank & 1-byte $d = r + 2$ Cauchy LRC (`(12,2,2)`, `(16,2,4)`, `(32,4,4)`) |
-| **3 (`LRC`)** | `305`, `308`, `309` | `LYNX_PROFILE_LRC_1BYTE_H3 / H4_ORBIT / SHIFT4` | Certified 1-byte $\mathbb{F}_{2^8}$ exact PMDS/MR (`(16,2,3)` $h=3$; `(16,2,4)` $\alpha=1$ & $\alpha=4$ $10S$-pair) |
+| **3 (`LRC`)** | `300`, `301` | `LYNX_LRC_MR_SUMRANK / CAUCHY_OPT_DIST` | Maximally recoverable Sum-Rank & 1-byte $`d = r + 2`$ Cauchy LRC (`(12,2,2)`, `(16,2,4)`, `(32,4,4)`) |
+| **3 (`LRC`)** | `305`, `308`, `309` | `LYNX_PROFILE_LRC_1BYTE_H3 / H4_ORBIT / SHIFT4` | Certified 1-byte $`\mathbb{F}_{2^8}`$ exact PMDS/MR (`(16,2,3)` $`h=3`$; `(16,2,4)` $`\alpha=1`$ & $`\alpha=4`$ $`10S`$-pair) |
 | **3 (`ARENA`)** | `1001`–`1009` | `LRC_VAR_ARENA_*` ([`lrc_arena.hpp`](src/profiles/lrc/lrc_arena.hpp)) | Unfrozen LRC challengers (`AS_PACK4_LW/RF`, `FROB16_ONDEMAND/ORBIT`, `D32/A32`, `D64/A64`, `SCALAR_64_8_8`) |
 
 ---

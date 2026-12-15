@@ -3,27 +3,27 @@
 [← Ch. 3: Wide-Stripe Cyclic & Transposed-Parity](03-wide-cyclic-and-transposed-parity.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Ch. 5: VTC Integrity & References →](05-vtc-integrity-and-references.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** The excess-erasure budget $\Delta(I) \le h$ governing Maximally Recoverable (MR / PMDS) Locally Repairable Codes, the exact algebraic constructions of all five persistent Tier-A LRC profiles (`300`, `301`, `305`, `308`, `309`), and all nine unfrozen Arena Challengers (`1001`–`1009`: `AS-Pack4`, `Frob16` Kummer with 251,895 Burnside orbits, and Transpose LRCs `D32`/`A32`/`D64`/`A64`).
+> **What you'll learn in this chapter:** The excess-erasure budget $`\Delta(I) \le h`$ governing Maximally Recoverable (MR / PMDS) Locally Repairable Codes, the exact algebraic constructions of all five persistent Tier-A LRC profiles (`300`, `301`, `305`, `308`, `309`), and all nine unfrozen Arena Challengers (`1001`–`1009`: `AS-Pack4`, `Frob16` Kummer with 251,895 Burnside orbits, and Transpose LRCs `D32`/`A32`/`D64`/`A64`).
 
 ---
 
 ## 4.1 Locality, Excess Erasure Budget & Maximal Recoverability
 
-A Locally Repairable Code with geometry $(k, \ell, h)$ has total length $n = k + \ell + h$: $k$ systematic data shards partitioned into $\ell$ balanced contiguous local groups $G_0, \dots, G_{\ell - 1}$, $\ell$ local XOR parities
+A Locally Repairable Code with geometry $`(k, \ell, h)`$ has total length $`n = k + \ell + h`$: $`k`$ systematic data shards partitioned into $`\ell`$ balanced contiguous local groups $`G_0, \dots, G_{\ell - 1}`$, $`\ell`$ local XOR parities
 
-$$
+```math
 L_g = \bigoplus_{i \in G_g} D_i \qquad (0 \le g < \ell),
-$$
+```
 
-and $h$ global parities $P = \{P_0, \dots, P_{h - 1}\}$. Any single failure inside local group $G_g$ (data or local parity) heals by reading only the other $\lvert G_g \rvert$ nodes of that group in **`1` contiguous extent per helper** and XORing them — avoiding cluster-wide reads completely.
+and $`h`$ global parities $`P = \{P_0, \dots, P_{h - 1}\}`$. Any single failure inside local group $`G_g`$ (data or local parity) heals by reading only the other $`\lvert G_g \rvert`$ nodes of that group in **`1` contiguous extent per helper** and XORing them — avoiding cluster-wide reads completely.
 
-For any erasure support $I \subseteq \{0, \dots, n - 1\}$ (treating each local parity $L_g$ as a member of its group $G_g$), define the **excess erasure count**
+For any erasure support $`I \subseteq \{0, \dots, n - 1\}`$ (treating each local parity $`L_g`$ as a member of its group $`G_g`$), define the **excess erasure count**
 
-$$
+```math
 \Delta(I) = \lvert I \cap P \rvert + \sum_{g = 0}^{\ell - 1} \max\!\big(0,\, \lvert I \cap G_g \rvert - 1\big).
-$$
+```
 
-Information-theoretically, no $(k, \ell, h)$ LRC can recover an erasure pattern with $\Delta(I) > h$, and the maximum achievable minimum distance is $d = h + 2$. A code is **Maximally Recoverable (MR / PMDS)** iff **every** pattern $I$ satisfying $\Delta(I) \le h$ is algebraically recoverable.
+Information-theoretically, no $`(k, \ell, h)`$ LRC can recover an erasure pattern with $`\Delta(I) > h`$, and the maximum achievable minimum distance is $`d = h + 2`$. A code is **Maximally Recoverable (MR / PMDS)** iff **every** pattern $`I`$ satisfying $`\Delta(I) \le h`$ is algebraically recoverable.
 
 ---
 
@@ -31,64 +31,64 @@ Information-theoretically, no $(k, \ell, h)$ LRC can recover an erasure pattern 
 
 ### Profile `300` — Sum-Rank Moore MR-LRC
 
-Profile `300` (`src/profiles/lrc/lrc_active.cpp`) implements a linearized Sum-Rank / Moore-matrix MR-LRC ($\alpha = 1$, $d = h + 2$, $n \le 256$). For Frobenius power $Q \in \{16, 256\}$, define the linearized monomials
+Profile `300` (`src/profiles/lrc/lrc_active.cpp`) implements a linearized Sum-Rank / Moore-matrix MR-LRC ($`\alpha = 1`$, $`d = h + 2`$, $`n \le 256`$). For Frobenius power $`Q \in \{16, 256\}`$, define the linearized monomials
 
-$$
+```math
 M_j(a, v) = a^{(Q^j - 1) / (Q - 1)}\, v^{Q^j} \qquad (0 \le j < h).
-$$
+```
 
-Assign group scalar $a_g = \gamma^g$, within-group point $x_i = \eta^i$, linearized weight $v_i = \sum_{t = 1}^h \gamma^{t - 1} x_i^t$, and parity normalization matrix $W_{j, c} = M_j(\gamma^{\ell}, \gamma^c)$. The systematic global-parity coefficients are
+Assign group scalar $`a_g = \gamma^g`$, within-group point $`x_i = \eta^i`$, linearized weight $`v_i = \sum_{t = 1}^h \gamma^{t - 1} x_i^t`$, and parity normalization matrix $`W_{j, c} = M_j(\gamma^{\ell}, \gamma^c)`$. The systematic global-parity coefficients are
 
-$$
+```math
 C_{g, i} = W^{-1} M(a_g, v_i).
-$$
+```
 
-| Domain | Field | $Q$ | $\gamma$ | $\eta$ | Admissible Geometry |
+| Domain | Field | $`Q`$ | $`\gamma`$ | $`\eta`$ | Admissible Geometry |
 | :--- | :--- | ---: | :--- | :--- | :--- |
-| Narrow, $h \le 2$ | $\mathbb{F}_{2^8}$ | `16` | `0x03` | `0xE1` | $\lceil k / \ell \rceil \le 15,\; \ell \le 14$ |
-| Narrow, $h \in \{3, 4\}$ | $\mathbb{F}_{2^{16}}$ | `16` | `0x0108` | `0x0051` | $\lceil k / \ell \rceil \le 15,\; \ell \le 14$ |
-| Wide, $h \le 2$ | $\mathbb{F}_{2^{16}}$ | `256` | `0x0108` | `0x0003` | $\lceil k / \ell \rceil \le 255,\; \ell \le 254$ |
+| Narrow, $`h \le 2`$ | $`\mathbb{F}_{2^8}`$ | `16` | `0x03` | `0xE1` | $`\lceil k / \ell \rceil \le 15,\; \ell \le 14`$ |
+| Narrow, $`h \in \{3, 4\}`$ | $`\mathbb{F}_{2^{16}}`$ | `16` | `0x0108` | `0x0051` | $`\lceil k / \ell \rceil \le 15,\; \ell \le 14`$ |
+| Wide, $`h \le 2`$ | $`\mathbb{F}_{2^{16}}`$ | `256` | `0x0108` | `0x0003` | $`\lceil k / \ell \rceil \le 255,\; \ell \le 254`$ |
 
 ### Profile `301` — Optimal-Distance Normalized Cauchy LRC
 
-Profile `301` operates over the 1-byte AES field $\mathbb{F}_{2^8}$ ($\alpha = 1$, $1 \le h \le 4$) with normalized Cauchy global parity coefficients
+Profile `301` operates over the 1-byte AES field $`\mathbb{F}_{2^8}`$ ($`\alpha = 1`$, $`1 \le h \le 4`$) with normalized Cauchy global parity coefficients
 
-$$
+```math
 C_{a, j} = \frac{(k + a + 1)(k \oplus j)}{k \big((k + a + 1) \oplus j\big)} \qquad (0 \le a < h,\;\; 0 \le j < k).
-$$
+```
 
-Profile `301` attains the exact optimal minimum distance $d = h + 2$ at 1-byte GFNI encode speed (`26.52 GB/s` cold DRAM), **without** a general MR guarantee: for multi-failure patterns beyond distance $d - 1$ ($\Delta(I) \le h$ with $\lvert I \rvert \ge h + 2$), the decoder explicitly tests reduced-matrix invertibility.
+Profile `301` attains the exact optimal minimum distance $`d = h + 2`$ at 1-byte GFNI encode speed (`26.52 GB/s` cold DRAM), **without** a general MR guarantee: for multi-failure patterns beyond distance $`d - 1`$ ($`\Delta(I) \le h`$ with $`\lvert I \rvert \ge h + 2`$), the decoder explicitly tests reduced-matrix invertibility.
 
-### Profile `305` — Exhaustively Certified 1-Byte $h = 3$ PMDS
+### Profile `305` — Exhaustively Certified 1-Byte $`h = 3`$ PMDS
 
-Profile `305` achieves exact 1-byte $\mathbb{F}_{2^8}$ Maximal Recoverability ($\alpha = 1$, $h = 3$, $d = 5$) on four exact geometries:
+Profile `305` achieves exact 1-byte $`\mathbb{F}_{2^8}`$ Maximal Recoverability ($`\alpha = 1`$, $`h = 3`$, $`d = 5`$) on four exact geometries:
 
-$$
+```math
 12+3+3, \qquad 13+3+3, \qquad 16+4+3, \qquad 16+2+3.
-$$
+```
 
-For `16+2+3`, the two local-group seed columns are `(0x31, 0x9B, 0x62)` and `(0x8F, 0xFF, 0x18)`, with successive columns generated by componentwise Frobenius squaring ($x \mapsto x^2$ in $\mathbb{F}_{2^8}$); the other three geometries use frozen coefficient tables in `lrc_active.cpp` (lines 58–76). All **`179,940` maximal recoverable erasure patterns** across the four geometries have been exhaustively verified invertible.
+For `16+2+3`, the two local-group seed columns are `(0x31, 0x9B, 0x62)` and `(0x8F, 0xFF, 0x18)`, with successive columns generated by componentwise Frobenius squaring ($`x \mapsto x^2`$ in $`\mathbb{F}_{2^8}`$); the other three geometries use frozen coefficient tables in `lrc_active.cpp` (lines 58–76). All **`179,940` maximal recoverable erasure patterns** across the four geometries have been exhaustively verified invertible.
 
 ### Profiles `308` (Orbit) & `309` (Shift4) — Certified 1-Byte `16+2+4` Exact MR
 
-Both `308` and `309` are 1-byte $\mathbb{F}_{2^8}$ exact MR codes on `16+2+4` ($d = 6$). Define the Frobenius-swapped orbit starting from $A_0 = 0$ and $A_1 = (49, 216, 143, 205)$:
+Both `308` and `309` are 1-byte $`\mathbb{F}_{2^8}`$ exact MR codes on `16+2+4` ($`d = 6`$). Define the Frobenius-swapped orbit starting from $`A_0 = 0`$ and $`A_1 = (49, 216, 143, 205)`$:
 
-$$
+```math
 A_{i + 1} = (b^2, a^2, c^2, d^2) \quad \text{for } A_i = (a, b, c, d), \qquad \pi(a, b, c, d) = (b, a, d, c).
-$$
+```
 
-- **Profile `308` (Orbit, $\alpha = 1$):** With $D = \operatorname{diag}(176, 225, 1, 1)$, column vectors are $C_i = D A_{i + 1}$ and $C_{8 + i} = D \pi(A_{i + 1})$ ($0 \le i < 8$).
-- **Profile `309` (Shift4, $\alpha = 4$):** With $D' = \operatorname{diag}(1, 1, 177, 177)$, set $C_i = D'(A_i + A_8)$ and $C_{8 + i} = \pi(C_i)$. Across subpackets $y \in \{0, 1, 2, 3\}$, the second local group couples via bitwise XOR shifts:
+- **Profile `308` (Orbit, $`\alpha = 1`$):** With $`D = \operatorname{diag}(176, 225, 1, 1)`$, column vectors are $`C_i = D A_{i + 1}`$ and $`C_{8 + i} = D \pi(A_{i + 1})`$ ($`0 \le i < 8`$).
+- **Profile `309` (Shift4, $`\alpha = 4`$):** With $`D' = \operatorname{diag}(1, 1, 177, 177)`$, set $`C_i = D'(A_i + A_8)`$ and $`C_{8 + i} = \pi(C_i)`$. Across subpackets $`y \in \{0, 1, 2, 3\}`$, the second local group couples via bitwise XOR shifts:
 
-$$
+```math
 P_j[y] = \sum_{i = 0}^{7} C_{j, i}\, D_i[y] + \sum_{i = 0}^{7} C_{j, 8 + i}\, D_{8 + i}[y \oplus j] \qquad (0 \le j < 4).
-$$
+```
 
-  Because XOR translations form a characteristic-2 group algebra $\mathbb{F}_{2^8}[C_2^2]$ whose augmentation ideal is nilpotent, a block matrix over $\mathbb{F}_{2^8}[C_2^2]$ is invertible iff its scalar augmentation reduction is invertible! All **`71,181` maximal erasure patterns per profile** have been exhaustively certified (`308` directly; `309` via scalar augmentation). On `309`, every one of the **72 same-local-group failure pairs** heals using 19 helpers (`1` extent each) with exact bandwidth
+  Because XOR translations form a characteristic-2 group algebra $`\mathbb{F}_{2^8}[C_2^2]`$ whose augmentation ideal is nilpotent, a block matrix over $`\mathbb{F}_{2^8}[C_2^2]`$ is invertible iff its scalar augmentation reduction is invertible! All **`71,181` maximal erasure patterns per profile** have been exhaustively certified (`308` directly; `309` via scalar augmentation). On `309`, every one of the **72 same-local-group failure pairs** heals using 19 helpers (`1` extent each) with exact bandwidth
 
-$$
+```math
 7 S + 12 (S / 4) = \mathbf{10 S}.
-$$
+```
 
 ---
 
@@ -96,28 +96,28 @@ $$
 
 Lynx preserves nine internal research challengers (`src/profiles/lrc/lrc_challengers.cpp`, `lrc_gf.cpp`) side-by-side without prematurely freezing `311`–`319` persistent wire IDs:
 
-| Variant ID | Contender | Geometry | Field | $\alpha$ | Key Verified Schedule |
+| Variant ID | Contender | Geometry | Field | $`\alpha`$ | Key Verified Schedule |
 | :---: | :--- | :---: | :--- | ---: | :--- |
-| `1001` | `AS-Pack4 LW` | `16+2+4` | $\mathbb{F}_{2^{16}}$ | `4` | 16 data/local singles at `7S`; `[0,2,1,3]` pack |
-| `1002` | `AS-Pack4 RF` | `16+2+4` | $\mathbb{F}_{2^{16}}$ | `4` | All 20 singles at `7S` (`2.00x` worst `4K` cut) |
-| `1003` | `Frob16 On-Demand` | `32+4+4` | $\mathbb{F}_{2^{16}}$ | `1` | Direct $4 \times 4$ solve, `0 B` orbit LUT |
-| `1004` | `Frob16 Sorted` | `32+4+4` | $\mathbb{F}_{2^{16}}$ | `1` | `251,895` Burnside orbits (`5 B` / `8 B` keys) |
-| `1005` | `D32 Transpose` | `32+4+4` | $\mathbb{F}_{2^{64}}$ | `4` | Data-local transpose, **`14.00 S`** pair |
-| `1006` | `A32 Transpose` | `32+4+4` | $\mathbb{F}_{2^{64}}$ | `4` | All-symbol transpose (`9S` single, **`14.75 S`** pair) |
-| `1007` | `D64 Transpose` | `64+8+8` | $\mathbb{F}_{2^{256}}$ | `8` | Wide data-local transpose, **`15.00 S`** pair |
-| `1008` | `A64 Transpose` | `64+8+8` | $\mathbb{F}_{2^{256}}$ | `8` | Wide all-symbol (`9S` single, **`7.11x`** cut, **`15.875 S`** pair) |
-| `1009` | `Scalar 64+8+8` | `64+8+8` | $\mathbb{F}_{2^{32}}$ | `1` | Scalar $\mathbb{F}_{2^{32}}$ MR comparator |
+| `1001` | `AS-Pack4 LW` | `16+2+4` | $`\mathbb{F}_{2^{16}}`$ | `4` | 16 data/local singles at `7S`; `[0,2,1,3]` pack |
+| `1002` | `AS-Pack4 RF` | `16+2+4` | $`\mathbb{F}_{2^{16}}`$ | `4` | All 20 singles at `7S` (`2.00x` worst `4K` cut) |
+| `1003` | `Frob16 On-Demand` | `32+4+4` | $`\mathbb{F}_{2^{16}}`$ | `1` | Direct $`4 \times 4`$ solve, `0 B` orbit LUT |
+| `1004` | `Frob16 Sorted` | `32+4+4` | $`\mathbb{F}_{2^{16}}`$ | `1` | `251,895` Burnside orbits (`5 B` / `8 B` keys) |
+| `1005` | `D32 Transpose` | `32+4+4` | $`\mathbb{F}_{2^{64}}`$ | `4` | Data-local transpose, **`14.00 S`** pair |
+| `1006` | `A32 Transpose` | `32+4+4` | $`\mathbb{F}_{2^{64}}`$ | `4` | All-symbol transpose (`9S` single, **`14.75 S`** pair) |
+| `1007` | `D64 Transpose` | `64+8+8` | $`\mathbb{F}_{2^{256}}`$ | `8` | Wide data-local transpose, **`15.00 S`** pair |
+| `1008` | `A64 Transpose` | `64+8+8` | $`\mathbb{F}_{2^{256}}`$ | `8` | Wide all-symbol (`9S` single, **`7.11x`** cut, **`15.875 S`** pair) |
+| `1009` | `Scalar 64+8+8` | `64+8+8` | $`\mathbb{F}_{2^{32}}`$ | `1` | Scalar $`\mathbb{F}_{2^{32}}`$ MR comparator |
 
 ### `AS-Pack4` LW (`1001`) & RF (`1002`)
 
-Both run over $\mathbb{F}_{2^{16}}$ with $\alpha = 4$. `LW` packs physical subpackets in order `[0, 2, 1, 3]` with coupling matrix $G_{16}$; `RF` organizes all 20 code symbols into five simplex classes ($\lambda = 512$, $d = (117, 252, 232, 97)$) with local parity coverage of global parities via matrix $E$:
+Both run over $`\mathbb{F}_{2^{16}}`$ with $`\alpha = 4`$. `LW` packs physical subpackets in order `[0, 2, 1, 3]` with coupling matrix $`G_{16}`$; `RF` organizes all 20 code symbols into five simplex classes ($`\lambda = 512`$, $`d = (117, 252, 232, 97)`$) with local parity coverage of global parities via matrix $`E`$:
 
-$$
+```math
 G_{16} = \begin{pmatrix} 1 & 15162 & 14906 & 256 \\ 1 & 14848 & 14849 & 256 \\ 14848 & 15104 & 1 & 256 \\ 256 & 14848 & 14849 & 1 \end{pmatrix}, \qquad
 E = \begin{pmatrix} 181 & 205 & 0 & 0 \\ 0 & 205 & 8 & 0 \\ 0 & 0 & 8 & 94 \\ 113 & 0 & 0 & 188 \end{pmatrix}.
-$$
+```
 
-Across all $\binom{22}{2} = 231$ unordered pair failures, `RF` collapses `16S` fallback pairs from `79` down to `7`:
+Across all $`\binom{22}{2} = 231`$ unordered pair failures, `RF` collapses `16S` fallback pairs from `79` down to `7`:
 
 | Variant | `10S` Pairs | `12S` Pairs | `13S` Pairs | `16S` Pairs | Total Pairs |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -126,39 +126,39 @@ Across all $\binom{22}{2} = 231$ unordered pair failures, `RF` collapses `16S` f
 
 ### `Frob16` Kummer MR-LRC (`1003` & `1004`, `32+4+4`)
 
-Over $\mathbb{F}_{2^{16}}$, the canonical Kummer seed `(210, 144)` defines exponent tuple $J = (0, 210, 19, 47, 238, 144, 248, 113, 9)$, $\zeta = 300^{255}$, group-Frobenius evaluation points $v_{0, s} = 12 \zeta^{J_s}$, $v_{g, s} = v_{0, s}^{2^g}$, and global-parity poles $u = (13, 81, 177, 236)$, yielding global Cauchy-difference entries:
+Over $`\mathbb{F}_{2^{16}}`$, the canonical Kummer seed `(210, 144)` defines exponent tuple $`J = (0, 210, 19, 47, 238, 144, 248, 113, 9)`$, $`\zeta = 300^{255}`$, group-Frobenius evaluation points $`v_{0, s} = 12 \zeta^{J_s}`$, $`v_{g, s} = v_{0, s}^{2^g}`$, and global-parity poles $`u = (13, 81, 177, 236)`$, yielding global Cauchy-difference entries:
 
-$$
+```math
 C_{g, s, j} = (v_{g, s} + u_j)^{-1} + (v_{g, 0} + u_j)^{-1}.
-$$
+```
 
-Because Frobenius shifts $F^j(x) = x^{2^j}$ permute the 4 local groups cyclically up to diagonal scaling, any erasure pattern transforms to its canonical orbit representative via
+Because Frobenius shifts $`F^j(x) = x^{2^j}`$ permute the 4 local groups cyclically up to diagonal scaling, any erasure pattern transforms to its canonical orbit representative via
 
-$$
+```math
 A' = L\, F^j(A)\, C_j \implies (A')^{-1} = C_j^{-1}\, F^j(A^{-1})\, L^{-1}.
-$$
+```
 
 By Burnside's Lemma over the 16-element symmetry group, all 4,026,169 maximal erasure patterns collapse into exactly
 
-$$
+```math
 \frac{4{,}026{,}169 + 2(41) + 4{,}057 + 12}{16} = \mathbf{251{,}895}\text{ orbits},
-$$
+```
 
-allowing `1004` (`Frob16 Sorted`) to precompute orbit inverses in `8.89 MiB` (`5 B` packed keys) or `9.61 MiB` (`8 B` keys), while `1003` (`Frob16 On-Demand`) solves $4 \times 4$ systems directly with `0 B` LUT overhead.
+allowing `1004` (`Frob16 Sorted`) to precompute orbit inverses in `8.89 MiB` (`5 B` packed keys) or `9.61 MiB` (`8 B` keys), while `1003` (`Frob16 On-Demand`) solves $`4 \times 4`$ systems directly with `0 B` LUT overhead.
 
 ### Wide Transpose LRCs (`D32`/`A32` & `D64`/`A64`, `1005`–`1008`)
 
-Transpose LRCs combine local XOR groups with transposed-parity coupling over iterated Artin–Schreier field towers $u_i^2 + u_i = d_i$:
+Transpose LRCs combine local XOR groups with transposed-parity coupling over iterated Artin–Schreier field towers $`u_i^2 + u_i = d_i`$:
 
-- **`D32` / `A32` (`32+4+4`, $\alpha = 4$, $\mathbb{F}_{2^{64}}$):** Extends $\mathbb{F}_{2^{16}}$ via $d_0 = \mathtt{0x2000}$ ($\to \mathbb{F}_{2^{32}}$) and $d_1 = (0, d_0)$ ($\to \mathbb{F}_{2^{64}}$).
-- **`D64` / `A64` (`64+8+8`, $\alpha = 8$, $\mathbb{F}_{2^{256}}$):** Extends $\mathbb{F}_{2^{32}}$ (itself $\mathbb{F}_{2^{16}}$ with `0x2000`) via $d_0 = \mathtt{0x20000000}$ ($\to \mathbb{F}_{2^{64}}$), $d_1 = (0, d_0)$ ($\to \mathbb{F}_{2^{128}}$), and $d_2 = (0, 0, 0, d_0)$ ($\to \mathbb{F}_{2^{256}}$).
+- **`D32` / `A32` (`32+4+4`, $`\alpha = 4`$, $`\mathbb{F}_{2^{64}}`$):** Extends $`\mathbb{F}_{2^{16}}`$ via $`d_0 = \mathtt{0x2000}`$ ($`\to \mathbb{F}_{2^{32}}`$) and $`d_1 = (0, d_0)`$ ($`\to \mathbb{F}_{2^{64}}`$).
+- **`D64` / `A64` (`64+8+8`, $`\alpha = 8`$, $`\mathbb{F}_{2^{256}}`$):** Extends $`\mathbb{F}_{2^{32}}`$ (itself $`\mathbb{F}_{2^{16}}`$ with `0x2000`) via $`d_0 = \mathtt{0x20000000}`$ ($`\to \mathbb{F}_{2^{64}}`$), $`d_1 = (0, d_0)`$ ($`\to \mathbb{F}_{2^{128}}`$), and $`d_2 = (0, 0, 0, d_0)`$ ($`\to \mathbb{F}_{2^{256}}`$).
 
 Data-local variants (`D32`/`D64`) keep global parities outside local groups; all-symbol variants (`A32`/`A64`) place global parities inside local group `0`, giving uniform **`9S` single-node repair across every node** (`3.56x` worst-target cut on `A32`, **`7.11x`** on `A64`). Their exact same-group pair repair volumes follow directly from the transpose masks:
 
-$$
+```math
 \frac{B_D}{S} = 7 + \frac{8(h - 1) + h}{h} \in \{14.00,\; 15.00\}, \qquad
 \frac{B_A}{S} = 8 + \frac{9(h - 1)}{h} \in \{14.75,\; 15.875\}.
-$$
+```
 
 ---
 

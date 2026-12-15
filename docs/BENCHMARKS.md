@@ -25,7 +25,7 @@ Because no single algebraic code dominates every corner of the `(repair I/O, ext
 All `20,944` verified summary rows (`197` Axis 1, `16,286` Axis 2, `168` Axis 4, `1,659` Axis 5, `2,634` Axis 7) were captured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, pinned single-core `1T` CPU execution, `GCC 13.3 -O3 -DNDEBUG`, PGO OFF) against pinned upstream competitors from [`bench/competitors.lock`](../bench/competitors.lock):
 
 - **External Competitors Measured:** **Intel ISA-L** (`isal_cauchy_gf256`, `ISAL_AUTO`), **Cheetah-RS** (`cheetah_auto` Direct `GF(2^8)` & Pruned LCH-FFT `GF(2^8)`, `AVX512_GFNI`), **Leopard 2** (`leopard2_auto`, FFT-RS), **Ceph CLAY** (`ceph_clay_is_repair_msb`, `ceph_clay_full_decode`), **CLAY-Ref** (`clay_linear_lsb`, `clay_balanced_c4_c5`), and **LESS FAST'26** (`less_5group_incidence_gf256`).
-- **Separate Cold-DRAM vs Warm-L3 Regimes:** Large-working-set runs rotate through a cold DRAM ring exceeding $4 \times \mathrm{LLC}$ (`[C]` / `cold`), while L3-resident cells are explicitly labeled `[W]` / `warm` — never silently conflated.
+- **Separate Cold-DRAM vs Warm-L3 Regimes:** Large-working-set runs rotate through a cold DRAM ring exceeding $`4 \times \mathrm{LLC}`$ (`[C]` / `cold`), while L3-resident cells are explicitly labeled `[W]` / `warm` — never silently conflated.
 - **Strict Fail-Closed Gates Enforced by [`scripts/plot_benchmarks.py`](../scripts/plot_benchmarks.py):**
   1. `provenance_manifest.json` SHA-256 verification and `contaminated == false` (`<= 5%` external CPU noise) on every execution.
   2. `100%` Known-Answer Test (`kat_pass_count == kat_total_count > 0`) bit-exactness on every `[MEASURED]` Axis 2 and Axis 5 row.
@@ -51,14 +51,14 @@ Every cell above reports verified `S = 1 MiB` (`AVX512_GFNI`, `cold_dram` CPU / 
 ### Key Axis 1 Findings
 
 1. **`Clay101 Shared16` Solves CLAY's `4 KiB` Sector & Extent Fragmentation Cliff (`10+4`, `16+4`):**
-   - Standard $\alpha = 1024$ CLAY (`ceph_clay_is_repair_msb`, `clay_linear_lsb`) promises a `3.37x` logical cut on `16+4`, but `4 KiB` sector rounding drops its mean physical cut to `2.11x`, degrades worst-target parity repair to **`0.84x` (worse than reading $K$ full RS shards!)**, and fragments helper disk reads into up to **`64` disjoint extents per drive**.
+   - Standard $`\alpha = 1024`$ CLAY (`ceph_clay_is_repair_msb`, `clay_linear_lsb`) promises a `3.37x` logical cut on `16+4`, but `4 KiB` sector rounding drops its mean physical cut to `2.11x`, degrades worst-target parity repair to **`0.84x` (worse than reading $`K`$ full RS shards!)**, and fragments helper disk reads into up to **`64` disjoint extents per drive**.
    - Lynx `lynx_clay100_sector_aware` (`layout = 4`) lifts `16+4` physical `4 KiB` cut to **`2.41x` (`2.34x` worst-target)** at `S = 1 MiB` (`1.87x` at `256 KiB`).
-   - Lynx **`lynx_clay101_shared16`** ($\alpha = 16$, `layout = 7`) delivers **`2.69x` physical `4 KiB` cut (`2.56x` worst-target) on `16+4`** and **`2.57x` (`2.50x` worst-target) on `10+4`** in **at most `2` contiguous extents per helper** all the way down to `S = 64 KiB` — outperforming Ceph CLAY (`2.11x`, `64` extents), CLAY-Ref Balanced (`2.13x`, `64` extents), LESS FAST'26 (`2.29x`, `1` extent), and scalar RS (`1.00x`).
+   - Lynx **`lynx_clay101_shared16`** ($`\alpha = 16`$, `layout = 7`) delivers **`2.69x` physical `4 KiB` cut (`2.56x` worst-target) on `16+4`** and **`2.57x` (`2.50x` worst-target) on `10+4`** in **at most `2` contiguous extents per helper** all the way down to `S = 64 KiB` — outperforming Ceph CLAY (`2.11x`, `64` extents), CLAY-Ref Balanced (`2.13x`, `64` extents), LESS FAST'26 (`2.29x`, `1` extent), and scalar RS (`1.00x`).
 2. **Wide-Stripe `64+16` Transposed-Parity MDS Achieves `7.37x` `4 KiB` Cut in `1` Extent:**
    - **`lynx_cyc230_flat_t16`** (Profile `230`, Lean-4-proved `Flat T16`) reads only `8.6875 S` vs `64 S` for Reed-Solomon (**`7.37x` physical `4 KiB` cut on every node, `1` extent per helper**) from `S = 256 KiB` to `4 MiB`, while **`lynx_cyc201_dft_g3`** (`2.17x` cut, `1` extent) and **`lynx_cyc202_dft_g4`** (`2.67x` cut, `2` extents; `2.78x` planner model at `13.8 MB`) operate in just **`7.3 KiB` of live memory**.
 3. **All `18` LRC Contenders Read Exactly `1` Contiguous Extent per Helper (`1.69x` to `7.11x` Cut):**
    - Data-local LRCs deliver `1.78x` (`(12,2,2)`), `1.75x` (`(16,2,3)`), `1.69x–1.83x` (`(16,2,4)`), `2.99x–3.08x` (`(32,4,4)`), and `4.71x` (`(64,8,8)`) mean `4 KiB` cuts.
-   - All-symbol challengers eliminate the $1.00\times$ global-parity rebuild bottleneck completely, lifting **worst-target** `4 KiB` cut to **`2.00x`** on `(16,2,4)` (`lrc1002_as_pack4_rf`), **`3.56x`** on `(32,4,4)` (`lrc1006_a32_transpose`), and **`7.11x`** on `(64,8,8)` (`lrc1008_a64_transpose`).
+   - All-symbol challengers eliminate the $`1.00\times`$ global-parity rebuild bottleneck completely, lifting **worst-target** `4 KiB` cut to **`2.00x`** on `(16,2,4)` (`lrc1002_as_pack4_rf`), **`3.56x`** on `(32,4,4)` (`lrc1006_a32_transpose`), and **`7.11x`** on `(64,8,8)` (`lrc1008_a64_transpose`).
 
 ---
 
@@ -85,11 +85,11 @@ Every cell above reports verified `S = 1 MiB` (`AVX512_GFNI`, `cold_dram` CPU / 
 
 ![Axis 4 Small-Write Overwrite Parity Amplification](charts/05_axis4_small_write_overwrite_fanout.png)
 
-Sub-packetized codes can amplify small random `4 KiB` overwrites if one `4 KiB` data write couples across many parity sectors ($b_P$). Measuring exact `4 KiB` sector fanout across `S = 4 KiB .. 4 MiB` exposes the key Arena trade-offs:
+Sub-packetized codes can amplify small random `4 KiB` overwrites if one `4 KiB` data write couples across many parity sectors ($`b_P`$). Measuring exact `4 KiB` sector fanout across `S = 4 KiB .. 4 MiB` exposes the key Arena trade-offs:
 
 - **Clay `16+4` (`S = 256 KiB / 1 MiB`):** Standard `lynx_clay100_minimax` writes `63 / 27` parity sectors per `4 KiB` update, whereas **`lynx_clay100_sector_aware`** cuts fanout to **`7 / 9` sectors** (`3.0x–9.0x` reduction!) and **`lynx_clay101_shared16`** holds fanout flat at **`7` parity sectors (`1.75x` per parity node)** across `64 KiB .. 4 MiB` (`4` sectors = `1.00x` MDS-optimal at `S = 4 KiB`).
 - **Wide `64+16` (`S = 1 MiB`):** Binary cyclotomic rings fan out across `991–4,096` parity sectors, whereas **`lynx_cyc202_dft_g4`** writes only **`48` sectors (`3.00x`)** and **`lynx_cyc230_flat_t16`** writes only **`31` sectors (`1.94x` across `16` parity drives)** while preserving its `7.37x` repair cut.
-- **LRC (`S = 4 KiB .. 4 MiB`):** All data-local LRC profiles (`300`, `301`, `305`, `308`, `309`, `1001`, `1003`–`1005`, `1007`, `1009`) achieve exact optimal $b_P = r + 1$ (`3` sectors on `(12,2,2)`, `4` on `(16,2,3)`, `5` on `(16,2,4)` & `(32,4,4)`, `9` on `(64,8,8)`). Note that `(16,2,4)` `lrc1002_as_pack4_rf` trades $b_P = 9$ vs $5$ in exchange for its `2.00x` worst-target global-parity repair cut — illustrating why both `1001` and `1002` remain active in the Arena.
+- **LRC (`S = 4 KiB .. 4 MiB`):** All data-local LRC profiles (`300`, `301`, `305`, `308`, `309`, `1001`, `1003`–`1005`, `1007`, `1009`) achieve exact optimal $`b_P = r + 1`$ (`3` sectors on `(12,2,2)`, `4` on `(16,2,3)`, `5` on `(16,2,4)` & `(32,4,4)`, `9` on `(64,8,8)`). Note that `(16,2,4)` `lrc1002_as_pack4_rf` trades $`b_P = 9`$ vs $`5`$ in exchange for its `2.00x` worst-target global-parity repair cut — illustrating why both `1001` and `1002` remain active in the Arena.
 
 ---
 
@@ -137,11 +137,11 @@ Across all `2,634` Axis 7 trials (`auth_pmds_e1_vtc`, `bdd_e1_auth_vtc`, `p308_e
 ## Where External Scalar RS Libraries Are Faster & When to Pick Each Profile
 
 1. **Where Scalar RS (`Intel ISA-L`, `Cheetah-RS`, `Leopard 2`) Leads:**
-   - Because scalar $\alpha = 1$ Reed-Solomon codes avoid subpacket coupling and extension-field transposes, **`Cheetah-RS`** (`22.94–27.01 GB/s` cold DRAM on `10+4..20+4`, `21.68 GB/s` cold on `64+16` LCH) and **`Intel ISA-L`** (`57.58 GB/s` warm L3 on `16+4 256 KiB`, `19.36 GB/s` warm on `64+16 64 KiB`) achieve higher raw single-core **encode** goodput and minimal `b_P = R` small-write fanout than sub-packetized MSR/Array MDS codes, and **`Cheetah-RS` / `Leopard 2`** lead worst-case $R$-simultaneous-failure **multi-decode** on wide `64+16` stripes (where Lynx `64+16` cyclic/transposed multi-decode is currently `0.27–0.40 GB/s`). Choose scalar RS (such as [`Cheetah-RS`](https://github.com/catid/cheetah)) when write ingest or simultaneous 16-drive catastrophe speed outweighs single-drive rebuild network/NVMe traffic.
+   - Because scalar $`\alpha = 1`$ Reed-Solomon codes avoid subpacket coupling and extension-field transposes, **`Cheetah-RS`** (`22.94–27.01 GB/s` cold DRAM on `10+4..20+4`, `21.68 GB/s` cold on `64+16` LCH) and **`Intel ISA-L`** (`57.58 GB/s` warm L3 on `16+4 256 KiB`, `19.36 GB/s` warm on `64+16 64 KiB`) achieve higher raw single-core **encode** goodput and minimal `b_P = R` small-write fanout than sub-packetized MSR/Array MDS codes, and **`Cheetah-RS` / `Leopard 2`** lead worst-case $`R`$-simultaneous-failure **multi-decode** on wide `64+16` stripes (where Lynx `64+16` cyclic/transposed multi-decode is currently `0.27–0.40 GB/s`). Choose scalar RS (such as [`Cheetah-RS`](https://github.com/catid/cheetah)) when write ingest or simultaneous 16-drive catastrophe speed outweighs single-drive rebuild network/NVMe traffic.
 2. **When Lynx Wins Decisively (Degraded Reads & Disk Rebuild Walltime — 99%+ of Storage Repairs):**
    - **Medium MDS (`10+4`, `16+4`):** `lynx_clay101_shared16` (`2.57x–2.69x` `4 KiB` cut, `2` extents, `18–19 GB/s` cold / `41–51 GB/s` warm encode, `b_P = 7`, `152.6 KiB` RAM) or `lynx_clay100_minimax` / `sector_aware` when maximum `3.08x` (`10+4`) cut at `S >= 1 MiB` is paramount.
    - **Wide MDS (`64+16`, exact 16-failure tolerance):** `lynx_cyc230_flat_t16` (`7.37x` `4 KiB` cut, `1` extent, `8.48 GB/s` cold encode, `b_P = 31`, `7.1x` faster `25G` rebuild than RS) or `lynx_cyc201_dft_g3` / `lynx_cyc202_dft_g4` when tiny `7.3 KiB` memory footprint is required.
-   - **Cluster / Rack LRC (`(12,2,2)` .. `(64,8,8)`):** `lrc300`/`lrc301`/`lrc305`/`lrc309` for `23–26.5 GB/s` cold encode + $b_P = r + 1$; `lrc1003_frob16_ondemand` for zero-LUT `(32,4,4)` MR; `lrc1002`/`lrc1006`/`lrc1008` when uniform worst-target global-parity repair cut (`2.00x`, `3.56x`, `7.11x`) is required.
+   - **Cluster / Rack LRC (`(12,2,2)` .. `(64,8,8)`):** `lrc300`/`lrc301`/`lrc305`/`lrc309` for `23–26.5 GB/s` cold encode + $`b_P = r + 1`$; `lrc1003_frob16_ondemand` for zero-LUT `(32,4,4)` MR; `lrc1002`/`lrc1006`/`lrc1008` when uniform worst-target global-parity repair cut (`2.00x`, `3.56x`, `7.11x`) is required.
 
 ---
 
