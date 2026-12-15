@@ -4,7 +4,7 @@
  *
  * clay_reference.hpp — Clean portable C++20 scalar reference engine for:
  *   - Profile 100 (LYNX_PROFILE_CLAY_STANDARD / LYNX_CLAY_MSR)
- *   - Profile 101 (LYNX_CLAY_SHARED16, Vandermonde H_{r,i} = i^r, c = 0x29, d(g) = g % 2)
+ *   - Profile 101 (LYNX_CLAY_SHARED16, Vandermonde H_{r,i} = i^r, c = 0x07, d(g) = g % 2)
  *
  * Strictly zero SIMD, zero heap allocations (caller-owned workspace), zero
  * exceptions/RTTI, zero .init_array, zero COMDAT/WEAK FUNC symbols, and

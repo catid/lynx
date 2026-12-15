@@ -388,14 +388,15 @@ if(MSVC)
                 /clang:-fno-slp-vectorize
             )
         elseif(LYNX_ARCH_ARM64)
-            set(LYNX_BASELINE_FLAGS /clang:-march=armv8-a /clang:-mgeneral-regs-only)
+            set(LYNX_BASELINE_FLAGS /clang:-mcpu=generic /clang:-march=armv8-a+nosve /clang:-mgeneral-regs-only)
             set(LYNX_SCALAR_FLAGS
-                /clang:-march=armv8-a
+                /clang:-mcpu=generic
+                /clang:-march=armv8-a+nosve
                 /clang:-mgeneral-regs-only
                 /clang:-fno-vectorize
                 /clang:-fno-slp-vectorize
             )
-            set(LYNX_NEON_FLAGS /clang:-march=armv8-a+simd)
+            set(LYNX_NEON_FLAGS /clang:-mcpu=generic /clang:-march=armv8-a+simd+nosve+nosha3+nocrypto)
         else()
             set(LYNX_SCALAR_FLAGS /clang:-fno-vectorize /clang:-fno-slp-vectorize)
         endif()
@@ -421,9 +422,9 @@ else()
         set(LYNX_AVX512_FLAGS ${_lynx_x86_avx512_flags})
         set(LYNX_AVX512_GFNI_FLAGS ${_lynx_x86_avx512_gfni_flags})
     elseif(LYNX_ARCH_ARM64)
-        set(LYNX_BASELINE_FLAGS -march=armv8-a -mgeneral-regs-only)
-        set(LYNX_SCALAR_FLAGS -march=armv8-a -mgeneral-regs-only ${_lynx_no_vec_flags})
-        set(LYNX_NEON_FLAGS -march=armv8-a+simd)
+        set(LYNX_BASELINE_FLAGS -mcpu=generic -march=armv8-a+nosve -mgeneral-regs-only)
+        set(LYNX_SCALAR_FLAGS -mcpu=generic -march=armv8-a+nosve -mgeneral-regs-only ${_lynx_no_vec_flags})
+        set(LYNX_NEON_FLAGS -mcpu=generic -march=armv8-a+simd+nosve+nosha3+nocrypto)
     else()
         set(LYNX_SCALAR_FLAGS ${_lynx_no_vec_flags})
     endif()

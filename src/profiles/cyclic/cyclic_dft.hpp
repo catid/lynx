@@ -4,7 +4,7 @@
 // Lynx Profiles 201 (LYNX_PROFILE_CYCLIC_DFT_G3, g=3, alpha=225) and
 //               202 (LYNX_PROFILE_CYCLIC_DFT_G4, g=4, alpha=3375):
 // Coset-separated odd-Abelian grouped cyclic-shift MDS codes over GF(2^8)
-// (0x11B, gamma_8 = 0x03, omega_15 = 0xE1).
+// (0x11D, gamma_8 = 0x02, omega_15 = 0x98).
 //
 // Baseline-TU pure scalar C++20 reference engine (zero SIMD, zero heap,
 // zero .init_array, zero exceptions/RTTI).

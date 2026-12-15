@@ -43,7 +43,7 @@ struct CommonKey {
     std::string profile_id;
     std::string layout_id;
     std::string wire_hash;
-    std::string field_id = "GF256_0x11B";
+    std::string field_id = "GF256_0x11D";
     uint32_t field_bits = 8U;
     uint32_t alpha = 1U;
     std::string isa_requested = "AUTO";

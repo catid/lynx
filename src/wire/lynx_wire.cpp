@@ -4,15 +4,15 @@
  * and Frozen 13-Profile Registry Discovery.
  *
  * Canonical 64-Byte Persistent Wire Construction Tags (offsets 0x28..0x37):
- *   0x28 field_tag     : Base finite-field polynomial (0x0000011B for all v1.0 profiles)
+ *   0x28 field_tag     : Base finite-field polynomial (0x0000011D for all v1.0 profiles)
  *   0x2C ring_param    : 0 for F_8 non-ring profiles; 0x00000020 for F_16 tower (300);
  *                        m = 15 for GROUPED_DFT (201/202); p in {255, 257, 4369} for
  *                        F2_EXP5 (211..213); a = 16 for Flat T16 (230); 4 for SHIFT4 (309)
- *   0x30 generator_tag : c = 0x02 (Clay 100); c = 0x29 (SHARED16 101);
- *                        (eta_8 << 16) | gamma_8 = 0x00E10003 (201/202 & 300 F_8 Q=16);
- *                        (eta_16 << 16) | gamma_16 = 0x00510108 (300 F_16 Q=16);
- *                        (gamma_8 << 16) | gamma_16 = 0x00030108 (300 F_16 Q=256 wide);
- *                        0x0003 / 0xF414 / 0x203A (211/212/213); 0x00060003 (230);
+ *   0x30 generator_tag : c = 0x02 (Clay 100); c = 0x07 (SHARED16 101);
+ *                        (eta_8 << 16) | gamma_8 = 0x00980002 (201/202 & 300 F_8 Q=16);
+ *                        (eta_16 << 16) | gamma_16 = 0x00980104 (300 F_16 Q=16);
+ *                        (gamma_8 << 16) | gamma_16 = 0x00020104 (300 F_16 Q=256 wide);
+ *                        0x0002 / 0xA40F / 0x63F3 (211/212/213); 0x00060002 (230);
  *                        1 (301 Cauchy); 305 / 308 / 309 (certified recipes)
  *   0x34 group_tag     : Mother K_0 = R * (t - 1) for Clay (100 & 101);
  *                        Castagnoli CRC32C (poly 0x82F63B78, init/xorout 0xFFFFFFFF)
@@ -460,7 +460,7 @@ LynxResult resolve_profile(
             out.shard_multiple  = 64u * static_cast<uint64_t>(alpha);
             out.min_shard_bytes = out.shard_multiple;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 0u;
             out.generator_tag   = 0x00000002u;
             out.group_tag       = cfg.r * (t - 1u);
@@ -491,9 +491,9 @@ LynxResult resolve_profile(
             out.shard_multiple  = 1024u;
             out.min_shard_bytes = 1024u;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 0u;
-            out.generator_tag   = 0x00000029u; /* c = 0x29 Vandermonde recipe */
+            out.generator_tag   = 0x00000007u; /* c = 0x07 Vandermonde recipe */
             out.group_tag       = cfg.r * (t - 1u); /* Mother K_0: 8, 12, 12, 16, 20 */
             break;
         }
@@ -525,9 +525,9 @@ LynxResult resolve_profile(
             out.shard_multiple  = 64u * static_cast<uint64_t>(alpha);
             out.min_shard_bytes = out.shard_multiple;
             out.plan_bytes      = 8192u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 15u; /* Odd cyclic modulus m = 15 */
-            out.generator_tag   = 0x00E10003u; /* (eta_8 << 16) | gamma_8 */
+            out.generator_tag   = 0x00980002u; /* (eta_8 << 16) | gamma_8 */
             out.group_tag       = balanced_partition_crc32c(cfg.k + cfg.r, g);
             break;
         }
@@ -549,8 +549,8 @@ LynxResult resolve_profile(
                                    (prof == LYNX_PROFILE_CYCLIC_F2_257) ? 256u : 4096u;
             const uint32_t p_ring = (prof == LYNX_PROFILE_CYCLIC_F2_255) ? 255u :
                                     (prof == LYNX_PROFILE_CYCLIC_F2_257) ? 257u : 4369u;
-            const uint32_t gen_tag = (prof == LYNX_PROFILE_CYCLIC_F2_255) ? 0x00000003u :
-                                     (prof == LYNX_PROFILE_CYCLIC_F2_257) ? 0x0000F414u : 0x0000203Au;
+            const uint32_t gen_tag = (prof == LYNX_PROFILE_CYCLIC_F2_255) ? 0x00000002u :
+                                     (prof == LYNX_PROFILE_CYCLIC_F2_257) ? 0x0000A40Fu : 0x000063F3u;
             out.family          = LYNX_CODE_WIDE;
             out.profile         = prof;
             out.layout          = lay;
@@ -563,7 +563,7 @@ LynxResult resolve_profile(
             out.shard_multiple  = 64u * static_cast<uint64_t>(alpha);
             out.min_shard_bytes = out.shard_multiple;
             out.plan_bytes      = 8192u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = p_ring;
             out.generator_tag   = gen_tag;
             out.group_tag       = balanced_partition_crc32c(cfg.k + cfg.r, 1u);
@@ -591,9 +591,9 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 256u;
             out.shard_multiple  = 1024u;
             out.plan_bytes      = 8192u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 16u; /* Extension degree a = 16 over GF(2^8) */
-            out.generator_tag   = 0x00060003u; /* (f16_const=0x06 << 16) | gamma_8=0x03 */
+            out.generator_tag   = 0x00060002u; /* (f16_const=0x06 << 16) | gamma_8=0x02 */
             out.group_tag       = balanced_partition_crc32c(80u, 16u);
             break;
         }
@@ -635,10 +635,10 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = gf8 ? 0u : 0x00000020u;
-            out.generator_tag   = gf8 ? 0x00E10003u
-                                      : (fits_q16 ? 0x00510108u : 0x00030108u);
+            out.generator_tag   = gf8 ? 0x00980002u
+                                      : (fits_q16 ? 0x00980104u : 0x00020104u);
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
             break;
         }
@@ -667,7 +667,7 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 0u;
             out.generator_tag   = 0x00000001u;
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
@@ -701,7 +701,7 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 0u;
             out.generator_tag   = 305u;
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
@@ -734,7 +734,7 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 0u;
             out.generator_tag   = 308u;
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
@@ -762,7 +762,7 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 256u;
             out.shard_multiple  = 256u;
             out.plan_bytes      = 4096u;
-            out.field_tag       = 0x0000011Bu;
+            out.field_tag       = 0x0000011Du;
             out.ring_param      = 4u;
             out.generator_tag   = 309u;
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);

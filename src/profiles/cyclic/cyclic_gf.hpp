@@ -32,14 +32,14 @@ namespace lynx {
 namespace cyclic {
 
 // Frozen canonical field constants (ARCHITECTURE.md §1 / lynx_wire.cpp).
-static constexpr uint16_t kGf8Poly    = 0x011Bu;
-static constexpr uint8_t  kGf8Gamma   = 0x03u; // primitive root in GF(2^8)
-static constexpr uint8_t  kGf8Omega15 = 0xE1u; // kGf8Gamma^17, exact order 15
+static constexpr uint16_t kGf8Poly    = 0x011Du;
+static constexpr uint8_t  kGf8Gamma   = 0x02u; // primitive root in GF(2^8)
+static constexpr uint8_t  kGf8Omega15 = 0x98u; // kGf8Gamma^17, exact order 15
 static constexpr uint8_t  kGf16Beta   = 0x20u; // u^2 + u + 0x20 over GF(2^8)
-static constexpr uint16_t kGf16Gamma  = 0x0108u;
-static constexpr uint16_t kGf16Eta15  = 0x0051u;
-static constexpr uint16_t kGf16W257   = 0xF414u; // exact order 257 in GF(2^16)
-static constexpr uint16_t kGf16W4369  = 0x203Au; // exact order 4369 in GF(2^16)
+static constexpr uint16_t kGf16Gamma  = 0x0104u;
+static constexpr uint16_t kGf16Eta15  = 0x0098u;
+static constexpr uint16_t kGf16W257   = 0xA40Fu; // exact order 257 in GF(2^16)
+static constexpr uint16_t kGf16W4369  = 0x63F3u; // exact order 4369 in GF(2^16)
 
 static constexpr uint8_t  kE16Const   = 0x06u; // z^16 + z^3 + z + 0x06
 
@@ -122,7 +122,7 @@ extern const uint8_t kGf8Exp[512];
 extern const uint8_t kGf8Log[256];
 extern const uint8_t kGf8Inv[256];
 
-// GF(2^8) arithmetic (0x11B).
+// GF(2^8) arithmetic (0x11D).
 static inline uint8_t gf8_mul(uint8_t a, uint8_t b) noexcept {
     if (a == 0u || b == 0u) {
         return 0u;

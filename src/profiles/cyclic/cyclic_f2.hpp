@@ -53,7 +53,7 @@ struct F2Plan {
     uint32_t n;
     uint32_t phi_words;    // alpha / 64 (2, 4, or 64)
     uint32_t num_orbits;   // alpha / field_bits (16, 16, or 256)
-    uint16_t omega;        // 0x0003 (255), 0xF414 (257), 0x203A (4369)
+    uint16_t omega;        // 0x0002 (255), 0xA40F (257), 0x63F3 (4369)
     uint16_t w17;          // order-17 sub-root (255 in F_8, 4369 in F_16)
     uint16_t w257;         // order-257 sub-root (257 & 4369 in F_16)
     uint16_t reserved_pad;

@@ -25,7 +25,7 @@ inline constexpr uint32_t kClayMaxMotherN   = 24u;
 inline constexpr uint32_t kClayMaxAlpha     = 4096u;
 inline constexpr uint32_t kShared16Alpha    = 16u;
 inline constexpr uint8_t  kClayStandardC    = 0x02u;
-inline constexpr uint8_t  kClayShared16C    = 0x29u;
+inline constexpr uint8_t  kClayShared16C    = 0x07u;
 
 /* Validated geometry and layout parameters for Clay (100) or SHARED16 (101). */
 struct ClayGeometry {
@@ -40,7 +40,7 @@ struct ClayGeometry {
     uint32_t    n_mother;        /* r * t */
     uint32_t    k0;              /* Mother data count = r * (t - 1) */
     uint32_t    alpha;           /* Subpacketization (r^t for 100; 16 for 101) */
-    uint8_t     coupling_c;      /* 0x02 for 100; 0x29 for 101 */
+    uint8_t     coupling_c;      /* 0x02 for 100; 0x07 for 101 */
     uint8_t     reserved0[3];
     uint64_t    shard_bytes;     /* Bound shard bytes (0 if size-agnostic query) */
     uint64_t    subpacket_bytes; /* shard_bytes / alpha (0 if shard_bytes == 0) */

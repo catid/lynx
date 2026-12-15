@@ -194,7 +194,7 @@ bool test_geometry_and_wire_parity() noexcept {
                  LYNX_SUCCESS);
         char hex64[65];
         bytes_to_hex(info.wire_hash.bytes, LYNX_HASH_BYTES, hex64);
-        CHECK(std::strcmp(hex64, "8f6d51037c841366990b8821c90eb8bedf3728f46bf54717a4680b5aa0155587") == 0);
+        CHECK(std::strcmp(hex64, "f622f5d81d6496906a401f3870a401cdec01427772c1f0b0306b699483303aa9") == 0);
     }
 
     /* Cross-check AUTO layout & geometry acceptance against lynx_wire.cpp. */
@@ -540,17 +540,17 @@ bool test_golden_vectors_and_encode() noexcept {
         }
 
         CHECK_EQ(par_ref[0].ptr[32],  0x03u);
-        CHECK_EQ(par_ref[1].ptr[32],  0xF2u);
+        CHECK_EQ(par_ref[1].ptr[32],  0xF0u);
         CHECK_EQ(par_ref[2].ptr[32],  0x07u);
-        CHECK_EQ(par_ref[3].ptr[32],  0x6Eu);
-        CHECK_EQ(par_ref[0].ptr[96],  0x55u);
-        CHECK_EQ(par_ref[0].ptr[160], 0xF3u);
-        CHECK_EQ(par_ref[0].ptr[224], 0xBDu);
+        CHECK_EQ(par_ref[3].ptr[32],  0xD5u);
+        CHECK_EQ(par_ref[0].ptr[96],  0xA0u);
+        CHECK_EQ(par_ref[0].ptr[160], 0xF1u);
+        CHECK_EQ(par_ref[0].ptr[224], 0x6Du);
         CHECK_EQ(par_ref[0].ptr[0],   0x02u);
-        CHECK_EQ(par_ref[1].ptr[0],   0xBEu);
-        CHECK_EQ(par_ref[2].ptr[0],   0x89u);
+        CHECK_EQ(par_ref[1].ptr[0],   0x6Eu);
+        CHECK_EQ(par_ref[2].ptr[0],   0x8Au);
         CHECK_EQ(par_ref[3].ptr[0],   0x05u);
-        CHECK_EQ(par_ref[0].ptr[64],  0xD4u);
+        CHECK_EQ(par_ref[0].ptr[64],  0xBFu);
         CHECK_EQ(par_ref[0].ptr[128], 0x07u);
         CHECK_EQ(par_ref[0].ptr[192], 0x06u);
 
@@ -570,14 +570,14 @@ bool test_golden_vectors_and_encode() noexcept {
         uint32_t    k;
         const char* exp_sha32;
     } kat_specs[] = {
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 10u, "3d5980cea4498012cc9d0b017fc9ca27"},
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 12u, "d90ceca059f13d1c77fa1df689873010"},
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 16u, "0462833236004f6241800b63e2416edf"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "b444601419782e2d40b9c7e5dc061ee6"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "3099a2b7d3592ba36eab9851ebba8031"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "b14af0628badaff47e38e8e39793413b"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, "15f87f964304b86b1fceff2d8f97edcc"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  20u, "d1d7c9c363013eacd188032357e9455b"},
+        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 10u, "22106bae4c5b2efee307ce32ff6192a2"},
+        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 12u, "b1359171d9187b0b6d6f86aecadb9c21"},
+        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 16u, "d7ed2da67923f906f5aa28499c228657"},
+        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952f"},
+        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037a"},
+        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d29351"},
+        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, "8a6880f89a3bf5591036bb1ad4907c73"},
+        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  20u, "807a94c7b87559ce1e6fc221ee9aaf11"},
     };
     for (std::size_t ki = 0u; ki < sizeof(kat_specs) / sizeof(kat_specs[0]); ++ki) {
         const lynx_config_t cfg = make_cfg(kat_specs[ki].prof, kat_specs[ki].lay, 0u, kat_specs[ki].k, 4u, 0u);
@@ -708,10 +708,10 @@ bool test_shared16_exhaustive_mds_minors() noexcept {
         uint32_t exp_cauchy_sing;
     } geoms[5] = {
         { 6u,   210u,  0u},
-        {10u,  1001u,  3u},
-        {12u,  1820u, 10u},
-        {16u,  4845u, 19u},
-        {20u, 10626u, 34u},
+        {10u,  1001u,  1u},
+        {12u,  1820u,  1u},
+        {16u,  4845u,  9u},
+        {20u, 10626u, 32u},
     };
 
     uint32_t total_all = 0u;
@@ -731,9 +731,9 @@ bool test_shared16_exhaustive_mds_minors() noexcept {
                         bool ok_all = false;
                         bool ok_do  = false;
                         bool ok_c   = false;
-                        CHECK_EQ(clay_shared16_check_minor(k, 0x29u, false, false, er, &ok_all), LYNX_SUCCESS);
-                        CHECK_EQ(clay_shared16_check_minor(k, 0x29u, true,  false, er, &ok_do),  LYNX_SUCCESS);
-                        CHECK_EQ(clay_shared16_check_minor(k, 0x29u, false, true,  er, &ok_c),   LYNX_SUCCESS);
+                        CHECK_EQ(clay_shared16_check_minor(k, 0x07u, false, false, er, &ok_all), LYNX_SUCCESS);
+                        CHECK_EQ(clay_shared16_check_minor(k, 0x07u, true,  false, er, &ok_do),  LYNX_SUCCESS);
+                        CHECK_EQ(clay_shared16_check_minor(k, 0x07u, false, true,  er, &ok_c),   LYNX_SUCCESS);
                         ++count;
                         if (!ok_all) ++sing_all;
                         if (!ok_do)  ++sing_do;
@@ -751,29 +751,30 @@ bool test_shared16_exhaustive_mds_minors() noexcept {
     }
     CHECK_EQ(total_all + total_do, 37004u);
 
-    /* Wire-binding counterexample: Vandermonde + c = 0x0D data-only has 4 singular sets on 16+4 & 4 on 20+4. */
-    const uint32_t ce_ks[2] = {16u, 20u};
+    /* Wire-binding counterexample under 0x11D: Vandermonde + legacy c = 0x29 fails 12 data-only sets on 16+4 & 36 on 20+4. */
+    const uint32_t ce_ks[2]  = {16u, 20u};
+    const uint32_t ce_exp[2] = {12u, 36u};
     for (uint32_t ci = 0u; ci < 2u; ++ci) {
         const uint32_t k = ce_ks[ci];
         const uint32_t n = k + 4u;
-        uint32_t sing_0d = 0u;
+        uint32_t sing_29 = 0u;
         for (uint32_t e0 = 0u; e0 < n; ++e0) {
             for (uint32_t e1 = e0 + 1u; e1 < n; ++e1) {
                 for (uint32_t e2 = e1 + 1u; e2 < n; ++e2) {
                     for (uint32_t e3 = e2 + 1u; e3 < n; ++e3) {
                         const uint32_t er[4] = {e0, e1, e2, e3};
                         bool ok = false;
-                        CHECK_EQ(clay_shared16_check_minor(k, 0x0Du, true, false, er, &ok), LYNX_SUCCESS);
-                        if (!ok) ++sing_0d;
+                        CHECK_EQ(clay_shared16_check_minor(k, 0x29u, true, false, er, &ok), LYNX_SUCCESS);
+                        if (!ok) ++sing_29;
                     }
                 }
             }
         }
-        CHECK_EQ(sing_0d, 4u);
+        CHECK_EQ(sing_29, ce_exp[ci]);
     }
 
     std::printf("  -> PASS: 37,004 / 37,004 SHARED16 64x64 MDS minors nonsingular (18,502 all + 18,502 data-only); "
-                "Cauchy+0x29=[0,3,10,19,34] & Vand+0x0D data-only=4+4 counterexamples exact!\n");
+                "Cauchy+0x07=[0,1,1,9,32] & Vand+0x29 data-only=12+36 counterexamples exact!\n");
     return true;
 }
 
@@ -1129,17 +1130,17 @@ bool test_delta_and_recompute_updates() noexcept {
                  LYNX_SUCCESS);
         CHECK_EQ(st_run.affected_parity_subpackets, 14u);
         CHECK_EQ(out_p[0].ptr[32],  0x03u);
-        CHECK_EQ(out_p[1].ptr[32],  0xF2u);
+        CHECK_EQ(out_p[1].ptr[32],  0xF0u);
         CHECK_EQ(out_p[2].ptr[32],  0x07u);
-        CHECK_EQ(out_p[3].ptr[32],  0x6Eu);
-        CHECK_EQ(out_p[0].ptr[96],  0x55u);
-        CHECK_EQ(out_p[0].ptr[160], 0xF3u);
-        CHECK_EQ(out_p[0].ptr[224], 0xBDu);
+        CHECK_EQ(out_p[3].ptr[32],  0xD5u);
+        CHECK_EQ(out_p[0].ptr[96],  0xA0u);
+        CHECK_EQ(out_p[0].ptr[160], 0xF1u);
+        CHECK_EQ(out_p[0].ptr[224], 0x6Du);
         CHECK_EQ(out_p[0].ptr[0],   0x02u);
-        CHECK_EQ(out_p[1].ptr[0],   0xBEu);
-        CHECK_EQ(out_p[2].ptr[0],   0x89u);
+        CHECK_EQ(out_p[1].ptr[0],   0x6Eu);
+        CHECK_EQ(out_p[2].ptr[0],   0x8Au);
         CHECK_EQ(out_p[3].ptr[0],   0x05u);
-        CHECK_EQ(out_p[0].ptr[64],  0xD4u);
+        CHECK_EQ(out_p[0].ptr[64],  0xBFu);
         CHECK_EQ(out_p[0].ptr[128], 0x07u);
         CHECK_EQ(out_p[0].ptr[192], 0x06u);
     }

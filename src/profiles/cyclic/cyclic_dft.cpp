@@ -25,7 +25,7 @@ constexpr uint8_t gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
         const uint8_t hi = static_cast<uint8_t>(aa & 0x80u);
         aa = static_cast<uint8_t>(aa << 1u);
         if (hi != 0u) {
-            aa = static_cast<uint8_t>(aa ^ 0x1Bu);
+            aa = static_cast<uint8_t>(aa ^ 0x1Du);
         }
         bb = static_cast<uint8_t>(bb >> 1u);
     }

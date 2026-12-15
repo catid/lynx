@@ -124,7 +124,7 @@ constexpr uint8_t f2_gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
         const uint8_t hi = static_cast<uint8_t>(aa & 0x80u);
         aa = static_cast<uint8_t>(aa << 1u);
         if (hi != 0u) {
-            aa = static_cast<uint8_t>(aa ^ 0x1Bu);
+            aa = static_cast<uint8_t>(aa ^ 0x1Du);
         }
         bb = static_cast<uint8_t>(bb >> 1u);
     }
@@ -300,7 +300,7 @@ constexpr F2SimdConstTables make_f2_const_tables() noexcept {
             exp8[i] = g;
             exp8[i + 255u] = g;
             log8[g] = static_cast<uint8_t>(i);
-            g = f2_gf8_mul_ce(g, 0x03u);
+            g = f2_gf8_mul_ce(g, 0x02u);
         }
     }
     auto mul8 = [&](uint8_t a, uint8_t b) noexcept -> uint8_t {
@@ -578,7 +578,7 @@ static_assert((kF2Tbl.ntt255_mat4x4[0] ^ kF2Tbl.ntt255_mat4x4[2]) == 1u &&
               (kF2Tbl.ntt255_mat4x4[4] ^ kF2Tbl.ntt255_mat4x4[6]) == 0u,
               "Rader-NTT255 DC sum of all primitive 257th roots must equal 1");
 static_assert(kF2Tbl.crt4369_edge_u[272] >= 4096u, "CRT-4369 BFS tree must span all 273 edges");
-static_assert(kF2Tbl.sq8[0x03u] == 0x05u, "GF8 squaring LUT sanity");
+static_assert(kF2Tbl.sq8[0x02u] == 0x04u, "GF8 squaring LUT sanity");
 
 inline uint16_t gf16_sq_fast(uint16_t v) noexcept {
     const uint8_t a0 = static_cast<uint8_t>(v & 0xFFu);

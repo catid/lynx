@@ -473,7 +473,7 @@ int main(int argc, char** argv) {
                 ck.adapter_variant = "lynx_io_planner_model";
                 ck.profile_id = "202";
                 ck.layout_id = "5";
-                ck.field_id = "GF256_0x11B";
+                ck.field_id = "GF256_0x11D";
                 ck.alpha = 3375U;
                 ck.isa_actual = isa_str;
                 ck.cache_regime = "io_geometry";

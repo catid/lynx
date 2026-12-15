@@ -1342,8 +1342,8 @@ int test_transpose_flat_t16() {
 
     // Exact frozen first data column (alg col 16) + unit column sum across all 80 columns.
     const uint8_t exp_col16[16] = {
-        0xd9u, 0x32u, 0x8eu, 0xfbu, 0xb3u, 0x03u, 0xf8u, 0xdau,
-        0x67u, 0x22u, 0xb7u, 0xf4u, 0xc9u, 0x59u, 0x2bu, 0xb0u
+        0x21u, 0xb5u, 0xf6u, 0x85u, 0xdfu, 0x02u, 0xb7u, 0x87u,
+        0x3eu, 0xddu, 0x4au, 0xa4u, 0x8du, 0xdau, 0x61u, 0x30u
     };
     for (uint32_t p = 0u; p < 16u; ++p) CHECK(plan.V[p][16u] == exp_col16[p]);
     for (uint32_t c = 0u; c < 80u; ++c) {
@@ -1376,7 +1376,7 @@ int test_transpose_flat_t16() {
                     char hex[65];
                     sha.final_hex(hex);
                     printf("  [T16 230] Impulse Golden Parity SHA-256: %s\n", hex);
-                    CHECK(strcmp(hex, "e73836351f0e6f23adcc07694e633e956afcbf946f8b801c1bf8ad2b15dcbb40") == 0);
+                    CHECK(strcmp(hex, "07f0afada2d4dede8f279a035d40cf4eccb81cd9853a91ab200c02d1958e2eea") == 0);
                 }
                 uint32_t dirty_planes = 0u;
                 for (uint32_t p = 0u; p < 16u; ++p) {
@@ -1844,10 +1844,10 @@ int main() {
 
     if (test_grouped_dft_profile(static_cast<LynxProfile>(LYNX_PROFILE_CYCLIC_DFT_G3),
                                  "DFT_G3 201", 2u,
-                                 "7d8d90bf22807e7593791005350e7027235093486cf91ad868a6321861797e6e") != 0) return 1;
+                                 "476c6517b2ad47514bc87ed7966b61a84140ddc2f4d4d168053eee02c88a53ba") != 0) return 1;
     if (test_grouped_dft_profile(static_cast<LynxProfile>(LYNX_PROFILE_CYCLIC_DFT_G4),
                                  "DFT_G4 202", 1u,
-                                 "527b046731b1883ae6bc6038dc4cd53790a5ae863df212913be0cf4f6adf27dd") != 0) return 1;
+                                 "5524fb52e15907c17cb88b4a213616113386e1f1df3f86ff9199919556dfed4e") != 0) return 1;
     if (test_dft_boundary_geometries() != 0) return 1;
 
     if (test_cyclic_f2_minimal_and_crt() != 0) return 1;

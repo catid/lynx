@@ -117,14 +117,18 @@ LynxResult recommend_profile_impl(
     lynx_config_t*         out_cfg) noexcept;
 
 /* ========================================================================== */
-/* Compile-Time Constant GF(2^8) (0x11B) Nibble & Tower Tables (.rodata)      */
+/* Compile-Time Constant GF(2^8) (0x11D) Nibble & Tower Tables (.rodata)      */
 /* ========================================================================== */
 
 struct Gf8NibbleTables {
-    alignas(64) uint8_t lo[256][16]; /* lo[c][n] = gf8_mul(c, n)       */
-    alignas(64) uint8_t hi[256][16]; /* hi[c][n] = gf8_mul(c, n << 4)  */
-    alignas(64) uint8_t x20[256];    /* x20[c]   = gf8_mul(0x20, c)    */
+    alignas(64) uint8_t  lo[256][16];      /* lo[c][n]       = gf8_mul(c, n)            */
+    alignas(64) uint8_t  hi[256][16];      /* hi[c][n]       = gf8_mul(c, n << 4)       */
+    alignas(64) uint8_t  x20[256];         /* x20[c]         = gf8_mul(0x20, c)         */
+    alignas(64) uint64_t mul_mat_11d[256]; /* mul_mat_11d[c] = VGF2P8AFFINEQB(x -> c*x) */
 };
+
+/* Self-inverse Pascal ring isomorphism T: GF(2^8)/0x11D <-> GF(2^8)/0x11B (T^2 = I). */
+inline constexpr uint64_t kPascalIso11B11D = 0xFFAACC88F0A0C080ULL;
 
 extern const Gf8NibbleTables kGf8Tables;
 
@@ -132,7 +136,7 @@ extern const Gf8NibbleTables kGf8Tables;
 /* 7-ISA Linear-Algebra Kernel Table & Function Pointer Signatures            */
 /*                                                                            */
 /* Field definitions:                                                         */
-/*   - GF(2^8):  AES polynomial 0x11B (x^8 + x^4 + x^3 + x + 1).              */
+/*   - GF(2^8):  Primitive RS polynomial 0x11D (x^8 + x^4 + x^3 + x^2 + 1).   */
 /*   - GF(2^16): Artin-Schreier tower GF(2^8)[u] / (u^2 + u + 0x20), stored   */
 /*               as packed little-endian 2-byte symbols [lo, hi] = lo + hi*u. */
 /*               For GF(2^16) routines, `bytes` is the buffer byte length     */
@@ -340,7 +344,7 @@ consteval uint8_t e16_gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
         if ((b & 1u) != 0u) r = static_cast<uint8_t>(r ^ a);
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
-        if (hi) a = static_cast<uint8_t>(a ^ 0x1Bu);
+        if (hi) a = static_cast<uint8_t>(a ^ 0x1Du);
         b = static_cast<uint8_t>(b >> 1u);
     }
     return r;
@@ -361,8 +365,8 @@ consteval uint8_t e16_gf8_inv_ce(uint8_t a) noexcept {
 inline constexpr uint8_t kE16PolyC0 = 0x06u;
 inline constexpr uint8_t kE16Inv06  = e16_gf8_inv_ce(0x06u);
 inline constexpr uint8_t kE16Inv07  = e16_gf8_inv_ce(0x07u);
-static_assert(e16_gf8_mul_ce(0x06u, kE16Inv06) == 1u, "0x06 * inv(0x06) == 1 in GF(2^8) 0x11B");
-static_assert(kE16Inv07 == 0xD1u && e16_gf8_mul_ce(0x07u, kE16Inv07) == 1u, "0x07 * 0xD1 == 1");
+static_assert(kE16Inv06 == 0x7Au && e16_gf8_mul_ce(0x06u, kE16Inv06) == 1u, "0x06 * inv(0x06) == 1 in GF(2^8) 0x11D");
+static_assert(kE16Inv07 == 0xBAu && e16_gf8_mul_ce(0x07u, kE16Inv07) == 1u, "0x07 * 0xBA == 1 in GF(2^8) 0x11D");
 
 struct KernelTable {
     LynxCpuIsa            isa;

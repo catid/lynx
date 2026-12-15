@@ -4,7 +4,7 @@
  *
  * clay_reference.cpp — Complete portable C++20 scalar reference engine for:
  *   - Profile 100 (LYNX_PROFILE_CLAY_STANDARD / LYNX_CLAY_MSR)
- *   - Profile 101 (LYNX_CLAY_SHARED16, Vandermonde H_{r,i} = i^r, c = 0x29, d(g) = g % 2)
+ *   - Profile 101 (LYNX_CLAY_SHARED16, Vandermonde H_{r,i} = i^r, c = 0x07, d(g) = g % 2)
  *
  * Strictly zero SIMD instructions, zero heap allocations (caller-owned workspace),
  * zero exceptions/RTTI, zero .init_array, zero COMDAT / WEAK FUNC symbols, and
@@ -24,7 +24,7 @@ namespace lynx_clay {
 namespace {
 
 /* ========================================================================== */
-/* Compile-Time Exact AES GF(2^8) (0x11B, generator 0x03) Tables              */
+/* Compile-Time Exact RS GF(2^8) (0x11D, generator 0x02) Tables               */
 /* ========================================================================== */
 
 struct Gf256Tables {
@@ -42,7 +42,7 @@ consteval uint8_t gf_mul_slow_ct(uint8_t a, uint8_t b) noexcept {
         const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
         a = static_cast<uint8_t>(a << 1u);
         if (hi != 0u) {
-            a = static_cast<uint8_t>(a ^ 0x1Bu);
+            a = static_cast<uint8_t>(a ^ 0x1Du);
         }
         b = static_cast<uint8_t>(b >> 1u);
     }
@@ -56,7 +56,7 @@ consteval Gf256Tables make_gf256_tables() noexcept {
         t.exp[i]        = cur;
         t.exp[i + 255u] = cur;
         t.log[cur]      = static_cast<uint8_t>(i);
-        cur = gf_mul_slow_ct(cur, 0x03u);
+        cur = gf_mul_slow_ct(cur, 0x02u);
     }
     t.exp[510] = t.exp[0];
     t.exp[511] = t.exp[1];
@@ -71,7 +71,7 @@ consteval Gf256Tables make_gf256_tables() noexcept {
 constexpr Gf256Tables kGf = make_gf256_tables();
 
 uint8_t gf_xtime(uint8_t a) noexcept {
-    const uint8_t hi = static_cast<uint8_t>((a & 0x80u) ? 0x1Bu : 0x00u);
+    const uint8_t hi = static_cast<uint8_t>((a & 0x80u) ? 0x1Du : 0x00u);
     return static_cast<uint8_t>((a << 1u) ^ hi);
 }
 

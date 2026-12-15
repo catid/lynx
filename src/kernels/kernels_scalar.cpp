@@ -1779,16 +1779,16 @@ LYNX_NOINLINE void moore64_ag_sub_scalar(
             const uint8_t p14 = static_cast<uint8_t>(e1 ^ e4);
             const uint8_t ms2 = static_cast<uint8_t>(p03 ^ e5);
             const uint8_t t_mid = static_cast<uint8_t>(
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(p14 ^ e5 ^ e7)) ^
-                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(e2 ^ p56)));
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(p14 ^ e5 ^ e7)) ^
+                scalar_gf8_mul_byte(0x44u, static_cast<uint8_t>(e2 ^ p56)));
             out8[0][i] = static_cast<uint8_t>(p03 ^ p12 ^ e4 ^ p56 ^ e7);
-            out8[2][i] = static_cast<uint8_t>(e3 ^ p67 ^ t_mid ^ scalar_gf8_mul_byte(0x5Cu, static_cast<uint8_t>(ms2 ^ e1 ^ p67)));
-            out8[4][i] = static_cast<uint8_t>(p14 ^ e3 ^ p56 ^ t_mid ^ scalar_gf8_mul_byte(0xE0u, static_cast<uint8_t>(p03 ^ p12 ^ e7)));
+            out8[2][i] = static_cast<uint8_t>(e3 ^ p67 ^ t_mid ^ scalar_gf8_mul_byte(0x4Eu, static_cast<uint8_t>(ms2 ^ e1 ^ p67)));
+            out8[4][i] = static_cast<uint8_t>(p14 ^ e3 ^ p56 ^ t_mid ^ scalar_gf8_mul_byte(0x99u, static_cast<uint8_t>(p03 ^ p12 ^ e7)));
             out8[6][i] = static_cast<uint8_t>(
                 p34 ^
-                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(p12 ^ p67)) ^
-                scalar_gf8_mul_byte(0x50u, ms2) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e1 ^ e3 ^ e6)));
+                scalar_gf8_mul_byte(0x0Au, static_cast<uint8_t>(p12 ^ p67)) ^
+                scalar_gf8_mul_byte(0x44u, ms2) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(e1 ^ e3 ^ e6)));
 
             const uint8_t q0235  = static_cast<uint8_t>(o0 ^ o2 ^ o3 ^ o5);
             const uint8_t q_s0   = static_cast<uint8_t>(q0235 ^ o6);
@@ -1796,55 +1796,55 @@ LYNX_NOINLINE void moore64_ag_sub_scalar(
             const uint8_t q26    = static_cast<uint8_t>(o2 ^ o6);
             const uint8_t q47    = static_cast<uint8_t>(o4 ^ o7);
             const uint8_t q_s67  = static_cast<uint8_t>(q17 ^ o2 ^ o5);
-            const uint8_t t_0011 = scalar_gf8_mul_byte(0x0Cu, q_s0);
-            const uint8_t t_0111 = scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o3 ^ q47 ^ o1 ^ o6));
-            const uint8_t t_1001 = scalar_gf8_mul_byte(0x50u, q0235);
-            const uint8_t t_1010 = scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ q26 ^ q47));
+            const uint8_t t_0011 = scalar_gf8_mul_byte(0x0Au, q_s0);
+            const uint8_t t_0111 = scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(o0 ^ o3 ^ q47 ^ o1 ^ o6));
+            const uint8_t t_1001 = scalar_gf8_mul_byte(0x44u, q0235);
+            const uint8_t t_1010 = scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(o0 ^ q26 ^ q47));
             const uint8_t t_1011 = static_cast<uint8_t>(
-                scalar_gf8_mul_byte(0x5Cu, static_cast<uint8_t>(q17 ^ q26)) ^
-                scalar_gf8_mul_byte(0xB0u, q17));
-            out8[1][i] = static_cast<uint8_t>(o0 ^ q47 ^ t_0011 ^ t_0111 ^ t_1001 ^ t_1011 ^ scalar_gf8_mul_byte(0x0Cu, q_s67));
+                scalar_gf8_mul_byte(0x4Eu, static_cast<uint8_t>(q17 ^ q26)) ^
+                scalar_gf8_mul_byte(0xDDu, q17));
+            out8[1][i] = static_cast<uint8_t>(o0 ^ q47 ^ t_0011 ^ t_0111 ^ t_1001 ^ t_1011 ^ scalar_gf8_mul_byte(0x0Au, q_s67));
             out8[3][i] = static_cast<uint8_t>(o2 ^ q47 ^ t_0011 ^ t_0111 ^ t_1010 ^ t_1011);
             out8[5][i] = static_cast<uint8_t>(q_s0 ^ t_0111);
-            out8[7][i] = static_cast<uint8_t>(o1 ^ o3 ^ q47 ^ t_1001 ^ t_1010 ^ t_1011 ^ scalar_gf8_mul_byte(0xE0u, q_s67));
+            out8[7][i] = static_cast<uint8_t>(o1 ^ o3 ^ q47 ^ t_1001 ^ t_1010 ^ t_1011 ^ scalar_gf8_mul_byte(0x99u, q_s67));
         } else {
             const uint8_t ma = static_cast<uint8_t>(e0 ^ e1 ^ e3 ^ e5 ^ e6 ^ e7);
             const uint8_t mb = static_cast<uint8_t>(e0 ^ e1 ^ e2 ^ e3 ^ e7);
             out8[0][i] = static_cast<uint8_t>(e0 ^ e1 ^ e2 ^ e3 ^ e4 ^ e5 ^ e6 ^ e7);
             out8[2][i] = static_cast<uint8_t>(
                 e3 ^ e6 ^ e7 ^
-                scalar_gf8_mul_byte(0x0Cu, ma) ^
-                scalar_gf8_mul_byte(0x50u, mb) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e1 ^ e4 ^ e5 ^ e7)));
+                scalar_gf8_mul_byte(0x0Au, ma) ^
+                scalar_gf8_mul_byte(0x44u, mb) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(e1 ^ e4 ^ e5 ^ e7)));
             out8[4][i] = static_cast<uint8_t>(
                 e1 ^ e3 ^ e4 ^ e5 ^ e6 ^
-                scalar_gf8_mul_byte(0x50u, ma) ^
-                scalar_gf8_mul_byte(0x0Cu, mb) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e0 ^ e2 ^ e3 ^ e4 ^ e5)));
+                scalar_gf8_mul_byte(0x44u, ma) ^
+                scalar_gf8_mul_byte(0x0Au, mb) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(e0 ^ e2 ^ e3 ^ e4 ^ e5)));
             out8[6][i] = static_cast<uint8_t>(
                 e3 ^ e4 ^
-                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(e1 ^ e2 ^ e6 ^ e7)) ^
-                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(e0 ^ e3 ^ e5)) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e1 ^ e3 ^ e6)));
+                scalar_gf8_mul_byte(0x0Au, static_cast<uint8_t>(e1 ^ e2 ^ e6 ^ e7)) ^
+                scalar_gf8_mul_byte(0x44u, static_cast<uint8_t>(e0 ^ e3 ^ e5)) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(e1 ^ e3 ^ e6)));
 
             out8[1][i] = static_cast<uint8_t>(
                 o0 ^ o4 ^ o7 ^
-                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(o0 ^ o1 ^ o2 ^ o3 ^ o7)) ^
-                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(o0 ^ o1 ^ o3 ^ o5 ^ o6 ^ o7)) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o3 ^ o4 ^ o6)));
+                scalar_gf8_mul_byte(0x0Au, static_cast<uint8_t>(o0 ^ o1 ^ o2 ^ o3 ^ o7)) ^
+                scalar_gf8_mul_byte(0x44u, static_cast<uint8_t>(o0 ^ o1 ^ o3 ^ o5 ^ o6 ^ o7)) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(o0 ^ o3 ^ o4 ^ o6)));
             out8[3][i] = static_cast<uint8_t>(
                 o2 ^ o4 ^ o7 ^
-                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(o0 ^ o3 ^ o5)) ^
-                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(o1 ^ o2 ^ o6 ^ o7)) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o2 ^ o3 ^ o7)));
+                scalar_gf8_mul_byte(0x0Au, static_cast<uint8_t>(o0 ^ o3 ^ o5)) ^
+                scalar_gf8_mul_byte(0x44u, static_cast<uint8_t>(o1 ^ o2 ^ o6 ^ o7)) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(o2 ^ o3 ^ o7)));
             out8[5][i] = static_cast<uint8_t>(
                 o0 ^ o2 ^ o3 ^ o5 ^ o6 ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o1 ^ o3 ^ o4 ^ o6 ^ o7)));
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(o0 ^ o1 ^ o3 ^ o4 ^ o6 ^ o7)));
             out8[7][i] = static_cast<uint8_t>(
                 o1 ^ o3 ^ o4 ^ o7 ^
-                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(o1 ^ o5 ^ o6 ^ o7)) ^
-                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(o0 ^ o2 ^ o3 ^ o6)) ^
-                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o4 ^ o5 ^ o6 ^ o7)));
+                scalar_gf8_mul_byte(0x0Au, static_cast<uint8_t>(o1 ^ o5 ^ o6 ^ o7)) ^
+                scalar_gf8_mul_byte(0x44u, static_cast<uint8_t>(o0 ^ o2 ^ o3 ^ o6)) ^
+                scalar_gf8_mul_byte(0xD7u, static_cast<uint8_t>(o0 ^ o4 ^ o5 ^ o6 ^ o7)));
         }
     }
 }

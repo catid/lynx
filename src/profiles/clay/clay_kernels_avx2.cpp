@@ -23,7 +23,7 @@ inline uint8_t avx2_gf8_byte(uint8_t c, uint8_t x) noexcept {
 }
 
 inline uint8_t avx2_xtime_byte(uint8_t x) noexcept {
-    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Bu : 0x00u);
+    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Du : 0x00u);
     return static_cast<uint8_t>((x << 1u) ^ hi);
 }
 
@@ -74,7 +74,7 @@ inline void avx2_scale_one(
     }
     if (c == 0x02u) {
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i poly = _mm256_set1_epi8(0x1B);
+        const __m256i poly = _mm256_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 32u; i += 32u) {
             const __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
@@ -154,7 +154,7 @@ LYNX_NOINLINE void clay_couple_pair_avx2(
     }
     if (c == 0x02u) {
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i poly = _mm256_set1_epi8(0x1B);
+        const __m256i poly = _mm256_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 32u; i += 32u) {
             const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
@@ -215,7 +215,7 @@ LYNX_NOINLINE void clay_couple_one_avx2(
     }
     if (c == 0x02u) {
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i poly = _mm256_set1_epi8(0x1B);
+        const __m256i poly = _mm256_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 32u; i += 32u) {
             const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
@@ -316,7 +316,7 @@ inline void avx2_couple_pair_tile(
     std::size_t i = 0u;
     if (c == 0x02u) {
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i poly = _mm256_set1_epi8(0x1B);
+        const __m256i poly = _mm256_set1_epi8(0x1D);
         for (; tb - i >= 64u; i += 64u) {
             const __m256i va0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
             const __m256i vb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
@@ -769,7 +769,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
     const uint8_t     c        = args->coupling_c;
     const __m256i     mask_0f  = _mm256_set1_epi8(0x0F);
     const __m256i     zero256  = _mm256_setzero_si256();
-    const __m256i     poly256  = _mm256_set1_epi8(0x1B);
+    const __m256i     poly256  = _mm256_set1_epi8(0x1D);
     const __m256i     lo_c     = avx2_load_lo256(c);
     const __m256i     hi_c     = avx2_load_hi256(c);
 
@@ -852,7 +852,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
         if (real_cnt == 4u && len == 16u) {
             const __m128i m128  = _mm256_castsi256_si128(mask_0f);
             const __m128i z128  = _mm_setzero_si128();
-            const __m128i p128  = _mm_set1_epi8(0x1B);
+            const __m128i p128  = _mm_set1_epi8(0x1D);
             const __m128i lc128 = _mm256_castsi256_si128(lo_c);
             const __m128i hc128 = _mm256_castsi256_si128(hi_c);
             __m128i u10, u01, u20, u02, u30, u03, u21, u12, u31, u13, u32, u23;
@@ -1253,7 +1253,7 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_avx2(
     }
     const __m256i mask_0f = _mm256_set1_epi8(0x0F);
     const __m256i zero    = _mm256_setzero_si256();
-    const __m256i poly    = _mm256_set1_epi8(0x1B);
+    const __m256i poly    = _mm256_set1_epi8(0x1D);
 
     for (std::size_t ji = 0u; ji < job_count; ++ji) {
         const ClayCoupleMatvecR4Args& job = jobs[ji];

@@ -24,7 +24,7 @@ inline uint8_t neon_gf8_byte(uint8_t c, uint8_t x) noexcept {
 }
 
 inline uint8_t neon_xtime_byte(uint8_t x) noexcept {
-    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Bu : 0x00u);
+    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Du : 0x00u);
     return static_cast<uint8_t>((x << 1u) ^ hi);
 }
 
@@ -68,7 +68,7 @@ inline void neon_scale_one(
         return;
     }
     if (c == 0x02u) {
-        const uint8x16_t poly = vdupq_n_u8(0x1Bu);
+        const uint8x16_t poly = vdupq_n_u8(0x1Du);
         std::size_t i = 0u;
         for (; bytes - i >= 16u; i += 16u) {
             const uint8x16_t vx = vld1q_u8(src + i);
@@ -143,7 +143,7 @@ LYNX_NOINLINE void clay_couple_pair_neon(
         return;
     }
     if (c == 0x02u) {
-        const uint8x16_t poly = vdupq_n_u8(0x1Bu);
+        const uint8x16_t poly = vdupq_n_u8(0x1Du);
         std::size_t i = 0u;
         for (; bytes - i >= 16u; i += 16u) {
             const uint8x16_t va = vld1q_u8(a + i);
@@ -203,7 +203,7 @@ LYNX_NOINLINE void clay_couple_one_neon(
         return;
     }
     if (c == 0x02u) {
-        const uint8x16_t poly = vdupq_n_u8(0x1Bu);
+        const uint8x16_t poly = vdupq_n_u8(0x1Du);
         std::size_t i = 0u;
         for (; bytes - i >= 16u; i += 16u) {
             const uint8x16_t va = vld1q_u8(a + i);
@@ -446,7 +446,7 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
     const uint8_t     c        = args->coupling_c;
     const uint8x16_t  mask_0f  = vdupq_n_u8(0x0Fu);
     const uint8x16_t  zero     = vdupq_n_u8(0x00u);
-    const uint8x16_t  poly     = vdupq_n_u8(0x1Bu);
+    const uint8x16_t  poly     = vdupq_n_u8(0x1Du);
     const uint8x16_t  lo_c     = neon_load_lo(c);
     const uint8x16_t  hi_c     = neon_load_hi(c);
 
@@ -664,7 +664,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
     const uint32_t    step  = 4u * s;
     const uint8_t     c     = args->coupling_c;
     const uint8x16_t  mask_0f = vdupq_n_u8(0x0Fu);
-    const uint8x16_t  poly    = vdupq_n_u8(0x1Bu);
+    const uint8x16_t  poly    = vdupq_n_u8(0x1Du);
     const uint8x16_t  lo_c    = neon_load_lo(c);
     const uint8x16_t  hi_c    = neon_load_hi(c);
 
@@ -858,7 +858,7 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_neon(
     }
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     const uint8x16_t zero    = vdupq_n_u8(0x00u);
-    const uint8x16_t poly    = vdupq_n_u8(0x1Bu);
+    const uint8x16_t poly    = vdupq_n_u8(0x1Du);
 
     for (std::size_t ji = 0u; ji < job_count; ++ji) {
         const ClayCoupleMatvecR4Args& job = jobs[ji];

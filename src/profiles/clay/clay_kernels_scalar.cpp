@@ -4,7 +4,7 @@
  *
  * clay_kernels_scalar.cpp — Isolated Pure-Scalar Clay Coupled-Pair Kernels.
  * Uses strictly general-purpose registers (64-bit SWAR xtime for c == 0x02 +
- * consteval 64 KiB .rodata GF(2^8) 0x11B full mul table with 64-bit batched
+ * consteval 64 KiB .rodata GF(2^8) 0x11D full mul table with 64-bit batched
  * loads/stores); 0 XMM/MMX/SIMD instructions, 0 .init_array.
  */
 
@@ -38,7 +38,7 @@ consteval ClayScalarMulTable make_clay_scalar_mul_table() noexcept {
                 const uint8_t hi_bit = static_cast<uint8_t>(a & 0x80u);
                 a = static_cast<uint8_t>(a << 1u);
                 if (hi_bit != 0u) {
-                    a = static_cast<uint8_t>(a ^ 0x1Bu);
+                    a = static_cast<uint8_t>(a ^ 0x1Du);
                 }
                 b = static_cast<uint8_t>(b >> 1u);
             }
@@ -50,7 +50,7 @@ consteval ClayScalarMulTable make_clay_scalar_mul_table() noexcept {
                 const uint8_t hi_bit = static_cast<uint8_t>(v & 0x80u);
                 v = static_cast<uint8_t>(v << 1u);
                 if (hi_bit != 0u) {
-                    v = static_cast<uint8_t>(v ^ 0x1Bu);
+                    v = static_cast<uint8_t>(v ^ 0x1Du);
                 }
             }
             hi[n] = v;
@@ -69,14 +69,14 @@ consteval ClayScalarMulTable make_clay_scalar_mul_table() noexcept {
 constexpr ClayScalarMulTable kClayScalarMul = make_clay_scalar_mul_table();
 
 inline uint8_t scalar_xtime_byte(uint8_t x) noexcept {
-    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Bu : 0x00u);
+    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Du : 0x00u);
     return static_cast<uint8_t>((x << 1u) ^ hi);
 }
 
 inline uint64_t scalar_xtime_u64(uint64_t d) noexcept {
     const uint64_t hi = (d & UINT64_C(0x8080808080808080)) >> 7u;
     const uint64_t sh = (d & UINT64_C(0x7F7F7F7F7F7F7F7F)) << 1u;
-    return sh ^ (hi * UINT64_C(0x1B));
+    return sh ^ (hi * UINT64_C(0x1D));
 }
 
 inline uint64_t scalar_load_u64(const uint8_t* p) noexcept {

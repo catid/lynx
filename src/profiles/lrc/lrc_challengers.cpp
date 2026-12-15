@@ -58,7 +58,7 @@ uint16_t* start_u16_array(void* p, std::size_t count) noexcept {
 void build_part1_orbit_unscaled(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
     std::memset(ga, 0, 9u * 4u);
     std::memset(gb, 0, 9u * 4u);
-    uint8_t a = 49u, b = 216u, c = 143u, d = 205u;
+    uint8_t a = 35u, b = 180u, c = 247u, d = 161u;
     for (uint32_t s = 1u; s <= 8u; ++s) {
         ga[s][0] = a;
         ga[s][1] = b;
@@ -137,7 +137,7 @@ void init_as_pack4_plan(LrcPlan* plan, bool read_focused) noexcept {
     uint8_t a_mat[20][4];
     std::memset(a_mat, 0, sizeof(a_mat));
     if (!read_focused) {
-        static const uint8_t kScales13[4] = {176u, 225u, 1u, 1u};
+        static const uint8_t kScales13[4] = {221u, 152u, 1u, 1u};
         for (uint32_t s = 0u; s < 8u; ++s) {
             for (uint32_t r = 0u; r < 4u; ++r) {
                 a_mat[s][r]      = gf8_mul_s(ga[s + 1u][r], kScales13[r]);
@@ -162,10 +162,10 @@ void init_as_pack4_plan(LrcPlan* plan, bool read_focused) noexcept {
 
     if (!read_focused) {
         static const uint16_t kG16[4][4] = {
-            {    1u, 15162u, 14906u, 256u},
-            {    1u, 14848u, 14849u, 256u},
-            {14848u, 15104u,     1u, 256u},
-            {  256u, 14848u, 14849u,   1u}
+            {    1u,  1798u,  1542u, 512u},
+            {    1u,  1536u,  1537u, 512u},
+            { 1536u,  1792u,     1u, 512u},
+            {  512u,  1536u,  1537u,   1u}
         };
         for (uint32_t i = 0u; i < 20u; ++i) {
             const uint32_t cls_i = i / 4u;
@@ -192,12 +192,12 @@ void init_as_pack4_plan(LrcPlan* plan, bool read_focused) noexcept {
         }
     } else {
         /* 5-class Simplex lambda = 512 (= 2*theta) with d = (117, 252, 232, 97) & E_printed */
-        static const uint8_t kD[4] = {117u, 252u, 232u, 97u};
+        static const uint8_t kD[4] = {115u, 130u, 150u, 103u};
         static const uint8_t kE[4][4] = {
-            {181u, 205u, 0u,  0u},
-            {  0u, 205u, 8u,  0u},
-            {  0u,   0u, 8u, 94u},
-            {113u,   0u, 0u, 188u}
+            {217u, 161u, 0u,  0u},
+            {  0u, 161u, 15u,  0u},
+            {  0u,   0u, 15u, 77u},
+            {118u,   0u, 0u, 215u}
         };
         for (uint32_t i = 0u; i < 20u; ++i) {
             const uint32_t cls_i = i / 4u;
@@ -325,7 +325,7 @@ void encode_as_pack4_lw_fast(
     /* Exact Profile 308 GF(2^8) diagonal generator matrix [4][16] (100% bit-identical to 13G/80X). */
     uint8_t ga[9][4], gb[9][4];
     build_part1_orbit_unscaled(ga, gb);
-    static constexpr uint8_t kScales13[4] = {176u, 225u, 1u, 1u};
+    static constexpr uint8_t kScales13[4] = {221u, 152u, 1u, 1u};
     uint8_t p308_mat[4 * 16];
     for (uint32_t row = 0u; row < 4u; ++row) {
         for (uint32_t s = 0u; s < 8u; ++s) {
@@ -336,16 +336,16 @@ void encode_as_pack4_lw_fast(
 
     /* Exact G16 off-diagonal class correction weights split into lo + u * hi (pure GF(2^8) + 1 muladd(0x0100)!). */
     static constexpr uint8_t kLwLo4[4][4] = {
-        {0x01u, 0x3Au, 0x3Au, 0x00u},
+        {0x01u, 0x06u, 0x06u, 0x00u},
         {0x01u, 0x00u, 0x01u, 0x00u},
         {0x00u, 0x00u, 0x01u, 0x00u},
         {0x00u, 0x00u, 0x01u, 0x01u}
     };
     static constexpr uint8_t kLwHi4[4][4] = {
-        {0x00u, 0x3Bu, 0x3Au, 0x01u},
-        {0x00u, 0x3Au, 0x3Au, 0x01u},
-        {0x3Au, 0x3Bu, 0x00u, 0x01u},
-        {0x01u, 0x3Au, 0x3Au, 0x00u}
+        {0x00u, 0x07u, 0x06u, 0x02u},
+        {0x00u, 0x06u, 0x06u, 0x02u},
+        {0x06u, 0x07u, 0x00u, 0x02u},
+        {0x02u, 0x06u, 0x06u, 0x00u}
     };
 
     std::size_t phys_off[4];
@@ -459,12 +459,12 @@ void encode_as_pack4_rf_matvec(
     build_part1_orbit_unscaled(ga, gb);
     uint8_t amat_row[4 * 16];
     uint8_t da[16];
-    static constexpr uint8_t kD[4] = {117u, 252u, 232u, 97u};
+    static constexpr uint8_t kD[4] = {115u, 130u, 150u, 103u};
     static constexpr uint8_t kE[4][4] = {
-        {181u, 205u, 0u,  0u},
-        {  0u, 205u, 8u,  0u},
-        {  0u,   0u, 8u, 94u},
-        {113u,   0u, 0u, 188u}
+        {217u, 161u, 0u,  0u},
+        {  0u, 161u, 15u,  0u},
+        {  0u,   0u, 15u, 77u},
+        {118u,   0u, 0u, 215u}
     };
     for (uint32_t s = 0u; s < 8u; ++s) {
         uint8_t da0 = 0u, da1 = 0u;
@@ -892,22 +892,22 @@ LynxResult plan_repair_as4(
 
 /* Compile-time AS_PACK4_LW / AS_PACK4_RF GF(2^8) coefficient tables (0 .init_array, 0 runtime setup!). */
 static const uint8_t kAs4LwP308Mat[4][16] = {
-    {0xB4u, 0x84u, 0xE7u, 0xD6u, 0x54u, 0x88u, 0x5Bu, 0x86u, 0x12u, 0x70u, 0x22u, 0x4Du, 0x13u, 0xC1u, 0xCFu, 0x10u},
-    {0x59u, 0xA3u, 0xC4u, 0x32u, 0xB9u, 0xA2u, 0x95u, 0x82u, 0x4Cu, 0xD1u, 0xCBu, 0xB6u, 0x11u, 0x3Du, 0xC6u, 0x0Au},
-    {0x8Fu, 0xCFu, 0x64u, 0xD7u, 0x3Fu, 0x22u, 0x68u, 0x87u, 0xCDu, 0x60u, 0xC7u, 0x24u, 0x7Cu, 0x8Cu, 0xCAu, 0x75u},
-    {0xCDu, 0x60u, 0xC7u, 0x24u, 0x7Cu, 0x8Cu, 0xCAu, 0x75u, 0x8Fu, 0xCFu, 0x64u, 0xD7u, 0x3Fu, 0x22u, 0x68u, 0x87u}
+    {0xD8u, 0xFAu, 0x9Eu, 0xBDu, 0x41u, 0xF0u, 0x49u, 0xF9u, 0x12u, 0x77u, 0x30u, 0x5Eu, 0x13u, 0xABu, 0xA2u, 0x11u},
+    {0x4Au, 0xCEu, 0xAFu, 0x21u, 0xD3u, 0xCFu, 0xEAu, 0xFCu, 0x5Fu, 0xBAu, 0xA7u, 0xDBu, 0x10u, 0x29u, 0xACu, 0x0Cu},
+    {0xF7u, 0xA2u, 0x63u, 0xBCu, 0x2Au, 0x30u, 0x69u, 0xF8u, 0xA1u, 0x66u, 0xADu, 0x36u, 0x7Du, 0xF5u, 0xA6u, 0x73u},
+    {0xA1u, 0x66u, 0xADu, 0x36u, 0x7Du, 0xF5u, 0xA6u, 0x73u, 0xF7u, 0xA2u, 0x63u, 0xBCu, 0x2Au, 0x30u, 0x69u, 0xF8u}
 };
 
 static const uint8_t kAs4RfAmatRow[4][16] = {
-    {0x31u, 0x6Au, 0xC8u, 0x9Fu, 0xDDu, 0x3Au, 0x99u, 0x72u, 0xD8u, 0x76u, 0x83u, 0x71u, 0xD4u, 0x7Bu, 0x33u, 0xC0u},
-    {0xD8u, 0x76u, 0x83u, 0x71u, 0xD4u, 0x7Bu, 0x33u, 0xC0u, 0x31u, 0x6Au, 0xC8u, 0x9Fu, 0xDDu, 0x3Au, 0x99u, 0x72u},
-    {0x8Fu, 0xCFu, 0x64u, 0xD7u, 0x3Fu, 0x22u, 0x68u, 0x87u, 0xCDu, 0x60u, 0xC7u, 0x24u, 0x7Cu, 0x8Cu, 0xCAu, 0x75u},
-    {0xCDu, 0x60u, 0xC7u, 0x24u, 0x7Cu, 0x8Cu, 0xCAu, 0x75u, 0x8Fu, 0xCFu, 0x64u, 0xD7u, 0x3Fu, 0x22u, 0x68u, 0x87u}
+    {0x23u, 0x6Au, 0xA5u, 0xE6u, 0xB0u, 0x2Eu, 0xE0u, 0x74u, 0xB4u, 0x71u, 0xFDu, 0x76u, 0xBEu, 0x7Au, 0x20u, 0xAAu},
+    {0xB4u, 0x71u, 0xFDu, 0x76u, 0xBEu, 0x7Au, 0x20u, 0xAAu, 0x23u, 0x6Au, 0xA5u, 0xE6u, 0xB0u, 0x2Eu, 0xE0u, 0x74u},
+    {0xF7u, 0xA2u, 0x63u, 0xBCu, 0x2Au, 0x30u, 0x69u, 0xF8u, 0xA1u, 0x66u, 0xADu, 0x36u, 0x7Du, 0xF5u, 0xA6u, 0x73u},
+    {0xA1u, 0x66u, 0xADu, 0x36u, 0x7Du, 0xF5u, 0xA6u, 0x73u, 0xF7u, 0xA2u, 0x63u, 0xBCu, 0x2Au, 0x30u, 0x69u, 0xF8u}
 };
 
 static const uint8_t kAs4RfDa[16] = {
-    0x0Eu, 0xB3u, 0x40u, 0x9Bu, 0x19u, 0x65u, 0x22u, 0xB1u,
-    0x4Cu, 0x9Du, 0xB9u, 0x6Cu, 0x0Fu, 0x0Eu, 0x06u, 0x8Au
+    0x09u, 0xDFu, 0x55u, 0xE3u, 0x1Fu, 0x62u, 0x30u, 0xDCu,
+    0x5Fu, 0xE5u, 0xD3u, 0x6Cu, 0x08u, 0x09u, 0x06u, 0xF3u
 };
 
 /*
@@ -928,16 +928,16 @@ void as4_encode_strip_partial(
     std::size_t        s_stride) noexcept {
     if (plan->variant == LRC_VAR_ARENA_AS_PACK4_LW) {
         static const uint8_t kLwLo4[4][4] = {
-            {0x01u, 0x3Au, 0x3Au, 0x00u},
+            {0x01u, 0x06u, 0x06u, 0x00u},
             {0x01u, 0x00u, 0x01u, 0x00u},
             {0x00u, 0x00u, 0x01u, 0x00u},
             {0x00u, 0x00u, 0x01u, 0x01u}
         };
         static const uint8_t kLwHi4[4][4] = {
-            {0x00u, 0x3Bu, 0x3Au, 0x01u},
-            {0x00u, 0x3Au, 0x3Au, 0x01u},
-            {0x3Au, 0x3Bu, 0x00u, 0x01u},
-            {0x01u, 0x3Au, 0x3Au, 0x00u}
+            {0x00u, 0x07u, 0x06u, 0x02u},
+            {0x00u, 0x06u, 0x06u, 0x02u},
+            {0x06u, 0x07u, 0x00u, 0x02u},
+            {0x02u, 0x06u, 0x06u, 0x00u}
         };
         uint32_t act_d[16];
         uint32_t n_ad = 0u;
@@ -1031,10 +1031,10 @@ void as4_encode_strip_partial(
 
     /* AS_PACK4_RF factored partial encoder */
     static const uint8_t kE[4][4] = {
-        {181u, 205u, 0u,  0u},
-        {  0u, 205u, 8u,  0u},
-        {  0u,   0u, 8u, 94u},
-        {113u,   0u, 0u, 188u}
+        {217u, 161u, 0u,  0u},
+        {  0u, 161u, 15u,  0u},
+        {  0u,   0u, 15u, 77u},
+        {118u,   0u, 0u, 215u}
     };
     const uint8_t* z_ptr[16][4];
     uint32_t act_d[16];
@@ -2114,14 +2114,14 @@ void mul_row_s5_es(const uint16_t s5[25], const EcPt16& pt, uint16_t out5[5]) no
 }
 
 void build_es01_chart(uint16_t out_chart[4][9][4]) noexcept {
-    static const EcPt16 kP = {13u, 225u, false};
-    static const EcPt16 kT = {45696u, 57606u, false};
+    static const EcPt16 kP = {11u, 152u, false};
+    static const EcPt16 kT = {56872u, 38965u, false};
     static const uint32_t kIdxs[9] = {0u, 1u, 47u, 16u, 38u, 2u, 43u, 32u, 25u};
     static const EcPt16 kUPts[4] = {
-        { 13u, 224u, false},
-        { 81u,  93u, false},
-        {177u, 225u, false},
-        {236u,  92u, false}
+        { 11u, 153u, false},
+        { 69u,  79u, false},
+        {220u, 152u, false},
+        {147u,  78u, false}
     };
 
     EcPt16 g_pts[4][9];
@@ -2503,10 +2503,10 @@ void init_transpose_plan(LrcPlan* plan, bool is_all_sym, uint32_t h) noexcept {
                 {  0u,   1u,  0u,   0u},
                 {  0u,   0u,  1u,   0u},
                 {  0u,   0u,  0u,   1u},
-                {  1u,   1u,  1u, 225u},
-                {  1u, 225u, 92u,   1u},
-                {225u,   1u, 80u,   1u},
-                { 92u,  80u,  1u,   1u}
+                {  1u,   1u,  1u, 152u},
+                {  1u, 152u, 78u,   1u},
+                {152u,   1u, 68u,   1u},
+                { 78u,  68u,  1u,   1u}
             };
             for (uint32_t s = 0u; s < 8u; ++s) {
                 for (uint32_t j = 0u; j < 4u; ++j) {
@@ -2521,11 +2521,11 @@ void init_transpose_plan(LrcPlan* plan, bool is_all_sym, uint32_t h) noexcept {
     } else {
         if (h == 4u) {
             static const uint32_t kA32Extra[5][4] = {
-                {  1u,   1u, 237u, 188u},
-                { 80u,   1u, 188u,   1u},
-                {  1u, 188u,   1u,  80u},
-                {188u, 237u,   1u,   1u},
-                { 92u, 236u,  12u,   1u}
+                {  1u,   1u, 146u, 215u},
+                { 68u,   1u, 215u,   1u},
+                {  1u, 215u,   1u,  68u},
+                {215u, 146u,   1u,   1u},
+                { 78u, 147u,  10u,   1u}
             };
             for (uint32_t s = 0u; s < 4u; ++s) {
                 s_rows[s][s] = 1u;
@@ -2550,7 +2550,7 @@ void init_transpose_plan(LrcPlan* plan, bool is_all_sym, uint32_t h) noexcept {
     std::memset(plan->tr_raw_b, 0, sizeof(plan->tr_raw_b));
 
     for (uint32_t g = 0u; g < l; ++g) {
-        const uint32_t a_cls = gf8_pow_s(225u, is_all_sym ? g : (1u + g));
+        const uint32_t a_cls = gf8_pow_s(152u, is_all_sym ? g : (1u + g));
         for (uint32_t s = 0u; s < num_s; ++s) {
             uint32_t beta = 0u;
             for (uint32_t j = 0u; j < h; ++j) {
@@ -6418,20 +6418,20 @@ LynxResult solve_frob16_core(
 /* ========================================================================== */
 
 void build_frob16_chart(Frob16SeedKind seed_kind, uint16_t out_chart[4][9][4]) noexcept {
-    static const uint16_t kU0[4] = {13u, 81u, 177u, 236u};
+    static const uint16_t kU0[4] = {11u, 69u, 220u, 147u};
     if (seed_kind == FROB16_SEED_KUMMER_VK) {
         static const uint32_t kJ[9] = {0u, 210u, 19u, 47u, 238u, 144u, 248u, 113u, 9u};
-        const uint16_t zeta = gf16_pow_s(300u, 255u);
+        const uint16_t zeta = gf16_pow_s(489u, 255u);
         uint16_t v0[9];
         for (uint32_t s = 0u; s < 9u; ++s) {
-            v0[s] = gf16_mul_s(12u, gf16_pow_s(zeta, kJ[s]));
+            v0[s] = gf16_mul_s(10u, gf16_pow_s(zeta, kJ[s]));
         }
         make_cauchy_frob16(v0, kU0, out_chart);
         return;
     }
     if (seed_kind == FROB16_SEED_RATIONAL_V0) {
         static const uint16_t kV0[9] = {
-            12u, 30881u, 10718u, 30937u, 10743u, 57468u, 57380u, 57500u, 57540u
+            10u, 30883u, 15701u, 30939u, 15720u, 39326u, 39381u, 39175u, 39244u
         };
         make_cauchy_frob16(kV0, kU0, out_chart);
         return;

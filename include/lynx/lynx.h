@@ -220,7 +220,7 @@ enum {
  *
  * 13 Active TIER-A v1.0 Persistent Profiles:
  *   100 = LYNX_PROFILE_CLAY_STANDARD          (alias LYNX_CLAY_MSR)
- *   101 = LYNX_CLAY_SHARED16                  (Vandermonde i^r, c=0x29, d=g%2)
+ *   101 = LYNX_CLAY_SHARED16                  (Vandermonde i^r, c=0x07, d=g%2)
  *   201 = LYNX_PROFILE_CYCLIC_DFT_G3          (alias LYNX_DFT_G3, alpha=225)
  *   202 = LYNX_PROFILE_CYCLIC_DFT_G4          (alias LYNX_DFT_G4, alpha=3375)
  *   211 = LYNX_PROFILE_CYCLIC_F2_255          (alias LYNX_F2_255, alpha=128)

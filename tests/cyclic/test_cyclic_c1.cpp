@@ -404,11 +404,11 @@ void test_golden_shas_all_isas(const std::vector<LynxCpuIsa>& isas) {
     };
 
     check_golden(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR, 64u, 16u, 16u, true, 0u,
-                 "e73836351f0e6f23adcc07694e633e956afcbf946f8b801c1bf8ad2b15dcbb40");
+                 "07f0afada2d4dede8f279a035d40cf4eccb81cd9853a91ab200c02d1958e2eea");
     check_golden(LYNX_PROFILE_CYCLIC_DFT_G3, LYNX_LAYOUT_LINEAR, 64u, 16u, 2u, false, 0x2016416ULL,
-                 "7d8d90bf22807e7593791005350e7027235093486cf91ad868a6321861797e6e");
+                 "476c6517b2ad47514bc87ed7966b61a84140ddc2f4d4d168053eee02c88a53ba");
     check_golden(LYNX_PROFILE_CYCLIC_DFT_G4, LYNX_LAYOUT_LINEAR, 64u, 16u, 1u, false, 0x2026416ULL,
-                 "527b046731b1883ae6bc6038dc4cd53790a5ae863df212913be0cf4f6adf27dd");
+                 "5524fb52e15907c17cb88b4a213616113386e1f1df3f86ff9199919556dfed4e");
     check_golden(LYNX_PROFILE_CYCLIC_F2_255, LYNX_LAYOUT_LINEAR, 64u, 16u, 2u, false,
                  static_cast<uint64_t>(LYNX_PROFILE_CYCLIC_F2_255) * 0x10001ULL + 0x6416ULL,
                  "87f2696f0ccf08c0eaf7994e434cae3072936d0677be52e27bf7c3d50a94ca77");

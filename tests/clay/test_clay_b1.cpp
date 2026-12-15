@@ -57,7 +57,7 @@ void require_impl(bool cond, const char* expr, int line) {
 #define CHECK(expr)   check_impl(static_cast<bool>(expr), #expr, __LINE__)
 #define REQUIRE(expr) require_impl(static_cast<bool>(expr), #expr, __LINE__)
 
-/* Independent bit-by-bit GF(2^8) (poly 0x11B) oracle with zero shared tables. */
+/* Independent bit-by-bit GF(2^8) (poly 0x11D) oracle with zero shared tables. */
 uint8_t oracle_gf256_mul(uint8_t a, uint8_t b) {
     uint8_t res = 0u;
     for (int bit = 0; bit < 8; ++bit) {
@@ -67,7 +67,7 @@ uint8_t oracle_gf256_mul(uint8_t a, uint8_t b) {
         const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
         a = static_cast<uint8_t>(a << 1u);
         if (hi != 0u) {
-            a = static_cast<uint8_t>(a ^ 0x1Bu);
+            a = static_cast<uint8_t>(a ^ 0x1Du);
         }
         b = static_cast<uint8_t>(b >> 1u);
     }
@@ -176,7 +176,7 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
     const ClayKernelTable* ref = clay_kernel_table_for_isa(LYNX_ISA_SCALAR);
     REQUIRE(ref != nullptr);
 
-    const uint8_t coeffs[] = { 0x00u, 0x01u, 0x02u, 0x29u, 0x53u, 0x8Du, 0xFFu };
+    const uint8_t coeffs[] = { 0x00u, 0x01u, 0x02u, 0x07u, 0x53u, 0x8Du, 0xFFu };
     const std::size_t lengths[] = {
         0u, 1u, 2u, 3u, 7u, 8u, 9u, 15u, 16u, 17u,
         31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 255u, 1023u, 4163u
@@ -192,7 +192,7 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
     std::vector<uint8_t> got_oa(4300u), got_ob(4300u), got_one(4300u), got_lc(4300u);
     std::vector<uint8_t> inv_a(4300u), inv_b(4300u);
 
-    /* Verify LYNX_ISA_SCALAR independently against bit-by-bit 0x11B polynomial oracle. */
+    /* Verify LYNX_ISA_SCALAR independently against bit-by-bit 0x11D polynomial oracle. */
     {
         std::vector<uint8_t> exp_oa(4300u), exp_ob(4300u), exp_lc(4300u);
         for (uint8_t c : coeffs) {
@@ -214,7 +214,7 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
             }
         }
         const uint8_t oracle_pairs[][2] = {
-            {0x00u, 0x00u}, {0x00u, 0x29u}, {0x8Du, 0x00u}, {0x01u, 0x01u}, {0x8Du, 0x8Cu}, {0xF6u, 0xA1u}
+            {0x00u, 0x00u}, {0x00u, 0x07u}, {0x8Du, 0x00u}, {0x01u, 0x01u}, {0x8Du, 0x8Cu}, {0xF6u, 0xA1u}
         };
         for (const auto& cp : oracle_pairs) {
             for (std::size_t len : lengths) {
@@ -301,9 +301,9 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
 
         /* lincomb2 differential + sparse-zero nullptr safety + aliasing. */
         const uint8_t c_pairs[][2] = {
-            {0x00u, 0x00u}, {0x00u, 0x01u}, {0x00u, 0x02u}, {0x00u, 0x29u},
+            {0x00u, 0x00u}, {0x00u, 0x01u}, {0x00u, 0x02u}, {0x00u, 0x07u},
             {0x01u, 0x00u}, {0x02u, 0x00u}, {0x8Du, 0x00u}, {0x01u, 0x01u},
-            {0x8Du, 0x8Cu}, {0xF6u, 0xA1u}, {0x02u, 0x29u}, {0xFFu, 0x7Eu}
+            {0x8Du, 0x8Cu}, {0xF6u, 0xA1u}, {0x02u, 0x07u}, {0xFFu, 0x7Eu}
         };
         for (const auto& cp : c_pairs) {
             for (std::size_t len : lengths) {
@@ -435,14 +435,14 @@ void suite_2_encode_and_kats(const std::vector<LynxCpuIsa>& live_isas) {
         const char* expected_sha64;
     };
     const KatSpec kats[] = {
-        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 10u, "3d5980cea4498012cc9d0b017fc9ca27d99c9dfe1963c8cf7fde08249ab3b974" },
-        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 12u, "d90ceca059f13d1c77fa1df689873010ea91355ceecb540983cb13dfbbaeebea" },
-        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 16u, "0462833236004f6241800b63e2416edf6ff5eab69b4d04ed3c4864fd43cb555d" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "b444601419782e2d40b9c7e5dc061ee6bd357b22ad3bb559951e83a0ba0dd628" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "3099a2b7d3592ba36eab9851ebba80312499336ea44d96d93e127b215b0266f9" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "b14af0628badaff47e38e8e39793413b425901bc5c8bc104fe70b3b5fa4f452d" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, "15f87f964304b86b1fceff2d8f97edcc04d1d1f5a2a546b60204cbd371943649" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  20u, "d1d7c9c363013eacd188032357e9455b98b2ae5e05c5b3fec4d2dfe3fc873ddc" },
+        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 10u, "22106bae4c5b2efee307ce32ff6192a25deca03bc7df0ad30b1adb180d6668a3" },
+        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 12u, "b1359171d9187b0b6d6f86aecadb9c2100302043fb102895f84aa0fe64dcbcc1" },
+        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 16u, "d7ed2da67923f906f5aa28499c228657f6dd4aa38921d9340051827a7544e2de" },
+        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952fa14ae77cb163fb0cff8a035a2782f2c5" },
+        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037ad93d3289b113e50acb1cad0e7f50f1c0" },
+        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d293514fe4620cc42dcf87736d73b59ed1fd8f" },
+        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, "8a6880f89a3bf5591036bb1ad4907c73cc1f108276bcc7ed270026e18df190a3" },
+        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  20u, "807a94c7b87559ce1e6fc221ee9aaf113072833a563325bb1b362964b37664c1" },
     };
 
     for (const KatSpec& kat : kats) {
@@ -2087,7 +2087,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
 
             for (uint32_t rc = 1u; rc <= 4u; ++rc) {
                 for (uint32_t cfg_i = 0u; cfg_i < 2u; ++cfg_i) {
-                    const uint8_t c_val = (cfg_i == 0u) ? 0x02u : 0x29u;
+                    const uint8_t c_val = (cfg_i == 0u) ? 0x02u : 0x07u;
                     const uint8_t c1    = static_cast<uint8_t>(1u ^ c_val);
                     const bool    use_subpkt = (cfg_i == 1u);
                     const bool    use_pmap   = (cfg_i == 1u);
@@ -2159,7 +2159,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
 
             for (uint32_t mode_i = 0u; mode_i < 3u; ++mode_i) {
                 const uint8_t nt_flag = (mode_i == 0u) ? 0u : 1u;
-                const uint8_t c_val   = (mode_i == 0u) ? 0x02u : 0x29u;
+                const uint8_t c_val   = (mode_i == 0u) ? 0x02u : 0x07u;
                 const std::size_t misalign = (mode_i == 1u) ? 0u : 1u;
 
                 auto run_unc = [&](const ClayKernelTable* kt, std::vector<std::vector<uint8_t>>& outs, std::size_t& base_off) {
@@ -2250,7 +2250,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                             job.pair_w        = p_w;
                             job.n_pair        = (mode == 3u) ? 0u : n_p;
                             job.n_rows        = nr;
-                            job.coupling_c    = (nt == 0u) ? 0x02u : 0x29u;
+                            job.coupling_c    = (nt == 0u) ? 0x02u : 0x07u;
                             job.uncouple_mode = mode;
                             job.uf_slot       = static_cast<uint8_t>(len & 3u);
                             job.inv_c         = (nt == 0u) ? 0x8Du : 0x0Au;
@@ -2572,7 +2572,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                     jobs[0].single_w      = sw;
                     jobs[0].n_single      = 4u;
                     jobs[0].n_rows        = 4u;
-                    jobs[0].coupling_c    = 0x29u;
+                    jobs[0].coupling_c    = 0x07u;
                     jobs[0].uncouple_mode = nt_mode;
                     jobs[0].uf_slot       = 1u;
                     jobs[0].inv_c         = 0x0Au;
@@ -3377,7 +3377,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
     }
 
     /* [C2-5] Direct clay_encode_group_q4 differential suite: P0-1 mixed data_ptrs/subpkt_ptrs
-     * (len=64 & 128), dead-row masks (row_mask != 0x0F, accum=0/1), c in {0x02, 0x29}, real_cnt in {1..4}. */
+     * (len=64 & 128), dead-row masks (row_mask != 0x0F, accum=0/1), c in {0x02, 0x07}, real_cnt in {1..4}. */
     {
         const ClayKernelTable* skt = clay_kernel_table_for_isa(LYNX_ISA_SCALAR);
         REQUIRE(skt != nullptr);
@@ -3386,7 +3386,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
         for (uint32_t z = 0u; z < alpha; ++z) l2p_id[z] = static_cast<uint16_t>(z);
 
         const std::size_t q4_lens[] = { 17u, 64u, 128u };
-        const uint8_t q4_cs[]       = { 0x02u, 0x29u };
+        const uint8_t q4_cs[]       = { 0x02u, 0x07u };
         const uint32_t row_masks[]  = { 0x0Fu, 0x01u, 0x0Au, 0x04u, 0x0Du };
 
         for (std::size_t len : q4_lens) {

@@ -20,7 +20,7 @@
 namespace lynx_clay {
 
 /*
- * Involutory Clay coupled-pair transform T_c over GF(2^8) (AES poly 0x11B):
+ * Involutory Clay coupled-pair transform T_c over GF(2^8) (RS poly 0x11D):
  *   d     = a ^ b
  *   u     = c * d
  *   out_a = a ^ u
@@ -42,7 +42,7 @@ using clay_couple_pair_fn = void (*)(
     std::size_t    bytes) noexcept;
 
 /*
- * Single-sided Clay coupling primitive over GF(2^8) (AES poly 0x11B):
+ * Single-sided Clay coupling primitive over GF(2^8) (RS poly 0x11D):
  *   out = a ^ c * (a ^ b) = (1 ^ c) * a ^ c * b
  *
  * Aliasing contract:

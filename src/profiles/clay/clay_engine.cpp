@@ -27,7 +27,7 @@ constexpr std::size_t kVerifyStripBytes = 4096u;
 constexpr std::size_t kShared16DecStrip = 2048u;
 
 /* ========================================================================== */
-/* Compile-Time Exact AES GF(2^8) (0x11B, generator 0x03) Tables (.rodata)    */
+/* Compile-Time Exact RS GF(2^8) (0x11D, generator 0x02) Tables (.rodata)     */
 /* ========================================================================== */
 
 struct EngineGf256Tables {
@@ -45,7 +45,7 @@ consteval uint8_t eng_gf_mul_ct(uint8_t a, uint8_t b) noexcept {
         const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
         a = static_cast<uint8_t>(a << 1u);
         if (hi != 0u) {
-            a = static_cast<uint8_t>(a ^ 0x1Bu);
+            a = static_cast<uint8_t>(a ^ 0x1Du);
         }
         b = static_cast<uint8_t>(b >> 1u);
     }
@@ -59,7 +59,7 @@ consteval EngineGf256Tables make_eng_gf256_tables() noexcept {
         t.exp[i]        = cur;
         t.exp[i + 255u] = cur;
         t.log[cur]      = static_cast<uint8_t>(i);
-        cur = eng_gf_mul_ct(cur, 0x03u);
+        cur = eng_gf_mul_ct(cur, 0x02u);
     }
     t.exp[510] = t.exp[0];
     t.exp[511] = t.exp[1];

@@ -1,6 +1,6 @@
 /*
  * kernels_dispatch.cpp — Strictly Baseline Runtime ISA Kernel Dispatcher &
- * Compile-Time Constant GF(2^8) (0x11B) Split-Nibble Tables (.rodata, 0 .init_array).
+ * Compile-Time Constant GF(2^8) (0x11D) Split-Nibble & GFNI Tables (.rodata, 0 .init_array).
  */
 
 #define LYNX_ENFORCE_BASELINE_TU 1
@@ -21,18 +21,37 @@ consteval uint8_t dispatch_gf8_mul_const(uint8_t a, uint8_t b) noexcept {
         const bool hi = (aa & 0x80u) != 0u;
         aa = static_cast<uint8_t>(aa << 1u);
         if (hi) {
-            aa = static_cast<uint8_t>(aa ^ 0x1Bu); /* AES poly 0x11B */
+            aa = static_cast<uint8_t>(aa ^ 0x1Du); /* Primitive RS poly 0x11D */
         }
         bb = static_cast<uint8_t>(bb >> 1u);
     }
     return res;
 }
 
+consteval uint64_t dispatch_make_mul_mat_11d(uint8_t c) noexcept {
+    uint8_t cols[8] = {};
+    for (unsigned b = 0u; b < 8u; ++b) {
+        cols[b] = dispatch_gf8_mul_const(c, static_cast<uint8_t>(1u << b));
+    }
+    uint64_t mat = 0u;
+    for (unsigned out_bit = 0u; out_bit < 8u; ++out_bit) {
+        uint64_t row = 0u;
+        for (unsigned in_bit = 0u; in_bit < 8u; ++in_bit) {
+            if (((cols[in_bit] >> out_bit) & 1u) != 0u) {
+                row |= (UINT64_C(1) << in_bit);
+            }
+        }
+        mat |= row << (8u * (7u - out_bit));
+    }
+    return mat;
+}
+
 consteval Gf8NibbleTables dispatch_build_gf8_tables() noexcept {
     Gf8NibbleTables tbl{};
     for (unsigned c = 0u; c < 256u; ++c) {
         const uint8_t cb = static_cast<uint8_t>(c);
-        tbl.x20[c] = dispatch_gf8_mul_const(0x20u, cb);
+        tbl.x20[c]         = dispatch_gf8_mul_const(0x20u, cb);
+        tbl.mul_mat_11d[c] = dispatch_make_mul_mat_11d(cb);
         for (unsigned n = 0u; n < 16u; ++n) {
             tbl.lo[c][n] = dispatch_gf8_mul_const(cb, static_cast<uint8_t>(n));
             tbl.hi[c][n] = dispatch_gf8_mul_const(cb, static_cast<uint8_t>(n << 4u));
@@ -280,6 +299,8 @@ constexpr KernelTable kKernelTableNeon = {
 } // namespace
 
 constinit const Gf8NibbleTables kGf8Tables = dispatch_build_gf8_tables();
+static_assert(dispatch_make_mul_mat_11d(0x01u) == 0x0102040810204080ULL, "GFNI 0x11D identity matrix");
+static_assert(dispatch_make_mul_mat_11d(0x02u) == 0x8001828488102040ULL, "GFNI 0x11D x*2 matrix");
 
 const KernelTable* kernel_table_for_isa(LynxCpuIsa isa) noexcept {
     if (isa == LYNX_ISA_AUTO) {

@@ -1,6 +1,6 @@
 /*
  * test_a1_kernels.cpp — Exhaustive Bit-Exact 7-ISA Differential Tests for
- * GF(2^8) (0x11B) and GF(2^16) (GF(2^8)[u]/(u^2+u+0x20)) Linear-Algebra Kernels.
+ * GF(2^8) (0x11D) and GF(2^16) (GF(2^8)[u]/(u^2+u+0x20)) Linear-Algebra Kernels.
  */
 
 #include "core/lynx_internal.hpp"
@@ -39,7 +39,7 @@ uint8_t ref_gf8_mul(uint8_t a, uint8_t b) noexcept {
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
         if (hi) {
-            a = static_cast<uint8_t>(a ^ 0x1Bu);
+            a = static_cast<uint8_t>(a ^ 0x1Du);
         }
         b = static_cast<uint8_t>(b >> 1u);
     }
@@ -136,6 +136,61 @@ bool test_tables() {
                 std::fprintf(stderr, "FAIL: kGf8Tables mul(%u,%u) got %u want %u\n", c, x, got, want);
                 return false;
             }
+            /* Verify VGF2P8AFFINEQB 64-bit matrix mul_mat_11d[c] on all 65,536 pairs! */
+            const uint64_t mat = lynx_internal::kGf8Tables.mul_mat_11d[c];
+            uint8_t aff_got = 0u;
+            for (unsigned k = 0u; k < 8u; ++k) {
+                const uint8_t row = static_cast<uint8_t>((mat >> (8u * k)) & 0xFFu);
+                uint8_t v = static_cast<uint8_t>(row & xb);
+                v ^= static_cast<uint8_t>(v >> 4u);
+                v ^= static_cast<uint8_t>(v >> 2u);
+                v ^= static_cast<uint8_t>(v >> 1u);
+                aff_got |= static_cast<uint8_t>((v & 1u) << (7u - k));
+            }
+            if (aff_got != want) {
+                std::fprintf(stderr, "FAIL: mul_mat_11d[%u](%u) got %u want %u\n", c, x, aff_got, want);
+                return false;
+            }
+        }
+    }
+    /* Exhaustive 65,536-pair + 256-inverse verification of self-inverse kPascalIso11B11D! */
+    auto eval_aff8 = [](uint8_t x, uint64_t mat) noexcept -> uint8_t {
+        uint8_t out = 0u;
+        for (unsigned k = 0u; k < 8u; ++k) {
+            uint8_t v = static_cast<uint8_t>(((mat >> (8u * k)) & 0xFFu) & x);
+            v ^= static_cast<uint8_t>(v >> 4u);
+            v ^= static_cast<uint8_t>(v >> 2u);
+            v ^= static_cast<uint8_t>(v >> 1u);
+            out |= static_cast<uint8_t>((v & 1u) << (7u - k));
+        }
+        return out;
+    };
+    auto mul_11b = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+        uint8_t r = 0u;
+        for (unsigned i = 0u; i < 8u; ++i) {
+            if ((b & 1u) != 0u) r = static_cast<uint8_t>(r ^ a);
+            const bool hi = (a & 0x80u) != 0u;
+            a = static_cast<uint8_t>(a << 1u);
+            if (hi) a = static_cast<uint8_t>(a ^ 0x1Bu);
+            b = static_cast<uint8_t>(b >> 1u);
+        }
+        return r;
+    };
+    for (unsigned a = 0u; a < 256u; ++a) {
+        const uint8_t ab = static_cast<uint8_t>(a);
+        const uint8_t ta = eval_aff8(ab, lynx_internal::kPascalIso11B11D);
+        if (eval_aff8(ta, lynx_internal::kPascalIso11B11D) != ab) {
+            std::fprintf(stderr, "FAIL: kPascalIso11B11D not self-inverse at %u\n", a);
+            return false;
+        }
+        for (unsigned b = 0u; b < 256u; ++b) {
+            const uint8_t bb = static_cast<uint8_t>(b);
+            const uint8_t tb = eval_aff8(bb, lynx_internal::kPascalIso11B11D);
+            const uint8_t got_11d = eval_aff8(mul_11b(ta, tb), lynx_internal::kPascalIso11B11D);
+            if (got_11d != ref_gf8_mul(ab, bb)) {
+                std::fprintf(stderr, "FAIL: kPascalIso11B11D mul(%u,%u) mismatch\n", a, b);
+                return false;
+            }
         }
     }
     return true;
@@ -144,11 +199,11 @@ bool test_tables() {
 bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::KernelTable& ref_kt) {
     uint64_t rng = UINT64_C(0x123456789ABCDEF0) ^ (static_cast<uint64_t>(kt.isa) * 997u);
 
-    /* 1. Frozen GF(2^16) tower powers (ARCHITECTURE.md:42-68). */
-    const uint16_t g16 = 0x0108u;
-    if (gf16_pow_via_kernel(kt, g16, 15u) != 0x203Au ||
-        gf16_pow_via_kernel(kt, g16, 255u) != 0xF414u ||
-        gf16_pow_via_kernel(kt, g16, 4369u) != 0x0051u ||
+    /* 1. Frozen GF(2^16) tower powers over GF(2^8) 0x11D. */
+    const uint16_t g16 = 0x0104u;
+    if (gf16_pow_via_kernel(kt, g16, 15u) != 0x63F3u ||
+        gf16_pow_via_kernel(kt, g16, 255u) != 0xA40Fu ||
+        gf16_pow_via_kernel(kt, g16, 4369u) != 0x0098u ||
         gf16_pow_via_kernel(kt, g16, 65535u) != 0x0001u) {
         std::fprintf(stderr, "FAIL [%s]: frozen GF(2^16) tower powers mismatch\n", isa_name(kt.isa));
         return false;
@@ -2108,7 +2163,7 @@ int main() {
     }
 
     std::printf(
-        "test_a1_kernels (C++20): PASS (%u supported ISA tiers verified bit-exact vs scalar, active=%s, GF(2^8) 0x11B & GF(2^16) u^2+u+0x20)\n",
+        "test_a1_kernels (C++20): PASS (%u supported ISA tiers verified bit-exact vs scalar, active=%s, GF(2^8) 0x11D & GF(2^16) u^2+u+0x20)\n",
         tested_count, isa_name(active.isa));
     return 0;
 }

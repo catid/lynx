@@ -85,7 +85,7 @@ inline void avx512_scale_one(
     }
     if (c == 0x02u) {
         const __m512i zero = _mm512_setzero_si512();
-        const __m512i poly = _mm512_set1_epi8(0x1B);
+        const __m512i poly = _mm512_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 64u; i += 64u) {
             const __m512i vx = _mm512_loadu_si512(src + i);
@@ -167,7 +167,7 @@ LYNX_NOINLINE void clay_couple_pair_avx512(
     }
     if (c == 0x02u) {
         const __m512i zero = _mm512_setzero_si512();
-        const __m512i poly = _mm512_set1_epi8(0x1B);
+        const __m512i poly = _mm512_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 64u; i += 64u) {
             const __m512i va = _mm512_loadu_si512(a + i);
@@ -230,7 +230,7 @@ LYNX_NOINLINE void clay_couple_one_avx512(
     }
     if (c == 0x02u) {
         const __m512i zero = _mm512_setzero_si512();
-        const __m512i poly = _mm512_set1_epi8(0x1B);
+        const __m512i poly = _mm512_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 64u; i += 64u) {
             const __m512i va = _mm512_loadu_si512(a + i);
@@ -435,7 +435,7 @@ inline uint8_t avx512_gf8_byte(uint8_t a, uint8_t b) noexcept {
         if ((b & 1u) != 0u) p ^= a;
         const bool hi = (a & 0x80u) != 0u;
         a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Bu;
+        if (hi) a ^= 0x1Du;
         b >>= 1u;
     }
     return p;
@@ -756,7 +756,7 @@ LYNX_NOINLINE void avx512_encode_rc4_tail(
     const uint8_t*       xc_p = nullptr) noexcept {
     const __m512i mask_0f = _mm512_set1_epi8(0x0F);
     const __m512i zero    = _mm512_setzero_si512();
-    const __m512i poly    = _mm512_set1_epi8(0x1B);
+    const __m512i poly    = _mm512_set1_epi8(0x1D);
     const __m512i lo_c    = kC2 ? zero : avx512_load_lo512(c);
     const __m512i hi_c    = kC2 ? zero : avx512_load_hi512(c);
     avx512_encode_fiber_rc4_step<false, kAccum, kC2, kAllRows, kXcMode>(
@@ -775,7 +775,7 @@ LYNX_NOINLINE void avx512_encode_rc4_loop_impl(
     const uint8_t*       xc_p = nullptr) noexcept {
     const __m512i mask_0f = _mm512_set1_epi8(0x0F);
     const __m512i zero    = _mm512_setzero_si512();
-    const __m512i poly    = _mm512_set1_epi8(0x1B);
+    const __m512i poly    = _mm512_set1_epi8(0x1D);
     const __m512i lo_c    = kC2 ? zero : avx512_load_lo512(c);
     const __m512i hi_c    = kC2 ? zero : avx512_load_hi512(c);
     std::size_t i = 0u;
@@ -840,7 +840,7 @@ LYNX_NOINLINE void avx512_encode_short_loop(
     std::size_t                  len) noexcept {
     const __m512i mask_0f = _mm512_set1_epi8(0x0F);
     const __m512i zero    = _mm512_setzero_si512();
-    const __m512i poly    = _mm512_set1_epi8(0x1B);
+    const __m512i poly    = _mm512_set1_epi8(0x1D);
     const uint8_t c       = args->coupling_c;
     const __m512i lo_c    = avx512_load_lo512(c);
     const __m512i hi_c    = avx512_load_hi512(c);
@@ -932,7 +932,7 @@ LYNX_NOINLINE void avx512_couple_pair_uncouple(
     bool           use_nt) noexcept {
     const __m512i mask_0f = _mm512_set1_epi8(0x0F);
     const __m512i zero    = _mm512_setzero_si512();
-    const __m512i poly    = _mm512_set1_epi8(0x1B);
+    const __m512i poly    = _mm512_set1_epi8(0x1D);
     const __m512i lo_c    = avx512_load_lo512(c);
     const __m512i hi_c    = avx512_load_hi512(c);
     std::size_t i = 0u;
@@ -1310,7 +1310,7 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_avx512(
     }
     const __m512i mask_0f = _mm512_set1_epi8(0x0F);
     const __m512i zero    = _mm512_setzero_si512();
-    const __m512i poly    = _mm512_set1_epi8(0x1B);
+    const __m512i poly    = _mm512_set1_epi8(0x1D);
 
     for (std::size_t ji = 0u; ji < job_count; ++ji) {
         const ClayCoupleMatvecR4Args& job = jobs[ji];

@@ -227,11 +227,11 @@ void test_suite1_profile300() {
         uint16_t exp[4];
     };
     static const UnitKat kKats[] = {
-        {12u, 2u, 2u, {0x009Eu, 0x0074u, 0u, 0u}},
-        {12u, 3u, 2u, {0x0029u, 0x0019u, 0u, 0u}},
-        {16u, 4u, 2u, {0x0044u, 0x00CBu, 0u, 0u}},
-        {16u, 2u, 3u, {0xDAF4u, 0x6F3Au, 0x4517u, 0u}},
-        {16u, 2u, 4u, {0x4345u, 0xE514u, 0x76CBu, 0x3E91u}}
+        {12u, 2u, 2u, {0x00E7u, 0x0072u, 0u, 0u}},
+        {12u, 3u, 2u, {0x003Du, 0x001Fu, 0u, 0u}},
+        {16u, 4u, 2u, {0x0050u, 0x00A7u, 0u, 0u}},
+        {16u, 2u, 3u, {0xDCF8u, 0x8C42u, 0x8B7Bu, 0u}},
+        {16u, 2u, 4u, {0x51EDu, 0xB141u, 0x9CC6u, 0x6D32u}}
     };
     for (std::size_t t = 0u; t < sizeof(kKats) / sizeof(kKats[0]); ++t) {
         LrcPlan plan;
@@ -327,7 +327,7 @@ void test_suite3_profile308_309() {
         }
         char hex[65];
         sha256_hex(cbytes, sizeof(cbytes), hex);
-        CHECK(std::strcmp(hex, "6cc9d27dabcefc57841704deb89b2f231e79ae31f7e28ffdfdd887f56fc4cff5") == 0);
+        CHECK(std::strcmp(hex, "f7ed674ed3fef9f88e5001a8ffb4709f057b2fdcbd0314abd6986aaddc6fe9d1") == 0);
 
         uint8_t d_in[16];
         const uint8_t* d_ptrs[16];
@@ -342,7 +342,7 @@ void test_suite3_profile308_309() {
         uint8_t* g_ptrs[4] = {&g_out[0], &g_out[1], &g_out[2], &g_out[3]};
         std::vector<uint8_t> ws(lrc_workspace_bytes(&p308, LRC_OP_ENCODE, 1u), 0u);
         CHECK(lrc_encode(&p308, nullptr, d_ptrs, l_ptrs, g_ptrs, 1u, ws.data(), ws.size()) == LYNX_SUCCESS);
-        static const uint8_t kExp308[6] = {0xA1u, 0x8Cu, 0xB3u, 0x3Du, 0xF8u, 0x0Eu};
+        static const uint8_t kExp308[6] = {0x80u, 0x3Eu, 0xFDu, 0x4Du, 0xF8u, 0x0Eu};
         CHECK(g_out[0] == kExp308[0] && g_out[1] == kExp308[1] && g_out[2] == kExp308[2] && g_out[3] == kExp308[3]);
         CHECK(l_out[0] == kExp308[4] && l_out[1] == kExp308[5]);
 
@@ -363,7 +363,7 @@ void test_suite3_profile308_309() {
         }
         char hex[65];
         sha256_hex(cbytes, sizeof(cbytes), hex);
-        CHECK(std::strcmp(hex, "b9d4601d33311c42206d023203b8e726da0715f71a70bbbd673e97440b906832") == 0);
+        CHECK(std::strcmp(hex, "8c9d91271228ceda7e86c5a40a28bc56ecf9d5d20f43f715ca1c2989555b31cf") == 0);
 
         uint8_t d_in[16][4];
         const uint8_t* d_ptrs[16];
@@ -382,8 +382,8 @@ void test_suite3_profile308_309() {
         CHECK(lrc_encode(&p309, nullptr, d_ptrs, l_ptrs, g_ptrs, 4u, ws.data(), ws.size()) == LYNX_SUCCESS);
         /* Golden: P[0..3][y] for y=0..3, then L0[0..3], L1[0..3] */
         static const uint8_t kExp309[24] = {
-            0xD0u, 0x9Cu, 0xEBu, 0x50u, 0x40u, 0x83u, 0x23u, 0x08u,
-            0x08u, 0xCFu, 0x0Bu, 0x16u, 0xF7u, 0x52u, 0x35u, 0x7Cu,
+            0x56u, 0x59u, 0xE9u, 0x8Cu, 0x0Cu, 0x68u, 0xBEu, 0xF2u,
+            0x70u, 0xAAu, 0x7Au, 0x1Au, 0x80u, 0xEFu, 0x9Au, 0x01u,
             0xF8u, 0x10u, 0xC8u, 0xB7u, 0x0Eu, 0x7Fu, 0xF1u, 0x14u
         };
         uint8_t got309[24];
@@ -475,10 +475,10 @@ void test_suite4_as_pack4() {
         CHECK(lrc_encode(&lw, nullptr, d_ptrs, l_ptrs, g_ptrs, 8u, ws.data(), ws.size()) == LYNX_SUCCESS);
 
         static const uint16_t kExpG[4][4] = {
-            {  224u, 16104u, 57545u, 4850u},
-            {11132u,    93u, 57463u, 4566u},
-            {11045u, 15373u,     5u, 4156u},
-            {61673u, 51213u, 15145u,  234u}
+            {  185u,  4785u, 26512u, 19155u},
+            {12975u,   133u, 25263u, 19673u},
+            {12778u,  5833u,   193u, 20212u},
+            {12509u, 22729u, 24813u,   141u}
         };
         static const uint16_t kExpL[2][4] = {
             {0u, 0u, 0u, 32u},
@@ -803,7 +803,7 @@ void test_suite5_frob16() {
         }
         char hex[65];
         sha256_hex(le_vk, sizeof(le_vk), hex);
-        CHECK(std::strcmp(hex, "ae2020c73ce58b34cd7284404b467aed51aa729ad64be148f81bd5a5227b868b") == 0);
+        CHECK(std::strcmp(hex, "acc8aa5f9a92ac485232f9124dae7f2029160cc3dc28ff27fe859b97fc022130") == 0);
     }
     {
         uint16_t chart_es[4][9][4];
@@ -820,7 +820,7 @@ void test_suite5_frob16() {
         }
         char hex[65];
         sha256_hex(le_es, sizeof(le_es), hex);
-        CHECK(std::strcmp(hex, "4192aded29e741d79602cfa24cd1abd0b181ab0def492b3741b73d77e10bcf10") == 0);
+        CHECK(std::strcmp(hex, "f8846cd62f286dffddde7c2aa9641e99d514ebd65f142bbc00e96c5b176169d9") == 0);
     }
 
     /* 2. Build 251,895-orbit tables (5B packed for VK + 8B u64 for VK + V0 + ES) and verify exact Burnside SHAs */
@@ -838,7 +838,7 @@ void test_suite5_frob16() {
         &tbl_vk5, &h_vk5) == LYNX_SUCCESS);
     CHECK(tbl_vk5.logical_bytes == 9320115u);
     hash_to_hex(h_vk5, hex);
-    CHECK(std::strcmp(hex, "2e5cae195fbafaa89726a9b0748dbc2fed8556470e9565c13a1a0a4ce4104f67") == 0);
+    CHECK(std::strcmp(hex, "d0864a89635ff9407221a28aa944a48276c06ea6a85d9a2309b883e2458ababe") == 0);
 #if defined(NDEBUG) && !defined(LYNX_TEST_SANITIZER)
     verify_frob16_transport_for_table(tbl_vk5, true);  /* Exact 4,026,169 masks in Release! */
 #else
@@ -851,7 +851,7 @@ void test_suite5_frob16() {
         &tbl_vk8, &h_vk8) == LYNX_SUCCESS);
     CHECK(tbl_vk8.logical_bytes == 10075800u);
     hash_to_hex(h_vk8, hex);
-    CHECK(std::strcmp(hex, "2e5cae195fbafaa89726a9b0748dbc2fed8556470e9565c13a1a0a4ce4104f67") == 0);
+    CHECK(std::strcmp(hex, "d0864a89635ff9407221a28aa944a48276c06ea6a85d9a2309b883e2458ababe") == 0);
     verify_frob16_transport_for_table(tbl_vk8, false);
 
     /* Rational V0 & Genus-1 ES rep-inv SHAs (reusing stor8) */
@@ -861,14 +861,14 @@ void test_suite5_frob16() {
         stor8.data(), stor8.size(), scratch.data(), scratch.size(),
         &tbl_cmp, &h_v0) == LYNX_SUCCESS);
     hash_to_hex(h_v0, hex);
-    CHECK(std::strcmp(hex, "f4bc95ca43cf4e6fde54c6eb5bd530a5e86feabd22f65cf48654312db9c426a4") == 0);
+    CHECK(std::strcmp(hex, "1a1d563a40225397384d1770655ed221a6e74ec976558c96a2198af3ef2ae55e") == 0);
 
     CHECK(frob16_orbit_table_build(
         FROB16_SEED_GENUS1_ES, FROB16_KEY_8B_U64,
         stor8.data(), stor8.size(), scratch.data(), scratch.size(),
         &tbl_cmp, &h_es) == LYNX_SUCCESS);
     hash_to_hex(h_es, hex);
-    CHECK(std::strcmp(hex, "5b509b7eda98a919a8ad182ad30fa9789172f131f21d714f872c7a3b143ca753") == 0);
+    CHECK(std::strcmp(hex, "130e3358571bbc5bc8bd85c76811c494ed3283d32cfea0ed0fba081f4b05b17d") == 0);
 
     /* 3. Differential stripe decode: FROB16_ONDEMAND vs FROB16_ORBIT_SORTED (attached & explicit 5B table) */
     LrcPlan p_on, p_orb;
@@ -1057,19 +1057,19 @@ void test_suite6_transpose_and_scalar64() {
 
     test_transpose_variant(
         LRC_VAR_ARENA_D32_TRANSPOSE,
-        "7d8317f6a7400de601113127f8b2d5b5c015a143f75edc534f20383c4ed150fb",
+        "6b3173631c1970be3d83ef9938dd3865870bbb5d0b41d35197348ded54490c6b",
         144u, 56u, kHistD32, 2u);
     test_transpose_variant(
         LRC_VAR_ARENA_A32_TRANSPOSE,
-        "fd413c994a8020d4ac221e0fdc8d53c3b138c386bc7cc7a5cb51862f4c0e9aab",
+        "22c198a47fc67e1d9ff16030002e10c5e49a6272a2ee8734c1a9333a94703bbf",
         180u, 59u, kHistA32, 4u);
     test_transpose_variant(
         LRC_VAR_ARENA_D64_TRANSPOSE,
-        "96db546871e9cb26e0cd25d191d30bbd9d33060896352cd2de65c51b3d64ddff",
+        "43324c1c758619f724e68b0490bbfd5dfe7b687e8aaeadea73f466053e14eef8",
         288u, 120u, kHistD64, 2u);
     test_transpose_variant(
         LRC_VAR_ARENA_A64_TRANSPOSE,
-        "d315f364b2935bf83c7f9dac850a9102159ebae15c8f0e396e0f1321a322adb4",
+        "142679339ebbf1672d1b36b4dded9c754843249c728d510c1242684a1266973c",
         360u, 127u, kHistA64, 4u);
 
     /* SCALAR_64_8_8 comparator exact coefficient SHA-256 + Appendix A golden + multi-loss + 6-ISA */
@@ -1088,7 +1088,7 @@ void test_suite6_transpose_and_scalar64() {
         }
         char hex[65];
         sha256_hex(cbuf.data(), cbuf.size(), hex);
-        CHECK(std::strcmp(hex, "25d5c49e78b76e743962c456ffe33e7c77fe840de4c2064c92d0ae1e7104ac58") == 0);
+        CHECK(std::strcmp(hex, "9e5e156fabd00780b546f95f73df5471d37b9a1880e8763bb7304fb1b2ae8eb7") == 0);
 
         /* Appendix A golden on 4B symbols: value in byte 0, 0 in bytes 1..3 */
         std::vector<std::vector<uint8_t>> d_bufs(64u, std::vector<uint8_t>(4u, 0u));
@@ -1107,8 +1107,8 @@ void test_suite6_transpose_and_scalar64() {
         CHECK(lrc_encode(&s64, nullptr, d_ptrs.data(), l_ptrs.data(), g_ptrs.data(), 4u, ws.data(), ws.size()) == LYNX_SUCCESS);
 
         static const uint32_t kExp64[8] = {
-            0x5B4FC101u, 0xCD45B8A9u, 0x8EAA94CCu, 0x613BA580u,
-            0x84911366u, 0x1B770E39u, 0x0397A03Du, 0x9BDC67A9u
+            0xAD3CDD07u, 0xFDDEC3D1u, 0x29401517u, 0x04905955u,
+            0x8A205C88u, 0x897705C0u, 0x7CA5D087u, 0xB2091AADu
         };
         for (uint32_t r = 0u; r < 8u; ++r) {
             const uint32_t got = static_cast<uint32_t>(g_bufs[r][0]) |
@@ -1818,9 +1818,9 @@ void test_suite7_e15_security_gate() {
 
             /* Digest disambiguation witness {D0=0x91, D8=0x01, G0(18)=0x39} colliding with {D1, D2, D9}: test BOTH digests! */
             std::vector<std::vector<uint8_t>> ambig = clean.shards;
-            ambig[0][0]  ^= 0x91u;
+            ambig[0][0]  ^= 0xEFu;
             ambig[8][0]  ^= 0x01u;
-            ambig[18][0] ^= 0x39u;
+            ambig[18][0] ^= 0x2Cu;
 
             /* Reconstruct competing codeword clean_b differing on {D1, D2, D9} from ambig */
             StripeBuf clean_b = clean;

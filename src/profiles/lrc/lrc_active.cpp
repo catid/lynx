@@ -42,7 +42,7 @@ void init_identity_pkt_order(uint32_t alpha, LrcPlan* plan) noexcept {
 void build_part1_aes_orbit(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
     std::memset(ga[0], 0, 4u);
     std::memset(gb[0], 0, 4u);
-    uint8_t a = 49u, b = 216u, c = 143u, d = 205u;
+    uint8_t a = 35u, b = 180u, c = 247u, d = 161u;
     for (uint32_t i = 1u; i <= 8u; ++i) {
         ga[i][0] = a; ga[i][1] = b; ga[i][2] = c; ga[i][3] = d;
         gb[i][0] = b; gb[i][1] = a; gb[i][2] = d; gb[i][3] = c;
@@ -56,23 +56,23 @@ void build_part1_aes_orbit(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
 
 /* Locked certified 1-byte h=3 PMDS tables for Profile 305 (from frozen_lrc_vectors.json). */
 constexpr uint8_t kP305_12_3_3[12][3] = {
-    {0x53u, 0xF7u, 0x69u}, {0xCAu, 0xB8u, 0x8Cu}, {0xD0u, 0x8Cu, 0xF7u}, {0x7Au, 0xA5u, 0x47u},
-    {0xF8u, 0xCEu, 0x29u}, {0x41u, 0x24u, 0xAEu}, {0x72u, 0xA6u, 0x1Bu}, {0xC2u, 0xDBu, 0x5Au},
-    {0x82u, 0x51u, 0x33u}, {0x42u, 0x9Du, 0x0Eu}, {0xA8u, 0xD0u, 0x17u}, {0xD6u, 0xC8u, 0xC0u},
+    {0x46u, 0x8Fu, 0x68u}, {0xA6u, 0xD2u, 0xF5u}, {0xBBu, 0xF5u, 0x8Fu}, {0x7Bu, 0xC8u, 0x52u},
+    {0x87u, 0xA3u, 0x3Du}, {0x54u, 0x36u, 0xC5u}, {0x74u, 0xCAu, 0x1Cu}, {0xA9u, 0xB6u, 0x48u},
+    {0xFCu, 0x45u, 0x20u}, {0x56u, 0xE5u, 0x09u}, {0xC3u, 0xBBu, 0x16u}, {0xBDu, 0xA5u, 0xAAu},
 };
 
 constexpr uint8_t kP305_13_3_3[13][3] = {
-    {0x53u, 0xF7u, 0x69u}, {0xCAu, 0xB8u, 0x8Cu}, {0xD0u, 0x8Cu, 0xF7u}, {0x7Au, 0xA5u, 0x47u},
-    {0x4Eu, 0x53u, 0x5Au},
-    {0xF8u, 0xCEu, 0x29u}, {0x41u, 0x24u, 0xAEu}, {0x72u, 0xA6u, 0x1Bu}, {0xA2u, 0xBFu, 0xC4u},
-    {0x30u, 0x56u, 0x4Eu}, {0x4Eu, 0x52u, 0x5Cu}, {0x42u, 0xCAu, 0xC5u}, {0xB5u, 0x55u, 0xA1u},
+    {0x46u, 0x8Fu, 0x68u}, {0xA6u, 0xD2u, 0xF5u}, {0xBBu, 0xF5u, 0x8Fu}, {0x7Bu, 0xC8u, 0x52u},
+    {0x5Cu, 0x46u, 0x48u},
+    {0x87u, 0xA3u, 0x3Du}, {0x54u, 0x36u, 0xC5u}, {0x74u, 0xCAu, 0x1Cu}, {0xCFu, 0xD5u, 0xAFu},
+    {0x22u, 0x42u, 0x5Cu}, {0x5Cu, 0x47u, 0x4Eu}, {0x56u, 0xA6u, 0xAEu}, {0xD9u, 0x40u, 0xCDu},
 };
 
 constexpr uint8_t kP305_16_4_3[16][3] = {
-    {0x53u, 0xF7u, 0x69u}, {0xCAu, 0xB8u, 0x8Cu}, {0xD0u, 0x8Cu, 0xF7u}, {0x7Au, 0xA5u, 0x47u},
-    {0xF8u, 0xCEu, 0x29u}, {0x41u, 0x24u, 0xAEu}, {0x72u, 0xA6u, 0x1Bu}, {0xC2u, 0xDBu, 0x5Au},
-    {0x82u, 0x51u, 0x33u}, {0x42u, 0x9Du, 0x0Eu}, {0xA8u, 0xD0u, 0x17u}, {0xD6u, 0xC8u, 0xC0u},
-    {0x5Eu, 0x03u, 0xEDu}, {0x12u, 0x5Eu, 0xA0u}, {0x3Eu, 0x25u, 0xD5u}, {0x25u, 0x16u, 0xB4u},
+    {0x46u, 0x8Fu, 0x68u}, {0xA6u, 0xD2u, 0xF5u}, {0xBBu, 0xF5u, 0x8Fu}, {0x7Bu, 0xC8u, 0x52u},
+    {0x87u, 0xA3u, 0x3Du}, {0x54u, 0x36u, 0xC5u}, {0x74u, 0xCAu, 0x1Cu}, {0xA9u, 0xB6u, 0x48u},
+    {0xFCu, 0x45u, 0x20u}, {0x56u, 0xE5u, 0x09u}, {0xC3u, 0xBBu, 0x16u}, {0xBDu, 0xA5u, 0xAAu},
+    {0x4Du, 0x02u, 0x92u}, {0x12u, 0x4Du, 0xCCu}, {0x2Bu, 0x37u, 0xBFu}, {0x37u, 0x17u, 0xD8u},
 };
 
 /* Sum-Rank Moore operator over GF(2^8) (Q = 16). */
@@ -1662,8 +1662,8 @@ void eval_13g_80x_plane(
     if (kt.isa == LYNX_ISA_SCALAR && wires20_base != nullptr) {
         /* 2 KiB L1D-hot 13G/80X straight-line XOR circuit on SCALAR (~2.6x faster than scalar gf8_matvec!). */
         static const uint8_t kGateC[13] = {
-            0x0Cu, 0x5Cu, 0x0Cu, 0x0Cu, 0x51u, 0xB0u, 0x12u,
-            0x1Fu, 0x43u, 0x4Eu, 0xFFu, 0xAEu, 0x1Eu,
+            0x0Au, 0x4Eu, 0x0Au, 0x0Au, 0x45u, 0xDDu, 0x12u,
+            0x19u, 0x57u, 0x5Cu, 0x80u, 0xC5u, 0x18u,
         };
         static const uint32_t kGateM[13] = {
             0x003u, 0x00Du, 0x012u, 0x022u, 0x031u, 0x022u, 0x2A5u,
@@ -1715,7 +1715,7 @@ void eval_13g_80x_plane(
     /* Exact Profile 308 generator matrix c8[4][16] (kScales13 * AES orbit). */
     uint8_t ga[9][4], gb[9][4];
     build_part1_aes_orbit(ga, gb);
-    static constexpr uint8_t kScales13[4] = {176u, 225u, 1u, 1u};
+    static constexpr uint8_t kScales13[4] = {221u, 152u, 1u, 1u};
     uint8_t mat[4 * 16];
     for (uint32_t row = 0u; row < 4u; ++row) {
         for (uint32_t i = 0u; i < 8u; ++i) {
@@ -1783,8 +1783,8 @@ LynxResult init_active_plan(
                                 LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
 
         if (use_gf8) {
-            const uint8_t gamma = 0x03u;
-            const uint8_t eta   = 0xE1u; /* gamma^17, order 15 */
+            const uint8_t gamma = 0x02u;
+            const uint8_t eta   = 0x98u; /* gamma^17, order 15 */
             const uint8_t a_l   = gf8_pow_s(gamma, l);
             uint8_t W[16], Winv[16];
             for (uint32_t col = 0u; col < r; ++col) {
@@ -1827,8 +1827,8 @@ LynxResult init_active_plan(
             }
         } else {
             const uint32_t q    = fits_q16 ? 16u : 256u;
-            const uint16_t gamma = 0x0108u;
-            const uint16_t eta   = fits_q16 ? 0x0051u : 0x0003u;
+            const uint16_t gamma = 0x0104u;
+            const uint16_t eta   = fits_q16 ? 0x0098u : 0x0002u;
             const uint16_t a_l   = gf16_pow_s(gamma, l);
             uint16_t W[16], Winv[16];
             for (uint32_t col = 0u; col < r; ++col) {
@@ -1937,8 +1937,8 @@ LynxResult init_active_plan(
                                 LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
 
         if (k == 16u && l == 2u) {
-            uint8_t cur0[3] = {0x31u, 0x9Bu, 0x62u};
-            uint8_t cur1[3] = {0x8Fu, 0xFFu, 0x18u};
+            uint8_t cur0[3] = {0x23u, 0xE3u, 0x65u};
+            uint8_t cur1[3] = {0xF7u, 0x80u, 0x1Eu};
             for (uint32_t i = 0u; i < 8u; ++i) {
                 for (uint32_t row = 0u; row < 3u; ++row) {
                     plan->c8[row][i]      = cur0[row];
@@ -1991,7 +1991,7 @@ LynxResult init_active_plan(
 
         uint8_t ga[9][4], gb[9][4];
         build_part1_aes_orbit(ga, gb);
-        static constexpr uint8_t kScales13[4] = {176u, 225u, 1u, 1u};
+        static constexpr uint8_t kScales13[4] = {221u, 152u, 1u, 1u};
         for (uint32_t i = 0u; i < 8u; ++i) {
             for (uint32_t row = 0u; row < 4u; ++row) {
                 plan->c8[row][i]      = gf8_mul_s(kScales13[row], ga[i + 1u][row]);
@@ -2021,7 +2021,7 @@ LynxResult init_active_plan(
 
         uint8_t ga[9][4], gb[9][4];
         build_part1_aes_orbit(ga, gb);
-        static constexpr uint8_t kScales28[4] = {1u, 1u, 177u, 177u};
+        static constexpr uint8_t kScales28[4] = {1u, 1u, 220u, 220u};
         for (uint32_t i = 0u; i < 8u; ++i) {
             for (uint32_t row = 0u; row < 4u; ++row) {
                 const uint8_t ca = gf8_mul_s(kScales28[row], static_cast<uint8_t>(ga[i][row] ^ ga[8][row]));
@@ -2070,7 +2070,7 @@ LynxResult init_active_plan(
             return LYNX_INTERNAL_ERROR;
         }
         for (uint32_t g = 0u; g < 8u; ++g) {
-            const uint32_t a_cls = gf8_pow_s(225u, 1u + g);
+            const uint32_t a_cls = gf8_pow_s(152u, 1u + g);
             for (uint32_t i = 0u; i < 8u; ++i) {
                 uint32_t mcol[8];
                 moore_gf32_q16(a_cls, kB8[i], 8u, mcol);

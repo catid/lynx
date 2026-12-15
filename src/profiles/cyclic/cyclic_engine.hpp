@@ -28,7 +28,7 @@ namespace cyclic {
 
 static constexpr uint32_t kCyclicEngineMagic     = 0x43594331u; // "CYC1"
 static constexpr size_t   kCyclicEngineAlignment = 64u;         // LYNX_ALIGNMENT
-static constexpr uint32_t kDft257ExactMulCount   = 5683u;
+static constexpr uint32_t kDft257ExactMulCount   = 5695u;
 
 enum CyclicEngineOp : uint32_t {
     CYCLIC_OP_ENCODE          = 1u,
@@ -207,7 +207,7 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
 
 // Direct 5,683-mul Rader-Zeta Short-Karatsuba 257-point DFT over Artin-Schreier
 // GF(2^16) (packed little-endian 2-byte [lo, hi] strips) via A1 KernelTable.
-// `strip_bytes` must be even and > 0. Writes exact GF(2^16) mul count (= 5683)
+// `strip_bytes` must be even and > 0. Writes exact GF(2^16) mul count (= 5695)
 // into `*out_mul_count` when non-null.
 size_t dft257_gf16_strip_workspace_bytes(size_t strip_bytes) noexcept;
 

@@ -23,7 +23,7 @@ inline uint8_t ssse3_gf8_byte(uint8_t c, uint8_t x) noexcept {
 }
 
 inline uint8_t ssse3_xtime_byte(uint8_t x) noexcept {
-    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Bu : 0x00u);
+    const uint8_t hi = static_cast<uint8_t>((x & 0x80u) ? 0x1Du : 0x00u);
     return static_cast<uint8_t>((x << 1u) ^ hi);
 }
 
@@ -70,7 +70,7 @@ inline void ssse3_scale_one(
     }
     if (c == 0x02u) {
         const __m128i zero = _mm_setzero_si128();
-        const __m128i poly = _mm_set1_epi8(0x1B);
+        const __m128i poly = _mm_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 16u; i += 16u) {
             const __m128i vx = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
@@ -148,7 +148,7 @@ LYNX_NOINLINE void clay_couple_pair_ssse3(
     }
     if (c == 0x02u) {
         const __m128i zero = _mm_setzero_si128();
-        const __m128i poly = _mm_set1_epi8(0x1B);
+        const __m128i poly = _mm_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 16u; i += 16u) {
             const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
@@ -209,7 +209,7 @@ LYNX_NOINLINE void clay_couple_one_ssse3(
     }
     if (c == 0x02u) {
         const __m128i zero = _mm_setzero_si128();
-        const __m128i poly = _mm_set1_epi8(0x1B);
+        const __m128i poly = _mm_set1_epi8(0x1D);
         std::size_t i = 0u;
         for (; bytes - i >= 16u; i += 16u) {
             const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
@@ -310,7 +310,7 @@ inline void ssse3_couple_pair_tile(
     std::size_t i = 0u;
     if (c == 0x02u) {
         const __m128i zero = _mm_setzero_si128();
-        const __m128i poly = _mm_set1_epi8(0x1B);
+        const __m128i poly = _mm_set1_epi8(0x1D);
         for (; tb - i >= 32u; i += 32u) {
             const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
             const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
@@ -619,7 +619,7 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
     const uint8_t     c        = args->coupling_c;
     const __m128i     mask_0f  = _mm_set1_epi8(0x0F);
     const __m128i     zero128  = _mm_setzero_si128();
-    const __m128i     poly128  = _mm_set1_epi8(0x1B);
+    const __m128i     poly128  = _mm_set1_epi8(0x1D);
     const __m128i     lo_c     = ssse3_load_lo(c);
     const __m128i     hi_c     = ssse3_load_hi(c);
 
@@ -1012,7 +1012,7 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_ssse3(
     }
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
     const __m128i zero    = _mm_setzero_si128();
-    const __m128i poly    = _mm_set1_epi8(0x1B);
+    const __m128i poly    = _mm_set1_epi8(0x1D);
 
     for (std::size_t ji = 0u; ji < job_count; ++ji) {
         const ClayCoupleMatvecR4Args& job = jobs[ji];

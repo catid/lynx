@@ -1992,10 +1992,10 @@ struct T16AffTwiddlesSsse3 {
 };
 
 constexpr T16AffTwiddlesSsse3 kT16DataTwSsse3[4] = {
-    {{0x10u, 0x12u, 0x14u, 0x16u, 0x18u, 0x1au, 0x1cu, 0x1eu}, {0x78u, 0x7eu, 0x64u, 0x62u}, {0x67u, 0x71u}, 0x0du},
-    {{0x20u, 0x22u, 0x24u, 0x26u, 0x28u, 0x2au, 0x2cu, 0x2eu}, {0xebu, 0xedu, 0xf7u, 0xf1u}, {0x52u, 0x44u}, 0xc8u},
-    {{0x30u, 0x32u, 0x34u, 0x36u, 0x38u, 0x3au, 0x3cu, 0x3eu}, {0x93u, 0x95u, 0x8fu, 0x89u}, {0x35u, 0x23u}, 0xc5u},
-    {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xa1u, 0xa7u, 0xbdu, 0xbbu}, {0xbcu, 0xaau}, 0x3fu},
+    {{0x10u, 0x12u, 0x14u, 0x16u, 0x18u, 0x1au, 0x1cu, 0x1eu}, {0x78u, 0x7eu, 0x64u, 0x62u}, {0x61u, 0x77u}, 0x0bu},
+    {{0x20u, 0x22u, 0x24u, 0x26u, 0x28u, 0x2au, 0x2cu, 0x2eu}, {0xedu, 0xebu, 0xf1u, 0xf7u}, {0x26u, 0x30u}, 0xaeu},
+    {{0x30u, 0x32u, 0x34u, 0x36u, 0x38u, 0x3au, 0x3cu, 0x3eu}, {0x95u, 0x93u, 0x89u, 0x8fu}, {0x47u, 0x51u}, 0xa5u},
+    {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xb3u, 0xb5u, 0xafu, 0xa9u}, {0xb7u, 0xa1u}, 0x21u},
 };
 
 template <bool kFull, bool kFirstGroup>
@@ -2108,10 +2108,10 @@ inline void ssse3_dft15_pfa_step(
     std::size_t                        off,
     std::size_t                        rem) noexcept {
     const __m128i m0f    = _mm_set1_epi8(0x0F);
-    const __m128i lo_w1  = ssse3_load_lo128(0xbdu), hi_w1  = ssse3_load_hi128(0xbdu);
-    const __m128i lo_w2  = ssse3_load_lo128(0x5du), hi_w2  = ssse3_load_hi128(0x5du);
-    const __m128i lo_w3  = ssse3_load_lo128(0xedu), hi_w3  = ssse3_load_hi128(0xedu);
-    const __m128i lo_w12 = ssse3_load_lo128(0xe0u), hi_w12 = ssse3_load_hi128(0xe0u);
+    const __m128i lo_w1  = ssse3_load_lo128(0xd6u), hi_w1  = ssse3_load_hi128(0xd6u);
+    const __m128i lo_w2  = ssse3_load_lo128(0x4fu), hi_w2  = ssse3_load_hi128(0x4fu);
+    const __m128i lo_w3  = ssse3_load_lo128(0x92u), hi_w3  = ssse3_load_hi128(0x92u);
+    const __m128i lo_w12 = ssse3_load_lo128(0x99u), hi_w12 = ssse3_load_hi128(0x99u);
     #define LYNX_PFA_LD(IDX) ssse3_t16_ld_tail<kFull>((in_p[IDX]) + off, rem)
     #define LYNX_PFA_ST(IDX, V) ssse3_t16_st_tail<kFull>((out_p[IDX]) + off, rem, (V))
 
@@ -2281,15 +2281,15 @@ LYNX_NOINLINE void moore64_ag_sub_ssse3(
     std::size_t          bytes) noexcept {
     alignas(64) static constexpr uint8_t kZero16[16] = {};
     const __m128i m0f   = _mm_set1_epi8(0x0F);
-    const __m128i lo_0c = ssse3_load_lo128(0x0Cu), hi_0c = ssse3_load_hi128(0x0Cu);
-    const __m128i lo_50 = ssse3_load_lo128(0x50u), hi_50 = ssse3_load_hi128(0x50u);
-    const __m128i lo_bc = ssse3_load_lo128(0xBCu), hi_bc = ssse3_load_hi128(0xBCu);
+    const __m128i lo_0c = ssse3_load_lo128(0x0Au), hi_0c = ssse3_load_hi128(0x0Au);
+    const __m128i lo_50 = ssse3_load_lo128(0x44u), hi_50 = ssse3_load_hi128(0x44u);
+    const __m128i lo_bc = ssse3_load_lo128(0xD7u), hi_bc = ssse3_load_hi128(0xD7u);
 
     std::size_t off = 0u;
     if (use_15_scale) {
-        const __m128i lo_5c = ssse3_load_lo128(0x5Cu), hi_5c = ssse3_load_hi128(0x5Cu);
-        const __m128i lo_b0 = ssse3_load_lo128(0xB0u), hi_b0 = ssse3_load_hi128(0xB0u);
-        const __m128i lo_e0 = ssse3_load_lo128(0xE0u), hi_e0 = ssse3_load_hi128(0xE0u);
+        const __m128i lo_5c = ssse3_load_lo128(0x4Eu), hi_5c = ssse3_load_hi128(0x4Eu);
+        const __m128i lo_b0 = ssse3_load_lo128(0xDDu), hi_b0 = ssse3_load_hi128(0xDDu);
+        const __m128i lo_e0 = ssse3_load_lo128(0x99u), hi_e0 = ssse3_load_hi128(0x99u);
         for (; off + 16u <= bytes; off += 16u) {
             const __m128i e0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in_ev[0] ? (in_ev[0] + off) : kZero16));
             const __m128i e1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in_ev[1] ? (in_ev[1] + off) : kZero16));

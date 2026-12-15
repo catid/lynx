@@ -1026,7 +1026,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                 uck.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                 uck.layout_id = sp.layout_str;
                 uck.wire_hash = hash_to_hex(info.wire_hash, 8U);
-                uck.field_id = "GF256_0x11B"; uck.field_bits = 8U; uck.alpha = info.alpha;
+                uck.field_id = "GF256_0x11D"; uck.field_bits = 8U; uck.alpha = info.alpha;
                 uck.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
                 uck.isa_actual = isa_to_str(best_isa);
                 uck.threads = 1U; uck.cache_regime = "unsupported";
@@ -1124,7 +1124,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     uck.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                     uck.layout_id = sp.layout_str;
                     uck.wire_hash = wh;
-                    uck.field_id = "GF256_0x11B"; uck.field_bits = 8U; uck.alpha = info.alpha;
+                    uck.field_id = "GF256_0x11D"; uck.field_bits = 8U; uck.alpha = info.alpha;
                     uck.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
                     uck.isa_actual = isa_to_str(best_isa);
                     uck.threads = 1U; uck.cache_regime = "unsupported";
@@ -1189,7 +1189,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     iock.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                     iock.layout_id = sp.layout_str;
                     iock.wire_hash = wh;
-                    iock.field_id = "GF256_0x11B"; iock.field_bits = 8U; iock.alpha = info.alpha;
+                    iock.field_id = "GF256_0x11D"; iock.field_bits = 8U; iock.alpha = info.alpha;
                     iock.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
                     iock.isa_actual = isa_to_str(best_isa);
                     iock.threads = 1U;
@@ -1258,7 +1258,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     ck.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                     ck.layout_id = sp.layout_str;
                     ck.wire_hash = wh;
-                    ck.field_id = "GF256_0x11B"; ck.field_bits = 8U; ck.alpha = info.alpha;
+                    ck.field_id = "GF256_0x11D"; ck.field_bits = 8U; ck.alpha = info.alpha;
                     ck.isa_requested = (isas.size() > 1U) ? isa_to_str(isa) : "AUTO";
                     ck.isa_actual = isa_to_str(plan.isa);
                     ck.threads = 1U;
@@ -1713,7 +1713,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                 uck.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                 uck.layout_id = sp.layout_str;
                 uck.wire_hash = wh;
-                uck.field_id = "GF256_0x11B";
+                uck.field_id = "GF256_0x11D";
                 uck.field_bits = 8U;
                 uck.alpha = sp.alpha;
                 uck.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
@@ -1813,7 +1813,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                     uck.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                     uck.layout_id = sp.layout_str;
                     uck.wire_hash = wh;
-                    uck.field_id = "GF256_0x11B";
+                    uck.field_id = "GF256_0x11D";
                     uck.field_bits = 8U;
                     uck.alpha = sp.alpha;
                     uck.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
@@ -1886,7 +1886,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                     iock.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                     iock.layout_id = sp.layout_str;
                     iock.wire_hash = wh;
-                    iock.field_id = "GF256_0x11B";
+                    iock.field_id = "GF256_0x11D";
                     iock.field_bits = 8U;
                     iock.alpha = sp.alpha;
                     iock.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
@@ -1976,7 +1976,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                     ck.profile_id = std::to_string(static_cast<uint32_t>(sp.profile));
                     ck.layout_id = sp.layout_str;
                     ck.wire_hash = wh;
-                    ck.field_id = "GF256_0x11B";
+                    ck.field_id = "GF256_0x11D";
                     ck.field_bits = 8U;
                     ck.alpha = sp.alpha;
                     ck.isa_requested = (isas.size() > 1U) ? isa_to_str(isa) : "AUTO";
@@ -2724,7 +2724,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                 uck.layout_id = (plan->alpha > 1U) ? "packed" : "linear";
                 uck.wire_hash = wh;
                 uck.field_id = (plan->base_field_bits == 32U) ? "GF32"
-                             : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11B");
+                             : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11D");
                 uck.field_bits = plan->base_field_bits;
                 uck.alpha = plan->alpha;
                 uck.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
@@ -2792,7 +2792,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                     uck.layout_id = (plan->alpha > 1U) ? "packed" : "linear";
                     uck.wire_hash = wh;
                     uck.field_id = (plan->base_field_bits == 32U) ? "GF32"
-                                 : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11B");
+                                 : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11D");
                     uck.field_bits = plan->base_field_bits;
                     uck.alpha = plan->alpha;
                     uck.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
@@ -2865,7 +2865,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                     iock.layout_id = (plan->alpha > 1U) ? "packed" : "linear";
                     iock.wire_hash = wh;
                     iock.field_id = (plan->base_field_bits == 32U) ? "GF32"
-                                  : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11B");
+                                  : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11D");
                     iock.field_bits = plan->base_field_bits;
                     iock.alpha = plan->alpha;
                     iock.isa_requested = (isas.size() > 1U) ? isa_to_str(best_isa) : "AUTO";
@@ -2931,7 +2931,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                     ck.layout_id = (plan->alpha > 1U) ? "packed" : "linear";
                     ck.wire_hash = wh;
                     ck.field_id = (plan->base_field_bits == 32U) ? "GF32"
-                                : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11B");
+                                : ((plan->base_field_bits == 16U) ? "GF65536_TOWER" : "GF256_0x11D");
                     ck.field_bits = plan->base_field_bits;
                     ck.alpha = plan->alpha;
                     ck.isa_requested = (isas.size() > 1U) ? isa_to_str(isa) : "AUTO";
