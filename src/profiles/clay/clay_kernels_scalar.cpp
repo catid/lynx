@@ -222,13 +222,21 @@ inline void scalar_couple_pair_fast(
         return;
     }
     if (c == 0x00u) {
-        std::memcpy(out_a, a, n);
-        std::memcpy(out_b, b, n);
+        for (std::size_t k = 0u; k < n; ++k) {
+            const uint8_t va = a[k];
+            const uint8_t vb = b[k];
+            out_a[k] = va;
+            out_b[k] = vb;
+        }
         return;
     }
     if (c == 0x01u) {
-        std::memcpy(out_a, b, n);
-        std::memcpy(out_b, a, n);
+        for (std::size_t k = 0u; k < n; ++k) {
+            const uint8_t va = a[k];
+            const uint8_t vb = b[k];
+            out_a[k] = vb;
+            out_b[k] = va;
+        }
         return;
     }
     const uint8_t* tbl_c = kClayScalarMul.mul[c];

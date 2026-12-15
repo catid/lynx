@@ -1503,7 +1503,10 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     if (!run_clay_decode(multi_er, "decode_multi", "multi")) return false;
                     if (sp.r >= 3U && sp.k >= 10U) {
                         if (!run_clay_decode({0U, 4U, 8U}, "decode_triple_3grp", "multi")) return false;
-                        if (!run_clay_decode({0U, 2U, 9U}, "decode_triple_singular_prefix", "multi")) return false;
+                        const char* p029_label = (sp.prof == LYNX_CLAY_SHARED16)
+                            ? "decode_triple_singular_prefix"
+                            : "decode_triple_2grp_skew";
+                        if (!run_clay_decode({0U, 2U, 9U}, p029_label, "multi")) return false;
                     }
                     if (sp.r >= 4U && sp.k >= 10U) {
                         const uint32_t g3_node = (sp.k >= 13U) ? 12U : sp.k;

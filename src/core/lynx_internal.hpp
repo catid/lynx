@@ -19,6 +19,7 @@
 #define LYNX_RESTRICT __restrict
 #define LYNX_COMPILER_BARRIER() _ReadWriteBarrier()
 #define LYNX_FORCE_REG2(a, b) do { _ReadWriteBarrier(); (void)(a); (void)(b); } while (0)
+#define LYNX_FORCE_REG2_MEM(a, b) do { _ReadWriteBarrier(); (void)(a); (void)(b); } while (0)
 #define LYNX_FORCE_VEC_REG(v) do { _ReadWriteBarrier(); (void)(v); } while (0)
 #define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) (void)_InterlockedExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(val))
 #define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) static_cast<uint32_t>(_InterlockedCompareExchange(reinterpret_cast<volatile long*>(ptr), 0L, 0L))
@@ -27,6 +28,7 @@
 #define LYNX_RESTRICT __restrict__
 #define LYNX_COMPILER_BARRIER() __asm__ volatile("" ::: "memory")
 #define LYNX_FORCE_REG2(a, b) __asm__ volatile("" : "+r"(a), "+r"(b))
+#define LYNX_FORCE_REG2_MEM(a, b) __asm__ volatile("" : "+r"(a), "+r"(b) :: "memory")
 #if defined(__x86_64__) || defined(__i386__)
 #define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+v"(v))
 #elif defined(__aarch64__)
@@ -37,13 +39,15 @@
 #define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) __atomic_store_n((ptr), static_cast<uint32_t>(val), __ATOMIC_RELAXED)
 #define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) __atomic_load_n((ptr), __ATOMIC_RELAXED)
 #else
+#include <atomic>
 #define LYNX_NOINLINE
 #define LYNX_RESTRICT
-#define LYNX_COMPILER_BARRIER() do {} while (0)
+#define LYNX_COMPILER_BARRIER() std::atomic_signal_fence(std::memory_order_acq_rel)
 #define LYNX_FORCE_REG2(a, b) do { (void)(a); (void)(b); } while (0)
+#define LYNX_FORCE_REG2_MEM(a, b) do { std::atomic_signal_fence(std::memory_order_acq_rel); (void)(a); (void)(b); } while (0)
 #define LYNX_FORCE_VEC_REG(v) do { (void)(v); } while (0)
-#define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) do { *(ptr) = static_cast<uint32_t>(val); } while (0)
-#define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) (*(ptr))
+#define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) std::atomic_ref<uint32_t>(*(ptr)).store(static_cast<uint32_t>(val), std::memory_order_relaxed)
+#define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) std::atomic_ref<uint32_t>(*(ptr)).load(std::memory_order_relaxed)
 #endif
 
 /* Strict compile-time guard preventing SIMD flag leakage into baseline TUs. */
@@ -58,6 +62,15 @@
     defined(__FMA__) || defined(__F16C__) || defined(__AES__) ||               \
     defined(__VAES__) || defined(__SHA__)
 #error "Lynx baseline translation unit compiled with forbidden non-baseline x86 ISA flag!"
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_SVE2) ||               \
+    defined(__ARM_FEATURE_SME) || defined(__ARM_FEATURE_SHA3) ||               \
+    defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_SHA512) ||            \
+    defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO) ||             \
+    defined(__ARM_FEATURE_SM3) || defined(__ARM_FEATURE_SM4) ||                \
+    defined(__ARM_FEATURE_CRC32) || defined(__ARM_FEATURE_DOTPROD)
+#error "Lynx baseline translation unit compiled with forbidden non-baseline ARM64 ISA flag!"
 #endif
 #endif
 #endif

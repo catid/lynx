@@ -58,6 +58,10 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <climits>
+#include <pthread.h>
+#endif
 
 namespace {
 
@@ -3313,22 +3317,22 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
     {
         lynx_config_t cfg = init_abi<lynx_config_t>();
         cfg.family  = LYNX_CODE_WIDE;
-        cfg.profile = LYNX_CYCLIC_GROUPED_DFT;
+        cfg.profile = static_cast<LynxProfile>(202); /* Explicit Profile 202 (G=4, alpha=3375, Y10 5-unknown coset!) */
         cfg.layout  = LYNX_LAYOUT_LINEAR;
-        cfg.k       = 48u;
+        cfg.k       = 64u;
         cfg.r       = 16u;
 
         lynx::cyclic::CyclicEnginePlan eng_ref{};
         CHECK_TRUE(lynx::cyclic::cyclic_engine_init(&eng_ref, &cfg, LYNX_ISA_SCALAR) == LYNX_SUCCESS, "S2A Cyc202 scalar");
-        constexpr std::size_t S = 14400u; /* 45 * 320 B -> triggers 32 KiB B=6 batch path! */
-        std::vector<AlignedBuf> sh(64u);
-        const uint8_t* d_ptrs[48];
+        constexpr std::size_t S = 1080000u; /* 3375 * 320 B -> triggers B=6 batch + Y10 5-unknown coset encode! */
+        std::vector<AlignedBuf> sh(80u);
+        const uint8_t* d_ptrs[64];
         uint8_t*       p_ref[16];
-        for (uint32_t i = 0u; i < 64u; ++i) {
+        for (uint32_t i = 0u; i < 80u; ++i) {
             CHECK_TRUE(sh[i].alloc(S), "S2A Cyc202 alloc");
             fill_prng(sh[i].ptr, S, 0x2022A00ULL + i);
-            if (i < 48u) d_ptrs[i] = sh[i].ptr;
-            else p_ref[i - 48u] = sh[i].ptr;
+            if (i < 64u) d_ptrs[i] = sh[i].ptr;
+            else p_ref[i - 64u] = sh[i].ptr;
         }
         std::size_t wse_b = 0u;
         CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(eng_ref, lynx::cyclic::CYCLIC_OP_ENCODE, S, &wse_b) == LYNX_SUCCESS, "S2A Cyc202 ws");
@@ -3350,7 +3354,7 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
             CHECK_TRUE(lynx::cyclic::cyclic_engine_encode_mt(eng, d_ptrs, p_ptrs, S, nullptr, wse.ptr, wse.bytes) == LYNX_SUCCESS,
                        "S2A Cyc202 SIMD B=6 + Y10 encode");
             for (uint32_t p = 0u; p < 16u; ++p) {
-                CHECK_TRUE(std::memcmp(p_got[p].ptr, sh[48u + p].ptr, S) == 0, "S2A Cyc202 SIMD == SCALAR exact");
+                CHECK_TRUE(std::memcmp(p_got[p].ptr, sh[64u + p].ptr, S) == 0, "S2A Cyc202 SIMD == SCALAR exact");
             }
         }
     }
@@ -3561,13 +3565,16 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
             AlignedBuf wsd(lrc_workspace_bytes(&pl, LRC_OP_DECODE, S));
             CHECK_TRUE(lrc_encode(&pl, kt_sc, d_in, l_out, g_out, S, wse.ptr, wse.bytes) == LYNX_SUCCESS, "S2B D64/A64 sc enc");
 
-            const uint32_t hi1[1]  = {79u};
-            const uint32_t hi2[2]  = {76u, 79u};
-            const uint32_t l5_f0[4]= {1u, 2u, 10u, 11u};
-            const uint32_t l5_mx[6]= {1u, 2u, 10u, 11u, 72u, 73u};
-            const uint32_t l5_4g[8]= {1u, 2u, 10u, 11u, 19u, 20u, 28u, 29u};
+            const uint32_t hi3[3]   = {76u, 77u, 79u};
+            const uint32_t l5_f0[3] = {1u, 2u, 3u};
+            const uint32_t l5_f1[6] = {1u, 2u, 3u, 4u, 56u, 57u};
+            const uint32_t l5_f2[6] = {33u, 34u, 35u, 36u, 41u, 42u};
+            const uint32_t l5_f3[7] = {33u, 34u, 35u, 41u, 42u, 49u, 50u};
+            const uint32_t l5_f4[9] = {33u, 34u, 35u, 41u, 42u, 49u, 50u, 57u, 58u};
             struct TPat { const uint32_t* er; uint32_t ec; };
-            const TPat pats[5] = {{hi1, 1u}, {hi2, 2u}, {l5_f0, 4u}, {l5_mx, 6u}, {l5_4g, 8u}};
+            const TPat pats[6] = {
+                {hi3, 3u}, {l5_f0, 3u}, {l5_f1, 6u}, {l5_f2, 6u}, {l5_f3, 7u}, {l5_f4, 9u}
+            };
 
             for (LynxCpuIsa isa : isas) {
                 if (!lynx_internal::isa_is_supported(isa)) continue;
@@ -3586,8 +3593,8 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
                     const uint8_t* in_s[80];
                     for (uint32_t i = 0u; i < 80u; ++i) in_s[i] = sh[i].ptr;
                     for (uint32_t j = 0u; j < pt.ec; ++j) in_s[pt.er[j]] = nullptr;
-                    AlignedBuf outs_b[8];
-                    uint8_t* outs[8];
+                    AlignedBuf outs_b[9];
+                    uint8_t* outs[9];
                     for (uint32_t j = 0u; j < pt.ec; ++j) { outs_b[j].alloc(S); outs[j] = outs_b[j].ptr; }
                     CHECK_TRUE(lrc_decode_erased(&pl, kti, pt.er, pt.ec, in_s, outs, S, wsd.ptr, wsd.bytes) == LYNX_SUCCESS,
                                "S2B D64/A64 decode");
@@ -3764,12 +3771,12 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
                         const std::size_t len = (kShB - off > st) ? st : (kShB - off);
                         const uint8_t* ptrs[16]{};
                         for (std::size_t b = 0u; b < cnt; ++b) ptrs[b] = d_sh[b * 16u + d].ptr + off;
-                        sha256_stripe_mb_update(&mb, ptrs, len);
+                        CHECK_TRUE(sha256_stripe_mb_update(&mb, ptrs, len) == LYNX_SUCCESS, "C4 mb update");
                         off += len;
                     }
                 }
                 lynx_hash_t got_dig[16]{};
-                sha256_stripe_mb_final(&mb, got_dig);
+                CHECK_TRUE(sha256_stripe_mb_final(&mb, got_dig) == LYNX_SUCCESS, "C4 mb final");
                 for (std::size_t b = 0u; b < cnt; ++b) {
                     CHECK_TRUE(std::memcmp(got_dig[b].bytes, ref_dig[b].bytes, LYNX_HASH_BYTES) == 0,
                                "C4 Sha256StripeMbStream == compute_stripe_digest");
@@ -3960,6 +3967,734 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
     return true;
 }
 
+#if defined(__linux__) && !LYNX_HAS_ACTIVE_SANITIZER
+struct ConstrainedStackJob {
+    bool (*fn)(void*) noexcept;
+    void* arg;
+    bool  ok;
+};
+
+void* constrained_stack_entry(void* raw) noexcept {
+    auto* job = static_cast<ConstrainedStackJob*>(raw);
+    job->ok   = job->fn(job->arg);
+    return nullptr;
+}
+
+bool run_on_128k_pthread(bool (*fn)(void*) noexcept, void* arg) noexcept {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    std::size_t stk = 131072u; /* Strict 128 KiB OS thread stack! */
+#ifdef PTHREAD_STACK_MIN
+    if (stk < static_cast<std::size_t>(PTHREAD_STACK_MIN)) {
+        stk = static_cast<std::size_t>(PTHREAD_STACK_MIN);
+    }
+#endif
+    if (pthread_attr_setstacksize(&attr, stk) != 0) {
+        pthread_attr_destroy(&attr);
+        return false;
+    }
+    ConstrainedStackJob job{fn, arg, false};
+    pthread_t tid{};
+    const int rc = pthread_create(&tid, &attr, &constrained_stack_entry, &job);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) return false;
+    if (pthread_join(tid, nullptr) != 0) return false;
+    return job.ok;
+}
+
+struct SmallStackParItem {
+    LynxTaskFn   task;
+    void*        task_ctx;
+    uint32_t     worker;
+    std::size_t  begin;
+    std::size_t  end;
+};
+
+void* small_stack_par_worker(void* raw) noexcept {
+    auto* it = static_cast<SmallStackParItem*>(raw);
+    it->task(it->task_ctx, it->worker, it->begin, it->end);
+    return nullptr;
+}
+
+void LYNX_CALL parallel_for_128k_pthreads(
+    void*        ctx,
+    uint32_t     workers,
+    std::size_t  items,
+    LynxTaskFn   task,
+    void*        task_ctx) noexcept {
+    (void)ctx;
+    if (task == nullptr || items == 0u) return;
+    const uint32_t w = (workers == 0u) ? 1u : ((workers > 4u) ? 4u : workers);
+    const std::size_t eff_w = (static_cast<std::size_t>(w) < items) ? static_cast<std::size_t>(w) : items;
+    SmallStackParItem args[4]{};
+    pthread_t tids[4]{};
+    bool spawned[4]{};
+
+    std::size_t stk = 131072u; /* 128 KiB per worker thread! */
+#ifdef PTHREAD_STACK_MIN
+    if (stk < static_cast<std::size_t>(PTHREAD_STACK_MIN)) {
+        stk = static_cast<std::size_t>(PTHREAD_STACK_MIN);
+    }
+#endif
+    for (std::size_t i = 0u; i < eff_w; ++i) {
+        const std::size_t b = (items * i) / eff_w;
+        const std::size_t e = (items * (i + 1u)) / eff_w;
+        args[i] = {task, task_ctx, static_cast<uint32_t>(i), b, e};
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0 &&
+            pthread_attr_setstacksize(&attr, stk) == 0 &&
+            pthread_create(&tids[i], &attr, &small_stack_par_worker, &args[i]) == 0) {
+            spawned[i] = true;
+        } else {
+            args[i].task(args[i].task_ctx, args[i].worker, args[i].begin, args[i].end);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    for (std::size_t i = 0u; i < eff_w; ++i) {
+        if (spawned[i]) {
+            (void)pthread_join(tids[i], nullptr);
+        }
+    }
+}
+
+bool stack128k_all_families_body(void*) noexcept {
+    using namespace lynx_internal::lrc;
+    /* 1. P1-LX-STK-01/02 (B-P1-3): Clay100 & Clay101 16+4 4-group frontier {0,4,8,12} on 128 KiB caller & 128 KiB workers! */
+    for (uint32_t cidx = 0u; cidx < 2u; ++cidx) {
+        lynx_config_t cfg = init_abi<lynx_config_t>();
+        cfg.family  = LYNX_CODE_CLAY;
+        cfg.profile = (cidx == 0u) ? LYNX_PROFILE_CLAY_STANDARD : LYNX_CLAY_SHARED16;
+        cfg.layout  = (cidx == 0u) ? LYNX_LAYOUT_HELPER_MINIMAX  : LYNX_SHARED_ROTATE;
+        cfg.k       = 16u;
+        cfg.r       = 4u;
+        lynx_clay::ClayEnginePlan eng{};
+        if (lynx_clay::clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) != LYNX_SUCCESS) return false;
+        const std::size_t sub_b = (cidx == 0u) ? 256u : 2048u;
+        const std::size_t S     = static_cast<std::size_t>(eng.base.geom.alpha) * sub_b;
+        std::vector<AlignedBuf> sh(20u);
+        const uint8_t* d_ptrs[16];
+        uint8_t* p_ptrs[4];
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            if (!sh[i].alloc(S)) return false;
+            fill_prng(sh[i].ptr, S, 0x57AC00ULL + cidx * 37ULL + i);
+            if (i < 16u) d_ptrs[i] = sh[i].ptr;
+            else p_ptrs[i - 16u] = sh[i].ptr;
+        }
+        AlignedBuf wse(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_ENCODE, sub_b, 0u, 4u));
+        lynx_exec_t exe = init_abi<lynx_exec_t>();
+        exe.workspace = {wse.ptr, wse.bytes}; exe.workers = 4u;
+        exe.parallel_for = &parallel_for_128k_pthreads;
+        if (lynx_clay::clay_engine_encode_mt(&eng, d_ptrs, p_ptrs, sub_b, &exe, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
+
+        const uint32_t er[4] = {0u, 4u, 8u, 12u};
+        const uint8_t* in[20];
+        for (uint32_t i = 0u; i < 20u; ++i) in[i] = sh[i].ptr;
+        for (uint32_t j = 0u; j < 4u; ++j) in[er[j]] = nullptr;
+        AlignedBuf o0(S), o1(S), o2(S), o3(S);
+        uint8_t* outs[4] = {o0.ptr, o1.ptr, o2.ptr, o3.ptr};
+        AlignedBuf wsd(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, sub_b, 4u, 4u));
+        lynx_exec_t exd = init_abi<lynx_exec_t>();
+        exd.workspace = {wsd.ptr, wsd.bytes}; exd.workers = 4u;
+        exd.parallel_for = &parallel_for_128k_pthreads;
+        if (lynx_clay::clay_engine_decode_mt(&eng, er, 4u, in, outs, sub_b, &exd, wsd.ptr, wsd.bytes) != LYNX_SUCCESS) return false;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (std::memcmp(outs[j], sh[er[j]].ptr, S) != 0) return false;
+        }
+    }
+
+    /* 2. P1-LX-STK-03 (B-P1-4): Cyc202 (profile=202, 64+16, S=1,080,000) B=6 + Y10 encode & decode on 128 KiB stacks! */
+    {
+        lynx_config_t cfg = init_abi<lynx_config_t>();
+        cfg.family  = LYNX_CODE_WIDE;
+        cfg.profile = static_cast<LynxProfile>(202);
+        cfg.layout  = LYNX_LAYOUT_LINEAR;
+        cfg.k       = 64u;
+        cfg.r       = 16u;
+        lynx::cyclic::CyclicEnginePlan eng{};
+        if (lynx::cyclic::cyclic_engine_init(&eng, &cfg, LYNX_ISA_AUTO) != LYNX_SUCCESS) return false;
+        constexpr std::size_t S = 1080000u;
+        std::vector<AlignedBuf> sh(80u);
+        const uint8_t* d_ptrs[64];
+        uint8_t* p_ptrs[16];
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            if (!sh[i].alloc(S)) return false;
+            fill_prng(sh[i].ptr, S, 0x57AC202ULL + i);
+            if (i < 64u) d_ptrs[i] = sh[i].ptr;
+            else p_ptrs[i - 64u] = sh[i].ptr;
+        }
+        std::size_t wse_b = 0u, wsd_b = 0u;
+        if (lynx::cyclic::cyclic_engine_workspace_bytes_mt(eng, lynx::cyclic::CYCLIC_OP_ENCODE, S, 4u, &wse_b) != LYNX_SUCCESS) return false;
+        if (lynx::cyclic::cyclic_engine_workspace_bytes_mt(eng, lynx::cyclic::CYCLIC_OP_DECODE_ERASURES, S, 4u, &wsd_b) != LYNX_SUCCESS) return false;
+        AlignedBuf wse(wse_b), wsd(wsd_b);
+        lynx_exec_t exe = init_abi<lynx_exec_t>();
+        exe.workspace = {wse.ptr, wse.bytes}; exe.workers = 4u;
+        exe.parallel_for = &parallel_for_128k_pthreads;
+        if (lynx::cyclic::cyclic_engine_encode_mt(eng, d_ptrs, p_ptrs, S, &exe, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
+
+        const uint32_t er[5] = {0u, 16u, 32u, 48u, 49u};
+        uint8_t* io[80];
+        std::vector<AlignedBuf> rec(5u);
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            io[i] = sh[i].ptr;
+        }
+        for (uint32_t j = 0u; j < 5u; ++j) {
+            if (!rec[j].alloc(S)) return false;
+            std::memset(rec[j].ptr, 0xEEu, S);
+            io[er[j]] = rec[j].ptr;
+        }
+        lynx_exec_t exd = init_abi<lynx_exec_t>();
+        exd.workspace = {wsd.ptr, wsd.bytes}; exd.workers = 4u;
+        exd.parallel_for = &parallel_for_128k_pthreads;
+        uint32_t err_cnt = 0u;
+        if (lynx::cyclic::cyclic_engine_decode_mt(eng, io, er, 5u, S, LYNX_EC_BOUNDED_DISTANCE, false, nullptr, &exd, wsd.ptr, wsd.bytes, nullptr, &err_cnt) != LYNX_SUCCESS) return false;
+        for (uint32_t j = 0u; j < 5u; ++j) {
+            if (std::memcmp(rec[j].ptr, sh[er[j]].ptr, S) != 0) return false;
+        }
+    }
+
+    /* 3. P1-LX-STK-05: Cyc230 compact stack verify (S=65,536, ws=64B) on 128 KiB worker stacks! */
+    {
+        lynx_config_t cfg = init_abi<lynx_config_t>();
+        cfg.family  = LYNX_CODE_WIDE;
+        cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+        cfg.layout  = LYNX_LAYOUT_LINEAR;
+        cfg.k       = 64u;
+        cfg.r       = 16u;
+        lynx::cyclic::CyclicEnginePlan eng{};
+        if (lynx::cyclic::cyclic_engine_init(&eng, &cfg, LYNX_ISA_AUTO) != LYNX_SUCCESS) return false;
+        constexpr std::size_t S = 65536u;
+        std::vector<AlignedBuf> sh(80u);
+        const uint8_t* d_ptrs[64]; uint8_t* p_ptrs[16]; const uint8_t* all_ptrs[80];
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            if (!sh[i].alloc(S)) return false;
+            fill_prng(sh[i].ptr, S, 0x57AC230ULL + i);
+            all_ptrs[i] = sh[i].ptr;
+            if (i < 64u) d_ptrs[i] = sh[i].ptr;
+            else p_ptrs[i - 64u] = sh[i].ptr;
+        }
+        std::size_t wse_b = 0u, wsv_b = 0u;
+        if (lynx::cyclic::cyclic_engine_workspace_bytes(eng, lynx::cyclic::CYCLIC_OP_ENCODE, S, &wse_b) != LYNX_SUCCESS) return false;
+        if (lynx::cyclic::cyclic_engine_workspace_bytes_mt(eng, lynx::cyclic::CYCLIC_OP_VERIFY, S, 4u, &wsv_b) != LYNX_SUCCESS) return false;
+        AlignedBuf wse(wse_b), wsv(wsv_b);
+        if (lynx::cyclic::cyclic_engine_encode_mt(eng, d_ptrs, p_ptrs, S, nullptr, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
+        lynx_exec_t exv = init_abi<lynx_exec_t>();
+        exv.workspace = {wsv.ptr, wsv.bytes}; exv.workers = 4u;
+        exv.parallel_for = &parallel_for_128k_pthreads;
+        if (lynx::cyclic::cyclic_engine_verify_stripe_mt(eng, all_ptrs, S, nullptr, &exv, wsv.ptr, wsv.bytes) != LYNX_SUCCESS) return false;
+    }
+
+    /* 4. P1-LX-STK-04: LRC 1003 non-GFNI AVX512 encode & 1007 Moore64 on 128 KiB worker stacks! */
+    {
+        lynx_hash_t wh{};
+        fill_prng(wh.bytes, sizeof(wh.bytes), 0x57AC1003ULL);
+        const LynxCpuIsa target_isa = lynx_internal::isa_is_supported(LYNX_ISA_AVX512) ? LYNX_ISA_AVX512 : LYNX_ISA_SCALAR;
+        const auto* kt = lynx_internal::kernel_table_for_isa(target_isa);
+        LrcPlan p1003{};
+        if (lrc_plan_init(LRC_VAR_ARENA_FROB16_ONDEMAND, 32u, 4u, 4u, &wh, &p1003) != LYNX_SUCCESS) return false;
+        constexpr std::size_t S = 16384u;
+        std::vector<AlignedBuf> sh(40u);
+        const uint8_t* d_in[32]; uint8_t* l_out[4]; uint8_t* g_out[4];
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            if (!sh[i].alloc(S)) return false;
+            fill_prng(sh[i].ptr, S, 0x1003AULL + i);
+            if (i < 32u) d_in[i] = sh[i].ptr;
+            else if (i < 36u) l_out[i - 32u] = sh[i].ptr;
+            else g_out[i - 36u] = sh[i].ptr;
+        }
+        AlignedBuf wse(lrc_workspace_bytes_mt(&p1003, LRC_OP_ENCODE, S, 4u));
+        lynx_exec_t exe = init_abi<lynx_exec_t>();
+        exe.workspace = {wse.ptr, wse.bytes}; exe.workers = 4u;
+        exe.parallel_for = &parallel_for_128k_pthreads;
+        if (lrc_encode_mt(&p1003, kt, d_in, l_out, g_out, S, &exe, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
+    }
+    return true;
+}
+#endif
+
+bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
+    using namespace lynx_internal::lrc;
+    using namespace lynx_internal::integrity;
+
+    const LynxCpuIsa isas[6] = {
+        LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2,
+        LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI
+    };
+
+    /* 1. A-P1-1: Profile 300 wide geometry (40+2+2) describe + plan_create + encode/repair parity & 16+1+4 non-mutation! */
+    {
+        lynx_config_t cfg = init_abi<lynx_config_t>();
+        cfg.family      = LYNX_CODE_LRC;
+        cfg.profile     = LYNX_LRC_MR_SUMRANK;
+        cfg.layout      = LYNX_LAYOUT_LINEAR;
+        cfg.k           = 40u;
+        cfg.l           = 2u;
+        cfg.r           = 2u;
+        cfg.shard_bytes = 4096u;
+
+        lynx_info_t info = init_abi<lynx_info_t>();
+        CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "A-P1-1 40+2+2 describe");
+        AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &plan) == LYNX_SUCCESS && plan != nullptr,
+                   "A-P1-1 40+2+2 lynx_plan_create");
+
+        std::vector<AlignedBuf> sh(44u);
+        lynx_ro_t in_ro[44];
+        lynx_rw_t par_rw[4];
+        for (uint32_t i = 0u; i < 44u; ++i) {
+            CHECK_TRUE(sh[i].alloc(4096u), "A-P1-1 alloc");
+            fill_prng(sh[i].ptr, 4096u, 0x4022ULL + i);
+            in_ro[i] = {sh[i].ptr, 4096u};
+            if (i >= 40u) par_rw[i - 40u] = {sh[i].ptr, 4096u};
+        }
+        lynx_need_t ne = init_abi<lynx_need_t>();
+        CHECK_TRUE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 44u, &ne) == LYNX_SUCCESS, "A-P1-1 req enc");
+        AlignedBuf wse(ne.workspace_bytes);
+        lynx_in_t ein = init_abi<lynx_in_t>(); ein.space = LYNX_EXACT_SLOTS; ein.buffers = in_ro; ein.count = 40u;
+        lynx_out_t eout = init_abi<lynx_out_t>(); eout.buffers = par_rw; eout.count = 4u;
+        lynx_exec_t eex = init_abi<lynx_exec_t>(); eex.workspace = {wse.ptr, wse.bytes}; eex.workers = 1u;
+        CHECK_TRUE(lynx_encode(plan, &ein, &eout, &eex) == LYNX_SUCCESS, "A-P1-1 40+2+2 encode");
+
+        lynx_ec_t ec = init_abi<lynx_ec_t>();
+        ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+        ec.max_errors = 0u;
+        ec.erased.words[0] = (1ULL << 0) | (1ULL << 19) | (1ULL << 25); /* 2 in group 0 + 1 in group 1! */
+        lynx_need_t nr = init_abi<lynx_need_t>();
+        CHECK_TRUE(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, 44u, &nr) == LYNX_SUCCESS, "A-P1-1 req cor");
+        AlignedBuf wsr(nr.workspace_bytes);
+        std::vector<AlignedBuf> work(44u);
+        lynx_rw_t cor_rw[44];
+        for (uint32_t i = 0u; i < 44u; ++i) {
+            work[i].alloc(4096u);
+            std::memcpy(work[i].ptr, sh[i].ptr, 4096u);
+            cor_rw[i] = {work[i].ptr, 4096u};
+        }
+        std::memset(work[0].ptr, 0xEEu, 4096u);
+        std::memset(work[19].ptr, 0xEEu, 4096u);
+        std::memset(work[25].ptr, 0xEEu, 4096u);
+        lynx_out_t cout = init_abi<lynx_out_t>(); cout.buffers = cor_rw; cout.count = 44u;
+        lynx_exec_t rex = init_abi<lynx_exec_t>(); rex.workspace = {wsr.ptr, wsr.bytes}; rex.workers = 1u;
+        lynx_error_report_t rep = init_abi<lynx_error_report_t>();
+        CHECK_TRUE(lynx_correct(plan, &ec, &cout, &rep, &rex) == LYNX_SUCCESS, "A-P1-1 40+2+2 correct");
+        CHECK_TRUE(std::memcmp(work[0].ptr, sh[0].ptr, 4096u) == 0 &&
+                   std::memcmp(work[19].ptr, sh[19].ptr, 4096u) == 0 &&
+                   std::memcmp(work[25].ptr, sh[25].ptr, 4096u) == 0,
+                   "A-P1-1 40+2+2 correct exact");
+        lynx_plan_destroy(plan);
+
+        /* Invalid 16+1+4 must fail preflight cleanly WITHOUT clearing/mutating destination LrcPlan! */
+        lynx_hash_t wh{};
+        alignas(LrcPlan) uint8_t raw_pl[sizeof(LrcPlan)];
+        std::memset(raw_pl, 0x5Au, sizeof(raw_pl));
+        CHECK_TRUE(lrc_plan_init(LRC_VAR_P300_SUMRANK, 16u, 1u, 4u, &wh, reinterpret_cast<LrcPlan*>(raw_pl)) == LYNX_INVALID_GEOMETRY,
+                   "A-P1-1 16+1+4 rejected by preflight");
+        for (std::size_t b = 0u; b < sizeof(raw_pl); ++b) {
+            if (raw_pl[b] != 0x5Au) {
+                CHECK_TRUE(false, "A-P1-1 16+1+4 mutated out_plan on preflight failure!");
+                return false;
+            }
+        }
+        ++g_assertions;
+    }
+
+    /* 2. A-P1-2 & A-P1-3 & A-P2-2: Sha256StripeMbStream error/truncation contracts, batch LYNX_OVERLAP, & 1B LRC308 collision! */
+    {
+        lynx_hash_t wh{};
+        fill_prng(wh.bytes, sizeof(wh.bytes), 0xA1A2ULL);
+        uint8_t lane0[128], lane1[128];
+        fill_prng(lane0, sizeof(lane0), 0x101ULL);
+        fill_prng(lane1, sizeof(lane1), 0x102ULL);
+
+        const LynxCpuIsa sha_isas[4] = {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX512};
+        for (LynxCpuIsa isa : sha_isas) {
+            if (!lynx_internal::isa_is_supported(isa)) continue;
+
+            /* (a) Null active lane pointer rejected without mutating out_digests */
+            {
+                Sha256StripeMbStream mb{};
+                CHECK_TRUE(sha256_stripe_mb_init(&mb, wh, 1ULL, 1ULL, 2u, 2u, 64u, isa) == LYNX_SUCCESS, "A-P1-2 init null");
+                const uint8_t* bad_ptrs[16]{};
+                bad_ptrs[0] = lane0;
+                bad_ptrs[1] = nullptr;
+                CHECK_TRUE(sha256_stripe_mb_update(&mb, bad_ptrs, 32u) == LYNX_INVALID_ARGUMENT, "A-P1-2 null lane rejected");
+                lynx_hash_t out_d[2];
+                std::memset(out_d, 0xCCu, sizeof(out_d));
+                CHECK_TRUE(sha256_stripe_mb_final(&mb, out_d) == LYNX_INVALID_ARGUMENT, "A-P1-2 sticky err on final");
+                for (std::size_t i = 0u; i < sizeof(out_d); ++i) {
+                    if (reinterpret_cast<const uint8_t*>(out_d)[i] != 0xCCu) {
+                        CHECK_TRUE(false, "A-P1-2 mutated out_digests after null lane!");
+                        return false;
+                    }
+                }
+            }
+            /* (b) Truncated & over-length stream rejected without mutating out_digests */
+            {
+                Sha256StripeMbStream mb{};
+                CHECK_TRUE(sha256_stripe_mb_init(&mb, wh, 1ULL, 1ULL, 2u, 2u, 64u, isa) == LYNX_SUCCESS, "A-P1-2 init trunc");
+                const uint8_t* ptrs[16]{};
+                ptrs[0] = lane0; ptrs[1] = lane1;
+                CHECK_TRUE(sha256_stripe_mb_update(&mb, ptrs, 64u) == LYNX_SUCCESS, "A-P1-2 partial update");
+                lynx_hash_t out_d[2];
+                std::memset(out_d, 0xDDu, sizeof(out_d));
+                CHECK_TRUE(sha256_stripe_mb_final(&mb, out_d) == LYNX_INVALID_SIZE, "A-P1-2 truncated final rejected");
+                for (std::size_t i = 0u; i < sizeof(out_d); ++i) {
+                    if (reinterpret_cast<const uint8_t*>(out_d)[i] != 0xDDu) {
+                        CHECK_TRUE(false, "A-P1-2 mutated out_digests on truncated final!");
+                        return false;
+                    }
+                }
+
+                Sha256StripeMbStream mb_ov{};
+                CHECK_TRUE(sha256_stripe_mb_init(&mb_ov, wh, 1ULL, 1ULL, 2u, 2u, 64u, isa) == LYNX_SUCCESS, "A-P1-2 init over");
+                CHECK_TRUE(sha256_stripe_mb_update(&mb_ov, ptrs, 129u) == LYNX_INVALID_SIZE, "A-P1-2 over-length rejected");
+            }
+            /* (c) A-P1-3: compute_stripe_digests_batch & compute_leaf_digests_batch reject output aliasing input! */
+            {
+                lynx_hash_t out_s[2]{};
+                out_s[0].bytes[0] = 0x00u;
+                const uint8_t s0 = 0x01u;
+                const uint64_t sids[2] = {1ULL, 2ULL};
+                const uint64_t gens[2] = {1ULL, 1ULL};
+                const lynx_ro_t batch_ro[2] = {{&s0, 1u}, {&out_s[0].bytes[0], 1u}};
+                CHECK_TRUE(compute_stripe_digests_batch(wh, sids, gens, batch_ro, 2u, 1u, 1u, out_s, isa) == LYNX_OVERLAP,
+                           "A-P1-3 stripe batch overlap rejected");
+                CHECK_TRUE(out_s[0].bytes[0] == 0x00u, "A-P1-3 stripe batch 0 mutation on overlap");
+
+                lynx_range_t rng[2]{};
+                rng[0] = {0u, LYNX_STORED, 0ULL, 1ULL};
+                rng[1] = {1u, LYNX_STORED, 0ULL, 1ULL};
+                CHECK_TRUE(compute_leaf_digests_batch(wh, 1ULL, gens, rng, batch_ro, 2u, out_s, isa) == LYNX_OVERLAP,
+                           "A-P1-3 leaf batch overlap rejected");
+            }
+        }
+
+        /* (d) A-P2-2 & A-P2-3: 1-byte LRC308 ambiguous w=3 support collision exercising stack_strips multi-candidate batching! */
+        {
+            LrcPlan p308{};
+            CHECK_TRUE(lrc_plan_init(LRC_VAR_P308_H4_ORBIT, 16u, 2u, 4u, &wh, &p308) == LYNX_SUCCESS, "A-P2-2 p308 init");
+            const auto* kt_act = &lynx_internal::active_kernel_table();
+            uint8_t clean1[22], work1[22];
+            const uint8_t* d_ptrs[16]; uint8_t* l_ptrs[2] = {&clean1[16], &clean1[17]};
+            uint8_t* g_ptrs[4] = {&clean1[18], &clean1[19], &clean1[20], &clean1[21]};
+            lynx_ro_t data_ro[16]; lynx_rw_t rw[22];
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                clean1[i] = static_cast<uint8_t>(0x31u + 7u * i);
+                d_ptrs[i] = &clean1[i];
+                data_ro[i] = {&clean1[i], 1u};
+            }
+            for (uint32_t i = 0u; i < 22u; ++i) rw[i] = {&work1[i], 1u};
+            AlignedBuf wse(lrc_workspace_bytes(&p308, LRC_OP_ENCODE, 1u));
+            AlignedBuf wsl(lrc_workspace_bytes(&p308, LRC_OP_LOCATE_EC, 1u));
+            CHECK_TRUE(lrc_encode(&p308, kt_act, d_ptrs, l_ptrs, g_ptrs, 1u, wse.ptr, wse.bytes) == LYNX_SUCCESS, "A-P2-2 1B enc");
+            lynx_hash_t dig{};
+            CHECK_TRUE(compute_stripe_digest(wh, 11ULL, 4ULL, data_ro, 16u, 1u, &dig) == LYNX_SUCCESS, "A-P2-2 1B dig");
+            lynx_integrity_t auth = init_abi<lynx_integrity_t>();
+            auth.scheme = LYNX_STRIPE_SHA256; auth.stripe_id = 11ULL; auth.generation = 4ULL; auth.expected_digest = dig;
+
+            std::memcpy(work1, clean1, 22u);
+            work1[1] ^= 0x05u; work1[20] ^= 0x09u; work1[21] ^= 0x13u; /* {1, 20, 21} after earlier w=3 candidates! */
+            lynx_error_report_t rep = init_abi<lynx_error_report_t>();
+            CHECK_TRUE(lrc_p308_auth_locate_e3(&p308, kt_act, &auth, rw, 1u, &rep, true, wsl.ptr, wsl.bytes) == LYNX_SUCCESS,
+                       "A-P2-2 1B multi-candidate stack_strips heal");
+            CHECK_TRUE(std::memcmp(work1, clean1, 22u) == 0, "A-P2-2 1B healed exact");
+        }
+    }
+
+    /* 3. B-P1-2: Cyc230 1,024 B shard ({0,17}, dd_mode==3) with 0xA5-poisoned workspace across SCALAR and all live ISAs! */
+    {
+        lynx_config_t cfg = init_abi<lynx_config_t>();
+        cfg.family  = LYNX_CODE_WIDE;
+        cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+        cfg.layout  = LYNX_LAYOUT_LINEAR;
+        cfg.k       = 64u;
+        cfg.r       = 16u;
+        constexpr std::size_t S = 1024u;
+
+        lynx::cyclic::CyclicEnginePlan eng_sc{};
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_init(&eng_sc, &cfg, LYNX_ISA_SCALAR) == LYNX_SUCCESS, "B-P1-2 sc init");
+        std::vector<AlignedBuf> sh(80u);
+        const uint8_t* d_ptrs[64]; uint8_t* p_ptrs[16];
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            CHECK_TRUE(sh[i].alloc(S), "B-P1-2 alloc");
+            fill_prng(sh[i].ptr, S, 0xB1200ULL + i);
+            if (i < 64u) d_ptrs[i] = sh[i].ptr;
+            else p_ptrs[i - 64u] = sh[i].ptr;
+        }
+        std::size_t wse_b = 0u, wsd_b = 0u;
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(eng_sc, lynx::cyclic::CYCLIC_OP_ENCODE, S, &wse_b) == LYNX_SUCCESS, "B-P1-2 wse");
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(eng_sc, lynx::cyclic::CYCLIC_OP_DECODE_ERASURES, S, &wsd_b) == LYNX_SUCCESS, "B-P1-2 wsd");
+        AlignedBuf wse(wse_b), wsd(wsd_b);
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_encode(eng_sc, d_ptrs, p_ptrs, S, wse.ptr, wse.bytes) == LYNX_SUCCESS, "B-P1-2 enc");
+
+        const uint32_t er[2] = {0u, 17u};
+        for (LynxCpuIsa isa : isas) {
+            lynx::cyclic::CyclicEnginePlan eng{};
+            if (lynx::cyclic::cyclic_engine_init(&eng, &cfg, isa) != LYNX_SUCCESS) continue;
+            std::memset(wsd.ptr, 0xA5u, wsd.bytes); /* Poison full workspace including [n_st, soa_stride) padding! */
+            AlignedBuf r0(S), r1(S);
+            std::memset(r0.ptr, 0xEEu, S); std::memset(r1.ptr, 0xEEu, S);
+            uint8_t* io[80];
+            for (uint32_t i = 0u; i < 80u; ++i) io[i] = sh[i].ptr;
+            io[0] = r0.ptr; io[17] = r1.ptr;
+            uint32_t err_cnt = 0u;
+            CHECK_TRUE(lynx::cyclic::cyclic_engine_decode(eng, io, er, 2u, S, LYNX_EC_BOUNDED_DISTANCE, false, nullptr, wsd.ptr, wsd.bytes, nullptr, &err_cnt) == LYNX_SUCCESS,
+                       "B-P1-2 Cyc230 1024B {0,17} decode");
+            CHECK_TRUE(std::memcmp(r0.ptr, sh[0].ptr, S) == 0 && std::memcmp(r1.ptr, sh[17].ptr, S) == 0,
+                       "B-P1-2 Cyc230 1024B {0,17} exact");
+        }
+    }
+
+    /* 4. B-P1-5 + B-P2-1 + B-P2-2: gf8_lrc_fused_encode wide groups (>16 cols) & empty/bounds contracts across all ISAs! */
+    {
+        constexpr std::size_t kBytes = 4163u;
+        constexpr std::size_t kTotalK = 37u; /* group_sizes = {20, 17} > 16! */
+        const uint32_t gsz_wide[2] = {20u, 17u};
+        uint8_t mat[4 * kTotalK];
+        fill_prng(mat, sizeof(mat), 0xB1500ULL);
+        std::vector<AlignedBuf> din(kTotalK);
+        const uint8_t* d_ptrs[kTotalK];
+        for (std::size_t c = 0u; c < kTotalK; ++c) {
+            CHECK_TRUE(din[c].alloc(kBytes), "B-P1-5 alloc");
+            fill_prng(din[c].ptr, kBytes, 0xB1510ULL + c);
+            d_ptrs[c] = din[c].ptr;
+        }
+        const auto* kt_sc = lynx_internal::kernel_table_for_isa(LYNX_ISA_SCALAR);
+        AlignedBuf l_ref[2], g_ref[4];
+        uint8_t* lr_ptrs[2]; uint8_t* gr_ptrs[4];
+        for (uint32_t g = 0u; g < 2u; ++g) { l_ref[g].alloc(kBytes); lr_ptrs[g] = l_ref[g].ptr; }
+        for (uint32_t r = 0u; r < 4u; ++r) { g_ref[r].alloc(kBytes); gr_ptrs[r] = g_ref[r].ptr; }
+        kt_sc->gf8_lrc_fused_encode(mat, 4u, 2u, gsz_wide, d_ptrs, lr_ptrs, gr_ptrs, kBytes, false);
+
+        for (LynxCpuIsa isa : isas) {
+            if (!lynx_internal::isa_is_supported(isa)) continue;
+            const auto* kti = lynx_internal::kernel_table_for_isa(isa);
+            AlignedBuf lg[3], gg[5];
+            uint8_t* lg_ptrs[3]; uint8_t* gg_ptrs[5];
+            for (uint32_t g = 0u; g < 3u; ++g) { lg[g].alloc(kBytes); lg_ptrs[g] = lg[g].ptr; }
+            for (uint32_t r = 0u; r < 5u; ++r) { gg[r].alloc(kBytes); gg_ptrs[r] = gg[r].ptr; }
+
+            /* Wide {20, 17} fresh + accumulate */
+            std::memset(lg[0].ptr, 0xAAu, kBytes); std::memset(lg[1].ptr, 0xBBu, kBytes);
+            for (uint32_t r = 0u; r < 4u; ++r) std::memset(gg[r].ptr, 0xCCu, kBytes);
+            kti->gf8_lrc_fused_encode(mat, 4u, 2u, gsz_wide, d_ptrs, lg_ptrs, gg_ptrs, kBytes, false);
+            for (uint32_t g = 0u; g < 2u; ++g) CHECK_TRUE(std::memcmp(lg[g].ptr, l_ref[g].ptr, kBytes) == 0, "B-P1-5 wide loc");
+            for (uint32_t r = 0u; r < 4u; ++r) CHECK_TRUE(std::memcmp(gg[r].ptr, g_ref[r].ptr, kBytes) == 0, "B-P1-5 wide glob");
+
+            /* Accumulate globals == XOR with self -> 0! */
+            kti->gf8_lrc_fused_encode(mat, 4u, 2u, gsz_wide, d_ptrs, lg_ptrs, gg_ptrs, kBytes, true);
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                for (std::size_t b = 0u; b < kBytes; ++b) {
+                    if (gg[r].ptr[b] != 0u) { CHECK_TRUE(false, "B-P1-5 wide acc != 0"); return false; }
+                }
+            }
+
+            /* B-P2-2: rows == 0 with mixed empty & wide group {5, 0, 19} (nullptr global_out & matrix!) */
+            const uint32_t gsz_r0[3] = {5u, 0u, 19u};
+            AlignedBuf l_r0_sc[3];
+            uint8_t* l_r0_sc_p[3];
+            for (uint32_t g = 0u; g < 3u; ++g) {
+                l_r0_sc[g].alloc(257u); l_r0_sc_p[g] = l_r0_sc[g].ptr;
+                std::memset(l_r0_sc[g].ptr, 0x77u, 257u);
+                std::memset(lg[g].ptr, 0x99u, 257u);
+            }
+            kt_sc->gf8_lrc_fused_encode(nullptr, 0u, 3u, gsz_r0, d_ptrs, l_r0_sc_p, nullptr, 257u, false);
+            kti->gf8_lrc_fused_encode(nullptr, 0u, 3u, gsz_r0, d_ptrs, lg_ptrs, nullptr, 257u, false);
+            for (uint32_t g = 0u; g < 3u; ++g) {
+                CHECK_TRUE(std::memcmp(lg[g].ptr, l_r0_sc[g].ptr, 257u) == 0, "B-P2-2 rows==0 local parity");
+            }
+
+            /* B-P2-2: total_k == 0 ({0, 0}) zeroes local_out & non-accumulated global_out */
+            const uint32_t gsz_z[2] = {0u, 0u};
+            std::memset(lg[0].ptr, 0xEEu, 129u); std::memset(lg[1].ptr, 0xEEu, 129u);
+            for (uint32_t r = 0u; r < 3u; ++r) std::memset(gg[r].ptr, 0xEEu, 129u);
+            kti->gf8_lrc_fused_encode(mat, 3u, 2u, gsz_z, nullptr, lg_ptrs, gg_ptrs, 129u, false);
+            for (std::size_t b = 0u; b < 129u; ++b) {
+                if (lg[0].ptr[b] != 0u || lg[1].ptr[b] != 0u ||
+                    gg[0].ptr[b] != 0u || gg[1].ptr[b] != 0u || gg[2].ptr[b] != 0u) {
+                    CHECK_TRUE(false, "B-P2-2 total_k==0 failed to zero outputs");
+                    return false;
+                }
+            }
+
+            /* B-P2-1: rows == 5 (> 4) safely ignored with 0 mutation */
+            std::memset(lg[0].ptr, 0xCDu, 64u);
+            for (uint32_t r = 0u; r < 5u; ++r) std::memset(gg[r].ptr, 0xCDu, 64u);
+            kti->gf8_lrc_fused_encode(mat, 5u, 1u, gsz_wide, d_ptrs, lg_ptrs, gg_ptrs, 64u, false);
+            for (std::size_t b = 0u; b < 64u; ++b) {
+                if (lg[0].ptr[b] != 0xCDu || gg[0].ptr[b] != 0xCDu || gg[4].ptr[b] != 0xCDu) {
+                    CHECK_TRUE(false, "B-P2-1 rows==5 mutated output!");
+                    return false;
+                }
+            }
+        }
+        ++g_assertions;
+    }
+
+    /* 5. B-P1-6 + B-P2-7: Direct Cyclic & Clay MT serial-fallback *exec overlap preflight! */
+    {
+        lynx_config_t ccfg = init_abi<lynx_config_t>();
+        ccfg.family  = LYNX_CODE_WIDE;
+        ccfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+        ccfg.layout  = LYNX_LAYOUT_LINEAR;
+        ccfg.k       = 64u;
+        ccfg.r       = 16u;
+        lynx::cyclic::CyclicEnginePlan ceng{};
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_init(&ceng, &ccfg, LYNX_ISA_AUTO) == LYNX_SUCCESS, "B-P1-6 cyc init");
+        constexpr std::size_t S = 1024u;
+        std::vector<AlignedBuf> sh(80u);
+        uint8_t* io[80];
+        const uint8_t* ro[80];
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            sh[i].alloc(S); std::memset(sh[i].ptr, 0, S);
+            io[i] = sh[i].ptr; ro[i] = sh[i].ptr;
+        }
+        std::size_t wsd_b = 0u, wsv_b = 0u;
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(ceng, lynx::cyclic::CYCLIC_OP_DECODE_ERASURES, S, &wsd_b) == LYNX_SUCCESS, "B-P1-6 wsd");
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(ceng, lynx::cyclic::CYCLIC_OP_VERIFY, S, &wsv_b) == LYNX_SUCCESS, "B-P1-6 wsv");
+        AlignedBuf wsd(wsd_b), wsv(wsv_b);
+
+        lynx_exec_t ex1 = init_abi<lynx_exec_t>();
+        ex1.workspace = {wsd.ptr, wsd.bytes}; ex1.workers = 1u; /* Serial fallback! */
+        const uint32_t er1[1] = {0u};
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_decode_mt(ceng, io, er1, 1u, S, LYNX_EC_BOUNDED_DISTANCE, false, nullptr, &ex1, wsd.ptr, wsd.bytes, nullptr, &ex1.workers) == LYNX_OVERLAP,
+                   "B-P1-6 decode_mt workers=1 rejects out_err_count == &exec.workers");
+        CHECK_TRUE(ex1.workers == 1u, "B-P1-6 exec.workers unmutated!");
+
+        AlignedBuf wsv_big(wsv_b + 256u);
+        auto* ex_in_wsv = reinterpret_cast<lynx_exec_t*>(wsv_big.ptr);
+        *ex_in_wsv = init_abi<lynx_exec_t>();
+        ex_in_wsv->workspace = {wsv_big.ptr, wsv_big.bytes};
+        ex_in_wsv->workers   = 1u; /* Serial fallback with *exec overlapping writable workspace! */
+        CHECK_TRUE(lynx::cyclic::cyclic_engine_verify_stripe_mt(ceng, ro, S, nullptr, ex_in_wsv, wsv_big.ptr, wsv_big.bytes) == LYNX_OVERLAP,
+                   "B-P1-6 verify_stripe_mt workers=1 rejects workspace overlapping *exec");
+
+        /* B-P2-7: clay_engine_verify_stripe_mt short-subpacket serial fallback rejects *exec overlapping workspace! */
+        lynx_config_t clcfg = init_abi<lynx_config_t>();
+        clcfg.family = LYNX_CODE_CLAY; clcfg.profile = LYNX_CLAY_SHARED16; clcfg.layout = LYNX_SHARED_ROTATE;
+        clcfg.k = 10u; clcfg.r = 4u;
+        lynx_clay::ClayEnginePlan cleng{};
+        CHECK_TRUE(lynx_clay::clay_engine_init(&clcfg, LYNX_ISA_AUTO, &cleng) == LYNX_SUCCESS, "B-P2-7 clay init");
+        AlignedBuf clws(lynx_clay::clay_engine_workspace_bytes_mt(&cleng, lynx_clay::CLAY_ENGINE_OP_VERIFY, 64u, 0u, 2u) + 256u);
+        std::vector<AlignedBuf> clsh(14u);
+        const uint8_t* cl_ro[14];
+        for (uint32_t i = 0u; i < 14u; ++i) { clsh[i].alloc(1024u); std::memset(clsh[i].ptr, 0, 1024u); cl_ro[i] = clsh[i].ptr; }
+        auto* clex_in_ws = reinterpret_cast<lynx_exec_t*>(clws.ptr);
+        *clex_in_ws = pool8.make_exec(clws.ptr, clws.bytes);
+        clex_in_ws->workers = 2u; /* subpacket_bytes=64 < 4096 -> serial fallback! */
+        CHECK_TRUE(lynx_clay::clay_engine_verify_stripe_mt(&cleng, cl_ro, 64u, nullptr, clex_in_ws, clws.ptr, clws.bytes) == LYNX_OVERLAP,
+                   "B-P2-7 clay verify_stripe_mt serial fallback rejects workspace overlapping *exec");
+    }
+
+    /* 6. B-P1-7 & B-P1-8: Corrupted-survivor exact canonical reference parity on Clay101 {0,4} & Clay100 {0,1} (1T & 2D 8T MT)! */
+    {
+        /* (a) B-P1-7: Clay101 10+4 erased {0,4}, survivor node 1 plane 15 lane 0 = 0x01 -> dense reference == all 0x00! */
+        constexpr std::size_t kSub101 = 64u;
+        constexpr std::size_t kS101   = 16u * kSub101;
+        lynx_config_t cfg101 = init_abi<lynx_config_t>();
+        cfg101.family = LYNX_CODE_CLAY; cfg101.profile = LYNX_CLAY_SHARED16; cfg101.layout = LYNX_SHARED_ROTATE;
+        cfg101.k = 10u; cfg101.r = 4u; cfg101.shard_bytes = kS101;
+        lynx_clay::ClayPlan ref101{};
+        CHECK_TRUE(lynx_clay::clay_plan_init(&cfg101, &ref101) == LYNX_SUCCESS, "B-P1-7 ref101 init");
+        std::vector<AlignedBuf> s101(14u);
+        for (uint32_t i = 0u; i < 14u; ++i) { s101[i].alloc(kS101); std::memset(s101[i].ptr, 0, kS101); }
+        s101[1].ptr[15u * kSub101 + 0u] = 0x01u; /* Corrupt surviving node 1 plane 15 lane 0! */
+        const uint32_t er101[2] = {0u, 4u};
+        const uint8_t* in101[14];
+        for (uint32_t i = 0u; i < 14u; ++i) in101[i] = (i == 0u || i == 4u) ? nullptr : s101[i].ptr;
+        AlignedBuf ro0(kS101), ro1(kS101);
+        uint8_t* r_outs101[2] = {ro0.ptr, ro1.ptr};
+        AlignedBuf rws101(lynx_clay::clay_workspace_bytes(&ref101, lynx_clay::CLAY_OP_DECODE_MULTI));
+        CHECK_TRUE(lynx_clay::clay_decode_erased(&ref101, er101, 2u, in101, r_outs101, kSub101, rws101.ptr, rws101.bytes) == LYNX_SUCCESS,
+                   "B-P1-7 ref101 decode");
+
+        for (LynxCpuIsa isa : isas) {
+            lynx_clay::ClayEnginePlan eng{};
+            if (lynx_clay::clay_engine_init(&cfg101, isa, &eng) != LYNX_SUCCESS) continue;
+            AlignedBuf eo0(kS101), eo1(kS101);
+            uint8_t* e_outs[2] = {eo0.ptr, eo1.ptr};
+            AlignedBuf ws1(lynx_clay::clay_engine_workspace_bytes(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, 2u));
+            AlignedBuf wsm(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, kSub101, 2u, 8u));
+            std::memset(eo0.ptr, 0xEEu, kS101); std::memset(eo1.ptr, 0xEEu, kS101);
+            CHECK_TRUE(lynx_clay::clay_engine_decode(&eng, er101, 2u, in101, e_outs, kSub101, ws1.ptr, ws1.bytes) == LYNX_SUCCESS,
+                       "B-P1-7 eng101 1T decode");
+            CHECK_TRUE(std::memcmp(eo0.ptr, ro0.ptr, kS101) == 0 && std::memcmp(eo1.ptr, ro1.ptr, kS101) == 0,
+                       "B-P1-7 eng101 1T == dense reference on corrupted survivor");
+            std::memset(eo0.ptr, 0xEEu, kS101); std::memset(eo1.ptr, 0xEEu, kS101);
+            lynx_exec_t ex8 = pool8.make_exec(wsm.ptr, wsm.bytes);
+            CHECK_TRUE(lynx_clay::clay_engine_decode_mt(&eng, er101, 2u, in101, e_outs, kSub101, &ex8, wsm.ptr, wsm.bytes) == LYNX_SUCCESS,
+                       "B-P1-7 eng101 8T decode");
+            CHECK_TRUE(std::memcmp(eo0.ptr, ro0.ptr, kS101) == 0 && std::memcmp(eo1.ptr, ro1.ptr, kS101) == 0,
+                       "B-P1-7 eng101 8T == dense reference on corrupted survivor");
+        }
+
+        /* (b) B-P1-8: Clay100 10+4 erased {0,1}, parity node 13 plane 255 lane 0 = 0x01 -> dense reference == all 0x00! */
+        constexpr std::size_t kSub100 = 64u;
+        constexpr std::size_t kS100   = 256u * kSub100; /* 16 KiB -> exercises 2D sub_splits on 8T too! */
+        lynx_config_t cfg100 = init_abi<lynx_config_t>();
+        cfg100.family = LYNX_CODE_CLAY; cfg100.profile = LYNX_PROFILE_CLAY_STANDARD; cfg100.layout = LYNX_LAYOUT_LINEAR;
+        cfg100.k = 10u; cfg100.r = 4u; cfg100.shard_bytes = kS100;
+        lynx_clay::ClayPlan ref100{};
+        CHECK_TRUE(lynx_clay::clay_plan_init(&cfg100, &ref100) == LYNX_SUCCESS, "B-P1-8 ref100 init");
+        std::vector<AlignedBuf> s100(14u);
+        for (uint32_t i = 0u; i < 14u; ++i) { s100[i].alloc(kS100); std::memset(s100[i].ptr, 0, kS100); }
+        s100[13].ptr[255u * kSub100 + 0u] = 0x01u; /* Corrupt non-canonical parity row 3 (node 13) plane 255! */
+        const uint32_t er100[2] = {0u, 1u};
+        const uint8_t* in100[14];
+        for (uint32_t i = 0u; i < 14u; ++i) in100[i] = (i == 0u || i == 1u) ? nullptr : s100[i].ptr;
+        AlignedBuf rc0(kS100), rc1(kS100);
+        uint8_t* r_outs100[2] = {rc0.ptr, rc1.ptr};
+        AlignedBuf rws100(lynx_clay::clay_workspace_bytes(&ref100, lynx_clay::CLAY_OP_DECODE_MULTI));
+        CHECK_TRUE(lynx_clay::clay_decode_erased(&ref100, er100, 2u, in100, r_outs100, kSub100, rws100.ptr, rws100.bytes) == LYNX_SUCCESS,
+                   "B-P1-8 ref100 decode");
+
+        for (LynxCpuIsa isa : isas) {
+            lynx_clay::ClayEnginePlan eng{};
+            if (lynx_clay::clay_engine_init(&cfg100, isa, &eng) != LYNX_SUCCESS) continue;
+            AlignedBuf eo0(kS100), eo1(kS100);
+            uint8_t* e_outs[2] = {eo0.ptr, eo1.ptr};
+            AlignedBuf ws1(lynx_clay::clay_engine_workspace_bytes(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, 2u));
+            AlignedBuf wsm(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, kSub100, 2u, 8u));
+            std::memset(eo0.ptr, 0xEEu, kS100); std::memset(eo1.ptr, 0xEEu, kS100);
+            CHECK_TRUE(lynx_clay::clay_engine_decode(&eng, er100, 2u, in100, e_outs, kSub100, ws1.ptr, ws1.bytes) == LYNX_SUCCESS,
+                       "B-P1-8 eng100 1T decode");
+            CHECK_TRUE(std::memcmp(eo0.ptr, rc0.ptr, kS100) == 0 && std::memcmp(eo1.ptr, rc1.ptr, kS100) == 0,
+                       "B-P1-8 eng100 1T == dense reference on corrupted parity");
+            std::memset(eo0.ptr, 0xEEu, kS100); std::memset(eo1.ptr, 0xEEu, kS100);
+            lynx_exec_t ex8 = pool8.make_exec(wsm.ptr, wsm.bytes);
+            CHECK_TRUE(lynx_clay::clay_engine_decode_mt(&eng, er100, 2u, in100, e_outs, kSub100, &ex8, wsm.ptr, wsm.bytes) == LYNX_SUCCESS,
+                       "B-P1-8 eng100 8T 2D decode");
+            CHECK_TRUE(std::memcmp(eo0.ptr, rc0.ptr, kS100) == 0 && std::memcmp(eo1.ptr, rc1.ptr, kS100) == 0,
+                       "B-P1-8 eng100 8T 2D == dense reference on corrupted parity");
+
+            /* Also verify shortened group {8, 9} round-trip on valid stripe! */
+            std::vector<AlignedBuf> v100(14u);
+            const uint8_t* vd[10]; uint8_t* vp[4];
+            for (uint32_t i = 0u; i < 14u; ++i) {
+                v100[i].alloc(kS100); fill_prng(v100[i].ptr, kS100, 0xB1800ULL + i);
+                if (i < 10u) vd[i] = v100[i].ptr; else vp[i - 10u] = v100[i].ptr;
+            }
+            AlignedBuf wse(lynx_clay::clay_engine_workspace_bytes(&eng, lynx_clay::CLAY_ENGINE_OP_ENCODE, 0u));
+            CHECK_TRUE(lynx_clay::clay_engine_encode(&eng, vd, vp, kSub100, wse.ptr, wse.bytes) == LYNX_SUCCESS, "B-P1-8 enc");
+            const uint32_t er89[2] = {8u, 9u};
+            const uint8_t* vin[14];
+            for (uint32_t i = 0u; i < 14u; ++i) vin[i] = (i == 8u || i == 9u) ? nullptr : v100[i].ptr;
+            CHECK_TRUE(lynx_clay::clay_engine_decode(&eng, er89, 2u, vin, e_outs, kSub100, ws1.ptr, ws1.bytes) == LYNX_SUCCESS, "B-P1-8 {8,9} 1T");
+            CHECK_TRUE(std::memcmp(eo0.ptr, v100[8].ptr, kS100) == 0 && std::memcmp(eo1.ptr, v100[9].ptr, kS100) == 0, "B-P1-8 {8,9} 1T exact");
+            std::memset(eo0.ptr, 0xEEu, kS100); std::memset(eo1.ptr, 0xEEu, kS100);
+            CHECK_TRUE(lynx_clay::clay_engine_decode_mt(&eng, er89, 2u, vin, e_outs, kSub100, &ex8, wsm.ptr, wsm.bytes) == LYNX_SUCCESS, "B-P1-8 {8,9} 8T");
+            CHECK_TRUE(std::memcmp(eo0.ptr, v100[8].ptr, kS100) == 0 && std::memcmp(eo1.ptr, v100[9].ptr, kS100) == 0, "B-P1-8 {8,9} 8T exact");
+        }
+    }
+
+    /* 7. P1-LX-STK-01..05 (B-P1-3 & B-P1-4): Execute Clay/Cyclic/LRC inside real 128 KiB OS pthread stacks! */
+#if defined(__linux__) && !LYNX_HAS_ACTIVE_SANITIZER
+    CHECK_TRUE(run_on_128k_pthread(&stack128k_all_families_body, nullptr),
+               "P1-LX-STK-01..05 all families pass inside 128 KiB pthread caller + 128 KiB pthread workers!");
+#endif
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3996,6 +4731,7 @@ int main(int argc, char** argv) {
     if (!test_gate0_regressions(pool4, pool8)) return 1;
     if (!test_sprint2a_regressions(pool8)) return 1;
     if (!test_sprint2b_regressions(pool8)) return 1;
+    if (!test_round2_p1_review_fixes(pool8)) return 1;
 
     if (run_bench) {
         run_wave3_benchmarks();

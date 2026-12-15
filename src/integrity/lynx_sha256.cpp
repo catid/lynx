@@ -193,6 +193,9 @@ LynxResult validate_leaf_range_and_payload(
     if (payload == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
+    if (reinterpret_cast<std::uintptr_t>(payload) > UINTPTR_MAX - payload_bytes) {
+        return LYNX_OVERFLOW;
+    }
     return LYNX_SUCCESS;
 }
 
@@ -853,10 +856,16 @@ LynxResult compute_leaf_digests_batch(
         payloads == nullptr || out_digests == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (count > SIZE_MAX / sizeof(uint64_t) ||
-        count > SIZE_MAX / sizeof(lynx_range_t) ||
-        count > SIZE_MAX / sizeof(lynx_ro_t) ||
-        count > SIZE_MAX / sizeof(lynx_hash_t)) {
+    AddrSpan wire_span{};
+    AddrSpan gens_span{};
+    AddrSpan ranges_span{};
+    AddrSpan payloads_span{};
+    AddrSpan out_span{};
+    if (!make_addr_span(&wire_hash, 1u, sizeof(lynx_hash_t), &wire_span) ||
+        !make_addr_span(leaf_generations, count, sizeof(uint64_t), &gens_span) ||
+        !make_addr_span(ranges, count, sizeof(lynx_range_t), &ranges_span) ||
+        !make_addr_span(payloads, count, sizeof(lynx_ro_t), &payloads_span) ||
+        !make_addr_span(out_digests, count, sizeof(lynx_hash_t), &out_span)) {
         return LYNX_OVERFLOW;
     }
     for (std::size_t i = 0u; i < count; ++i) {
@@ -864,6 +873,21 @@ LynxResult compute_leaf_digests_batch(
             validate_leaf_range_and_payload(ranges[i], payloads[i].data, payloads[i].bytes);
         if (valid_rc != LYNX_SUCCESS) {
             return valid_rc;
+        }
+    }
+    if (addr_spans_overlap(out_span, wire_span) ||
+        addr_spans_overlap(out_span, gens_span) ||
+        addr_spans_overlap(out_span, ranges_span) ||
+        addr_spans_overlap(out_span, payloads_span)) {
+        return LYNX_OVERLAP;
+    }
+    for (std::size_t i = 0u; i < count; ++i) {
+        AddrSpan pl_span{};
+        if (!make_addr_span(payloads[i].data, payloads[i].bytes, 1u, &pl_span)) {
+            return LYNX_OVERFLOW;
+        }
+        if (addr_spans_overlap(out_span, pl_span)) {
+            return LYNX_OVERLAP;
         }
     }
 
@@ -929,17 +953,24 @@ LynxResult sha256_stripe_mb_init(
     else if (lanes == 8u) lane_shift = 3u;
     else if (lanes == 16u) lane_shift = 4u;
 
-    mb->compress_fn = compress_fn;
-    mb->lanes       = lanes;
-    mb->lane_shift  = lane_shift;
-    mb->count       = count;
+    const uint64_t expected_total =
+        63ULL + static_cast<uint64_t>(k) * static_cast<uint64_t>(shard_bytes);
+    mb->compress_fn          = compress_fn;
+    mb->lanes                = lanes;
+    mb->lane_shift           = lane_shift;
+    mb->count                = count;
+    mb->expected_total_bytes = expected_total;
+    mb->sticky_err           = LYNX_SUCCESS;
     if (lane_shift == 0u || compress_fn == nullptr || count == 1u) {
         mb->use_scalar  = true;
         mb->buf_len     = 0u;
-        mb->total_bytes = 0u;
+        mb->total_bytes = 63u;
         for (std::size_t b = 0u; b < count; ++b) {
             sha256_init(&mb->scalar_ctx[b]);
-            (void)sha256_update_checked(&mb->scalar_ctx[b], hdr, 63u);
+            if (!sha256_update_checked(&mb->scalar_ctx[b], hdr, 63u)) {
+                mb->sticky_err = LYNX_OVERFLOW;
+                return LYNX_OVERFLOW;
+            }
         }
         return LYNX_SUCCESS;
     }
@@ -961,18 +992,50 @@ LynxResult sha256_stripe_mb_init(
     return LYNX_SUCCESS;
 }
 
-void sha256_stripe_mb_update(
+LynxResult sha256_stripe_mb_update(
     Sha256StripeMbStream* mb,
     const uint8_t* const  lane_ptrs[16u],
     std::size_t           len) noexcept {
-    if (mb == nullptr || len == 0u) {
-        return;
+    if (mb == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (mb->sticky_err != LYNX_SUCCESS) {
+        return mb->sticky_err;
+    }
+    if (len == 0u) {
+        return LYNX_SUCCESS;
+    }
+    if (lane_ptrs == nullptr || mb->count == 0u || mb->count > 16u) {
+        mb->sticky_err = LYNX_INVALID_ARGUMENT;
+        return LYNX_INVALID_ARGUMENT;
+    }
+    for (std::size_t b = 0u; b < mb->count; ++b) {
+        if (lane_ptrs[b] == nullptr) {
+            mb->sticky_err = LYNX_INVALID_ARGUMENT;
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (reinterpret_cast<std::uintptr_t>(lane_ptrs[b]) > UINTPTR_MAX - len) {
+            mb->sticky_err = LYNX_OVERFLOW;
+            return LYNX_OVERFLOW;
+        }
+    }
+    if (static_cast<uint64_t>(len) > kSha256MaxBytes - mb->total_bytes) {
+        mb->sticky_err = LYNX_OVERFLOW;
+        return LYNX_OVERFLOW;
+    }
+    if (static_cast<uint64_t>(len) > mb->expected_total_bytes - mb->total_bytes) {
+        mb->sticky_err = LYNX_INVALID_SIZE;
+        return LYNX_INVALID_SIZE;
     }
     if (mb->use_scalar) {
         for (std::size_t b = 0u; b < mb->count; ++b) {
-            (void)sha256_update_checked(&mb->scalar_ctx[b], lane_ptrs[b], len);
+            if (!sha256_update_checked(&mb->scalar_ctx[b], lane_ptrs[b], len)) {
+                mb->sticky_err = LYNX_OVERFLOW;
+                return LYNX_OVERFLOW;
+            }
         }
-        return;
+        mb->total_bytes += static_cast<uint64_t>(len);
+        return LYNX_SUCCESS;
     }
 
     mb->total_bytes += static_cast<uint64_t>(len);
@@ -988,7 +1051,7 @@ void sha256_stripe_mb_update(
                 std::memcpy(mb->lane_buf[b] + mb->buf_len, lane_ptrs[b], len);
             }
             mb->buf_len += len;
-            return;
+            return LYNX_SUCCESS;
         }
         for (std::size_t b = 0u; b < count; ++b) {
             std::memcpy(mb->lane_buf[b] + mb->buf_len, lane_ptrs[b], need);
@@ -1025,19 +1088,49 @@ void sha256_stripe_mb_update(
         }
         mb->buf_len = rem;
     }
+    return LYNX_SUCCESS;
 }
 
-void sha256_stripe_mb_final(
+LynxResult sha256_stripe_mb_final(
     Sha256StripeMbStream* mb,
     lynx_hash_t*          out_digests) noexcept {
     if (mb == nullptr || out_digests == nullptr) {
-        return;
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (mb->sticky_err != LYNX_SUCCESS) {
+        return mb->sticky_err;
+    }
+    if (mb->count == 0u || mb->count > 16u) {
+        mb->sticky_err = LYNX_INVALID_ARGUMENT;
+        return LYNX_INVALID_ARGUMENT;
+    }
+    AddrSpan out_span{};
+    AddrSpan mb_span{};
+    if (!make_addr_span(out_digests, mb->count, sizeof(lynx_hash_t), &out_span) ||
+        !make_addr_span(mb, 1u, sizeof(Sha256StripeMbStream), &mb_span)) {
+        mb->sticky_err = LYNX_OVERFLOW;
+        return LYNX_OVERFLOW;
+    }
+    if (addr_spans_overlap(out_span, mb_span)) {
+        mb->sticky_err = LYNX_OVERLAP;
+        return LYNX_OVERLAP;
+    }
+    if (mb->total_bytes != mb->expected_total_bytes || mb->total_bytes > kSha256MaxBytes) {
+        mb->sticky_err = LYNX_INVALID_SIZE;
+        return LYNX_INVALID_SIZE;
     }
     if (mb->use_scalar) {
+        lynx_hash_t tmp_out[16u]{};
         for (std::size_t b = 0u; b < mb->count; ++b) {
-            sha256_final(&mb->scalar_ctx[b], out_digests[b].bytes);
+            if (mb->scalar_ctx[b].total_bytes != mb->expected_total_bytes ||
+                !sha256_final_checked(&mb->scalar_ctx[b], tmp_out[b].bytes)) {
+                mb->sticky_err = LYNX_INVALID_SIZE;
+                return LYNX_INVALID_SIZE;
+            }
         }
-        return;
+        std::memcpy(out_digests, tmp_out, mb->count * sizeof(lynx_hash_t));
+        mb->sticky_err = LYNX_INVALID_ARGUMENT;
+        return LYNX_SUCCESS;
     }
 
     const std::size_t lanes      = mb->lanes;
@@ -1086,6 +1179,8 @@ void sha256_stripe_mb_final(
             sha_store_be32(out_digests[b].bytes + r * 4u, mb->st[g][r * lanes + l]);
         }
     }
+    mb->sticky_err = LYNX_INVALID_ARGUMENT;
+    return LYNX_SUCCESS;
 }
 
 LynxResult compute_stripe_digests_batch(
@@ -1111,10 +1206,16 @@ LynxResult compute_stripe_digests_batch(
         return LYNX_OVERFLOW;
     }
     const std::size_t total_ro = batch_count * k;
-    if (reinterpret_cast<uintptr_t>(stripe_ids) > UINTPTR_MAX - batch_count * sizeof(uint64_t) ||
-        reinterpret_cast<uintptr_t>(generations) > UINTPTR_MAX - batch_count * sizeof(uint64_t) ||
-        reinterpret_cast<uintptr_t>(batch_data_shards) > UINTPTR_MAX - total_ro * sizeof(lynx_ro_t) ||
-        reinterpret_cast<uintptr_t>(out_digests) > UINTPTR_MAX - batch_count * sizeof(lynx_hash_t)) {
+    AddrSpan wire_span{};
+    AddrSpan sids_span{};
+    AddrSpan gens_span{};
+    AddrSpan shards_arr_span{};
+    AddrSpan out_span{};
+    if (!make_addr_span(&wire_hash, 1u, sizeof(lynx_hash_t), &wire_span) ||
+        !make_addr_span(stripe_ids, batch_count, sizeof(uint64_t), &sids_span) ||
+        !make_addr_span(generations, batch_count, sizeof(uint64_t), &gens_span) ||
+        !make_addr_span(batch_data_shards, total_ro, sizeof(lynx_ro_t), &shards_arr_span) ||
+        !make_addr_span(out_digests, batch_count, sizeof(lynx_hash_t), &out_span)) {
         return LYNX_OVERFLOW;
     }
     for (std::size_t idx = 0u; idx < total_ro; ++idx) {
@@ -1128,6 +1229,23 @@ LynxResult compute_stripe_digests_batch(
         if (sl.data != nullptr &&
             reinterpret_cast<uintptr_t>(sl.data) > UINTPTR_MAX - sl.bytes) {
             return LYNX_OVERFLOW;
+        }
+    }
+    if (addr_spans_overlap(out_span, wire_span) ||
+        addr_spans_overlap(out_span, sids_span) ||
+        addr_spans_overlap(out_span, gens_span) ||
+        addr_spans_overlap(out_span, shards_arr_span)) {
+        return LYNX_OVERLAP;
+    }
+    if (shard_bytes > 0u) {
+        for (std::size_t idx = 0u; idx < total_ro; ++idx) {
+            AddrSpan sl_span{};
+            if (!make_addr_span(batch_data_shards[idx].data, shard_bytes, 1u, &sl_span)) {
+                return LYNX_OVERFLOW;
+            }
+            if (addr_spans_overlap(out_span, sl_span)) {
+                return LYNX_OVERLAP;
+            }
         }
     }
 
@@ -1187,9 +1305,14 @@ LynxResult verify_stripe_digests_batch(
         return LYNX_OVERFLOW;
     }
     const std::size_t total_ro = batch_count * k;
-    if (reinterpret_cast<uintptr_t>(auths) > UINTPTR_MAX - batch_count * sizeof(lynx_integrity_t) ||
-        reinterpret_cast<uintptr_t>(batch_data_shards) > UINTPTR_MAX - total_ro * sizeof(lynx_ro_t) ||
-        reinterpret_cast<uintptr_t>(out_matches) > UINTPTR_MAX - batch_count * sizeof(bool)) {
+    AddrSpan wire_span{};
+    AddrSpan auths_span{};
+    AddrSpan shards_arr_span{};
+    AddrSpan matches_span{};
+    if (!make_addr_span(&wire_hash, 1u, sizeof(lynx_hash_t), &wire_span) ||
+        !make_addr_span(auths, batch_count, sizeof(lynx_integrity_t), &auths_span) ||
+        !make_addr_span(batch_data_shards, total_ro, sizeof(lynx_ro_t), &shards_arr_span) ||
+        !make_addr_span(out_matches, batch_count, sizeof(bool), &matches_span)) {
         return LYNX_OVERFLOW;
     }
     for (std::size_t b = 0u; b < batch_count; ++b) {
@@ -1215,6 +1338,22 @@ LynxResult verify_stripe_digests_batch(
         if (sl.data != nullptr &&
             reinterpret_cast<uintptr_t>(sl.data) > UINTPTR_MAX - sl.bytes) {
             return LYNX_OVERFLOW;
+        }
+    }
+    if (addr_spans_overlap(matches_span, wire_span) ||
+        addr_spans_overlap(matches_span, auths_span) ||
+        addr_spans_overlap(matches_span, shards_arr_span)) {
+        return LYNX_OVERLAP;
+    }
+    if (shard_bytes > 0u) {
+        for (std::size_t idx = 0u; idx < total_ro; ++idx) {
+            AddrSpan sl_span{};
+            if (!make_addr_span(batch_data_shards[idx].data, shard_bytes, 1u, &sl_span)) {
+                return LYNX_OVERFLOW;
+            }
+            if (addr_spans_overlap(matches_span, sl_span)) {
+                return LYNX_OVERLAP;
+            }
         }
     }
 
@@ -1276,9 +1415,12 @@ LynxResult verify_leaf_digests_for_isa(
     if (auth->leaves == nullptr || auth->leaf_count != count) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (count > SIZE_MAX / sizeof(lynx_leaf_t) ||
-        count > SIZE_MAX / sizeof(lynx_range_t) ||
-        count > SIZE_MAX / sizeof(lynx_ro_t)) {
+    AddrSpan leaves_span{};
+    AddrSpan ranges_span{};
+    AddrSpan payloads_span{};
+    if (!make_addr_span(auth->leaves, count, sizeof(lynx_leaf_t), &leaves_span) ||
+        !make_addr_span(ranges, count, sizeof(lynx_range_t), &ranges_span) ||
+        !make_addr_span(payloads, count, sizeof(lynx_ro_t), &payloads_span)) {
         return LYNX_OVERFLOW;
     }
 

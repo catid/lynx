@@ -2126,15 +2126,16 @@ void moore64_eval_all8_strip(
         }
     }
 
+    static constexpr std::size_t kMooreSubStrip = 192u; /* 3xZMM (64B-aligned rows, 40 * 192 = 7,680 B < 10 KiB frame) */
     const bool has_hi = (ncols_q[2] > 0u || ncols_q[3] > 0u);
-    alignas(64) uint8_t eo_buf[16][512];
-    alignas(64) uint8_t s8_ev_buf[8][512];
-    alignas(64) uint8_t s8_od_buf[8][512];
-    alignas(64) uint8_t q1_buf[8][512];
+    alignas(64) uint8_t eo_buf[16][kMooreSubStrip];
+    alignas(64) uint8_t s8_ev_buf[8][kMooreSubStrip];
+    alignas(64) uint8_t s8_od_buf[8][kMooreSubStrip];
+    alignas(64) uint8_t q1_buf[8][kMooreSubStrip];
 
-    for (std::size_t sub_off = 0u; sub_off < bytes; sub_off += 512u) {
+    for (std::size_t sub_off = 0u; sub_off < bytes; sub_off += kMooreSubStrip) {
         const std::size_t rem_s = bytes - sub_off;
-        const std::size_t sub_b = (rem_s < 512u) ? rem_s : 512u;
+        const std::size_t sub_b = (rem_s < kMooreSubStrip) ? rem_s : kMooreSubStrip;
 
         if (has_s8) {
             for (uint32_t g = g_start; g < 8u; ++g) {

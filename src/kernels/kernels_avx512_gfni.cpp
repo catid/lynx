@@ -4015,9 +4015,7 @@ LYNX_NOINLINE void t16_cauchy145_avx512_gfni(
     alignas(64) uint8_t dx_buf_storage[16][64];
     uint8_t (*acc_hi)[64] = acc_hi_storage;
     uint8_t (*dx_buf)[64] = dx_buf_storage;
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : "+r"(acc_hi), "+r"(dx_buf) :: "memory");
-#endif
+    LYNX_FORCE_REG2_MEM(acc_hi, dx_buf);
     const std::size_t full_bytes = (bytes / 64u) * 64u;
     if (xor_diag_into_y) {
         if (full_bytes > 0u) {
@@ -4406,12 +4404,36 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
     uint8_t* const*       global_out,
     std::size_t           bytes,
     bool                  accumulate_globals) noexcept {
-    if (bytes == 0u || rows == 0u || rows > 4u) {
+    if (bytes == 0u || rows > 4u) {
         return;
     }
     std::size_t total_k = 0u;
     for (std::size_t g = 0u; g < num_groups; ++g) {
         total_k += group_sizes[g];
+    }
+    if (total_k == 0u) {
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            std::memset(local_out[g], 0, bytes);
+        }
+        if (!accumulate_globals) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(global_out[r], 0, bytes);
+            }
+        }
+        return;
+    }
+    if (rows == 0u) {
+        std::size_t col = 0u;
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            const std::size_t sz = group_sizes[g];
+            if (sz == 0u) {
+                std::memset(local_out[g], 0, bytes);
+            } else {
+                xor_multi_region_avx512_gfni(local_out[g], data_in + col, sz, bytes, false);
+                col += sz;
+            }
+        }
+        return;
     }
     constexpr std::size_t kStrip = 4096u;
     for (std::size_t strip_off = 0u; strip_off < bytes; strip_off += kStrip) {
@@ -4426,6 +4448,10 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
         bool acc_glob = accumulate_globals;
         for (std::size_t g = 0u; g < num_groups; ++g) {
             const std::size_t sz = group_sizes[g];
+            if (sz == 0u) {
+                std::memset(local_out[g] + strip_off, 0, len);
+                continue;
+            }
             bool acc_loc = false;
             for (std::size_t s = 0u; s < sz; s += 4u) {
                 const std::size_t cb = (sz - s >= 4u) ? 4u : (sz - s);

@@ -169,6 +169,8 @@ struct Sha256StripeMbStream {
     std::size_t          count;
     std::size_t          buf_len;
     uint64_t             total_bytes;
+    uint64_t             expected_total_bytes;
+    LynxResult           sticky_err;
     bool                 use_scalar;
 };
 
@@ -182,12 +184,12 @@ LynxResult sha256_stripe_mb_init(
     std::size_t           shard_bytes,
     LynxCpuIsa            isa) noexcept;
 
-void sha256_stripe_mb_update(
+LynxResult sha256_stripe_mb_update(
     Sha256StripeMbStream* mb,
     const uint8_t* const  lane_ptrs[16u],
     std::size_t           len) noexcept;
 
-void sha256_stripe_mb_final(
+LynxResult sha256_stripe_mb_final(
     Sha256StripeMbStream* mb,
     lynx_hash_t*          out_digests) noexcept;
 

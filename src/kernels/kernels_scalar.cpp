@@ -1896,6 +1896,9 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_scalar(
     uint8_t* const*       global_out,
     std::size_t           bytes,
     bool                  accumulate_globals) noexcept {
+    if (bytes == 0u || rows > 4u) {
+        return;
+    }
     std::size_t total_k = 0u;
     for (std::size_t g = 0u; g < num_groups; ++g) {
         total_k += group_sizes[g];

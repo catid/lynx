@@ -445,7 +445,7 @@ inline void build_dft_group_coset16_plan(const DftPlan&         plan,
     out->valid = true;
 }
 
-// Evaluates 15 or 16 Vandermonde rows across `len` bytes using <= 2048 B L1d strips via `kt.dft15_pfa`.
+// Evaluates 15 or 16 Vandermonde rows across `len` bytes using 256 B L1d strips & 1 shared coset buffer (~4.6 KiB frame).
 LYNX_NOINLINE void eval_dft_group_coset16(const lynx_internal::KernelTable& kt,
                                           const DftGroupCoset16Plan&        cplan,
                                           uint32_t                          num_rows,
@@ -453,79 +453,41 @@ LYNX_NOINLINE void eval_dft_group_coset16(const lynx_internal::KernelTable& kt,
                                           uint8_t* const*                   out_rows,
                                           size_t                            total_len,
                                           bool                              accumulate) noexcept {
-    static constexpr size_t kStrip = 2048u;
+    static constexpr size_t kStrip = 256u;
     alignas(64) uint8_t zero_s[kStrip] = {};
-    alignas(64) uint8_t f0_buf[kDftM * kStrip];
-    alignas(64) uint8_t f1_buf[kDftM * kStrip];
+    alignas(64) uint8_t f_buf[kDftM * kStrip];
 
-    uint8_t* f0_p[kDftM];
-    uint8_t* f1_p[kDftM];
+    uint8_t* f_p[kDftM];
     for (uint32_t r = 0u; r < kDftM; ++r) {
-        f0_p[r] = f0_buf + static_cast<size_t>(r) * kStrip;
-        f1_p[r] = f1_buf + static_cast<size_t>(r) * kStrip;
+        f_p[r] = f_buf + static_cast<size_t>(r) * kStrip;
     }
-    const uint8_t* in0[kDftM];
-    const uint8_t* in1[kDftM];
+    const uint8_t* in_q[kDftM];
 
     for (size_t off = 0u; off < total_len; off += kStrip) {
         const size_t len = (total_len - off < kStrip) ? (total_len - off) : kStrip;
-        if (cplan.has_coset[0]) {
+        bool cur_acc = accumulate;
+        for (uint32_t q = 0u; q < 2u; ++q) {
+            if (!cplan.has_coset[q]) {
+                continue;
+            }
             for (uint32_t s = 0u; s < kDftM; ++s) {
-                const int16_t ci = cplan.ci_of_slot[0][s];
-                in0[s] = (ci >= 0) ? (in_ci[ci] + off) : zero_s;
+                const int16_t ci = cplan.ci_of_slot[q][s];
+                in_q[s] = (ci >= 0) ? (in_ci[ci] + off) : zero_s;
             }
-            kt.dft15_pfa(false, in0, f0_p, len);
-        }
-        if (cplan.has_coset[1]) {
-            for (uint32_t s = 0u; s < kDftM; ++s) {
-                const int16_t ci = cplan.ci_of_slot[1][s];
-                in1[s] = (ci >= 0) ? (in_ci[ci] + off) : zero_s;
-            }
-            kt.dft15_pfa(false, in1, f1_p, len);
-        }
-
-        if (cplan.has_coset[0] && cplan.has_coset[1]) {
-            if (accumulate) {
-                const uint8_t* x2[2] = {f0_p[0], f1_p[0]};
-                kt.xor_multi_region(out_rows[0] + off, x2, 2u, len, true);
-            } else {
-                kt.xor_diff(f0_p[0], f1_p[0], out_rows[0] + off, len);
-            }
+            kt.dft15_pfa(false, in_q, f_p, len);
+            if (cur_acc) kt.xor_acc(out_rows[0] + off, f_p[0], len);
+            else         memcpy(out_rows[0] + off, f_p[0], len);
             for (uint32_t row = 1u; row < kDftM; ++row) {
                 uint8_t* dst = out_rows[row] + off;
-                if (!accumulate) {
-                    kt.gf8_mul(dst, f0_p[row], cplan.mu_pow[0][row], len);
-                    kt.gf8_muladd(dst, f1_p[row], cplan.mu_pow[1][row], len);
-                } else {
-                    kt.gf8_muladd_2way(dst, f0_p[row], cplan.mu_pow[0][row],
-                                       f1_p[row], cplan.mu_pow[1][row], len);
-                }
+                if (cur_acc) kt.gf8_muladd(dst, f_p[row], cplan.mu_pow[q][row], len);
+                else         kt.gf8_mul(dst, f_p[row], cplan.mu_pow[q][row], len);
             }
             if (num_rows == 16u) {
                 uint8_t* dst15 = out_rows[15] + off;
-                if (!accumulate) {
-                    kt.gf8_mul(dst15, f0_p[0], cplan.mu_pow[0][15], len);
-                    kt.gf8_muladd(dst15, f1_p[0], cplan.mu_pow[1][15], len);
-                } else {
-                    kt.gf8_muladd_2way(dst15, f0_p[0], cplan.mu_pow[0][15],
-                                       f1_p[0], cplan.mu_pow[1][15], len);
-                }
+                if (cur_acc) kt.gf8_muladd(dst15, f_p[0], cplan.mu_pow[q][15], len);
+                else         kt.gf8_mul(dst15, f_p[0], cplan.mu_pow[q][15], len);
             }
-        } else {
-            const uint32_t q = cplan.has_coset[0] ? 0u : 1u;
-            uint8_t* const* fp = cplan.has_coset[0] ? f0_p : f1_p;
-            if (accumulate) kt.xor_acc(out_rows[0] + off, fp[0], len);
-            else            memcpy(out_rows[0] + off, fp[0], len);
-            for (uint32_t row = 1u; row < kDftM; ++row) {
-                uint8_t* dst = out_rows[row] + off;
-                if (accumulate) kt.gf8_muladd(dst, fp[row], cplan.mu_pow[q][row], len);
-                else            kt.gf8_mul(dst, fp[row], cplan.mu_pow[q][row], len);
-            }
-            if (num_rows == 16u) {
-                uint8_t* dst15 = out_rows[15] + off;
-                if (accumulate) kt.gf8_muladd(dst15, fp[0], cplan.mu_pow[q][15], len);
-                else            kt.gf8_mul(dst15, fp[0], cplan.mu_pow[q][15], len);
-            }
+            cur_acc = true;
         }
     }
 }
@@ -578,14 +540,15 @@ LYNX_NOINLINE void assemble_syndromes_packed_batched(const DftPlan&             
                                                      uint32_t                          num_rows,
                                                      size_t                            subpacket_bytes,
                                                      size_t                            row_stride,
-                                                     uint8_t*                          out_buf) noexcept {
-    static constexpr size_t kTmpBytes = 32768u;
-    alignas(64) uint8_t tmp[kTmpBytes];
+                                                     uint8_t*                          out_buf,
+                                                     uint8_t*                          tmp,
+                                                     size_t                            tmp_bytes) noexcept {
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* tmp_p[kDftMaxGroupSize];
 
     const size_t w_stride = static_cast<size_t>(num_rows) * row_stride;
-    const size_t row_cap = kTmpBytes / static_cast<size_t>(num_rows);
+    const size_t eff_tmp = (tmp_bytes > 32768u) ? size_t{32768u} : tmp_bytes;
+    const size_t row_cap = eff_tmp / static_cast<size_t>(num_rows);
     const uint32_t B = static_cast<uint32_t>(row_cap / subpacket_bytes);
     const size_t batch_row_stride = static_cast<size_t>(B) * subpacket_bytes;
     for (uint32_t row = 0u; row < num_rows; ++row) {
@@ -684,11 +647,15 @@ void assemble_syndromes_packed(const DftPlan&                    plan,
                                size_t                            off,
                                size_t                            len,
                                size_t                            row_stride,
-                               uint8_t*                          out_buf) noexcept {
+                               uint8_t*                          out_buf,
+                               uint8_t*                          batch_scratch = nullptr,
+                               size_t                            batch_scratch_bytes = 0u) noexcept {
+    const size_t min_batch_b = subpacket_bytes * static_cast<size_t>(num_rows) * 2u;
     if (off == 0u && len == subpacket_bytes && num_rows > 0u &&
-        subpacket_bytes * static_cast<size_t>(num_rows) * 2u <= 32768u) {
+        batch_scratch != nullptr && batch_scratch_bytes >= min_batch_b && min_batch_b <= 32768u) {
         assemble_syndromes_packed_batched(plan, kt, gp, shards, num_rows,
-                                          subpacket_bytes, row_stride, out_buf);
+                                          subpacket_bytes, row_stride, out_buf,
+                                          batch_scratch, batch_scratch_bytes);
         return;
     }
     const size_t w_stride = static_cast<size_t>(num_rows) * row_stride;
@@ -959,62 +926,39 @@ LYNX_NOINLINE void dft_repair_phase2_run_coset2_batched(const DftPlan&          
                                                         uint32_t                          r_cnt,
                                                         uint8_t*                          target_out,
                                                         size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kStrip = 640u;
+    static constexpr size_t kStrip = 192u; /* 3xZMM: 31 * 192 = 5,952 B (< 6.5 KiB frame!) */
     alignas(64) uint8_t zero_s[kStrip] = {};
-    alignas(64) uint8_t f0_buf[kDftM * kStrip];
-    alignas(64) uint8_t f1_buf[kDftM * kStrip];
+    alignas(64) uint8_t f_buf[kDftM * kStrip];
     alignas(64) uint8_t tmp_out[kDftM * kStrip];
-    alignas(64) uint8_t pfa_tmp[20u * 128u];
 
-    const size_t eff_strip = (kt.dft15_pfa != nullptr) ? kStrip : size_t{128u};
-    const uint32_t B = static_cast<uint32_t>(eff_strip / subpacket_bytes);
-    uint8_t* f0_p[kDftM];
-    uint8_t* f1_p[kDftM];
+    const uint32_t B = static_cast<uint32_t>(kStrip / subpacket_bytes);
+    uint8_t* f_p[kDftM];
     uint8_t* to_p[kDftM];
     for (uint32_t r = 0u; r < kDftM; ++r) {
-        f0_p[r] = f0_buf  + static_cast<size_t>(r) * kStrip;
-        f1_p[r] = f1_buf  + static_cast<size_t>(r) * kStrip;
+        f_p[r]  = f_buf   + static_cast<size_t>(r) * kStrip;
         to_p[r] = tmp_out + static_cast<size_t>(r) * kStrip;
     }
-    const uint8_t* in0[kDftM];
-    const uint8_t* in1[kDftM];
+    const uint8_t* in_q[kDftM];
 
     for (uint32_t off_p = 0u; off_p < r_cnt; off_p += B) {
         const uint32_t cnt = (r_cnt - off_p < B) ? (r_cnt - off_p) : B;
         const size_t blen  = static_cast<size_t>(cnt) * subpacket_bytes;
         const size_t soff  = static_cast<size_t>(off_p) * subpacket_bytes;
-        if (cplan.has_coset[0]) {
+        bool cur_acc = false;
+        for (uint32_t q = 0u; q < 2u; ++q) {
+            if (!cplan.has_coset[q]) continue;
             for (uint32_t s = 0u; s < kDftM; ++s) {
-                const int16_t ci = cplan.ci_of_slot[0][s];
-                in0[s] = (ci >= 0) ? (run_base[ci] + soff) : zero_s;
+                const int16_t ci = cplan.ci_of_slot[q][s];
+                in_q[s] = (ci >= 0) ? (run_base[ci] + soff) : zero_s;
             }
-            if (kt.dft15_pfa != nullptr) kt.dft15_pfa(false, in0, f0_p, blen);
-            else                         dft15_pfa20_line(kt, false, in0, f0_p, blen, pfa_tmp);
-        }
-        if (cplan.has_coset[1]) {
-            for (uint32_t s = 0u; s < kDftM; ++s) {
-                const int16_t ci = cplan.ci_of_slot[1][s];
-                in1[s] = (ci >= 0) ? (run_base[ci] + soff) : zero_s;
-            }
-            if (kt.dft15_pfa != nullptr) kt.dft15_pfa(false, in1, f1_p, blen);
-            else                         dft15_pfa20_line(kt, false, in1, f1_p, blen, pfa_tmp);
-        }
-        if (cplan.has_coset[0] && cplan.has_coset[1]) {
-            kt.xor_diff(f0_p[0], f1_p[0], to_p[0], blen);
+            kt.dft15_pfa(false, in_q, f_p, blen);
+            if (cur_acc) kt.xor_acc(to_p[0], f_p[0], blen);
+            else         memcpy(to_p[0], f_p[0], blen);
             for (uint32_t row = 1u; row < kDftM; ++row) {
-                kt.gf8_mul(to_p[row], f0_p[row], cplan.mu_pow[0][row], blen);
-                kt.gf8_muladd(to_p[row], f1_p[row], cplan.mu_pow[1][row], blen);
+                if (cur_acc) kt.gf8_muladd(to_p[row], f_p[row], cplan.mu_pow[q][row], blen);
+                else         kt.gf8_mul(to_p[row], f_p[row], cplan.mu_pow[q][row], blen);
             }
-        } else if (cplan.has_coset[0]) {
-            memcpy(to_p[0], f0_p[0], blen);
-            for (uint32_t row = 1u; row < kDftM; ++row) {
-                kt.gf8_mul(to_p[row], f0_p[row], cplan.mu_pow[0][row], blen);
-            }
-        } else {
-            memcpy(to_p[0], f1_p[0], blen);
-            for (uint32_t row = 1u; row < kDftM; ++row) {
-                kt.gf8_mul(to_p[row], f1_p[row], cplan.mu_pow[1][row], blen);
-            }
+            cur_acc = true;
         }
         for (uint32_t b = 0u; b < cnt; ++b) {
             const uint32_t p_src = r_start + off_p + b;
@@ -1054,7 +998,7 @@ LYNX_NOINLINE void dft_repair_phase2_run_batched(const DftPlan&                 
                                                  uint32_t                          r_cnt,
                                                  uint8_t*                          target_out,
                                                  size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kTmpBytes = 32768u;
+    static constexpr size_t kTmpBytes = 4096u;
     alignas(64) uint8_t tmp[kTmpBytes];
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* tmp_p[kDftM];
@@ -1446,7 +1390,7 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     // per call when subpacket_bytes <= 256 so 202 runs 8x fewer gf8_mul_add_batch calls!).
     DftForeignCosetPlan coset_plans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
-        if (g != a_star && g_cnt[g] > 0u) {
+        if (g != a_star && g_cnt[g] > 0u && kt.dft15_pfa != nullptr) {
             build_dft_foreign_coset_plan(plan, target, g, g_cnt[g], g_nodes[g], &coset_plans[g]);
         } else {
             coset_plans[g].valid = false;
@@ -1454,7 +1398,7 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     }
     const bool allow_p2_batch = (helper_subpkts == nullptr &&
                                  plan.layout == static_cast<uint32_t>(LYNX_LAYOUT_GRAY_BUCKET) &&
-                                 subpacket_bytes <= ((kt.dft15_pfa != nullptr) ? size_t{320u} : size_t{64u}));
+                                 subpacket_bytes <= ((kt.dft15_pfa != nullptr) ? size_t{96u} : size_t{64u}));
     auto run_single_foreign_subpkt = [&](uint32_t g, uint32_t cg, uint32_t p_src,
                                          const uint32_t zs[3]) noexcept {
         for (uint32_t ci = 0u; ci < cg; ++ci) {
@@ -1586,15 +1530,16 @@ LYNX_NOINLINE void dft_encode_phase2_batched(const DftPlan&                    p
                                              const DftGroupPartition&          gp,
                                              const uint8_t* const*             data_shards,
                                              uint8_t* const*                   parity_shards,
-                                             size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kTmpBytes = 32768u;
-    alignas(64) uint8_t tmp[kTmpBytes];
+                                             size_t                            subpacket_bytes,
+                                             uint8_t*                          tmp,
+                                             size_t                            tmp_bytes) noexcept {
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* tmp_p[kDftMaxGroupSize];
     uint32_t row_shift[kDftMaxGroupSize];
 
     const uint32_t same_g = plan.dims;
-    const size_t row_cap = kTmpBytes / static_cast<size_t>(plan.r);
+    const size_t eff_tmp = (tmp_bytes > 32768u) ? size_t{32768u} : tmp_bytes;
+    const size_t row_cap = eff_tmp / static_cast<size_t>(plan.r);
     const uint32_t B = static_cast<uint32_t>(row_cap / subpacket_bytes);
     const size_t batch_row_stride = static_cast<size_t>(B) * subpacket_bytes;
     for (uint32_t row = 0u; row < plan.r; ++row) {
@@ -1839,10 +1784,10 @@ LYNX_NOINLINE void dft_encode_phase3_vpinv(const DftPlan&                    pla
         DftPhase3CosetPlan cp{};
         build_dft_phase3_coset_plan(plan, &cp);
         if (cp.valid) {
-            static constexpr size_t kStrip = 1024u;
-            alignas(64) uint8_t s_tilde[15u * kStrip];
+            static constexpr size_t kStrip = 256u; /* s_tilde + eq4_buf (4,096 B) in ws_base; y_buf (3,840 B) on stack! */
+            uint8_t* s_tilde = ws_base;
+            uint8_t* eq4_buf = ws_base + 15u * kStrip;
             alignas(64) uint8_t y_buf[15u * kStrip];
-            alignas(64) uint8_t eq4_buf[kStrip];
             uint8_t* st_p[15];
             const uint8_t* st_ro[15];
             uint8_t* y_p[15];
@@ -1889,10 +1834,8 @@ LYNX_NOINLINE void dft_encode_phase3_vpinv(const DftPlan&                    pla
         }
     }
 
-    alignas(64) uint8_t p3_stk[16u * 512u];
-    const bool use_stk = (plan.r <= 16u);
-    const size_t p3_strip = use_stk ? size_t{512u} : kDftEncStripBytes;
-    uint8_t* p3_base = use_stk ? p3_stk : ws_base;
+    const size_t p3_strip = kDftEncStripBytes;
+    uint8_t* p3_base = ws_base;
     uint8_t* s_ptrs[kDftMaxGroupSize];
     const uint8_t* s_ro[kDftMaxGroupSize];
     uint8_t* par_p[kDftMaxGroupSize];
@@ -2179,10 +2122,12 @@ LynxResult dft_encode_simd(const DftPlan&                    plan,
         }
     }
 
-    // Phase 2: Off-group data nodes — sequential physical batching up to 32 KiB L1d tile (B=6 at 1 MiB on 202!),
+    // Phase 2: Off-group data nodes — sequential physical batching inside caller ws (<= 32 KiB, 0 stack tmp!),
     // else 15-subpacket fiber closure in wide 2 KiB strips with 70-mul 2-coset PFA!
-    if (subpacket_bytes * static_cast<size_t>(plan.r) * 2u <= 32768u) {
-        dft_encode_phase2_batched(plan, kt, gp, data_shards, parity_shards, subpacket_bytes);
+    const size_t min_p2_b = subpacket_bytes * static_cast<size_t>(plan.r) * 2u;
+    if (min_p2_b <= ws_bytes && min_p2_b <= 32768u) {
+        dft_encode_phase2_batched(plan, kt, gp, data_shards, parity_shards, subpacket_bytes,
+                                  static_cast<uint8_t*>(ws), ws_bytes);
     } else {
         static constexpr size_t kPhase2Strip = 2048u;
         for (size_t off = 0u; off < subpacket_bytes; off += kPhase2Strip) {
@@ -2463,8 +2408,11 @@ LynxResult dft_decode_erasures_staged_simd(const DftPlan&                    pla
         for (size_t off = 0u; off < subpacket_bytes; off += stride) {
             const size_t len = (subpacket_bytes - off < stride) ? (subpacket_bytes - off) : stride;
             const size_t active_packed = static_cast<size_t>(erasure_count) * len;
+            const size_t used_a = align64(per_byte * stride);
+            uint8_t* free_sc    = (used_a < ws_bytes) ? (bufA + used_a) : nullptr;
+            const size_t free_b = (used_a < ws_bytes) ? (ws_bytes - used_a) : 0u;
             assemble_syndromes_packed(plan, kt, gp, shards, erasure_count,
-                                      subpacket_bytes, off, len, len, bufA);
+                                      subpacket_bytes, off, len, len, bufA, free_sc, free_b);
             for (uint32_t w_dst = 0u; w_dst < plan.alpha; ++w_dst) {
                 const uint32_t p_dst = phys_of_log_fast(plan, g0, w_dst);
                 const size_t dst_off = static_cast<size_t>(p_dst) * subpacket_bytes + off;
@@ -2554,9 +2502,9 @@ LynxResult dft_decode_erasures_staged_simd(const DftPlan&                    pla
             const size_t len = (subpacket_bytes - off < stride) ? (subpacket_bytes - off) : stride;
             const size_t active_packed = static_cast<size_t>(erasure_count) * len;
 
-            // 1. Assemble all `erasure_count` spatial syndrome rows densely packed with stride `len`.
+            // 1. Assemble all `erasure_count` spatial syndrome rows densely packed with stride `len` (idle bufB scratch!).
             assemble_syndromes_packed(plan, kt, gp, shards, erasure_count,
-                                      subpacket_bytes, off, len, len, bufA);
+                                      subpacket_bytes, off, len, len, bufA, bufB, per_byte * stride);
 
             uint8_t* dft_in  = bufA;
             uint8_t* dft_alt = bufB;
@@ -2717,7 +2665,7 @@ LynxResult dft_decode_bdd_staged_simd(const DftPlan&                    plan,
         const size_t len = (subpacket_bytes - off < stride) ? (subpacket_bytes - off) : stride;
         const size_t active_packed = static_cast<size_t>(plan.r) * len;
         assemble_syndromes_packed(plan, kt, gp, shards, plan.r,
-                                  subpacket_bytes, off, len, len, bufA);
+                                  subpacket_bytes, off, len, len, bufA, bufB, buf_bytes);
         uint8_t* synd_spec = dft_nd_packed_pingpong(
             plan.dims, false, full_axes, kt, bufA, bufB, active_packed, pfa_scratch);
 

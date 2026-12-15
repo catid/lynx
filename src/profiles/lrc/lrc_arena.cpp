@@ -104,13 +104,9 @@ bool preflight_active_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, 
             return false;
         }
         const uint32_t max_kg = (k + l - 1u) / l;
-        if (r <= 2u && l <= 15u && max_kg <= 8u) {
-            return true;
-        }
-        if (l <= 15u && max_kg <= 16u) {
-            return true;
-        }
-        return (l <= 255u && max_kg <= 8u);
+        const bool fits_q16   = (max_kg <= 15u && l <= 14u);
+        const bool fits_q256  = (r <= 2u && max_kg <= 255u && l <= 254u);
+        return fits_q16 || fits_q256;
     }
     if (variant == LRC_VAR_P301_CAUCHY) {
         const uint64_t k64 = k, l64 = l, r64 = r;
@@ -738,7 +734,8 @@ void LYNX_CALL lrc_mt_encode_task(
     const std::size_t sub_ws_avail = ctx->geom.tile_engine_ws_bytes;
 
     for (std::size_t t = begin; t < end; ++t) {
-        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS ||
+            LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) != 0u) {
             break;
         }
         const std::size_t pkt_off = t * ctx->geom.tile_pkt_bytes;
@@ -795,7 +792,7 @@ void LYNX_CALL lrc_mt_encode_task(
             rc = active
                      ? encode_active(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail)
                      : encode_challenger(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail);
-            if (rc == LYNX_SUCCESS) {
+            if (rc == LYNX_SUCCESS && LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) == 0u) {
                 for (uint32_t g = 0u; g < plan->l; ++g) {
                     lrc_mt_unpack_shard_tile(l_ptrs[g], ctx->local_parities[g], plan->alpha, ctx->geom.pkt_bytes, pkt_off, cur_pkt);
                 }
@@ -844,7 +841,8 @@ void LYNX_CALL lrc_mt_verify_task(
     const std::size_t sub_ws_avail = ctx->geom.tile_engine_ws_bytes;
 
     for (std::size_t t = begin; t < end; ++t) {
-        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS ||
+            LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) != 0u) {
             break;
         }
         const std::size_t pkt_off = t * ctx->geom.tile_pkt_bytes;
@@ -931,7 +929,8 @@ void LYNX_CALL lrc_mt_repair_task(
     const std::size_t sub_ws_avail = ctx->geom.tile_engine_ws_bytes;
 
     for (std::size_t t = begin; t < end; ++t) {
-        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS ||
+            LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) != 0u) {
             break;
         }
         const std::size_t pkt_off = t * ctx->geom.tile_pkt_bytes;
@@ -964,6 +963,9 @@ void LYNX_CALL lrc_mt_repair_task(
         if (rc != LYNX_SUCCESS) {
             ctx->status[worker].fail_tile = t;
             ctx->status[worker].fail_rc   = rc;
+            break;
+        }
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) != 0u) {
             break;
         }
         if (plan->alpha > 1u) {

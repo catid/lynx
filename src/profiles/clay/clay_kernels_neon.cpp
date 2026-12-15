@@ -505,7 +505,7 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
             std::size_t i = 0u;
             if (real_cnt == 4u) {
                 for (; len - i >= 16u; i += 16u) {
-                    /* C5: 100% register-resident triangular couple + project5/rc4 (0 fb[12] stack traffic!). */
+                    /* C5: Fused single-pass triangular couple + project5/rc4 (eliminates fb[12] temp array). */
                     uint8x16_t u10, u01, u20, u02, u30, u03;
                     neon_couple_pair_vecs(vld1q_u8(in_p[1][0] + i), vld1q_u8(in_p[0][1] + i), c, poly, lo_c, hi_c, mask_0f, u10, u01);
                     neon_couple_pair_vecs(vld1q_u8(in_p[2][0] + i), vld1q_u8(in_p[0][2] + i), c, poly, lo_c, hi_c, mask_0f, u20, u02);

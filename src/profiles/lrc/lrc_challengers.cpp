@@ -6600,14 +6600,15 @@ LynxResult encode_challenger(
                         mat8_uv[j * 32u + 16u + p] = plan->frob16_c8_b[j][p];
                     }
                 }
-                alignas(64) uint8_t uv_storage[32][1024];
+                static constexpr std::size_t kConj136StripB = 256u;
+                alignas(64) uint8_t uv_storage[32][kConj136StripB];
                 uint8_t* uv_rw[32];
                 const uint8_t* uv_ro[32];
                 for (uint32_t i = 0u; i < 32u; ++i) {
                     uv_rw[i] = uv_storage[i];
                     uv_ro[i] = uv_storage[i];
                 }
-                const std::size_t strip_b = 1024u;
+                const std::size_t strip_b = kConj136StripB;
                 for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
                     const std::size_t rem = shard_bytes - off;
                     const std::size_t len = (rem < strip_b) ? rem : strip_b;

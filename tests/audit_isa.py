@@ -78,24 +78,41 @@ BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+([0-9a-fA-F]+)\s+<")
 ZMM_STACK_MOVE_RE = re.compile(
     r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd])\b"
 )
-STACK_PTR_OPERAND_RE = re.compile(r"\(%r(?:sp|bp)\)")
+RSP_STACK_OPERAND_RE = re.compile(r"\(%rsp\)")
+RBP_STACK_OPERAND_RE = re.compile(r"\(%rbp\)")
 ARM64_INSN_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})\s+(\S+)(?:\s+(.*))?$"
 )
 FORBIDDEN_ARM64_MNEM_RE = re.compile(
     r"^(?:"
     r"sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*|"
-    r"aese|aesd|aesmc|aesimc|pmull2?|"
+    r"aese|aesd|aesmc|aesimc|"
     r"eor3|rax1|xar|bcax|sm3[a-z0-9]*|sm4[a-z0-9]*|"
+    r"crc32c?[bhwx]|"
+    r"ldapr[bh]?|ldapur(?:s?[bh]|sw)?|stlur[bh]?|"
+    r"sqrdmlah|sqrdmlsh|fjcvtzs|fcmla|fcadd|fmlal2?|fmlsl2?|"
+    r"cfinv|rmif|setf8|setf16|axflag|xaflag|"
     r"udot|sdot|usdot|sudot|ummla|smmla|usmmla|"
     r"bfdot|bfmmla|bfmlal[bt]|bfcvtn?2?|"
     r"ptrue|pfalse|whilel[teos]|cnt[bhwd]|inc[bhwd]|rdvl|addvl|smstart|smstop|"
     r"cas[abhlp]*|swp[abhl]*|ld(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*|"
-    r"st(?:add|clr|eor|set)[abhl]*"
+    r"st(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*"
     r")$"
 )
+ARM64_FP16_ARITH_MNEM_RE = re.compile(
+    r"^(?:"
+    r"f(?:add|sub|mul|mla|mls|mulx|nmul|madd|msub|nmadd|nmsub|div|abs|neg|sqrt|abd|"
+    r"max(?:nm)?(?:p|v)?|min(?:nm)?(?:p|v)?|addp|recp[esx]|rsqrt[es]|"
+    r"cmp|cmpe|ccmp|ccmpe|csel|cmeq|cmge|cmgt|cmle|cmlt|acge|acgt|"
+    r"rint[aimnpxz]|cvt[amnpsz][su])|"
+    r"[su]cvtf"
+    r")$"
+)
+ARM64_FP16_OPERAND_RE = re.compile(
+    r"(?:\.(?:4|8)?h\b|\bh(?:[0-9]|[12][0-9]|3[01])\b)"
+)
 FORBIDDEN_ARM64_SVE_REG_RE = re.compile(
-    r"(?:\b(?:z(?:[0-9]|[12][0-9]|3[01])|p(?:[0-9]|1[0-5])|za)\.[bhsdq]\b|\bp(?:[0-9]|1[0-5])/[zm]\b)"
+    r"\b(?:z(?:[0-9]|[12][0-9]|3[01])|p(?:[0-9]|1[0-5])|za(?:\d+)?|zt0|ffr)\b"
 )
 
 # Exact single trailing GCC/Clang clone suffix (stripped one step at a time from
@@ -141,7 +158,8 @@ MISC_NON_BASELINE_RE = re.compile(
     r"^(?:movbe[wlq]?|adcx[lq]?|adox[lq]?|rdrand[wlq]?|rdseed[wlq]?|"
     r"cmpxchg16b|sha[0-9a-z]+|v?aes[a-z0-9]+|vsha512[a-z0-9]+|vsm[34][a-z0-9]+|"
     r"(?:ld|st)tilecfg|tile[a-z0-9]+|tdp[a-z0-9]+|tcmm[a-z0-9]+|"
-    r"xsaveopt(?:64)?|xsavec(?:64)?|xsaves(?:64)?|xrstors(?:64)?|"
+    r"fxsave(?:64)?|fxrstor(?:64)?|xsave(?:64)?|xrstor(?:64)?|"
+    r"xsaveopt(?:64)?|xsavec(?:64)?|xsaves(?:64)?|xrstors(?:64)?|xsetbv|"
     r"extrq|insertq|movntss|movntsd|"
     r"rdfsbase[lq]?|rdgsbase[lq]?|wrfsbase[lq]?|wrgsbase[lq]?|"
     r"clflushopt|clwb|clzero|cldemote|rdpid|rdpru|invpcid|"
@@ -151,7 +169,7 @@ MISC_NON_BASELINE_RE = re.compile(
     r"rdssp[dq]|incssp[dq]|monitorx|mwaitx)$"
 )
 
-BASELINE_EXTRA_FORBIDDEN_RE = re.compile(r"^(?:lahf|sahf|monitor|mwait)$")
+BASELINE_EXTRA_FORBIDDEN_RE = re.compile(r"^(?:lahf|sahf|monitor|mwait|v?ldmxcsr|v?stmxcsr)$")
 
 SSE3_RE = re.compile(
     r"^(?:movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
@@ -642,8 +660,8 @@ def audit_object(
     sec = run_cmd(["readelf", "-SW", str(obj_path)])
     if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
         errors.append(f"{rel_label} ({tier}): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
-    if re.search(r"\.(?:init_array|ctors)\b", sec):
-        errors.append(f"{rel_label} ({tier}): contains static constructor (.init_array/.ctors)")
+    if re.search(r"\.(?:init_array|preinit_array|ctors)\b|\b(?:INIT_ARRAY|PREINIT_ARRAY)\b", sec):
+        errors.append(f"{rel_label} ({tier}): contains static constructor (.init_array/SHT_INIT_ARRAY/.ctors)")
 
     # Enforce zero executable .text COMDAT groups and zero WEAK/UNIQUE FUNC symbols
     # across ALL library TUs (BASELINE, SCALAR, and every SIMD leaf).
@@ -738,12 +756,18 @@ def scan_avx512_hot_loop_zmm_spills(
                 loops.append((tgt, addr))
         if not loops:
             continue
-        unique_loops = sorted(set(loops))
+        # Coalesce multiple back-edges sharing the same loop header `lo` into one natural loop `[lo, max_hi]`;
+        # a loop `[lo, hi]` is non-innermost iff it contains a strictly nested inner loop header `lo < lo2 <= hi2 <= hi`.
+        max_hi_by_hdr: Dict[int, int] = {}
+        for lo, hi in loops:
+            if lo not in max_hi_by_hdr or hi > max_hi_by_hdr[lo]:
+                max_hi_by_hdr[lo] = hi
+        natural_loops = sorted(max_hi_by_hdr.items())
         innermost: List[Tuple[int, int]] = []
-        for lo, hi in unique_loops:
+        for lo, hi in natural_loops:
             if not any(
-                (lo <= lo2 and hi2 <= hi and (lo2, hi2) != (lo, hi))
-                for lo2, hi2 in unique_loops
+                (lo < lo2 and hi2 <= hi)
+                for lo2, hi2 in natural_loops
             ):
                 innermost.append((lo, hi))
         has_rbp_frame = any(
@@ -753,13 +777,19 @@ def scan_avx512_hot_loop_zmm_spills(
         seen_addrs: Set[int] = set()
         for lo, hi in innermost:
             body = [ins for ins in insns if lo <= ins[0] <= hi]
-            zmm_ops = sum(1 for ins in body if "%zmm" in ins[2])
-            if zmm_ops < 4:
+            if any(ins[1] in ("call", "callq") for ins in body):
+                continue
+            zmm_compute_ops = sum(
+                1 for ins in body if ("%zmm" in ins[2] and not ZMM_STACK_MOVE_RE.match(ins[1]))
+            )
+            if zmm_compute_ops < 2:
                 continue
             for addr, mnem, code, _raw_code, orig in body:
                 if addr in seen_addrs:
                     continue
-                is_stack_op = ("(%rsp)" in code) or (has_rbp_frame and "(%rbp)" in code)
+                is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
+                    has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
+                )
                 if (
                     "%zmm" in code
                     and is_stack_op
@@ -805,6 +835,18 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
     base_m = m.split(".")[0]
     if FORBIDDEN_ARM64_MNEM_RE.match(m) or FORBIDDEN_ARM64_MNEM_RE.match(base_m):
         return f"forbidden non-ARMv8.0-A instruction in portable NEON TU ('{mnem}')"
+    if base_m in ("pmull", "pmull2"):
+        expected_src = ".8b" if base_m == "pmull" else ".16b"
+        op_parts = [p.strip() for p in ops.split(",")]
+        if (
+            len(op_parts) != 3
+            or not op_parts[0].endswith(".8h")
+            or not op_parts[1].endswith(expected_src)
+            or not op_parts[2].endswith(expected_src)
+        ):
+            return f"forbidden FEAT_PMULL 64-bit polynomial multiply in portable NEON TU ('{mnem} {operands}')"
+    if ARM64_FP16_ARITH_MNEM_RE.match(base_m) and ARM64_FP16_OPERAND_RE.search(ops):
+        return f"forbidden ARMv8.2-A FEAT_FP16 arithmetic instruction in portable NEON TU ('{mnem} {operands}')"
     if FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
         return f"forbidden SVE/SME register operand in portable NEON TU ('{mnem} {operands}')"
     return None
@@ -822,8 +864,8 @@ def audit_arm64_object(obj_path: Path, errors: List[str], verbose: bool) -> Tupl
     sec = run_cmd(["readelf", "-SW", str(obj_path)])
     if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
         errors.append(f"{label} (NEON): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
-    if re.search(r"\.(?:init_array|ctors)\b", sec):
-        errors.append(f"{label} (NEON): contains static constructor (.init_array/.ctors)")
+    if re.search(r"\.(?:init_array|preinit_array|ctors)\b|\b(?:INIT_ARRAY|PREINIT_ARRAY)\b", sec):
+        errors.append(f"{label} (NEON): contains static constructor (.init_array/SHT_INIT_ARRAY/.ctors)")
 
     grp = run_cmd(["readelf", "-gW", str(obj_path)])
     for line in grp.splitlines():
@@ -1452,6 +1494,10 @@ def run_self_test() -> int:
         ("sri", "v1.4s, v2.4s, #7"),
         ("shl", "v2.4s, v2.4s, #25"),
         ("pmul", "v0.16b, v1.16b, v2.16b"),
+        ("pmull", "v0.8h, v1.8b, v2.8b"),
+        ("pmull2", "v0.8h, v1.16b, v2.16b"),
+        ("fadd", "v0.4s, v1.4s, v2.4s"),
+        ("fcvtl", "v0.4s, v1.4h"),
     ):
         rsn = check_arm64_neon_instruction(ok_m, ok_ops)
         if rsn is not None:
@@ -1461,6 +1507,14 @@ def run_self_test() -> int:
         ("sha256su0", "v0.4s, v1.4s"),
         ("eor3", "v0.16b, v1.16b, v2.16b, v3.16b"),
         ("pmull", "v0.1q, v1.1d, v2.1d"),
+        ("pmull2", "v0.1q, v1.2d, v2.2d"),
+        ("crc32w", "w0, w1, w2"),
+        ("crc32cx", "w0, w1, x2"),
+        ("ldapr", "x0, [x1]"),
+        ("fadd", "v0.8h, v1.8h, v2.8h"),
+        ("fmul", "h0, h1, h2"),
+        ("ldr", "z0, [x0]"),
+        ("str", "p0, [x0]"),
         ("aese", "v0.16b, v1.16b"),
         ("udot", "v0.4s, v1.16b, v2.16b"),
         ("ptrue", "p0.b"),
@@ -1504,6 +1558,22 @@ def run_self_test() -> int:
     sp_clean = scan_avx512_hot_loop_zmm_spills(clean_outer_fixture)
     if sp_clean:
         failures.append(f"Outer-loop frame reload falsely flagged as innermost hot-loop spill: {sp_clean}")
+
+    multi_backedge_short_fixture = [
+        (
+            "multi_backedge_hot",
+            [
+                (0x18, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "18: compute1"),
+                (0x1c, "vpxord", "vpxord %zmm3,%zmm0,%zmm0", "vpxord %zmm3,%zmm0,%zmm0", "1c: compute2"),
+                (0x20, "jne", "jne 18", "jne 18 <multi_backedge_hot>", "20: early_continue"),
+                (0x28, "vmovdqa64", "vmovdqa64 %zmm0,0x40(%rsp)", "vmovdqa64 %zmm0,0x40(%rsp)", "28: multi_spill"),
+                (0x30, "jne", "jne 18", "jne 18 <multi_backedge_hot>", "30: tail_backedge"),
+            ],
+        )
+    ]
+    sp_multi = scan_avx512_hot_loop_zmm_spills(multi_backedge_short_fixture)
+    if len(sp_multi) != 1 or "28: multi_spill" not in sp_multi[0][1]:
+        failures.append(f"Expected <4-ZMM multi-backedge %zmm spill hit (0x28), got {sp_multi}")
 
     if failures:
         print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)

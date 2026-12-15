@@ -36,7 +36,7 @@ static constexpr size_t kT16LegacySoaStride   = 64u;
 static constexpr size_t kT16EncStripes        = 128u;  // 2,048 B AoS (1-pass 0-transpose native AoS!)
 static constexpr size_t kT16RepStripes        = 256u;  // 4,096 B AoS (4xZMM)
 static constexpr size_t kT16SameGrpStripes    = 256u;  // 4,096 B AoS (Y5 35-cell pruned native AoS!)
-static constexpr size_t kT16VerStackStripes   = 64u;   // 1,024 B = 16xZMM 145-mul 0-transpose AoS stack verify (35 KiB)
+static constexpr size_t kT16VerStackStripes   = 16u;   // 256 B/row = 4xZMM 145-mul 0-transpose AoS stack verify (35 * 256 = 8,960 B total)
 
 // ============================================================================
 // Pure .rodata T4 Dyadic-Circulant Sparse Factorization of V_data (2.84x Fewer Muls!)
@@ -1070,7 +1070,7 @@ LYNX_NOINLINE LynxResult t16_verify_compact_stack(const lynx_internal::KernelTab
                                                   const uint8_t* const*             shards,
                                                   size_t                            subpacket_bytes,
                                                   size_t                            num_stripes) noexcept {
-    static constexpr size_t kStkTileBytes = kT16VerStackStripes * kT16SymbolBytes; // 1,024 B (16 cache lines)
+    static constexpr size_t kStkTileBytes = kT16VerStackStripes * kT16SymbolBytes; // 256 B/row across 35 stack buffers = 8,960 B total
     alignas(64) uint8_t y0_buf[16u * kStkTileBytes];
     alignas(64) uint8_t dx_buf[16u * kStkTileBytes];
     alignas(64) uint8_t tmp_aos[kStkTileBytes];
@@ -2380,6 +2380,9 @@ void solve_t16_ycat_blocks(const FlatT16Plan&                plan,
         const size_t layer_sz = static_cast<size_t>(m1_2) * soa_stride;
         uint8_t* D_layers = work_buf;
         uint8_t* rec_tmp  = D_layers + align64(16u * layer_sz);
+        if (n_st < soa_stride) {
+            memset(D_layers, 0, 16u * layer_sz);
+        }
 
         uint8_t* dl[16];
         for (uint32_t r = 0u; r < m1; ++r) {

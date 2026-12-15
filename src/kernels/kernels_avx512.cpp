@@ -3551,18 +3551,29 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
     uint8_t* const*       global_out,
     std::size_t           bytes,
     bool                  accumulate_globals) noexcept {
-    if (bytes == 0u || rows == 0u || rows > 4u) {
+    if (bytes == 0u || rows > 4u) {
         return;
     }
     std::size_t total_k = 0u;
     for (std::size_t g = 0u; g < num_groups; ++g) {
         total_k += group_sizes[g];
     }
+    if (total_k == 0u) {
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            std::memset(local_out[g], 0, bytes);
+        }
+        if (!accumulate_globals) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(global_out[r], 0, bytes);
+            }
+        }
+        return;
+    }
     constexpr std::size_t kStrip = 4096u;
     for (std::size_t strip_off = 0u; strip_off < bytes; strip_off += kStrip) {
         const std::size_t len = (bytes - strip_off > kStrip) ? kStrip : (bytes - strip_off);
         uint8_t* g_outs[4] = {
-            global_out[0] + strip_off,
+            (rows >= 1u) ? (global_out[0] + strip_off) : nullptr,
             (rows >= 2u) ? (global_out[1] + strip_off) : nullptr,
             (rows >= 3u) ? (global_out[2] + strip_off) : nullptr,
             (rows >= 4u) ? (global_out[3] + strip_off) : nullptr,
@@ -3571,18 +3582,27 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
         bool acc_glob = accumulate_globals;
         for (std::size_t g = 0u; g < num_groups; ++g) {
             const std::size_t sz = group_sizes[g];
-            const uint8_t* g_srcs[16];
-            uint8_t g_mat[4 * 16];
-            for (std::size_t c = 0u; c < sz; ++c) {
-                g_srcs[c] = data_in[col + c] + strip_off;
-                for (std::size_t r = 0u; r < rows; ++r) {
-                    g_mat[r * sz + c] = matrix[r * total_k + col + c];
-                }
+            if (sz == 0u) {
+                std::memset(local_out[g] + strip_off, 0, len);
+                continue;
             }
-            xor_multi_region_avx512(local_out[g] + strip_off, g_srcs, sz, len, false);
-            gf8_matvec_avx512(g_mat, rows, sz, g_srcs, g_outs, len, acc_glob);
-            col += sz;
-            acc_glob = true;
+            for (std::size_t s = 0u; s < sz; s += 16u) {
+                const std::size_t cb = (sz - s > 16u) ? 16u : (sz - s);
+                const uint8_t* g_srcs[16];
+                uint8_t g_mat[4 * 16];
+                for (std::size_t c = 0u; c < cb; ++c) {
+                    g_srcs[c] = data_in[col + c] + strip_off;
+                    for (std::size_t r = 0u; r < rows; ++r) {
+                        g_mat[r * cb + c] = matrix[r * total_k + col + c];
+                    }
+                }
+                xor_multi_region_avx512(local_out[g] + strip_off, g_srcs, cb, len, s > 0u);
+                if (rows > 0u) {
+                    gf8_matvec_avx512(g_mat, rows, cb, g_srcs, g_outs, len, acc_glob);
+                }
+                col += cb;
+                acc_glob = true;
+            }
         }
     }
 }

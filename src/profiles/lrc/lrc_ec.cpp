@@ -3925,13 +3925,13 @@ LynxResult lrc_p308_auth_locate_e3(
                 }
 
                 if (valid_cnt >= 2u) {
-                    alignas(64) uint8_t stack_strips[16u][256u];
+                    alignas(64) uint8_t stack_strips[16u * 256u];
                     const std::size_t ws_per_lane = (sub_ws_bytes / 16u) & ~std::size_t(63u);
                     const bool use_ws_strips = (ws_per_lane >= 256u);
                     const std::size_t strip_stride = use_ws_strips
                         ? ((ws_per_lane >= 4096u) ? 4096u : ws_per_lane)
                         : 256u;
-                    uint8_t* const strip_base = use_ws_strips ? sub_ws : &stack_strips[0][0];
+                    uint8_t* const strip_base = use_ws_strips ? sub_ws : stack_strips;
 
                     for (uint32_t base = 0u; base < valid_cnt && !located && !sctx.terminal_digest_reject; ) {
                         uint32_t batch_vi[16];
@@ -3985,13 +3985,20 @@ LynxResult lrc_p308_auth_locate_e3(
                                         lane_ptrs[bi] = slot;
                                     }
                                 }
-                                integrity::sha256_stripe_mb_update(&mb, lane_ptrs, len);
+                                const LynxResult urc =
+                                    integrity::sha256_stripe_mb_update(&mb, lane_ptrs, len);
+                                if (urc != LYNX_SUCCESS) {
+                                    return urc;
+                                }
                             }
                         }
 
                         lynx_hash_t digests[16];
                         sctx.stat_sha_calls += static_cast<uint32_t>(active_b);
-                        integrity::sha256_stripe_mb_final(&mb, digests);
+                        const LynxResult frc = integrity::sha256_stripe_mb_final(&mb, digests);
+                        if (frc != LYNX_SUCCESS) {
+                            return frc;
+                        }
 
                         const uint8_t* syn_const[6] = {
                             syn_rows[0], syn_rows[1], syn_rows[2],

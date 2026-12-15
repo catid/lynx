@@ -3,7 +3,7 @@
  * Multi-Buffer FIPS 180-4 SHA-256 Block Compressor.
  *
  * Strictly ARMv8.0-A baseline AdvSIMD clean (2-insn SHL+SRI rotate, cyclic
- * register-renamed unroll, post-round state reload = 0 spills, 0 EOR3/SHA3,
+ * register-renamed unroll with post-round state reload, 0 EOR3/SHA3,
  * 0 ARMv8 Crypto/SHA2, 0 COMDATs, 0 .init_array).
  */
 
