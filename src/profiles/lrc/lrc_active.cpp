@@ -1275,26 +1275,47 @@ LynxResult repair_p309_subpackets(
             }
         }
 
+        /* L10: 4-packet subset-zeta triangularization replaces 16x16 inverse with ONE <= 4x4 inverse! */
         const std::size_t dim = static_cast<std::size_t>(nu) * 4u; /* <= 16 */
-        uint8_t mat[256];
-        uint8_t inv[256];
-        std::memset(mat, 0, dim * dim);
-
+        uint8_t d_diag[16];
+        uint8_t d_work[16];
+        uint8_t d_inv[16];
+        uint8_t b_23[16];
+        uint8_t b_13[16];
+        uint8_t b_01[16];
+        uint8_t b_02[16];
+        uint8_t b_03[16];
+        std::memset(b_23, 0, sizeof(b_23));
+        std::memset(b_13, 0, sizeof(b_13));
+        std::memset(b_01, 0, sizeof(b_01));
+        std::memset(b_02, 0, sizeof(b_02));
+        std::memset(b_03, 0, sizeof(b_03));
+        bool any_g1_unk = false;
         for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
             const uint32_t j = surv_g[r_g];
-            for (uint32_t y = 0u; y < 4u; ++y) {
-                const std::size_t eq_row = static_cast<std::size_t>(r_g) * 4u + y;
-                for (uint32_t u = 0u; u < nu; ++u) {
-                    const uint32_t ug = unk_grp[u];
-                    const uint32_t inp_p = (ug == 0u) ? y : (y ^ j);
-                    const std::size_t col = static_cast<std::size_t>(u) * 4u + inp_p;
-                    mat[eq_row * dim + col] = static_cast<uint8_t>(
-                        scalar_coeff_gf8(plan, j, unk_nd[u]) ^
-                        scalar_coeff_gf8(plan, j, unk_piv[u]));
+            for (uint32_t u = 0u; u < nu; ++u) {
+                const uint8_t dc = static_cast<uint8_t>(
+                    scalar_coeff_gf8(plan, j, unk_nd[u]) ^
+                    scalar_coeff_gf8(plan, j, unk_piv[u]));
+                d_diag[r_g * nu + u] = dc;
+                if (unk_grp[u] != 0u && j != 0u) {
+                    any_g1_unk = true;
+                    if ((j & 1u) != 0u) {
+                        b_23[r_g * nu + u] = dc;
+                        b_01[r_g * nu + u] = dc;
+                    }
+                    if ((j & 2u) != 0u) {
+                        b_13[r_g * nu + u] = dc;
+                        b_02[r_g * nu + u] = dc;
+                    }
+                    if (j == 3u) {
+                        b_03[r_g * nu + u] = dc;
+                    }
                 }
             }
         }
-        if (!mat_inv_gf8(mat, inv, dim)) {
+        std::memcpy(d_work, d_diag, static_cast<std::size_t>(nu * nu));
+        if (!mat_inv_gf8(d_work, d_inv, nu)) {
             return LYNX_UNCORRECTABLE;
         }
 
@@ -1436,8 +1457,8 @@ LynxResult repair_p309_subpackets(
                 }
                 rhs_init = true;
             }
-            const uint8_t* rhs_in[16];
-            uint8_t* out_strip[16];
+            uint8_t* zr_ptr[4][4];
+            uint8_t* zx_ptr[4][4];
             for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
                 const uint32_t j = surv_g[r_g];
                 for (uint32_t y = 0u; y < 4u; ++y) {
@@ -1448,13 +1469,48 @@ LynxResult repair_p309_subpackets(
                     } else {
                         kt.xor_acc(rb, pkt_ptr[18u + j][y] + off, len);
                     }
-                    rhs_in[eq_row]    = rb;
-                    out_strip[eq_row] = unk_base[eq_row] + off;
+                    zr_ptr[y][r_g] = rb;
+                }
+                /* Forward 4-packet subset-zeta over (Z_2)^2: (V0, V0^V1, V0^V2, V0^V1^V2^V3) */
+                kt.xor_acc(zr_ptr[1][r_g], zr_ptr[0][r_g], len);
+                kt.xor_acc(zr_ptr[3][r_g], zr_ptr[2][r_g], len);
+                kt.xor_acc(zr_ptr[2][r_g], zr_ptr[0][r_g], len);
+                kt.xor_acc(zr_ptr[3][r_g], zr_ptr[1][r_g], len);
+            }
+            for (uint32_t u = 0u; u < nu; ++u) {
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    zx_ptr[s][u] = unk_base[u * 4u + s] + off;
                 }
             }
 
-            /* 3. Stage B: Tiny L1D-hot dim x dim inverse matvec! */
-            kt.gf8_matvec(inv, dim, dim, rhs_in, out_strip, len, false);
+            /* 3. Stage B (L10): 4 triangular <= 4x4 applications + self-inverse subset-zeta! */
+            const uint8_t* zr3_c[4] = {zr_ptr[3][0], zr_ptr[3][1], zr_ptr[3][2], zr_ptr[3][3]};
+            kt.gf8_matvec(d_inv, nu, nu, zr3_c, zx_ptr[3], len, false);
+            if (any_g1_unk) {
+                const uint8_t* zx3_c[4] = {zx_ptr[3][0], zx_ptr[3][1], zx_ptr[3][2], zx_ptr[3][3]};
+                kt.gf8_matvec(b_23, nu, nu, zx3_c, zr_ptr[2], len, true);
+                kt.gf8_matvec(b_13, nu, nu, zx3_c, zr_ptr[1], len, true);
+                kt.gf8_matvec(b_03, nu, nu, zx3_c, zr_ptr[0], len, true);
+            }
+            const uint8_t* zr2_c[4] = {zr_ptr[2][0], zr_ptr[2][1], zr_ptr[2][2], zr_ptr[2][3]};
+            const uint8_t* zr1_c[4] = {zr_ptr[1][0], zr_ptr[1][1], zr_ptr[1][2], zr_ptr[1][3]};
+            kt.gf8_matvec(d_inv, nu, nu, zr2_c, zx_ptr[2], len, false);
+            kt.gf8_matvec(d_inv, nu, nu, zr1_c, zx_ptr[1], len, false);
+            if (any_g1_unk) {
+                const uint8_t* zx1_c[4] = {zx_ptr[1][0], zx_ptr[1][1], zx_ptr[1][2], zx_ptr[1][3]};
+                const uint8_t* zx2_c[4] = {zx_ptr[2][0], zx_ptr[2][1], zx_ptr[2][2], zx_ptr[2][3]};
+                kt.gf8_matvec(b_01, nu, nu, zx1_c, zr_ptr[0], len, true);
+                kt.gf8_matvec(b_02, nu, nu, zx2_c, zr_ptr[0], len, true);
+            }
+            const uint8_t* zr0_c[4] = {zr_ptr[0][0], zr_ptr[0][1], zr_ptr[0][2], zr_ptr[0][3]};
+            kt.gf8_matvec(d_inv, nu, nu, zr0_c, zx_ptr[0], len, false);
+
+            for (uint32_t u = 0u; u < nu; ++u) {
+                kt.xor_acc(zx_ptr[1][u], zx_ptr[0][u], len);
+                kt.xor_acc(zx_ptr[3][u], zx_ptr[2][u], len);
+                kt.xor_acc(zx_ptr[2][u], zx_ptr[0][u], len);
+                kt.xor_acc(zx_ptr[3][u], zx_ptr[1][u], len);
+            }
 
             /* 4. Recover pivots while local sums & unknowns are L1D-hot! */
             for (uint32_t g = 0u; g < 2u; ++g) {

@@ -145,6 +145,13 @@ struct LrcPlan {
 
     /* Caller-owned attached 251,895-orbit table (required for LRC_VAR_ARENA_FROB16_ORBIT_SORTED). */
     const Frob16OrbitTable* frob16_orbit_table;
+
+    /* L8: Pre-validated Frob16 conjugate-pair encoder tables (192 -> 144 GFNI byte muls): */
+    uint8_t         frob16_has_conj_pairs;
+    uint8_t         frob16_pair_x[16];
+    uint8_t         frob16_pair_y[16];
+    uint8_t         frob16_c8_b[4][16];
+    uint16_t        frob16_c16_pair[4][16];
 };
 
 /* Sub-packet repair plan & I/O geometry statistics (None-poisoned contract). */

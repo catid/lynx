@@ -1874,13 +1874,143 @@ void moore64_eval_all8_strip(
     }
     const uint8_t (*const ag)[8] = is_a64 ? kMoore64AgA64 : kMoore64AgD64;
 
-    const uint8_t* in_q[4][24];
-    uint8_t mat_q[4][8 * 24];
-    std::size_t cnt_q[4] = {0u, 0u, 0u, 0u};
+    if (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI) {
+        /* Full-strip register-resident GFNI fast path (preserves 4 KiB cold-DRAM prefetch streams + folds A64 c13 into kUj!): */
+        const uint8_t* in_q[4][24];
+        uint8_t mat_q[4][8 * 24];
+        std::size_t cnt_q[4] = {0u, 0u, 0u, 0u};
+        const uint8_t* in_s8[8];
+        uint8_t mat_s8[8 * 8];
+        std::size_t cnt_s8 = 0u;
+        const uint8_t* a64_d0_ptr = nullptr;
+        const uint8_t* a64_g0_p[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
-    const uint8_t* in_s8[8];
-    uint8_t mat_s8[8 * 8];
-    std::size_t cnt_s8 = 0u;
+        for (std::size_t i = 0u; i < num_terms; ++i) {
+            const uint8_t* const ptr = terms[i].ptr;
+            if (ptr == nullptr) {
+                continue;
+            }
+            const uint32_t g = terms[i].g;
+            const uint32_t s = terms[i].s;
+            if (is_a64 && g == 0u) {
+                if (s < 8u) {
+                    a64_g0_p[s] = ptr;
+                } else {
+                    a64_d0_ptr = ptr;
+                }
+                continue;
+            }
+            if (s < 8u) {
+                const uint32_t q  = s >> 1u;
+                const bool is_odd = (s & 1u) != 0u;
+                const std::size_t col = cnt_q[q]++;
+                in_q[q][col] = ptr;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint8_t a = ag[g][j];
+                    const uint8_t c12 = ((j & 1u) != 0u) ? 0x13u : 0x12u;
+                    mat_q[q][j * 24u + col] = is_odd ? gf8_mul_s(a, c12) : a;
+                }
+            } else {
+                const std::size_t col = cnt_s8++;
+                in_s8[col] = ptr;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    /* Absorb c13 into (1 ^ kUj) below so row j=0 stays all-1s (0-mul unit-row shortcut)! */
+                    mat_s8[j * 8u + col] = ag[g][j];
+                }
+            }
+        }
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const std::size_t n = cnt_q[q];
+            if (n > 0u) {
+                for (uint32_t j = 1u; j < 8u; ++j) {
+                    std::memmove(&mat_q[q][j * n], &mat_q[q][j * 24u], n);
+                }
+            }
+        }
+        if (cnt_s8 > 0u) {
+            for (uint32_t j = 1u; j < 8u; ++j) {
+                std::memmove(&mat_s8[j * cnt_s8], &mat_s8[j * 8u], cnt_s8);
+            }
+        }
+        static const uint16_t kUj[4]  = {0x0100u, 0x014fu, 0x0101u, 0x014eu};
+        static const uint16_t kGj8[8] = {0x0000u, 0x4fcdu, 0x0100u, 0x4e82u, 0x0001u, 0x4fccu, 0x0101u, 0x4e83u};
+
+        bool has_hi = (cnt_q[2] > 0u || cnt_q[3] > 0u);
+        if (cnt_q[2] > 0u) {
+            kt.gf8_matvec(mat_q[2], 8u, cnt_q[2], in_q[2], q_tmp8, bytes, false);
+        }
+        if (cnt_q[3] > 0u) {
+            kt.gf8_matvec(mat_q[3], 8u, cnt_q[3], in_q[3], out_p8, bytes, false);
+            if (cnt_q[2] > 0u) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    kt.gf16_muladd(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
+                }
+            } else {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    kt.gf16_mul(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
+                }
+            }
+        }
+        const bool has_s8 = (cnt_s8 > 0u);
+        if (has_s8) {
+            kt.gf8_matvec(mat_s8, 8u, cnt_s8, in_s8, out_p8, bytes, false);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint16_t c13 = ((j & 1u) != 0u) ? 0x0012u : 0x0013u;
+                kt.gf16_mul(out_p8[j], out_p8[j], gf16_mul_s(c13, static_cast<uint16_t>(1u ^ kUj[j & 3u])), bytes);
+                if (has_hi) {
+                    kt.xor_acc(q_tmp8[j], out_p8[j], bytes);
+                } else {
+                    std::memcpy(q_tmp8[j], out_p8[j], bytes);
+                }
+            }
+            has_hi = true;
+        }
+        if (cnt_q[0] > 0u) {
+            kt.gf8_matvec(mat_q[0], 8u, cnt_q[0], in_q[0], out_p8, bytes, has_s8);
+        } else if (!has_s8) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                std::memset(out_p8[j], 0, bytes);
+            }
+        }
+        if (has_hi) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                moore_mul_vg16_add_split(kt, out_p8[j], q_tmp8[j], kGj8[j], bytes, is_gf256_layout);
+            }
+        }
+        if (cnt_q[1] > 0u) {
+            kt.gf8_matvec(mat_q[1], 8u, cnt_q[1], in_q[1], q_tmp8, bytes, false);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                kt.gf16_muladd(out_p8[j], q_tmp8[j], kUj[j & 3u], bytes);
+            }
+        }
+        moore_bfly8_gf32_split_inplace(kt, out_p8, tmp2, bytes, is_gf256_layout);
+        if (is_a64) {
+            for (uint32_t p = 0u; p < 8u; ++p) {
+                const uint8_t* xsrcs[2];
+                std::size_t xcnt = 0u;
+                if (a64_g0_p[p] != nullptr) {
+                    xsrcs[xcnt++] = a64_g0_p[p];
+                }
+                if (a64_d0_ptr != nullptr) {
+                    xsrcs[xcnt++] = a64_d0_ptr;
+                }
+                if (xcnt == 1u) {
+                    kt.xor_acc(out_p8[p], xsrcs[0], bytes);
+                } else if (xcnt == 2u) {
+                    kt.xor_multi_region(out_p8[p], xsrcs, 2u, bytes, true);
+                }
+            }
+        }
+        return;
+    }
+
+    /* L7 (non-GFNI ISAs): Paired 0x12/0x13 wide evaluator (D64: 464->240, A64: 460->215 GF8 byte products!).
+     * E_g = x_even ^ 0x12*x_odd (^ 0x13*s8), O_g = E_g ^ x_odd (^ s8), splitting 8x16 into two 4x8 matvecs! */
+    const uint8_t* pair_ev[4][8] = {};
+    const uint8_t* pair_od[4][8] = {};
+    const uint8_t* s8_ptr[8]     = {};
+    bool has_q_any[4] = {false, false, false, false};
+    bool has_s8 = false;
 
     const uint8_t* a64_d0_ptr = nullptr;
     const uint8_t* a64_g0_p[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -1901,94 +2031,168 @@ void moore64_eval_all8_strip(
             continue;
         }
         if (s < 8u) {
-            const uint32_t q  = s >> 1u;
-            const bool is_odd = (s & 1u) != 0u;
-            const std::size_t col = cnt_q[q]++;
-            in_q[q][col] = ptr;
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint8_t a = ag[g][j];
-                const uint8_t c12 = ((j & 1u) != 0u) ? 0x13u : 0x12u;
-                mat_q[q][j * 24u + col] = is_odd ? gf8_mul_s(a, c12) : a;
+            const uint32_t q = s >> 1u;
+            if ((s & 1u) != 0u) {
+                pair_od[q][g] = ptr;
+            } else {
+                pair_ev[q][g] = ptr;
             }
+            has_q_any[q] = true;
         } else {
-            /* A64 extra slot s==8 (g >= 1): factored ONCE into S_ext instead of 4x in Q0..Q3! */
-            const std::size_t col = cnt_s8++;
-            in_s8[col] = ptr;
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint8_t c13 = ((j & 1u) != 0u) ? 0x12u : 0x13u;
-                mat_s8[j * 8u + col] = gf8_mul_s(ag[g][j], c13);
-            }
-        }
-    }
-    for (uint32_t q = 0u; q < 4u; ++q) {
-        const std::size_t n = cnt_q[q];
-        if (n > 0u) {
-            for (uint32_t j = 1u; j < 8u; ++j) {
-                std::memmove(&mat_q[q][j * n], &mat_q[q][j * 24u], n);
-            }
-        }
-    }
-    if (cnt_s8 > 0u) {
-        for (uint32_t j = 1u; j < 8u; ++j) {
-            std::memmove(&mat_s8[j * cnt_s8], &mat_s8[j * 8u], cnt_s8);
+            s8_ptr[g] = ptr;
+            has_s8 = true;
         }
     }
 
     static const uint16_t kUj[4]  = {0x0100u, 0x014fu, 0x0101u, 0x014eu};
     static const uint16_t kGj8[8] = {0x0000u, 0x4fcdu, 0x0100u, 0x4e82u, 0x0001u, 0x4fccu, 0x0101u, 0x4e83u};
 
-    /* 1. Compute H_hi[0..7] = Q2 ^ kUj * Q3 into q_tmp8[0..7]. */
-    bool has_hi = (cnt_q[2] > 0u || cnt_q[3] > 0u);
-    if (cnt_q[2] > 0u) {
-        kt.gf8_matvec(mat_q[2], 8u, cnt_q[2], in_q[2], q_tmp8, bytes, false);
-    }
-    if (cnt_q[3] > 0u) {
-        kt.gf8_matvec(mat_q[3], 8u, cnt_q[3], in_q[3], out_p8, bytes, false);
-        if (cnt_q[2] > 0u) {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                kt.gf16_muladd(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
+    const uint32_t g_start = is_a64 ? 1u : 0u;
+    uint8_t mat_ev[4][4 * 8];
+    uint8_t mat_od[4][4 * 8];
+    std::size_t ncols_q[4] = {0u, 0u, 0u, 0u};
+    uint8_t col_grp[4][8];
+    for (uint32_t q = 0u; q < 4u; ++q) {
+        std::size_t nc = 0u;
+        for (uint32_t g = g_start; g < 8u; ++g) {
+            if (pair_ev[q][g] != nullptr || pair_od[q][g] != nullptr || s8_ptr[g] != nullptr) {
+                const bool only_od = (pair_ev[q][g] == nullptr && s8_ptr[g] == nullptr && pair_od[q][g] != nullptr);
+                col_grp[q][nc] = static_cast<uint8_t>(g);
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint8_t a_ev = ag[g][2u * r];
+                    const uint8_t a_od = ag[g][2u * r + 1u];
+                    mat_ev[q][r * 8u + nc] = only_od ? gf8_mul_s(a_ev, 0x12u) : a_ev;
+                    mat_od[q][r * 8u + nc] = only_od ? gf8_mul_s(a_od, 0x13u) : a_od;
+                }
+                ++nc;
             }
-        } else {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                kt.gf16_mul(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
+        }
+        ncols_q[q] = nc;
+        if (nc > 0u) {
+            for (uint32_t r = 1u; r < 4u; ++r) {
+                std::memmove(&mat_ev[q][r * nc], &mat_ev[q][r * 8u], nc);
+                std::memmove(&mat_od[q][r * nc], &mat_od[q][r * 8u], nc);
             }
         }
     }
 
-    /* 1b. A64 s==8 factored ONCE: T_ext[j] = (1 ^ kUj[j&3]) * S_ext[j] adds to BOTH H_hi & out_p8! */
-    const bool has_s8 = (cnt_s8 > 0u);
-    if (has_s8) {
-        kt.gf8_matvec(mat_s8, 8u, cnt_s8, in_s8, out_p8, bytes, false);
+    const bool has_hi = (ncols_q[2] > 0u || ncols_q[3] > 0u);
+    alignas(64) uint8_t eo_buf[16][512];
+    alignas(64) uint8_t s8_ev_buf[8][512];
+    alignas(64) uint8_t s8_od_buf[8][512];
+    alignas(64) uint8_t q1_buf[8][512];
+
+    for (std::size_t sub_off = 0u; sub_off < bytes; sub_off += 512u) {
+        const std::size_t rem_s = bytes - sub_off;
+        const std::size_t sub_b = (rem_s < 512u) ? rem_s : 512u;
+
+        if (has_s8) {
+            for (uint32_t g = g_start; g < 8u; ++g) {
+                if (s8_ptr[g] != nullptr) {
+                    const uint8_t* sp = s8_ptr[g] + sub_off;
+                    kt.gf8_mul(s8_od_buf[g], sp, 0x12u, sub_b);
+                    kt.xor_diff(sp, s8_od_buf[g], s8_ev_buf[g], sub_b);
+                }
+            }
+        }
+
+        auto eval_q_sub = [&](uint32_t q, uint8_t* dst8_sub[8]) noexcept {
+            const std::size_t nc = ncols_q[q];
+            if (nc == 0u) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    std::memset(dst8_sub[j], 0, sub_b);
+                }
+                return;
+            }
+            const uint8_t* in_ev[8];
+            const uint8_t* in_od[8];
+            for (std::size_t c = 0u; c < nc; ++c) {
+                const uint32_t g = col_grp[q][c];
+                const uint8_t* pev = (pair_ev[q][g] != nullptr) ? (pair_ev[q][g] + sub_off) : nullptr;
+                const uint8_t* pod = (pair_od[q][g] != nullptr) ? (pair_od[q][g] + sub_off) : nullptr;
+                const bool hs = (s8_ptr[g] != nullptr);
+                if (pod == nullptr && !hs) {
+                    in_ev[c] = pev;
+                    in_od[c] = pev;
+                } else if (pev == nullptr && !hs) {
+                    in_ev[c] = pod;
+                    in_od[c] = pod;
+                } else if (pod == nullptr && hs) {
+                    if (pev == nullptr) {
+                        in_ev[c] = s8_ev_buf[g];
+                        in_od[c] = s8_od_buf[g];
+                    } else {
+                        kt.xor_diff(pev, s8_ev_buf[g], eo_buf[2u * c], sub_b);
+                        kt.xor_diff(pev, s8_od_buf[g], eo_buf[2u * c + 1u], sub_b);
+                        in_ev[c] = eo_buf[2u * c];
+                        in_od[c] = eo_buf[2u * c + 1u];
+                    }
+                } else {
+                    /* pod != nullptr && (pev != nullptr || hs) */
+                    uint8_t* eb = eo_buf[2u * c];
+                    uint8_t* ob = eo_buf[2u * c + 1u];
+                    if (pev != nullptr && hs) {
+                        kt.xor_diff(pev, s8_ev_buf[g], eb, sub_b);
+                        kt.gf8_muladd(eb, pod, 0x12u, sub_b);
+                        const uint8_t* o3[3] = {eb, pod, s8_ptr[g] + sub_off};
+                        kt.xor_multi_region(ob, o3, 3u, sub_b, false);
+                    } else if (pev != nullptr) {
+                        std::memcpy(eb, pev, sub_b);
+                        kt.gf8_muladd(eb, pod, 0x12u, sub_b);
+                        kt.xor_diff(eb, pod, ob, sub_b);
+                    } else {
+                        std::memcpy(eb, s8_ev_buf[g], sub_b);
+                        kt.gf8_muladd(eb, pod, 0x12u, sub_b);
+                        const uint8_t* o3[3] = {eb, pod, s8_ptr[g] + sub_off};
+                        kt.xor_multi_region(ob, o3, 3u, sub_b, false);
+                    }
+                    in_ev[c] = eb;
+                    in_od[c] = ob;
+                }
+            }
+            uint8_t* out_ev[4] = {dst8_sub[0], dst8_sub[2], dst8_sub[4], dst8_sub[6]};
+            uint8_t* out_od[4] = {dst8_sub[1], dst8_sub[3], dst8_sub[5], dst8_sub[7]};
+            kt.gf8_matvec(mat_ev[q], 4u, nc, in_ev, out_ev, sub_b, false);
+            kt.gf8_matvec(mat_od[q], 4u, nc, in_od, out_od, sub_b, false);
+        };
+
+        uint8_t* q_sub[8];
+        uint8_t* p_sub[8];
+        uint8_t* q1_sub[8];
         for (uint32_t j = 0u; j < 8u; ++j) {
-            kt.gf16_mul(out_p8[j], out_p8[j], static_cast<uint16_t>(1u ^ kUj[j & 3u]), bytes);
-            if (has_hi) {
-                kt.xor_acc(q_tmp8[j], out_p8[j], bytes);
+            q_sub[j]  = q_tmp8[j] + sub_off;
+            p_sub[j]  = out_p8[j] + sub_off;
+            q1_sub[j] = q1_buf[j];
+        }
+
+        if (ncols_q[2] > 0u) {
+            eval_q_sub(2u, q_sub);
+        }
+        if (ncols_q[3] > 0u) {
+            eval_q_sub(3u, p_sub);
+            if (ncols_q[2] > 0u) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    kt.gf16_muladd(q_sub[j], p_sub[j], kUj[j & 3u], sub_b);
+                }
             } else {
-                std::memcpy(q_tmp8[j], out_p8[j], bytes);
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    kt.gf16_mul(q_sub[j], p_sub[j], kUj[j & 3u], sub_b);
+                }
             }
         }
-        has_hi = true;
-    }
-
-    /* 2. Accumulate Q0 into out_p8[0..7], then fold (v + kGj8) * H_hi. */
-    if (cnt_q[0] > 0u) {
-        kt.gf8_matvec(mat_q[0], 8u, cnt_q[0], in_q[0], out_p8, bytes, has_s8);
-    } else if (!has_s8) {
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            std::memset(out_p8[j], 0, bytes);
+        eval_q_sub(0u, p_sub);
+        if (ncols_q[1] > 0u) {
+            eval_q_sub(1u, q1_sub);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                kt.gf16_muladd(p_sub[j], q1_sub[j], kUj[j & 3u], sub_b);
+            }
         }
     }
+    (void)has_q_any;
+
     if (has_hi) {
         for (uint32_t j = 0u; j < 8u; ++j) {
             moore_mul_vg16_add_split(kt, out_p8[j], q_tmp8[j], kGj8[j], bytes, is_gf256_layout);
-        }
-    }
-
-    /* 3. Compute Q1 into q_tmp8[0..7], then fold kUj * Q1 into out_p8[0..7] -> R[0..7]. */
-    if (cnt_q[1] > 0u) {
-        kt.gf8_matvec(mat_q[1], 8u, cnt_q[1], in_q[1], q_tmp8, bytes, false);
-        for (uint32_t j = 0u; j < 8u; ++j) {
-            kt.gf16_muladd(out_p8[j], q_tmp8[j], kUj[j & 3u], bytes);
         }
     }
 
@@ -2463,9 +2667,11 @@ void moore32_group_eval_strip(
             for (uint32_t s = 0u; s < num_s; ++s) {
                 if (grp_ptrs[g][s] != nullptr) {
                     gin[cnt] = grp_ptrs[g][s];
-                    for (uint32_t r = 0u; r < 4u; ++r) {
-                        gm_act[r * 9u + cnt] = gmat[r][s];
-                    }
+                    /* L7: Exploit 0x12 ^ 0x13 == 1 (D32: 104->76, A32: 110->84 GF8 muls) */
+                    gm_act[0u * 9u + cnt] = gmat[0][s];
+                    gm_act[1u * 9u + cnt] = gmat[1][s];
+                    gm_act[2u * 9u + cnt] = static_cast<uint8_t>(gmat[0][s] ^ gmat[2][s]);
+                    gm_act[3u * 9u + cnt] = static_cast<uint8_t>(gmat[1][s] ^ gmat[3][s]);
                     ++cnt;
                 }
             }
@@ -2482,6 +2688,8 @@ void moore32_group_eval_strip(
                 eo16[4u * g + 0u], eo16[4u * g + 1u], eo16[4u * g + 2u], eo16[4u * g + 3u]
             };
             kt.gf8_matvec(gm_act, 4u, cnt, gin, g_eo, bytes, false);
+            kt.xor_acc(g_eo[2], g_eo[0], bytes);
+            kt.xor_acc(g_eo[3], g_eo[1], bytes);
             if (out_l4 != nullptr && out_l4[g] != nullptr) {
                 std::memcpy(out_l4[g], g_eo[0], bytes);
                 kt.gf16_muladd(out_l4[g], g_eo[1], 0x0100u, bytes);
@@ -2535,9 +2743,10 @@ void moore32_group_eval_strip(
         for (uint32_t s = 0u; s < num_s; ++s) {
             if (grp_ptrs[g][s] != nullptr) {
                 gin[cnt] = grp_ptrs[g][s];
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    gm_act[r * 9u + cnt] = gmat[r][s];
-                }
+                gm_act[0u * 9u + cnt] = gmat[0][s];
+                gm_act[1u * 9u + cnt] = gmat[1][s];
+                gm_act[2u * 9u + cnt] = static_cast<uint8_t>(gmat[0][s] ^ gmat[2][s]);
+                gm_act[3u * 9u + cnt] = static_cast<uint8_t>(gmat[1][s] ^ gmat[3][s]);
                 ++cnt;
             }
         }
@@ -2551,6 +2760,8 @@ void moore32_group_eval_strip(
             std::memmove(&gm_act[r * cnt], &gm_act[r * 9u], cnt);
         }
         kt.gf8_matvec(gm_act, 4u, cnt, gin, eo4, bytes, false);
+        kt.xor_acc(eo4[2], eo4[0], bytes);
+        kt.xor_acc(eo4[3], eo4[1], bytes);
         if (out_l4 != nullptr && out_l4[g] != nullptr) {
             std::memcpy(out_l4[g], eo4[0], bytes);
             kt.gf16_muladd(out_l4[g], eo4[1], 0x0100u, bytes);
