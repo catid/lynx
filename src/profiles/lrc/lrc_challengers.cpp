@@ -354,38 +354,43 @@ void encode_as_pack4_lw_fast(
     }
 
     if (kt.isa == LYNX_ISA_SCALAR) {
-        /* Restore 13G/80X straight-line XOR circuit on SCALAR (ws has 22 * p_stride -> ws+2*p_stride has 20 * p_stride). */
-        const std::size_t p_stride = round_up_64(pkt_bytes);
-        uint8_t* const wires_ws = ws + 2u * p_stride;
-        for (uint32_t t = 0u; t < 4u; ++t) {
-            const std::size_t po = phys_off[t];
-            const uint8_t* in16[16];
-            for (uint32_t i = 0u; i < 16u; ++i) {
-                in16[i] = data_shards[i] + po;
-            }
-            uint8_t* out_l2[2] = {local_parities[0] + po, local_parities[1] + po};
-            uint8_t* out_g4[4] = {
-                global_parities[0] + po, global_parities[1] + po,
-                global_parities[2] + po, global_parities[3] + po
-            };
-            eval_13g_80x_plane(kt, in16, out_g4, out_l2, pkt_bytes, wires_ws);
-        }
-        for (uint32_t p_idx = 0u; p_idx < 4u; ++p_idx) {
-            const std::size_t p_po = phys_off[p_idx];
-            for (uint32_t cls_j = 0u; cls_j < 4u; ++cls_j) {
-                if (cls_j == p_idx) {
-                    continue;
+        /* L3: Strip-tile 13G/80X straight-line XOR circuit in 8 KiB L1D/L2 strips (<= 176 KiB ws vs 5.5 MiB!). */
+        const std::size_t sc_strip = 8192u;
+        const std::size_t s_stride = round_up_64((pkt_bytes < sc_strip) ? pkt_bytes : sc_strip);
+        uint8_t* const wires_ws = ws + 2u * s_stride;
+        for (std::size_t off = 0u; off < pkt_bytes; off += sc_strip) {
+            const std::size_t rem = pkt_bytes - off;
+            const std::size_t len = (rem < sc_strip) ? rem : sc_strip;
+            for (uint32_t t = 0u; t < 4u; ++t) {
+                const std::size_t po = phys_off[t] + off;
+                const uint8_t* in16[16];
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    in16[i] = data_shards[i] + po;
                 }
-                const uint8_t* src4[4] = {
-                    data_shards[4u * cls_j + 0u] + p_po,
-                    data_shards[4u * cls_j + 1u] + p_po,
-                    data_shards[4u * cls_j + 2u] + p_po,
-                    data_shards[4u * cls_j + 3u] + p_po
+                uint8_t* out_l2[2] = {local_parities[0] + po, local_parities[1] + po};
+                uint8_t* out_g4[4] = {
+                    global_parities[0] + po, global_parities[1] + po,
+                    global_parities[2] + po, global_parities[3] + po
                 };
-                uint8_t* dst = global_parities[p_idx] + phys_off[cls_j];
-                kt.gf8_lincomb(dst, src4, kLwLo4[cls_j], 4u, pkt_bytes, true);
-                kt.gf8_lincomb(ws, src4, kLwHi4[cls_j], 4u, pkt_bytes, false);
-                kt.gf16_muladd(dst, ws, 0x0100u, pkt_bytes);
+                eval_13g_80x_plane(kt, in16, out_g4, out_l2, len, wires_ws);
+            }
+            for (uint32_t p_idx = 0u; p_idx < 4u; ++p_idx) {
+                const std::size_t p_po = phys_off[p_idx] + off;
+                for (uint32_t cls_j = 0u; cls_j < 4u; ++cls_j) {
+                    if (cls_j == p_idx) {
+                        continue;
+                    }
+                    const uint8_t* src4[4] = {
+                        data_shards[4u * cls_j + 0u] + p_po,
+                        data_shards[4u * cls_j + 1u] + p_po,
+                        data_shards[4u * cls_j + 2u] + p_po,
+                        data_shards[4u * cls_j + 3u] + p_po
+                    };
+                    uint8_t* dst = global_parities[p_idx] + phys_off[cls_j] + off;
+                    kt.gf8_lincomb(dst, src4, kLwLo4[cls_j], 4u, len, true);
+                    kt.gf8_lincomb(ws, src4, kLwHi4[cls_j], 4u, len, false);
+                    kt.gf16_muladd(dst, ws, 0x0100u, len);
+                }
             }
         }
         return;
@@ -1616,6 +1621,43 @@ LYNX_NOINLINE LynxResult as4_solve_repair_matrix(
     uint32_t*             out_num_h,
     uint32_t*             out_num_t,
     uint16_t*             x_out) noexcept {
+    /* L9: Instant O(1) lookup for canonical single-node repair (-220 us Gauss-Jordan eliminated!). */
+    if (rp.erased_count == 1u && rp.erased_nodes[0] < 22u) {
+        const uint32_t tgt = rp.erased_nodes[0];
+        if (plan->as4_1rep_valid[tgt] != 0u) {
+            const uint32_t nh = plan->as4_1rep_nh[tgt];
+            uint32_t mask_ones = 0u;
+            for (uint32_t p = 0u; p < 88u; ++p) {
+                mask_ones += (rp.helper_mask[p] != 0u) ? 1u : 0u;
+            }
+            if (mask_ones == nh) {
+                bool match = true;
+                for (uint32_t hi = 0u; hi < nh; ++hi) {
+                    const uint32_t hp = plan->as4_1rep_hpkt[tgt][hi];
+                    if (rp.helper_mask[hp] == 0u) {
+                        match = false;
+                        break;
+                    }
+                    const uint8_t* ptr = helper_packets[hp];
+                    if (ptr == nullptr) {
+                        return LYNX_NEED_MORE_DATA;
+                    }
+                    in_pkts[hi] = ptr;
+                }
+                if (match) {
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        const uint32_t ps = plan->pkt_to_phys[u];
+                        out_pkts[u] = out_recovered[0] + static_cast<std::size_t>(ps) * pkt_bytes;
+                    }
+                    std::memcpy(x_out, plan->as4_1rep_mat[tgt], static_cast<std::size_t>(4u * nh) * sizeof(uint16_t));
+                    *out_num_h = nh;
+                    *out_num_t = 4u;
+                    return LYNX_SUCCESS;
+                }
+            }
+        }
+    }
+
     uint16_t b_rows[64 * 64];
     uint16_t t_rows[24 * 64];
     uint32_t num_h = 0u;
@@ -1653,6 +1695,54 @@ LYNX_NOINLINE LynxResult as4_solve_repair_matrix(
     *out_num_h = num_h;
     *out_num_t = num_t;
     return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE void precompute_as4_single_repairs(LrcPlan* plan) noexcept {
+    std::memset(plan->as4_1rep_nh, 0, sizeof(plan->as4_1rep_nh));
+    std::memset(plan->as4_1rep_valid, 0, sizeof(plan->as4_1rep_valid));
+    std::memset(plan->as4_1rep_hpkt, 0, sizeof(plan->as4_1rep_hpkt));
+    std::memset(plan->as4_1rep_mat, 0, sizeof(plan->as4_1rep_mat));
+
+    uint16_t b_rows[64 * 64];
+    uint16_t t_rows[4 * 64];
+    for (uint32_t tgt = 0u; tgt < 22u; ++tgt) {
+        LrcRepairPlan rp{};
+        if (plan_repair_as4(plan, &tgt, 1u, &rp) != LYNX_SUCCESS) {
+            continue;
+        }
+        uint32_t num_h = 0u;
+        bool ok = true;
+        for (uint32_t ext_nd = 0u; ext_nd < 22u; ++ext_nd) {
+            const uint32_t in_nd = as4_ext_to_int(ext_nd);
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t ps = plan->pkt_to_phys[u];
+                const uint32_t hp = ext_nd * 4u + ps;
+                if (rp.helper_mask[hp] != 0u) {
+                    if (num_h >= 64u) {
+                        ok = false;
+                        break;
+                    }
+                    std::memcpy(&b_rows[num_h * 64u], plan->as4_W[in_nd][u], 64u * sizeof(uint16_t));
+                    plan->as4_1rep_hpkt[tgt][num_h] = static_cast<uint8_t>(hp);
+                    ++num_h;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+        }
+        if (!ok || num_h == 0u) {
+            continue;
+        }
+        const uint32_t tgt_in = as4_ext_to_int(tgt);
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            std::memcpy(&t_rows[u * 64u], plan->as4_W[tgt_in][u], 64u * sizeof(uint16_t));
+        }
+        if (solve_rowspace_gf16(b_rows, num_h, 64u, t_rows, 4u, plan->as4_1rep_mat[tgt])) {
+            plan->as4_1rep_nh[tgt]    = static_cast<uint8_t>(num_h);
+            plan->as4_1rep_valid[tgt] = 1u;
+        }
+    }
 }
 
 LynxResult repair_as4_subpackets(
@@ -2561,7 +2651,8 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
     uint8_t* const*       local_parities,
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
-    uint8_t*              ws) noexcept {
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
     const uint32_t h        = plan->r;
     const uint32_t n_g      = (plan->is_all_symbol != 0u) ? 10u : 9u;
     const uint32_t g_start  = (plan->is_all_symbol != 0u) ? 1u : 0u;
@@ -2600,7 +2691,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
      *   - D64/A64: 4 KiB strips keep 64*4K l_mat + 64*4K inputs = 512 KiB 100% L2-hot!
      *   - Uses local_parities[0..h-1] + pkt_off as q_tmp BEFORE writing local XORs (guaranteed disjoint!).
      */
-    const std::size_t ws_cap = (static_cast<std::size_t>(h * h) + 5u) * round_up_64(pkt_b);
+    const std::size_t ws_cap = ws_bytes;
     std::size_t strip_b = 4096u;
     if (plan->base_field_bits == 16u) {
         if (pkt_b >= 16384u && ws_cap >= 32u * 8192u) {
@@ -2775,7 +2866,8 @@ void encode_transpose_stripe(
     uint8_t* const*       local_parities,
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
-    uint8_t*              ws) noexcept {
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
     const uint32_t h        = plan->r;
     const std::size_t pkt_b = shard_bytes / h;
     const uint8_t* data_pkts[64 * 8];
@@ -2784,7 +2876,7 @@ void encode_transpose_stripe(
             data_pkts[d * h + t] = data_shards[d] + static_cast<std::size_t>(t) * pkt_b;
         }
     }
-    encode_transpose_stripe_pkts(plan, kt, data_pkts, local_parities, global_parities, shard_bytes, ws);
+    encode_transpose_stripe_pkts(plan, kt, data_pkts, local_parities, global_parities, shard_bytes, ws, ws_bytes);
 }
 
 /* Exact check of all local + h^2 global equations on D32/A32/D64/A64 */
@@ -3676,6 +3768,9 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
             const bool want_non_mg = ((pass & 1u) == 0u);
             for (uint32_t k = 4u; k > 0u; --k) {
                 const uint32_t row = hi_lo + (k - 1u);
+                if (!is_all_sym && is_erased[plan->k + plan->l + row]) {
+                    continue;
+                }
                 const bool is_non_mg = (grp_to_mg[row] == 255u);
                 if (is_non_mg == want_non_mg) {
                     rids[r_cnt++] = row;
@@ -3686,6 +3781,9 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             const bool want_non_mg = (pass == 0u);
             for (uint32_t row = 0u; row < h; ++row) {
+                if (!is_all_sym && is_erased[plan->k + plan->l + row]) {
+                    continue;
+                }
                 const bool is_non_mg = (grp_to_mg[row] == 255u);
                 if (is_non_mg == want_non_mg) {
                     rids[r_cnt++] = row;
@@ -3693,7 +3791,10 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
             }
         }
     }
-    for (uint32_t j = 0u; j < h; ++j) {
+    if (U > r_cnt) {
+        return false;
+    }
+    for (uint32_t j = 0u; j < r_cnt; ++j) {
         const uint32_t row = rids[j];
         for (uint32_t ui = 0u; ui < U; ++ui) {
             a_w[j][ui] = m_a[row][ui];
@@ -3702,10 +3803,10 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
     uint32_t sel_j[8];
     for (uint32_t col = 0u; col < U; ++col) {
         uint32_t piv = col;
-        while (piv < h && a_w[piv][col] == 0u) {
+        while (piv < r_cnt && a_w[piv][col] == 0u) {
             ++piv;
         }
-        if (piv == h) {
+        if (piv == r_cnt) {
             return false;
         }
         if (piv != col) {
@@ -3715,7 +3816,7 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
             }
         }
         const uint32_t iv = base_inv_u32(plan->base_field_bits, a_w[col][col]);
-        for (uint32_t r = col + 1u; r < h; ++r) {
+        for (uint32_t r = col + 1u; r < r_cnt; ++r) {
             if (a_w[r][col] == 0u) {
                 continue;
             }
@@ -4729,6 +4830,152 @@ LYNX_NOINLINE LynxResult repair_transpose_mode3_fallback(
     return LYNX_SUCCESS;
 }
 
+
+/*
+ * L2 + P2: Direct 4 KiB-strip reconstructor for 1..h erased global parities on D32 (1005) & D64 (1007).
+ *   - Uses <= 32 * 4 KiB = 128 KiB of workspace (deleting 80+ MiB stage_need in lrc_arena.cpp!).
+ *   - Evaluates ONLY the erased global rows j (1x32..4x32 gf16_matvec on D32; hi4 4-row butterfly on D64
+ *     whenever all erased globals have j >= 4, e.g. node 79!) and evaluates L_mat[0..h-1][j] ONLY on
+ *     the erased packet indices u == j (8x fewer rawb calls on single-global repair!).
+ */
+LYNX_NOINLINE void repair_transpose_erased_globals_pkts(
+    const LrcPlan*     plan,
+    const KernelTable& kt,
+    const uint8_t*     avail_pkt[80][8],
+    uint8_t* const     out_glob[8], /* non-null iff global parity j is erased */
+    std::size_t        pkt_b,
+    uint8_t*           ws) noexcept {
+    const uint32_t h   = plan->r;
+    const uint32_t n_g = 9u; /* D32 / D64 have is_all_symbol == 0 */
+    uint32_t er_j[8];
+    uint32_t n_er = 0u;
+    bool all_hi4  = true;
+    for (uint32_t j = 0u; j < h; ++j) {
+        if (out_glob[j] != nullptr) {
+            er_j[n_er++] = j;
+            if (j < 4u) {
+                all_hi4 = false;
+            }
+        }
+    }
+    if (n_er == 0u) {
+        return;
+    }
+
+    uint32_t dj_inv[8];
+    for (uint32_t j = 0u; j < h; ++j) {
+        dj_inv[j] = base_inv_u32(plan->base_field_bits, plan->tr_d_row[j]);
+    }
+    uint32_t grp_nd[8][8];
+    for (uint32_t g = 0u; g < h; ++g) {
+        for (uint32_t s = 1u; s < n_g; ++s) {
+            grp_nd[g][s - 1u] = group_slot_to_ext(plan, g, s);
+        }
+    }
+
+    uint16_t mat16[4 * 32];
+    if (plan->base_field_bits == 16u) {
+        for (uint32_t r = 0u; r < n_er; ++r) {
+            const uint32_t j = er_j[r];
+            for (uint32_t d = 0u; d < 32u; ++d) {
+                mat16[r * 32u + d] = static_cast<uint16_t>(plan->c32[j][d]);
+            }
+        }
+    }
+
+    static constexpr std::size_t kStrip = 4096u;
+    const std::size_t s_str = round_up_64((pkt_b < kStrip) ? pkt_b : kStrip);
+    uint8_t* sc_p   = ws;                     /* 8 * s_str */
+    uint8_t* q_tmp  = sc_p  + 8u * s_str;     /* 8 * s_str */
+    uint8_t* extra8 = q_tmp + 8u * s_str;     /* 8 * s_str */
+    uint8_t* l_col  = extra8 + 8u * s_str;    /* 8 * s_str (total 32 * s_str <= 128 KiB!) */
+
+    for (std::size_t off = 0u; off < pkt_b; off += kStrip) {
+        const std::size_t rem = pkt_b - off;
+        const std::size_t len = (rem < kStrip) ? rem : kStrip;
+
+        /* 1. Compute ord_P[j][t] directly into out_glob[j] + t * pkt_b + off for t = 0..h-1! */
+        for (uint32_t t = 0u; t < h; ++t) {
+            const std::size_t pkt_off = static_cast<std::size_t>(t) * pkt_b + off;
+            if (plan->base_field_bits == 16u) {
+                const uint8_t* in32[32];
+                for (uint32_t d = 0u; d < 32u; ++d) {
+                    in32[d] = avail_pkt[d][t] + off;
+                }
+                uint8_t* out_er[4];
+                for (uint32_t r = 0u; r < n_er; ++r) {
+                    out_er[r] = out_glob[er_j[r]] + pkt_off;
+                }
+                kt.gf16_matvec(mat16, n_er, 32u, in32, out_er, len, false);
+            } else {
+                Moore64Term terms[64];
+                for (uint32_t d = 0u; d < 64u; ++d) {
+                    terms[d] = {avail_pkt[d][t] + off, static_cast<uint8_t>(d >> 3u), static_cast<uint8_t>(d & 7u)};
+                }
+                if (all_hi4) {
+                    uint8_t* p47[4];
+                    uint32_t un = 0u;
+                    for (uint32_t j = 4u; j < 8u; ++j) {
+                        p47[j - 4u] = (out_glob[j] != nullptr) ? (out_glob[j] + pkt_off) : (sc_p + static_cast<std::size_t>(un++) * s_str);
+                    }
+                    uint8_t* q4[4] = {q_tmp + 0u * s_str, q_tmp + 1u * s_str, q_tmp + 2u * s_str, q_tmp + 3u * s_str};
+                    uint8_t* ex8[8];
+                    for (uint32_t i = 0u; i < 8u; ++i) ex8[i] = extra8 + static_cast<size_t>(i) * s_str;
+                    uint8_t* tmp3[3] = {ex8[0], ex8[1], ex8[2]};
+                    moore64_eval_hi4_strip(kt, false, true, terms, 64u, p47, q4, tmp3, ex8, len);
+                } else {
+                    uint8_t* p8[8];
+                    uint32_t un = 0u;
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        p8[j] = (out_glob[j] != nullptr) ? (out_glob[j] + pkt_off) : (sc_p + static_cast<std::size_t>(un++) * s_str);
+                    }
+                    uint8_t* q8[8];
+                    for (uint32_t j = 0u; j < 8u; ++j) q8[j] = q_tmp + static_cast<size_t>(j) * s_str;
+                    uint8_t* tmp3[3] = {extra8 + 0u * s_str, extra8 + 1u * s_str, extra8 + 2u * s_str};
+                    moore64_eval_all8_strip(kt, false, true, terms, 64u, p8, q8, tmp3, len);
+                }
+            }
+        }
+
+        /* 2. For ONLY each erased global j = er_j[r], evaluate L_mat[0..h-1][j] on packet u == j and fold z * dj_inv[j]! */
+        uint8_t* tmp_a = extra8 + 0u * s_str;
+        uint8_t* tmp_b = extra8 + 1u * s_str;
+        uint8_t* tmp_c = extra8 + 2u * s_str;
+        for (uint32_t r = 0u; r < n_er; ++r) {
+            const uint32_t j = er_j[r];
+            if (plan->base_field_bits == 16u) {
+                const uint8_t* grp_ptrs[4][9] = {};
+                for (uint32_t g = 0u; g < 4u; ++g) {
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        grp_ptrs[g][i] = avail_pkt[8u * g + i][j] + off;
+                    }
+                }
+                uint8_t* p_dummy[4] = {sc_p + 0u * s_str, sc_p + 1u * s_str, sc_p + 2u * s_str, sc_p + 3u * s_str};
+                uint8_t* q_dummy[4] = {q_tmp + 0u * s_str, q_tmp + 1u * s_str, q_tmp + 2u * s_str, q_tmp + 3u * s_str};
+                uint8_t* out_l4[4]  = {l_col + 0u * s_str, l_col + 1u * s_str, l_col + 2u * s_str, l_col + 3u * s_str};
+                uint8_t* eo4[4]     = {extra8 + 0u * s_str, extra8 + 1u * s_str, extra8 + 2u * s_str, extra8 + 3u * s_str};
+                moore32_group_eval_strip(kt, false, grp_ptrs, p_dummy, out_l4, q_dummy, eo4, nullptr, len);
+            } else {
+                uint8_t* tmp3[3] = {sc_p + 0u * s_str, sc_p + 1u * s_str, sc_p + 2u * s_str};
+                for (uint32_t g = 0u; g < 8u; ++g) {
+                    const uint8_t* slot_ptrs[9] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        slot_ptrs[i] = avail_pkt[grp_nd[g][i]][j] + off;
+                    }
+                    fast_gf32_tr_rawb_strip(kt, false, true, slot_ptrs, l_col + static_cast<size_t>(g) * s_str, tmp3, len);
+                }
+            }
+            for (uint32_t t = 0u; t < h; ++t) {
+                bulk_tr_mul_z_add(
+                    plan, kt,
+                    out_glob[j] + static_cast<std::size_t>(t) * pkt_b + off,
+                    l_col + static_cast<size_t>(t) * s_str,
+                    dj_inv[j], len, tmp_a, tmp_b, tmp_c);
+            }
+        }
+    }
+}
+
 LynxResult repair_transpose_subpackets(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -4760,20 +5007,16 @@ LynxResult repair_transpose_subpackets(
 
     if (mode == 1u) {
         if (rp.erased_count == 1u && node_group_of(plan, rp.erased_nodes[0]) == h) {
-            uint8_t* tmp_loc[8];
-            uint8_t* tmp_glob[8];
-            const std::size_t sh_stride = round_up_64(shard_bytes);
-            uint8_t* stage_l = ws;
-            uint8_t* stage_g = stage_l + static_cast<std::size_t>(plan->l) * sh_stride;
-            uint8_t* enc_ws  = stage_g + static_cast<std::size_t>(plan->r) * sh_stride;
-            for (uint32_t g = 0u; g < plan->l; ++g) {
-                tmp_loc[g] = stage_l + static_cast<std::size_t>(g) * sh_stride;
+            const uint8_t* avail_1[80][8] = {};
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                for (uint32_t t = 0u; t < h; ++t) {
+                    avail_1[d][t] = helper_packets[d * h + t];
+                }
             }
+            uint8_t* out_glob[8] = {};
             const uint32_t j_idx = rp.erased_nodes[0] - (plan->k + plan->l);
-            for (uint32_t j = 0u; j < plan->r; ++j) {
-                tmp_glob[j] = (j == j_idx) ? out_recovered[0] : (stage_g + static_cast<std::size_t>(j) * sh_stride);
-            }
-            encode_transpose_stripe_pkts(plan, kt, helper_packets, tmp_loc, tmp_glob, shard_bytes, enc_ws);
+            out_glob[j_idx] = out_recovered[0];
+            repair_transpose_erased_globals_pkts(plan, kt, avail_1, out_glob, pkt_b, ws);
             return LYNX_SUCCESS;
         }
         for (uint32_t i = 0u; i < rp.erased_count; ++i) {
@@ -4882,11 +5125,41 @@ LynxResult repair_transpose_subpackets(
         return LYNX_SUCCESS;
     }
 
-    if (erased_glob_cnt == 0u && mg_cnt >= 1u && mg_cnt <= 4u) {
+    const uint32_t u_data = num_unk_nodes - erased_glob_cnt;
+    if (u_data == 0u && erased_glob_cnt > 0u) {
+        uint8_t* out_glob[8] = {};
+        for (uint32_t j = 0u; j < h; ++j) {
+            const uint32_t ext_g = plan->k + plan->l + j;
+            if (is_erased[ext_g]) {
+                out_glob[j] = out_recovered[out_idx_of[ext_g]];
+            }
+        }
+        repair_transpose_erased_globals_pkts(plan, kt, avail_pkt, out_glob, pkt_b, ws);
+        return LYNX_SUCCESS;
+    }
+    if (mg_cnt >= 1u && mg_cnt <= 4u && u_data <= (h - erased_glob_cnt)) {
         if (repair_transpose_mode3_schur(
                 plan, kt, is_erased, out_idx_of, avail_pkt,
-                grp_piv_slot, multi_grps, grp_to_mg, mg_cnt, unk_nodes, num_unk_nodes,
+                grp_piv_slot, multi_grps, grp_to_mg, mg_cnt, unk_nodes, u_data,
                 out_recovered, pkt_b, stride, ws, ws_bytes)) {
+            if (erased_glob_cnt > 0u) {
+                for (uint32_t nd = 0u; nd < plan->k; ++nd) {
+                    if (is_erased[nd]) {
+                        const uint32_t oi = out_idx_of[nd];
+                        for (uint32_t p = 0u; p < h; ++p) {
+                            avail_pkt[nd][p] = out_recovered[oi] + static_cast<std::size_t>(p) * pkt_b;
+                        }
+                    }
+                }
+                uint8_t* out_glob[8] = {};
+                for (uint32_t j = 0u; j < h; ++j) {
+                    const uint32_t ext_g = plan->k + plan->l + j;
+                    if (is_erased[ext_g]) {
+                        out_glob[j] = out_recovered[out_idx_of[ext_g]];
+                    }
+                }
+                repair_transpose_erased_globals_pkts(plan, kt, avail_pkt, out_glob, pkt_b, ws);
+            }
             return LYNX_SUCCESS;
         }
     }
@@ -4957,6 +5230,20 @@ LynxResult plan_repair_frob16(
                         out_rp->helper_mask[ext_nd] = 1u;
                     }
                 }
+            }
+        }
+        out_rp->is_fast_schedule = 1u;
+    } else if (excess == glob_loss) {
+        /* L1: Pure global (+ optional singleton-local) repair: read 32 data/singleton-peel shards,
+         * omitting all surviving global parities (35S -> 32S, worst cut 0.914x -> 1.000x, mean 3.08x!). */
+        for (uint32_t nd = 0u; nd < 32u; ++nd) {
+            if (!is_erased[nd]) {
+                out_rp->helper_mask[nd] = 1u;
+            }
+        }
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            if (grp_loss[g] == 1u && !is_erased[32u + g]) {
+                out_rp->helper_mask[32u + g] = 1u;
             }
         }
         out_rp->is_fast_schedule = 1u;
@@ -5085,6 +5372,37 @@ LynxResult solve_frob16_core(
         }
     }
     if (num_unk == 0u) {
+        return LYNX_SUCCESS;
+    }
+
+    /* L1 fast path: when all remaining unknowns are global parities (avail[0..31] 100% populated!),
+     * evaluate directly via 16 KiB-strip kt.gf16_matvec (bypassing 4x4 row_inv & orbit lookup!). */
+    bool all_unk_glob = true;
+    for (uint32_t u = 0u; u < num_unk; ++u) {
+        if (!unk_is_glob[u]) {
+            all_unk_glob = false;
+            break;
+        }
+    }
+    if (all_unk_glob) {
+        uint16_t m_glob[4 * 32];
+        for (uint32_t u = 0u; u < num_unk; ++u) {
+            std::memcpy(&m_glob[u * 32u], plan->c16[unk_slot[u]], 32u * sizeof(uint16_t));
+        }
+        const std::size_t strip_b = 16384u;
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t rem = shard_bytes - off;
+            const std::size_t len = (rem < strip_b) ? rem : strip_b;
+            const uint8_t* in32[32];
+            for (uint32_t d = 0u; d < 32u; ++d) {
+                in32[d] = avail[d] + off;
+            }
+            uint8_t* out_u[4];
+            for (uint32_t u = 0u; u < num_unk; ++u) {
+                out_u[u] = out_recovered[out_idx_of[unk_ext[u]]] + off;
+            }
+            kt.gf16_matvec(m_glob, num_unk, 32u, in32, out_u, len, false);
+        }
         return LYNX_SUCCESS;
     }
 
@@ -5397,9 +5715,11 @@ LynxResult init_challenger_plan(
     switch (variant) {
         case LRC_VAR_ARENA_AS_PACK4_LW:
             init_as_pack4_plan(plan, false);
+            precompute_as4_single_repairs(plan);
             return LYNX_SUCCESS;
         case LRC_VAR_ARENA_AS_PACK4_RF:
             init_as_pack4_plan(plan, true);
+            precompute_as4_single_repairs(plan);
             return LYNX_SUCCESS;
         case LRC_VAR_ARENA_FROB16_ONDEMAND:
         case LRC_VAR_ARENA_FROB16_ORBIT_SORTED: {
@@ -5500,7 +5820,7 @@ LynxResult encode_challenger(
         case LRC_VAR_ARENA_A32_TRANSPOSE:
         case LRC_VAR_ARENA_D64_TRANSPOSE:
         case LRC_VAR_ARENA_A64_TRANSPOSE:
-            encode_transpose_stripe(plan, kt, data_shards, local_parities, global_parities, shard_bytes, ws);
+            encode_transpose_stripe(plan, kt, data_shards, local_parities, global_parities, shard_bytes, ws, ws_bytes);
             return LYNX_SUCCESS;
         default:
             return LYNX_UNSUPPORTED;

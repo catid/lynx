@@ -294,16 +294,15 @@ uint8_t* dft_nd_packed_pingpong(uint32_t                          dims,
                                 uint8_t*                          pfa_scratch) noexcept {
     const uint8_t* const f15 = inverse ? kOm15.f15_inv : kOm15.f15_fwd;
     const uint32_t alpha = (dims == 2u) ? kDftAlphaG3 : kDftAlphaG4;
-    const bool use_pfa = (pfa_scratch != nullptr &&
-                          kt.isa != LYNX_ISA_AVX512_GFNI &&
-                          kt.isa != LYNX_ISA_AVX2_GFNI);
     const uint8_t* in_p[15];
     uint8_t* out_p[15];
     uint8_t* cur_in  = bufA;
     uint8_t* cur_out = bufB;
 
     auto run_line = [&]() noexcept {
-        if (use_pfa) {
+        if (kt.dft15_pfa != nullptr) {
+            kt.dft15_pfa(inverse, in_p, out_p, packed_len);
+        } else if (pfa_scratch != nullptr) {
             dft15_pfa20_line(kt, inverse, in_p, out_p, packed_len, pfa_scratch);
         } else {
             kt.gf8_mul_add_batch(f15, 15u, 15u, in_p, out_p, packed_len, false);
@@ -654,6 +653,226 @@ bool build_erasure_inverses_dft(const DftPlan&  plan,
         }
     }
     return true;
+}
+
+// Y9 + P3: 2-coset Good-Thomas 3x5 PFA foreign-group Phase-2 repair (34/68 muls vs 300..405 muls!).
+// Strip-mined in <= 256 B L1d strips (< 8.5 KiB stack, +0 B workspace, works at ALL shard sizes!).
+struct DftForeignCosetPlan {
+    int16_t ci_of_slot[2][kDftM]; // helper index ci in [0, cg), or -1 if absent/erased
+    uint8_t mu_pow[2][kDftM];     // mu_{g,q}^row for row = 0..14
+    bool    has_coset[2];
+    bool    valid;
+};
+
+inline void build_dft_foreign_coset_plan(const DftPlan&       plan,
+                                         uint32_t             target,
+                                         uint32_t             g,
+                                         uint32_t             cg,
+                                         const uint8_t*       g_nodes_g,
+                                         DftForeignCosetPlan* out) noexcept {
+    out->valid = false;
+    if (plan.group_size[g] > 30u || cg == 0u) {
+        return;
+    }
+    for (uint32_t q = 0u; q < 2u; ++q) {
+        out->has_coset[q] = false;
+        for (uint32_t s = 0u; s < kDftM; ++s) {
+            out->ci_of_slot[q][s] = -1;
+            out->mu_pow[q][s]     = 0u;
+        }
+    }
+    const uint32_t a_star = plan.node_group[target];
+    const uint32_t u_star = plan.node_local[target];
+    const uint32_t c_star = 2u * a_star + (u_star / kDftM);
+    const uint32_t t_star = u_star % kDftM;
+    const uint8_t  inv_gc = gf8_inv(gf8_pow(kGf8Gamma, c_star));
+
+    for (uint32_t ci = 0u; ci < cg; ++ci) {
+        const uint32_t node = g_nodes_g[ci];
+        const uint32_t u    = plan.node_local[node];
+        const uint32_t q    = u / kDftM;
+        if (q >= 2u) {
+            return;
+        }
+        const uint32_t slot = (kDftM + (u % kDftM) - t_star) % kDftM;
+        out->ci_of_slot[q][slot] = static_cast<int16_t>(ci);
+        out->has_coset[q] = true;
+    }
+    for (uint32_t q = 0u; q < 2u; ++q) {
+        if (!out->has_coset[q]) {
+            continue;
+        }
+        const uint8_t mu = gf8_mul(gf8_pow(kGf8Gamma, 2u * g + q), inv_gc);
+        uint8_t cur = 1u;
+        for (uint32_t row = 0u; row < kDftM; ++row) {
+            out->mu_pow[q][row] = cur;
+            cur = gf8_mul(cur, mu);
+        }
+    }
+    out->valid = true;
+}
+
+LYNX_NOINLINE void dft_repair_foreign_coset2_subpkt(const lynx_internal::KernelTable& kt,
+                                                    const DftForeignCosetPlan&        cplan,
+                                                    const uint8_t* const*             src_p,
+                                                    uint8_t* const                    dst_p[kDftM],
+                                                    size_t                            subpacket_bytes) noexcept {
+    static constexpr size_t kStrip = 128u;
+    alignas(64) uint8_t zero_s[kStrip] = {};
+    alignas(64) uint8_t f0_buf[kDftM * kStrip];
+    alignas(64) uint8_t f1_buf[kDftM * kStrip];
+    alignas(64) uint8_t pfa_tmp[20u * kStrip];
+
+    uint8_t* f0_p[kDftM];
+    uint8_t* f1_p[kDftM];
+    for (uint32_t r = 0u; r < kDftM; ++r) {
+        f0_p[r] = f0_buf + static_cast<size_t>(r) * kStrip;
+        f1_p[r] = f1_buf + static_cast<size_t>(r) * kStrip;
+    }
+    const uint8_t* in0[kDftM];
+    const uint8_t* in1[kDftM];
+
+    for (size_t off = 0u; off < subpacket_bytes; off += kStrip) {
+        const size_t len = (subpacket_bytes - off < kStrip) ? (subpacket_bytes - off) : kStrip;
+        if (cplan.has_coset[0]) {
+            for (uint32_t s = 0u; s < kDftM; ++s) {
+                const int16_t ci = cplan.ci_of_slot[0][s];
+                in0[s] = (ci >= 0) ? (src_p[ci] + off) : zero_s;
+            }
+            if (kt.dft15_pfa != nullptr) {
+                kt.dft15_pfa(false, in0, f0_p, len);
+            } else {
+                dft15_pfa20_line(kt, false, in0, f0_p, len, pfa_tmp);
+            }
+        }
+        if (cplan.has_coset[1]) {
+            for (uint32_t s = 0u; s < kDftM; ++s) {
+                const int16_t ci = cplan.ci_of_slot[1][s];
+                in1[s] = (ci >= 0) ? (src_p[ci] + off) : zero_s;
+            }
+            if (kt.dft15_pfa != nullptr) {
+                kt.dft15_pfa(false, in1, f1_p, len);
+            } else {
+                dft15_pfa20_line(kt, false, in1, f1_p, len, pfa_tmp);
+            }
+        }
+
+        if (cplan.has_coset[0] && cplan.has_coset[1]) {
+            const uint8_t* x2[2] = {f0_p[0], f1_p[0]};
+            if (kt.isa == LYNX_ISA_SCALAR) {
+                xor_multi_scalar(dst_p[0] + off, x2, 2u, len, true);
+            } else {
+                kt.xor_multi_region(dst_p[0] + off, x2, 2u, len, true);
+            }
+            for (uint32_t row = 1u; row < kDftM; ++row) {
+                kt.gf8_muladd_2way(dst_p[row] + off,
+                                   f0_p[row], cplan.mu_pow[0][row],
+                                   f1_p[row], cplan.mu_pow[1][row], len);
+            }
+        } else if (cplan.has_coset[0]) {
+            kt.xor_acc(dst_p[0] + off, f0_p[0], len);
+            for (uint32_t row = 1u; row < kDftM; ++row) {
+                kt.gf8_muladd(dst_p[row] + off, f0_p[row], cplan.mu_pow[0][row], len);
+            }
+        } else if (cplan.has_coset[1]) {
+            kt.xor_acc(dst_p[0] + off, f1_p[0], len);
+            for (uint32_t row = 1u; row < kDftM; ++row) {
+                kt.gf8_muladd(dst_p[row] + off, f1_p[row], cplan.mu_pow[1][row], len);
+            }
+        }
+    }
+}
+
+// Multi-subpacket batched 2-coset Phase-2 runner when subpacket_bytes <= 256 (packs B = 256 / subpacket_bytes
+// sequential physical subpackets per PFA-15 call so 202 at small S gets BOTH 6x fewer muls AND batched SIMD!).
+LYNX_NOINLINE void dft_repair_phase2_run_coset2_batched(const DftPlan&                    plan,
+                                                        const lynx_internal::KernelTable& kt,
+                                                        const DftForeignCosetPlan&        cplan,
+                                                        uint32_t                          a_star,
+                                                        uint32_t                          g,
+                                                        const uint8_t* const*             run_base,
+                                                        uint32_t                          r_start,
+                                                        uint32_t                          r_cnt,
+                                                        uint8_t*                          target_out,
+                                                        size_t                            subpacket_bytes) noexcept {
+    static constexpr size_t kStrip = 128u;
+    alignas(64) uint8_t zero_s[kStrip] = {};
+    alignas(64) uint8_t f0_buf[kDftM * kStrip];
+    alignas(64) uint8_t f1_buf[kDftM * kStrip];
+    alignas(64) uint8_t tmp_out[kDftM * kStrip];
+    alignas(64) uint8_t pfa_tmp[20u * kStrip];
+
+    const uint32_t B = static_cast<uint32_t>(kStrip / subpacket_bytes);
+    uint8_t* f0_p[kDftM];
+    uint8_t* f1_p[kDftM];
+    uint8_t* to_p[kDftM];
+    for (uint32_t r = 0u; r < kDftM; ++r) {
+        f0_p[r] = f0_buf  + static_cast<size_t>(r) * kStrip;
+        f1_p[r] = f1_buf  + static_cast<size_t>(r) * kStrip;
+        to_p[r] = tmp_out + static_cast<size_t>(r) * kStrip;
+    }
+    const uint8_t* in0[kDftM];
+    const uint8_t* in1[kDftM];
+
+    for (uint32_t off_p = 0u; off_p < r_cnt; off_p += B) {
+        const uint32_t cnt = (r_cnt - off_p < B) ? (r_cnt - off_p) : B;
+        const size_t blen  = static_cast<size_t>(cnt) * subpacket_bytes;
+        const size_t soff  = static_cast<size_t>(off_p) * subpacket_bytes;
+        if (cplan.has_coset[0]) {
+            for (uint32_t s = 0u; s < kDftM; ++s) {
+                const int16_t ci = cplan.ci_of_slot[0][s];
+                in0[s] = (ci >= 0) ? (run_base[ci] + soff) : zero_s;
+            }
+            if (kt.dft15_pfa != nullptr) kt.dft15_pfa(false, in0, f0_p, blen);
+            else                         dft15_pfa20_line(kt, false, in0, f0_p, blen, pfa_tmp);
+        }
+        if (cplan.has_coset[1]) {
+            for (uint32_t s = 0u; s < kDftM; ++s) {
+                const int16_t ci = cplan.ci_of_slot[1][s];
+                in1[s] = (ci >= 0) ? (run_base[ci] + soff) : zero_s;
+            }
+            if (kt.dft15_pfa != nullptr) kt.dft15_pfa(false, in1, f1_p, blen);
+            else                         dft15_pfa20_line(kt, false, in1, f1_p, blen, pfa_tmp);
+        }
+        if (cplan.has_coset[0] && cplan.has_coset[1]) {
+            kt.xor_diff(f0_p[0], f1_p[0], to_p[0], blen);
+            for (uint32_t row = 1u; row < kDftM; ++row) {
+                kt.gf8_mul(to_p[row], f0_p[row], cplan.mu_pow[0][row], blen);
+                kt.gf8_muladd(to_p[row], f1_p[row], cplan.mu_pow[1][row], blen);
+            }
+        } else if (cplan.has_coset[0]) {
+            memcpy(to_p[0], f0_p[0], blen);
+            for (uint32_t row = 1u; row < kDftM; ++row) {
+                kt.gf8_mul(to_p[row], f0_p[row], cplan.mu_pow[0][row], blen);
+            }
+        } else {
+            memcpy(to_p[0], f1_p[0], blen);
+            for (uint32_t row = 1u; row < kDftM; ++row) {
+                kt.gf8_mul(to_p[row], f1_p[row], cplan.mu_pow[1][row], blen);
+            }
+        }
+        for (uint32_t b = 0u; b < cnt; ++b) {
+            const uint32_t p_src = r_start + off_p + b;
+            const uint32_t ws_w  = log_of_phys_fast(plan, g, p_src);
+            uint32_t zs[3];
+            unpack_coords(plan.dims, ws_w, zs);
+            const size_t boff = static_cast<size_t>(b) * subpacket_bytes;
+            for (uint32_t row = 0u; row < kDftM; ++row) {
+                uint32_t zt[3] = {zs[0], zs[1], zs[2]};
+                if (a_star < plan.dims) {
+                    zt[a_star] = row;
+                    if (g < plan.dims) {
+                        zt[g] = (zs[g] >= row) ? (zs[g] - row) : (zs[g] + kDftM - row);
+                    }
+                } else {
+                    zt[g] = (zs[g] >= row) ? (zs[g] - row) : (zs[g] + kDftM - row);
+                }
+                const uint32_t p_dst = phys_of_log_fast(plan, a_star, pack_coords(plan.dims, zt));
+                xor_acc_small(target_out + static_cast<size_t>(p_dst) * subpacket_bytes,
+                              to_p[row] + boff, subpacket_bytes);
+            }
+        }
+    }
 }
 
 // Batched foreign-group Phase 2 for single-node repair (GRAY_BUCKET, subpacket_bytes <= 256,
@@ -1060,9 +1279,17 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     // hyperplane `eval_predicate(dims, ws_w, a_star)` is read STRICTLY ONCE!
     // In GRAY_BUCKET, stream sequentially along the 1-2 physical runs (and batch B subpackets
     // per call when subpacket_bytes <= 256 so 202 runs 8x fewer gf8_mul_add_batch calls!).
+    DftForeignCosetPlan coset_plans[kDftMaxGroups];
+    for (uint32_t g = 0u; g <= plan.dims; ++g) {
+        if (g != a_star && g_cnt[g] > 0u) {
+            build_dft_foreign_coset_plan(plan, target, g, g_cnt[g], g_nodes[g], &coset_plans[g]);
+        } else {
+            coset_plans[g].valid = false;
+        }
+    }
     const bool allow_p2_batch = (helper_subpkts == nullptr &&
                                  plan.layout == static_cast<uint32_t>(LYNX_LAYOUT_GRAY_BUCKET) &&
-                                 subpacket_bytes * kDftM * 2u <= 8192u);
+                                 subpacket_bytes <= 128u);
     auto run_single_foreign_subpkt = [&](uint32_t g, uint32_t cg, uint32_t p_src,
                                          const uint32_t zs[3]) noexcept {
         for (uint32_t ci = 0u; ci < cg; ++ci) {
@@ -1082,7 +1309,9 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
             const uint32_t p_dst = phys_of_log_fast(plan, a_star, w_t);
             dst_p[row] = target_out + static_cast<size_t>(p_dst) * subpacket_bytes;
         }
-        if (kt.isa == LYNX_ISA_SCALAR) {
+        if (coset_plans[g].valid) {
+            dft_repair_foreign_coset2_subpkt(kt, coset_plans[g], src_p, dst_p, subpacket_bytes);
+        } else if (kt.isa == LYNX_ISA_SCALAR) {
             xor_multi_scalar(dst_p[0], src_p, cg, subpacket_bytes, true);
             kt.gf8_mul_add_batch(g_coef[g] + cg, kDftM - 1u, cg, src_p, dst_p + 1, subpacket_bytes, true);
         } else {
@@ -1133,8 +1362,13 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
                     }
                 }
                 if (run_contig) {
-                    dft_repair_phase2_run_batched(plan, kt, a_star, g, cg, g_coef[g], run_base,
-                                                  rs, rc, target_out, subpacket_bytes);
+                    if (coset_plans[g].valid) {
+                        dft_repair_phase2_run_coset2_batched(plan, kt, coset_plans[g], a_star, g, run_base,
+                                                             rs, rc, target_out, subpacket_bytes);
+                    } else {
+                        dft_repair_phase2_run_batched(plan, kt, a_star, g, cg, g_coef[g], run_base,
+                                                      rs, rc, target_out, subpacket_bytes);
+                    }
                 } else {
                     for (uint32_t p_src = rs; p_src < rs + rc; ++p_src) {
                         const uint32_t ws_w = log_of_phys_fast(plan, g, p_src);

@@ -63,6 +63,8 @@ constexpr KernelTable kKernelTableScalar = {
     &gf32_split_matvec_scalar,
     &aos16_to_soa16_scalar,
     &soa16_to_aos16_scalar,
+    nullptr,
+    nullptr,
 };
 
 #if defined(LYNX_HAS_SSSE3_KERNELS)
@@ -88,6 +90,8 @@ constexpr KernelTable kKernelTableSsse3 = {
     &gf32_split_matvec_ssse3,
     &aos16_to_soa16_ssse3,
     &soa16_to_aos16_ssse3,
+    nullptr,
+    nullptr,
 };
 #endif
 
@@ -114,6 +118,8 @@ constexpr KernelTable kKernelTableAvx2 = {
     &gf32_split_matvec_avx2,
     &aos16_to_soa16_avx2,
     &soa16_to_aos16_avx2,
+    nullptr,
+    nullptr,
 };
 #endif
 
@@ -140,6 +146,8 @@ constexpr KernelTable kKernelTableAvx2Gfni = {
     &gf32_split_matvec_avx2_gfni,
     &aos16_to_soa16_avx2_gfni,
     &soa16_to_aos16_avx2_gfni,
+    &t16_cauchy145_avx2_gfni,
+    &dft15_pfa_avx2_gfni,
 };
 #endif
 
@@ -166,6 +174,8 @@ constexpr KernelTable kKernelTableAvx512 = {
     &gf32_split_matvec_avx512,
     &aos16_to_soa16_avx512,
     &soa16_to_aos16_avx512,
+    &t16_cauchy145_avx512,
+    &dft15_pfa_avx512,
 };
 #endif
 
@@ -192,6 +202,8 @@ constexpr KernelTable kKernelTableAvx512Gfni = {
     &gf32_split_matvec_avx512_gfni,
     &aos16_to_soa16_avx512_gfni,
     &soa16_to_aos16_avx512_gfni,
+    &t16_cauchy145_avx512_gfni,
+    &dft15_pfa_avx512_gfni,
 };
 #endif
 
@@ -218,6 +230,8 @@ constexpr KernelTable kKernelTableNeon = {
     &gf32_split_matvec_neon,
     &aos16_to_soa16_neon,
     &soa16_to_aos16_neon,
+    nullptr,
+    nullptr,
 };
 #endif
 

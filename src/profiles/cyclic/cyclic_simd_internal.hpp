@@ -248,7 +248,9 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                                            uint8_t* const*                   staged_outs,
                                            void*                             ws,
                                            size_t                            ws_bytes,
-                                           bool                              skip_final_verify) noexcept;
+                                           bool                              skip_final_verify,
+                                           bool*                             out_has_preverified_parity = nullptr,
+                                           LynxResult*                       out_preverified_parity_rc  = nullptr) noexcept;
 
 } // namespace detail
 } // namespace cyclic

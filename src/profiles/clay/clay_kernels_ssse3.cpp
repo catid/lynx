@@ -680,7 +680,7 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
             bp_u[u] = args->b_par + static_cast<std::size_t>(z_f[u]) * 4u * len;
         }
 
-        if (real_cnt == 4u && (len == 16u || len == 32u || len == 64u)) {
+        if (real_cnt == 4u && len >= 16u && (len & 15u) == 0u) {
             for (std::size_t off = 0u; off < len; off += 16u) {
                 __m128i u10, u01, u20, u02, u30, u03, u21, u12, u31, u13, u32, u23;
                 ssse3_couple_pair_128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in_p[1][0] + off)),

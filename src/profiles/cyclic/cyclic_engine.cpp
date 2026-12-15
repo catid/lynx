@@ -698,6 +698,8 @@ struct CyclicVerifyCtx {
     const CyclicEnginePlan* plan;
     void*                   ws;
     size_t                  ws_bytes;
+    bool                    has_preverified_parity;
+    LynxResult              preverified_parity_rc;
 };
 
 // Full-stripe read-only SIMD parity replay callback for A3 verify_and_commit_stripe().
@@ -732,6 +734,9 @@ LynxResult cyclic_parity_verify_cb(const void*      ctx,
         ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
     }
 
+    if (vctx.has_preverified_parity) {
+        return vctx.preverified_parity_rc;
+    }
     if (is_dft_profile(plan.profile)) {
         return detail::dft_verify_simd(plan.impl.dft, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
     }
@@ -3257,6 +3262,8 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
     uint32_t real_err_pos[kMaxParity];
     uint32_t real_err_count = 0u;
     bool syndrome_is_zero = false;
+    bool has_preverified_parity = false;
+    LynxResult preverified_parity_rc = LYNX_SUCCESS;
 
     if (!allow_silent_errors) {
         if (erasure_count == 0u) {
@@ -3274,7 +3281,8 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
             } else {
                 dec_rc = detail::t16_decode_erasures_staged_simd(
                     plan.impl.t16, *plan.kt, ro_shards, eras_local, erasure_count,
-                    sub_bytes, staged_pool, backend_ws, backend_ws_bytes, true);
+                    sub_bytes, staged_pool, backend_ws, backend_ws_bytes, true,
+                    &has_preverified_parity, &preverified_parity_rc);
             }
             if (dec_rc != LYNX_SUCCESS) {
                 return dec_rc;
@@ -3326,7 +3334,7 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
     //   2. Invokes full-lane SIMD parity replay (`cyclic_parity_verify_cb`)
     //   3. Whenever `auth != nullptr`, checks "LYNX-STRIPE-V1\0" SHA-256 EVEN IF syndrome_is_zero
     //   4. Commits `commit_mask` shards ONLY after every check passes!
-    const CyclicVerifyCtx vctx{&plan, backend_ws, backend_ws_bytes};
+    const CyclicVerifyCtx vctx{&plan, backend_ws, backend_ws_bytes, has_preverified_parity, preverified_parity_rc};
     const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
     const LynxResult vtc_rc = lynx_internal::integrity::verify_and_commit_stripe(
         ec_mode, plan.wire_hash, auth, syndrome_is_zero,
@@ -3361,7 +3369,9 @@ struct alignas(64) CycMtStatusSlot {
     LynxResult fail_rc;
     uint32_t   has_tile0;
     uint64_t   tile0_units_read;
-    uint8_t    pad_bytes[64u - sizeof(size_t) - sizeof(LynxResult) - sizeof(uint32_t) - sizeof(uint64_t)];
+    uint32_t   all_preverified;
+    LynxResult preverified_fail_rc;
+    uint8_t    pad_bytes[64u - sizeof(size_t) - 2u * sizeof(LynxResult) - 2u * sizeof(uint32_t) - sizeof(uint64_t)];
 };
 static_assert(sizeof(CycMtStatusSlot) == 64u, "CycMtStatusSlot must occupy one 64B cache line");
 
@@ -3563,6 +3573,8 @@ CycMtStatusSlot* cyc_mt_init_status(uint8_t* base, uint32_t eff_workers) noexcep
         slots[w].fail_rc          = LYNX_SUCCESS;
         slots[w].has_tile0        = 0u;
         slots[w].tile0_units_read = 0u;
+        slots[w].all_preverified = 1u;
+        slots[w].preverified_fail_rc = LYNX_SUCCESS;
     }
     return slots;
 }
@@ -3993,9 +4005,17 @@ void LYNX_CALL cyc_mt_decode_erasures_task(
                 plan.impl.f2, *plan.kt, in_ptrs, ctx->eras_local, ctx->erasure_count,
                 cur_sub, out_ptrs, b_ws, b_ws_bytes, ctx->skip_final_verify);
         } else {
+            bool tile_pre = false;
+            LynxResult tile_pre_rc = LYNX_SUCCESS;
             rc = detail::t16_decode_erasures_staged_simd(
                 plan.impl.t16, *plan.kt, in_ptrs, ctx->eras_local, ctx->erasure_count,
-                cur_sub, out_ptrs, b_ws, b_ws_bytes, ctx->skip_final_verify);
+                cur_sub, out_ptrs, b_ws, b_ws_bytes, ctx->skip_final_verify,
+                &tile_pre, &tile_pre_rc);
+            if (!tile_pre) {
+                ctx->status[worker].all_preverified = 0u;
+            } else if (tile_pre_rc != LYNX_SUCCESS && ctx->status[worker].preverified_fail_rc == LYNX_SUCCESS) {
+                ctx->status[worker].preverified_fail_rc = tile_pre_rc;
+            }
         }
         if (rc != LYNX_SUCCESS) {
             ctx->status[worker].fail_tile = t;
@@ -4013,6 +4033,8 @@ struct CyclicVerifyMtCbCtx {
     const lynx_exec_t*      exec;
     void*                   ws;
     size_t                  ws_bytes;
+    bool                    has_preverified_parity;
+    LynxResult              preverified_parity_rc;
 };
 
 LynxResult cyclic_parity_verify_mt_cb(
@@ -4039,6 +4061,9 @@ LynxResult cyclic_parity_verify_mt_cb(
             return LYNX_INVALID_ARGUMENT;
         }
         ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    }
+    if (vctx.has_preverified_parity) {
+        return vctx.preverified_parity_rc;
     }
     if (vctx.exec != nullptr && vctx.exec->workers > 1u && vctx.exec->parallel_for != nullptr) {
         CycMtGeometry geom{};
@@ -5100,6 +5125,8 @@ LynxResult cyclic_engine_decode_mt(
 
     lynx_mask_t commit_mask{};
     bool syndrome_is_zero = false;
+    bool has_preverified_parity = false;
+    LynxResult preverified_parity_rc = LYNX_SUCCESS;
     if (erasure_count == 0u) {
         syndrome_is_zero = true;
     } else {
@@ -5113,6 +5140,19 @@ LynxResult cyclic_engine_decode_mt(
         if (dec_rc != LYNX_SUCCESS) {
             return dec_rc;
         }
+        if (is_t16_profile(plan.profile)) {
+            bool all_pre = true;
+            for (uint32_t w = 0u; w < geom.eff_workers; ++w) {
+                if (slots[w].all_preverified == 0u) {
+                    all_pre = false;
+                    break;
+                }
+                if (slots[w].preverified_fail_rc != LYNX_SUCCESS && preverified_parity_rc == LYNX_SUCCESS) {
+                    preverified_parity_rc = slots[w].preverified_fail_rc;
+                }
+            }
+            has_preverified_parity = all_pre;
+        }
         for (uint32_t i = 0u; i < erasure_count; ++i) {
             const uint32_t node = eras_local[i];
             staged_shards[node].data  = staged_pool[i];
@@ -5121,7 +5161,7 @@ LynxResult cyclic_engine_decode_mt(
         }
     }
 
-    const CyclicVerifyMtCbCtx vctx{&plan, exec, pool_base, pool_avail};
+    const CyclicVerifyMtCbCtx vctx{&plan, exec, pool_base, pool_avail, has_preverified_parity, preverified_parity_rc};
     const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
     const LynxResult vtc_rc = lynx_internal::integrity::verify_and_commit_stripe(
         ec_mode, plan.wire_hash, auth, syndrome_is_zero,

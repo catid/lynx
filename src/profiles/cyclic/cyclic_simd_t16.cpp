@@ -189,7 +189,7 @@ constinit const T16T4Table kT16T4 = make_t16_t4_table();
 // in 360 GF8 muls instead of 1,024! Coalesces bit=1,2,3 T4 butterflies into wide 2x/4x/8x contiguous
 // kt.xor_acc calls (cutting call overhead by >2x!). `y0_buf` must be contiguous 16 * n_bytes,
 // and `x_buf` requires 64 * min(n_bytes, 1024) <= 64 KiB!
-void t16_apply_t4_n_contig(const lynx_internal::KernelTable& kt,
+[[maybe_unused]] void t16_apply_t4_n_contig(const lynx_internal::KernelTable& kt,
                            const uint8_t* const              data_in[64],
                            uint8_t*                          y0_buf,  // contiguous 16 * y0_stride
                            size_t                            y0_stride,
@@ -279,9 +279,118 @@ void t16_apply_t4_n_contig(const lynx_internal::KernelTable& kt,
     }
 }
 
-// Compute V_data * data_in[0..63] into `out_buf[0..15]` (stride `out_stride`):
-//   - On GFNI ISAs (vgf2p8mulb == 0.5 cyc), when `n_bytes >= 2048` dense 16x64 1-call matmul beats
-//     T4's extra memory passes; on non-GFNI ISAs (SCALAR..AVX512), T4's 2.84x fewer muls wins!
+// Y1: 145-product additive-FFT 16x64 Cauchy evaluator across all 7 ISAs:
+//   - On AVX512_GFNI / AVX512 / AVX2_GFNI: single-pass L1d-skewed in-register A1 leaf (kt.t16_cauchy145).
+//   - On AVX2 / SSSE3 / NEON / SCALAR: 256B-strip KernelTable butterfly (145 vs 360 muls = 2.48x fewer!).
+struct T16AffTwFallback {
+    uint8_t s0[8];
+    uint8_t s1[4];
+    uint8_t s2[2];
+    uint8_t s3;
+};
+
+constexpr T16AffTwFallback kT16AffTwFb[4] = {
+    {{0x10u, 0x12u, 0x14u, 0x16u, 0x18u, 0x1au, 0x1cu, 0x1eu}, {0x78u, 0x7eu, 0x64u, 0x62u}, {0x67u, 0x71u}, 0x0du},
+    {{0x20u, 0x22u, 0x24u, 0x26u, 0x28u, 0x2au, 0x2cu, 0x2eu}, {0xebu, 0xedu, 0xf7u, 0xf1u}, {0x52u, 0x44u}, 0xc8u},
+    {{0x30u, 0x32u, 0x34u, 0x36u, 0x38u, 0x3au, 0x3cu, 0x3eu}, {0x93u, 0x95u, 0x8fu, 0x89u}, {0x35u, 0x23u}, 0xc5u},
+    {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xa1u, 0xa7u, 0xbdu, 0xbbu}, {0xbcu, 0xaau}, 0x3fu},
+};
+
+LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& kt,
+                                             const uint8_t* const              data_in[64],
+                                             uint8_t* const                    y_out[16],
+                                             uint8_t* const                    dxor_out[16],
+                                             bool                              xor_diag_into_y,
+                                             size_t                            bytes) noexcept {
+    static constexpr size_t kStrip = 256u;
+    alignas(64) uint8_t x[16][kStrip];
+    alignas(64) uint8_t acc[16][kStrip];
+    alignas(64) uint8_t dx[16][kStrip];
+    const bool need_dx = (dxor_out != nullptr) || xor_diag_into_y;
+
+    auto inv_bf = [&](uint32_t a, uint32_t b, uint8_t c, size_t len) noexcept {
+        kt.xor_acc(x[b], x[a], len);
+        kt.gf8_muladd(x[a], x[b], c, len);
+    };
+    auto fwd_bf = [&](uint32_t a, uint32_t b, uint8_t c, size_t len) noexcept {
+        if (c != 0u) {
+            kt.gf8_muladd(x[a], x[b], c, len);
+        }
+        kt.xor_acc(x[b], x[a], len);
+    };
+
+    for (size_t off = 0u; off < bytes; off += kStrip) {
+        const size_t len = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            const uint8_t* const* dm = data_in + m * 16u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                if (dm[j] != nullptr) {
+                    memcpy(x[j], dm[j] + off, len);
+                } else {
+                    memset(x[j], 0, len);
+                }
+                if (need_dx) {
+                    if (m == 0u) memcpy(dx[j], x[j], len);
+                    else         kt.xor_acc(dx[j], x[j], len);
+                }
+            }
+            const T16AffTwFallback& tw = kT16AffTwFb[m];
+            for (uint32_t i = 0u; i < 8u; ++i) inv_bf(2u * i, 2u * i + 1u, tw.s0[i], len);
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                inv_bf(4u * g + 0u, 4u * g + 2u, tw.s1[g], len);
+                inv_bf(4u * g + 1u, 4u * g + 3u, tw.s1[g], len);
+            }
+            for (uint32_t g = 0u; g < 2u; ++g) {
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    inv_bf(8u * g + j, 8u * g + j + 4u, tw.s2[g], len);
+                }
+            }
+            for (uint32_t j = 0u; j < 8u; ++j) inv_bf(j, j + 8u, tw.s3, len);
+
+            if (m == 0u) {
+                for (uint32_t j = 0u; j < 16u; ++j) memcpy(acc[j], x[j], len);
+            } else if (m < 3u) {
+                for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(acc[j], x[j], len);
+            } else {
+                for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(x[j], acc[j], len);
+            }
+        }
+        for (uint32_t j = 0u; j < 8u; ++j) fwd_bf(j, j + 8u, 0x00u, len);
+        for (uint32_t j = 0u; j < 4u; ++j) fwd_bf(j, j + 4u, 0x00u, len);
+        for (uint32_t j = 0u; j < 4u; ++j) fwd_bf(8u + j, 12u + j, 0x16u, len);
+        static constexpr uint8_t kFwdS1[4] = {0x00u, 0x06u, 0x1cu, 0x1au};
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            fwd_bf(4u * g + 0u, 4u * g + 2u, kFwdS1[g], len);
+            fwd_bf(4u * g + 1u, 4u * g + 3u, kFwdS1[g], len);
+        }
+        for (uint32_t i = 0u; i < 8u; ++i) fwd_bf(2u * i, 2u * i + 1u, static_cast<uint8_t>(2u * i), len);
+
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            if (dxor_out != nullptr) {
+                memcpy(dxor_out[j] + off, dx[j], len);
+            }
+            if (xor_diag_into_y) {
+                kt.xor_diff(x[j], dx[j], y_out[j] + off, len);
+            } else {
+                memcpy(y_out[j] + off, x[j], len);
+            }
+        }
+    }
+}
+
+inline void t16_run_cauchy145(const lynx_internal::KernelTable& kt,
+                              const uint8_t* const              data_in[64],
+                              uint8_t* const                    y_out[16],
+                              uint8_t* const                    dxor_out[16],
+                              bool                              xor_diag_into_y,
+                              size_t                            bytes) noexcept {
+    if (kt.t16_cauchy145 != nullptr) {
+        kt.t16_cauchy145(data_in, y_out, dxor_out, xor_diag_into_y, bytes);
+    } else {
+        t16_cauchy145_kt_fallback(kt, data_in, y_out, dxor_out, xor_diag_into_y, bytes);
+    }
+}
+
 void t16_apply_vdata_adapt(const FlatT16Plan&                plan,
                            const lynx_internal::KernelTable& kt,
                            const uint8_t* const              data_in[64],
@@ -290,50 +399,17 @@ void t16_apply_vdata_adapt(const FlatT16Plan&                plan,
                            size_t                            out_stride,
                            uint8_t*                          x_buf,
                            size_t                            n_bytes) noexcept {
-    const bool has_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
-    if (has_gfni) {
-        uint8_t V_sub[16u * 64u];
-        const uint8_t* active_in[64];
-        uint32_t active_cnt = 0u;
-        for (uint32_t d = 0u; d < kT16K; ++d) {
-            if (skip_data_mask != nullptr && skip_data_mask[d] != 0u) {
-                continue;
-            }
-            active_in[active_cnt] = data_in[d];
-            ++active_cnt;
-        }
-        uint32_t col = 0u;
-        for (uint32_t d = 0u; d < kT16K; ++d) {
-            if (skip_data_mask != nullptr && skip_data_mask[d] != 0u) {
-                continue;
-            }
-            for (uint32_t p = 0u; p < kT16R; ++p) {
-                V_sub[p * active_cnt + col] = plan.V[p][kT16R + d];
-            }
-            ++col;
-        }
-        uint8_t* out_p[16];
-        for (uint32_t p = 0u; p < kT16R; ++p) {
-            out_p[p] = out_buf + static_cast<size_t>(p) * out_stride;
-        }
-        kt.gf8_mul_add_batch(V_sub, 16u, active_cnt, active_in, out_p, n_bytes, false);
-        return;
+    (void)plan;
+    (void)x_buf;
+    const uint8_t* masked_in[kT16K];
+    for (uint32_t d = 0u; d < kT16K; ++d) {
+        masked_in[d] = (skip_data_mask != nullptr && skip_data_mask[d] != 0u) ? nullptr : data_in[d];
     }
-
-    t16_apply_t4_n_contig(kt, data_in, out_buf, out_stride, x_buf, n_bytes);
+    uint8_t* out_p[kT16R];
     for (uint32_t p = 0u; p < kT16R; ++p) {
-        const uint8_t* x4[4];
-        uint32_t xc = 0u;
-        for (uint32_t m = 0u; m < 4u; ++m) {
-            const uint32_t d = p + 16u * m;
-            if (skip_data_mask == nullptr || skip_data_mask[d] == 0u) {
-                x4[xc++] = data_in[d];
-            }
-        }
-        if (xc > 0u) {
-            kt.xor_multi_region(out_buf + static_cast<size_t>(p) * out_stride, x4, xc, n_bytes, true);
-        }
+        out_p[p] = out_buf + static_cast<size_t>(p) * out_stride;
     }
+    t16_run_cauchy145(kt, masked_in, out_p, nullptr, false, n_bytes);
 }
 
 // Sparse 26-mul (vs 169-mul dense!) V_QE_inv application for 230 same-group 2-node repair:
@@ -932,21 +1008,15 @@ LYNX_NOINLINE void solve_same_group_bq_closed_form(
         return DQ_layers + (static_cast<size_t>(k) * 169u + static_cast<size_t>(u * 13u + v)) * soa_stride;
     };
 
-    auto lin2 = [&](uint8_t* dst, const uint8_t* x, uint8_t cx,
-                    const uint8_t* y, uint8_t cy, size_t len) noexcept {
-        if (cx == 0u && cy == 0u) {
-            memset(dst, 0, len);
-        } else if (cy == 0u) {
-            if (cx == 1u) memcpy(dst, x, len);
-            else          kt.gf8_mul(dst, x, cx, len);
-        } else if (cx == 0u) {
-            if (cy == 1u) memcpy(dst, y, len);
-            else          kt.gf8_mul(dst, y, cy, len);
-        } else {
-            memset(dst, 0, len);
-            kt.gf8_muladd_2way(dst, x, cx, y, cy, len);
-        }
-    };
+    uint8_t M_s2[12u * 2u];
+    M_s2[0] = a;
+    M_s2[1] = b;
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        const uint32_t u = others[i];
+        M_s2[2u * (1u + i) + 0u] = B_Q[u * 13u + pg];
+        M_s2[2u * (1u + i) + 1u] = B_Q[u * 13u + ph];
+    }
+    const uint8_t* M_cd = M_s2 + 2u; // 11 x 2 matrix [c_u, d_u]
 
     const uint8_t* in_r[16];
     uint8_t* out_w[16];
@@ -955,30 +1025,34 @@ LYNX_NOINLINE void solve_same_group_bq_closed_form(
 
     // Step 1: Row ph is already Y[ph][0..12] = D[ph][0..12] in place!
 
-    // Step 2: Column ph (12 cells: u = pg and u = others[0..10]) from Row ph.
+    // Step 2 (gamma-commuted!): Multiply Row ph (13 cells) by gamma ONCE, then 16 batched 12x2 matmuls!
     {
-        const size_t b12 = 12u * n_st;
+        const size_t b13 = 13u * n_st;
         for (uint32_t k = 0u; k < 16u; ++k) {
-            uint8_t* ik = soa_in + static_cast<size_t>(k) * b12;
-            in_r[k]  = ik;
-            out_w[k] = soa_out + static_cast<size_t>(k) * b12;
-            const uint8_t* y_ph_pg = cell(k, ph, pg);
-            const uint8_t* y_ph_ph = cell(k, ph, ph);
-            lin2(ik, y_ph_pg, a, y_ph_ph, b, n_st);
-            for (uint32_t i = 0u; i < 11u; ++i) {
-                const uint32_t u = others[i];
-                uint8_t* slot = ik + static_cast<size_t>(1u + i) * n_st;
-                lin2(slot, y_ph_pg, B_Q[u * 13u + pg], y_ph_ph, B_Q[u * 13u + ph], n_st);
-                kt.xor_acc(slot, cell(k, ph, u), n_st);
+            const uint8_t* row_ph = cell(k, ph, 0u);
+            in_r[k]  = (soa_stride == n_st) ? row_ph : (soa_in + static_cast<size_t>(k) * b13);
+            out_w[k] = soa_out + static_cast<size_t>(k) * b13;
+            if (soa_stride != n_st) {
+                uint8_t* ik = soa_in + static_cast<size_t>(k) * b13;
+                for (uint32_t c = 0u; c < 13u; ++c) {
+                    memcpy(ik + static_cast<size_t>(c) * n_st, cell(k, ph, c), n_st);
+                }
             }
         }
-        e16_mul_gamma_soa(kt, in_r, out_w, b12);
+        e16_mul_gamma_soa(kt, in_r, out_w, b13);
         for (uint32_t k = 0u; k < 16u; ++k) {
             const uint8_t* ok = out_w[k];
-            kt.xor_acc(cell(k, pg, ph), ok, n_st);
+            const uint8_t* src2[2] = {
+                ok + static_cast<size_t>(pg) * n_st,
+                ok + static_cast<size_t>(ph) * n_st
+            };
+            uint8_t* dst12[12];
+            dst12[0] = cell(k, pg, ph);
             for (uint32_t i = 0u; i < 11u; ++i) {
-                kt.xor_acc(cell(k, others[i], ph), ok + static_cast<size_t>(1u + i) * n_st, n_st);
+                dst12[1u + i] = cell(k, others[i], ph);
+                kt.xor_acc(dst12[1u + i], ok + static_cast<size_t>(others[i]) * n_st, n_st);
             }
+            kt.gf8_mul_add_batch(M_s2, 12u, 2u, src2, dst12, n_st, true);
         }
     }
 
@@ -1007,20 +1081,17 @@ LYNX_NOINLINE void solve_same_group_bq_closed_form(
     // Step 4: 11 coupled pairs (Y[pg][u], Y[u][pg]) for u = others[0..10].
     {
         const size_t b11 = 11u * n_st;
+        const size_t b2  = 2u * n_st;
         uint8_t* rhs1 = rec_tmp;
         uint8_t* rhs2 = rec_tmp + align64(16u * b11);
 
-        // rhs1[i] = D[pg][u] ^ gamma * (b * Y[u][ph])
+        // rhs1[i] = D[pg][u] ^ b * (gamma * Y[u][ph])
         for (uint32_t k = 0u; k < 16u; ++k) {
             uint8_t* ik = soa_in + static_cast<size_t>(k) * b11;
             in_r[k]  = ik;
             out_w[k] = soa_out + static_cast<size_t>(k) * b11;
             for (uint32_t i = 0u; i < 11u; ++i) {
-                uint8_t* dst = ik + static_cast<size_t>(i) * n_st;
-                const uint8_t* src = cell(k, others[i], ph);
-                if (b == 0u)      memset(dst, 0, n_st);
-                else if (b == 1u) memcpy(dst, src, n_st);
-                else              kt.gf8_mul(dst, src, b, n_st);
+                memcpy(ik + static_cast<size_t>(i) * n_st, cell(k, others[i], ph), n_st);
             }
         }
         e16_mul_gamma_soa(kt, in_r, out_w, b11);
@@ -1028,34 +1099,34 @@ LYNX_NOINLINE void solve_same_group_bq_closed_form(
             uint8_t* r1k = rhs1 + static_cast<size_t>(k) * b11;
             const uint8_t* ok = out_w[k];
             for (uint32_t i = 0u; i < 11u; ++i) {
-                kt.xor_diff(cell(k, pg, others[i]),
-                            ok + static_cast<size_t>(i) * n_st,
-                            r1k + static_cast<size_t>(i) * n_st, n_st);
+                memcpy(r1k + static_cast<size_t>(i) * n_st, cell(k, pg, others[i]), n_st);
+            }
+            if (b == 1u) {
+                kt.xor_acc(r1k, ok, b11);
+            } else if (b != 0u) {
+                kt.gf8_muladd(r1k, ok, b, b11);
             }
         }
 
-        // rhs2[i] = D[u][pg] ^ gamma * (cu * Y[pg][pg] ^ du * Y[pg][ph])
+        // rhs2[i] = D[u][pg] ^ cu * (gamma * Y[pg][pg]) ^ du * (gamma * Y[pg][ph]) (2-cell gamma mul!)
         for (uint32_t k = 0u; k < 16u; ++k) {
-            uint8_t* ik = soa_in + static_cast<size_t>(k) * b11;
+            uint8_t* ik = soa_in + static_cast<size_t>(k) * b2;
             in_r[k]  = ik;
-            out_w[k] = soa_out + static_cast<size_t>(k) * b11;
-            const uint8_t* y_pg_pg = cell(k, pg, pg);
-            const uint8_t* y_pg_ph = cell(k, pg, ph);
-            for (uint32_t i = 0u; i < 11u; ++i) {
-                const uint32_t u = others[i];
-                lin2(ik + static_cast<size_t>(i) * n_st,
-                     y_pg_pg, B_Q[u * 13u + pg], y_pg_ph, B_Q[u * 13u + ph], n_st);
-            }
+            out_w[k] = soa_out + static_cast<size_t>(k) * b2;
+            memcpy(ik,        cell(k, pg, pg), n_st);
+            memcpy(ik + n_st, cell(k, pg, ph), n_st);
         }
-        e16_mul_gamma_soa(kt, in_r, out_w, b11);
+        e16_mul_gamma_soa(kt, in_r, out_w, b2);
         for (uint32_t k = 0u; k < 16u; ++k) {
             uint8_t* r2k = rhs2 + static_cast<size_t>(k) * b11;
             const uint8_t* ok = out_w[k];
+            const uint8_t* src2[2] = {ok, ok + n_st};
+            uint8_t* dst11[11];
             for (uint32_t i = 0u; i < 11u; ++i) {
-                kt.xor_diff(cell(k, others[i], pg),
-                            ok + static_cast<size_t>(i) * n_st,
-                            r2k + static_cast<size_t>(i) * n_st, n_st);
+                dst11[i] = r2k + static_cast<size_t>(i) * n_st;
+                memcpy(dst11[i], cell(k, others[i], pg), n_st);
             }
+            kt.gf8_mul_add_batch(M_cd, 11u, 2u, src2, dst11, n_st, true);
         }
 
         // Y[pg][u] = inv(1 + a*gamma^2) * (rhs1[i] ^ gamma * (a * rhs2[i]))
@@ -1095,29 +1166,35 @@ LYNX_NOINLINE void solve_same_group_bq_closed_form(
         }
     }
 
-    // Step 5: Remaining 11x11 block (u, v in others[0..10]):
-    //   5a. R[u][v] = D[u][v] ^ gamma * (cu * Y[v][pg] ^ du * Y[v][ph]) in-place in DQ_layers.
+    // Step 5a (gamma-commuted!): ONE 22-cell gamma mul + 16 wide 11x2 matmuls of length 11*n_st (1,408 B)
+    // replacing 11 gamma muls + 1,936 lin2 calls!
     {
         const size_t b11 = 11u * n_st;
-        for (uint32_t iu = 0u; iu < 11u; ++iu) {
-            const uint32_t u = others[iu];
-            const uint8_t cu = B_Q[u * 13u + pg];
-            const uint8_t du = B_Q[u * 13u + ph];
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                uint8_t* ik = soa_in + static_cast<size_t>(k) * b11;
-                in_r[k]  = ik;
-                out_w[k] = soa_out + static_cast<size_t>(k) * b11;
-                for (uint32_t iv = 0u; iv < 11u; ++iv) {
-                    const uint32_t v = others[iv];
-                    lin2(ik + static_cast<size_t>(iv) * n_st,
-                         cell(k, v, pg), cu, cell(k, v, ph), du, n_st);
-                }
+        const size_t b22 = 22u * n_st;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            uint8_t* ik = soa_in + static_cast<size_t>(k) * b22;
+            in_r[k]  = ik;
+            out_w[k] = soa_out + static_cast<size_t>(k) * b22;
+            for (uint32_t iv = 0u; iv < 11u; ++iv) {
+                const uint32_t v = others[iv];
+                memcpy(ik + static_cast<size_t>(iv) * n_st,       cell(k, v, pg), n_st);
+                memcpy(ik + b11 + static_cast<size_t>(iv) * n_st, cell(k, v, ph), n_st);
             }
-            e16_mul_gamma_soa(kt, in_r, out_w, b11);
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                const uint8_t* ok = out_w[k];
+        }
+        e16_mul_gamma_soa(kt, in_r, out_w, b22);
+        uint8_t* tmp11[11];
+        for (uint32_t iu = 0u; iu < 11u; ++iu) {
+            tmp11[iu] = rec_tmp + static_cast<size_t>(iu) * b11;
+        }
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            const uint8_t* ok = out_w[k];
+            const uint8_t* src2[2] = {ok, ok + b11};
+            kt.gf8_mul_add_batch(M_cd, 11u, 2u, src2, tmp11, b11, false);
+            for (uint32_t iu = 0u; iu < 11u; ++iu) {
+                const uint32_t u = others[iu];
+                const uint8_t* row_src = tmp11[iu];
                 for (uint32_t iv = 0u; iv < 11u; ++iv) {
-                    kt.xor_acc(cell(k, u, others[iv]), ok + static_cast<size_t>(iv) * n_st, n_st);
+                    kt.xor_acc(cell(k, u, others[iv]), row_src + static_cast<size_t>(iv) * n_st, n_st);
                 }
             }
         }
@@ -1265,19 +1342,7 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    // Precompute V_y0[p][d] = plan.V[p][16+d] ^ [d % 16 == p] ONCE for AVX512_GFNI 1-call Y0!
-    // On AVX512_GFNI (0.5-cyc vgf2p8mulb), direct 16x64 avoids 64 KiB x_buf RMW; on all other
-    // 5 ISAs (SCALAR..AVX512, AVX2_GFNI), T4_N's 360-mul factorization wins 1.05x-3.22x!
-    const bool use_direct_y0 = (kt.isa == LYNX_ISA_AVX512_GFNI);
-    uint8_t V_y0[16u * 64u];
-    if (use_direct_y0) {
-        for (uint32_t p = 0u; p < kT16R; ++p) {
-            for (uint32_t d = 0u; d < kT16K; ++d) {
-                V_y0[p * kT16K + d] = static_cast<uint8_t>(
-                    plan.V[p][kT16R + d] ^ (((d & 15u) == p) ? uint8_t{1u} : uint8_t{0u}));
-            }
-        }
-    }
+    (void)plan;
 
     // 64-stripe (1,024 B AoS / 64 B = 1xZMM SoA) layout strictly <= 396,288 B (+0 B ws!):
     //   Y0_soa[16 * 16 KiB] = 256 KiB
@@ -1300,23 +1365,17 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
     uint8_t* z2_0  = shared96 + 4u * kLaneMaxBytes;
     uint8_t* z2_2  = shared96 + 5u * kLaneMaxBytes;
 
-    uint8_t* x_buf  = shared96;                                  // 64 KiB
-    uint8_t* y0_buf = shared96 + align64(64u * kTileMaxBytes);   // 16 KiB
+    (void)corr_soa1;
+    (void)corr_soa2;
+    uint8_t* y0_buf  = shared96;                          // 16 KiB (reused before Step 2!)
+    uint8_t* row_soa = tmp_aos;                           // 16 KiB (<= 33,792 B remaining in ws!)
+    uint8_t* row_aos = tmp_aos + 16u * kTileMaxBytes;     // 16 KiB (total 32,768 B <= 33,792 B!)
 
     const uint8_t c_inv = gf8_inv(kE16Const);
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
     const uint8_t* data_in[kT16K];
     uint8_t* y0_ptrs[16];
-    uint8_t* corr1_w[16];
-    const uint8_t* corr1_r[16];
-    uint8_t* corr2_w[16];
-    const uint8_t* corr2_r[16];
-    for (uint32_t k = 0u; k < 16u; ++k) {
-        corr1_w[k] = corr_soa1 + static_cast<size_t>(k) * kT16EncStripes;
-        corr1_r[k] = corr1_w[k];
-        corr2_w[k] = corr_soa2 + static_cast<size_t>(k) * kT16EncStripes;
-        corr2_r[k] = corr2_w[k];
-    }
+    uint8_t* dx_ptrs[16];
 
     for (size_t st = 0u; st < num_stripes; st += kT16EncStripes) {
         const size_t n_st = (num_stripes - st < kT16EncStripes)
@@ -1325,38 +1384,29 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
         const size_t n_bytes  = n_st * kT16SymbolBytes;
         const size_t byte_off = st * kT16SymbolBytes;
         const size_t lane_len = 256u * n_st;
-        if (use_direct_y0) {
-            for (uint32_t g = 0u; g < kT16R; ++g) {
-                y0_ptrs[g] = y0_buf + static_cast<size_t>(g) * n_bytes;
-            }
+        for (uint32_t g = 0u; g < kT16R; ++g) {
+            y0_ptrs[g] = y0_buf + static_cast<size_t>(g) * n_bytes;
         }
 
-        // Step 1: Compute Y0[0..15] AND D_xor directly into parity_shards[0..15][t] (0 double-write of Cp!).
+        // Step 1 (Y1+Y6): Single-pass 145-mul Cauchy projection computing Y0[0..15] AND D_xor directly
+        // into parity_shards[0..15][t] (eliminating 859 muls/plane AND the 2nd 64 MiB data read!).
         for (uint32_t t = 0u; t < kT16Alpha; ++t) {
             const size_t plane_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
             for (uint32_t d = 0u; d < kT16K; ++d) {
                 data_in[d] = data_shards[d] + plane_off;
             }
-            if (use_direct_y0) {
-                kt.gf8_mul_add_batch(V_y0, kT16R, kT16K, data_in, y0_ptrs, n_bytes, false);
-            } else {
-                t16_apply_t4_n_contig(kt, data_in, y0_buf, n_bytes, x_buf, n_bytes);
+            for (uint32_t g = 0u; g < kT16Alpha; ++g) {
+                dx_ptrs[g] = parity_shards[g] + plane_off;
             }
+            t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
 
             for (uint32_t g = 0u; g < kT16Alpha; ++g) {
-                const uint8_t* x4[4] = {
-                    data_in[g],
-                    data_in[g + 16u],
-                    data_in[g + 32u],
-                    data_in[g + 48u]
-                };
-                kt.xor_multi_region(parity_shards[g] + plane_off, x4, 4u, n_bytes, false);
                 uint8_t* y0_dst[16];
                 const size_t cell_off = static_cast<size_t>(g * 16u + t) * n_st;
                 for (uint32_t k = 0u; k < 16u; ++k) {
                     y0_dst[k] = Y0_soa + static_cast<size_t>(k) * lane_len + cell_off;
                 }
-                kt.aos16_to_soa16(y0_buf + static_cast<size_t>(g) * n_bytes, y0_dst, n_st);
+                kt.aos16_to_soa16(y0_ptrs[g], y0_dst, n_st);
             }
         }
 
@@ -1391,56 +1441,36 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
         }
         Z2[15] = z2_15;
 
-        // Step 3: Since parity_shards[p][t] holds D_xor[p][t] = Cp[p][t] ^ Y0[p][t]:
-        //   - Diagonal p == t: P[p][p] = D_xor[p][p] ^ Z1[p][p] (0 XOR loop!)
-        //   - Off-diagonal p < t (paired (p,t) & (t,p) share all 4 SoA loads!):
-        //       P[p][t] = D_xor[p][t] ^ Z2[p][t] ^ Z1[t][p] ^ Z2[t][p]
-        //       P[t][p] = D_xor[t][p] ^ Z2[t][p] ^ Z1[p][t] ^ Z2[p][t]
+        // Step 3: Row-batched SIMD off-diagonal butterfly + 16x-batched soa16_to_aos16 (16 calls vs 256!).
+        const size_t row_st = 16u * n_st;
+        const uint8_t* row_soa_r[16];
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            row_soa_r[k] = row_soa + static_cast<size_t>(k) * row_st;
+        }
         for (uint32_t p = 0u; p < kT16R; ++p) {
-            const size_t pp_off = static_cast<size_t>(p * 16u + p) * n_st;
-            const uint8_t* z1_pp[16];
+            const size_t p_row_off = static_cast<size_t>(p) * row_st;
             for (uint32_t k = 0u; k < 16u; ++k) {
-                z1_pp[k] = Z1[k] + pp_off;
-            }
-            kt.soa16_to_aos16(z1_pp, tmp_aos, n_st);
-            kt.xor_acc(parity_shards[p] + static_cast<size_t>(p) * subpacket_bytes + byte_off,
-                       tmp_aos, n_bytes);
-
-            for (uint32_t t = p + 1u; t < kT16Alpha; ++t) {
-                const size_t pt_off = static_cast<size_t>(p * 16u + t) * n_st;
-                const size_t tp_off = static_cast<size_t>(t * 16u + p) * n_st;
-                for (uint32_t k = 0u; k < 16u; ++k) {
-                    const uint8_t* z1_pt = Z1[k] + pt_off;
-                    const uint8_t* z2_pt = Z2[k] + pt_off;
-                    const uint8_t* z1_tp = Z1[k] + tp_off;
-                    const uint8_t* z2_tp = Z2[k] + tp_off;
-                    uint8_t* d1 = corr1_w[k];
-                    uint8_t* d2 = corr2_w[k];
-                    size_t i = 0u;
-                    for (; i + 8u <= n_st; i += 8u) {
-                        uint64_t a1, a2, b1, b2;
-                        memcpy(&a1, z1_pt + i, 8u);
-                        memcpy(&a2, z2_pt + i, 8u);
-                        memcpy(&b1, z1_tp + i, 8u);
-                        memcpy(&b2, z2_tp + i, 8u);
-                        const uint64_t z2_both = a2 ^ b2;
-                        const uint64_t r1 = z2_both ^ b1;
-                        const uint64_t r2 = z2_both ^ a1;
-                        memcpy(d1 + i, &r1, 8u);
-                        memcpy(d2 + i, &r2, 8u);
+                uint8_t* dst_k = row_soa + static_cast<size_t>(k) * row_st;
+                memcpy(dst_k, Z2[k] + p_row_off, row_st);
+                memcpy(dst_k + static_cast<size_t>(p) * n_st,
+                       Z1[k] + p_row_off + static_cast<size_t>(p) * n_st, n_st);
+                for (uint32_t t = 0u; t < kT16Alpha; ++t) {
+                    if (t == p) {
+                        continue;
                     }
-                    for (; i < n_st; ++i) {
-                        const uint8_t z2_both = static_cast<uint8_t>(z2_pt[i] ^ z2_tp[i]);
-                        d1[i] = static_cast<uint8_t>(z2_both ^ z1_tp[i]);
-                        d2[i] = static_cast<uint8_t>(z2_both ^ z1_pt[i]);
-                    }
+                    const size_t tp_off = static_cast<size_t>(t * 16u + p) * n_st;
+                    const uint8_t* x3[2] = {Z1[k] + tp_off, Z2[k] + tp_off};
+                    kt.xor_multi_region(dst_k + static_cast<size_t>(t) * n_st, x3, 2u, n_st, true);
                 }
-                kt.soa16_to_aos16(corr1_r, tmp_aos, n_st);
-                kt.xor_acc(parity_shards[p] + static_cast<size_t>(t) * subpacket_bytes + byte_off,
-                           tmp_aos, n_bytes);
-                kt.soa16_to_aos16(corr2_r, tmp_aos, n_st);
-                kt.xor_acc(parity_shards[t] + static_cast<size_t>(p) * subpacket_bytes + byte_off,
-                           tmp_aos, n_bytes);
+            }
+            kt.soa16_to_aos16(row_soa_r, row_aos, row_st);
+            if (n_bytes == subpacket_bytes) {
+                kt.xor_acc(parity_shards[p] + byte_off, row_aos, 16u * n_bytes);
+            } else {
+                for (uint32_t t = 0u; t < kT16Alpha; ++t) {
+                    kt.xor_acc(parity_shards[p] + static_cast<size_t>(t) * subpacket_bytes + byte_off,
+                               row_aos + static_cast<size_t>(t) * n_bytes, n_bytes);
+                }
             }
         }
     }
@@ -1579,17 +1609,8 @@ LynxResult t16_verify_simd(const FlatT16Plan&                plan,
         uint8_t* tmp_aos = ptr;
         uint8_t* G_soa   = x_buf;
 
-        const bool use_direct_y0 = (kt.isa == LYNX_ISA_AVX512_GFNI);
-        uint8_t V_y0[16u * 64u];
-        if (use_direct_y0) {
-            for (uint32_t p = 0u; p < kT16R; ++p) {
-                for (uint32_t d = 0u; d < kT16K; ++d) {
-                    V_y0[p * kT16K + d] = static_cast<uint8_t>(
-                        V_data[p * kT16K + d] ^ (((d & 15u) == p) ? uint8_t{1u} : uint8_t{0u}));
-                }
-            }
-        }
         uint8_t* y0_ptrs[16];
+        uint8_t* dx_ptrs[16];
 
         for (size_t st = 0u; st < num_stripes; st += ver_stripes) {
             const size_t n_st = (num_stripes - st < ver_stripes)
@@ -1599,35 +1620,23 @@ LynxResult t16_verify_simd(const FlatT16Plan&                plan,
             const size_t byte_off = st * kT16SymbolBytes;
             const size_t grp_len  = 16u * n_st;
             const size_t grp_blk  = 16u * grp_len;
-            if (use_direct_y0) {
-                for (uint32_t g = 0u; g < kT16R; ++g) {
-                    y0_ptrs[g] = y0_buf + static_cast<size_t>(g) * n_bytes;
-                }
+            for (uint32_t g = 0u; g < kT16R; ++g) {
+                y0_ptrs[g] = y0_buf + static_cast<size_t>(g) * n_bytes;
+                dx_ptrs[g] = x_buf  + static_cast<size_t>(g) * n_bytes; // <= 32 KiB << 64 KiB x_buf!
             }
 
-            // Pass 1: Compute Y0[g][t] -> S[g][t] = Y[g][t] ^ Y0[g][t]!
+            // Pass 1 (Y1): Single-pass 145-mul Y0 + D_xor -> Y[g][t] = par_g ^ D_xor[g] -> S[t][g]!
             for (uint32_t t = 0u; t < kT16Alpha; ++t) {
                 const size_t t_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
                 for (uint32_t d = 0u; d < kT16K; ++d) {
                     data_in[d] = shards[d] + t_off;
                 }
-                if (use_direct_y0) {
-                    kt.gf8_mul_add_batch(V_y0, kT16R, kT16K, data_in, y0_ptrs, n_bytes, false);
-                } else {
-                    t16_apply_t4_n_contig(kt, data_in, y0_buf, n_bytes, x_buf, n_bytes);
-                }
+                t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
 
                 for (uint32_t g = 0u; g < kT16Alpha; ++g) {
                     const uint8_t* par_g = shards[kT16K + g] + t_off;
-                    const uint8_t* x5[5] = {
-                        par_g,
-                        data_in[g],
-                        data_in[g + 16u],
-                        data_in[g + 32u],
-                        data_in[g + 48u]
-                    };
-                    kt.xor_multi_region(tmp_aos, x5, 5u, n_bytes, false);
-                    kt.xor_diff(tmp_aos, y0_buf + static_cast<size_t>(g) * n_bytes,
+                    kt.xor_diff(par_g, dx_ptrs[g], tmp_aos, n_bytes);
+                    kt.xor_diff(tmp_aos, y0_ptrs[g],
                                 S_buf + static_cast<size_t>(t * 16u + g) * tile_bytes, n_bytes);
                     uint8_t* dst_l[16];
                     uint8_t* g_base = Y_soa + static_cast<size_t>(g) * grp_blk + static_cast<size_t>(t) * n_st;
@@ -2712,7 +2721,15 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                                            uint8_t* const*                   staged_outs,
                                            void*                             ws,
                                            size_t                            ws_bytes,
-                                           bool                              skip_final_verify) noexcept {
+                                           bool                              skip_final_verify,
+                                           bool*                             out_has_preverified_parity,
+                                           LynxResult*                       out_preverified_parity_rc) noexcept {
+    if (out_has_preverified_parity != nullptr) {
+        *out_has_preverified_parity = false;
+    }
+    if (out_preverified_parity_rc != nullptr) {
+        *out_preverified_parity_rc = LYNX_SUCCESS;
+    }
     const LynxResult sz_r = check_t16_subpacket_bytes(subpacket_bytes);
     if (sz_r != LYNX_SUCCESS) {
         return sz_r;
@@ -2790,25 +2807,27 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         return LYNX_INTERNAL_ERROR;
     }
 
-    // Fuse W = V_RE_inv * V_{R_E, surv} (e x (80 - e)) ONCE outside the stripe loop!
-    const uint32_t surv_n = kT16N - e;
-    uint32_t surv_exts[kT16N];
-    uint8_t W_surv[16u * kT16N];
-    uint32_t si = 0u;
-    for (uint32_t c = 0u; c < kT16N; ++c) {
-        if (is_erased_alg[c] != 0u) {
-            continue;
-        }
-        surv_exts[si] = t16_alg_to_ext(c);
-        for (uint32_t u = 0u; u < e; ++u) {
-            uint8_t acc = 0u;
-            for (uint32_t r = 0u; r < e; ++r) {
-                acc = static_cast<uint8_t>(acc ^ gf8_mul(V_RE_inv[u * e + r], plan.V[R_E[r]][c]));
-            }
-            W_surv[u * surv_n + si] = acc;
-        }
-        ++si;
+    // Build residual parity-check row set Q_E = {0..15} \ R_E (size q_cnt = 16 - e, disjoint from G_E!)
+    // and tiny q_cnt x e residual matrix V_QE so ALL 256 parity equations are verified in L1d in ONE pass!
+    uint8_t in_re[kT16R] = {};
+    for (uint32_t r = 0u; r < e; ++r) {
+        in_re[R_E[r]] = 1u;
     }
+    uint32_t Q_E[kT16R];
+    uint32_t q_cnt = 0u;
+    for (uint32_t p = 0u; p < kT16R; ++p) {
+        if (in_re[p] == 0u) {
+            Q_E[q_cnt++] = p;
+        }
+    }
+    uint8_t V_QE[256];
+    for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+        for (uint32_t u = 0u; u < e; ++u) {
+            V_QE[qi * e + u] = plan.V[Q_E[qi]][E_alg[u]];
+        }
+    }
+    const bool check_residual = (!skip_final_verify) || (out_has_preverified_parity != nullptr);
+    bool parity_ok = true;
 
     // Build B_m (m x m) and V_RE_inv_m (e x m, first m cols of V_RE_inv).
     uint8_t B_m[256];
@@ -2825,10 +2844,8 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         }
     }
 
-    // Adaptive tile width strictly within 1,352,192 B (1,320.5 KiB) workspace (+0 B ws growth!):
-    //   m <= 6  (m^2 <= 36):  256 stripes (4,096 B AoS / 256 B = 4xZMM SoA) -> <= 788,800 B
-    //   m <= 11 (m^2 <= 121): 128 stripes (2,048 B AoS / 128 B = 2xZMM SoA) -> <= 1,032,000 B
-    //   m <= 16 (m^2 <= 256):  64 stripes (1,024 B AoS /  64 B = 1xZMM SoA) -> <= 800,704 B
+    // Adaptive tile width strictly within 1,352,192 B (1,320.5 KiB) workspace (+0 B ws growth, >= 497 KiB headroom!):
+    // Note: Vinv_S (e * m) + Q_syn ((16 - e) * m) == 16 * m tiles identically for ALL (m, e)!
     const size_t tile_stripes = (m <= 6u) ? size_t{256u} : ((m <= 11u) ? size_t{128u} : size_t{64u});
     const size_t tile_bytes   = tile_stripes * kT16SymbolBytes;
     const size_t soa_stride   = tile_stripes;
@@ -2837,14 +2854,15 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
     uint8_t* ptr = static_cast<uint8_t*>(ws);
     uint8_t* m_inv     = ptr; ptr += align64(static_cast<size_t>(m2) * m2);
     uint8_t* Vinv_S    = ptr; ptr += align64(static_cast<size_t>(e) * m * tile_bytes);
+    uint8_t* Q_syn     = ptr; ptr += align64(static_cast<size_t>(q_cnt) * m * tile_bytes);
     uint8_t* D_layers  = ptr; ptr += align64(16u * static_cast<size_t>(m2) * soa_stride);
     uint8_t* rec_tmp   = ptr; ptr += align64(5u * static_cast<size_t>(m2) * soa_stride);
-    uint8_t* soa_in    = ptr; ptr += align64(16u * static_cast<size_t>(e) * soa_stride);
-    uint8_t* soa_out   = ptr; ptr += align64(16u * static_cast<size_t>(e) * soa_stride);
-    uint8_t* gz_buf    = ptr; ptr += align64(static_cast<size_t>(e) * tile_bytes);
+    uint8_t* soa_in    = ptr; ptr += align64(16u * 16u * soa_stride);
+    uint8_t* soa_out   = ptr; ptr += align64(16u * 16u * soa_stride);
+    uint8_t* gz_buf    = ptr; ptr += align64(16u * tile_bytes);
+    uint8_t* syn16_buf = ptr; ptr += align64(16u * tile_bytes);
     uint8_t* tmp_aos   = ptr;
 
-    // Borrow a clean region after m_inv for m_sys + work (<= 128 KiB << remaining >= 1,250 KiB)!
     uint8_t* setup_tmp = Vinv_S;
     if (!build_gamma_recurrence_inv_fast(plan, kt, m, B_m,
                                          setup_tmp, m_inv,
@@ -2852,7 +2870,6 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         return LYNX_INTERNAL_ERROR;
     }
 
-    // Precompute surviving group peers for each G_E plane t
     uint32_t ge_surv_peers[kT16Alpha][5];
     uint32_t ge_surv_cnt[kT16Alpha];
     uint32_t ge_erased_u[kT16Alpha][5];
@@ -2878,11 +2895,30 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         ge_erased_cnt[ti] = ec;
     }
 
+    auto is_zero_buf = [](const uint8_t* b, size_t len) noexcept -> bool {
+        uint64_t acc = 0u;
+        size_t i = 0u;
+        for (; i + 8u <= len; i += 8u) {
+            uint64_t w;
+            memcpy(&w, b + i, 8u);
+            acc |= w;
+        }
+        for (; i < len; ++i) {
+            acc |= b[i];
+        }
+        return acc == 0u;
+    };
+
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
-    const uint8_t* surv_in[kT16N];
+    const uint8_t* data_surv[kT16K];
+    uint8_t* syn16_ptrs[kT16R];
+    for (uint32_t p = 0u; p < kT16R; ++p) {
+        syn16_ptrs[p] = syn16_buf + static_cast<size_t>(p) * tile_bytes;
+    }
     uint8_t* out_e[kT16R];
+    const uint8_t* out_e_ro[kT16R];
     const uint8_t* gz_ptrs[kT16R];
-    for (uint32_t r = 0u; r < e; ++r) {
+    for (uint32_t r = 0u; r < kT16R; ++r) {
         gz_ptrs[r] = gz_buf + static_cast<size_t>(r) * tile_bytes;
     }
 
@@ -2893,24 +2929,29 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         const size_t n_bytes  = n_st * kT16SymbolBytes;
         const size_t byte_off = st * kT16SymbolBytes;
         const size_t be_len   = static_cast<size_t>(e) * n_st;
+        const bool   do_chk   = check_residual && parity_ok && (q_cnt > 0u);
 
-        // Step 1: Recover all (16 - m) planes t NOT in G_E DIRECTLY into staged_outs!
-        //         Zero gamma-recurrence — pure GF(2^8) + 1 batched gamma mul of length e*n_st!
+        // Step 1: Recover all (16 - m) planes t NOT in G_E via 145-mul Cauchy145 + verify Q_E in L1d!
+        const uint32_t rows_s1 = do_chk ? kT16R : e;
+        const size_t   b1_len  = static_cast<size_t>(rows_s1) * n_st;
         for (uint32_t t = 0u; t < kT16Alpha; ++t) {
             if (g_to_idx[t] >= 0) {
                 continue;
             }
             const size_t t_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
-            for (uint32_t i = 0u; i < surv_n; ++i) {
-                surv_in[i] = shards[surv_exts[i]] + t_off;
+            for (uint32_t d = 0u; d < kT16K; ++d) {
+                data_surv[d] = (is_erased_alg[kT16R + d] != 0u) ? nullptr : (shards[d] + t_off);
             }
-            for (uint32_t u = 0u; u < e; ++u) {
-                out_e[u] = staged_outs[u] + t_off;
+            t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes);
+            for (uint32_t p = 0u; p < kT16R; ++p) {
+                if (is_erased_alg[p] == 0u) {
+                    kt.xor_acc(syn16_ptrs[p], shards[kT16K + p] + t_off, n_bytes);
+                }
             }
-            kt.gf8_mul_add_batch(W_surv, e, surv_n, surv_in, out_e, n_bytes, false);
 
-            for (uint32_t r = 0u; r < e; ++r) {
-                const size_t pr_off = static_cast<size_t>(R_E[r]) * subpacket_bytes + byte_off;
+            for (uint32_t ri = 0u; ri < rows_s1; ++ri) {
+                const uint32_t row_p = (ri < e) ? R_E[ri] : Q_E[ri - e];
+                const size_t pr_off = static_cast<size_t>(row_p) * subpacket_bytes + byte_off;
                 const uint8_t* g5[5] = {
                     shards[t16_alg_to_ext(t)]       + pr_off,
                     shards[t16_alg_to_ext(t + 16u)] + pr_off,
@@ -2921,7 +2962,7 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                 kt.xor_multi_region(tmp_aos, g5, 5u, n_bytes, false);
                 uint8_t* dl[16];
                 for (uint32_t k = 0u; k < 16u; ++k) {
-                    dl[k] = soa_in + static_cast<size_t>(k) * be_len + static_cast<size_t>(r) * n_st;
+                    dl[k] = soa_in + static_cast<size_t>(k) * b1_len + static_cast<size_t>(ri) * n_st;
                 }
                 kt.aos16_to_soa16(tmp_aos, dl, n_st);
             }
@@ -2929,34 +2970,66 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                 const uint8_t* in_l[16];
                 uint8_t* out_l[16];
                 for (uint32_t k = 0u; k < 16u; ++k) {
-                    in_l[k]  = soa_in  + static_cast<size_t>(k) * be_len;
-                    out_l[k] = soa_out + static_cast<size_t>(k) * be_len;
+                    in_l[k]  = soa_in  + static_cast<size_t>(k) * b1_len;
+                    out_l[k] = soa_out + static_cast<size_t>(k) * b1_len;
                 }
-                e16_mul_gamma_soa(kt, in_l, out_l, be_len);
-                for (uint32_t r = 0u; r < e; ++r) {
+                e16_mul_gamma_soa(kt, in_l, out_l, b1_len);
+                for (uint32_t ri = 0u; ri < rows_s1; ++ri) {
+                    const uint32_t row_p = (ri < e) ? R_E[ri] : Q_E[ri - e];
                     const uint8_t* sl[16];
                     for (uint32_t k = 0u; k < 16u; ++k) {
-                        sl[k] = out_l[k] + static_cast<size_t>(r) * n_st;
+                        sl[k] = out_l[k] + static_cast<size_t>(ri) * n_st;
                     }
-                    kt.soa16_to_aos16(sl, gz_buf + static_cast<size_t>(r) * tile_bytes, n_st);
+                    uint8_t* gz_dst = gz_buf + static_cast<size_t>(ri) * tile_bytes;
+                    kt.soa16_to_aos16(sl, gz_dst, n_st);
+                    kt.xor_acc(gz_dst, syn16_ptrs[row_p], n_bytes);
                 }
             }
-            kt.gf8_mul_add_batch(V_RE_inv, e, e, gz_ptrs, out_e, n_bytes, true);
+            for (uint32_t u = 0u; u < e; ++u) {
+                out_e[u]    = staged_outs[u] + t_off;
+                out_e_ro[u] = out_e[u];
+            }
+            kt.gf8_mul_add_batch(V_RE_inv, e, e, gz_ptrs, out_e, n_bytes, false);
+
+            if (do_chk) {
+                uint8_t* q_ptrs[kT16R];
+                for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+                    q_ptrs[qi] = gz_buf + static_cast<size_t>(e + qi) * tile_bytes;
+                }
+                kt.gf8_mul_add_batch(V_QE, q_cnt, e, out_e_ro, q_ptrs, n_bytes, true);
+                for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+                    if (!is_zero_buf(q_ptrs[qi], n_bytes)) {
+                        parity_ok = false;
+                        if (!skip_final_verify) {
+                            return LYNX_INTEGRITY_FAILURE;
+                        }
+                        break;
+                    }
+                }
+            }
         }
 
-        // Step 2: Compute Vinv_S[u][ti] for the m planes t in G_E and accumulate D_layers (z-basis)!
+        // Step 2: Compute Vinv_S[u][ti] + stage Q_syn[ti][0..q_cnt-1] for the m planes t in G_E!
         memset(D_layers, 0, 16u * static_cast<size_t>(m2) * soa_stride);
 
         for (uint32_t ti = 0u; ti < m; ++ti) {
             const uint32_t t = G_E[ti];
             const size_t t_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
-            for (uint32_t i = 0u; i < surv_n; ++i) {
-                surv_in[i] = shards[surv_exts[i]] + t_off;
+            for (uint32_t d = 0u; d < kT16K; ++d) {
+                data_surv[d] = (is_erased_alg[kT16R + d] != 0u) ? nullptr : (shards[d] + t_off);
             }
-            for (uint32_t u = 0u; u < e; ++u) {
-                out_e[u] = Vinv_S + static_cast<size_t>(u * m + ti) * tile_bytes;
+            t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes);
+            for (uint32_t p = 0u; p < kT16R; ++p) {
+                if (is_erased_alg[p] == 0u) {
+                    kt.xor_acc(syn16_ptrs[p], shards[kT16K + p] + t_off, n_bytes);
+                }
             }
-            kt.gf8_mul_add_batch(W_surv, e, surv_n, surv_in, out_e, n_bytes, false);
+            if (check_residual && parity_ok && q_cnt > 0u) {
+                for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+                    memcpy(Q_syn + static_cast<size_t>(ti * q_cnt + qi) * tile_bytes,
+                           syn16_ptrs[Q_E[qi]], n_bytes);
+                }
+            }
 
             const uint32_t sc = ge_surv_cnt[ti];
             const uint32_t ec = ge_erased_cnt[ti];
@@ -2968,7 +3041,6 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                     psrcs[pcnt++] = shards[ge_surv_peers[ti][i]] + pr_off;
                 }
                 if (r >= m) {
-                    // R_E[r] not in G_E -> already recovered into staged_outs in Step 1!
                     for (uint32_t i = 0u; i < ec; ++i) {
                         psrcs[pcnt++] = staged_outs[ge_erased_u[ti][i]] + pr_off;
                     }
@@ -2997,12 +3069,16 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                     for (uint32_t k = 0u; k < 16u; ++k) {
                         sl[k] = out_l[k] + static_cast<size_t>(r) * n_st;
                     }
-                    kt.soa16_to_aos16(sl, gz_buf + static_cast<size_t>(r) * tile_bytes, n_st);
+                    uint8_t* gz_dst = gz_buf + static_cast<size_t>(r) * tile_bytes;
+                    kt.soa16_to_aos16(sl, gz_dst, n_st);
+                    kt.xor_acc(gz_dst, syn16_ptrs[R_E[r]], n_bytes);
                 }
             }
-            kt.gf8_mul_add_batch(V_RE_inv, e, e, gz_ptrs, out_e, n_bytes, true);
+            for (uint32_t u = 0u; u < e; ++u) {
+                out_e[u] = Vinv_S + static_cast<size_t>(u * m + ti) * tile_bytes;
+            }
+            kt.gf8_mul_add_batch(V_RE_inv, e, e, gz_ptrs, out_e, n_bytes, false);
 
-            // Accumulate D_m[u_gidx[u]][ti] += Vinv_S[u][ti] directly in z-basis!
             uint8_t* tmp_l[16];
             for (uint32_t k = 0u; k < 16u; ++k) {
                 tmp_l[k] = soa_in + static_cast<size_t>(k) * soa_stride;
@@ -3017,7 +3093,6 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
             }
         }
 
-        // Convert ALL m^2 cells z-basis -> gamma-basis via ONE 0-mul 4-bit Zeta!
         {
             uint8_t* dl_ptrs[16];
             const size_t layer_sz = static_cast<size_t>(m2) * soa_stride;
@@ -3031,8 +3106,8 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         solve_gamma_recurrence_inplace(plan, kt, m, B_m, m_inv, D_layers, rec_tmp,
                                        nullptr, n_st, soa_stride, tile_bytes);
 
-        // Step 4: Recover staged_outs[u][t] for all t in G_E!
-        //         X[u][t] = Vinv_S[u][ti] ^ sum_{s=0..m-1} V_RE_inv[u][s] * gamma * Y_rec[ti][s]
+        // Step 4: Recover staged_outs[u][t] for all t in G_E AND verify Q_E on G_E planes in L1d!
+        const size_t q_len = static_cast<size_t>(q_cnt) * n_st;
         for (uint32_t ti = 0u; ti < m; ++ti) {
             const uint32_t t = G_E[ti];
             const size_t t_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
@@ -3053,25 +3128,76 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                 kt.soa16_to_aos16(sl, gz_buf + static_cast<size_t>(s) * tile_bytes, n_st);
             }
             for (uint32_t u = 0u; u < e; ++u) {
-                out_e[u] = staged_outs[u] + t_off;
+                out_e[u]    = staged_outs[u] + t_off;
+                out_e_ro[u] = out_e[u];
                 memcpy(out_e[u], Vinv_S + static_cast<size_t>(u * m + ti) * tile_bytes, n_bytes);
             }
             kt.gf8_mul_add_batch(V_inv_m, e, m, gz_ptrs, out_e, n_bytes, true);
+
+            if (check_residual && parity_ok && q_cnt > 0u) {
+                const uint32_t sc = ge_surv_cnt[ti];
+                const uint32_t ec = ge_erased_cnt[ti];
+                for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+                    // Q_E[qi] is guaranteed NOT in G_E -> plane Q_E[qi] was ALREADY recovered in Step 1!
+                    const size_t pq_off = static_cast<size_t>(Q_E[qi]) * subpacket_bytes + byte_off;
+                    const uint8_t* psrcs[5];
+                    uint32_t pcnt = 0u;
+                    for (uint32_t i = 0u; i < sc; ++i) {
+                        psrcs[pcnt++] = shards[ge_surv_peers[ti][i]] + pq_off;
+                    }
+                    for (uint32_t i = 0u; i < ec; ++i) {
+                        psrcs[pcnt++] = staged_outs[ge_erased_u[ti][i]] + pq_off;
+                    }
+                    kt.xor_multi_region(tmp_aos, psrcs, pcnt, n_bytes, false);
+                    uint8_t* dl[16];
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        dl[k] = soa_in + static_cast<size_t>(k) * q_len + static_cast<size_t>(qi) * n_st;
+                    }
+                    kt.aos16_to_soa16(tmp_aos, dl, n_st);
+                }
+                {
+                    const uint8_t* in_l[16];
+                    uint8_t* out_l[16];
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        in_l[k]  = soa_in  + static_cast<size_t>(k) * q_len;
+                        out_l[k] = soa_out + static_cast<size_t>(k) * q_len;
+                    }
+                    e16_mul_gamma_soa(kt, in_l, out_l, q_len);
+                }
+                uint8_t* q_ptrs[kT16R];
+                for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+                    const uint8_t* sl[16];
+                    for (uint32_t k = 0u; k < 16u; ++k) {
+                        sl[k] = soa_out + static_cast<size_t>(k) * q_len + static_cast<size_t>(qi) * n_st;
+                    }
+                    kt.soa16_to_aos16(sl, tmp_aos, n_st);
+                    q_ptrs[qi] = Q_syn + static_cast<size_t>(ti * q_cnt + qi) * tile_bytes;
+                    kt.xor_acc(q_ptrs[qi], tmp_aos, n_bytes);
+                }
+                kt.gf8_mul_add_batch(V_QE, q_cnt, e, out_e_ro, q_ptrs, n_bytes, true);
+                for (uint32_t qi = 0u; qi < q_cnt; ++qi) {
+                    if (!is_zero_buf(q_ptrs[qi], n_bytes)) {
+                        parity_ok = false;
+                        if (!skip_final_verify) {
+                            return LYNX_INTEGRITY_FAILURE;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
+    if (out_has_preverified_parity != nullptr) {
+        *out_has_preverified_parity = true;
+    }
+    if (out_preverified_parity_rc != nullptr) {
+        *out_preverified_parity_rc = parity_ok ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+    }
     if (skip_final_verify) {
         return LYNX_SUCCESS;
     }
-
-    const uint8_t* cand[kT16N];
-    for (uint32_t ext = 0u; ext < kT16N; ++ext) {
-        cand[ext] = shards[ext];
-    }
-    for (uint32_t u = 0u; u < e; ++u) {
-        cand[erasure_pos_ext[u]] = staged_outs[u];
-    }
-    return t16_verify_simd(plan, kt, cand, subpacket_bytes, ws, ws_bytes);
+    return parity_ok ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
 }
 
 

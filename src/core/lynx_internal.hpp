@@ -313,6 +313,18 @@ struct KernelTable {
     gf32_split_matvec_fn  gf32_split_matvec;
     aos16_to_soa16_fn     aos16_to_soa16;
     soa16_to_aos16_fn     soa16_to_aos16;
+    /* Wave-3 optional in-register algebraic transform leaves (nullable -> baseline kt fallback). */
+    void (*t16_cauchy145)(
+        const uint8_t* const data_in[64],
+        uint8_t* const       y_out[16],
+        uint8_t* const       dxor_out[16],
+        bool                 xor_diag_into_y,
+        std::size_t          bytes) noexcept;
+    void (*dft15_pfa)(
+        bool                 inverse,
+        const uint8_t* const in_p[15],
+        uint8_t* const       out_p[15],
+        std::size_t          bytes) noexcept;
 };
 
 /* Kernel table lookup & runtime host-ISA dispatchers (src/kernels/kernels_dispatch.cpp). */
@@ -547,6 +559,49 @@ LYNX_DECLARE_ISA_KERNELS(neon);
 #endif
 
 #undef LYNX_DECLARE_ISA_KERNELS
+
+
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+void t16_cauchy145_avx2_gfni(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+void dft15_pfa_avx2_gfni(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept;
+#endif
+
+#if defined(LYNX_HAS_AVX512_KERNELS)
+void t16_cauchy145_avx512(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+void dft15_pfa_avx512(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept;
+#endif
+
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+void t16_cauchy145_avx512_gfni(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+void dft15_pfa_avx512_gfni(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept;
+#endif
 
 } // namespace lynx_internal
 

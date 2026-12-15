@@ -194,13 +194,17 @@ std::size_t lrc_workspace_bytes(
                 /* Single-pass L2-strip-tiled 309 encoder uses 0 B of ws; match 1S active baseline. */
                 need = stride;
             } else if (plan->variant == LRC_VAR_ARENA_AS_PACK4_LW) {
-                need = 22u * p_stride;
+                const std::size_t s_strip = (p_stride < 8192u) ? p_stride : 8192u;
+                need = 22u * s_strip;
             } else if (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+                       plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE) {
+                const std::size_t full_need = 21u * p_stride;
+                const std::size_t cap_8k    = 32u * 8192u; /* 256 KiB: preserves eo16 8 KiB strip fast path! */
+                need = (full_need < cap_8k) ? full_need : cap_8k;
+            } else if (plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
                        plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
-                const std::size_t h = plan->r;
-                need = (h * h + 5u) * p_stride;
+                const std::size_t s_strip = (p_stride < 4096u) ? p_stride : 4096u;
+                need = 69u * s_strip; /* 276 KiB at 4 KiB strip vs 8.625 MiB! */
             } else if (plan->base_field_bits == 32u) {
                 need = 2u * stride;
             } else {
@@ -244,14 +248,13 @@ std::size_t lrc_workspace_bytes(
                        plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
                        plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
                 const std::size_t h = plan->r;
-                /* Cover standalone single-global stage (n * stride + enc_ws) AND Mode-3 GF256 64x64 matrices */
-                const std::size_t enc_need   = (h * h + 5u) * p_stride;
-                const std::size_t stage_need = static_cast<std::size_t>(plan->n) * stride + enc_need;
+                /* L2: Direct 4 KiB-strip single-global repair requires <= 128 KiB (eliminating 80+ MiB stage_need!). */
                 const std::size_t mat_need   = (plan->base_field_bits == 32u)
                     ? (3u * 64u * 64u * sizeof(Gf256Elem))
                     : 0u;
                 const std::size_t mode3_need = (2u * h * h + 4u) * p_stride + mat_need;
-                need = (stage_need > mode3_need) ? stage_need : mode3_need;
+                const std::size_t min_strip  = 32u * 4096u;
+                need = (mode3_need > min_strip) ? mode3_need : min_strip;
             } else {
                 /* Active scalar decode: loc_sums[l] + rhs_buf[r] + tmp_a + tmp_b */
                 need = static_cast<std::size_t>(plan->l + plan->r + 2u) * stride;
