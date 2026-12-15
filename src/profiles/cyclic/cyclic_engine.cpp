@@ -3634,6 +3634,7 @@ struct CycMtEncodeCtx {
     CycMtGeometry           geom;
     CycMtStatusSlot*        status;
     uint8_t*                workers_base;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL cyc_mt_encode_task(
@@ -3642,7 +3643,11 @@ void LYNX_CALL cyc_mt_encode_task(
     size_t   begin,
     size_t   end) noexcept {
     auto* ctx = static_cast<CycMtEncodeCtx*>(arg);
-    if (worker >= ctx->geom.eff_workers || begin >= end) {
+    if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end) {
         return;
     }
     const CyclicEnginePlan& plan = *ctx->plan;
@@ -3703,6 +3708,7 @@ struct CycMtVerifyCtx {
     CycMtGeometry           geom;
     CycMtStatusSlot*        status;
     uint8_t*                workers_base;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL cyc_mt_verify_task(
@@ -3711,7 +3717,11 @@ void LYNX_CALL cyc_mt_verify_task(
     size_t   begin,
     size_t   end) noexcept {
     auto* ctx = static_cast<CycMtVerifyCtx*>(arg);
-    if (worker >= ctx->geom.eff_workers || begin >= end) {
+    if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end) {
         return;
     }
     const CyclicEnginePlan& plan = *ctx->plan;
@@ -3768,6 +3778,7 @@ struct CycMtSubkRepairCtx {
     CycMtGeometry           geom;
     CycMtStatusSlot*        status;
     uint8_t*                workers_base;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL cyc_mt_subk_repair_task(
@@ -3776,7 +3787,11 @@ void LYNX_CALL cyc_mt_subk_repair_task(
     size_t   begin,
     size_t   end) noexcept {
     auto* ctx = static_cast<CycMtSubkRepairCtx*>(arg);
-    if (worker >= ctx->geom.eff_workers || begin >= end) {
+    if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end) {
         return;
     }
     const CyclicEnginePlan& plan = *ctx->plan;
@@ -3945,6 +3960,7 @@ struct CycMtDecodeErasuresCtx {
     CycMtGeometry           geom;
     CycMtStatusSlot*        status;
     uint8_t*                workers_base;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL cyc_mt_decode_erasures_task(
@@ -3953,7 +3969,11 @@ void LYNX_CALL cyc_mt_decode_erasures_task(
     size_t   begin,
     size_t   end) noexcept {
     auto* ctx = static_cast<CycMtDecodeErasuresCtx*>(arg);
-    if (worker >= ctx->geom.eff_workers || begin >= end) {
+    if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end) {
         return;
     }
     const CyclicEnginePlan& plan = *ctx->plan;
@@ -4072,8 +4092,11 @@ LynxResult cyclic_parity_verify_mt_cb(
             geom.use_mt && vctx.ws_bytes >= geom.workers_pool_bytes) {
             uint8_t* const ws_u8 = static_cast<uint8_t*>(vctx.ws);
             CycMtStatusSlot* slots = cyc_mt_init_status(ws_u8, geom.eff_workers);
-            CycMtVerifyCtx pctx{&plan, ptrs, geom, slots, ws_u8 + geom.status_bytes};
+            CycMtVerifyCtx pctx{&plan, ptrs, geom, slots, ws_u8 + geom.status_bytes, 0u};
             vctx.exec->parallel_for(vctx.exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_verify_task, &pctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&pctx.bad_worker) != 0u) {
+                return LYNX_INVALID_ARGUMENT;
+            }
             return cyc_mt_reduce_status(slots, geom.eff_workers);
         }
     }
@@ -4274,8 +4297,11 @@ LynxResult cyclic_engine_encode_mt(
 
     uint8_t* const ws_u8  = static_cast<uint8_t*>(workspace);
     CycMtStatusSlot* slots = cyc_mt_init_status(ws_u8, geom.eff_workers);
-    CycMtEncodeCtx ctx{&plan, data_shards, parity_shards, geom, slots, ws_u8 + geom.status_bytes};
+    CycMtEncodeCtx ctx{&plan, data_shards, parity_shards, geom, slots, ws_u8 + geom.status_bytes, 0u};
     exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_encode_task, &ctx);
+    if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     return cyc_mt_reduce_status(slots, geom.eff_workers);
 }
 
@@ -4366,8 +4392,11 @@ LynxResult cyclic_engine_verify_stripe_mt(
 
     uint8_t* const ws_u8   = static_cast<uint8_t*>(workspace);
     CycMtStatusSlot* slots = cyc_mt_init_status(ws_u8, geom.eff_workers);
-    CycMtVerifyCtx ctx{&plan, shards, geom, slots, ws_u8 + geom.status_bytes};
+    CycMtVerifyCtx ctx{&plan, shards, geom, slots, ws_u8 + geom.status_bytes, 0u};
     exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_verify_task, &ctx);
+    if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     const LynxResult par_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
     if (par_rc != LYNX_SUCCESS) {
         return par_rc;
@@ -4550,18 +4579,24 @@ LynxResult cyclic_engine_repair_mt(
         }
         CycMtSubkRepairCtx ctx{
             &plan, targets_local, target_count, shards, nullptr, t16_masks,
-            staged, verify_witness, false, geom, slots, pool_base + geom.status_bytes
+            staged, verify_witness, false, geom, slots, pool_base + geom.status_bytes, 0u
         };
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_subk_repair_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
         uint64_t tile0_units = 0u;
         rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers, &tile0_units);
         logical_bytes_read = tile0_units * static_cast<uint64_t>(sub_bytes);
     } else {
         CycMtDecodeErasuresCtx ctx{
             &plan, shards, targets_local, target_count, is_target,
-            staged, false, geom, slots, pool_base + geom.status_bytes
+            staged, false, geom, slots, pool_base + geom.status_bytes, 0u
         };
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_decode_erasures_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
         rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
         logical_bytes_read = static_cast<uint64_t>(plan.n - target_count) *
                              static_cast<uint64_t>(shard_bytes);
@@ -4945,16 +4980,22 @@ LynxResult cyclic_engine_repair_from_sources_mt(
     if (subk) {
         CycMtSubkRepairCtx ctx{
             &plan, targets_local, target_count, nullptr, sub_grid, t16_masks,
-            staged, verify_witness, true, geom, slots, pool_base + geom.status_bytes
+            staged, verify_witness, true, geom, slots, pool_base + geom.status_bytes, 0u
         };
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_subk_repair_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
         rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
     } else {
         CycMtDecodeErasuresCtx ctx{
             &plan, whole_shards, targets_local, target_count, is_target,
-            staged, false, geom, slots, pool_base + geom.status_bytes
+            staged, false, geom, slots, pool_base + geom.status_bytes, 0u
         };
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_decode_erasures_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
         rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
     }
 
@@ -5133,9 +5174,12 @@ LynxResult cyclic_engine_decode_mt(
         CycMtStatusSlot* slots = cyc_mt_init_status(pool_base, geom.eff_workers);
         CycMtDecodeErasuresCtx ctx{
             &plan, ro_shards, eras_local, erasure_count, is_erased,
-            staged_pool, true, geom, slots, pool_base + geom.status_bytes
+            staged_pool, true, geom, slots, pool_base + geom.status_bytes, 0u
         };
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_decode_erasures_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
         const LynxResult dec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
         if (dec_rc != LYNX_SUCCESS) {
             return dec_rc;

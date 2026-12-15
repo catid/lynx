@@ -2798,9 +2798,9 @@ constexpr T16AffTwiddles kT16DataTw[4] = {
 
 template <bool kFull, bool kFirstGroup>
 LYNX_NOINLINE void avx512_t16_inv_group_strip(
-    const uint8_t* const* __restrict__ dm,
-    uint8_t               (* __restrict__ acc)[320],
-    uint8_t               (* __restrict__ dx_acc)[320],
+    const uint8_t* const* LYNX_RESTRICT dm,
+    uint8_t               (* LYNX_RESTRICT acc)[320],
+    uint8_t               (* LYNX_RESTRICT dx_acc)[320],
     const T16AffTwiddles&              tw_in,
     std::size_t                        base_off,
     std::size_t                        strip_len,
@@ -2810,10 +2810,11 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
     #define LYNX_T16_LD(PTR) ((( PTR ) == nullptr) ? _mm512_setzero_si512() : (kFull ? _mm512_loadu_si512((PTR) + off) : _mm512_maskz_loadu_epi8(mask, (PTR) + off)))
     #define LYNX_AFF_INV_BF(A, B, C_U8) do { \
         uint8_t c_tmp_ = static_cast<uint8_t>(C_U8), m0f_b_ = 0x0Fu; \
-        asm volatile("" : "+r"(c_tmp_), "+r"(m0f_b_)); \
+        LYNX_FORCE_REG2(c_tmp_, m0f_b_); \
         const __m512i m0f_v_ = _mm512_set1_epi8(static_cast<char>(m0f_b_)); \
         (B) = _mm512_xor_si512((A), (B)); \
         (A) = _mm512_xor_si512((A), avx512_gf8_mul_vec512((B), avx512_load_lo512(c_tmp_), avx512_load_hi512(c_tmp_), m0f_v_)); \
+        LYNX_FORCE_VEC_REG(A); \
     } while (0)
 
 #if defined(__clang__)
@@ -2822,7 +2823,7 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
 #pragma GCC unroll 1
 #endif
     for (std::size_t s = 0u; s < strip_len; s += 64u) {
-        asm volatile("" ::: "memory");
+        LYNX_COMPILER_BARRIER();
         const std::size_t off = base_off + s;
         const __mmask64 mask = tail_m;
         (void)mask;
@@ -2873,25 +2874,36 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
             }
         }
 
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x0,  x1,  tw.s0[0]); LYNX_AFF_INV_BF(x2,  x3,  tw.s0[1]);
         LYNX_AFF_INV_BF(x4,  x5,  tw.s0[2]); LYNX_AFF_INV_BF(x6,  x7,  tw.s0[3]);
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x8,  x9,  tw.s0[4]); LYNX_AFF_INV_BF(x10, x11, tw.s0[5]);
         LYNX_AFF_INV_BF(x12, x13, tw.s0[6]); LYNX_AFF_INV_BF(x14, x15, tw.s0[7]);
+        LYNX_COMPILER_BARRIER();
 
         LYNX_AFF_INV_BF(x0,  x2,  tw.s1[0]); LYNX_AFF_INV_BF(x1,  x3,  tw.s1[0]);
         LYNX_AFF_INV_BF(x4,  x6,  tw.s1[1]); LYNX_AFF_INV_BF(x5,  x7,  tw.s1[1]);
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x8,  x10, tw.s1[2]); LYNX_AFF_INV_BF(x9,  x11, tw.s1[2]);
         LYNX_AFF_INV_BF(x12, x14, tw.s1[3]); LYNX_AFF_INV_BF(x13, x15, tw.s1[3]);
+        LYNX_COMPILER_BARRIER();
 
         LYNX_AFF_INV_BF(x0, x4,  tw.s2[0]); LYNX_AFF_INV_BF(x1, x5,  tw.s2[0]);
         LYNX_AFF_INV_BF(x2, x6,  tw.s2[0]); LYNX_AFF_INV_BF(x3, x7,  tw.s2[0]);
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x8, x12, tw.s2[1]); LYNX_AFF_INV_BF(x9, x13, tw.s2[1]);
         LYNX_AFF_INV_BF(x10,x14, tw.s2[1]); LYNX_AFF_INV_BF(x11,x15, tw.s2[1]);
+        LYNX_COMPILER_BARRIER();
 
         LYNX_AFF_INV_BF(x0, x8,  tw.s3); LYNX_AFF_INV_BF(x1, x9,  tw.s3);
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x2, x10, tw.s3); LYNX_AFF_INV_BF(x3, x11, tw.s3);
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x4, x12, tw.s3); LYNX_AFF_INV_BF(x5, x13, tw.s3);
+        LYNX_COMPILER_BARRIER();
         LYNX_AFF_INV_BF(x6, x14, tw.s3); LYNX_AFF_INV_BF(x7, x15, tw.s3);
+        LYNX_COMPILER_BARRIER();
 
         if constexpr (kFirstGroup) {
             _mm512_store_si512((acc[0] + s), (x0));
@@ -2937,21 +2949,22 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
 
 template <bool kFull>
 LYNX_NOINLINE void avx512_t16_fwd_strip(
-    const uint8_t         (* __restrict__ acc)[320],
-    const uint8_t         (* __restrict__ dx_acc)[320],
-    uint8_t* const*       __restrict__ y_out,
-    uint8_t* const*       __restrict__ dxor_out,
+    const uint8_t         (* LYNX_RESTRICT acc)[320],
+    const uint8_t         (* LYNX_RESTRICT dx_acc)[320],
+    uint8_t* const*       LYNX_RESTRICT y_out,
+    uint8_t* const*       LYNX_RESTRICT dxor_out,
     bool                               xor_diag_into_y,
     std::size_t                        base_off,
     std::size_t                        strip_len,
     __mmask64                          tail_m) noexcept {
     #define LYNX_T16_STU(PTR, V) do { if constexpr (kFull) _mm512_storeu_si512((PTR) + off, (V)); else _mm512_mask_storeu_epi8((PTR) + off, mask, (V)); } while (0)
     #define LYNX_AFF_FWD_BF(A, B, C_U8) do { \
-        uint8_t c_tmp_ = static_cast<uint8_t>(C_U8), m0f_b_ = 0x0Fu; \
-        asm volatile("" : "+r"(c_tmp_), "+r"(m0f_b_)); \
+        uint8_t c_tmp_ = static_cast<uint8_t>((C_U8) ^ (s & 0u)), m0f_b_ = 0x0Fu; \
+        LYNX_FORCE_REG2(c_tmp_, m0f_b_); \
         const __m512i m0f_v_ = _mm512_set1_epi8(static_cast<char>(m0f_b_)); \
         (A) = _mm512_xor_si512((A), avx512_gf8_mul_vec512((B), avx512_load_lo512(c_tmp_), avx512_load_hi512(c_tmp_), m0f_v_)); \
         (B) = _mm512_xor_si512((A), (B)); \
+        LYNX_FORCE_VEC_REG(B); \
     } while (0)
     #define LYNX_AFF_FWD_BF0(A, B) do { \
         (B) = _mm512_xor_si512((A), (B)); \
@@ -2963,7 +2976,7 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
 #pragma GCC unroll 1
 #endif
     for (std::size_t s = 0u; s < strip_len; s += 64u) {
-        asm volatile("" ::: "memory");
+        LYNX_COMPILER_BARRIER();
         const std::size_t off = base_off + s;
         const __mmask64 mask = tail_m;
         (void)mask;
@@ -3050,8 +3063,8 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
 
 template <bool kFull, bool kInverse>
 inline void avx512_dft15_pfa_step(
-    const uint8_t* const* __restrict__ in_p,
-    uint8_t* const*       __restrict__ out_p,
+    const uint8_t* const* LYNX_RESTRICT in_p,
+    uint8_t* const*       LYNX_RESTRICT out_p,
     std::size_t                        off,
     __mmask64                          mask) noexcept {
     const __m512i m0f    = _mm512_set1_epi8(0x0F);

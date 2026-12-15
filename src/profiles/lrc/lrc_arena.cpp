@@ -40,6 +40,35 @@ bool is_challenger_variant(LrcArenaVariant v) noexcept {
            v == LRC_VAR_ARENA_A64_TRANSPOSE;
 }
 
+bool lrc_geom_valid(const LrcGeometry& geom) noexcept {
+    if (!is_active_variant(geom.variant) && !is_challenger_variant(geom.variant)) {
+        return false;
+    }
+    if (geom.k == 0u || geom.l == 0u || geom.r == 0u ||
+        geom.l > kLrcMaxGroups || geom.r > kLrcMaxGlobalR ||
+        geom.n != geom.k + geom.l + geom.r || geom.n > kLrcMaxNodes ||
+        geom.alpha == 0u || geom.alpha > kLrcMaxAlpha ||
+        geom.symbol_bytes == 0u ||
+        (geom.base_field_bits != 8u && geom.base_field_bits != 16u && geom.base_field_bits != 32u)) {
+        return false;
+    }
+    return true;
+}
+
+bool shard_bytes_valid_for_geom(const LrcGeometry& geom, std::size_t shard_bytes) noexcept {
+    if (shard_bytes == 0u) {
+        return false;
+    }
+    const std::size_t unit = static_cast<std::size_t>(geom.alpha) * static_cast<std::size_t>(geom.symbol_bytes);
+    if (unit == 0u || (shard_bytes % unit) != 0u) {
+        return false;
+    }
+    if (shard_bytes > (SIZE_MAX / 256u)) {
+        return false;
+    }
+    return true;
+}
+
 bool shard_bytes_valid_for_plan(const LrcPlan* plan, std::size_t shard_bytes) noexcept {
     if (shard_bytes == 0u) {
         return false;
@@ -52,6 +81,70 @@ bool shard_bytes_valid_for_plan(const LrcPlan* plan, std::size_t shard_bytes) no
         return false;
     }
     return true;
+}
+
+LrcGeometry geom_from_plan(const LrcPlan* plan) noexcept {
+    return LrcGeometry{
+        plan->variant,
+        plan->k,
+        plan->l,
+        plan->r,
+        plan->n,
+        plan->alpha,
+        plan->symbol_bytes,
+        plan->base_field_bits
+    };
+}
+
+bool preflight_active_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, uint32_t r) noexcept {
+    if (variant == LRC_VAR_P300_SUMRANK) {
+        const uint64_t k64 = k, l64 = l, r64 = r;
+        if (l == 0u || l > kLrcMaxGroups || r == 0u || r > 4u || k < l ||
+            (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes)) {
+            return false;
+        }
+        const uint32_t max_kg = (k + l - 1u) / l;
+        if (r <= 2u && l <= 15u && max_kg <= 8u) {
+            return true;
+        }
+        if (l <= 15u && max_kg <= 16u) {
+            return true;
+        }
+        return (l <= 255u && max_kg <= 8u);
+    }
+    if (variant == LRC_VAR_P301_CAUCHY) {
+        const uint64_t k64 = k, l64 = l, r64 = r;
+        return !(l == 0u || l > kLrcMaxGroups || r == 0u || r > 4u || k < l ||
+                 (k64 + r64 + 1u) > static_cast<uint64_t>(kLrcMaxNodes) ||
+                 (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes));
+    }
+    if (variant == LRC_VAR_P305_H3_CERTIFIED) {
+        return (r == 3u) &&
+               ((k == 16u && l == 2u) || (k == 13u && l == 3u) ||
+                (k == 12u && l == 3u) || (k == 16u && l == 4u));
+    }
+    if (variant == LRC_VAR_P308_H4_ORBIT || variant == LRC_VAR_P309_H4_SHIFT4) {
+        return (k == 16u && l == 2u && r == 4u);
+    }
+    if (variant == LRC_VAR_ARENA_SCALAR_64_8_8) {
+        return (k == 64u && l == 8u && r == 8u);
+    }
+    return false;
+}
+
+bool preflight_challenger_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, uint32_t r) noexcept {
+    uint32_t ek = 0u, el = 0u, er = 0u;
+    if (variant == LRC_VAR_ARENA_AS_PACK4_LW || variant == LRC_VAR_ARENA_AS_PACK4_RF) {
+        ek = 16u; el = 2u; er = 4u;
+    } else if (variant == LRC_VAR_ARENA_FROB16_ONDEMAND || variant == LRC_VAR_ARENA_FROB16_ORBIT_SORTED ||
+               variant == LRC_VAR_ARENA_D32_TRANSPOSE || variant == LRC_VAR_ARENA_A32_TRANSPOSE) {
+        ek = 32u; el = 4u; er = 4u;
+    } else if (variant == LRC_VAR_ARENA_D64_TRANSPOSE || variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
+        ek = 64u; el = 8u; er = 8u;
+    } else {
+        return false;
+    }
+    return (k == 0u || k == ek) && (l == 0u || l == el) && (r == 0u || r == er);
 }
 
 bool safe_mul_size(std::size_t a, std::size_t b, std::size_t* out) noexcept {
@@ -103,32 +196,38 @@ LynxResult lrc_plan_init(
         }
     }
 
-    LrcPlan tmp{};
-    tmp.variant = variant;
-
-    LynxResult rc = LYNX_UNSUPPORTED;
     if (is_active_variant(variant)) {
-        rc = init_active_plan(variant, k, l, r, &tmp);
+        if (!preflight_active_geometry(variant, k, l, r)) {
+            return LYNX_INVALID_GEOMETRY;
+        }
     } else if (is_challenger_variant(variant)) {
-        rc = init_challenger_plan(variant, FROB16_SEED_KUMMER_VK, &tmp);
-        if (rc == LYNX_SUCCESS) {
-            if ((k != 0u && k != tmp.k) || (l != 0u && l != tmp.l) || (r != 0u && r != tmp.r)) {
-                return LYNX_INVALID_GEOMETRY;
-            }
+        if (!preflight_challenger_geometry(variant, k, l, r)) {
+            return LYNX_INVALID_GEOMETRY;
         }
     } else {
         return LYNX_UNSUPPORTED;
     }
-    if (rc != LYNX_SUCCESS) {
-        return rc;
+
+    lynx_hash_t wh_copy{};
+    const bool has_wh = (wire_hash != nullptr);
+    if (has_wh) {
+        wh_copy = *wire_hash;
     }
 
-    tmp.magic = kLrcPlanMagic;
-    if (wire_hash != nullptr) {
-        tmp.wire_hash     = *wire_hash;
-        tmp.has_wire_hash = 1u;
+    std::memset(out_plan, 0, sizeof(*out_plan));
+    out_plan->variant = variant;
+    const LynxResult rc = is_active_variant(variant)
+        ? init_active_plan(variant, k, l, r, out_plan)
+        : init_challenger_plan(variant, FROB16_SEED_KUMMER_VK, out_plan);
+    if (rc != LYNX_SUCCESS) {
+        std::memset(out_plan, 0, sizeof(*out_plan));
+        return rc;
     }
-    *out_plan = tmp;
+    out_plan->magic = kLrcPlanMagic;
+    if (has_wh) {
+        out_plan->wire_hash     = wh_copy;
+        out_plan->has_wire_hash = 1u;
+    }
     return LYNX_SUCCESS;
 }
 
@@ -153,30 +252,40 @@ LynxResult lrc_plan_init_frob16(
         }
     }
 
-    LrcPlan tmp{};
-    tmp.variant = variant;
-    const LynxResult rc = init_challenger_plan(variant, seed_kind, &tmp);
+    if (seed_kind != FROB16_SEED_KUMMER_VK &&
+        seed_kind != FROB16_SEED_RATIONAL_V0 &&
+        seed_kind != FROB16_SEED_GENUS1_ES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    lynx_hash_t wh_copy{};
+    const bool has_wh = (wire_hash != nullptr);
+    if (has_wh) {
+        wh_copy = *wire_hash;
+    }
+    std::memset(out_plan, 0, sizeof(*out_plan));
+    out_plan->variant = variant;
+    const LynxResult rc = init_challenger_plan(variant, seed_kind, out_plan);
     if (rc != LYNX_SUCCESS) {
+        std::memset(out_plan, 0, sizeof(*out_plan));
         return rc;
     }
-    tmp.magic = kLrcPlanMagic;
-    if (wire_hash != nullptr) {
-        tmp.wire_hash     = *wire_hash;
-        tmp.has_wire_hash = 1u;
+    out_plan->magic = kLrcPlanMagic;
+    if (has_wh) {
+        out_plan->wire_hash     = wh_copy;
+        out_plan->has_wire_hash = 1u;
     }
-    *out_plan = tmp;
     return LYNX_SUCCESS;
 }
 
-std::size_t lrc_workspace_bytes(
-    const LrcPlan* plan,
-    LrcOp          op,
-    std::size_t    shard_bytes) noexcept {
-    if (!lrc_plan_valid(plan) || !shard_bytes_valid_for_plan(plan, shard_bytes)) {
+std::size_t lrc_workspace_bytes_geom(
+    const LrcGeometry& geom,
+    LrcOp              op,
+    std::size_t        shard_bytes) noexcept {
+    if (!lrc_geom_valid(geom) || !shard_bytes_valid_for_geom(geom, shard_bytes)) {
         return 0u;
     }
     const std::size_t stride   = round_up_64(shard_bytes);
-    const std::size_t pkt_b    = shard_bytes / plan->alpha;
+    const std::size_t pkt_b    = shard_bytes / geom.alpha;
     const std::size_t p_stride = round_up_64(pkt_b);
     if (stride == SIZE_MAX || p_stride == SIZE_MAX) {
         return 0u;
@@ -185,27 +294,25 @@ std::size_t lrc_workspace_bytes(
     std::size_t need = 0u;
     switch (op) {
         case LRC_OP_ENCODE:
-            if (plan->variant == LRC_VAR_P308_H4_ORBIT) {
-                /* SIMD ISAs use 0 B of ws; SCALAR 13G/80X tiles in 2 KiB L1D strips (20 * 2 KiB = 40 KiB). */
+            if (geom.variant == LRC_VAR_P308_H4_ORBIT) {
                 const std::size_t s_strip = round_up_64((shard_bytes < 2048u) ? shard_bytes : 2048u);
                 const std::size_t wires20 = 20u * s_strip;
                 need = (stride > wires20) ? stride : wires20;
-            } else if (plan->variant == LRC_VAR_P309_H4_SHIFT4) {
-                /* Single-pass L2-strip-tiled 309 encoder uses 0 B of ws; match 1S active baseline. */
+            } else if (geom.variant == LRC_VAR_P309_H4_SHIFT4) {
                 need = stride;
-            } else if (plan->variant == LRC_VAR_ARENA_AS_PACK4_LW) {
+            } else if (geom.variant == LRC_VAR_ARENA_AS_PACK4_LW) {
                 const std::size_t s_strip = (p_stride < 8192u) ? p_stride : 8192u;
                 need = 22u * s_strip;
-            } else if (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE) {
+            } else if (geom.variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
+                       geom.variant == LRC_VAR_ARENA_A32_TRANSPOSE) {
                 const std::size_t full_need = 21u * p_stride;
-                const std::size_t cap_8k    = 32u * 8192u; /* 256 KiB: preserves eo16 8 KiB strip fast path! */
+                const std::size_t cap_8k    = 32u * 8192u;
                 need = (full_need < cap_8k) ? full_need : cap_8k;
-            } else if (plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
+            } else if (geom.variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+                       geom.variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
                 const std::size_t s_strip = (p_stride < 4096u) ? p_stride : 4096u;
-                need = 69u * s_strip; /* 276 KiB at 4 KiB strip vs 8.625 MiB! */
-            } else if (plan->base_field_bits == 32u) {
+                need = 69u * s_strip;
+            } else if (geom.base_field_bits == 32u) {
                 need = 2u * stride;
             } else {
                 need = stride;
@@ -213,19 +320,19 @@ std::size_t lrc_workspace_bytes(
             break;
 
         case LRC_OP_VERIFY: {
-            const std::size_t enc_need = lrc_workspace_bytes(plan, LRC_OP_ENCODE, shard_bytes);
+            const std::size_t enc_need = lrc_workspace_bytes_geom(geom, LRC_OP_ENCODE, shard_bytes);
             if (enc_need == 0u) {
                 return 0u;
             }
-            if (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
-                plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
-                plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
-                plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
+            if (geom.variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
+                geom.variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
+                geom.variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+                geom.variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
                 const std::size_t t5 = 5u * p_stride;
                 need = (stride > t5) ? stride : t5;
             } else {
                 std::size_t par_bufs = 0u;
-                if (!safe_mul_size(static_cast<std::size_t>(plan->l + plan->r + 2u), stride, &par_bufs) ||
+                if (!safe_mul_size(static_cast<std::size_t>(geom.l + geom.r + 2u), stride, &par_bufs) ||
                     !safe_add_size(par_bufs, enc_need, &need)) {
                     return 0u;
                 }
@@ -235,51 +342,51 @@ std::size_t lrc_workspace_bytes(
 
         case LRC_OP_REPAIR_SUBPKT:
         case LRC_OP_DECODE:
-            if (plan->variant == LRC_VAR_P309_H4_SHIFT4) {
+            if (geom.variant == LRC_VAR_P309_H4_SHIFT4) {
                 need = 24u * p_stride;
-            } else if (plan->variant == LRC_VAR_ARENA_AS_PACK4_LW ||
-                       plan->variant == LRC_VAR_ARENA_AS_PACK4_RF) {
+            } else if (geom.variant == LRC_VAR_ARENA_AS_PACK4_LW ||
+                       geom.variant == LRC_VAR_ARENA_AS_PACK4_RF) {
                 need = stride;
-            } else if (plan->variant == LRC_VAR_ARENA_FROB16_ONDEMAND ||
-                       plan->variant == LRC_VAR_ARENA_FROB16_ORBIT_SORTED) {
+            } else if (geom.variant == LRC_VAR_ARENA_FROB16_ONDEMAND ||
+                       geom.variant == LRC_VAR_ARENA_FROB16_ORBIT_SORTED) {
                 need = 8u * stride;
-            } else if (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
-                       plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
-                const std::size_t h = plan->r;
-                /* L2: Direct 4 KiB-strip single-global repair requires <= 128 KiB (eliminating 80+ MiB stage_need!). */
-                const std::size_t mat_need   = (plan->base_field_bits == 32u)
+            } else if (geom.variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
+                       geom.variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
+                       geom.variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+                       geom.variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
+                const std::size_t h = geom.r;
+                /* BG-LX-01: Guarantee >= 44 * 4096 B (180,224 B) on D32/A32 and 188 * 4096 B on D64/A64
+                 * so 4 KiB split-planar GF(2^64)/GF(2^256) sectors are NEVER split into 2048 B sub-strips! */
+                const std::size_t mat_need   = (geom.base_field_bits == 32u)
                     ? (3u * 64u * 64u * sizeof(Gf256Elem))
                     : 0u;
                 const std::size_t mode3_need = (2u * h * h + 4u) * p_stride + mat_need;
-                const std::size_t min_strip  = 32u * 4096u;
+                const std::size_t min_strip  = (geom.base_field_bits == 32u) ? (188u * 4096u) : (44u * 4096u);
                 need = (mode3_need > min_strip) ? mode3_need : min_strip;
             } else {
-                /* Active scalar decode: loc_sums[l] + rhs_buf[r] + tmp_a + tmp_b */
-                need = static_cast<std::size_t>(plan->l + plan->r + 2u) * stride;
+                need = static_cast<std::size_t>(geom.l + geom.r + 2u) * stride;
             }
             break;
 
         case LRC_OP_LOCATE_EC: {
-            const std::size_t ver_need = lrc_workspace_bytes(plan, LRC_OP_VERIFY, shard_bytes);
-            const std::size_t dec_need = lrc_workspace_bytes(plan, LRC_OP_DECODE, shard_bytes);
+            const std::size_t ver_need = lrc_workspace_bytes_geom(geom, LRC_OP_VERIFY, shard_bytes);
+            const std::size_t dec_need = lrc_workspace_bytes_geom(geom, LRC_OP_DECODE, shard_bytes);
             if (ver_need == 0u || dec_need == 0u) {
                 return 0u;
             }
             const std::size_t sub_need = (ver_need > dec_need) ? ver_need : dec_need;
             std::size_t stage_and_syn = 0u;
-            if (plan->variant == LRC_VAR_P309_H4_SHIFT4) {
+            if (geom.variant == LRC_VAR_P309_H4_SHIFT4) {
                 std::size_t stage_part = 0u;
                 std::size_t syn_part   = 0u;
-                if (!safe_mul_size(static_cast<std::size_t>(plan->n + 2u), stride, &stage_part) ||
+                if (!safe_mul_size(static_cast<std::size_t>(geom.n + 2u), stride, &stage_part) ||
                     !safe_mul_size(24u, p_stride, &syn_part) ||
                     !safe_add_size(stage_part, syn_part, &stage_and_syn) ||
                     !safe_add_size(stage_and_syn, sub_need, &need)) {
                     return 0u;
                 }
             } else {
-                if (!safe_mul_size(static_cast<std::size_t>(plan->n + plan->l + plan->r + 2u), stride, &stage_and_syn) ||
+                if (!safe_mul_size(static_cast<std::size_t>(geom.n + geom.l + geom.r + 2u), stride, &stage_and_syn) ||
                     !safe_add_size(stage_and_syn, sub_need, &need)) {
                     return 0u;
                 }
@@ -296,6 +403,16 @@ std::size_t lrc_workspace_bytes(
         return 0u;
     }
     return total;
+}
+
+std::size_t lrc_workspace_bytes(
+    const LrcPlan* plan,
+    LrcOp          op,
+    std::size_t    shard_bytes) noexcept {
+    if (!lrc_plan_valid(plan)) {
+        return 0u;
+    }
+    return lrc_workspace_bytes_geom(geom_from_plan(plan), op, shard_bytes);
 }
 
 namespace {
@@ -344,21 +461,21 @@ LynxResult lrc_mt_validate_exec(const lynx_exec_t* exec, uint32_t* out_workers) 
     return LYNX_SUCCESS;
 }
 
-bool lrc_mt_compute_geometry(
-    const LrcPlan* plan,
-    LrcOp          op,
-    std::size_t    shard_bytes,
-    uint32_t       workers,
-    LrcMtGeometry* out) noexcept {
+bool lrc_mt_compute_geometry_geom(
+    const LrcGeometry& geom,
+    LrcOp              op,
+    std::size_t        shard_bytes,
+    uint32_t           workers,
+    LrcMtGeometry*     out) noexcept {
     LrcMtGeometry g{};
-    if (!lrc_plan_valid(plan) || !shard_bytes_valid_for_plan(plan, shard_bytes) || workers == 0u) {
+    if (!lrc_geom_valid(geom) || !shard_bytes_valid_for_geom(geom, shard_bytes) || workers == 0u) {
         return false;
     }
-    const std::size_t ws_1t = lrc_workspace_bytes(plan, op, shard_bytes);
+    const std::size_t ws_1t = lrc_workspace_bytes_geom(geom, op, shard_bytes);
     if (ws_1t == 0u) {
         return false;
     }
-    g.pkt_bytes = shard_bytes / plan->alpha;
+    g.pkt_bytes = shard_bytes / geom.alpha;
     if (workers <= 1u || op == LRC_OP_LOCATE_EC) {
         g.use_mt         = false;
         g.eff_workers    = 1u;
@@ -368,13 +485,15 @@ bool lrc_mt_compute_geometry(
     }
 
     const bool is_transpose_4k =
-        (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
-         plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
-         plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
-         plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE);
-    const std::size_t pkt_unit = is_transpose_4k
+        (geom.variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
+         geom.variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
+         geom.variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+         geom.variant == LRC_VAR_ARENA_A64_TRANSPOSE);
+    /* BG-LX-02: Profile 1009 (SCALAR_64_8_8) stores GF(2^32) in 4096 B split-planar lo/hi sectors! */
+    const bool is_sector_4k = is_transpose_4k || (geom.variant == LRC_VAR_ARENA_SCALAR_64_8_8);
+    const std::size_t pkt_unit = is_sector_4k
                                      ? 4096u
-                                     : round_up_64(static_cast<std::size_t>(plan->symbol_bytes));
+                                     : round_up_64(static_cast<std::size_t>(geom.symbol_bytes));
     if (pkt_unit == 0u || pkt_unit == SIZE_MAX || g.pkt_bytes < 2u * pkt_unit) {
         g.use_mt         = false;
         g.eff_workers    = 1u;
@@ -385,7 +504,7 @@ bool lrc_mt_compute_geometry(
 
     std::size_t min_tile_pkt = pkt_unit;
     if (shard_bytes >= 65536u) {
-        const std::size_t min_from_shard = (4096u + plan->alpha - 1u) / plan->alpha;
+        const std::size_t min_from_shard = (4096u + geom.alpha - 1u) / geom.alpha;
         const std::size_t min_aligned    = ((min_from_shard + pkt_unit - 1u) / pkt_unit) * pkt_unit;
         if (min_aligned > min_tile_pkt) {
             min_tile_pkt = min_aligned;
@@ -393,10 +512,10 @@ bool lrc_mt_compute_geometry(
     }
 
     std::size_t max_tile_shard = 65536u;
-    if (plan->alpha > 1u && !is_transpose_4k) {
+    if (geom.alpha > 1u && !is_transpose_4k) {
         max_tile_shard = (op == LRC_OP_REPAIR_SUBPKT || op == LRC_OP_DECODE) ? 32768u : 16384u;
     }
-    std::size_t max_tile_pkt = (max_tile_shard / plan->alpha / pkt_unit) * pkt_unit;
+    std::size_t max_tile_pkt = (max_tile_shard / geom.alpha / pkt_unit) * pkt_unit;
     if (max_tile_pkt < min_tile_pkt) {
         max_tile_pkt = min_tile_pkt;
     }
@@ -434,11 +553,11 @@ bool lrc_mt_compute_geometry(
     }
 
     std::size_t tile_shard = 0u;
-    if (!safe_mul_size(static_cast<std::size_t>(plan->alpha), tile_pkt, &tile_shard)) {
+    if (!safe_mul_size(static_cast<std::size_t>(geom.alpha), tile_pkt, &tile_shard)) {
         return false;
     }
     const LrcOp sub_op = (op == LRC_OP_DECODE) ? LRC_OP_REPAIR_SUBPKT : op;
-    const std::size_t sub_ws_raw = lrc_workspace_bytes(plan, sub_op, tile_shard);
+    const std::size_t sub_ws_raw = lrc_workspace_bytes_geom(geom, sub_op, tile_shard);
     if (sub_ws_raw == 0u) {
         return false;
     }
@@ -450,15 +569,15 @@ bool lrc_mt_compute_geometry(
     std::size_t ptr_cnt = 0u;
     std::size_t stage_shards = 0u;
     if (op == LRC_OP_ENCODE) {
-        ptr_cnt      = static_cast<std::size_t>(plan->k + plan->l + plan->r);
-        stage_shards = (plan->alpha == 1u) ? 0u : static_cast<std::size_t>(plan->k + plan->l + plan->r);
+        ptr_cnt      = static_cast<std::size_t>(geom.k + geom.l + geom.r);
+        stage_shards = (geom.alpha == 1u) ? 0u : static_cast<std::size_t>(geom.k + geom.l + geom.r);
     } else if (op == LRC_OP_VERIFY) {
-        ptr_cnt      = static_cast<std::size_t>(plan->n);
-        stage_shards = (plan->alpha == 1u) ? 0u : static_cast<std::size_t>(plan->n);
+        ptr_cnt      = static_cast<std::size_t>(geom.n);
+        stage_shards = (geom.alpha == 1u) ? 0u : static_cast<std::size_t>(geom.n);
     } else {
-        ptr_cnt      = static_cast<std::size_t>(plan->n) * static_cast<std::size_t>(plan->alpha) +
-                       static_cast<std::size_t>(plan->l + plan->r);
-        stage_shards = (plan->alpha == 1u) ? 0u : static_cast<std::size_t>(plan->l + plan->r);
+        ptr_cnt      = static_cast<std::size_t>(geom.n) * static_cast<std::size_t>(geom.alpha) +
+                       static_cast<std::size_t>(geom.l + geom.r);
+        stage_shards = (geom.alpha == 1u) ? 0u : static_cast<std::size_t>(geom.l + geom.r);
     }
 
     std::size_t ptr_raw = 0u;
@@ -499,6 +618,18 @@ bool lrc_mt_compute_geometry(
     g.mt_total_bytes          = (mt_total > ws_1t) ? mt_total : ws_1t;
     *out                      = g;
     return true;
+}
+
+bool lrc_mt_compute_geometry(
+    const LrcPlan* plan,
+    LrcOp          op,
+    std::size_t    shard_bytes,
+    uint32_t       workers,
+    LrcMtGeometry* out) noexcept {
+    if (!lrc_plan_valid(plan)) {
+        return false;
+    }
+    return lrc_mt_compute_geometry_geom(geom_from_plan(plan), op, shard_bytes, workers, out);
 }
 
 LrcMtStatusSlot* lrc_mt_init_status_slots(uint8_t* base, uint32_t eff_workers) noexcept {
@@ -563,6 +694,7 @@ struct LrcMtEncodeCtx {
     LrcMtGeometry         geom;
     LrcMtStatusSlot*      status;
     uint8_t*              workers_base;
+    uint32_t              bad_worker;
 };
 
 void LYNX_CALL lrc_mt_encode_task(
@@ -572,6 +704,7 @@ void LYNX_CALL lrc_mt_encode_task(
     std::size_t end) noexcept {
     auto* ctx = static_cast<LrcMtEncodeCtx*>(arg);
     if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
         return;
     }
     const LrcPlan*     plan   = ctx->plan;
@@ -654,6 +787,7 @@ struct LrcMtVerifyCtx {
     LrcMtGeometry         geom;
     LrcMtStatusSlot*      status;
     uint8_t*              workers_base;
+    uint32_t              bad_worker;
 };
 
 void LYNX_CALL lrc_mt_verify_task(
@@ -663,6 +797,7 @@ void LYNX_CALL lrc_mt_verify_task(
     std::size_t end) noexcept {
     auto* ctx = static_cast<LrcMtVerifyCtx*>(arg);
     if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
         return;
     }
     const LrcPlan*     plan   = ctx->plan;
@@ -720,6 +855,7 @@ struct LrcMtRepairCtx {
     LrcMtGeometry         geom;
     LrcMtStatusSlot*      status;
     uint8_t*              workers_base;
+    uint32_t              bad_worker;
 };
 
 void LYNX_CALL lrc_mt_repair_task(
@@ -729,6 +865,7 @@ void LYNX_CALL lrc_mt_repair_task(
     std::size_t end) noexcept {
     auto* ctx = static_cast<LrcMtRepairCtx*>(arg);
     if (worker >= ctx->geom.eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
         return;
     }
     const LrcPlan*       plan   = ctx->plan;
@@ -792,6 +929,18 @@ void LYNX_CALL lrc_mt_repair_task(
 }
 
 } // namespace
+
+std::size_t lrc_workspace_bytes_mt_geom(
+    const LrcGeometry& geom,
+    LrcOp              op,
+    std::size_t        shard_bytes,
+    uint32_t           workers) noexcept {
+    LrcMtGeometry mtg{};
+    if (!lrc_mt_compute_geometry_geom(geom, op, shard_bytes, workers, &mtg)) {
+        return 0u;
+    }
+    return mtg.mt_total_bytes;
+}
 
 std::size_t lrc_workspace_bytes_mt(
     const LrcPlan* plan,
@@ -1331,9 +1480,12 @@ LynxResult lrc_encode_mt(
     LrcMtStatusSlot* slots = lrc_mt_init_status_slots(ws, geom.eff_workers);
     LrcMtEncodeCtx ctx{
         plan, &kref, data_shards, local_parities, global_parities,
-        geom, slots, ws + geom.status_array_bytes
+        geom, slots, ws + geom.status_array_bytes, 0u
     };
     exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &lrc_mt_encode_task, &ctx);
+    if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     return lrc_mt_reduce_status(slots, geom.eff_workers);
 }
 
@@ -1397,9 +1549,12 @@ LynxResult lrc_verify_mt(
     }
     LrcMtStatusSlot* slots = lrc_mt_init_status_slots(ws, geom.eff_workers);
     LrcMtVerifyCtx ctx{
-        plan, &kref, all_shards, geom, slots, ws + geom.status_array_bytes
+        plan, &kref, all_shards, geom, slots, ws + geom.status_array_bytes, 0u
     };
     exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &lrc_mt_verify_task, &ctx);
+    if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     return lrc_mt_reduce_status(slots, geom.eff_workers);
 }
 
@@ -1526,9 +1681,12 @@ LynxResult lrc_repair_subpackets_mt(
     LrcMtStatusSlot* slots = lrc_mt_init_status_slots(ws, geom.eff_workers);
     LrcMtRepairCtx ctx{
         plan, &kref, &rp, erased_count, helper_packets, out_recovered,
-        geom, slots, ws + geom.status_array_bytes
+        geom, slots, ws + geom.status_array_bytes, 0u
     };
     exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &lrc_mt_repair_task, &ctx);
+    if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     return lrc_mt_reduce_status(slots, geom.eff_workers);
 }
 

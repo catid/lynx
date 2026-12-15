@@ -71,6 +71,32 @@ INSN_RE = re.compile(
 )
 SYM_HDR_RE = re.compile(r"^[0-9a-fA-F]+ <(.+)>:$")
 SEC_HDR_RE = re.compile(r"^Disassembly of section ([^:]+):$")
+INSN_ADDR_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$"
+)
+BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+([0-9a-fA-F]+)\s+<")
+ZMM_STACK_MOVE_RE = re.compile(
+    r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd])\b"
+)
+STACK_PTR_OPERAND_RE = re.compile(r"\(%r(?:sp|bp)\)")
+ARM64_INSN_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})\s+(\S+)(?:\s+(.*))?$"
+)
+FORBIDDEN_ARM64_MNEM_RE = re.compile(
+    r"^(?:"
+    r"sha1[a-z0-9]*|sha256[a-z0-9]*|sha512[a-z0-9]*|"
+    r"aese|aesd|aesmc|aesimc|pmull2?|"
+    r"eor3|rax1|xar|bcax|sm3[a-z0-9]*|sm4[a-z0-9]*|"
+    r"udot|sdot|usdot|sudot|ummla|smmla|usmmla|"
+    r"bfdot|bfmmla|bfmlal[bt]|bfcvtn?2?|"
+    r"ptrue|pfalse|whilel[teos]|cnt[bhwd]|inc[bhwd]|rdvl|addvl|smstart|smstop|"
+    r"cas[abhlp]*|swp[abhl]*|ld(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*|"
+    r"st(?:add|clr|eor|set)[abhl]*"
+    r")$"
+)
+FORBIDDEN_ARM64_SVE_REG_RE = re.compile(
+    r"(?:\b(?:z(?:[0-9]|[12][0-9]|3[01])|p(?:[0-9]|1[0-5])|za)\.[bhsdq]\b|\bp(?:[0-9]|1[0-5])/[zm]\b)"
+)
 
 # Exact single trailing GCC/Clang clone suffix (stripped one step at a time from
 # the right so nested clones resolve to their nearest registered parent).
@@ -636,12 +662,24 @@ def audit_object(
     dis = run_cmd(["objdump", "-d", "--show-raw-insn", "--insn-width=16", str(obj_path)])
     insn_count = 0
     bad_count = 0
+    func_insns: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
+    cur_func = "<unnamed>"
+    cur_list: List[Tuple[int, str, str, str, str]] = []
     for line in dis.splitlines():
-        m = INSN_RE.match(line)
-        if not m:
+        ms = SYM_HDR_RE.match(line.strip())
+        if ms:
+            if cur_list:
+                func_insns.append((cur_func, cur_list))
+            cur_func = ms.group(1)
+            cur_list = []
             continue
-        raw = [int(b, 16) for b in m.group(1).split()]
-        code = m.group(2).split("#")[0].split("<")[0].strip()
+        ma = INSN_ADDR_RE.match(line)
+        if not ma:
+            continue
+        addr = int(ma.group(1), 16)
+        raw = [int(b, 16) for b in ma.group(2).split()]
+        raw_code = ma.group(3).strip()
+        code = raw_code.split("#")[0].split("<")[0].strip()
         mnem = parse_mnemonic(code)
         if not mnem:
             continue
@@ -651,17 +689,181 @@ def audit_object(
                 errors.append(f"{rel_label} ({tier}): bad instruction encoding '{mnem}': {line.strip()}")
             continue
         insn_count += 1
+        cur_list.append((addr, mnem, code, raw_code, line.strip()))
         reason = check_instruction(tier, raw, mnem, code)
         if reason is not None:
             bad_count += 1
             if bad_count <= 5:
                 errors.append(f"{rel_label} ({tier}): {reason}: {line.strip()}")
+    if cur_list:
+        func_insns.append((cur_func, cur_list))
+
+    if tier in ("AVX512", "AVX512_GFNI"):
+        spills = scan_avx512_hot_loop_zmm_spills(func_insns)
+        for fn_name, spill_line in spills:
+            bad_count += 1
+            if bad_count <= 5:
+                errors.append(
+                    f"{rel_label} ({tier}): hot-loop %zmm stack spill in '{fn_name}': {spill_line}"
+                )
 
     if insn_count == 0:
         errors.append(f"{rel_label} ({tier}): decoded 0 machine instructions (empty/slim-LTO object?)")
 
     if verbose:
         print(f"  [{tier:11s}] {rel_label:42s} insns={insn_count:7d} violations={bad_count}")
+    return insn_count, bad_count
+
+
+def scan_avx512_hot_loop_zmm_spills(
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str]]]],
+) -> List[Tuple[str, str]]:
+    """Detect 64-byte %zmm vector register spills/reloads (%rsp/%rbp) inside innermost SIMD back-edge loops."""
+    spills: List[Tuple[str, str]] = []
+    for fn_name, insns in func_insns:
+        if not insns:
+            continue
+        fn_lo = insns[0][0]
+        fn_hi = insns[-1][0]
+        addr_set = {ins[0] for ins in insns}
+        loops: List[Tuple[int, int]] = []
+        for addr, mnem, _code, raw_code, _orig in insns:
+            if not mnem.startswith("j"):
+                continue
+            mb = BRANCH_TARGET_RE.match(raw_code)
+            if not mb:
+                continue
+            tgt = int(mb.group(1), 16)
+            if fn_lo <= tgt <= addr <= fn_hi and tgt in addr_set:
+                loops.append((tgt, addr))
+        if not loops:
+            continue
+        unique_loops = sorted(set(loops))
+        innermost: List[Tuple[int, int]] = []
+        for lo, hi in unique_loops:
+            if not any(
+                (lo <= lo2 and hi2 <= hi and (lo2, hi2) != (lo, hi))
+                for lo2, hi2 in unique_loops
+            ):
+                innermost.append((lo, hi))
+        has_rbp_frame = any(
+            (ins[1] in ("mov", "movq", "lea", "leaq") and "%rsp" in ins[2] and "%rbp" in ins[2])
+            for ins in insns[:24]
+        )
+        seen_addrs: Set[int] = set()
+        for lo, hi in innermost:
+            body = [ins for ins in insns if lo <= ins[0] <= hi]
+            zmm_ops = sum(1 for ins in body if "%zmm" in ins[2])
+            if zmm_ops < 4:
+                continue
+            for addr, mnem, code, _raw_code, orig in body:
+                if addr in seen_addrs:
+                    continue
+                is_stack_op = ("(%rsp)" in code) or (has_rbp_frame and "(%rbp)" in code)
+                if (
+                    "%zmm" in code
+                    and is_stack_op
+                    and ZMM_STACK_MOVE_RE.match(mnem)
+                ):
+                    seen_addrs.add(addr)
+                    spills.append((fn_name, orig))
+    return spills
+
+
+def verify_arm64_rel_elf(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    hdr = path.read_bytes()[:20]
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        return False
+    ei_class = hdr[4]
+    ei_data = hdr[5]
+    e_type = int.from_bytes(hdr[16:18], "little")
+    e_machine = int.from_bytes(hdr[18:20], "little")
+    return ei_class == 2 and ei_data == 1 and e_type == 1 and e_machine == 183
+
+
+def find_arm64_objdump() -> Optional[str]:
+    for cand in (
+        "llvm-objdump-20",
+        "llvm-objdump",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "aarch64-linux-gnu-objdump",
+    ):
+        found = shutil.which(cand)
+        if found is not None:
+            return found
+    return None
+
+
+def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
+    m = mnem.lower().strip()
+    ops = operands.lower().strip()
+    if m in ("(bad)", "<unknown>", "udf", ".inst", ".word", ".byte"):
+        return f"invalid/undefined ARM64 instruction '{mnem}'"
+    base_m = m.split(".")[0]
+    if FORBIDDEN_ARM64_MNEM_RE.match(m) or FORBIDDEN_ARM64_MNEM_RE.match(base_m):
+        return f"forbidden non-ARMv8.0-A instruction in portable NEON TU ('{mnem}')"
+    if FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
+        return f"forbidden SVE/SME register operand in portable NEON TU ('{mnem} {operands}')"
+    return None
+
+
+def audit_arm64_object(obj_path: Path, errors: List[str], verbose: bool) -> Tuple[int, int]:
+    label = f"arm64/{obj_path.name}"
+    if not obj_path.is_file():
+        errors.append(f"{label}: --arm64-obj file does not exist: {obj_path}")
+        return 0, 1
+    if not verify_arm64_rel_elf(obj_path):
+        errors.append(f"{label}: expected EM_AARCH64 (183) 64-bit little-endian ET_REL ELF object")
+        return 0, 1
+
+    sec = run_cmd(["readelf", "-SW", str(obj_path)])
+    if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
+        errors.append(f"{label} (NEON): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
+    if re.search(r"\.(?:init_array|ctors)\b", sec):
+        errors.append(f"{label} (NEON): contains static constructor (.init_array/.ctors)")
+
+    grp = run_cmd(["readelf", "-gW", str(obj_path)])
+    for line in grp.splitlines():
+        if ".text" in line:
+            errors.append(f"{label} (NEON): executable .text COMDAT group: {line.strip()}")
+            break
+    syms = run_cmd(["readelf", "-Ws", str(obj_path)])
+    for line in syms.splitlines():
+        parts = line.split()
+        if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+            errors.append(f"{label} (NEON): weak/unique FUNC symbol: {line.strip()}")
+            break
+
+    dis_tool = find_arm64_objdump()
+    if dis_tool is None:
+        errors.append(f"{label} (NEON): no ARM64 disassembler (llvm-objdump / aarch64-linux-gnu-objdump) found")
+        return 0, 1
+
+    dis = run_cmd([dis_tool, "-d", str(obj_path)])
+    insn_count = 0
+    bad_count = 0
+    for line in dis.splitlines():
+        m = ARM64_INSN_RE.match(line)
+        if not m:
+            continue
+        mnem = m.group(2)
+        operands = (m.group(3) or "").split("//")[0].split("<")[0].strip()
+        insn_count += 1
+        reason = check_arm64_neon_instruction(mnem, operands)
+        if reason is not None:
+            bad_count += 1
+            if bad_count <= 5:
+                errors.append(f"{label} (NEON): {reason}: {line.strip()}")
+
+    if insn_count == 0:
+        errors.append(f"{label} (NEON): decoded 0 ARM64 instructions")
+        bad_count += 1
+
+    if verbose:
+        print(f"  [{'NEON':11s}] {label:42s} insns={insn_count:7d} violations={bad_count}")
     return insn_count, bad_count
 
 
@@ -1243,6 +1445,66 @@ def run_self_test() -> int:
         except RuntimeError:
             pass
 
+    # 5. ARMv8.0-A NEON instruction purity & AVX-512 innermost-loop %zmm spill checks.
+    for ok_m, ok_ops in (
+        ("eor", "v0.16b, v1.16b, v2.16b"),
+        ("tbl", "v3.16b, { v0.16b }, v4.16b"),
+        ("sri", "v1.4s, v2.4s, #7"),
+        ("shl", "v2.4s, v2.4s, #25"),
+        ("pmul", "v0.16b, v1.16b, v2.16b"),
+    ):
+        rsn = check_arm64_neon_instruction(ok_m, ok_ops)
+        if rsn is not None:
+            failures.append(f"ARMv8.0-A baseline NEON '{ok_m} {ok_ops}' unexpectedly failed: {rsn}")
+    for bad_m, bad_ops in (
+        ("sha256h", "q0, q1, v2.4s"),
+        ("sha256su0", "v0.4s, v1.4s"),
+        ("eor3", "v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("pmull", "v0.1q, v1.1d, v2.1d"),
+        ("aese", "v0.16b, v1.16b"),
+        ("udot", "v0.4s, v1.16b, v2.16b"),
+        ("ptrue", "p0.b"),
+        ("eor", "z0.d, z1.d, z2.d"),
+        ("casal", "w0, w1, [x2]"),
+    ):
+        if check_arm64_neon_instruction(bad_m, bad_ops) is None:
+            failures.append(f"Non-ARMv8.0-A instruction '{bad_m} {bad_ops}' unexpectedly passed")
+
+    spill_loop_fixture = [
+        (
+            "hot_kernel",
+            [
+                (0x10, "vmovdqa64", "vmovdqa64 %zmm0,0x40(%rsp)", "vmovdqa64 %zmm0,0x40(%rsp)", "10: prologue"),
+                (0x20, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "20: xor0"),
+                (0x28, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "28: xor1"),
+                (0x30, "vmovdqa64", "vmovdqa64 %zmm5,-0x38(%rsp)", "vmovdqa64 %zmm5,-0x38(%rsp)", "30: spill"),
+                (0x38, "vpxord", "vpxord %zmm6,%zmm7,%zmm8", "vpxord %zmm6,%zmm7,%zmm8", "38: xor2"),
+                (0x40, "jne", "jne 20", "jne 20 <hot_kernel+0x10>", "40: backedge"),
+            ],
+        )
+    ]
+    sp_hits = scan_avx512_hot_loop_zmm_spills(spill_loop_fixture)
+    if len(sp_hits) != 1 or "30: spill" not in sp_hits[0][1]:
+        failures.append(f"Expected exact 1 hot-loop %zmm spill hit (0x30), got {sp_hits}")
+
+    clean_outer_fixture = [
+        (
+            "outer_reload_only",
+            [
+                (0x10, "vmovdqa64", "vmovdqa64 0x40(%rsp),%zmm0", "vmovdqa64 0x40(%rsp),%zmm0", "10: outer_load"),
+                (0x20, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "20: inner0"),
+                (0x28, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "28: inner1"),
+                (0x30, "vpxord", "vpxord %zmm6,%zmm7,%zmm8", "vpxord %zmm6,%zmm7,%zmm8", "30: inner2"),
+                (0x38, "vpxord", "vpxord %zmm9,%zmm10,%zmm11", "vpxord %zmm9,%zmm10,%zmm11", "38: inner3"),
+                (0x40, "jne", "jne 20", "jne 20 <outer_reload_only+0x10>", "40: inner_backedge"),
+                (0x48, "jne", "jne 10", "jne 10 <outer_reload_only>", "48: outer_backedge"),
+            ],
+        )
+    ]
+    sp_clean = scan_avx512_hot_loop_zmm_spills(clean_outer_fixture)
+    if sp_clean:
+        failures.append(f"Outer-loop frame reload falsely flagged as innermost hot-loop spill: {sp_clean}")
+
     if failures:
         print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)
         for f in failures:
@@ -1272,6 +1534,8 @@ def run_audit(args: argparse.Namespace) -> int:
             incompatible.append("--check-linked-elfs")
         if args.linked_elf:
             incompatible.append("--linked-elf")
+        if args.arm64_obj:
+            incompatible.append("--arm64-obj")
         if incompatible:
             print(
                 f"ERROR: --self-test cannot be combined with artifact-audit options: {', '.join(incompatible)}",
@@ -1477,6 +1741,12 @@ def run_audit(args: argparse.Namespace) -> int:
                 f"--check-linked-elfs requested but 0 linked ELF binaries were found under {build_dir}"
             )
 
+    arm64_insns = 0
+    for arm_obj in args.arm64_obj:
+        ai, _ = audit_arm64_object(arm_obj, errors, args.verbose)
+        arm64_insns += ai
+        total_insns += ai
+
     if errors:
         print(f"FAIL: Lynx ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
         for err in errors:
@@ -1486,6 +1756,11 @@ def run_audit(args: argparse.Namespace) -> int:
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if args.hooks_off else "hooks_off=skipped"
     abi_msg = f"liblynx.so={shared_export_count}/{len(header_exports)} exports (@@LYNX_1.0)" if so_path is not None else "liblynx.so=not_built"
     linked_msg = f"linked_elfs={linked_elfs_checked}" if args.check_linked_elfs else "linked_elfs=skipped"
+    arm64_msg = (
+        f", arm64_neon={len(args.arm64_obj)} objs ({arm64_insns:,} ARMv8.0-A insns)"
+        if args.arm64_obj
+        else ""
+    )
     targets_msg = ",".join(sorted(objs_by_target.keys()))
     print(
         f"PASS: Lynx x86-64 ELF ISA audit clean ({build_dir}, targets=[{targets_msg}], liblynx.a=verified) — "
@@ -1494,7 +1769,8 @@ def run_audit(args: argparse.Namespace) -> int:
         f"scalar_TUs={len(expected_scalar)}/{len(expected_scalar)} "
         f"({scalar_obj_count} objs, strict 0 XMM/MMX/SIMD), "
         f"simd_leaves={len(expected_x86_simd)}/{len(expected_x86_simd)} "
-        f"({simd_obj_count} objs, 0 AVX-512CD/ER/PF/FP16/vpermb/vaes/popcnt), "
+        f"({simd_obj_count} objs, 0 AVX-512CD/ER/PF/FP16/vpermb/vaes/popcnt, 0 hot-loop %zmm spills)"
+        f"{arm64_msg}, "
         f"0 .text COMDAT & 0 weak FUNC across all TUs, 0 .init_array, "
         f"{hooks_msg}, {abi_msg}, {linked_msg}, {total_insns:,} insns scanned."
     )
@@ -1527,6 +1803,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=Path,
         default=[],
         help="Additional linked ELF binary to audit alongside default targets (implies --check-linked-elfs; repeatable).",
+    )
+    parser.add_argument(
+        "--arm64-obj",
+        action="append",
+        type=Path,
+        default=[],
+        help="Cross-compiled ARM64 NEON .o file to audit for strict ARMv8.0-A purity (repeatable).",
     )
     parser.add_argument(
         "--self-test",

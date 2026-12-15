@@ -223,10 +223,34 @@ LynxResult lrc_plan_attach_frob16_orbit_table(
     LrcPlan*                plan,
     const Frob16OrbitTable* table) noexcept;
 
+/* Compact 32 B LRC geometry descriptor for zero-stack-bloat workspace queries. */
+struct LrcGeometry {
+    LrcArenaVariant variant;
+    uint32_t        k;
+    uint32_t        l;
+    uint32_t        r;
+    uint32_t        n;
+    uint32_t        alpha;
+    uint32_t        symbol_bytes;
+    uint32_t        base_field_bits;
+};
+static_assert(sizeof(LrcGeometry) == 32u, "LrcGeometry must be exactly 32 bytes");
+
 /*
  * Conservative caller workspace upper bound required for `op` at `shard_bytes`
  * (includes 64B alignment headroom; returns 0 on invalid plan, invalid size, or overflow).
  */
+std::size_t lrc_workspace_bytes_geom(
+    const LrcGeometry& geom,
+    LrcOp              op,
+    std::size_t        shard_bytes) noexcept;
+
+std::size_t lrc_workspace_bytes_mt_geom(
+    const LrcGeometry& geom,
+    LrcOp              op,
+    std::size_t        shard_bytes,
+    uint32_t           workers) noexcept;
+
 std::size_t lrc_workspace_bytes(
     const LrcPlan* plan,
     LrcOp          op,

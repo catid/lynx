@@ -3170,7 +3170,7 @@ bool classify_l4_double_loss(
     uint32_t*       out_b) noexcept {
     const uint32_t h = plan->r;
     if (erased_nodes == nullptr || erased_count < 4u || (erased_count & 1u) != 0u ||
-        erased_count > 2u * h) {
+        erased_count >= 2u * h) {
         return false;
     }
     bool seen[80] = {};
@@ -3208,7 +3208,7 @@ bool classify_l4_double_loss(
         out_unk[b] = s1;
         ++b;
     }
-    if (b < 2u || b > h) {
+    if (b < 2u || b >= h) {
         return false;
     }
     *out_b = b;
@@ -3348,19 +3348,29 @@ LynxResult plan_repair_transpose(
             }
             out_rp->is_fast_schedule = (l4_b < h) ? 1u : 0u;
         } else {
-            /* General multi-loss: read all surviving nodes (excluding unused local parities of intact groups) */
-        for (uint32_t nd = 0u; nd < plan->n; ++nd) {
-            if (is_erased[nd]) {
-                continue;
+            /* General multi-loss: read surviving nodes (excluding unused intact-group local parities,
+             * and BG-LX-08: excluding surviving standalone globals when u_data == 0, i.e. all groups have <= 1 loss). */
+            bool max_one_per_grp = (plan->is_all_symbol == 0u);
+            for (uint32_t g = 0u; g < h; ++g) {
+                if (grp_loss[g] > 1u) {
+                    max_one_per_grp = false;
+                    break;
+                }
             }
-            /* Intact group's local XOR parity is not needed for global equations */
-            if (nd >= plan->k && nd < plan->k + plan->l && grp_loss[nd - plan->k] == 0u) {
-                continue;
+            for (uint32_t nd = 0u; nd < plan->n; ++nd) {
+                if (is_erased[nd]) {
+                    continue;
+                }
+                if (nd >= plan->k && nd < plan->k + plan->l && grp_loss[nd - plan->k] == 0u) {
+                    continue;
+                }
+                if (max_one_per_grp && nd >= plan->k + plan->l) {
+                    continue;
+                }
+                for (uint32_t p = 0u; p < h; ++p) {
+                    out_rp->helper_mask[nd * h + p] = 1u;
+                }
             }
-            for (uint32_t p = 0u; p < h; ++p) {
-                out_rp->helper_mask[nd * h + p] = 1u;
-            }
-        }
             out_rp->is_fast_schedule = 0u;
         }
     }
@@ -5141,10 +5151,8 @@ LYNX_NOINLINE LynxResult repair_transpose_l4_double_loss(
         ? (2u * 64u * 64u * sizeof(Gf256Elem) + 4096u * sizeof(uint32_t))
         : 0u;
     const std::size_t n_slots = static_cast<std::size_t>(2u * b * h + 2u * h + 4u);
-    std::size_t strip_b = (plan->base_field_bits == 32u) ? 4096u : ((n_slots * 4096u <= ws_bytes) ? 4096u : 2048u);
-    if (pkt_b < strip_b) {
-        strip_b = pkt_b;
-    }
+    /* BG-LX-01: Never split 4096 B split-planar GF(2^64)/GF(2^256) sectors into 2048 B sub-strips! */
+    const std::size_t strip_b = (pkt_b < 4096u) ? pkt_b : 4096u;
     const std::size_t s_stride = round_up_64(strip_b);
     if (n_slots * s_stride + mat_bytes > ws_bytes) {
         return LYNX_WORKSPACE_TOO_SMALL;
@@ -5439,7 +5447,7 @@ LYNX_NOINLINE LynxResult repair_transpose_l4_double_loss(
             }
         }
         if (plan->base_field_bits == 16u) {
-            if (sdim <= 4u && len == 4096u) {
+            if (sdim <= 4u && len <= 4096u) {
                 const uint32_t md = 4u * sdim;
                 const std::size_t lb = len / 4u;
                 const uint8_t* sp_in[16];

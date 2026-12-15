@@ -14,11 +14,36 @@
 #include <cstdint>
 
 #if defined(_MSC_VER)
+#include <intrin.h>
 #define LYNX_NOINLINE __declspec(noinline)
+#define LYNX_RESTRICT __restrict
+#define LYNX_COMPILER_BARRIER() _ReadWriteBarrier()
+#define LYNX_FORCE_REG2(a, b) do { _ReadWriteBarrier(); (void)(a); (void)(b); } while (0)
+#define LYNX_FORCE_VEC_REG(v) do { _ReadWriteBarrier(); (void)(v); } while (0)
+#define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) (void)_InterlockedExchange(reinterpret_cast<volatile long*>(ptr), static_cast<long>(val))
+#define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) static_cast<uint32_t>(_InterlockedCompareExchange(reinterpret_cast<volatile long*>(ptr), 0L, 0L))
 #elif defined(__GNUC__) || defined(__clang__)
 #define LYNX_NOINLINE __attribute__((noinline))
+#define LYNX_RESTRICT __restrict__
+#define LYNX_COMPILER_BARRIER() __asm__ volatile("" ::: "memory")
+#define LYNX_FORCE_REG2(a, b) __asm__ volatile("" : "+r"(a), "+r"(b))
+#if defined(__x86_64__) || defined(__i386__)
+#define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+v"(v))
+#elif defined(__aarch64__)
+#define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+w"(v))
+#else
+#define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+g"(v))
+#endif
+#define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) __atomic_store_n((ptr), static_cast<uint32_t>(val), __ATOMIC_RELAXED)
+#define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) __atomic_load_n((ptr), __ATOMIC_RELAXED)
 #else
 #define LYNX_NOINLINE
+#define LYNX_RESTRICT
+#define LYNX_COMPILER_BARRIER() do {} while (0)
+#define LYNX_FORCE_REG2(a, b) do { (void)(a); (void)(b); } while (0)
+#define LYNX_FORCE_VEC_REG(v) do { (void)(v); } while (0)
+#define LYNX_ATOMIC_STORE_U32_RELAXED(ptr, val) do { *(ptr) = static_cast<uint32_t>(val); } while (0)
+#define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) (*(ptr))
 #endif
 
 /* Strict compile-time guard preventing SIMD flag leakage into baseline TUs. */

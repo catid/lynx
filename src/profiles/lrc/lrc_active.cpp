@@ -1457,8 +1457,8 @@ LynxResult repair_p309_subpackets(
                 }
                 rhs_init = true;
             }
-            uint8_t* zr_ptr[4][4];
-            uint8_t* zx_ptr[4][4];
+            uint8_t* zr_ptr[4][4]{};
+            uint8_t* zx_ptr[4][4]{};
             for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
                 const uint32_t j = surv_g[r_g];
                 for (uint32_t y = 0u; y < 4u; ++y) {

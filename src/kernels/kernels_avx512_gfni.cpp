@@ -3629,9 +3629,9 @@ constexpr T16AffTwiddles kT16DataTw[4] = {
 
 template <bool kFull, bool kFirstGroup>
 LYNX_NOINLINE void avx512_gfni_t16_inv_group_strip(
-    const uint8_t* const* __restrict__ dm,
-    uint8_t               (* __restrict__ acc)[320],
-    uint8_t               (* __restrict__ dx_acc)[320],
+    const uint8_t* const* LYNX_RESTRICT dm,
+    uint8_t               (* LYNX_RESTRICT acc)[320],
+    uint8_t               (* LYNX_RESTRICT dx_acc)[320],
     const T16AffTwiddles&              tw_in,
     std::size_t                        base_off,
     std::size_t                        strip_len,
@@ -3650,7 +3650,7 @@ LYNX_NOINLINE void avx512_gfni_t16_inv_group_strip(
 #pragma GCC unroll 1
 #endif
     for (std::size_t s = 0u; s < strip_len; s += 64u) {
-        asm volatile("" ::: "memory");
+        LYNX_COMPILER_BARRIER();
         const std::size_t off = base_off + s;
         const __mmask64 mask = tail_m;
         (void)mask;
@@ -3765,10 +3765,10 @@ LYNX_NOINLINE void avx512_gfni_t16_inv_group_strip(
 
 template <bool kFull>
 LYNX_NOINLINE void avx512_gfni_t16_fwd_strip(
-    const uint8_t         (* __restrict__ acc)[320],
-    const uint8_t         (* __restrict__ dx_acc)[320],
-    uint8_t* const*       __restrict__ y_out,
-    uint8_t* const*       __restrict__ dxor_out,
+    const uint8_t         (* LYNX_RESTRICT acc)[320],
+    const uint8_t         (* LYNX_RESTRICT dx_acc)[320],
+    uint8_t* const*       LYNX_RESTRICT y_out,
+    uint8_t* const*       LYNX_RESTRICT dxor_out,
     bool                               xor_diag_into_y,
     std::size_t                        base_off,
     std::size_t                        strip_len,
@@ -3788,7 +3788,7 @@ LYNX_NOINLINE void avx512_gfni_t16_fwd_strip(
 #pragma GCC unroll 1
 #endif
     for (std::size_t s = 0u; s < strip_len; s += 64u) {
-        asm volatile("" ::: "memory");
+        LYNX_COMPILER_BARRIER();
         const std::size_t off = base_off + s;
         const __mmask64 mask = tail_m;
         (void)mask;
@@ -3875,8 +3875,8 @@ LYNX_NOINLINE void avx512_gfni_t16_fwd_strip(
 
 template <bool kFull, bool kInverse>
 inline void avx512_gfni_dft15_pfa_step(
-    const uint8_t* const* __restrict__ in_p,
-    uint8_t* const*       __restrict__ out_p,
+    const uint8_t* const* LYNX_RESTRICT in_p,
+    uint8_t* const*       LYNX_RESTRICT out_p,
     std::size_t                        off,
     __mmask64                          mask) noexcept {
     const __m512i vw1  = avx512_gfni_bcast512(0xbdu);

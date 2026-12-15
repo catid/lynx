@@ -68,6 +68,8 @@ struct alignas(64) LrcLynxPlan {
     LynxPlan    base;
     uint32_t    variant;
     uint32_t    base_field_bits;
+    uint32_t    same_offset;
+    uint32_t    is_all_symbol;
     uint32_t    pkt_phys_order[8];
     uint32_t    pkt_to_phys[8];
     uint16_t    group_sizes[LYNX_MAX_NODES];
@@ -77,6 +79,13 @@ struct alignas(64) LrcLynxPlan {
     std::size_t ws_repair;
     std::size_t ws_decode;
     std::size_t ws_locate;
+    union {
+        uint8_t  c8[4][256];
+        uint16_t c16[4][256];
+    };
+    uint16_t    sr_W[4][4];
+    uint16_t    sr_a_class[16];
+    uint16_t    sr_raw_b[16][16];
 };
 
 static_assert(sizeof(ClayLynxPlan) <= 4096u, "ClayLynxPlan must fit within 4096 B plan_bytes");
@@ -700,6 +709,8 @@ LYNX_NOINLINE LynxResult init_lrc_plan_cold(
 
     out_plan->variant         = hdr.profile;
     out_plan->base_field_bits = tmp_lrc.base_field_bits;
+    out_plan->same_offset     = tmp_lrc.same_offset;
+    out_plan->is_all_symbol   = tmp_lrc.is_all_symbol;
     for (uint32_t i = 0u; i < 8u; ++i) {
         out_plan->pkt_phys_order[i] = tmp_lrc.pkt_phys_order[i];
         out_plan->pkt_to_phys[i]    = tmp_lrc.pkt_to_phys[i];
@@ -710,6 +721,15 @@ LYNX_NOINLINE LynxResult init_lrc_plan_cold(
         out_plan->group_sizes[g]  = static_cast<uint16_t>(tmp_lrc.group_sizes[g]);
         out_plan->group_starts[g] = static_cast<uint16_t>(tmp_lrc.group_starts[g]);
     }
+    if (tmp_lrc.base_field_bits == 8u) {
+        std::memset(out_plan->c16, 0, sizeof(out_plan->c16));
+        std::memcpy(out_plan->c8, tmp_lrc.c8, sizeof(out_plan->c8));
+    } else {
+        std::memcpy(out_plan->c16, tmp_lrc.c16, sizeof(out_plan->c16));
+    }
+    std::memcpy(out_plan->sr_W, tmp_lrc.sr_W, sizeof(out_plan->sr_W));
+    std::memcpy(out_plan->sr_a_class, tmp_lrc.sr_a_class, sizeof(out_plan->sr_a_class));
+    std::memcpy(out_plan->sr_raw_b, tmp_lrc.sr_raw_b, sizeof(out_plan->sr_raw_b));
     out_plan->ws_encode = ws_enc;
     out_plan->ws_verify = ws_ver;
     out_plan->ws_repair = ws_rep;
@@ -718,48 +738,67 @@ LYNX_NOINLINE LynxResult init_lrc_plan_cold(
     return LYNX_SUCCESS;
 }
 
-/* Placement-initialize an LrcPlan inside caller-owned workspace (0 stack bloat). */
+/* BG-LX-06: Materialize cached active-v1.0 LrcPlan inside caller workspace in O(1) memcpy (0 stack bloat, 0 algebra). */
 LynxResult alloc_and_init_lrc_plan(
-    const LrcLynxPlan*           lrc_plan,
-    BumpArena&                   arena,
+    const LrcLynxPlan*            lrc_plan,
+    BumpArena&                    arena,
     lynx_internal::lrc::LrcPlan** out_lrc) noexcept {
     void* raw = bump_alloc_zero(arena, sizeof(lynx_internal::lrc::LrcPlan));
     if (raw == nullptr) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
     auto* p = static_cast<lynx_internal::lrc::LrcPlan*>(raw);
-    const LynxResult rc = lynx_internal::lrc::lrc_plan_init(
-        static_cast<lynx_internal::lrc::LrcArenaVariant>(lrc_plan->variant),
-        lrc_plan->base.k,
-        lrc_plan->base.l,
-        lrc_plan->base.r,
-        &lrc_plan->base.info.wire_hash,
-        p);
-    if (rc != LYNX_SUCCESS) {
-        return rc;
+    p->magic           = lynx_internal::lrc::kLrcPlanMagic;
+    p->variant         = static_cast<lynx_internal::lrc::LrcArenaVariant>(lrc_plan->variant);
+    p->k               = lrc_plan->base.k;
+    p->l               = lrc_plan->base.l;
+    p->r               = lrc_plan->base.r;
+    p->n               = lrc_plan->base.n;
+    p->alpha           = lrc_plan->base.alpha;
+    p->symbol_bytes    = lrc_plan->base.symbol_bytes;
+    p->base_field_bits = lrc_plan->base_field_bits;
+    p->distance        = lrc_plan->base.distance;
+    p->caps            = lrc_plan->base.info.caps;
+    p->same_offset     = lrc_plan->same_offset;
+    p->is_all_symbol   = lrc_plan->is_all_symbol;
+    p->wire_hash       = lrc_plan->base.info.wire_hash;
+    p->has_wire_hash   = 1u;
+    for (uint32_t g = 0u; g < p->l && g < lynx_internal::lrc::kLrcMaxGroups; ++g) {
+        p->group_sizes[g]  = lrc_plan->group_sizes[g];
+        p->group_starts[g] = lrc_plan->group_starts[g];
     }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        p->pkt_phys_order[i] = lrc_plan->pkt_phys_order[i];
+        p->pkt_to_phys[i]    = lrc_plan->pkt_to_phys[i];
+    }
+    if (p->base_field_bits == 8u) {
+        std::memcpy(p->c8, lrc_plan->c8, sizeof(p->c8));
+    } else {
+        std::memcpy(p->c16, lrc_plan->c16, sizeof(p->c16));
+    }
+    std::memcpy(p->sr_W, lrc_plan->sr_W, sizeof(p->sr_W));
+    std::memcpy(p->sr_a_class, lrc_plan->sr_a_class, sizeof(p->sr_a_class));
+    std::memcpy(p->sr_raw_b, lrc_plan->sr_raw_b, sizeof(p->sr_raw_b));
     *out_lrc = p;
     return LYNX_SUCCESS;
 }
 
-LYNX_NOINLINE std::size_t query_lrc_mt_workspace(
+std::size_t query_lrc_mt_workspace(
     const LrcLynxPlan*        lrc_plan,
     lynx_internal::lrc::LrcOp op,
     std::size_t               shard_bytes,
     uint32_t                  workers) noexcept {
-    lynx_internal::lrc::LrcPlan tmp_lrc;
-    std::memset(&tmp_lrc, 0, sizeof(tmp_lrc));
-    const LynxResult rc = lynx_internal::lrc::lrc_plan_init(
+    const lynx_internal::lrc::LrcGeometry geom{
         static_cast<lynx_internal::lrc::LrcArenaVariant>(lrc_plan->variant),
         lrc_plan->base.k,
         lrc_plan->base.l,
         lrc_plan->base.r,
-        &lrc_plan->base.info.wire_hash,
-        &tmp_lrc);
-    if (rc != LYNX_SUCCESS) {
-        return 0u;
-    }
-    return lynx_internal::lrc::lrc_workspace_bytes_mt(&tmp_lrc, op, shard_bytes, workers);
+        lrc_plan->base.n,
+        lrc_plan->base.alpha,
+        lrc_plan->base.symbol_bytes,
+        lrc_plan->base_field_bits
+    };
+    return lynx_internal::lrc::lrc_workspace_bytes_mt_geom(geom, op, shard_bytes, workers);
 }
 
 /* ========================================================================== */

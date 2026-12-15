@@ -1501,6 +1501,15 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     std::vector<uint32_t> multi_er;
                     for (uint32_t j = 0U; j < sp.r; ++j) multi_er.push_back(j);
                     if (!run_clay_decode(multi_er, "decode_multi", "multi")) return false;
+                    if (sp.r >= 3U && sp.k >= 10U) {
+                        if (!run_clay_decode({0U, 4U, 8U}, "decode_triple_3grp", "multi")) return false;
+                        if (!run_clay_decode({0U, 2U, 9U}, "decode_triple_singular_prefix", "multi")) return false;
+                    }
+                    if (sp.r >= 4U && sp.k >= 10U) {
+                        const uint32_t g3_node = (sp.k >= 13U) ? 12U : sp.k;
+                        if (!run_clay_decode({0U, 4U, 8U, g3_node}, "decode_quad_4grp", "multi")) return false;
+                        if (!run_clay_decode({0U, 1U, 4U, 5U}, "decode_quad_2grp", "multi")) return false;
+                    }
 
                     // Axis 7 + Axis 2 heal_auth_ec: zero-memcpy rotating cold-ring A3 VTC heal + FULL n-shard forged-digest proof!
                     {
@@ -3319,6 +3328,13 @@ int main(int argc, char** argv) {
     ArenaOutputs out;
     out.llc_bytes = discover_llc_bytes();
     out.alloc_ctrl = run_alloc_positive_control();
+#if defined(LYNX_BENCH_WRAP_ALLOC) && (LYNX_BENCH_WRAP_ALLOC == 1) && defined(__linux__)
+    if (!out.alloc_ctrl.hooks_compiled) {
+        std::fprintf(stderr,
+                     "[bench_adapter_lynx] LYNX_BENCH_WRAP_ALLOC=1 required 23-symbol hooks_compiled=true, got false\n");
+        return 2;
+    }
+#endif
     if (out.alloc_ctrl.hooks_compiled &&
         (out.alloc_ctrl.total_count != 3ULL ||
          out.alloc_ctrl.malloc_count != 1ULL ||

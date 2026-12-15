@@ -754,7 +754,7 @@ if(LYNX_BUILD_TESTS)
         target_link_options(test_wave3_infra PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
-        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=1)
+        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
         target_link_options(test_wave3_infra PRIVATE
             -Wl,--wrap=malloc
             -Wl,--wrap=calloc
@@ -780,8 +780,10 @@ if(LYNX_BUILD_TESTS)
             -Wl,--wrap=brk
             -Wl,--wrap=sbrk
         )
+    elseif(LYNX_ENABLE_SANITIZERS OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=1)
     else()
-        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=0)
+        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=0)
     endif()
     add_test(NAME test_wave3_infra COMMAND test_wave3_infra)
 endif()

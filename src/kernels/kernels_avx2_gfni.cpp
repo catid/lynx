@@ -2534,9 +2534,9 @@ constexpr T16AffTwiddles kT16DataTw[4] = {
 
 template <bool kFull, bool kFirstGroup>
 LYNX_NOINLINE void avx2_gfni_t16_inv_group_strip(
-    const uint8_t* const* __restrict__ dm,
-    uint8_t               (* __restrict__ acc)[320],
-    uint8_t               (* __restrict__ dx_acc)[320],
+    const uint8_t* const* LYNX_RESTRICT dm,
+    uint8_t               (* LYNX_RESTRICT acc)[320],
+    uint8_t               (* LYNX_RESTRICT dx_acc)[320],
     const T16AffTwiddles&              tw,
     std::size_t                        base_off,
     std::size_t                        strip_len,
@@ -2661,10 +2661,10 @@ LYNX_NOINLINE void avx2_gfni_t16_inv_group_strip(
 
 template <bool kFull>
 LYNX_NOINLINE void avx2_gfni_t16_fwd_strip(
-    const uint8_t         (* __restrict__ acc)[320],
-    const uint8_t         (* __restrict__ dx_acc)[320],
-    uint8_t* const*       __restrict__ y_out,
-    uint8_t* const*       __restrict__ dxor_out,
+    const uint8_t         (* LYNX_RESTRICT acc)[320],
+    const uint8_t         (* LYNX_RESTRICT dx_acc)[320],
+    uint8_t* const*       LYNX_RESTRICT y_out,
+    uint8_t* const*       LYNX_RESTRICT dxor_out,
     bool                               xor_diag_into_y,
     std::size_t                        base_off,
     std::size_t                        strip_len,
@@ -2765,8 +2765,8 @@ LYNX_NOINLINE void avx2_gfni_t16_fwd_strip(
 
 template <bool kFull, bool kInverse>
 inline void avx2_gfni_dft15_pfa_step(
-    const uint8_t* const* __restrict__ in_p,
-    uint8_t* const*       __restrict__ out_p,
+    const uint8_t* const* LYNX_RESTRICT in_p,
+    uint8_t* const*       LYNX_RESTRICT out_p,
     std::size_t                        off,
     std::size_t                          mask) noexcept {
     const __m256i vw1  = avx2_gfni_bcast256(0xbdu);

@@ -1556,24 +1556,31 @@ void record_rejected_canonical_support(
 
 uint32_t effective_max_search_error_weight(const ScalarSearchCtx* ctx) noexcept {
     const LrcPlan* plan = ctx->plan;
-    if (ctx->max_errors_cap > 0u) {
-        return ctx->max_errors_cap;
-    }
+    uint32_t mode_max = 0u;
     if (ctx->mode == LYNX_EC_BOUNDED_DISTANCE) {
-        return (ctx->erased_count <= plan->distance - 1u)
+        mode_max = (ctx->erased_count <= plan->distance - 1u)
             ? ((plan->distance - 1u - ctx->erased_count) / 2u)
             : 0u;
+    } else {
+        /* LYNX_EC_AUTH_PMDS: Delta <= r - 1 allows <= l + r - 1 - erased_count (or r globals when s == 0). */
+        const uint32_t pmds_max_w = (plan->l + plan->r > 1u + ctx->erased_count)
+            ? (plan->l + plan->r - 1u - ctx->erased_count)
+            : 0u;
+        const uint32_t glob_max = (ctx->erased_count == 0u) ? plan->r : 0u;
+        mode_max = (glob_max > pmds_max_w) ? glob_max : pmds_max_w;
     }
-    /* LYNX_EC_AUTH_PMDS without explicit max_errors cap: Delta <= r - 1 allows <= l + r - 1 (or r globals). */
-    const uint32_t pmds_max_w = plan->l + plan->r - 1u;
-    return (plan->r > pmds_max_w) ? plan->r : pmds_max_w;
+    return (ctx->max_errors_cap > 0u && ctx->max_errors_cap < mode_max)
+        ? ctx->max_errors_cap
+        : mode_max;
 }
 
 bool try_accept_scalar_candidate(
     ScalarSearchCtx* ctx,
     const uint32_t*  cand,
     uint32_t         m,
-    uint32_t         cand_e) noexcept {
+    uint32_t         cand_e,
+    uint32_t*        out_nz_nodes = nullptr,
+    uint32_t*        out_actual_w = nullptr) noexcept {
     if (ctx->terminal_digest_reject) {
         return false;
     }
@@ -1640,13 +1647,24 @@ bool try_accept_scalar_candidate(
              * (e.g. LRC308 d = 6, erased = 0, radius = 3 => actual_w <= 2), NO alternative exists!
              */
             const uint32_t max_search_e = effective_max_search_error_weight(ctx);
-            if (actual_w + max_search_e + ctx->erased_count < plan->distance) {
+            if (static_cast<uint64_t>(actual_w) +
+                    static_cast<uint64_t>(max_search_e) +
+                    static_cast<uint64_t>(ctx->erased_count) <
+                static_cast<uint64_t>(plan->distance)) {
                 ctx->terminal_digest_reject = true;
             } else {
                 record_rejected_canonical_support(ctx, nz_nodes, actual_w);
             }
             return false;
         }
+    }
+    if (out_nz_nodes != nullptr) {
+        for (uint32_t k = 0u; k < actual_w; ++k) {
+            out_nz_nodes[k] = nz_nodes[k];
+        }
+    }
+    if (out_actual_w != nullptr) {
+        *out_actual_w = actual_w;
     }
     return true;
 }
@@ -1729,7 +1747,7 @@ bool search_mixed_e3_pmds(
             uint16_t c2_red[kMaxScalarSynRows];
             uint16_t tmp_v[kMaxScalarSynRows];
 
-            for (uint32_t a = 0u; a < pool_cnt; ++a) {
+            for (uint32_t a = 0u; a < pool_cnt && !ctx->terminal_digest_reject; ++a) {
                 const uint32_t u0 = pool[a];
                 const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
                 if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
@@ -1821,13 +1839,7 @@ bool search_mixed_e3_pmds(
                         cand[er_cnt]      = u0;
                         cand[er_cnt + 1u] = u1;
                         cand[er_cnt + 2u] = u2;
-                        if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                            out_err_nodes[0] = u0;
-                            out_err_nodes[1] = u1;
-                            out_err_nodes[2] = u2;
-                            *out_err_cnt     = 3u;
-                            return true;
-                        }
+                        if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                     }
                 }
             }
@@ -1841,7 +1853,7 @@ bool search_mixed_e3_pmds(
     uint16_t ch0[kMaxScalarSynRows];
     uint16_t ch1[kMaxScalarSynRows];
 
-    for (uint32_t pk = 1u; pk <= num_probes; ++pk) {
+    for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
         build_vandermonde_probe(syn_basis, proj_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
         apply_erasure_projector(proj, syn_probe, proj_s);
 
@@ -1860,7 +1872,7 @@ bool search_mixed_e3_pmds(
             const uint32_t n0 = plan->group_sizes[g0] + 1u;
             const uint32_t n1 = plan->group_sizes[g1] + 1u;
             const uint32_t n2 = plan->group_sizes[g2] + 1u;
-            for (uint32_t s0 = 0u; s0 < n0; ++s0) {
+            for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                 const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
                 const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
                 if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
@@ -1887,13 +1899,7 @@ bool search_mixed_e3_pmds(
                             cand[er_cnt]      = u0;
                             cand[er_cnt + 1u] = u1;
                             cand[er_cnt + 2u] = u2;
-                            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                out_err_nodes[0] = u0;
-                                out_err_nodes[1] = u1;
-                                out_err_nodes[2] = u2;
-                                *out_err_cnt     = 3u;
-                                return true;
-                            }
+                            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                         }
                     }
                 }
@@ -1905,7 +1911,7 @@ bool search_mixed_e3_pmds(
             const uint32_t n1 = plan->group_sizes[g1] + 1u;
 
             /* M2a: 1 in g0 + 1 in g1 + 1 in erased/global pool */
-            for (uint32_t s0 = 0u; s0 < n0; ++s0) {
+            for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                 const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
                 const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
                 if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
@@ -1925,20 +1931,14 @@ bool search_mixed_e3_pmds(
                             cand[er_cnt]      = u0;
                             cand[er_cnt + 1u] = u1;
                             cand[er_cnt + 2u] = u2;
-                            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                out_err_nodes[0] = u0;
-                                out_err_nodes[1] = u1;
-                                out_err_nodes[2] = u2;
-                                *out_err_cnt     = 3u;
-                                return true;
-                            }
+                            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                         }
                     }
                 }
             }
 
             /* M2b: 1 in sg + 2 in ot (nonzero-agg pair in an intact group) */
-            for (uint32_t side = 0u; side < 2u; ++side) {
+            for (uint32_t side = 0u; side < 2u && !ctx->terminal_digest_reject; ++side) {
                 const uint32_t sg   = (side == 0u) ? g0 : g1;
                 const uint32_t ot   = (side == 0u) ? g1 : g0;
                 const uint16_t a_sg = syn_probe[sg];
@@ -1966,13 +1966,7 @@ bool search_mixed_e3_pmds(
                                 cand[er_cnt]      = us;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
-                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                    out_err_nodes[0] = us;
-                                    out_err_nodes[1] = u1;
-                                    out_err_nodes[2] = u2;
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                     }
@@ -1984,7 +1978,7 @@ bool search_mixed_e3_pmds(
             const uint32_t n0 = plan->group_sizes[g0] + 1u;
 
             /* M1a: 1 in g0 + (2 in pool OR 2 zero-agg in another intact group g1 != g0) */
-            for (uint32_t s0 = 0u; s0 < n0; ++s0) {
+            for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                 const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
                 const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
                 if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
@@ -1992,7 +1986,7 @@ bool search_mixed_e3_pmds(
                     rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(c0[r], a0, bits));
                 }
                 if (er_delta + 2u <= r_lim) {
-                    for (uint32_t a = 0u; a < pool_cnt; ++a) {
+                    for (uint32_t a = 0u; a < pool_cnt && !ctx->terminal_digest_reject; ++a) {
                         const uint32_t u1 = pool[a];
                         const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
                         if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
@@ -2004,13 +1998,7 @@ bool search_mixed_e3_pmds(
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
-                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                    out_err_nodes[0] = u0;
-                                    out_err_nodes[1] = u1;
-                                    out_err_nodes[2] = u2;
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                     }
@@ -2036,13 +2024,7 @@ bool search_mixed_e3_pmds(
                                     cand[er_cnt]      = u0;
                                     cand[er_cnt + 1u] = u1;
                                     cand[er_cnt + 2u] = u2;
-                                    if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                        out_err_nodes[0] = u0;
-                                        out_err_nodes[1] = u1;
-                                        out_err_nodes[2] = u2;
-                                        *out_err_cnt     = 3u;
-                                        return true;
-                                    }
+                                    if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                 }
                             }
                         }
@@ -2052,7 +2034,7 @@ bool search_mixed_e3_pmds(
 
             /* M1b (2 in g0 + 1 in pool) & M1c (3 in g0 nonzero-agg): require er_delta + 2 <= r - 1 */
             if (er_delta + 2u <= r_lim) {
-                for (uint32_t i0 = 0u; i0 < n0; ++i0) {
+                for (uint32_t i0 = 0u; i0 < n0 && !ctx->terminal_digest_reject; ++i0) {
                     const uint32_t u0 = group_slot_to_ext(plan, g0, i0);
                     const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
                     if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
@@ -2072,13 +2054,7 @@ bool search_mixed_e3_pmds(
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
-                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                    out_err_nodes[0] = u0;
-                                    out_err_nodes[1] = u1;
-                                    out_err_nodes[2] = u2;
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                         for (uint32_t i2 = i1 + 1u; i2 < n0; ++i2) {
@@ -2094,13 +2070,7 @@ bool search_mixed_e3_pmds(
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
-                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                    out_err_nodes[0] = u0;
-                                    out_err_nodes[1] = u1;
-                                    out_err_nodes[2] = u2;
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                     }
@@ -2113,7 +2083,7 @@ bool search_mixed_e3_pmds(
                     continue;
                 }
                 const uint32_t ng = plan->group_sizes[g] + 1u;
-                for (uint32_t i0 = 0u; i0 < ng; ++i0) {
+                for (uint32_t i0 = 0u; i0 < ng && !ctx->terminal_digest_reject; ++i0) {
                     const uint32_t u0 = group_slot_to_ext(plan, g, i0);
                     const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
                     if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
@@ -2132,13 +2102,7 @@ bool search_mixed_e3_pmds(
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
-                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                    out_err_nodes[0] = u0;
-                                    out_err_nodes[1] = u1;
-                                    out_err_nodes[2] = u2;
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                         for (uint32_t i2 = i1 + 1u; i2 < ng; ++i2) {
@@ -2153,13 +2117,7 @@ bool search_mixed_e3_pmds(
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
-                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u)) {
-                                    out_err_nodes[0] = u0;
-                                    out_err_nodes[1] = u1;
-                                    out_err_nodes[2] = u2;
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                     }
@@ -2269,11 +2227,7 @@ bool find_scalar_error_support(
                 }
             }
             cand[er_cnt] = u;
-            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 1u, 1u)) {
-                out_err_nodes[0] = u;
-                *out_err_cnt     = 1u;
-                return true;
-            }
+            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 1u, 1u, out_err_nodes, out_err_cnt)) { return true; }
             if (ctx->terminal_digest_reject) {
                 return false;
             }
@@ -2334,12 +2288,7 @@ bool find_scalar_error_support(
                 }
                 cand[er_cnt]      = u;
                 cand[er_cnt + 1u] = v;
-                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 2u, 2u)) {
-                    out_err_nodes[0] = u;
-                    out_err_nodes[1] = v;
-                    *out_err_cnt     = 2u;
-                    return true;
-                }
+                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 2u, 2u, out_err_nodes, out_err_cnt)) { return true; }
                 if (ctx->terminal_digest_reject) {
                     return false;
                 }
@@ -2418,13 +2367,7 @@ bool find_scalar_error_support(
             for (uint32_t i = 0u; i < mk_cnt; ++i) {
                 cand[er_cnt + i] = mk_errs[i];
             }
-            if (try_accept_scalar_candidate(ctx, cand, er_cnt + mk_cnt, mk_cnt)) {
-                for (uint32_t i = 0u; i < mk_cnt; ++i) {
-                    out_err_nodes[i] = mk_errs[i];
-                }
-                *out_err_cnt = mk_cnt;
-                return true;
-            }
+            if (try_accept_scalar_candidate(ctx, cand, er_cnt + mk_cnt, mk_cnt, out_err_nodes, out_err_cnt)) { return true; }
             if (ctx->terminal_digest_reject) {
                 return false;
             }
@@ -2438,18 +2381,12 @@ bool find_scalar_error_support(
     /* 3a. Zero-Search Inverse-Frobenius Singleton Locator on 300 32+4+4 (s == 0, e = 1..4) */
     if (er_cnt == 0u && plan->variant == LRC_VAR_P300_SUMRANK &&
         plan->k == 32u && plan->l == 4u && plan->r == 4u) {
-        for (uint32_t pk = 1u; pk <= num_probes; ++pk) {
+        for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
             build_vandermonde_probe(syn_basis, basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
             uint32_t inv_nodes[4];
             uint32_t inv_cnt = 0u;
             if (locate_inv_frobenius_300(plan, syn_probe, inv_nodes, &inv_cnt)) {
-                if (try_accept_scalar_candidate(ctx, inv_nodes, inv_cnt, inv_cnt)) {
-                    for (uint32_t i = 0u; i < inv_cnt; ++i) {
-                        out_err_nodes[i] = inv_nodes[i];
-                    }
-                    *out_err_cnt = inv_cnt;
-                    return true;
-                }
+                if (try_accept_scalar_candidate(ctx, inv_nodes, inv_cnt, inv_cnt, out_err_nodes, out_err_cnt)) { return true; }
             }
         }
     }
@@ -2476,7 +2413,7 @@ bool find_scalar_error_support(
                     const uint32_t n0 = plan->group_sizes[g0] + 1u;
                     const uint32_t n1 = plan->group_sizes[g1] + 1u;
                     const uint32_t n2 = plan->group_sizes[g2] + 1u;
-                    for (uint32_t s0 = 0u; s0 < n0; ++s0) {
+                    for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                         const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
                         uint16_t rem0[4];
                         for (uint32_t j = 0u; j < plan->r; ++j) {
@@ -2501,13 +2438,7 @@ bool find_scalar_error_support(
                                 }
                                 if (ok) {
                                     uint32_t cand[3] = {u0, u1, u2};
-                                    if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                        out_err_nodes[0] = u0;
-                                        out_err_nodes[1] = u1;
-                                        out_err_nodes[2] = u2;
-                                        *out_err_cnt     = 3u;
-                                        return true;
-                                    }
+                                    if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                 }
                             }
                         }
@@ -2521,7 +2452,7 @@ bool find_scalar_error_support(
                     const uint32_t n0 = plan->group_sizes[g0] + 1u;
                     const uint32_t n1 = plan->group_sizes[g1] + 1u;
                     /* Subcase B1: 1 in g0 + 1 in g1 + 1 global P_j */
-                    for (uint32_t s0 = 0u; s0 < n0; ++s0) {
+                    for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                         const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
                         for (uint32_t s1 = 0u; s1 < n1; ++s1) {
                             const uint32_t u1 = group_slot_to_ext(plan, g1, s1);
@@ -2539,18 +2470,12 @@ bool find_scalar_error_support(
                             }
                             if (nz_cnt == 1u) {
                                 uint32_t cand[3] = {u0, u1, plan->k + plan->l + nz_j};
-                                if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                    out_err_nodes[0] = cand[0];
-                                    out_err_nodes[1] = cand[1];
-                                    out_err_nodes[2] = cand[2];
-                                    *out_err_cnt     = 3u;
-                                    return true;
-                                }
+                                if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                             }
                         }
                     }
                     /* Subcase B2: 1 in sg + 2 in ot */
-                    for (uint32_t side = 0u; side < 2u; ++side) {
+                    for (uint32_t side = 0u; side < 2u && !ctx->terminal_digest_reject; ++side) {
                         const uint32_t sg = (side == 0u) ? g0 : g1;
                         const uint32_t ot = (side == 0u) ? g1 : g0;
                         const uint16_t a_sg = syn_probe[sg];
@@ -2587,13 +2512,7 @@ bool find_scalar_error_support(
                                     }
                                     if (ok && got_ei && ei != 0u && ei != a_ot) {
                                         uint32_t cand[3] = {us, ui, uk};
-                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                            out_err_nodes[0] = cand[0];
-                                            out_err_nodes[1] = cand[1];
-                                            out_err_nodes[2] = cand[2];
-                                            *out_err_cnt     = 3u;
-                                            return true;
-                                        }
+                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                     }
                                 }
                             }
@@ -2606,7 +2525,7 @@ bool find_scalar_error_support(
                     const uint32_t g0 = active_g[0];
                     const uint16_t a0 = syn_probe[g0];
                     const uint32_t n0 = plan->group_sizes[g0] + 1u;
-                    for (uint32_t s0 = 0u; s0 < n0; ++s0) {
+                    for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                         const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
                         uint16_t rem[4];
                         uint32_t nz_cnt = 0u;
@@ -2621,13 +2540,7 @@ bool find_scalar_error_support(
                         /* Subcase C1: 1 in g0 + 2 global parities (Delta = 2 => r >= 3) */
                         if (plan->r >= 3u && nz_cnt == 2u) {
                             uint32_t cand[3] = {u0, plan->k + plan->l + nz_j[0], plan->k + plan->l + nz_j[1]};
-                            if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                out_err_nodes[0] = cand[0];
-                                out_err_nodes[1] = cand[1];
-                                out_err_nodes[2] = cand[2];
-                                *out_err_cnt     = 3u;
-                                return true;
-                            }
+                            if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                         }
                         /* Subcase C2: 1 in g0 + zero-aggregate chord {ui, uk} in ot != g0 (Delta = 1 => r >= 2) */
                         if (nz_cnt > 0u) {
@@ -2647,13 +2560,7 @@ bool find_scalar_error_support(
                                         }
                                         if (vec_collinear_1(rem, ch, plan->r, bits)) {
                                             uint32_t cand[3] = {u0, ui, uk};
-                                            if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                                out_err_nodes[0] = cand[0];
-                                                out_err_nodes[1] = cand[1];
-                                                out_err_nodes[2] = cand[2];
-                                                *out_err_cnt     = 3u;
-                                                return true;
-                                            }
+                                            if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                         }
                                     }
                                 }
@@ -2662,7 +2569,7 @@ bool find_scalar_error_support(
                     }
                     if (plan->r >= 3u) {
                         /* Subcase C3: 2 in g0 (nonzero-agg e0^e1 = a0) + 1 global P_gj */
-                        for (uint32_t i0 = 0u; i0 < n0; ++i0) {
+                        for (uint32_t i0 = 0u; i0 < n0 && !ctx->terminal_digest_reject; ++i0) {
                             const uint32_t u0 = group_slot_to_ext(plan, g0, i0);
                             for (uint32_t i1 = i0 + 1u; i1 < n0; ++i1) {
                                 const uint32_t u1 = group_slot_to_ext(plan, g0, i1);
@@ -2681,19 +2588,13 @@ bool find_scalar_error_support(
                                     }
                                     if (vec_collinear_1(r_sub, c_sub, sc, bits)) {
                                         uint32_t cand[3] = {u0, u1, plan->k + plan->l + gj};
-                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                            out_err_nodes[0] = cand[0];
-                                            out_err_nodes[1] = cand[1];
-                                            out_err_nodes[2] = cand[2];
-                                            *out_err_cnt     = 3u;
-                                            return true;
-                                        }
+                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                     }
                                 }
                             }
                         }
                         /* Subcase C4: 3 in g0 (nonzero-agg e0^e1^e2 = a0) */
-                        for (uint32_t i0 = 0u; i0 < n0; ++i0) {
+                        for (uint32_t i0 = 0u; i0 < n0 && !ctx->terminal_digest_reject; ++i0) {
                             const uint32_t u0 = group_slot_to_ext(plan, g0, i0);
                             for (uint32_t i1 = i0 + 1u; i1 < n0; ++i1) {
                                 const uint32_t u1 = group_slot_to_ext(plan, g0, i1);
@@ -2708,13 +2609,7 @@ bool find_scalar_error_support(
                                     }
                                     if (vec_in_span_2(rhs, c0, c1, plan->r, bits)) {
                                         uint32_t cand[3] = {u0, u1, u2};
-                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                            out_err_nodes[0] = cand[0];
-                                            out_err_nodes[1] = cand[1];
-                                            out_err_nodes[2] = cand[2];
-                                            *out_err_cnt     = 3u;
-                                            return true;
-                                        }
+                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                     }
                                 }
                             }
@@ -2737,13 +2632,7 @@ bool find_scalar_error_support(
                             plan->k + plan->l + nz_j[1],
                             plan->k + plan->l + nz_j[2]
                         };
-                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                            out_err_nodes[0] = cand[0];
-                            out_err_nodes[1] = cand[1];
-                            out_err_nodes[2] = cand[2];
-                            *out_err_cnt     = 3u;
-                            return true;
-                        }
+                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                     } else if (nz_cnt == 4u && plan->r == 4u) {
                         uint32_t cand[4] = {
                             plan->k + plan->l + nz_j[0],
@@ -2751,19 +2640,12 @@ bool find_scalar_error_support(
                             plan->k + plan->l + nz_j[2],
                             plan->k + plan->l + nz_j[3]
                         };
-                        if (try_accept_scalar_candidate(ctx, cand, 4u, 4u)) {
-                            out_err_nodes[0] = cand[0];
-                            out_err_nodes[1] = cand[1];
-                            out_err_nodes[2] = cand[2];
-                            out_err_nodes[3] = cand[3];
-                            *out_err_cnt     = 4u;
-                            return true;
-                        }
+                        if (try_accept_scalar_candidate(ctx, cand, 4u, 4u, out_err_nodes, out_err_cnt)) { return true; }
                     }
                     /* Zero-agg chord {ui, uk} in group g + 1 global P_gj */
                     for (uint32_t g = 0u; g < plan->l; ++g) {
                         const uint32_t ng = plan->group_sizes[g] + 1u;
-                        for (uint32_t i = 0u; i < ng; ++i) {
+                        for (uint32_t i = 0u; i < ng && !ctx->terminal_digest_reject; ++i) {
                             const uint32_t ui = group_slot_to_ext(plan, g, i);
                             for (uint32_t k = i + 1u; k < ng; ++k) {
                                 const uint32_t uk = group_slot_to_ext(plan, g, k);
@@ -2784,13 +2666,7 @@ bool find_scalar_error_support(
                                     }
                                     if (vec_collinear_1(r_sub, c_sub, sc, bits)) {
                                         uint32_t cand[3] = {ui, uk, plan->k + plan->l + gj};
-                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                            out_err_nodes[0] = cand[0];
-                                            out_err_nodes[1] = cand[1];
-                                            out_err_nodes[2] = cand[2];
-                                            *out_err_cnt     = 3u;
-                                            return true;
-                                        }
+                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                     }
                                 }
                             }
@@ -2799,7 +2675,7 @@ bool find_scalar_error_support(
                     /* Zero-agg same-group triple {u0, u1, u2} (e0 ^ e1 ^ e2 == 0) */
                     for (uint32_t g = 0u; g < plan->l; ++g) {
                         const uint32_t ng = plan->group_sizes[g] + 1u;
-                        for (uint32_t i0 = 0u; i0 < ng; ++i0) {
+                        for (uint32_t i0 = 0u; i0 < ng && !ctx->terminal_digest_reject; ++i0) {
                             const uint32_t u0 = group_slot_to_ext(plan, g, i0);
                             for (uint32_t i1 = i0 + 1u; i1 < ng; ++i1) {
                                 const uint32_t u1 = group_slot_to_ext(plan, g, i1);
@@ -2814,13 +2690,7 @@ bool find_scalar_error_support(
                                     }
                                     if (vec_in_span_2(sg, c0, c1, plan->r, bits)) {
                                         uint32_t cand[3] = {u0, u1, u2};
-                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u)) {
-                                            out_err_nodes[0] = cand[0];
-                                            out_err_nodes[1] = cand[1];
-                                            out_err_nodes[2] = cand[2];
-                                            *out_err_cnt     = 3u;
-                                            return true;
-                                        }
+                                        if (try_accept_scalar_candidate(ctx, cand, 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
                                     }
                                 }
                             }
@@ -3750,11 +3620,7 @@ LynxResult lrc_p308_auth_locate_e3(
                     }
                     continue;
                 }
-                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], clist.len[ci], clist.len[ci])) {
-                    for (uint32_t k = 0u; k < clist.len[ci]; ++k) {
-                        err_nodes[k] = clist.nodes[ci][k];
-                    }
-                    err_cnt = clist.len[ci];
+                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], clist.len[ci], clist.len[ci], err_nodes, &err_cnt)) {
                     located = true;
                     break;
                 }
@@ -3839,7 +3705,7 @@ LynxResult lrc_p308_auth_locate_e3(
                             plan->wire_hash, sids, gens, batch_ro,
                             active_b, 16u, shard_bytes, digests, kref.isa);
                         if (brc != LYNX_SUCCESS) {
-                            break;
+                            return brc;
                         }
                         for (std::size_t bi = 0u; bi < active_b; ++bi) {
                             const uint32_t ci = batch_ci[bi];
@@ -3848,15 +3714,15 @@ LynxResult lrc_p308_auth_locate_e3(
                                 (void)verify_and_solve_support(
                                     plan, cnd, 3u, syn_rows, staged_bufs, shard_bytes, true,
                                     sctx.syn_basis, sctx.basis_dim);
-                                for (uint32_t k = 0u; k < 3u; ++k) {
-                                    err_nodes[k] = cnd[k];
+                                err_cnt = batch_aw[bi];
+                                for (uint32_t k = 0u; k < err_cnt; ++k) {
+                                    err_nodes[k] = batch_nz[bi][k];
                                 }
-                                err_cnt = 3u;
                                 located = true;
                                 break;
                             }
                             sctx.saw_digest_failure = true;
-                            if (batch_aw[bi] + 3u < plan->distance) {
+                            if (static_cast<uint64_t>(batch_aw[bi]) + 3ULL < static_cast<uint64_t>(plan->distance)) {
                                 sctx.terminal_digest_reject = true;
                                 break;
                             }
@@ -3869,11 +3735,7 @@ LynxResult lrc_p308_auth_locate_e3(
 
             for (uint32_t wi = 0u; wi < w3_cnt && !sctx.terminal_digest_reject; ++wi) {
                 const uint32_t ci = w3_indices[wi];
-                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], 3u, 3u)) {
-                    for (uint32_t k = 0u; k < 3u; ++k) {
-                        err_nodes[k] = clist.nodes[ci][k];
-                    }
-                    err_cnt = 3u;
+                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], 3u, 3u, err_nodes, &err_cnt)) {
                     located = true;
                     break;
                 }

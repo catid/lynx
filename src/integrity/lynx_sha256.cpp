@@ -916,19 +916,29 @@ LynxResult compute_stripe_digests_batch(
     }
     if (!stripe_digest_len_fits(k, shard_bytes) ||
         batch_count > SIZE_MAX / k ||
+        batch_count > SIZE_MAX / sizeof(uint64_t) ||
         (batch_count * k) > SIZE_MAX / sizeof(lynx_ro_t) ||
         batch_count > SIZE_MAX / sizeof(lynx_hash_t)) {
         return LYNX_OVERFLOW;
     }
-    for (std::size_t b = 0u; b < batch_count; ++b) {
-        const lynx_ro_t* row = batch_data_shards + b * k;
-        for (std::size_t d = 0u; d < k; ++d) {
-            if (row[d].bytes != 0u && row[d].data == nullptr) {
-                return LYNX_INVALID_ARGUMENT;
-            }
-            if (row[d].bytes != shard_bytes) {
-                return LYNX_INVALID_SIZE;
-            }
+    const std::size_t total_ro = batch_count * k;
+    if (reinterpret_cast<uintptr_t>(stripe_ids) > UINTPTR_MAX - batch_count * sizeof(uint64_t) ||
+        reinterpret_cast<uintptr_t>(generations) > UINTPTR_MAX - batch_count * sizeof(uint64_t) ||
+        reinterpret_cast<uintptr_t>(batch_data_shards) > UINTPTR_MAX - total_ro * sizeof(lynx_ro_t) ||
+        reinterpret_cast<uintptr_t>(out_digests) > UINTPTR_MAX - batch_count * sizeof(lynx_hash_t)) {
+        return LYNX_OVERFLOW;
+    }
+    for (std::size_t idx = 0u; idx < total_ro; ++idx) {
+        const lynx_ro_t& sl = batch_data_shards[idx];
+        if (sl.bytes != 0u && sl.data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (sl.bytes != shard_bytes) {
+            return LYNX_INVALID_SIZE;
+        }
+        if (sl.data != nullptr &&
+            reinterpret_cast<uintptr_t>(sl.data) > UINTPTR_MAX - sl.bytes) {
+            return LYNX_OVERFLOW;
         }
     }
 
@@ -980,6 +990,19 @@ LynxResult verify_stripe_digests_batch(
         k == 0u || k > LYNX_MAX_NODES) {
         return LYNX_INVALID_ARGUMENT;
     }
+    if (!stripe_digest_len_fits(k, shard_bytes) ||
+        batch_count > SIZE_MAX / k ||
+        batch_count > SIZE_MAX / sizeof(lynx_integrity_t) ||
+        batch_count > SIZE_MAX / sizeof(bool) ||
+        (batch_count * k) > SIZE_MAX / sizeof(lynx_ro_t)) {
+        return LYNX_OVERFLOW;
+    }
+    const std::size_t total_ro = batch_count * k;
+    if (reinterpret_cast<uintptr_t>(auths) > UINTPTR_MAX - batch_count * sizeof(lynx_integrity_t) ||
+        reinterpret_cast<uintptr_t>(batch_data_shards) > UINTPTR_MAX - total_ro * sizeof(lynx_ro_t) ||
+        reinterpret_cast<uintptr_t>(out_matches) > UINTPTR_MAX - batch_count * sizeof(bool)) {
+        return LYNX_OVERFLOW;
+    }
     for (std::size_t b = 0u; b < batch_count; ++b) {
         if (auths[b].struct_size != sizeof(lynx_integrity_t)) {
             return LYNX_ABI_MISMATCH;
@@ -991,9 +1014,19 @@ LynxResult verify_stripe_digests_batch(
             return LYNX_INVALID_ARGUMENT;
         }
     }
-    if (!stripe_digest_len_fits(k, shard_bytes) ||
-        batch_count > SIZE_MAX / k) {
-        return LYNX_OVERFLOW;
+    /* BG-LX-10: Preflight ALL [0 .. batch_count * k) shard slices BEFORE writing out_matches[0..15]! */
+    for (std::size_t idx = 0u; idx < total_ro; ++idx) {
+        const lynx_ro_t& sl = batch_data_shards[idx];
+        if (sl.bytes != 0u && sl.data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (sl.bytes != shard_bytes) {
+            return LYNX_INVALID_SIZE;
+        }
+        if (sl.data != nullptr &&
+            reinterpret_cast<uintptr_t>(sl.data) > UINTPTR_MAX - sl.bytes) {
+            return LYNX_OVERFLOW;
+        }
     }
 
     std::size_t lanes = 1u;

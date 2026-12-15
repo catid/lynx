@@ -520,7 +520,7 @@ template <bool kFull64, bool kAccum>
 inline void avx512_gfni_project5_plane(
     __m512i x0, __m512i x1, __m512i x2, __m512i x3,
     __m512i vB, __m512i vC, __m512i vD, __m512i vBC,
-    uint8_t* __restrict__ bp,
+    uint8_t* LYNX_RESTRICT bp,
     std::size_t len,
     std::size_t i,
     __mmask64   mask) noexcept {
@@ -563,8 +563,8 @@ inline void avx512_gfni_encode_fiber_rc4_xorconv1(
     const uint8_t* p01, const uint8_t* p11, const uint8_t* p21, const uint8_t* p31,
     const uint8_t* p02, const uint8_t* p12, const uint8_t* p22, const uint8_t* p32,
     const uint8_t* p03, const uint8_t* p13, const uint8_t* p23, const uint8_t* p33,
-    uint8_t* __restrict__ bp0, uint8_t* __restrict__ bp1,
-    uint8_t* __restrict__ bp2, uint8_t* __restrict__ bp3,
+    uint8_t* LYNX_RESTRICT bp0, uint8_t* LYNX_RESTRICT bp1,
+    uint8_t* LYNX_RESTRICT bp2, uint8_t* LYNX_RESTRICT bp3,
     std::size_t len,
     std::size_t i,
     __mmask64   mask,
@@ -675,16 +675,16 @@ LYNX_NOINLINE void avx512_gfni_encode_rc4_xorconv1_loop(
     const __m512i vC  = avx512_gfni_bcast512(c_c);
     const __m512i vD  = avx512_gfni_bcast512(d_c);
 
-    const uint8_t* __restrict__ p00 = p[0];  const uint8_t* __restrict__ p10 = p[1];
-    const uint8_t* __restrict__ p20 = p[2];  const uint8_t* __restrict__ p30 = p[3];
-    const uint8_t* __restrict__ p01 = p[4];  const uint8_t* __restrict__ p11 = p[5];
-    const uint8_t* __restrict__ p21 = p[6];  const uint8_t* __restrict__ p31 = p[7];
-    const uint8_t* __restrict__ p02 = p[8];  const uint8_t* __restrict__ p12 = p[9];
-    const uint8_t* __restrict__ p22 = p[10]; const uint8_t* __restrict__ p32 = p[11];
-    const uint8_t* __restrict__ p03 = p[12]; const uint8_t* __restrict__ p13 = p[13];
-    const uint8_t* __restrict__ p23 = p[14]; const uint8_t* __restrict__ p33 = p[15];
-    uint8_t* __restrict__ b0 = bp[0];        uint8_t* __restrict__ b1 = bp[1];
-    uint8_t* __restrict__ b2 = bp[2];        uint8_t* __restrict__ b3 = bp[3];
+    const uint8_t* LYNX_RESTRICT p00 = p[0];  const uint8_t* LYNX_RESTRICT p10 = p[1];
+    const uint8_t* LYNX_RESTRICT p20 = p[2];  const uint8_t* LYNX_RESTRICT p30 = p[3];
+    const uint8_t* LYNX_RESTRICT p01 = p[4];  const uint8_t* LYNX_RESTRICT p11 = p[5];
+    const uint8_t* LYNX_RESTRICT p21 = p[6];  const uint8_t* LYNX_RESTRICT p31 = p[7];
+    const uint8_t* LYNX_RESTRICT p02 = p[8];  const uint8_t* LYNX_RESTRICT p12 = p[9];
+    const uint8_t* LYNX_RESTRICT p22 = p[10]; const uint8_t* LYNX_RESTRICT p32 = p[11];
+    const uint8_t* LYNX_RESTRICT p03 = p[12]; const uint8_t* LYNX_RESTRICT p13 = p[13];
+    const uint8_t* LYNX_RESTRICT p23 = p[14]; const uint8_t* LYNX_RESTRICT p33 = p[15];
+    uint8_t* LYNX_RESTRICT b0 = bp[0];        uint8_t* LYNX_RESTRICT b1 = bp[1];
+    uint8_t* LYNX_RESTRICT b2 = bp[2];        uint8_t* LYNX_RESTRICT b3 = bp[3];
 
     std::size_t i = 0u;
     for (; len - i >= 64u; i += 64u) {
@@ -1146,12 +1146,12 @@ LYNX_NOINLINE void avx512_gfni_encode_rc2_loop(
         (void)row_mask;
     }
     const __m512i vc = avx512_gfni_bcast512(coupling_c);
-    const uint8_t* __restrict__ p0 = p[0]; const uint8_t* __restrict__ p1 = p[1];
-    const uint8_t* __restrict__ p2 = p[2]; const uint8_t* __restrict__ p3 = p[3];
-    const uint8_t* __restrict__ p4 = p[4]; const uint8_t* __restrict__ p5 = p[5];
-    const uint8_t* __restrict__ p6 = p[6]; const uint8_t* __restrict__ p7 = p[7];
-    uint8_t* __restrict__ b0 = bp[0];      uint8_t* __restrict__ b1 = bp[1];
-    uint8_t* __restrict__ b2 = bp[2];      uint8_t* __restrict__ b3 = bp[3];
+    const uint8_t* LYNX_RESTRICT p0 = p[0]; const uint8_t* LYNX_RESTRICT p1 = p[1];
+    const uint8_t* LYNX_RESTRICT p2 = p[2]; const uint8_t* LYNX_RESTRICT p3 = p[3];
+    const uint8_t* LYNX_RESTRICT p4 = p[4]; const uint8_t* LYNX_RESTRICT p5 = p[5];
+    const uint8_t* LYNX_RESTRICT p6 = p[6]; const uint8_t* LYNX_RESTRICT p7 = p[7];
+    uint8_t* LYNX_RESTRICT b0 = bp[0];      uint8_t* LYNX_RESTRICT b1 = bp[1];
+    uint8_t* LYNX_RESTRICT b2 = bp[2];      uint8_t* LYNX_RESTRICT b3 = bp[3];
     std::size_t i = 0u;
     for (; len - i >= 64u; i += 64u) {
         if (len - i >= 576u) {
