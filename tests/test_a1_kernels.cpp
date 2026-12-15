@@ -1429,6 +1429,99 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
         }
     }
 
+    /* 11b. e16_mul_gamma_aos, e16_mul_gamma_inv_aos, e16_mul_z_inv_aos, t16_cauchy145, dft15_pfa differential tests. */
+    {
+        const std::size_t e16_stripes[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 63u, 64u, 65u, 129u};
+        for (const std::size_t ns : e16_stripes) {
+            const std::size_t nb  = ns * 16u;
+            const std::size_t off = kGuard + (ns % 7u);
+            const std::size_t tot = off + nb + kGuard;
+            std::vector<uint8_t> src(tot, kCanary);
+            fill_rand(src.data() + off, nb, rng);
+            for (int op = 0; op < 3; ++op) {
+                std::vector<uint8_t> got(tot, kCanary), want(tot, kCanary), inp(src);
+                auto fn_g = (op == 0) ? kt.e16_mul_gamma_aos : ((op == 1) ? kt.e16_mul_gamma_inv_aos : kt.e16_mul_z_inv_aos);
+                auto fn_w = (op == 0) ? ref_kt.e16_mul_gamma_aos : ((op == 1) ? ref_kt.e16_mul_gamma_inv_aos : ref_kt.e16_mul_z_inv_aos);
+                fn_g(src.data() + off, got.data() + off, nb);
+                fn_w(src.data() + off, want.data() + off, nb);
+                if (got != want || !check_canaries(got, off, nb, "e16_aos_op")) {
+                    std::fprintf(stderr, "FAIL [%s]: e16_aos op=%d mismatch ns=%zu\n", isa_name(kt.isa), op, ns);
+                    return false;
+                }
+                fn_g(inp.data() + off, inp.data() + off, nb);
+                if (inp != want || !check_canaries(inp, off, nb, "e16_aos_inplace")) {
+                    std::fprintf(stderr, "FAIL [%s]: e16_aos inplace op=%d mismatch ns=%zu\n", isa_name(kt.isa), op, ns);
+                    return false;
+                }
+            }
+            std::vector<uint8_t> tmp(tot, kCanary), rt(tot, kCanary);
+            kt.e16_mul_gamma_aos(src.data() + off, tmp.data() + off, nb);
+            kt.e16_mul_gamma_inv_aos(tmp.data() + off, rt.data() + off, nb);
+            if (rt != src) {
+                std::fprintf(stderr, "FAIL [%s]: e16 gamma roundtrip mismatch ns=%zu\n", isa_name(kt.isa), ns);
+                return false;
+            }
+        }
+        if (kt.isa != LYNX_ISA_SCALAR) {
+            if (kt.t16_cauchy145 == nullptr || kt.dft15_pfa == nullptr) {
+                std::fprintf(stderr, "FAIL [%s]: t16_cauchy145 or dft15_pfa is null on SIMD tier\n", isa_name(kt.isa));
+                return false;
+            }
+            const lynx_internal::KernelTable* simd_ref = lynx_internal::kernel_table_for_isa(LYNX_ISA_SSSE3);
+            if (simd_ref == nullptr) simd_ref = &kt;
+            const std::size_t lens[] = {0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 255u, 256u, 257u, 577u};
+            for (const std::size_t len : lens) {
+                std::vector<std::vector<uint8_t>> d_in(15u, std::vector<uint8_t>(len + 16u, 0u));
+                std::vector<std::vector<uint8_t>> d_g(15u, std::vector<uint8_t>(len + 16u, kCanary));
+                std::vector<std::vector<uint8_t>> d_w(15u, std::vector<uint8_t>(len + 16u, kCanary));
+                std::vector<std::vector<uint8_t>> d_rt(15u, std::vector<uint8_t>(len + 16u, 0u));
+                const uint8_t* ip[15]{}; uint8_t* gp[15]{}; uint8_t* wp[15]{}; const uint8_t* gcp[15]{}; uint8_t* rtp[15]{};
+                for (std::size_t i = 0u; i < 15u; ++i) {
+                    fill_rand(d_in[i].data(), len, rng);
+                    ip[i] = d_in[i].data(); gp[i] = d_g[i].data(); wp[i] = d_w[i].data();
+                    gcp[i] = d_g[i].data(); rtp[i] = d_rt[i].data();
+                }
+                kt.dft15_pfa(false, ip, gp, len);
+                simd_ref->dft15_pfa(false, ip, wp, len);
+                if (d_g != d_w) {
+                    std::fprintf(stderr, "FAIL [%s]: dft15_pfa fwd mismatch len=%zu\n", isa_name(kt.isa), len);
+                    return false;
+                }
+                kt.dft15_pfa(true, gcp, rtp, len);
+                for (std::size_t i = 0u; i < 15u; ++i) {
+                    if (std::memcmp(d_rt[i].data(), d_in[i].data(), len) != 0) {
+                        std::fprintf(stderr, "FAIL [%s]: dft15_pfa inv roundtrip mismatch len=%zu i=%zu\n", isa_name(kt.isa), len, i);
+                        return false;
+                    }
+                }
+                std::vector<std::vector<uint8_t>> c_in(64u, std::vector<uint8_t>(len + 16u, 0u));
+                const uint8_t* cin_p[64]{};
+                for (std::size_t i = 0u; i < 64u; ++i) {
+                    fill_rand(c_in[i].data(), len, rng);
+                    cin_p[i] = ((i % 7u) == 3u) ? nullptr : c_in[i].data();
+                }
+                for (int mode = 0; mode < 3; ++mode) {
+                    const bool want_dx = (mode == 1), xor_dy = (mode == 2);
+                    std::vector<std::vector<uint8_t>> yg(16u, std::vector<uint8_t>(len + 16u, kCanary));
+                    std::vector<std::vector<uint8_t>> yw(16u, std::vector<uint8_t>(len + 16u, kCanary));
+                    std::vector<std::vector<uint8_t>> dxg(16u, std::vector<uint8_t>(len + 16u, kCanary));
+                    std::vector<std::vector<uint8_t>> dxw(16u, std::vector<uint8_t>(len + 16u, kCanary));
+                    uint8_t* ygp[16]{}; uint8_t* ywp[16]{}; uint8_t* dxgp[16]{}; uint8_t* dxwp[16]{};
+                    for (std::size_t u = 0u; u < 16u; ++u) {
+                        ygp[u] = yg[u].data(); ywp[u] = yw[u].data();
+                        dxgp[u] = dxg[u].data(); dxwp[u] = dxw[u].data();
+                    }
+                    kt.t16_cauchy145(cin_p, ygp, want_dx ? dxgp : nullptr, xor_dy, len);
+                    simd_ref->t16_cauchy145(cin_p, ywp, want_dx ? dxwp : nullptr, xor_dy, len);
+                    if (yg != yw || (want_dx && dxg != dxw)) {
+                        std::fprintf(stderr, "FAIL [%s]: t16_cauchy145 mode=%d mismatch len=%zu\n", isa_name(kt.isa), mode, len);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     /* 12. aos16_to_soa16 & soa16_to_aos16 differential tests + exact roundtrip + canaries. */
     {
         const std::size_t stripes[] = {0u, 1u, 2u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 47u, 48u, 49u, 63u, 64u, 65u, 127u, 128u, 131u, 513u};

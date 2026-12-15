@@ -65,6 +65,9 @@ constexpr KernelTable kKernelTableScalar = {
     &soa16_to_aos16_scalar,
     nullptr,
     nullptr,
+    &e16_mul_gamma_aos_scalar,
+    &e16_mul_gamma_inv_aos_scalar,
+    &e16_mul_z_inv_aos_scalar,
 };
 
 #if defined(LYNX_HAS_SSSE3_KERNELS)
@@ -90,8 +93,11 @@ constexpr KernelTable kKernelTableSsse3 = {
     &gf32_split_matvec_ssse3,
     &aos16_to_soa16_ssse3,
     &soa16_to_aos16_ssse3,
-    nullptr,
-    nullptr,
+    &t16_cauchy145_ssse3,
+    &dft15_pfa_ssse3,
+    &e16_mul_gamma_aos_ssse3,
+    &e16_mul_gamma_inv_aos_ssse3,
+    &e16_mul_z_inv_aos_ssse3,
 };
 #endif
 
@@ -118,8 +124,11 @@ constexpr KernelTable kKernelTableAvx2 = {
     &gf32_split_matvec_avx2,
     &aos16_to_soa16_avx2,
     &soa16_to_aos16_avx2,
-    nullptr,
-    nullptr,
+    &t16_cauchy145_avx2,
+    &dft15_pfa_avx2,
+    &e16_mul_gamma_aos_avx2,
+    &e16_mul_gamma_inv_aos_avx2,
+    &e16_mul_z_inv_aos_avx2,
 };
 #endif
 
@@ -148,6 +157,9 @@ constexpr KernelTable kKernelTableAvx2Gfni = {
     &soa16_to_aos16_avx2_gfni,
     &t16_cauchy145_avx2_gfni,
     &dft15_pfa_avx2_gfni,
+    &e16_mul_gamma_aos_avx2_gfni,
+    &e16_mul_gamma_inv_aos_avx2_gfni,
+    &e16_mul_z_inv_aos_avx2_gfni,
 };
 #endif
 
@@ -176,6 +188,9 @@ constexpr KernelTable kKernelTableAvx512 = {
     &soa16_to_aos16_avx512,
     &t16_cauchy145_avx512,
     &dft15_pfa_avx512,
+    &e16_mul_gamma_aos_avx512,
+    &e16_mul_gamma_inv_aos_avx512,
+    &e16_mul_z_inv_aos_avx512,
 };
 #endif
 
@@ -204,6 +219,9 @@ constexpr KernelTable kKernelTableAvx512Gfni = {
     &soa16_to_aos16_avx512_gfni,
     &t16_cauchy145_avx512_gfni,
     &dft15_pfa_avx512_gfni,
+    &e16_mul_gamma_aos_avx512_gfni,
+    &e16_mul_gamma_inv_aos_avx512_gfni,
+    &e16_mul_z_inv_aos_avx512_gfni,
 };
 #endif
 
@@ -230,8 +248,11 @@ constexpr KernelTable kKernelTableNeon = {
     &gf32_split_matvec_neon,
     &aos16_to_soa16_neon,
     &soa16_to_aos16_neon,
-    nullptr,
-    nullptr,
+    &t16_cauchy145_neon,
+    &dft15_pfa_neon,
+    &e16_mul_gamma_aos_neon,
+    &e16_mul_gamma_inv_aos_neon,
+    &e16_mul_z_inv_aos_neon,
 };
 #endif
 

@@ -21,6 +21,7 @@ constexpr ClayKernelTable kClayKernelTableScalar = {
     &clay_lincomb2_scalar,
     &clay_encode_group_q4_scalar,
     &clay_uncouple_parity_q4_scalar,
+    &clay_encode_fused_pair_q4_scalar,
     &clay_couple_matvec_r4_batch_scalar,
     &clay_sparse_matvec_4row_batch_scalar,
 };
@@ -33,6 +34,7 @@ constexpr ClayKernelTable kClayKernelTableSsse3 = {
     &clay_lincomb2_ssse3,
     &clay_encode_group_q4_ssse3,
     &clay_uncouple_parity_q4_ssse3,
+    &clay_encode_fused_pair_q4_ssse3,
     &clay_couple_matvec_r4_batch_ssse3,
     &clay_sparse_matvec_4row_batch_ssse3,
 };
@@ -46,6 +48,7 @@ constexpr ClayKernelTable kClayKernelTableAvx2 = {
     &clay_lincomb2_avx2,
     &clay_encode_group_q4_avx2,
     &clay_uncouple_parity_q4_avx2,
+    &clay_encode_fused_pair_q4_avx2,
     &clay_couple_matvec_r4_batch_avx2,
     &clay_sparse_matvec_4row_batch_avx2,
 };
@@ -59,6 +62,7 @@ constexpr ClayKernelTable kClayKernelTableAvx2Gfni = {
     &clay_lincomb2_avx2_gfni,
     &clay_encode_group_q4_avx2_gfni,
     &clay_uncouple_parity_q4_avx2_gfni,
+    &clay_encode_fused_pair_q4_avx2_gfni,
     &clay_couple_matvec_r4_batch_avx2_gfni,
     &clay_sparse_matvec_4row_batch_avx2_gfni,
 };
@@ -72,6 +76,7 @@ constexpr ClayKernelTable kClayKernelTableAvx512 = {
     &clay_lincomb2_avx512,
     &clay_encode_group_q4_avx512,
     &clay_uncouple_parity_q4_avx512,
+    &clay_encode_fused_pair_q4_avx512,
     &clay_couple_matvec_r4_batch_avx512,
     &clay_sparse_matvec_4row_batch_avx512,
 };
@@ -85,6 +90,7 @@ constexpr ClayKernelTable kClayKernelTableAvx512Gfni = {
     &clay_lincomb2_avx512_gfni,
     &clay_encode_group_q4_avx512_gfni,
     &clay_uncouple_parity_q4_avx512_gfni,
+    &clay_encode_fused_pair_q4_avx512_gfni,
     &clay_couple_matvec_r4_batch_avx512_gfni,
     &clay_sparse_matvec_4row_batch_avx512_gfni,
 };
@@ -98,6 +104,7 @@ constexpr ClayKernelTable kClayKernelTableNeon = {
     &clay_lincomb2_neon,
     &clay_encode_group_q4_neon,
     &clay_uncouple_parity_q4_neon,
+    &clay_encode_fused_pair_q4_neon,
     &clay_couple_matvec_r4_batch_neon,
     &clay_sparse_matvec_4row_batch_neon,
 };

@@ -539,16 +539,29 @@ inline void avx2_emit_mode1_row(
     }
     std::size_t i = 0u;
     if (peer != nullptr) {
-        for (; tb - i >= 32u; i += 32u) {
-            const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bv + i));
-            const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(peer + i));
-            const __m256i p0 = avx2_mul_vec256(v0, lo_ic, hi_ic, mask_0f);
-            const __m256i p1 = avx2_mul_vec256(pv, lo_ic1, hi_ic1, mask_0f);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_xor_si256(p0, p1));
-        }
-        for (; i < tb; ++i) {
-            out[i] = static_cast<uint8_t>(
-                avx2_gf8_byte(inv_c, bv[i]) ^ avx2_gf8_byte(inv_c_c1, peer[i]));
+        if (static_cast<uint8_t>(inv_c ^ inv_c_c1) == 1u) {
+            for (; tb - i >= 32u; i += 32u) {
+                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bv + i));
+                const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(peer + i));
+                const __m256i p0 = avx2_mul_vec256(_mm256_xor_si256(v0, pv), lo_ic, hi_ic, mask_0f);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_xor_si256(pv, p0));
+            }
+            for (; i < tb; ++i) {
+                const uint8_t pv = peer[i];
+                out[i] = static_cast<uint8_t>(pv ^ avx2_gf8_byte(inv_c, static_cast<uint8_t>(bv[i] ^ pv)));
+            }
+        } else {
+            for (; tb - i >= 32u; i += 32u) {
+                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bv + i));
+                const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(peer + i));
+                const __m256i p0 = avx2_mul_vec256(v0, lo_ic, hi_ic, mask_0f);
+                const __m256i p1 = avx2_mul_vec256(pv, lo_ic1, hi_ic1, mask_0f);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_xor_si256(p0, p1));
+            }
+            for (; i < tb; ++i) {
+                out[i] = static_cast<uint8_t>(
+                    avx2_gf8_byte(inv_c, bv[i]) ^ avx2_gf8_byte(inv_c_c1, peer[i]));
+            }
         }
         return;
     }
@@ -620,6 +633,51 @@ inline void avx2_couple_pair_256(
     const __m256i t = (c == 0x02u) ? avx2_xtime_vec256(d, zero, poly) : avx2_mul_vec256(d, lo_c, hi_c, mask_0f);
     oa = _mm256_xor_si256(va, t);
     ob = _mm256_xor_si256(vb, t);
+}
+
+inline uint8_t avx2_gf_inv(uint8_t x) noexcept {
+    if (x <= 1u) return x;
+    const uint8_t x2  = avx2_gf8_byte(x, x);
+    const uint8_t x4  = avx2_gf8_byte(x2, x2);
+    const uint8_t x8  = avx2_gf8_byte(x4, x4);
+    const uint8_t x16 = avx2_gf8_byte(x8, x8);
+    const uint8_t x32 = avx2_gf8_byte(x16, x16);
+    const uint8_t x64 = avx2_gf8_byte(x32, x32);
+    const uint8_t x128 = avx2_gf8_byte(x64, x64);
+    return avx2_gf8_byte(x2, avx2_gf8_byte(x4, avx2_gf8_byte(x8, avx2_gf8_byte(x16, avx2_gf8_byte(x32, avx2_gf8_byte(x64, x128))))));
+}
+
+inline bool avx2_is_col_scaled_xorconv1(
+    const uint8_t h[4][4],
+    uint8_t       out_v[4],
+    uint8_t       out_d[4]) noexcept {
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (h[r][j] == 0u) return false;
+        }
+    }
+    const uint8_t inv_h00 = avx2_gf_inv(h[0][0]);
+    const uint8_t dr[4] = {
+        1u,
+        avx2_gf8_byte(h[1][1], inv_h00),
+        avx2_gf8_byte(h[2][2], inv_h00),
+        avx2_gf8_byte(h[3][3], inv_h00)
+    };
+    const uint8_t d0 = static_cast<uint8_t>(
+        h[0][0] ^ avx2_gf8_byte(h[0][1], avx2_gf_inv(dr[1])) ^
+        avx2_gf8_byte(h[0][2], avx2_gf_inv(dr[2])) ^ avx2_gf8_byte(h[0][3], avx2_gf_inv(dr[3])));
+    if (d0 == 0u) return false;
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        out_d[j] = avx2_gf8_byte(d0, dr[j]);
+        out_v[j] = avx2_gf8_byte(h[0][j], avx2_gf_inv(out_d[j]));
+    }
+    if (static_cast<uint8_t>(out_v[0] ^ out_v[1] ^ out_v[2] ^ out_v[3]) != 1u) return false;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (avx2_gf8_byte(out_v[r ^ j], out_d[j]) != h[r][j]) return false;
+        }
+    }
+    return true;
 }
 
 inline bool avx2_is_xor_conv1(const uint8_t h[4][4]) noexcept {
@@ -735,17 +793,20 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
         }
     }
 
-    const uint32_t n_fib   = alpha >> 2u;
-    const bool     s_pow2  = ((s & (s - 1u)) == 0u);
-    uint32_t       s_sh    = 0u;
+    const uint32_t n_fib_tot  = alpha >> 2u;
+    const uint32_t fib_beg    = args->fiber_begin;
+    const uint32_t n_fib      = (args->fiber_end == 0u || args->fiber_end > n_fib_tot) ? n_fib_tot : args->fiber_end;
+    const bool     compact_bp = ((args->reserved0 & 1u) != 0u);
+    const bool     s_pow2     = ((s & (s - 1u)) == 0u);
+    uint32_t       s_sh       = 0u;
     if (s_pow2) {
         uint32_t ts = s;
         while (ts > 1u) { ts >>= 1u; ++s_sh; }
     }
     const uint32_t s_mask    = s - 1u;
-    const bool     do_fib_pf = (len <= 64u && n_fib >= 16u);
+    const bool     do_fib_pf = (len <= 64u && (n_fib - fib_beg) >= 16u);
 
-    for (uint32_t fidx = 0u; fidx < n_fib; ++fidx) {
+    for (uint32_t fidx = fib_beg; fidx < n_fib; ++fidx) {
         if (do_fib_pf && fidx + 8u < n_fib) {
             const uint32_t nf    = fidx + 8u;
             const uint32_t nbase = s_pow2
@@ -783,7 +844,9 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
         }
         uint8_t* bp_u[4];
         for (uint32_t u = 0u; u < 4u; ++u) {
-            bp_u[u] = args->b_par + static_cast<std::size_t>(z_f[u]) * 4u * len;
+            const uint32_t slot_u = has_perm ? static_cast<uint32_t>(args->slot_perm[u]) : u;
+            const uint32_t bp_idx = compact_bp ? ((fidx - fib_beg) * 4u + slot_u) : z_f[u];
+            bp_u[u] = args->b_par + static_cast<std::size_t>(bp_idx) * 4u * len;
         }
 
         if (real_cnt == 4u && len == 16u) {
@@ -820,15 +883,22 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
                 if (or_v == 1u && and_v == 1u) unit_mask |= (UINT32_C(1) << r);
             }
             const bool xc1 = (row_mask == 0x0Fu) && avx2_is_xor_conv1(args->h_grp);
-            const uint8_t b_c = static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
-            const uint8_t c_c = static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
-            const uint8_t d_c = args->h_grp[0][3];
-            const __m256i lo_B = xc1 ? avx2_load_lo256(b_c) : zero256;
-            const __m256i hi_B = xc1 ? avx2_load_hi256(b_c) : zero256;
-            const __m256i lo_C = xc1 ? avx2_load_lo256(c_c) : zero256;
-            const __m256i hi_C = xc1 ? avx2_load_hi256(c_c) : zero256;
-            const __m256i lo_D = xc1 ? avx2_load_lo256(d_c) : zero256;
-            const __m256i hi_D = xc1 ? avx2_load_hi256(d_c) : zero256;
+            uint8_t cs_v[4]{}, cs_d[4]{};
+            const bool xc_col = (!xc1 && row_mask == 0x0Fu) && avx2_is_col_scaled_xorconv1(args->h_grp, cs_v, cs_d);
+            const uint8_t b_c = xc_col ? static_cast<uint8_t>(cs_v[1] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
+            const uint8_t c_c = xc_col ? static_cast<uint8_t>(cs_v[2] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
+            const uint8_t d_c = xc_col ? cs_v[3] : args->h_grp[0][3];
+            const bool use_xc = xc1 || xc_col;
+            const __m256i lo_B = use_xc ? avx2_load_lo256(b_c) : zero256;
+            const __m256i hi_B = use_xc ? avx2_load_hi256(b_c) : zero256;
+            const __m256i lo_C = use_xc ? avx2_load_lo256(c_c) : zero256;
+            const __m256i hi_C = use_xc ? avx2_load_hi256(c_c) : zero256;
+            const __m256i lo_D = use_xc ? avx2_load_lo256(d_c) : zero256;
+            const __m256i hi_D = use_xc ? avx2_load_hi256(d_c) : zero256;
+            const __m256i lo_d0 = xc_col ? avx2_load_lo256(cs_d[0]) : zero256, hi_d0 = xc_col ? avx2_load_hi256(cs_d[0]) : zero256;
+            const __m256i lo_d1 = xc_col ? avx2_load_lo256(cs_d[1]) : zero256, hi_d1 = xc_col ? avx2_load_hi256(cs_d[1]) : zero256;
+            const __m256i lo_d2 = xc_col ? avx2_load_lo256(cs_d[2]) : zero256, hi_d2 = xc_col ? avx2_load_hi256(cs_d[2]) : zero256;
+            const __m256i lo_d3 = xc_col ? avx2_load_lo256(cs_d[3]) : zero256, hi_d3 = xc_col ? avx2_load_hi256(cs_d[3]) : zero256;
             for (std::size_t off = 0u; off < len; off += 32u) {
                 __m256i u10, u01, u20, u02, u30, u03, u21, u12, u31, u13, u32, u23;
                 avx2_couple_pair_256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][0] + off)),
@@ -837,28 +907,54 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[0][2] + off)), c, zero256, poly256, lo_c, hi_c, mask_0f, u20, u02);
                 avx2_couple_pair_256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][0] + off)),
                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[0][3] + off)), c, zero256, poly256, lo_c, hi_c, mask_0f, u30, u03);
-                if (xc1) {
-                    avx2_plane_32_xorconv1(bp_u[0], len, off, accum, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[0][0] + off)), u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                __m256i d00 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[0][0] + off));
+                if (xc_col) {
+                    d00 = avx2_mul_vec256(d00, lo_d0, hi_d0, mask_0f);
+                    u10 = avx2_mul_vec256(u10, lo_d0, hi_d0, mask_0f);
+                    u20 = avx2_mul_vec256(u20, lo_d0, hi_d0, mask_0f);
+                    u30 = avx2_mul_vec256(u30, lo_d0, hi_d0, mask_0f);
+                    u01 = avx2_mul_vec256(u01, lo_d1, hi_d1, mask_0f);
+                    u02 = avx2_mul_vec256(u02, lo_d2, hi_d2, mask_0f);
+                    u03 = avx2_mul_vec256(u03, lo_d3, hi_d3, mask_0f);
+                }
+                if (use_xc) {
+                    avx2_plane_32_xorconv1(bp_u[0], len, off, accum, d00, u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
                 } else {
-                    avx2_plane_32_rc4(bp_u[0], len, off, accum, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[0][0] + off)), u01, u02, u03, lo_h, hi_h, mask_0f, row_mask, unit_mask);
+                    avx2_plane_32_rc4(bp_u[0], len, off, accum, d00, u01, u02, u03, lo_h, hi_h, mask_0f, row_mask, unit_mask);
                 }
                 avx2_couple_pair_256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][1] + off)),
                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][2] + off)), c, zero256, poly256, lo_c, hi_c, mask_0f, u21, u12);
                 avx2_couple_pair_256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][1] + off)),
                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][3] + off)), c, zero256, poly256, lo_c, hi_c, mask_0f, u31, u13);
-                if (xc1) {
-                    avx2_plane_32_xorconv1(bp_u[1], len, off, accum, u10, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][1] + off)), u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                __m256i d11 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][1] + off));
+                if (xc_col) {
+                    d11 = avx2_mul_vec256(d11, lo_d1, hi_d1, mask_0f);
+                    u21 = avx2_mul_vec256(u21, lo_d1, hi_d1, mask_0f);
+                    u31 = avx2_mul_vec256(u31, lo_d1, hi_d1, mask_0f);
+                    u12 = avx2_mul_vec256(u12, lo_d2, hi_d2, mask_0f);
+                    u13 = avx2_mul_vec256(u13, lo_d3, hi_d3, mask_0f);
+                }
+                if (use_xc) {
+                    avx2_plane_32_xorconv1(bp_u[1], len, off, accum, u10, d11, u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
                 } else {
-                    avx2_plane_32_rc4(bp_u[1], len, off, accum, u10, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][1] + off)), u12, u13, lo_h, hi_h, mask_0f, row_mask, unit_mask);
+                    avx2_plane_32_rc4(bp_u[1], len, off, accum, u10, d11, u12, u13, lo_h, hi_h, mask_0f, row_mask, unit_mask);
                 }
                 avx2_couple_pair_256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][2] + off)),
                                      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][3] + off)), c, zero256, poly256, lo_c, hi_c, mask_0f, u32, u23);
-                if (xc1) {
-                    avx2_plane_32_xorconv1(bp_u[2], len, off, accum, u20, u21, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][2] + off)), u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
-                    avx2_plane_32_xorconv1(bp_u[3], len, off, accum, u30, u31, u32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][3] + off)), lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                __m256i d22 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][2] + off));
+                __m256i d33 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][3] + off));
+                if (xc_col) {
+                    d22 = avx2_mul_vec256(d22, lo_d2, hi_d2, mask_0f);
+                    u32 = avx2_mul_vec256(u32, lo_d2, hi_d2, mask_0f);
+                    u23 = avx2_mul_vec256(u23, lo_d3, hi_d3, mask_0f);
+                    d33 = avx2_mul_vec256(d33, lo_d3, hi_d3, mask_0f);
+                }
+                if (use_xc) {
+                    avx2_plane_32_xorconv1(bp_u[2], len, off, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                    avx2_plane_32_xorconv1(bp_u[3], len, off, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
                 } else {
-                    avx2_plane_32_rc4(bp_u[2], len, off, accum, u20, u21, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][2] + off)), u23, lo_h, hi_h, mask_0f, row_mask, unit_mask);
-                    avx2_plane_32_rc4(bp_u[3], len, off, accum, u30, u31, u32, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][3] + off)), lo_h, hi_h, mask_0f, row_mask, unit_mask);
+                    avx2_plane_32_rc4(bp_u[2], len, off, accum, u20, u21, d22, u23, lo_h, hi_h, mask_0f, row_mask, unit_mask);
+                    avx2_plane_32_rc4(bp_u[3], len, off, accum, u30, u31, u32, d33, lo_h, hi_h, mask_0f, row_mask, unit_mask);
                 }
             }
             continue;
@@ -1001,37 +1097,153 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_avx2(
     const __m256i     lo_c    = avx2_load_lo256(c);
     const __m256i     hi_c    = avx2_load_hi256(c);
 
-    for (uint32_t hi = 0u; hi < alpha; hi += step) {
-        for (uint32_t lo = 0u; lo < s; ++lo) {
-            const uint32_t z_f[4] = {
-                hi + lo,
-                hi + lo + s,
-                hi + lo + 2u * s,
-                hi + lo + 3u * s
-            };
-            for (uint32_t u = 0u; u < 4u; ++u) {
-                uint8_t* dst = args->parity_ptrs[u] +
-                    static_cast<std::size_t>(args->l2p_ptrs[u][z_f[u]]) * sub_b;
-                const uint8_t* src = args->b_par +
-                    (static_cast<std::size_t>(z_f[u]) * 4u + u) * len;
+    const uint32_t n_fib_tot  = alpha >> 2u;
+    const uint32_t fib_beg    = args->fiber_begin;
+    const uint32_t fib_end    = (args->fiber_end == 0u || args->fiber_end > n_fib_tot) ? n_fib_tot : args->fiber_end;
+    const bool     compact_bp = ((args->reserved[0] & 1u) != 0u);
+    const bool     has_rs     = ((args->row_scale[0] | args->row_scale[1] | args->row_scale[2] | args->row_scale[3]) != 0u) &&
+                                !(args->row_scale[0] == 1u && args->row_scale[1] == 1u &&
+                                  args->row_scale[2] == 1u && args->row_scale[3] == 1u);
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t z_f[4] = { base, base + s, base + 2u * s, base + 3u * s };
+        const uint32_t bp_z[4] = {
+            compact_bp ? ((fidx - fib_beg) * 4u + 0u) : z_f[0],
+            compact_bp ? ((fidx - fib_beg) * 4u + 1u) : z_f[1],
+            compact_bp ? ((fidx - fib_beg) * 4u + 2u) : z_f[2],
+            compact_bp ? ((fidx - fib_beg) * 4u + 3u) : z_f[3]
+        };
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uint8_t* dst = args->parity_ptrs[u] +
+                static_cast<std::size_t>(args->l2p_ptrs[u][z_f[u]]) * sub_b;
+            const uint8_t* src = args->b_par +
+                (static_cast<std::size_t>(bp_z[u]) * 4u + u) * len;
+            if (has_rs && args->row_scale[u] != 1u) {
+                avx2_scale_one(dst, src, args->row_scale[u], len);
+            } else {
                 std::memcpy(dst, src, len);
             }
-            for (uint32_t u = 1u; u < 4u; ++u) {
-                for (uint32_t j = 0u; j < u; ++j) {
-                    uint8_t* out1 = args->parity_ptrs[j] +
-                        static_cast<std::size_t>(args->l2p_ptrs[j][z_f[u]]) * sub_b;
-                    uint8_t* out2 = args->parity_ptrs[u] +
-                        static_cast<std::size_t>(args->l2p_ptrs[u][z_f[j]]) * sub_b;
-                    const uint8_t* bp1 = args->b_par +
-                        (static_cast<std::size_t>(z_f[u]) * 4u + j) * len;
-                    const uint8_t* bp2 = args->b_par +
-                        (static_cast<std::size_t>(z_f[j]) * 4u + u) * len;
+        }
+        for (uint32_t u = 1u; u < 4u; ++u) {
+            for (uint32_t j = 0u; j < u; ++j) {
+                uint8_t* out1 = args->parity_ptrs[j] +
+                    static_cast<std::size_t>(args->l2p_ptrs[j][z_f[u]]) * sub_b;
+                uint8_t* out2 = args->parity_ptrs[u] +
+                    static_cast<std::size_t>(args->l2p_ptrs[u][z_f[j]]) * sub_b;
+                const uint8_t* bp1 = args->b_par +
+                    (static_cast<std::size_t>(bp_z[u]) * 4u + j) * len;
+                const uint8_t* bp2 = args->b_par +
+                    (static_cast<std::size_t>(bp_z[j]) * 4u + u) * len;
+                if (has_rs) {
+                    avx2_scale_one(out1, bp1, args->row_scale[j], len);
+                    avx2_scale_one(out2, bp2, args->row_scale[u], len);
+                    avx2_couple_pair_tile(out1, out2, out1, out2, len, c, lo_c, hi_c, mask_0f);
+                } else {
                     avx2_couple_pair_tile(out1, out2, bp1, bp2, len, c, lo_c, hi_c, mask_0f);
                 }
             }
         }
     }
 }
+
+LYNX_NOINLINE void clay_encode_fused_pair_q4_avx2(
+    const ClayEncodeFusedPairQ4Args* fargs) noexcept {
+    if (!fargs || fargs->n_grps == 0u || fargs->n_grps > 3u || !fargs->grps[0]) {
+        return;
+    }
+    const ClayEncodeGroupQ4Args* g0 = fargs->grps[0];
+    const std::size_t full_len = g0->len;
+    const uint32_t    alpha    = g0->alpha;
+    const uint32_t    s        = g0->dim_stride;
+    if (full_len == 0u || alpha < 4u || s == 0u) {
+        return;
+    }
+    const uint32_t n_fib_tot = alpha >> 2u;
+    const uint32_t fib_beg   = g0->fiber_begin;
+    const uint32_t fib_end   = (g0->fiber_end == 0u || g0->fiber_end > n_fib_tot) ? n_fib_tot : g0->fiber_end;
+    if (fib_beg >= fib_end) {
+        return;
+    }
+    const uint32_t step = 4u * s;
+    constexpr std::size_t kSub = 512u;
+    alignas(64) uint8_t fbuf[16u * kSub];
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
+            return;
+        }
+        const uint32_t base = (fidx / s) * step + (fidx % s);
+        for (std::size_t off = 0u; off < full_len; off += kSub) {
+            const std::size_t slen = (full_len - off < kSub) ? (full_len - off) : kSub;
+            if (g0->accumulate != 0u) {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    const uint8_t* src_bp = g0->b_par + static_cast<std::size_t>(base + u * s) * 4u * full_len + off;
+                    uint8_t*       dst_fb = fbuf + static_cast<std::size_t>(u) * 4u * slen;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        std::memcpy(dst_fb + static_cast<std::size_t>(r) * slen,
+                                    src_bp + static_cast<std::size_t>(r) * full_len, slen);
+                    }
+                }
+            }
+            for (uint32_t gi = 0u; gi < fargs->n_grps; ++gi) {
+                ClayEncodeGroupQ4Args lg = *fargs->grps[gi];
+                for (uint32_t j = 0u; j < lg.real_cnt; ++j) {
+                    if (lg.data_ptrs[j] != nullptr) {
+                        lg.data_ptrs[j] += off;
+                    }
+                }
+                lg.subpkt_off  += off;
+                lg.b_par        = fbuf;
+                lg.len          = slen;
+                lg.accumulate   = (gi == 0u) ? g0->accumulate : 1u;
+                lg.reserved0    = static_cast<uint8_t>(lg.reserved0 | 1u);
+                lg.fiber_begin  = fidx;
+                lg.fiber_end    = fidx + 1u;
+                clay_encode_group_q4_avx2(&lg);
+            }
+            if (fargs->uncouple != nullptr) {
+                ClayUncoupleParityQ4Args lu = *fargs->uncouple;
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    lu.parity_ptrs[u] += off;
+                }
+                lu.b_par         = fbuf;
+                lu.len           = slen;
+                lu.use_nt_stores = (lu.use_nt_stores != 0u && (off & 63u) == 0u && (slen & 63u) == 0u) ? 1u : 0u;
+                lu.reserved[0]   = static_cast<uint8_t>(lu.reserved[0] | 1u);
+                lu.fiber_begin   = fidx;
+                lu.fiber_end     = fidx + 1u;
+                clay_uncouple_parity_q4_avx2(&lu);
+            } else if (fargs->verify_nonzero != nullptr) {
+                uint64_t nz = 0u;
+                const std::size_t tot = 16u * slen;
+                std::size_t k = 0u;
+                for (; tot - k >= 8u; k += 8u) {
+                    uint64_t v = 0u;
+                    std::memcpy(&v, fbuf + k, 8u);
+                    nz |= v;
+                }
+                for (; k < tot; ++k) {
+                    nz |= fbuf[k];
+                }
+                if (nz != 0u) {
+                    *fargs->verify_nonzero = 1u;
+                    return;
+                }
+            } else {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    uint8_t*       dst_bp = g0->b_par + static_cast<std::size_t>(base + u * s) * 4u * full_len + off;
+                    const uint8_t* src_fb = fbuf + static_cast<std::size_t>(u) * 4u * slen;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        std::memcpy(dst_bp + static_cast<std::size_t>(r) * full_len,
+                                    src_fb + static_cast<std::size_t>(r) * slen, slen);
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 LYNX_NOINLINE void clay_couple_matvec_r4_batch_avx2(
     const ClayCoupleMatvecR4Args* jobs,
@@ -1147,10 +1359,15 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_avx2(
                     if (j == job.uf_slot) {
                         _mm256_storeu_si256(reinterpret_cast<__m256i*>(job.out_ptrs[j] + i), av[j]);
                     } else if (job.peer_ptrs[j] != nullptr) {
-                        const __m256i p0 = avx2_mul_vec256(av[j], lo_ic, hi_ic, mask_0f);
                         const __m256i pv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(job.peer_ptrs[j] + i));
-                        const __m256i p1 = avx2_mul_vec256(pv, lo_ic1, hi_ic1, mask_0f);
-                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(job.out_ptrs[j] + i), _mm256_xor_si256(p0, p1));
+                        if (static_cast<uint8_t>(job.inv_c ^ job.inv_c_c1) == 1u) {
+                            const __m256i p0 = avx2_mul_vec256(_mm256_xor_si256(av[j], pv), lo_ic, hi_ic, mask_0f);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(job.out_ptrs[j] + i), _mm256_xor_si256(pv, p0));
+                        } else {
+                            const __m256i p0 = avx2_mul_vec256(av[j], lo_ic, hi_ic, mask_0f);
+                            const __m256i p1 = avx2_mul_vec256(pv, lo_ic1, hi_ic1, mask_0f);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(job.out_ptrs[j] + i), _mm256_xor_si256(p0, p1));
+                        }
                     } else {
                         _mm256_storeu_si256(reinterpret_cast<__m256i*>(job.out_ptrs[j] + i),
                             avx2_mul_vec256(av[j], lo_ic, hi_ic, mask_0f));

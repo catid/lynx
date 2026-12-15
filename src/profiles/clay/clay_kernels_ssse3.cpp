@@ -531,16 +531,29 @@ inline void ssse3_emit_mode1_row(
     }
     std::size_t i = 0u;
     if (peer != nullptr) {
-        for (; tb - i >= 16u; i += 16u) {
-            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bv + i));
-            const __m128i pv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(peer + i));
-            const __m128i p0 = ssse3_mul_vec(v0, lo_ic, hi_ic, mask_0f);
-            const __m128i p1 = ssse3_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_xor_si128(p0, p1));
-        }
-        for (; i < tb; ++i) {
-            out[i] = static_cast<uint8_t>(
-                ssse3_gf8_byte(inv_c, bv[i]) ^ ssse3_gf8_byte(inv_c_c1, peer[i]));
+        if (static_cast<uint8_t>(inv_c ^ inv_c_c1) == 1u) {
+            for (; tb - i >= 16u; i += 16u) {
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bv + i));
+                const __m128i pv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(peer + i));
+                const __m128i p0 = ssse3_mul_vec(_mm_xor_si128(v0, pv), lo_ic, hi_ic, mask_0f);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_xor_si128(pv, p0));
+            }
+            for (; i < tb; ++i) {
+                const uint8_t pv = peer[i];
+                out[i] = static_cast<uint8_t>(pv ^ ssse3_gf8_byte(inv_c, static_cast<uint8_t>(bv[i] ^ pv)));
+            }
+        } else {
+            for (; tb - i >= 16u; i += 16u) {
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bv + i));
+                const __m128i pv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(peer + i));
+                const __m128i p0 = ssse3_mul_vec(v0, lo_ic, hi_ic, mask_0f);
+                const __m128i p1 = ssse3_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_xor_si128(p0, p1));
+            }
+            for (; i < tb; ++i) {
+                out[i] = static_cast<uint8_t>(
+                    ssse3_gf8_byte(inv_c, bv[i]) ^ ssse3_gf8_byte(inv_c_c1, peer[i]));
+            }
         }
         return;
     }
@@ -629,17 +642,20 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
         }
     }
 
-    const uint32_t n_fib   = alpha >> 2u;
-    const bool     s_pow2  = ((s & (s - 1u)) == 0u);
-    uint32_t       s_sh    = 0u;
+    const uint32_t n_fib_tot  = alpha >> 2u;
+    const uint32_t fib_beg    = args->fiber_begin;
+    const uint32_t n_fib      = (args->fiber_end == 0u || args->fiber_end > n_fib_tot) ? n_fib_tot : args->fiber_end;
+    const bool     compact_bp = ((args->reserved0 & 1u) != 0u);
+    const bool     s_pow2     = ((s & (s - 1u)) == 0u);
+    uint32_t       s_sh       = 0u;
     if (s_pow2) {
         uint32_t ts = s;
         while (ts > 1u) { ts >>= 1u; ++s_sh; }
     }
     const uint32_t s_mask    = s - 1u;
-    const bool     do_fib_pf = (len <= 64u && n_fib >= 16u);
+    const bool     do_fib_pf = (len <= 64u && (n_fib - fib_beg) >= 16u);
 
-    for (uint32_t fidx = 0u; fidx < n_fib; ++fidx) {
+    for (uint32_t fidx = fib_beg; fidx < n_fib; ++fidx) {
         if (do_fib_pf && fidx + 8u < n_fib) {
             const uint32_t nf    = fidx + 8u;
             const uint32_t nbase = s_pow2
@@ -677,7 +693,9 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
         }
         uint8_t* bp_u[4];
         for (uint32_t u = 0u; u < 4u; ++u) {
-            bp_u[u] = args->b_par + static_cast<std::size_t>(z_f[u]) * 4u * len;
+            const uint32_t slot_u = has_perm ? static_cast<uint32_t>(args->slot_perm[u]) : u;
+            const uint32_t bp_idx = compact_bp ? ((fidx - fib_beg) * 4u + slot_u) : z_f[u];
+            bp_u[u] = args->b_par + static_cast<std::size_t>(bp_idx) * 4u * len;
         }
 
         if (real_cnt == 4u && len >= 16u && (len & 15u) == 0u) {
@@ -838,37 +856,153 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_ssse3(
     const __m128i     lo_c    = ssse3_load_lo(c);
     const __m128i     hi_c    = ssse3_load_hi(c);
 
-    for (uint32_t hi = 0u; hi < alpha; hi += step) {
-        for (uint32_t lo = 0u; lo < s; ++lo) {
-            const uint32_t z_f[4] = {
-                hi + lo,
-                hi + lo + s,
-                hi + lo + 2u * s,
-                hi + lo + 3u * s
-            };
-            for (uint32_t u = 0u; u < 4u; ++u) {
-                uint8_t* dst = args->parity_ptrs[u] +
-                    static_cast<std::size_t>(args->l2p_ptrs[u][z_f[u]]) * sub_b;
-                const uint8_t* src = args->b_par +
-                    (static_cast<std::size_t>(z_f[u]) * 4u + u) * len;
+    const uint32_t n_fib_tot  = alpha >> 2u;
+    const uint32_t fib_beg    = args->fiber_begin;
+    const uint32_t fib_end    = (args->fiber_end == 0u || args->fiber_end > n_fib_tot) ? n_fib_tot : args->fiber_end;
+    const bool     compact_bp = ((args->reserved[0] & 1u) != 0u);
+    const bool     has_rs     = ((args->row_scale[0] | args->row_scale[1] | args->row_scale[2] | args->row_scale[3]) != 0u) &&
+                                !(args->row_scale[0] == 1u && args->row_scale[1] == 1u &&
+                                  args->row_scale[2] == 1u && args->row_scale[3] == 1u);
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t z_f[4] = { base, base + s, base + 2u * s, base + 3u * s };
+        const uint32_t bp_z[4] = {
+            compact_bp ? ((fidx - fib_beg) * 4u + 0u) : z_f[0],
+            compact_bp ? ((fidx - fib_beg) * 4u + 1u) : z_f[1],
+            compact_bp ? ((fidx - fib_beg) * 4u + 2u) : z_f[2],
+            compact_bp ? ((fidx - fib_beg) * 4u + 3u) : z_f[3]
+        };
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uint8_t* dst = args->parity_ptrs[u] +
+                static_cast<std::size_t>(args->l2p_ptrs[u][z_f[u]]) * sub_b;
+            const uint8_t* src = args->b_par +
+                (static_cast<std::size_t>(bp_z[u]) * 4u + u) * len;
+            if (has_rs && args->row_scale[u] != 1u) {
+                ssse3_scale_one(dst, src, args->row_scale[u], len);
+            } else {
                 std::memcpy(dst, src, len);
             }
-            for (uint32_t u = 1u; u < 4u; ++u) {
-                for (uint32_t j = 0u; j < u; ++j) {
-                    uint8_t* out1 = args->parity_ptrs[j] +
-                        static_cast<std::size_t>(args->l2p_ptrs[j][z_f[u]]) * sub_b;
-                    uint8_t* out2 = args->parity_ptrs[u] +
-                        static_cast<std::size_t>(args->l2p_ptrs[u][z_f[j]]) * sub_b;
-                    const uint8_t* bp1 = args->b_par +
-                        (static_cast<std::size_t>(z_f[u]) * 4u + j) * len;
-                    const uint8_t* bp2 = args->b_par +
-                        (static_cast<std::size_t>(z_f[j]) * 4u + u) * len;
+        }
+        for (uint32_t u = 1u; u < 4u; ++u) {
+            for (uint32_t j = 0u; j < u; ++j) {
+                uint8_t* out1 = args->parity_ptrs[j] +
+                    static_cast<std::size_t>(args->l2p_ptrs[j][z_f[u]]) * sub_b;
+                uint8_t* out2 = args->parity_ptrs[u] +
+                    static_cast<std::size_t>(args->l2p_ptrs[u][z_f[j]]) * sub_b;
+                const uint8_t* bp1 = args->b_par +
+                    (static_cast<std::size_t>(bp_z[u]) * 4u + j) * len;
+                const uint8_t* bp2 = args->b_par +
+                    (static_cast<std::size_t>(bp_z[j]) * 4u + u) * len;
+                if (has_rs) {
+                    ssse3_scale_one(out1, bp1, args->row_scale[j], len);
+                    ssse3_scale_one(out2, bp2, args->row_scale[u], len);
+                    ssse3_couple_pair_tile(out1, out2, out1, out2, len, c, lo_c, hi_c, mask_0f);
+                } else {
                     ssse3_couple_pair_tile(out1, out2, bp1, bp2, len, c, lo_c, hi_c, mask_0f);
                 }
             }
         }
     }
 }
+
+LYNX_NOINLINE void clay_encode_fused_pair_q4_ssse3(
+    const ClayEncodeFusedPairQ4Args* fargs) noexcept {
+    if (!fargs || fargs->n_grps == 0u || fargs->n_grps > 3u || !fargs->grps[0]) {
+        return;
+    }
+    const ClayEncodeGroupQ4Args* g0 = fargs->grps[0];
+    const std::size_t full_len = g0->len;
+    const uint32_t    alpha    = g0->alpha;
+    const uint32_t    s        = g0->dim_stride;
+    if (full_len == 0u || alpha < 4u || s == 0u) {
+        return;
+    }
+    const uint32_t n_fib_tot = alpha >> 2u;
+    const uint32_t fib_beg   = g0->fiber_begin;
+    const uint32_t fib_end   = (g0->fiber_end == 0u || g0->fiber_end > n_fib_tot) ? n_fib_tot : g0->fiber_end;
+    if (fib_beg >= fib_end) {
+        return;
+    }
+    const uint32_t step = 4u * s;
+    constexpr std::size_t kSub = 512u;
+    alignas(64) uint8_t fbuf[16u * kSub];
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
+            return;
+        }
+        const uint32_t base = (fidx / s) * step + (fidx % s);
+        for (std::size_t off = 0u; off < full_len; off += kSub) {
+            const std::size_t slen = (full_len - off < kSub) ? (full_len - off) : kSub;
+            if (g0->accumulate != 0u) {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    const uint8_t* src_bp = g0->b_par + static_cast<std::size_t>(base + u * s) * 4u * full_len + off;
+                    uint8_t*       dst_fb = fbuf + static_cast<std::size_t>(u) * 4u * slen;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        std::memcpy(dst_fb + static_cast<std::size_t>(r) * slen,
+                                    src_bp + static_cast<std::size_t>(r) * full_len, slen);
+                    }
+                }
+            }
+            for (uint32_t gi = 0u; gi < fargs->n_grps; ++gi) {
+                ClayEncodeGroupQ4Args lg = *fargs->grps[gi];
+                for (uint32_t j = 0u; j < lg.real_cnt; ++j) {
+                    if (lg.data_ptrs[j] != nullptr) {
+                        lg.data_ptrs[j] += off;
+                    }
+                }
+                lg.subpkt_off  += off;
+                lg.b_par        = fbuf;
+                lg.len          = slen;
+                lg.accumulate   = (gi == 0u) ? g0->accumulate : 1u;
+                lg.reserved0    = static_cast<uint8_t>(lg.reserved0 | 1u);
+                lg.fiber_begin  = fidx;
+                lg.fiber_end    = fidx + 1u;
+                clay_encode_group_q4_ssse3(&lg);
+            }
+            if (fargs->uncouple != nullptr) {
+                ClayUncoupleParityQ4Args lu = *fargs->uncouple;
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    lu.parity_ptrs[u] += off;
+                }
+                lu.b_par         = fbuf;
+                lu.len           = slen;
+                lu.use_nt_stores = (lu.use_nt_stores != 0u && (off & 63u) == 0u && (slen & 63u) == 0u) ? 1u : 0u;
+                lu.reserved[0]   = static_cast<uint8_t>(lu.reserved[0] | 1u);
+                lu.fiber_begin   = fidx;
+                lu.fiber_end     = fidx + 1u;
+                clay_uncouple_parity_q4_ssse3(&lu);
+            } else if (fargs->verify_nonzero != nullptr) {
+                uint64_t nz = 0u;
+                const std::size_t tot = 16u * slen;
+                std::size_t k = 0u;
+                for (; tot - k >= 8u; k += 8u) {
+                    uint64_t v = 0u;
+                    std::memcpy(&v, fbuf + k, 8u);
+                    nz |= v;
+                }
+                for (; k < tot; ++k) {
+                    nz |= fbuf[k];
+                }
+                if (nz != 0u) {
+                    *fargs->verify_nonzero = 1u;
+                    return;
+                }
+            } else {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    uint8_t*       dst_bp = g0->b_par + static_cast<std::size_t>(base + u * s) * 4u * full_len + off;
+                    const uint8_t* src_fb = fbuf + static_cast<std::size_t>(u) * 4u * slen;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        std::memcpy(dst_bp + static_cast<std::size_t>(r) * full_len,
+                                    src_fb + static_cast<std::size_t>(r) * slen, slen);
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 LYNX_NOINLINE void clay_couple_matvec_r4_batch_ssse3(
     const ClayCoupleMatvecR4Args* jobs,
@@ -984,10 +1118,15 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_ssse3(
                     if (j == job.uf_slot) {
                         _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), av[j]);
                     } else if (job.peer_ptrs[j] != nullptr) {
-                        const __m128i p0 = ssse3_mul_vec(av[j], lo_ic, hi_ic, mask_0f);
                         const __m128i pv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(job.peer_ptrs[j] + i));
-                        const __m128i p1 = ssse3_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), _mm_xor_si128(p0, p1));
+                        if (static_cast<uint8_t>(job.inv_c ^ job.inv_c_c1) == 1u) {
+                            const __m128i p0 = ssse3_mul_vec(_mm_xor_si128(av[j], pv), lo_ic, hi_ic, mask_0f);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), _mm_xor_si128(pv, p0));
+                        } else {
+                            const __m128i p0 = ssse3_mul_vec(av[j], lo_ic, hi_ic, mask_0f);
+                            const __m128i p1 = ssse3_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), _mm_xor_si128(p0, p1));
+                        }
                     } else {
                         _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i),
                             ssse3_mul_vec(av[j], lo_ic, hi_ic, mask_0f));

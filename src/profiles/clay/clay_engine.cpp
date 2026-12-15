@@ -886,6 +886,714 @@ LYNX_NOINLINE bool build_two_groups_q4_left_inverse(
     return true;
 }
 
+/* ========================================================================== */
+/* Wave-3 Round-2 Clay Algebraic & Structural Helpers (B1, B2, B3, B4)        */
+/* ========================================================================== */
+
+inline uint8_t clay_gf_sqrt(uint8_t x) noexcept {
+    if (x <= 1u) return x;
+    /* In GF(2^8), sqrt(x) = x^128 = exp[(log[x] * 128) % 255]. */
+    const uint32_t lg = static_cast<uint32_t>(kGf.log[x]);
+    const uint32_t sl = (lg * 128u) % 255u;
+    return kGf.exp[sl];
+}
+
+inline bool clay_factor_xorconv1_4x4(
+    const uint8_t h[4][4],
+    uint8_t       out_rho[4],
+    uint8_t       out_v[4],
+    uint8_t       out_d[4]) noexcept {
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (h[r][j] == 0u) return false;
+        }
+    }
+    uint8_t vr_v0[4] = { 1u, 0u, 0u, 0u };
+    for (uint32_t r = 1u; r < 4u; ++r) {
+        const uint8_t num = gf_mul(h[0][r], h[r][0]);
+        const uint8_t den = gf_mul(h[0][0], h[r][r]);
+        vr_v0[r] = clay_gf_sqrt(gf_mul(num, gf_inv(den)));
+    }
+    const uint8_t sum_vr = static_cast<uint8_t>(1u ^ vr_v0[1] ^ vr_v0[2] ^ vr_v0[3]);
+    if (sum_vr == 0u) return false;
+    out_v[0] = gf_inv(sum_vr);
+    for (uint32_t r = 1u; r < 4u; ++r) {
+        out_v[r] = gf_mul(out_v[0], vr_v0[r]);
+    }
+    out_rho[0] = 1u;
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        out_d[j] = gf_mul(h[0][j], gf_inv(out_v[j]));
+    }
+    for (uint32_t r = 1u; r < 4u; ++r) {
+        out_rho[r] = gf_mul(h[r][0], gf_inv(gf_mul(out_v[r], out_d[0])));
+    }
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (gf_mul(out_rho[r], gf_mul(out_v[r ^ j], out_d[j])) != h[r][j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* B4 (C4): Pre-divide all active Stage-1 group matrices by shared Cauchy row factor rho[0..3]
+ * so every real_cnt==4 group hits the 42-mul col_scaled_xorconv1 kernel across all SIMD ISAs! */
+inline bool clay_try_prenorm_groups_q4(
+    ClayEncodeGroupQ4Args* grps,
+    uint32_t               n_grps,
+    uint8_t                c,
+    uint8_t                c1,
+    uint8_t                out_row_scale[4]) noexcept {
+    out_row_scale[0] = 1u;
+    out_row_scale[1] = 1u;
+    out_row_scale[2] = 1u;
+    out_row_scale[3] = 1u;
+    if (n_grps == 0u) return false;
+
+    bool    found_rc4 = false;
+    uint8_t shared_rho[4] = { 1u, 1u, 1u, 1u };
+    for (uint32_t gi = 0u; gi < n_grps; ++gi) {
+        if (grps[gi].real_cnt != 4u) continue;
+        uint8_t rho[4], fv[4], fd[4];
+        if (!clay_factor_xorconv1_4x4(grps[gi].h_grp, rho, fv, fd)) {
+            return false;
+        }
+        if (!found_rc4) {
+            for (uint32_t r = 0u; r < 4u; ++r) shared_rho[r] = rho[r];
+            found_rc4 = true;
+        } else {
+            if (rho[0] != shared_rho[0] || rho[1] != shared_rho[1] ||
+                rho[2] != shared_rho[2] || rho[3] != shared_rho[3]) {
+                return false;
+            }
+        }
+    }
+    if (!found_rc4 || (shared_rho[1] == 1u && shared_rho[2] == 1u && shared_rho[3] == 1u)) {
+        return false;
+    }
+    const uint8_t inv_rho[4] = {
+        1u,
+        gf_inv(shared_rho[1]),
+        gf_inv(shared_rho[2]),
+        gf_inv(shared_rho[3])
+    };
+    for (uint32_t gi = 0u; gi < n_grps; ++gi) {
+        for (uint32_t r = 1u; r < 4u; ++r) {
+            for (uint32_t pos = 0u; pos < 4u; ++pos) {
+                const uint8_t hn = gf_mul(grps[gi].h_grp[r][pos], inv_rho[r]);
+                grps[gi].h_grp[r][pos]    = hn;
+                grps[gi].h_grp_c[r][pos]  = gf_mul(hn, c);
+                grps[gi].h_grp_c1[r][pos] = gf_mul(hn, c1);
+            }
+        }
+    }
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        out_row_scale[r] = shared_rho[r];
+    }
+    return true;
+}
+
+/* B1 (C3): Group same-axis Stage-1 descriptors into 2/3-group L1d-fused pairs/triples,
+ * optionally fusing the final same-axis chunk directly with Stage-3 uncouple or zero-syndrome verify! */
+inline bool clay_run_grouped_stage1_q4(
+    const ClayKernelTable*          ckt,
+    ClayEncodeGroupQ4Args*          grps,
+    uint32_t                        n_grps,
+    const ClayUncoupleParityQ4Args* uargs_opt,
+    uint32_t*                       verify_nz_opt) noexcept {
+    bool did_tail_op = false;
+    uint32_t i = 0u;
+    while (i < n_grps) {
+        const uint32_t s = grps[i].dim_stride;
+        uint32_t run_end = i + 1u;
+        while (run_end < n_grps && grps[run_end].dim_stride == s) {
+            ++run_end;
+        }
+        while (i < run_end) {
+            const uint32_t rem = run_end - i;
+            uint32_t chunk = (rem <= 3u) ? rem : 2u;
+            const bool is_final = (i + chunk == n_grps);
+            const bool fuse_unc = is_final && (uargs_opt != nullptr) && (uargs_opt->dim_stride == s);
+            const bool fuse_ver = is_final && (verify_nz_opt != nullptr);
+            grps[i].accumulate  = (i == 0u) ? 0u : 1u;
+            for (uint32_t k = 1u; k < chunk; ++k) {
+                grps[i + k].accumulate = 1u;
+            }
+            if ((fuse_unc || fuse_ver) && grps[i].alpha <= 64u && grps[i].len <= 512u) {
+                ClayEncodeFusedPairQ4Args fargs{};
+                for (uint32_t k = 0u; k < chunk; ++k) {
+                    fargs.grps[k] = &grps[i + k];
+                }
+                fargs.n_grps         = chunk;
+                fargs.uncouple       = fuse_unc ? uargs_opt : nullptr;
+                fargs.verify_nonzero = fuse_ver ? verify_nz_opt : nullptr;
+                ckt->encode_fused_pair_q4(&fargs);
+                if (fuse_unc || fuse_ver) {
+                    did_tail_op = true;
+                }
+            } else {
+                for (uint32_t k = 0u; k < chunk; ++k) {
+                    ckt->encode_group_q4(&grps[i + k]);
+                }
+            }
+            i += chunk;
+            if (verify_nz_opt != nullptr && *verify_nz_opt != 0u) {
+                return true;
+            }
+        }
+    }
+    return did_tail_op;
+}
+
+inline uint32_t clay_popcnt64_sw(uint64_t x) noexcept {
+    uint32_t c = 0u;
+    while (x != 0u) {
+        x &= (x - 1u);
+        ++c;
+    }
+    return c;
+}
+
+/* Iterative / non-template Tarjan SCC over N <= 256 planes (0 recursion lambda templates, 0 heap alloc). */
+struct ClayTarjanFrame {
+    uint16_t v;
+    uint16_t edge_idx;
+};
+
+LYNX_NOINLINE uint32_t clay_tarjan_scc_planes(
+    uint32_t        n_planes,
+    const uint16_t* adj_head,
+    const uint16_t* adj_to,
+    const uint16_t* adj_cnt,
+    uint16_t*       out_comp_nodes,
+    uint16_t*       out_comp_beg,
+    uint16_t*       out_comp_len,
+    uint16_t*       out_comp_of) noexcept {
+    int32_t  indices[256];
+    int32_t  low[256];
+    uint8_t  on_st[256];
+    uint16_t st[256];
+    ClayTarjanFrame call_st[256];
+    for (uint32_t i = 0u; i < n_planes; ++i) {
+        indices[i] = -1;
+        low[i]     = 0;
+        on_st[i]   = 0u;
+    }
+    int32_t  cur_idx   = 0;
+    uint32_t st_sz     = 0u;
+    uint32_t n_sccs    = 0u;
+    uint32_t node_cur  = 0u;
+
+    for (uint32_t root = 0u; root < n_planes; ++root) {
+        if (indices[root] != -1) continue;
+        uint32_t cs_sz = 0u;
+        indices[root]  = cur_idx;
+        low[root]      = cur_idx;
+        ++cur_idx;
+        st[st_sz++]    = static_cast<uint16_t>(root);
+        on_st[root]    = 1u;
+        call_st[cs_sz++] = ClayTarjanFrame{ static_cast<uint16_t>(root), 0u };
+
+        while (cs_sz > 0u) {
+            ClayTarjanFrame& fr = call_st[cs_sz - 1u];
+            const uint32_t v    = fr.v;
+            if (fr.edge_idx < adj_cnt[v]) {
+                const uint32_t w = adj_to[adj_head[v] + fr.edge_idx];
+                ++fr.edge_idx;
+                if (indices[w] == -1) {
+                    indices[w] = cur_idx;
+                    low[w]     = cur_idx;
+                    ++cur_idx;
+                    st[st_sz++] = static_cast<uint16_t>(w);
+                    on_st[w]    = 1u;
+                    call_st[cs_sz++] = ClayTarjanFrame{ static_cast<uint16_t>(w), 0u };
+                } else if (on_st[w] != 0u && indices[w] < low[v]) {
+                    low[v] = indices[w];
+                }
+            } else {
+                --cs_sz;
+                if (cs_sz > 0u) {
+                    const uint32_t pv = call_st[cs_sz - 1u].v;
+                    if (low[v] < low[pv]) {
+                        low[pv] = low[v];
+                    }
+                }
+                if (low[v] == indices[v]) {
+                    const uint32_t beg = node_cur;
+                    while (true) {
+                        const uint16_t w = st[--st_sz];
+                        on_st[w] = 0u;
+                        out_comp_nodes[node_cur++] = w;
+                        if (w == v) break;
+                    }
+                    const uint32_t clen = node_cur - beg;
+                    /* Insertion-sort component planes ascending for deterministic matrix order. */
+                    for (uint32_t a = 1u; a < clen; ++a) {
+                        const uint16_t kv = out_comp_nodes[beg + a];
+                        uint32_t b = a;
+                        while (b > 0u && out_comp_nodes[beg + b - 1u] > kv) {
+                            out_comp_nodes[beg + b] = out_comp_nodes[beg + b - 1u];
+                            --b;
+                        }
+                        out_comp_nodes[beg + b] = kv;
+                    }
+                    for (uint32_t a = 0u; a < clen; ++a) {
+                        out_comp_of[out_comp_nodes[beg + a]] = static_cast<uint16_t>(n_sccs);
+                    }
+                    out_comp_beg[n_sccs] = static_cast<uint16_t>(beg);
+                    out_comp_len[n_sccs] = static_cast<uint16_t>(clen);
+                    ++n_sccs;
+                }
+            }
+        }
+    }
+    return n_sccs;
+}
+
+LYNX_NOINLINE bool clay_invert_square_u8(
+    uint32_t       n,
+    const uint8_t* mat,
+    uint32_t       mat_stride,
+    uint8_t*       out_inv,
+    uint32_t       inv_stride) noexcept {
+    if (n == 0u || n > 64u) return false;
+    uint8_t aug[64u * 128u];
+    const uint32_t st = 2u * n;
+    for (uint32_t r = 0u; r < n; ++r) {
+        std::memset(aug + r * st, 0, st);
+        std::memcpy(aug + r * st, mat + r * mat_stride, n);
+        aug[r * st + n + r] = 1u;
+    }
+    for (uint32_t c = 0u; c < n; ++c) {
+        uint32_t piv = n;
+        for (uint32_t r = c; r < n; ++r) {
+            if (aug[r * st + c] != 0u) {
+                piv = r;
+                break;
+            }
+        }
+        if (piv == n) return false;
+        if (piv != c) {
+            uint8_t* ra = aug + c * st;
+            uint8_t* rb = aug + piv * st;
+            for (uint32_t j = c; j < st; ++j) {
+                const uint8_t t = ra[j];
+                ra[j] = rb[j];
+                rb[j] = t;
+            }
+        }
+        uint8_t* rp = aug + c * st;
+        const uint8_t iv = gf_inv(rp[c]);
+        if (iv != 1u) {
+            for (uint32_t j = c; j < st; ++j) {
+                rp[j] = gf_mul(rp[j], iv);
+            }
+        }
+        for (uint32_t r = 0u; r < n; ++r) {
+            if (r != c && aug[r * st + c] != 0u) {
+                const uint8_t f = aug[r * st + c];
+                uint8_t* rr = aug + r * st;
+                for (uint32_t j = c; j < st; ++j) {
+                    rr[j] = static_cast<uint8_t>(rr[j] ^ gf_mul(f, rp[j]));
+                }
+            }
+        }
+    }
+    for (uint32_t r = 0u; r < n; ++r) {
+        std::memcpy(out_inv + r * inv_stride, aug + r * st + n, n);
+    }
+    return true;
+}
+
+/* B2 (C7): Shared 16-plane pivot-equation Tarjan-SCC factored Stage-2 plan (with U_f < U_d dense fallback guard). */
+struct ClayFactoredStage2Plan16 {
+    uint32_t    n_waves;
+    uint16_t    wave_tile_beg[8];
+    uint16_t    wave_tile_cnt[8];
+    std::size_t tile_count;
+    std::size_t col_cursor;
+    std::size_t base_nc[24];
+    std::size_t base_col_off[24];
+    uint8_t     base_n_rows[24];
+    uint8_t     out_ei[24][4];
+    uint32_t    out_local_z[24][4];
+    uint8_t     col_is_rec[1024]; /* 0 = syn_buf(col_aux=sr), 1 = out_recovered(col_aux=ei) */
+    uint8_t     col_aux[1024];
+    uint32_t    col_local_z[1024];
+    uint8_t     base_col_w[1024u * 4u];
+};
+
+LYNX_NOINLINE void build_factored_stage2_16(
+    uint32_t                  k,
+    uint8_t                   coupling_c,
+    const uint8_t             v_raw[4][kClayMaxMotherN],
+    bool                      is_two_groups,
+    uint32_t                  grp_b,
+    uint32_t                  s_a,
+    uint32_t                  s_b,
+    const uint32_t*           erased_nodes,
+    uint32_t                  num_erased,
+    const uint8_t*            left_inv,
+    const uint8_t             rho_scale[4],
+    ClayFactoredStage2Plan16* out_s2) noexcept {
+    std::memset(out_s2, 0, sizeof(*out_s2));
+    const uint32_t k_cols = 16u * num_erased;
+    const uint8_t  eff_rho[4] = {
+        rho_scale ? rho_scale[0] : static_cast<uint8_t>(1u),
+        rho_scale ? rho_scale[1] : static_cast<uint8_t>(1u),
+        rho_scale ? rho_scale[2] : static_cast<uint8_t>(1u),
+        rho_scale ? rho_scale[3] : static_cast<uint8_t>(1u)
+    };
+    auto map_lz = [&](uint32_t sz) noexcept -> uint32_t {
+        return is_two_groups ? ((sz & 3u) * s_a + (sz >> 2u) * s_b) : sz;
+    };
+
+    /* 1. Compute dense baseline support & U_dense. */
+    uint64_t supp_mask[64]{};
+    uint8_t  row_order[64]{};
+    uint64_t all_supp = 0u;
+    for (uint32_t r = 0u; r < k_cols; ++r) {
+        const uint8_t* lrow = left_inv + static_cast<std::size_t>(r) * 64u;
+        uint64_t m = 0u;
+        for (uint32_t eq = 0u; eq < 64u; ++eq) {
+            if (lrow[eq] != 0u) {
+                m |= (UINT64_C(1) << eq);
+            }
+        }
+        supp_mask[r] = m;
+        row_order[r] = static_cast<uint8_t>(r);
+        all_supp    |= m;
+    }
+    for (uint32_t i = 1u; i < k_cols; ++i) {
+        const uint8_t  key = row_order[i];
+        const uint64_t km  = supp_mask[key];
+        uint32_t j = i;
+        while (j > 0u && supp_mask[row_order[j - 1u]] > km) {
+            row_order[j] = row_order[j - 1u];
+            --j;
+        }
+        row_order[j] = key;
+    }
+    uint32_t u_dense = 0u;
+    const uint32_t dense_tiles = k_cols >> 2u;
+    for (uint32_t ti = 0u; ti < dense_tiles; ++ti) {
+        const uint64_t um = supp_mask[row_order[ti * 4u + 0u]] |
+                            supp_mask[row_order[ti * 4u + 1u]] |
+                            supp_mask[row_order[ti * 4u + 2u]] |
+                            supp_mask[row_order[ti * 4u + 3u]];
+        u_dense += clay_popcnt64_sw(um);
+    }
+
+    auto emit_dense = [&]() noexcept {
+        out_s2->n_waves          = 1u;
+        out_s2->wave_tile_beg[0] = 0u;
+        out_s2->wave_tile_cnt[0] = static_cast<uint16_t>(dense_tiles);
+        out_s2->tile_count       = dense_tiles;
+        std::size_t cur = 0u;
+        for (uint32_t ti = 0u; ti < dense_tiles; ++ti) {
+            const uint32_t r0 = row_order[ti * 4u + 0u];
+            const uint32_t r1 = row_order[ti * 4u + 1u];
+            const uint32_t r2 = row_order[ti * 4u + 2u];
+            const uint32_t r3 = row_order[ti * 4u + 3u];
+            const uint64_t um = supp_mask[r0] | supp_mask[r1] | supp_mask[r2] | supp_mask[r3];
+            const uint8_t* lr0 = left_inv + static_cast<std::size_t>(r0) * 64u;
+            const uint8_t* lr1 = left_inv + static_cast<std::size_t>(r1) * 64u;
+            const uint8_t* lr2 = left_inv + static_cast<std::size_t>(r2) * 64u;
+            const uint8_t* lr3 = left_inv + static_cast<std::size_t>(r3) * 64u;
+            out_s2->base_col_off[ti] = cur;
+            std::size_t nc = 0u;
+            for (uint32_t eq = 0u; eq < 64u; ++eq) {
+                if (((um >> eq) & UINT64_C(1)) != 0u) {
+                    const uint32_t sr = eq >> 4u;
+                    const uint32_t sz = eq & 15u;
+                    const uint8_t  rs = eff_rho[sr];
+                    out_s2->col_is_rec[cur + nc]  = 0u;
+                    out_s2->col_aux[cur + nc]     = static_cast<uint8_t>(sr);
+                    out_s2->col_local_z[cur + nc] = map_lz(sz);
+                    uint8_t* w = out_s2->base_col_w + (cur + nc) * 4u;
+                    w[0] = gf_mul(lr0[eq], rs);
+                    w[1] = gf_mul(lr1[eq], rs);
+                    w[2] = gf_mul(lr2[eq], rs);
+                    w[3] = gf_mul(lr3[eq], rs);
+                    ++nc;
+                }
+            }
+            cur += nc;
+            out_s2->base_nc[ti]     = nc;
+            out_s2->base_n_rows[ti] = 4u;
+            const uint32_t rr[4] = { r0, r1, r2, r3 };
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                out_s2->out_ei[ti][d]      = static_cast<uint8_t>(rr[d] >> 4u);
+                out_s2->out_local_z[ti][d] = map_lz(rr[d] & 15u);
+            }
+        }
+        out_s2->col_cursor = cur;
+    };
+
+    if (num_erased <= 1u || clay_popcnt64_sw(all_supp) != k_cols) {
+        emit_dense();
+        return;
+    }
+
+    /* 2. Build 64 x k_cols system matrix A and 16-plane dependency graph over piv_eqs (all_supp). */
+    uint8_t A[64][64]{};
+    uint8_t blk[64][16];
+    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+        if (is_two_groups) {
+            build_two_groups_node_block_raw(k, coupling_c, v_raw, grp_b, erased_nodes[ni], blk);
+        } else {
+            build_shared16_node_block_raw(k, coupling_c, v_raw, erased_nodes[ni], blk);
+        }
+        for (uint32_t eq = 0u; eq < 64u; ++eq) {
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                A[eq][ni * 16u + z] = blk[eq][z];
+            }
+        }
+    }
+
+    uint16_t adj_mask[16]{};
+    for (uint32_t z1 = 0u; z1 < 16u; ++z1) {
+        for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+            const uint32_t col = ni * 16u + z1;
+            for (uint32_t eq = 0u; eq < 64u; ++eq) {
+                if (((all_supp >> eq) & UINT64_C(1)) == 0u) continue;
+                const uint32_t z2 = eq & 15u;
+                if (z2 != z1 && A[eq][col] != 0u) {
+                    adj_mask[z2] = static_cast<uint16_t>(adj_mask[z2] | (1u << z1));
+                }
+            }
+        }
+    }
+    uint16_t adj_head[16]{};
+    uint16_t adj_cnt[16]{};
+    uint16_t adj_to[256]{};
+    uint16_t e_cur = 0u;
+    for (uint32_t z = 0u; z < 16u; ++z) {
+        adj_head[z] = e_cur;
+        uint16_t m = adj_mask[z];
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            if (((m >> w) & 1u) != 0u) {
+                adj_to[e_cur++] = static_cast<uint16_t>(w);
+            }
+        }
+        adj_cnt[z] = static_cast<uint16_t>(e_cur - adj_head[z]);
+    }
+
+    uint16_t comp_nodes[16]{};
+    uint16_t comp_beg[16]{};
+    uint16_t comp_len[16]{};
+    uint16_t comp_of[16]{};
+    const uint32_t n_sccs = clay_tarjan_scc_planes(
+        16u, adj_head, adj_to, adj_cnt, comp_nodes, comp_beg, comp_len, comp_of);
+    if (n_sccs <= 1u) {
+        emit_dense();
+        return;
+    }
+
+    /* 3. Factor each SCC subsystem over piv_eqs and verify bit-exactness + wave levels. */
+    uint8_t  row_w[64][128]{}; /* row_w[col][0..63] = syn eq, [64..127] = 64 + prev_col */
+    uint64_t row_lo[64]{};
+    uint64_t row_hi[64]{};
+    uint8_t  row_wave[64]{};
+    uint8_t  w_lvl[16]{};
+    uint32_t max_wl = 0u;
+    for (uint32_t ci = 0u; ci < n_sccs; ++ci) {
+        uint8_t lv = 0u;
+        for (uint32_t a = 0u; a < comp_len[ci]; ++a) {
+            const uint32_t z = comp_nodes[comp_beg[ci] + a];
+            for (uint32_t ei = 0u; ei < adj_cnt[z]; ++ei) {
+                const uint32_t dc = comp_of[adj_to[adj_head[z] + ei]];
+                if (dc != ci && static_cast<uint8_t>(w_lvl[dc] + 1u) > lv) {
+                    lv = static_cast<uint8_t>(w_lvl[dc] + 1u);
+                }
+            }
+        }
+        w_lvl[ci] = lv;
+        if (lv > max_wl) max_wl = lv;
+    }
+    if (max_wl + 1u > 8u) {
+        emit_dense();
+        return;
+    }
+
+    uint8_t  solved_cols[64];
+    uint32_t n_solved = 0u;
+    uint8_t  sub_A[64u * 64u];
+    uint8_t  B_inv[64u * 64u];
+
+    for (uint32_t ci = 0u; ci < n_sccs; ++ci) {
+        const uint32_t clen = comp_len[ci];
+        if (clen * num_erased > 16u) {
+            emit_dense();
+            return;
+        }
+        uint8_t comp_cols[64];
+        uint32_t n_cc = 0u;
+        for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+            for (uint32_t a = 0u; a < clen; ++a) {
+                comp_cols[n_cc++] = static_cast<uint8_t>(ni * 16u + comp_nodes[comp_beg[ci] + a]);
+            }
+        }
+        uint8_t comp_eqs[64];
+        uint32_t n_ce = 0u;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            for (uint32_t a = 0u; a < clen; ++a) {
+                const uint32_t eq = r * 16u + comp_nodes[comp_beg[ci] + a];
+                if (((all_supp >> eq) & UINT64_C(1)) != 0u) {
+                    comp_eqs[n_ce++] = static_cast<uint8_t>(eq);
+                }
+            }
+        }
+        if (n_ce != n_cc) {
+            emit_dense();
+            return;
+        }
+        for (uint32_t qi = 0u; qi < n_ce; ++qi) {
+            for (uint32_t bi = 0u; bi < n_cc; ++bi) {
+                sub_A[qi * n_cc + bi] = A[comp_eqs[qi]][comp_cols[bi]];
+            }
+        }
+        if (!clay_invert_square_u8(n_cc, sub_A, n_cc, B_inv, n_cc)) {
+            emit_dense();
+            return;
+        }
+        for (uint32_t bi = 0u; bi < n_cc; ++bi) {
+            const uint32_t col = comp_cols[bi];
+            row_wave[col] = w_lvl[ci];
+            for (uint32_t qi = 0u; qi < n_ce; ++qi) {
+                const uint8_t v = B_inv[bi * n_cc + qi];
+                if (v != 0u) {
+                    const uint32_t eq = comp_eqs[qi];
+                    row_w[col][eq] = v;
+                    row_lo[col] |= (UINT64_C(1) << eq);
+                }
+            }
+            for (uint32_t si = 0u; si < n_solved; ++si) {
+                const uint32_t pcol = solved_cols[si];
+                uint8_t acc = 0u;
+                for (uint32_t qi = 0u; qi < n_ce; ++qi) {
+                    const uint8_t b = B_inv[bi * n_cc + qi];
+                    const uint8_t a = A[comp_eqs[qi]][pcol];
+                    if (b != 0u && a != 0u) {
+                        acc = static_cast<uint8_t>(acc ^ gf_mul(b, a));
+                    }
+                }
+                if (acc != 0u) {
+                    row_w[col][64u + pcol] = acc;
+                    row_hi[col] |= (UINT64_C(1) << pcol);
+                }
+            }
+        }
+        for (uint32_t bi = 0u; bi < n_cc; ++bi) {
+            solved_cols[n_solved++] = comp_cols[bi];
+        }
+    }
+
+    /* 4. Pack each wave's rows sorted by 128-bit support mask into 4-row tiles and guard U_fact < U_dense. */
+    uint32_t u_fact = 0u;
+    uint32_t total_tiles = 0u;
+    uint8_t  wave_rows[8][64]{};
+    uint32_t wave_rcnt[8]{};
+    for (uint32_t col = 0u; col < k_cols; ++col) {
+        const uint8_t wl = row_wave[col];
+        wave_rows[wl][wave_rcnt[wl]++] = static_cast<uint8_t>(col);
+    }
+    for (uint32_t wl = 0u; wl <= max_wl; ++wl) {
+        const uint32_t cnt = wave_rcnt[wl];
+        for (uint32_t i = 1u; i < cnt; ++i) {
+            const uint8_t  key = wave_rows[wl][i];
+            const uint64_t khi = row_hi[key];
+            const uint64_t klo = row_lo[key];
+            uint32_t j = i;
+            while (j > 0u) {
+                const uint8_t prev = wave_rows[wl][j - 1u];
+                if (row_hi[prev] > khi || (row_hi[prev] == khi && row_lo[prev] > klo)) {
+                    wave_rows[wl][j] = prev;
+                    --j;
+                } else {
+                    break;
+                }
+            }
+            wave_rows[wl][j] = key;
+        }
+        for (uint32_t i = 0u; i < cnt; i += 4u) {
+            const uint32_t nr = (cnt - i < 4u) ? (cnt - i) : 4u;
+            uint64_t ulo = 0u, uhi = 0u;
+            for (uint32_t d = 0u; d < nr; ++d) {
+                ulo |= row_lo[wave_rows[wl][i + d]];
+                uhi |= row_hi[wave_rows[wl][i + d]];
+            }
+            u_fact += clay_popcnt64_sw(ulo) + clay_popcnt64_sw(uhi);
+            ++total_tiles;
+        }
+    }
+    if (u_fact >= u_dense || total_tiles > 24u || u_fact > 1024u) {
+        emit_dense();
+        return;
+    }
+
+    out_s2->n_waves = max_wl + 1u;
+    std::size_t ti  = 0u;
+    std::size_t cur = 0u;
+    for (uint32_t wl = 0u; wl <= max_wl; ++wl) {
+        out_s2->wave_tile_beg[wl] = static_cast<uint16_t>(ti);
+        const uint32_t cnt = wave_rcnt[wl];
+        for (uint32_t i = 0u; i < cnt; i += 4u) {
+            const uint32_t nr = (cnt - i < 4u) ? (cnt - i) : 4u;
+            uint32_t rr[4] = { 0u, 0u, 0u, 0u };
+            uint64_t ulo = 0u, uhi = 0u;
+            for (uint32_t d = 0u; d < nr; ++d) {
+                rr[d] = wave_rows[wl][i + d];
+                ulo  |= row_lo[rr[d]];
+                uhi  |= row_hi[rr[d]];
+            }
+            out_s2->base_col_off[ti] = cur;
+            std::size_t nc = 0u;
+            for (uint32_t eq = 0u; eq < 64u; ++eq) {
+                if (((ulo >> eq) & UINT64_C(1)) != 0u) {
+                    const uint32_t sr = eq >> 4u;
+                    const uint32_t sz = eq & 15u;
+                    const uint8_t  rs = eff_rho[sr];
+                    out_s2->col_is_rec[cur + nc]  = 0u;
+                    out_s2->col_aux[cur + nc]     = static_cast<uint8_t>(sr);
+                    out_s2->col_local_z[cur + nc] = map_lz(sz);
+                    uint8_t* w = out_s2->base_col_w + (cur + nc) * 4u;
+                    w[0] = (nr > 0u) ? gf_mul(row_w[rr[0]][eq], rs) : 0u;
+                    w[1] = (nr > 1u) ? gf_mul(row_w[rr[1]][eq], rs) : 0u;
+                    w[2] = (nr > 2u) ? gf_mul(row_w[rr[2]][eq], rs) : 0u;
+                    w[3] = (nr > 3u) ? gf_mul(row_w[rr[3]][eq], rs) : 0u;
+                    ++nc;
+                }
+            }
+            for (uint32_t pcol = 0u; pcol < k_cols; ++pcol) {
+                if (((uhi >> pcol) & UINT64_C(1)) != 0u) {
+                    out_s2->col_is_rec[cur + nc]  = 1u;
+                    out_s2->col_aux[cur + nc]     = static_cast<uint8_t>(pcol >> 4u);
+                    out_s2->col_local_z[cur + nc] = map_lz(pcol & 15u);
+                    uint8_t* w = out_s2->base_col_w + (cur + nc) * 4u;
+                    w[0] = (nr > 0u) ? row_w[rr[0]][64u + pcol] : 0u;
+                    w[1] = (nr > 1u) ? row_w[rr[1]][64u + pcol] : 0u;
+                    w[2] = (nr > 2u) ? row_w[rr[2]][64u + pcol] : 0u;
+                    w[3] = (nr > 3u) ? row_w[rr[3]][64u + pcol] : 0u;
+                    ++nc;
+                }
+            }
+            cur += nc;
+            out_s2->base_nc[ti]     = nc;
+            out_s2->base_n_rows[ti] = static_cast<uint8_t>(nr);
+            for (uint32_t d = 0u; d < nr; ++d) {
+                out_s2->out_ei[ti][d]      = static_cast<uint8_t>(rr[d] >> 4u);
+                out_s2->out_local_z[ti][d] = map_lz(rr[d] & 15u);
+            }
+            ++ti;
+        }
+        out_s2->wave_tile_cnt[wl] = static_cast<uint16_t>(ti - out_s2->wave_tile_beg[wl]);
+    }
+    out_s2->tile_count = ti;
+    out_s2->col_cursor = cur;
+}
+
 void build_clay100_score_order(
     const ClayPlan& plan,
     const uint8_t   is_erased_mother[kClayMaxMotherN],
@@ -1510,7 +2218,9 @@ LYNX_NOINLINE void repair_single_q4_fast(
     uint8_t*              b_failed_buf,
     std::size_t           b_failed_cap,
     std::size_t           off_begin = 0u,
-    std::size_t           off_end   = SIZE_MAX) noexcept {
+    std::size_t           off_end   = SIZE_MAX,
+    uint32_t              zi_begin  = 0u,
+    uint32_t              zi_end    = UINT32_MAX) noexcept {
     if (off_end > subpacket_bytes) {
         off_end = subpacket_bytes;
     }
@@ -1541,7 +2251,12 @@ LYNX_NOINLINE void repair_single_q4_fast(
 
     /* For SHARED16 t <= 4 (e.g. 10+4: zero b_failed_buf roundtrip + direct NT stores!) or tiny buffer,
      * run direct 1-pass fused couple_matvec_r4_batch(mode=1) with optional NT stores! */
-    const bool use_direct_1pass = (rs_strip < 64u) ||
+    const uint32_t eff_zi_end = (zi_end > alpha_sub) ? alpha_sub : zi_end;
+    if (zi_begin >= eff_zi_end) {
+        return;
+    }
+    const bool partial_zi = (zi_begin != 0u) || (eff_zi_end < alpha_sub);
+    const bool use_direct_1pass = partial_zi || (rs_strip < 64u) ||
                                   (g.profile == LYNX_CLAY_SHARED16 && t <= 4u);
     if (use_direct_1pass) {
         const std::size_t shard_bytes = subpacket_bytes * static_cast<std::size_t>(alpha);
@@ -1556,10 +2271,9 @@ LYNX_NOINLINE void repair_single_q4_fast(
         ClayCoupleMatvecR4Args jobs[kBatch];
         std::size_t batch_cnt = 0u;
 
-        for (uint32_t hi = 0u; hi < alpha; hi += step_gf) {
-            const uint32_t base_z = hi + uf * s_gf;
-            for (uint32_t lo = 0u; lo < s_gf; ++lo) {
-                const uint32_t z = base_z + lo;
+        for (uint32_t zi = zi_begin; zi < eff_zi_end; ++zi) {
+            {
+                const uint32_t z = (zi / s_gf) * step_gf + uf * s_gf + (zi % s_gf);
                 std::size_t ns = 0u;
                 std::size_t np = 0u;
 
@@ -2284,7 +2998,9 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
     uint8_t*              syn_buf,
     std::size_t           syn_cap,
     std::size_t           off_begin = 0u,
-    std::size_t           off_end   = SIZE_MAX) noexcept {
+    std::size_t           off_end   = SIZE_MAX,
+    uint32_t              z_begin   = 0u,
+    uint32_t              z_end     = UINT32_MAX) noexcept {
     if (off_end > subpacket_bytes) {
         off_end = subpacket_bytes;
     }
@@ -2297,20 +3013,38 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
     const uint8_t       c    = g.coupling_c;
     const uint8_t       c1   = static_cast<uint8_t>(1u ^ c);
     const ClayKernelTable* ckt = plan->ckt;
+    const uint32_t eff_z_end = (z_end > alpha) ? alpha : z_end;
+    if (z_begin >= eff_z_end) {
+        return LYNX_SUCCESS;
+    }
+    const bool partial_z = (z_begin != 0u) || (eff_z_end < alpha);
 
-    /* 1x-DRAM-read fiber-coupled syndrome verifier when strip >= 512B (e.g. SHARED16: 1.6x faster!).
-     * Smaller strips (e.g. 64B on Clay 100) keep single-pass couple_matvec_r4_batch(mode=2, 4 KiB). */
+    /* 1x-DRAM-read fiber-coupled syndrome verifier when strip >= 512B (e.g. SHARED16: 60S -> 28S!).
+     * Smaller strips (e.g. 64B on Clay 100) or partial_z chunks keep single-pass mode=2. */
     const std::size_t denom = static_cast<std::size_t>(alpha) * 4u;
-    std::size_t v_strip = (syn_buf != nullptr && denom > 0u) ? (syn_cap / denom) : 0u;
+    std::size_t v_strip = (!partial_z && syn_buf != nullptr && denom > 0u) ? (syn_cap / denom) : 0u;
     v_strip &= ~static_cast<std::size_t>(63u);
     if (v_strip > 2048u) {
         v_strip = 2048u;
     }
     if (v_strip >= 512u) {
+        /* Order active groups by dim_stride so same-axis groups pair cleanly (Clay101: 2 passes, 60S->28S!). */
+        const uint32_t s_par = plan->base.dim_stride[t - 1u];
+        uint32_t grp_order[kClayMaxT];
+        uint32_t go_cnt = 0u;
+        for (uint32_t grp = 0u; grp < t; ++grp) {
+            if (plan->base.dim_stride[grp] != s_par) grp_order[go_cnt++] = grp;
+        }
+        for (uint32_t grp = 0u; grp < t; ++grp) {
+            if (plan->base.dim_stride[grp] == s_par) grp_order[go_cnt++] = grp;
+        }
+
         ClayEncodeGroupQ4Args gargs_arr[kClayMaxT];
         uint32_t grp_ext[kClayMaxT][4];
-        for (uint32_t grp = 0u; grp < t; ++grp) {
-            ClayEncodeGroupQ4Args& ga = gargs_arr[grp];
+        uint32_t n_act = 0u;
+        for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
+            const uint32_t grp = grp_order[gi];
+            ClayEncodeGroupQ4Args& ga = gargs_arr[n_act];
             std::memset(&ga, 0, sizeof(ga));
             uint32_t rc_cnt = 0u;
             uint32_t v_pos  = 3u;
@@ -2318,14 +3052,15 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
                 const uint32_t m   = (grp << 2u) | j;
                 const uint32_t ext = mother_to_ext[m];
                 if (ext != UINT32_MAX) {
-                    ga.slot_perm[rc_cnt] = static_cast<uint8_t>(j);
-                    grp_ext[grp][rc_cnt] = ext;
-                    ga.l2p_ptrs[rc_cnt]  = maps.node_l2p[ext];
+                    ga.slot_perm[rc_cnt]   = static_cast<uint8_t>(j);
+                    grp_ext[n_act][rc_cnt] = ext;
+                    ga.l2p_ptrs[rc_cnt]    = maps.node_l2p[ext];
                     ++rc_cnt;
                 } else {
                     ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
                 }
             }
+            if (rc_cnt == 0u) continue;
             ga.real_cnt = static_cast<uint8_t>(rc_cnt);
             for (uint32_t pos = 0u; pos < 4u; ++pos) {
                 const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
@@ -2341,27 +3076,27 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
             ga.alpha           = alpha;
             ga.dim_stride      = plan->base.dim_stride[grp];
             ga.coupling_c      = c;
+            ++n_act;
         }
+        uint8_t dummy_rs[4];
+        (void)clay_try_prenorm_groups_q4(gargs_arr, n_act, c, c1, dummy_rs);
 
         for (std::size_t off = off_begin; off < off_end; off += v_strip) {
             const std::size_t len = (off_end - off < v_strip)
                                         ? (off_end - off)
                                         : v_strip;
-            bool first = true;
-            for (uint32_t grp = 0u; grp < t; ++grp) {
-                ClayEncodeGroupQ4Args& ga = gargs_arr[grp];
-                if (ga.real_cnt == 0u) {
-                    continue;
-                }
+            for (uint32_t ai = 0u; ai < n_act; ++ai) {
+                ClayEncodeGroupQ4Args& ga = gargs_arr[ai];
                 for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
-                    ga.data_ptrs[j] = all_shards[grp_ext[grp][j]] + off;
+                    ga.data_ptrs[j] = all_shards[grp_ext[ai][j]] + off;
                 }
-                ga.len        = len;
-                ga.accumulate = first ? 0u : 1u;
-                ckt->encode_group_q4(&ga);
-                first = false;
+                ga.len = len;
             }
-            if (!first && !buffer_is_all_zero(syn_buf, static_cast<std::size_t>(alpha) * 4u * len)) {
+            uint32_t nz = 0u;
+            const bool did_ver = clay_run_grouped_stage1_q4(ckt, gargs_arr, n_act, nullptr, &nz);
+            if (did_ver) {
+                if (nz != 0u) return LYNX_DATA_CORRUPTED;
+            } else if (n_act > 0u && !buffer_is_all_zero(syn_buf, static_cast<std::size_t>(alpha) * 4u * len)) {
                 return LYNX_DATA_CORRUPTED;
             }
         }
@@ -2382,7 +3117,7 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
         uint32_t any_nz = 0u;
         std::size_t batch_cnt = 0u;
 
-        for (uint32_t z = 0u; z < alpha; ++z) {
+        for (uint32_t z = z_begin; z < eff_z_end; ++z) {
             std::size_t ns = 0u;
             std::size_t np = 0u;
             for (uint32_t grp = 0u; grp < t; ++grp) {
@@ -2779,36 +3514,15 @@ LYNX_NOINLINE void decode_shared16_fast(
     const uint32_t k_cols = 16u * num_erased;
     const ClayKernelTable* ckt = plan->ckt;
 
-    /* 1. Compute 64-bit column-support mask per output row. */
-    uint64_t supp_mask[64];
-    uint8_t  row_order[64];
-    for (uint32_t r = 0u; r < k_cols; ++r) {
-        const uint8_t* lrow = left_inv + static_cast<std::size_t>(r) * 64u;
-        uint64_t m = 0u;
-        for (uint32_t eq = 0u; eq < 64u; ++eq) {
-            if (lrow[eq] != 0u) {
-                m |= (UINT64_C(1) << eq);
-            }
-        }
-        supp_mask[r] = m;
-        row_order[r] = static_cast<uint8_t>(r);
-    }
-
-    /* Sort output rows by support mask so rows sharing sparse supports share 4-row tiles. */
-    for (uint32_t i = 1u; i < k_cols; ++i) {
-        const uint8_t  key = row_order[i];
-        const uint64_t km  = supp_mask[key];
-        uint32_t j = i;
-        while (j > 0u && supp_mask[row_order[j - 1u]] > km) {
-            row_order[j] = row_order[j - 1u];
-            --j;
-        }
-        row_order[j] = key;
-    }
-
+    /* 1. Compute active parity row mask & build B2 (C7) Tarjan-SCC factored Stage-2 wave plan. */
     uint64_t all_supp = 0u;
     for (uint32_t r = 0u; r < k_cols; ++r) {
-        all_supp |= supp_mask[r];
+        const uint8_t* lrow = left_inv + static_cast<std::size_t>(r) * 64u;
+        for (uint32_t eq = 0u; eq < 64u; ++eq) {
+            if (lrow[eq] != 0u) {
+                all_supp |= (UINT64_C(1) << eq);
+            }
+        }
     }
     uint32_t active_par_mask = 0u;
     for (uint32_t pr = 0u; pr < 4u; ++pr) {
@@ -2817,11 +3531,27 @@ LYNX_NOINLINE void decode_shared16_fast(
         }
     }
 
-    /* 2. Precompute Stage-1 1x-read encode_group_q4 descriptors for all active groups. */
+    ClayFactoredStage2Plan16 s2{};
+    build_factored_stage2_16(
+        g.k, c, plan->base.v_raw, false, 0u, 0u, 0u,
+        erased_nodes, num_erased, left_inv, nullptr, &s2);
+
+    /* 2. Order surviving groups by dim_stride so same-axis groups pair in L1d (B1). */
+    const uint32_t s_axis0 = plan->base.dim_stride[0];
+    uint32_t grp_order[kClayMaxT];
+    uint32_t go_cnt = 0u;
+    for (uint32_t grp = 0u; grp < t; ++grp) {
+        if (plan->base.dim_stride[grp] == s_axis0) grp_order[go_cnt++] = grp;
+    }
+    for (uint32_t grp = 0u; grp < t; ++grp) {
+        if (plan->base.dim_stride[grp] != s_axis0) grp_order[go_cnt++] = grp;
+    }
+
     ClayEncodeGroupQ4Args grp_args[kClayMaxT];
     uint32_t              grp_ext[kClayMaxT][4];
     uint32_t              n_active_grps = 0u;
-    for (uint32_t grp = 0u; grp < t; ++grp) {
+    for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
+        const uint32_t grp = grp_order[gi];
         ClayEncodeGroupQ4Args& ga = grp_args[n_active_grps];
         std::memset(&ga, 0, sizeof(ga));
         uint32_t rc_cnt = 0u;
@@ -2865,59 +3595,37 @@ LYNX_NOINLINE void decode_shared16_fast(
         ++n_active_grps;
     }
 
-    /* 3. Precompute Stage-2 compacted sparse 4-row tiles pointing to syn_buf[(z*4+r)*len]. */
-    constexpr std::size_t kShared16L1Strip = kShared16DecStrip;
-    const std::size_t tile_count = static_cast<std::size_t>(k_cols >> 2u);
-    const uint8_t*    tile_col_ptrs[1024];
-    uint8_t           tile_col_syn_slot[1024];
-    uint8_t           tile_col_w[1024 * 4u];
-    ClaySparse4RowTile tiles[16];
-    std::size_t       col_cursor = 0u;
-
-    for (std::size_t ti = 0u; ti < tile_count; ++ti) {
-        const uint32_t r0 = row_order[ti * 4u + 0u];
-        const uint32_t r1 = row_order[ti * 4u + 1u];
-        const uint32_t r2 = row_order[ti * 4u + 2u];
-        const uint32_t r3 = row_order[ti * 4u + 3u];
-        const uint64_t um = supp_mask[r0] | supp_mask[r1] | supp_mask[r2] | supp_mask[r3];
-        const uint8_t* lr0 = left_inv + static_cast<std::size_t>(r0) * 64u;
-        const uint8_t* lr1 = left_inv + static_cast<std::size_t>(r1) * 64u;
-        const uint8_t* lr2 = left_inv + static_cast<std::size_t>(r2) * 64u;
-        const uint8_t* lr3 = left_inv + static_cast<std::size_t>(r3) * 64u;
-
-        tiles[ti].col_ptrs = tile_col_ptrs + col_cursor;
-        tiles[ti].col_w    = tile_col_w + col_cursor * 4u;
-        std::size_t nc = 0u;
-        for (uint32_t eq = 0u; eq < 64u; ++eq) {
-            if (((um >> eq) & UINT64_C(1)) != 0u) {
-                const uint32_t sr       = eq >> 4u;
-                const uint32_t sz       = eq & 15u;
-                const uint32_t syn_slot = (sz << 2u) | sr;
-                tile_col_syn_slot[col_cursor + nc] = static_cast<uint8_t>(syn_slot);
-                tile_col_ptrs[col_cursor + nc]     = syn_buf + static_cast<std::size_t>(syn_slot) * kShared16L1Strip;
-                uint8_t* w = tile_col_w + (col_cursor + nc) * 4u;
-                w[0] = lr0[eq];
-                w[1] = lr1[eq];
-                w[2] = lr2[eq];
-                w[3] = lr3[eq];
-                ++nc;
-            }
+    /* 3. Precompute physical base pointers for Stage-2 outputs & recovered-plane inputs. */
+    uint8_t*       out_base[24][4]{};
+    const uint8_t* rec_col_base[1024]{};
+    for (std::size_t ti = 0u; ti < s2.tile_count; ++ti) {
+        for (uint32_t d = 0u; d < s2.base_n_rows[ti]; ++d) {
+            const uint32_t ei    = s2.out_ei[ti][d];
+            const uint32_t pslot = map_l2p(maps, erased_nodes[ei], s2.out_local_z[ti][d]);
+            out_base[ti][d] = out_recovered[ei] + static_cast<std::size_t>(pslot) * subpacket_bytes;
         }
-        col_cursor += nc;
-        tiles[ti].n_cols   = nc;
-        tiles[ti].n_rows   = 4u;
-        tiles[ti].reserved = 0u;
-
-        const uint32_t rr[4] = {r0, r1, r2, r3};
-        for (uint32_t d = 0u; d < 4u; ++d) {
-            const uint32_t ei    = rr[d] >> 4u;
-            const uint32_t z     = rr[d] & 15u;
-            const uint32_t pslot = map_l2p(maps, erased_nodes[ei], z);
-            tiles[ti].out_ptrs[d] = out_recovered[ei] + static_cast<std::size_t>(pslot) * subpacket_bytes + off_begin;
+    }
+    for (std::size_t ci = 0u; ci < s2.col_cursor; ++ci) {
+        if (s2.col_is_rec[ci] != 0u) {
+            const uint32_t ei    = s2.col_aux[ci];
+            const uint32_t pslot = map_l2p(maps, erased_nodes[ei], s2.col_local_z[ci]);
+            rec_col_base[ci] = out_recovered[ei] + static_cast<std::size_t>(pslot) * subpacket_bytes;
         }
     }
 
-    /* 4. L2-hot 2048 B strip sweep (128 KiB syn_buf): 1x-DRAM-read Stage 1 + compacted sparse Stage 2! */
+    /* 4. B1 L1d-hot 512 B strip sweep (32 KiB syn_buf <= 48 KiB Zen 5 L1d, +0 B workspace!):
+     *    same-axis paired Stage 1 + B2 wave-ordered factored Stage 2! */
+    constexpr std::size_t kShared16L1Strip = 2048u;
+    const uint8_t*     tile_col_ptrs[1024];
+    ClaySparse4RowTile tiles[24];
+    for (std::size_t ti = 0u; ti < s2.tile_count; ++ti) {
+        tiles[ti].col_ptrs = tile_col_ptrs + s2.base_col_off[ti];
+        tiles[ti].col_w    = s2.base_col_w + s2.base_col_off[ti] * 4u;
+        tiles[ti].n_cols   = s2.base_nc[ti];
+        tiles[ti].n_rows   = s2.base_n_rows[ti];
+        tiles[ti].reserved = 0u;
+    }
+
     for (std::size_t off = off_begin; off < off_end; off += kShared16L1Strip) {
         const std::size_t len = (off_end - off < kShared16L1Strip)
                                     ? (off_end - off)
@@ -2930,24 +3638,28 @@ LYNX_NOINLINE void decode_shared16_fast(
                 for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
                     ga.data_ptrs[j] = in_shards[grp_ext[gi][j]] + off;
                 }
-                ga.len        = len;
-                ga.accumulate = (gi == 0u) ? 0u : 1u;
-                ckt->encode_group_q4(&ga);
+                ga.len = len;
             }
+            (void)clay_run_grouped_stage1_q4(ckt, grp_args, n_active_grps, nullptr, nullptr);
         }
-        if (len != kShared16L1Strip) {
-            for (std::size_t ci = 0u; ci < col_cursor; ++ci) {
-                tile_col_ptrs[ci] = syn_buf + static_cast<std::size_t>(tile_col_syn_slot[ci]) * len;
-            }
-        }
-        ckt->sparse_matvec_4row_batch(tiles, tile_count, len);
 
-        if (off + len < off_end) {
-            for (std::size_t ti = 0u; ti < tile_count; ++ti) {
-                tiles[ti].out_ptrs[0] += len;
-                tiles[ti].out_ptrs[1] += len;
-                tiles[ti].out_ptrs[2] += len;
-                tiles[ti].out_ptrs[3] += len;
+        for (std::size_t ci = 0u; ci < s2.col_cursor; ++ci) {
+            if (s2.col_is_rec[ci] == 0u) {
+                const uint32_t syn_slot = (s2.col_local_z[ci] << 2u) | static_cast<uint32_t>(s2.col_aux[ci]);
+                tile_col_ptrs[ci] = syn_buf + static_cast<std::size_t>(syn_slot) * len;
+            } else {
+                tile_col_ptrs[ci] = rec_col_base[ci] + off;
+            }
+        }
+        for (std::size_t ti = 0u; ti < s2.tile_count; ++ti) {
+            for (uint32_t d = 0u; d < s2.base_n_rows[ti]; ++d) {
+                tiles[ti].out_ptrs[d] = out_base[ti][d] + off;
+            }
+        }
+        for (uint32_t wl = 0u; wl < s2.n_waves; ++wl) {
+            if (s2.wave_tile_cnt[wl] > 0u) {
+                ckt->sparse_matvec_4row_batch(
+                    tiles + s2.wave_tile_beg[wl], s2.wave_tile_cnt[wl], len);
             }
         }
     }
@@ -3078,6 +3790,11 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
         ++n_active;
     }
 
+    uint8_t sg_row_scale[4] = { 1u, 1u, 1u, 1u };
+    if (num_erased == 4u) {
+        (void)clay_try_prenorm_groups_q4(gargs_arr, n_active, c, c1, sg_row_scale);
+    }
+
     const std::size_t eff_strip   = strip;
     const std::size_t shard_bytes = subpacket_bytes * static_cast<std::size_t>(alpha);
     if (off_begin >= off_end) {
@@ -3087,18 +3804,12 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
         const std::size_t len = (off_end - off < eff_strip)
                                     ? (off_end - off)
                                     : eff_strip;
-        if (n_active == 0u) {
-            std::memset(decode_scratch, 0, static_cast<std::size_t>(alpha) * 4u * len);
-        } else {
-            for (uint32_t ai = 0u; ai < n_active; ++ai) {
-                ClayEncodeGroupQ4Args& ga = gargs_arr[ai];
-                for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
-                    ga.data_ptrs[j] = in_shards[grp_ext[ai][j]] + off;
-                }
-                ga.len        = len;
-                ga.accumulate = (ai == 0u) ? 0u : 1u;
-                ckt->encode_group_q4(&ga);
+        for (uint32_t ai = 0u; ai < n_active; ++ai) {
+            ClayEncodeGroupQ4Args& ga = gargs_arr[ai];
+            for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
+                ga.data_ptrs[j] = in_shards[grp_ext[ai][j]] + off;
             }
+            ga.len = len;
         }
         if (num_erased == 4u) {
             ClayUncoupleParityQ4Args uargs{};
@@ -3106,6 +3817,7 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
                 const uint32_t ei = slot_ei[u];
                 uargs.parity_ptrs[u] = out_recovered[ei] + off;
                 uargs.l2p_ptrs[u]    = maps.node_l2p[erased_nodes[ei]];
+                uargs.row_scale[u]   = sg_row_scale[u];
             }
             uargs.b_par           = decode_scratch;
             uargs.subpacket_bytes = subpacket_bytes;
@@ -3115,9 +3827,22 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
             uargs.coupling_c      = c;
             const std::size_t nt_min_bytes =
                 (plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
-            uargs.use_nt_stores   = (shard_bytes >= nt_min_bytes && len >= 2048u) ? 1u : 0u;
-            ckt->uncouple_parity_q4(&uargs);
+            uargs.use_nt_stores   = (shard_bytes >= nt_min_bytes && len >= 2048u && (off & 63u) == 0u) ? 1u : 0u;
+            if (n_active == 0u) {
+                std::memset(decode_scratch, 0, static_cast<std::size_t>(alpha) * 4u * len);
+                ckt->uncouple_parity_q4(&uargs);
+            } else {
+                const bool did_unc = clay_run_grouped_stage1_q4(ckt, gargs_arr, n_active, &uargs, nullptr);
+                if (!did_unc) {
+                    ckt->uncouple_parity_q4(&uargs);
+                }
+            }
         } else {
+            if (n_active == 0u) {
+                std::memset(decode_scratch, 0, static_cast<std::size_t>(alpha) * 4u * len);
+            } else {
+                (void)clay_run_grouped_stage1_q4(ckt, gargs_arr, n_active, nullptr, nullptr);
+            }
             for (uint32_t hi = 0u; hi < alpha; hi += step_er) {
                 for (uint32_t lo = 0u; lo < s_er; ++lo) {
                     const uint32_t z_f[4] = {
@@ -3191,21 +3916,13 @@ struct Clay100RecCacheEntry {
  */
 /* BG-LX-07: Immutable hoisted two-group q == 4 recovery plan shared read-only across MT worker tiles! */
 struct alignas(64) ClayTwoGroupsQ4Plan {
-    uint8_t               left_inv[64u * 64u];
-    ClayEncodeGroupQ4Args grp_tmpl[kClayMaxT];
-    uint32_t              grp_ext[kClayMaxT][4];
-    uint32_t              n_active_grps;
-    uint32_t              other_strides[kClayMaxT];
-    uint32_t              n_other;
-    std::size_t           tile_count;
-    uint8_t               base_col_w[1024u * 4u];
-    std::size_t           base_nc[16];
-    std::size_t           base_col_off[16];
-    uint32_t              col_local_z[1024];
-    uint8_t               col_sr[1024];
-    uint8_t               out_ei[16][4];
-    uint32_t              out_local_z[16][4];
-    std::size_t           col_cursor;
+    uint8_t                  left_inv[64u * 64u];
+    ClayEncodeGroupQ4Args    grp_tmpl[kClayMaxT];
+    uint32_t                 grp_ext[kClayMaxT][4];
+    uint32_t                 n_active_grps;
+    uint32_t                 other_strides[kClayMaxT];
+    uint32_t                 n_other;
+    ClayFactoredStage2Plan16 s2;
 };
 
 LYNX_NOINLINE bool build_two_groups_q4_plan(
@@ -3230,33 +3947,15 @@ LYNX_NOINLINE bool build_two_groups_q4_plan(
     const uint8_t  c1     = static_cast<uint8_t>(1u ^ c);
     const uint32_t k_cols = 16u * num_erased;
 
-    uint64_t supp_mask[64];
-    uint8_t  row_order[64];
     uint64_t all_supp = 0u;
     for (uint32_t r = 0u; r < k_cols; ++r) {
         const uint8_t* lrow = out_p->left_inv + static_cast<std::size_t>(r) * 64u;
-        uint64_t m = 0u;
         for (uint32_t eq = 0u; eq < 64u; ++eq) {
             if (lrow[eq] != 0u) {
-                m |= (UINT64_C(1) << eq);
+                all_supp |= (UINT64_C(1) << eq);
             }
         }
-        supp_mask[r] = m;
-        row_order[r] = static_cast<uint8_t>(r);
-        all_supp |= m;
     }
-
-    for (uint32_t i = 1u; i < k_cols; ++i) {
-        const uint8_t  key = row_order[i];
-        const uint64_t km  = supp_mask[key];
-        uint32_t j = i;
-        while (j > 0u && supp_mask[row_order[j - 1u]] > km) {
-            row_order[j] = row_order[j - 1u];
-            --j;
-        }
-        row_order[j] = key;
-    }
-
     uint32_t active_par_mask = 0u;
     for (uint32_t pr = 0u; pr < 4u; ++pr) {
         if (((all_supp >> (pr * 16u)) & UINT64_C(0xFFFF)) != 0u) {
@@ -3264,50 +3963,62 @@ LYNX_NOINLINE bool build_two_groups_q4_plan(
         }
     }
 
+    const uint32_t s_top_2g = alpha >> 2u;
     uint32_t n_active_grps = 0u;
-    for (uint32_t grp = 0u; grp < t; ++grp) {
-        ClayEncodeGroupQ4Args& ga = out_p->grp_tmpl[n_active_grps];
-        std::memset(&ga, 0, sizeof(ga));
-        uint32_t rc_cnt = 0u;
-        uint32_t v_pos  = 3u;
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            const uint32_t m   = (grp << 2u) | j;
-            const uint32_t ext = mother_to_ext[m];
-            if (ext != UINT32_MAX && !is_erased_mother[m]) {
-                ga.slot_perm[rc_cnt]                  = static_cast<uint8_t>(j);
-                out_p->grp_ext[n_active_grps][rc_cnt] = ext;
-                ga.l2p_ptrs[rc_cnt]                   = maps.node_l2p[ext];
-                ++rc_cnt;
-            } else {
-                ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t grp = 0u; grp < t; ++grp) {
+            const bool is_top = (plan->base.dim_stride[grp] == s_top_2g);
+            if ((pass == 0u) != is_top) {
+                continue;
             }
-        }
-        if (rc_cnt == 0u) {
-            continue;
-        }
-        ga.real_cnt = static_cast<uint8_t>(rc_cnt);
-        for (uint32_t pos = 0u; pos < 4u; ++pos) {
-            const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
-            for (uint32_t r = 0u; r < 4u; ++r) {
-                if (((active_par_mask >> r) & 1u) == 0u) {
-                    ga.h_grp[r][pos]    = 0u;
-                    ga.h_grp_c[r][pos]  = 0u;
-                    ga.h_grp_c1[r][pos] = 0u;
-                    continue;
+            ClayEncodeGroupQ4Args& ga = out_p->grp_tmpl[n_active_grps];
+            std::memset(&ga, 0, sizeof(ga));
+            uint32_t rc_cnt = 0u;
+            uint32_t v_pos  = 3u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t m   = (grp << 2u) | j;
+                const uint32_t ext = mother_to_ext[m];
+                if (ext != UINT32_MAX && !is_erased_mother[m]) {
+                    ga.slot_perm[rc_cnt]                  = static_cast<uint8_t>(j);
+                    out_p->grp_ext[n_active_grps][rc_cnt] = ext;
+                    ga.l2p_ptrs[rc_cnt]                   = maps.node_l2p[ext];
+                    ++rc_cnt;
+                } else {
+                    ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
                 }
-                const uint8_t h = plan->base.v_raw[r][m];
-                ga.h_grp[r][pos]    = h;
-                ga.h_grp_c[r][pos]  = gf_mul(h, c);
-                ga.h_grp_c1[r][pos] = gf_mul(h, c1);
             }
+            if (rc_cnt == 0u) {
+                continue;
+            }
+            ga.real_cnt = static_cast<uint8_t>(rc_cnt);
+            for (uint32_t pos = 0u; pos < 4u; ++pos) {
+                const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    if (((active_par_mask >> r) & 1u) == 0u) {
+                        ga.h_grp[r][pos]    = 0u;
+                        ga.h_grp_c[r][pos]  = 0u;
+                        ga.h_grp_c1[r][pos] = 0u;
+                        continue;
+                    }
+                    const uint8_t h = plan->base.v_raw[r][m];
+                    ga.h_grp[r][pos]    = h;
+                    ga.h_grp_c[r][pos]  = gf_mul(h, c);
+                    ga.h_grp_c1[r][pos] = gf_mul(h, c1);
+                }
+            }
+            ga.subpacket_bytes = subpacket_bytes;
+            ga.alpha           = alpha;
+            ga.dim_stride      = plan->base.dim_stride[grp];
+            ga.coupling_c      = c;
+            ++n_active_grps;
         }
-        ga.subpacket_bytes = subpacket_bytes;
-        ga.alpha           = alpha;
-        ga.dim_stride      = plan->base.dim_stride[grp];
-        ga.coupling_c      = c;
-        ++n_active_grps;
     }
     out_p->n_active_grps = n_active_grps;
+
+    uint8_t rho_scale[4] = { 1u, 1u, 1u, 1u };
+    if (active_par_mask == 0x0Fu) {
+        (void)clay_try_prenorm_groups_q4(out_p->grp_tmpl, n_active_grps, c, c1, rho_scale);
+    }
 
     const uint32_t s_a = plan->base.dim_stride[grp_a];
     const uint32_t s_b = plan->base.dim_stride[grp_b];
@@ -3319,49 +4030,9 @@ LYNX_NOINLINE bool build_two_groups_q4_plan(
     }
     out_p->n_other = n_other;
 
-    const std::size_t tile_count = static_cast<std::size_t>(k_cols >> 2u);
-    out_p->tile_count = tile_count;
-    std::size_t col_cursor = 0u;
-
-    for (std::size_t ti = 0u; ti < tile_count; ++ti) {
-        const uint32_t r0 = row_order[ti * 4u + 0u];
-        const uint32_t r1 = row_order[ti * 4u + 1u];
-        const uint32_t r2 = row_order[ti * 4u + 2u];
-        const uint32_t r3 = row_order[ti * 4u + 3u];
-        const uint64_t um = supp_mask[r0] | supp_mask[r1] | supp_mask[r2] | supp_mask[r3];
-        const uint8_t* lr0 = out_p->left_inv + static_cast<std::size_t>(r0) * 64u;
-        const uint8_t* lr1 = out_p->left_inv + static_cast<std::size_t>(r1) * 64u;
-        const uint8_t* lr2 = out_p->left_inv + static_cast<std::size_t>(r2) * 64u;
-        const uint8_t* lr3 = out_p->left_inv + static_cast<std::size_t>(r3) * 64u;
-
-        out_p->base_col_off[ti] = col_cursor;
-        std::size_t nc = 0u;
-        for (uint32_t eq = 0u; eq < 64u; ++eq) {
-            if (((um >> eq) & UINT64_C(1)) != 0u) {
-                const uint32_t sr = eq >> 4u;
-                const uint32_t sz = eq & 15u;
-                out_p->col_sr[col_cursor + nc]      = static_cast<uint8_t>(sr);
-                out_p->col_local_z[col_cursor + nc] = (sz & 3u) * s_a + (sz >> 2u) * s_b;
-                uint8_t* w = out_p->base_col_w + (col_cursor + nc) * 4u;
-                w[0] = lr0[eq];
-                w[1] = lr1[eq];
-                w[2] = lr2[eq];
-                w[3] = lr3[eq];
-                ++nc;
-            }
-        }
-        col_cursor += nc;
-        out_p->base_nc[ti] = nc;
-
-        const uint32_t rr[4] = {r0, r1, r2, r3};
-        for (uint32_t d = 0u; d < 4u; ++d) {
-            const uint32_t ei = rr[d] >> 4u;
-            const uint32_t sz = rr[d] & 15u;
-            out_p->out_ei[ti][d]      = static_cast<uint8_t>(ei);
-            out_p->out_local_z[ti][d] = (sz & 3u) * s_a + (sz >> 2u) * s_b;
-        }
-    }
-    out_p->col_cursor = col_cursor;
+    build_factored_stage2_16(
+        g.k, c, plan->base.v_raw, true, grp_b, s_a, s_b,
+        erased_nodes, num_erased, out_p->left_inv, rho_scale, &out_p->s2);
     return true;
 }
 
@@ -3375,8 +4046,586 @@ LYNX_NOINLINE void decode_two_groups_q4_fast(
     const LayoutMaps&          maps,
     uint8_t*                   syn_buf,
     std::size_t                strip,
-    std::size_t                off_begin = 0u,
-    std::size_t                off_end   = SIZE_MAX) noexcept {
+    std::size_t                off_begin   = 0u,
+    std::size_t                off_end     = SIZE_MAX,
+    uint32_t                   hf_begin    = 0u,
+    uint32_t                   hf_end      = UINT32_MAX,
+    bool                       skip_stage1 = false) noexcept {
+    if (off_end > subpacket_bytes) {
+        off_end = subpacket_bytes;
+    }
+    if (off_begin >= off_end) {
+        return;
+    }
+    const ClayGeometry&             g     = plan->base.geom;
+    const uint32_t                  alpha = g.alpha;
+    const ClayKernelTable*          ckt   = plan->ckt;
+    const ClayFactoredStage2Plan16& s2    = p2g.s2;
+
+    ClayEncodeGroupQ4Args local_grps[kClayMaxT];
+    for (uint32_t gi = 0u; gi < p2g.n_active_grps; ++gi) {
+        local_grps[gi]       = p2g.grp_tmpl[gi];
+        local_grps[gi].b_par = syn_buf;
+    }
+
+    const uint32_t n_hyper    = alpha >> 4u;
+    const uint32_t eff_hf_end = (hf_end > n_hyper) ? n_hyper : hf_end;
+    if (hf_begin >= eff_hf_end) {
+        return;
+    }
+    const uint32_t hf_span = eff_hf_end - hf_begin;
+
+    static constexpr std::size_t kMaxBatchCols  = 1024u;
+    static constexpr uint32_t    kMaxBatchHyper = 8u;
+    uint32_t batch_hf = kMaxBatchHyper;
+    if (s2.col_cursor > 0u) {
+        const std::size_t fit = kMaxBatchCols / s2.col_cursor;
+        if (fit == 0u) {
+            batch_hf = 1u;
+        } else if (fit < static_cast<std::size_t>(batch_hf)) {
+            batch_hf = static_cast<uint32_t>(fit);
+        }
+    }
+    if (batch_hf > hf_span) {
+        batch_hf = hf_span;
+    }
+
+    const uint8_t*     batch_col_ptrs[kMaxBatchCols];
+    ClaySparse4RowTile batch_tiles[kMaxBatchHyper * 24u];
+
+    for (std::size_t off = off_begin; off < off_end; off += strip) {
+        const std::size_t len = (off_end - off < strip) ? (off_end - off) : strip;
+        if (!skip_stage1) {
+            if (p2g.n_active_grps == 0u) {
+                std::memset(syn_buf, 0, static_cast<std::size_t>(alpha) * 4u * len);
+            } else {
+                for (uint32_t gi = 0u; gi < p2g.n_active_grps; ++gi) {
+                    ClayEncodeGroupQ4Args& ga = local_grps[gi];
+                    for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
+                        ga.data_ptrs[j] = in_shards[p2g.grp_ext[gi][j]] + off;
+                    }
+                    ga.len        = len;
+                    ga.accumulate = (gi == 0u) ? 0u : 1u;
+                    ckt->encode_group_q4(&ga);
+                }
+            }
+        }
+
+        for (uint32_t hf0 = hf_begin; hf0 < eff_hf_end; hf0 += batch_hf) {
+            const uint32_t cur_b = (eff_hf_end - hf0 < batch_hf) ? (eff_hf_end - hf0) : batch_hf;
+            for (uint32_t bi = 0u; bi < cur_b; ++bi) {
+                const uint32_t hf = hf0 + bi;
+                uint32_t z_base = 0u;
+                uint32_t tmp_hf = hf;
+                for (uint32_t d = 0u; d < p2g.n_other; ++d) {
+                    z_base += (tmp_hf & 3u) * p2g.other_strides[d];
+                    tmp_hf >>= 2u;
+                }
+                const uint8_t** cptr_base = batch_col_ptrs + static_cast<std::size_t>(bi) * s2.col_cursor;
+                for (std::size_t ci = 0u; ci < s2.col_cursor; ++ci) {
+                    const uint32_t z_plane = z_base + s2.col_local_z[ci];
+                    if (s2.col_is_rec[ci] == 0u) {
+                        cptr_base[ci] = syn_buf +
+                            (static_cast<std::size_t>(z_plane) * 4u + static_cast<std::size_t>(s2.col_aux[ci])) * len;
+                    } else {
+                        const uint32_t ei    = s2.col_aux[ci];
+                        const uint32_t pslot = map_l2p(maps, erased_nodes[ei], z_plane);
+                        cptr_base[ci] = out_recovered[ei] +
+                            static_cast<std::size_t>(pslot) * subpacket_bytes + off;
+                    }
+                }
+            }
+            for (uint32_t wl = 0u; wl < s2.n_waves; ++wl) {
+                const std::size_t w_beg = s2.wave_tile_beg[wl];
+                const std::size_t w_cnt = s2.wave_tile_cnt[wl];
+                if (w_cnt == 0u) continue;
+                std::size_t out_idx = 0u;
+                for (uint32_t bi = 0u; bi < cur_b; ++bi) {
+                    const uint32_t hf = hf0 + bi;
+                    uint32_t z_base = 0u;
+                    uint32_t tmp_hf = hf;
+                    for (uint32_t d = 0u; d < p2g.n_other; ++d) {
+                        z_base += (tmp_hf & 3u) * p2g.other_strides[d];
+                        tmp_hf >>= 2u;
+                    }
+                    const uint8_t* const* cptr_base = batch_col_ptrs + static_cast<std::size_t>(bi) * s2.col_cursor;
+                    for (std::size_t wi = 0u; wi < w_cnt; ++wi) {
+                        const std::size_t ti = w_beg + wi;
+                        ClaySparse4RowTile& tl = batch_tiles[out_idx++];
+                        tl.col_ptrs = cptr_base + s2.base_col_off[ti];
+                        tl.col_w    = s2.base_col_w + s2.base_col_off[ti] * 4u;
+                        tl.n_cols   = s2.base_nc[ti];
+                        tl.n_rows   = s2.base_n_rows[ti];
+                        tl.reserved = 0u;
+                        for (uint32_t d = 0u; d < s2.base_n_rows[ti]; ++d) {
+                            const uint32_t ei    = s2.out_ei[ti][d];
+                            const uint32_t z_out = z_base + s2.out_local_z[ti][d];
+                            const uint32_t pslot = map_l2p(maps, erased_nodes[ei], z_out);
+                            tl.out_ptrs[d] = out_recovered[ei] +
+                                static_cast<std::size_t>(pslot) * subpacket_bytes + off;
+                        }
+                    }
+                }
+                ckt->sparse_matvec_4row_batch(batch_tiles, out_idx, len);
+            }
+        }
+    }
+}
+
+/*
+ * B3 (C1/C2): 3- and 4-group Clay 100 Hyper-Fiber Tarjan-SCC Frontier Plan (~21.6 KiB POD):
+ *   - Stage 1 folds ALL t groups (100%-surviving AND partially-erased!) via encode_group_q4
+ *     directly into syn_buf (full 4 * alpha * strip, +0 B workspace, 0 eff_strip halving!).
+ *   - Stage 2 solves the 64-plane (3-group) or 256-plane (4-group) hyper-fiber via <= 5
+ *     dependency-ordered SCC waves (max_scc_unknowns <= 8 across all 18,400 patterns for k=6..20!).
+ */
+struct alignas(64) ClayMultiGroupFrontierQ4Plan {
+    ClayEncodeGroupQ4Args grp_tmpl[kClayMaxT];
+    uint32_t              grp_ext[kClayMaxT][4];
+    uint32_t              n_active_grps;
+    uint32_t              other_strides[kClayMaxT];
+    uint32_t              n_other;
+    uint32_t              n_hyper;
+    uint32_t              n_waves;
+    uint16_t              wave_tile_beg[8];
+    uint16_t              wave_tile_cnt[8];
+    std::size_t           tile_count;
+    std::size_t           col_cursor;
+    uint16_t              base_nc[264];
+    uint16_t              base_col_off[264];
+    uint8_t               base_n_rows[264];
+    uint8_t               out_ei[264][4];
+    uint16_t              out_local_z[264][4];
+    uint8_t               col_is_rec[2304]; /* 0 = syn_buf(sr), 1 = out_recovered(ei) */
+    uint8_t               col_aux[2304];
+    uint16_t              col_local_z[2304];
+    uint8_t               base_col_w[2304u * 4u];
+};
+
+struct ClayMgIncEntry {
+    uint8_t  ni;
+    uint16_t z1;
+    uint8_t  coeff;
+};
+
+struct ClayMgRowDesc {
+    uint8_t  ei;
+    uint16_t z;
+    uint8_t  n_src;
+    uint8_t  src_is_rec[36];
+    uint8_t  src_aux[36];
+    uint16_t src_z[36];
+    uint8_t  src_w[36];
+};
+
+LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
+    const ClayEnginePlan*         plan,
+    const uint32_t*               erased_nodes,
+    uint32_t                      num_erased,
+    std::size_t                   subpacket_bytes,
+    const LayoutMaps&             maps,
+    const uint32_t                mother_to_ext[kClayMaxMotherN],
+    const uint8_t                 is_erased_mother[kClayMaxMotherN],
+    ClayMultiGroupFrontierQ4Plan* out_p) noexcept {
+    if (num_erased < 3u || num_erased > 4u) {
+        return false;
+    }
+    std::memset(out_p, 0, sizeof(*out_p));
+    const ClayGeometry& g     = plan->base.geom;
+    const uint32_t      t     = g.t;
+    const uint32_t      k     = g.k;
+    const uint32_t      k0    = g.k0;
+    const uint32_t      alpha = g.alpha;
+    const uint8_t       c     = g.coupling_c;
+    const uint8_t       c1    = static_cast<uint8_t>(1u ^ c);
+
+    uint32_t erased_grps[4]{};
+    uint32_t ng = 0u;
+    uint8_t  g_to_dim[kClayMaxT];
+    std::memset(g_to_dim, 0xFF, sizeof(g_to_dim));
+    for (uint32_t grp = 0u; grp < t; ++grp) {
+        if ((is_erased_mother[(grp << 2u) | 0u] |
+             is_erased_mother[(grp << 2u) | 1u] |
+             is_erased_mother[(grp << 2u) | 2u] |
+             is_erased_mother[(grp << 2u) | 3u]) != 0u) {
+            if (ng >= 4u) return false;
+            g_to_dim[grp]     = static_cast<uint8_t>(ng);
+            erased_grps[ng++] = grp;
+        } else {
+            out_p->other_strides[out_p->n_other++] = plan->base.dim_stride[grp];
+        }
+    }
+    if (ng < 3u || ng > 4u) {
+        return false;
+    }
+    const uint32_t n_planes = UINT32_C(1) << (2u * ng); /* 64 or 256 */
+    if (alpha < n_planes) {
+        return false;
+    }
+    out_p->n_hyper = alpha >> (2u * ng);
+
+    uint32_t e_strides[4];
+    for (uint32_t di = 0u; di < ng; ++di) {
+        e_strides[di] = plan->base.dim_stride[erased_grps[di]];
+    }
+    auto map_lz = [&](uint32_t sz) noexcept -> uint16_t {
+        uint32_t acc = 0u;
+        for (uint32_t di = 0u; di < ng; ++di) {
+            acc += ((sz >> (2u * di)) & 3u) * e_strides[di];
+        }
+        return static_cast<uint16_t>(acc);
+    };
+
+    /* Canonical parity row set J ({erased parity rows} U {first n_ud surviving parity rows}). */
+    bool     par_er[4] = { false, false, false, false };
+    uint32_t n_ud      = 0u;
+    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+        if (erased_nodes[ni] >= k) {
+            const uint32_t pr = erased_nodes[ni] - k;
+            if (pr >= 4u) return false;
+            par_er[pr] = true;
+        } else {
+            ++n_ud;
+        }
+    }
+    bool     in_J[4] = { par_er[0], par_er[1], par_er[2], par_er[3] };
+    uint32_t n_sr    = 0u;
+    for (uint32_t pr = 0u; pr < 4u; ++pr) {
+        if (!in_J[pr] && n_sr < n_ud) {
+            in_J[pr] = true;
+            ++n_sr;
+        }
+    }
+    uint32_t j_rows[4]{};
+    uint32_t n_j = 0u;
+    uint32_t active_par_mask = 0u;
+    for (uint32_t pr = 0u; pr < 4u; ++pr) {
+        if (in_J[pr]) {
+            j_rows[n_j++]    = pr;
+            active_par_mask |= (UINT32_C(1) << pr);
+        }
+    }
+    if (n_j != num_erased) {
+        return false;
+    }
+
+    /* Stage-1 group descriptors across ALL t groups (s_top first for 2D MT, folding surviving nodes of partially-erased groups too!). */
+    const uint32_t s_top_mg = alpha >> 2u;
+    uint32_t n_active_grps = 0u;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t grp = 0u; grp < t; ++grp) {
+            const bool is_top = (plan->base.dim_stride[grp] == s_top_mg);
+            if ((pass == 0u) != is_top) continue;
+            ClayEncodeGroupQ4Args& ga = out_p->grp_tmpl[n_active_grps];
+            std::memset(&ga, 0, sizeof(ga));
+            uint32_t rc_cnt = 0u;
+            uint32_t v_pos  = 3u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t m   = (grp << 2u) | j;
+                const uint32_t ext = mother_to_ext[m];
+                if (ext != UINT32_MAX && !is_erased_mother[m]) {
+                    ga.slot_perm[rc_cnt]                  = static_cast<uint8_t>(j);
+                    out_p->grp_ext[n_active_grps][rc_cnt] = ext;
+                    ga.l2p_ptrs[rc_cnt]                   = maps.node_l2p[ext];
+                    ++rc_cnt;
+                } else {
+                    ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
+                }
+            }
+            if (rc_cnt == 0u) continue;
+            ga.real_cnt = static_cast<uint8_t>(rc_cnt);
+            for (uint32_t pos = 0u; pos < 4u; ++pos) {
+                const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    if (!in_J[r]) {
+                        ga.h_grp[r][pos]    = 0u;
+                        ga.h_grp_c[r][pos]  = 0u;
+                        ga.h_grp_c1[r][pos] = 0u;
+                        continue;
+                    }
+                    const uint8_t h = plan->base.v_raw[r][m];
+                    ga.h_grp[r][pos]    = h;
+                    ga.h_grp_c[r][pos]  = gf_mul(h, c);
+                    ga.h_grp_c1[r][pos] = gf_mul(h, c1);
+                }
+            }
+            ga.subpacket_bytes = subpacket_bytes;
+            ga.alpha           = alpha;
+            ga.dim_stride      = plan->base.dim_stride[grp];
+            ga.coupling_c      = c;
+            ++n_active_grps;
+        }
+    }
+    out_p->n_active_grps = n_active_grps;
+
+    uint8_t rho_scale[4] = { 1u, 1u, 1u, 1u };
+    if (active_par_mask == 0x0Fu) {
+        (void)clay_try_prenorm_groups_q4(out_p->grp_tmpl, n_active_grps, c, c1, rho_scale);
+    }
+
+    /* Build hyper-fiber plane dependency adjacency (<= 12 out-edges per plane) & incoming equation terms (<= 16 per plane/row). */
+    uint16_t adj_tmp[256][16]{};
+    uint16_t adj_cnt[256]{};
+    ClayMgIncEntry inc[256][4][16]{};
+    uint8_t        inc_cnt[256][4]{};
+
+    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+        const uint32_t n     = erased_nodes[ni];
+        const uint32_t m_idx = (n < k) ? n : (k0 + (n - k));
+        const uint32_t grp   = m_idx >> 2u;
+        const uint32_t u     = m_idx & 3u;
+        const uint32_t sh    = 2u * static_cast<uint32_t>(g_to_dim[grp]);
+
+        for (uint32_t z = 0u; z < n_planes; ++z) {
+            const uint32_t zd = (z >> sh) & 3u;
+            if (u == zd) {
+                for (uint32_t ji = 0u; ji < n_j; ++ji) {
+                    const uint32_t r = j_rows[ji];
+                    uint8_t& ic = inc_cnt[z][r];
+                    if (ic >= 16u) return false;
+                    inc[z][r][ic++] = ClayMgIncEntry{
+                        static_cast<uint8_t>(ni), static_cast<uint16_t>(z), plan->base.v_raw[r][m_idx]
+                    };
+                }
+            } else {
+                const uint32_t zc     = (z & ~(3u << sh)) | (u << sh);
+                const uint32_t m_comp = (grp << 2u) | zd;
+                bool dup = false;
+                for (uint16_t e = 0u; e < adj_cnt[zc]; ++e) {
+                    if (adj_tmp[zc][e] == z) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (adj_cnt[zc] >= 16u) return false;
+                    adj_tmp[zc][adj_cnt[zc]++] = static_cast<uint16_t>(z);
+                }
+                for (uint32_t ji = 0u; ji < n_j; ++ji) {
+                    const uint32_t r = j_rows[ji];
+                    uint8_t& ic0 = inc_cnt[z][r];
+                    if (ic0 >= 16u) return false;
+                    inc[z][r][ic0++] = ClayMgIncEntry{
+                        static_cast<uint8_t>(ni), static_cast<uint16_t>(z), gf_mul(c1, plan->base.v_raw[r][m_idx])
+                    };
+                    uint8_t& ic1 = inc_cnt[zc][r];
+                    if (ic1 >= 16u) return false;
+                    inc[zc][r][ic1++] = ClayMgIncEntry{
+                        static_cast<uint8_t>(ni), static_cast<uint16_t>(z), gf_mul(c, plan->base.v_raw[r][m_comp])
+                    };
+                }
+            }
+        }
+    }
+
+    uint16_t adj_head[256]{};
+    uint16_t adj_to[2048]{};
+    uint16_t e_cur = 0u;
+    for (uint32_t z = 0u; z < n_planes; ++z) {
+        /* Sort small adjacency list ascending for deterministic Tarjan order. */
+        for (uint16_t a = 1u; a < adj_cnt[z]; ++a) {
+            const uint16_t kv = adj_tmp[z][a];
+            uint16_t b = a;
+            while (b > 0u && adj_tmp[z][b - 1u] > kv) {
+                adj_tmp[z][b] = adj_tmp[z][b - 1u];
+                --b;
+            }
+            adj_tmp[z][b] = kv;
+        }
+        adj_head[z] = e_cur;
+        for (uint16_t a = 0u; a < adj_cnt[z]; ++a) {
+            adj_to[e_cur++] = adj_tmp[z][a];
+        }
+    }
+
+    uint16_t comp_nodes[256]{};
+    uint16_t comp_beg[256]{};
+    uint16_t comp_len[256]{};
+    uint16_t comp_of[256]{};
+    const uint32_t n_sccs = clay_tarjan_scc_planes(
+        n_planes, adj_head, adj_to, adj_cnt, comp_nodes, comp_beg, comp_len, comp_of);
+
+    uint8_t  w_lvl[256]{};
+    uint32_t max_wl = 0u;
+    for (uint32_t ci = 0u; ci < n_sccs; ++ci) {
+        uint8_t lv = 0u;
+        for (uint32_t a = 0u; a < comp_len[ci]; ++a) {
+            const uint32_t z = comp_nodes[comp_beg[ci] + a];
+            for (uint16_t ei = 0u; ei < adj_cnt[z]; ++ei) {
+                const uint32_t dc = comp_of[adj_to[adj_head[z] + ei]];
+                if (dc != ci && static_cast<uint8_t>(w_lvl[dc] + 1u) > lv) {
+                    lv = static_cast<uint8_t>(w_lvl[dc] + 1u);
+                }
+            }
+        }
+        w_lvl[ci] = lv;
+        if (lv > max_wl) max_wl = lv;
+    }
+    if (max_wl + 1u > 8u) {
+        return false;
+    }
+
+    ClayMgRowDesc rows_all[1024];
+    uint16_t      wave_idx[8][1024];
+    uint32_t      wave_cnt[8]{};
+    uint32_t      n_rows_tot = 0u;
+
+    uint8_t sub_A[16u * 16u];
+    uint8_t B_inv[16u * 16u];
+
+    for (uint32_t ci = 0u; ci < n_sccs; ++ci) {
+        const uint32_t clen = comp_len[ci];
+        const uint32_t m_u  = clen * num_erased;
+        if (m_u > 16u) {
+            return false;
+        }
+        std::memset(sub_A, 0, m_u * m_u);
+        uint8_t  eq_r[16];
+        uint16_t eq_z[16];
+        uint32_t n_eq = 0u;
+        for (uint32_t ji = 0u; ji < n_j; ++ji) {
+            const uint32_t r = j_rows[ji];
+            for (uint32_t a = 0u; a < clen; ++a) {
+                const uint16_t z = comp_nodes[comp_beg[ci] + a];
+                for (uint8_t k_i = 0u; k_i < inc_cnt[z][r]; ++k_i) {
+                    const ClayMgIncEntry& ie = inc[z][r][k_i];
+                    for (uint32_t b = 0u; b < clen; ++b) {
+                        if (comp_nodes[comp_beg[ci] + b] == ie.z1) {
+                            const uint32_t col = static_cast<uint32_t>(ie.ni) * clen + b;
+                            sub_A[n_eq * m_u + col] = static_cast<uint8_t>(sub_A[n_eq * m_u + col] ^ ie.coeff);
+                            break;
+                        }
+                    }
+                }
+                eq_r[n_eq] = static_cast<uint8_t>(r);
+                eq_z[n_eq] = z;
+                ++n_eq;
+            }
+        }
+        if (!clay_invert_square_u8(m_u, sub_A, m_u, B_inv, m_u)) {
+            return false;
+        }
+
+        for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+            for (uint32_t a = 0u; a < clen; ++a) {
+                const uint32_t bi = ni * clen + a;
+                const uint16_t z  = comp_nodes[comp_beg[ci] + a];
+                ClayMgRowDesc& rd = rows_all[n_rows_tot];
+                rd.ei    = static_cast<uint8_t>(ni);
+                rd.z     = z;
+                rd.n_src = 0u;
+
+                auto add_term = [&](uint8_t is_rec, uint8_t aux, uint16_t sz, uint8_t w) noexcept -> bool {
+                    if (w == 0u) return true;
+                    for (uint8_t s = 0u; s < rd.n_src; ++s) {
+                        if (rd.src_is_rec[s] == is_rec && rd.src_aux[s] == aux && rd.src_z[s] == sz) {
+                            rd.src_w[s] = static_cast<uint8_t>(rd.src_w[s] ^ w);
+                            return true;
+                        }
+                    }
+                    if (rd.n_src >= 36u) return false;
+                    rd.src_is_rec[rd.n_src] = is_rec;
+                    rd.src_aux[rd.n_src]    = aux;
+                    rd.src_z[rd.n_src]      = sz;
+                    rd.src_w[rd.n_src]      = w;
+                    ++rd.n_src;
+                    return true;
+                };
+
+                for (uint32_t qi = 0u; qi < n_eq; ++qi) {
+                    const uint8_t b = B_inv[bi * m_u + qi];
+                    if (b == 0u) continue;
+                    const uint8_t  r  = eq_r[qi];
+                    const uint16_t ze = eq_z[qi];
+                    if (!add_term(0u, r, ze, gf_mul(b, rho_scale[r]))) {
+                        return false;
+                    }
+                    for (uint8_t k_i = 0u; k_i < inc_cnt[ze][r]; ++k_i) {
+                        const ClayMgIncEntry& ie = inc[ze][r][k_i];
+                        bool in_comp = false;
+                        for (uint32_t ca = 0u; ca < clen; ++ca) {
+                            if (comp_nodes[comp_beg[ci] + ca] == ie.z1) {
+                                in_comp = true;
+                                break;
+                            }
+                        }
+                        if (!in_comp) {
+                            if (!add_term(1u, ie.ni, ie.z1, gf_mul(b, ie.coeff))) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                const uint8_t wl = w_lvl[ci];
+                wave_idx[wl][wave_cnt[wl]++] = static_cast<uint16_t>(n_rows_tot++);
+            }
+        }
+    }
+
+    /* Pack each wave into 4-row sparse tiles (note: consecutive rows in the same SCC share exact supports!). */
+    out_p->n_waves   = max_wl + 1u;
+    std::size_t ti   = 0u;
+    std::size_t cur  = 0u;
+    for (uint32_t wl = 0u; wl <= max_wl; ++wl) {
+        out_p->wave_tile_beg[wl] = static_cast<uint16_t>(ti);
+        const uint32_t cnt = wave_cnt[wl];
+        for (uint32_t i = 0u; i < cnt; i += 4u) {
+            if (ti >= 264u) return false;
+            const uint32_t nr = (cnt - i < 4u) ? (cnt - i) : 4u;
+            out_p->base_col_off[ti] = static_cast<uint16_t>(cur);
+            std::size_t nc = 0u;
+            for (uint32_t d = 0u; d < nr; ++d) {
+                const ClayMgRowDesc& rd = rows_all[wave_idx[wl][i + d]];
+                out_p->out_ei[ti][d]      = rd.ei;
+                out_p->out_local_z[ti][d] = map_lz(rd.z);
+                for (uint8_t s = 0u; s < rd.n_src; ++s) {
+                    if (rd.src_w[s] == 0u) continue;
+                    const uint16_t lz = map_lz(rd.src_z[s]);
+                    std::size_t found = nc;
+                    for (std::size_t c_i = 0u; c_i < nc; ++c_i) {
+                        if (out_p->col_is_rec[cur + c_i] == rd.src_is_rec[s] &&
+                            out_p->col_aux[cur + c_i]    == rd.src_aux[s] &&
+                            out_p->col_local_z[cur + c_i] == lz) {
+                            found = c_i;
+                            break;
+                        }
+                    }
+                    if (found == nc) {
+                        if (cur + nc >= 2304u) return false;
+                        out_p->col_is_rec[cur + nc]  = rd.src_is_rec[s];
+                        out_p->col_aux[cur + nc]     = rd.src_aux[s];
+                        out_p->col_local_z[cur + nc] = lz;
+                        uint8_t* w = out_p->base_col_w + (cur + nc) * 4u;
+                        w[0] = 0u; w[1] = 0u; w[2] = 0u; w[3] = 0u;
+                        ++nc;
+                    }
+                    out_p->base_col_w[(cur + found) * 4u + d] = rd.src_w[s];
+                }
+            }
+            cur += nc;
+            out_p->base_nc[ti]     = static_cast<uint16_t>(nc);
+            out_p->base_n_rows[ti] = static_cast<uint8_t>(nr);
+            ++ti;
+        }
+        out_p->wave_tile_cnt[wl] = static_cast<uint16_t>(ti - out_p->wave_tile_beg[wl]);
+    }
+    out_p->tile_count = ti;
+    out_p->col_cursor = cur;
+    return true;
+}
+
+LYNX_NOINLINE void decode_multigroup_frontier_q4_fast(
+    const ClayEnginePlan*               plan,
+    const ClayMultiGroupFrontierQ4Plan& pmg,
+    const uint32_t*                     erased_nodes,
+    const uint8_t* const*               in_shards,
+    uint8_t* const*                     out_recovered,
+    std::size_t                         subpacket_bytes,
+    const LayoutMaps&                   maps,
+    uint8_t*                            syn_buf,
+    std::size_t                         strip,
+    std::size_t                         off_begin   = 0u,
+    std::size_t                         off_end     = SIZE_MAX,
+    uint32_t                            hf_begin    = 0u,
+    uint32_t                            hf_end      = UINT32_MAX,
+    bool                                skip_stage1 = false) noexcept {
     if (off_end > subpacket_bytes) {
         off_end = subpacket_bytes;
     }
@@ -3387,82 +4636,111 @@ LYNX_NOINLINE void decode_two_groups_q4_fast(
     const uint32_t         alpha = g.alpha;
     const ClayKernelTable* ckt   = plan->ckt;
 
-    /* Worker-local mutable copy of tiny grp_args header (< 640 B) + bounded 8-hyper batch (< 11 KiB total)! */
     ClayEncodeGroupQ4Args local_grps[kClayMaxT];
-    for (uint32_t gi = 0u; gi < p2g.n_active_grps; ++gi) {
-        local_grps[gi]       = p2g.grp_tmpl[gi];
+    for (uint32_t gi = 0u; gi < pmg.n_active_grps; ++gi) {
+        local_grps[gi]       = pmg.grp_tmpl[gi];
         local_grps[gi].b_par = syn_buf;
     }
 
-    const uint32_t n_hyper = alpha >> 4u;
-    static constexpr std::size_t kMaxBatchCols  = 1024u;
-    static constexpr uint32_t    kMaxBatchHyper = 8u;
-    uint32_t batch_hf = kMaxBatchHyper;
-    if (p2g.col_cursor > 0u) {
-        const std::size_t fit = kMaxBatchCols / p2g.col_cursor;
+    const uint32_t eff_hf_end = (hf_end > pmg.n_hyper) ? pmg.n_hyper : hf_end;
+    if (hf_begin >= eff_hf_end) {
+        return;
+    }
+    const uint32_t hf_span = eff_hf_end - hf_begin;
+
+    static constexpr std::size_t kMaxMgBatchCols  = 2304u;
+    static constexpr uint32_t    kMaxMgBatchHyper = 4u;
+    uint32_t batch_hf = kMaxMgBatchHyper;
+    if (pmg.col_cursor > 0u) {
+        const std::size_t fit = kMaxMgBatchCols / pmg.col_cursor;
         if (fit == 0u) {
             batch_hf = 1u;
         } else if (fit < static_cast<std::size_t>(batch_hf)) {
             batch_hf = static_cast<uint32_t>(fit);
         }
     }
-    if (batch_hf > n_hyper) {
-        batch_hf = n_hyper;
+    if (batch_hf > hf_span) {
+        batch_hf = hf_span;
     }
 
-    const uint8_t*     batch_col_ptrs[kMaxBatchCols];
-    ClaySparse4RowTile batch_tiles[kMaxBatchHyper * 16u];
+    const uint8_t*     batch_col_ptrs[kMaxMgBatchCols];
+    ClaySparse4RowTile batch_tiles[264u * kMaxMgBatchHyper];
 
     for (std::size_t off = off_begin; off < off_end; off += strip) {
         const std::size_t len = (off_end - off < strip) ? (off_end - off) : strip;
-        if (p2g.n_active_grps == 0u) {
-            std::memset(syn_buf, 0, static_cast<std::size_t>(alpha) * 4u * len);
-        } else {
-            for (uint32_t gi = 0u; gi < p2g.n_active_grps; ++gi) {
-                ClayEncodeGroupQ4Args& ga = local_grps[gi];
-                for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
-                    ga.data_ptrs[j] = in_shards[p2g.grp_ext[gi][j]] + off;
+        if (!skip_stage1) {
+            if (pmg.n_active_grps == 0u) {
+                std::memset(syn_buf, 0, static_cast<std::size_t>(alpha) * 4u * len);
+            } else {
+                for (uint32_t gi = 0u; gi < pmg.n_active_grps; ++gi) {
+                    ClayEncodeGroupQ4Args& ga = local_grps[gi];
+                    for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
+                        ga.data_ptrs[j] = in_shards[pmg.grp_ext[gi][j]] + off;
+                    }
+                    ga.len        = len;
+                    ga.accumulate = (gi == 0u) ? 0u : 1u;
+                    ckt->encode_group_q4(&ga);
                 }
-                ga.len        = len;
-                ga.accumulate = (gi == 0u) ? 0u : 1u;
-                ckt->encode_group_q4(&ga);
             }
         }
 
-        for (uint32_t hf0 = 0u; hf0 < n_hyper; hf0 += batch_hf) {
-            const uint32_t cur_b = (n_hyper - hf0 < batch_hf) ? (n_hyper - hf0) : batch_hf;
+        for (uint32_t hf0 = hf_begin; hf0 < eff_hf_end; hf0 += batch_hf) {
+            const uint32_t cur_b = (eff_hf_end - hf0 < batch_hf) ? (eff_hf_end - hf0) : batch_hf;
             for (uint32_t bi = 0u; bi < cur_b; ++bi) {
                 const uint32_t hf = hf0 + bi;
                 uint32_t z_base = 0u;
                 uint32_t tmp_hf = hf;
-                for (uint32_t d = 0u; d < p2g.n_other; ++d) {
-                    z_base += (tmp_hf & 3u) * p2g.other_strides[d];
+                for (uint32_t d = 0u; d < pmg.n_other; ++d) {
+                    z_base += (tmp_hf & 3u) * pmg.other_strides[d];
                     tmp_hf >>= 2u;
                 }
-                const uint8_t** cptr_base = batch_col_ptrs + static_cast<std::size_t>(bi) * p2g.col_cursor;
-                for (std::size_t ci = 0u; ci < p2g.col_cursor; ++ci) {
-                    const uint32_t z_syn = z_base + p2g.col_local_z[ci];
-                    cptr_base[ci] = syn_buf +
-                        (static_cast<std::size_t>(z_syn) * 4u + static_cast<std::size_t>(p2g.col_sr[ci])) * len;
-                }
-                for (std::size_t ti = 0u; ti < p2g.tile_count; ++ti) {
-                    ClaySparse4RowTile& tl = batch_tiles[static_cast<std::size_t>(bi) * p2g.tile_count + ti];
-                    tl.col_ptrs = cptr_base + p2g.base_col_off[ti];
-                    tl.col_w    = p2g.base_col_w + p2g.base_col_off[ti] * 4u;
-                    tl.n_cols   = p2g.base_nc[ti];
-                    tl.n_rows   = 4u;
-                    tl.reserved = 0u;
-                    for (uint32_t d = 0u; d < 4u; ++d) {
-                        const uint32_t ei    = p2g.out_ei[ti][d];
-                        const uint32_t z_out = z_base + p2g.out_local_z[ti][d];
-                        const uint32_t pslot = map_l2p(maps, erased_nodes[ei], z_out);
-                        tl.out_ptrs[d] = out_recovered[ei] +
+                const uint8_t** cptr_base = batch_col_ptrs + static_cast<std::size_t>(bi) * pmg.col_cursor;
+                for (std::size_t ci = 0u; ci < pmg.col_cursor; ++ci) {
+                    const uint32_t z_plane = z_base + static_cast<uint32_t>(pmg.col_local_z[ci]);
+                    if (pmg.col_is_rec[ci] == 0u) {
+                        cptr_base[ci] = syn_buf +
+                            (static_cast<std::size_t>(z_plane) * 4u + static_cast<std::size_t>(pmg.col_aux[ci])) * len;
+                    } else {
+                        const uint32_t ei    = pmg.col_aux[ci];
+                        const uint32_t pslot = map_l2p(maps, erased_nodes[ei], z_plane);
+                        cptr_base[ci] = out_recovered[ei] +
                             static_cast<std::size_t>(pslot) * subpacket_bytes + off;
                     }
                 }
             }
-            ckt->sparse_matvec_4row_batch(
-                batch_tiles, static_cast<std::size_t>(cur_b) * p2g.tile_count, len);
+            for (uint32_t wl = 0u; wl < pmg.n_waves; ++wl) {
+                const std::size_t w_beg = pmg.wave_tile_beg[wl];
+                const std::size_t w_cnt = pmg.wave_tile_cnt[wl];
+                if (w_cnt == 0u) continue;
+                std::size_t out_idx = 0u;
+                for (uint32_t bi = 0u; bi < cur_b; ++bi) {
+                    const uint32_t hf = hf0 + bi;
+                    uint32_t z_base = 0u;
+                    uint32_t tmp_hf = hf;
+                    for (uint32_t d = 0u; d < pmg.n_other; ++d) {
+                        z_base += (tmp_hf & 3u) * pmg.other_strides[d];
+                        tmp_hf >>= 2u;
+                    }
+                    const uint8_t* const* cptr_base = batch_col_ptrs + static_cast<std::size_t>(bi) * pmg.col_cursor;
+                    for (std::size_t wi = 0u; wi < w_cnt; ++wi) {
+                        const std::size_t ti = w_beg + wi;
+                        ClaySparse4RowTile& tl = batch_tiles[out_idx++];
+                        tl.col_ptrs = cptr_base + pmg.base_col_off[ti];
+                        tl.col_w    = pmg.base_col_w + static_cast<std::size_t>(pmg.base_col_off[ti]) * 4u;
+                        tl.n_cols   = pmg.base_nc[ti];
+                        tl.n_rows   = pmg.base_n_rows[ti];
+                        tl.reserved = 0u;
+                        for (uint32_t d = 0u; d < pmg.base_n_rows[ti]; ++d) {
+                            const uint32_t ei    = pmg.out_ei[ti][d];
+                            const uint32_t z_out = z_base + static_cast<uint32_t>(pmg.out_local_z[ti][d]);
+                            const uint32_t pslot = map_l2p(maps, erased_nodes[ei], z_out);
+                            tl.out_ptrs[d] = out_recovered[ei] +
+                                static_cast<std::size_t>(pslot) * subpacket_bytes + off;
+                        }
+                    }
+                }
+                ckt->sparse_matvec_4row_batch(batch_tiles, out_idx, len);
+            }
         }
     }
 }
@@ -3505,7 +4783,6 @@ LYNX_NOINLINE void decode_clay100_q4_fast(
     const lynx_internal::KernelTable* kt  = plan->kt;
     const ClayKernelTable*            ckt = plan->ckt;
 
-    /* Identify fully-alive groups (0 erased nodes) and check single-full-group 4-erasure fast path. */
     uint32_t alive_grp_mask = 0u;
     uint32_t erased_grp_cnt = 0u;
     uint32_t single_erased_grp = 0u;
@@ -3549,6 +4826,18 @@ LYNX_NOINLINE void decode_clay100_q4_fast(
                 subpacket_bytes, maps, mother_to_ext, is_erased_mother, &plan_2g)) {
             decode_two_groups_q4_fast(
                 plan, plan_2g, erased_nodes, in_shards, out_recovered,
+                subpacket_bytes, maps, decode_scratch, strip, off_begin, off_end);
+            return;
+        }
+    }
+
+    if (erased_grp_cnt >= 3u) {
+        ClayMultiGroupFrontierQ4Plan plan_mg{};
+        if (build_multigroup_frontier_q4_plan(
+                plan, erased_nodes, num_erased, subpacket_bytes, maps,
+                mother_to_ext, is_erased_mother, &plan_mg)) {
+            decode_multigroup_frontier_q4_fast(
+                plan, plan_mg, erased_nodes, in_shards, out_recovered,
                 subpacket_bytes, maps, decode_scratch, strip, off_begin, off_end);
             return;
         }
@@ -4069,38 +5358,50 @@ LYNX_NOINLINE void encode_range_with_maps(
             }
         }
 
+        ClayEncodeGroupQ4Args gargs_arr[kClayMaxT];
+        uint32_t              n_enc_act = 0u;
+        uint32_t              enc_grp_idx[kClayMaxT];
+        for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
+            const uint32_t grp    = grp_order[gi];
+            const uint32_t rc_cnt = grp_real_cnt[grp];
+            if (rc_cnt == 0u) continue;
+            ClayEncodeGroupQ4Args& gargs = gargs_arr[n_enc_act];
+            std::memset(&gargs, 0, sizeof(gargs));
+            for (uint32_t j = 0u; j < rc_cnt; ++j) {
+                gargs.l2p_ptrs[j] = maps.node_l2p[grp * 4u + j];
+            }
+            gargs.b_par           = b_par;
+            gargs.subpacket_bytes = subpacket_bytes;
+            gargs.alpha           = alpha;
+            gargs.dim_stride      = plan->base.dim_stride[grp];
+            std::memcpy(gargs.h_grp, h_grp[grp], sizeof(gargs.h_grp));
+            std::memcpy(gargs.h_grp_c, h_grp_c[grp], sizeof(gargs.h_grp_c));
+            std::memcpy(gargs.h_grp_c1, h_grp_c1[grp], sizeof(gargs.h_grp_c1));
+            gargs.coupling_c      = c;
+            gargs.real_cnt        = static_cast<uint8_t>(rc_cnt);
+            enc_grp_idx[n_enc_act++] = grp;
+        }
+        uint8_t enc_row_scale[4] = { 1u, 1u, 1u, 1u };
+        (void)clay_try_prenorm_groups_q4(gargs_arr, n_enc_act, c, c1, enc_row_scale);
+
         for (std::size_t off = off_begin; off < off_end; off += strip) {
             const std::size_t len = (off_end - off < strip)
                                         ? (off_end - off)
                                         : strip;
-            for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
-                const uint32_t grp = grp_order[gi];
-                ClayEncodeGroupQ4Args gargs{};
-                const uint32_t rc_cnt = grp_real_cnt[grp];
-                for (uint32_t j = 0u; j < rc_cnt; ++j) {
-                    const uint32_t m = grp * 4u + j;
-                    gargs.data_ptrs[j] = data_shards[m] + off;
-                    gargs.l2p_ptrs[j]  = maps.node_l2p[m];
+            for (uint32_t ai = 0u; ai < n_enc_act; ++ai) {
+                const uint32_t grp = enc_grp_idx[ai];
+                ClayEncodeGroupQ4Args& gargs = gargs_arr[ai];
+                for (uint32_t j = 0u; j < gargs.real_cnt; ++j) {
+                    gargs.data_ptrs[j] = data_shards[grp * 4u + j] + off;
                 }
-                gargs.b_par           = b_par;
-                gargs.subpacket_bytes = subpacket_bytes;
-                gargs.len             = len;
-                gargs.alpha           = alpha;
-                gargs.dim_stride      = plan->base.dim_stride[grp];
-                std::memcpy(gargs.h_grp, h_grp[grp], sizeof(gargs.h_grp));
-                std::memcpy(gargs.h_grp_c, h_grp_c[grp], sizeof(gargs.h_grp_c));
-                std::memcpy(gargs.h_grp_c1, h_grp_c1[grp], sizeof(gargs.h_grp_c1));
-                gargs.coupling_c      = c;
-                gargs.real_cnt        = static_cast<uint8_t>(rc_cnt);
-                gargs.accumulate      = (gi == 0u) ? 0u : 1u;
-                gargs.reserved0       = 0u;
-                ckt->encode_group_q4(&gargs);
+                gargs.len = len;
             }
 
             ClayUncoupleParityQ4Args uargs{};
             for (uint32_t u = 0u; u < 4u; ++u) {
                 uargs.parity_ptrs[u] = parity_shards[u] + off;
                 uargs.l2p_ptrs[u]    = maps.node_l2p[k + u];
+                uargs.row_scale[u]   = enc_row_scale[u];
             }
             uargs.b_par           = b_par;
             uargs.subpacket_bytes = subpacket_bytes;
@@ -4111,9 +5412,10 @@ LYNX_NOINLINE void encode_range_with_maps(
             const std::size_t nt_min_bytes =
                 (plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
             uargs.use_nt_stores   = (shard_bytes >= nt_min_bytes && len >= 2048u && (off & 63u) == 0u) ? 1u : 0u;
-            uargs.reserved[0]     = 0u;
-            uargs.reserved[1]     = 0u;
-            ckt->uncouple_parity_q4(&uargs);
+            const bool did_unc = clay_run_grouped_stage1_q4(ckt, gargs_arr, n_enc_act, &uargs, nullptr);
+            if (!did_unc) {
+                ckt->uncouple_parity_q4(&uargs);
+            }
         }
         return;
     }
@@ -4560,8 +5862,11 @@ static_assert(sizeof(ClayMtStatusSlot) == 64u, "ClayMtStatusSlot must occupy one
 struct ClayMtGeometry {
     bool        use_mt;
     uint32_t    eff_workers;
+    uint32_t    sub_splits;
     std::size_t subpacket_bytes;
     std::size_t tile_strip;
+    std::size_t byte_tiles;
+    std::size_t scratch_slots;
     std::size_t tile_count;
     std::size_t shared_bytes;
     std::size_t worker_stride;
@@ -4625,9 +5930,11 @@ bool clay_mt_compute_geometry(
     }
 
     constexpr std::size_t kUnit = 64u;
-    if (subpacket_bytes < 2u * kUnit) {
+    const bool can_2d = (g.r == 4u && g.profile != LYNX_CLAY_SHARED16 && g.alpha >= 256u);
+    if (subpacket_bytes < (can_2d ? kUnit : (2u * kUnit))) {
         geom.use_mt          = false;
         geom.eff_workers     = 1u;
+        geom.sub_splits      = 1u;
         geom.subpacket_bytes = subpacket_bytes;
         geom.mt_total_bytes  = ws_1t;
         *out                 = geom;
@@ -4650,30 +5957,59 @@ bool clay_mt_compute_geometry(
         max_strip = kUnit;
     }
 
-    std::size_t target_tiles = static_cast<std::size_t>(workers);
-    if (target_tiles <= (SIZE_MAX / 2u)) {
-        target_tiles *= 2u;
-    }
-    std::size_t tile_strip = (subpacket_bytes / target_tiles / kUnit) * kUnit;
-    if (tile_strip < kUnit) {
-        tile_strip = kUnit;
-    }
-    if (tile_strip > max_strip) {
-        tile_strip = max_strip;
-    }
-    if (tile_strip >= subpacket_bytes) {
-        tile_strip = ((subpacket_bytes / 2u) / kUnit) * kUnit;
+    std::size_t tile_strip = kUnit;
+    if (subpacket_bytes >= 2u * kUnit) {
+        std::size_t target_tiles = static_cast<std::size_t>(workers);
+        if (target_tiles <= (SIZE_MAX / 2u)) {
+            target_tiles *= 2u;
+        }
+        tile_strip = (subpacket_bytes / target_tiles / kUnit) * kUnit;
         if (tile_strip < kUnit) {
             tile_strip = kUnit;
         }
+        if (tile_strip > max_strip) {
+            tile_strip = max_strip;
+        }
+        if (tile_strip >= subpacket_bytes) {
+            tile_strip = ((subpacket_bytes / 2u) / kUnit) * kUnit;
+            if (tile_strip < kUnit) {
+                tile_strip = kUnit;
+            }
+        }
     }
-    const std::size_t tile_count = (subpacket_bytes + tile_strip - 1u) / tile_strip;
-    const uint32_t eff_w = (static_cast<std::size_t>(workers) < tile_count)
-                               ? workers
-                               : static_cast<uint32_t>(tile_count);
+    const std::size_t byte_tiles = (subpacket_bytes + tile_strip - 1u) / tile_strip;
+    uint32_t          sub_splits = 1u;
+    std::size_t       tile_count = byte_tiles;
+    uint32_t          eff_w      = (static_cast<std::size_t>(workers) < tile_count)
+                                       ? workers
+                                       : static_cast<uint32_t>(tile_count);
+    std::size_t       scratch_slots = eff_w;
+
+    if (can_2d && byte_tiles < static_cast<std::size_t>(workers)) {
+        const std::size_t max_fib   = static_cast<std::size_t>(g.alpha >> 2u);
+        const std::size_t need_sub  = (static_cast<std::size_t>(workers) + byte_tiles - 1u) / byte_tiles;
+        if (op == CLAY_ENGINE_OP_REPAIR_SINGLE || op == CLAY_ENGINE_OP_VERIFY) {
+            sub_splits    = static_cast<uint32_t>((need_sub > max_fib) ? max_fib : need_sub);
+            tile_count    = byte_tiles * static_cast<std::size_t>(sub_splits);
+            eff_w         = (static_cast<std::size_t>(workers) < tile_count)
+                                ? workers
+                                : static_cast<uint32_t>(tile_count);
+            scratch_slots = byte_tiles;
+        } else if (op == CLAY_ENGINE_OP_ENCODE || op == CLAY_ENGINE_OP_DECODE) {
+            sub_splits = 4u;
+            tile_count = byte_tiles * 4u;
+            const std::size_t max_p_tasks = byte_tiles * max_fib;
+            eff_w = (static_cast<std::size_t>(workers) < max_p_tasks)
+                        ? workers
+                        : static_cast<uint32_t>(max_p_tasks);
+            scratch_slots = byte_tiles;
+        }
+    }
+
     if (eff_w <= 1u) {
         geom.use_mt          = false;
         geom.eff_workers     = 1u;
+        geom.sub_splits      = 1u;
         geom.subpacket_bytes = subpacket_bytes;
         geom.mt_total_bytes  = ws_1t;
         *out                 = geom;
@@ -4790,7 +6126,7 @@ bool clay_mt_compute_geometry(
 
     std::size_t status_b = 0u, all_w = 0u, mt_total = 0u;
     if (!checked_mul_sz(static_cast<std::size_t>(eff_w), sizeof(ClayMtStatusSlot), &status_b) ||
-        !checked_mul_sz(static_cast<std::size_t>(eff_w), w_stride, &all_w)) {
+        !checked_mul_sz(scratch_slots, w_stride, &all_w)) {
         return false;
     }
     const std::size_t tparts[5] = { 64u, shared_b, status_b, all_w, 256u };
@@ -4801,8 +6137,11 @@ bool clay_mt_compute_geometry(
 
     geom.use_mt          = true;
     geom.eff_workers     = eff_w;
+    geom.sub_splits      = sub_splits;
     geom.subpacket_bytes = subpacket_bytes;
     geom.tile_strip      = tile_strip;
+    geom.byte_tiles      = byte_tiles;
+    geom.scratch_slots   = scratch_slots;
     geom.tile_count      = tile_count;
     geom.shared_bytes    = shared_b;
     geom.worker_stride   = w_stride;
@@ -4916,7 +6255,33 @@ void LYNX_CALL clay_mt_verify_task(
         return;
     }
     const ClayGeometry& g = ctx->plan->base.geom;
-    uint8_t* const wbase  = ctx->workers_base + static_cast<std::size_t>(worker) * ctx->geom.worker_stride;
+    if (ctx->geom.sub_splits > 1u && g.r == 4u) {
+        const uint32_t sp      = ctx->geom.sub_splits;
+        const uint32_t z_chunk = (g.alpha + sp - 1u) / sp;
+        for (std::size_t tid = begin; tid < end; ++tid) {
+            if (ctx->status[worker].fail_rc != LYNX_SUCCESS) break;
+            const std::size_t bt        = tid / sp;
+            const uint32_t    si        = static_cast<uint32_t>(tid % sp);
+            const std::size_t off_begin = bt * ctx->geom.tile_strip;
+            if (off_begin >= ctx->subpacket_bytes) continue;
+            std::size_t off_end = off_begin + ctx->geom.tile_strip;
+            if (off_end > ctx->subpacket_bytes) off_end = ctx->subpacket_bytes;
+            const uint32_t z_beg = si * z_chunk;
+            const uint32_t z_end = (z_beg + z_chunk > g.alpha) ? g.alpha : (z_beg + z_chunk);
+            if (z_beg >= g.alpha) continue;
+            const LynxResult rc = verify_syndrome_q4_fast(
+                ctx->plan, ctx->all_shards, ctx->subpacket_bytes,
+                *ctx->maps, ctx->mother_to_ext, nullptr, 0u,
+                off_begin, off_end, z_beg, z_end);
+            if (rc != LYNX_SUCCESS) {
+                ctx->status[worker].fail_tile = tid;
+                ctx->status[worker].fail_rc   = rc;
+                break;
+            }
+        }
+        return;
+    }
+    uint8_t* const wbase = ctx->workers_base + static_cast<std::size_t>(worker) * ctx->geom.worker_stride;
 
     for (std::size_t t = begin; t < end; ++t) {
         if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
@@ -4983,6 +6348,37 @@ void LYNX_CALL clay_mt_repair_single_task(
     if (begin >= end) {
         return;
     }
+    const ClayGeometry& g = ctx->plan->base.geom;
+    if (ctx->geom.sub_splits > 1u && g.r == 4u) {
+        const uint32_t sp        = ctx->geom.sub_splits;
+        const uint32_t alpha_sub = g.alpha >> 2u;
+        const uint32_t zi_chunk  = (alpha_sub + sp - 1u) / sp;
+        std::size_t tid = begin;
+        while (tid < end) {
+            const std::size_t bt     = tid / sp;
+            const uint32_t    si_beg = static_cast<uint32_t>(tid % sp);
+            uint32_t          si_end = si_beg + 1u;
+            ++tid;
+            while (tid < end && (tid / sp) == bt) {
+                si_end = static_cast<uint32_t>(tid % sp) + 1u;
+                ++tid;
+            }
+            const std::size_t off_begin = bt * ctx->geom.tile_strip;
+            if (off_begin >= ctx->subpacket_bytes) continue;
+            std::size_t off_end = off_begin + ctx->geom.tile_strip;
+            if (off_end > ctx->subpacket_bytes) off_end = ctx->subpacket_bytes;
+            const uint32_t zi_beg = si_beg * zi_chunk;
+            const uint32_t zi_end = (si_end * zi_chunk > alpha_sub) ? alpha_sub : (si_end * zi_chunk);
+            if (zi_beg < zi_end) {
+                repair_single_q4_fast(
+                    ctx->plan, ctx->failed_node, ctx->helper_subpackets, ctx->whole_shards,
+                    ctx->out_repaired_shard, ctx->subpacket_bytes, *ctx->maps,
+                    ctx->dual, ctx->mother_to_ext, ctx->gf, ctx->uf,
+                    nullptr, 0u, off_begin, off_end, zi_beg, zi_end);
+            }
+        }
+        return;
+    }
     const std::size_t off_begin = begin * ctx->geom.tile_strip;
     if (off_begin >= ctx->subpacket_bytes) {
         return;
@@ -4991,8 +6387,7 @@ void LYNX_CALL clay_mt_repair_single_task(
     if (off_end > ctx->subpacket_bytes) {
         off_end = ctx->subpacket_bytes;
     }
-    const ClayGeometry& g = ctx->plan->base.geom;
-    uint8_t* const wbase  = ctx->workers_base + static_cast<std::size_t>(worker) * ctx->geom.worker_stride;
+    uint8_t* const wbase = ctx->workers_base + static_cast<std::size_t>(worker) * ctx->geom.worker_stride;
 
     if (g.r == 4u) {
         repair_single_q4_fast(
@@ -5182,7 +6577,7 @@ LynxResult repair_single_core_mt(
 
     ClayMtStatusSlot* slots = clay_mt_init_status(arena, geom.eff_workers);
     uint8_t* workers_base   = arena_alloc_bytes(
-        arena, static_cast<std::size_t>(geom.eff_workers) * geom.worker_stride);
+        arena, geom.scratch_slots * geom.worker_stride);
     if (!slots || !workers_base) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
@@ -5198,27 +6593,354 @@ LynxResult repair_single_core_mt(
     return clay_mt_reduce_status(slots, geom.eff_workers);
 }
 
-struct ClayMtDecodeCtx {
-    const ClayEnginePlan*      plan;
-    const uint32_t*            erased_nodes;
-    uint32_t                   num_erased;
-    const uint8_t* const*      in_shards;
-    uint8_t* const*            out_recovered;
-    std::size_t                subpacket_bytes;
-    const LayoutMaps*          maps;
-    const uint32_t*            mother_to_ext;
-    const uint8_t*             is_erased_mother;
-    const uint8_t*             erased_slot;
-    bool                       single_group_fast;
-    bool                       two_groups_fast;
-    uint32_t                   single_erased_grp;
-    const ClayTwoGroupsQ4Plan* plan_2g;
-    const uint8_t*             left_inv;
-    const uint16_t*            plane_order;
-    ClayMtGeometry             geom;
-    uint8_t*                   workers_base;
-    uint32_t                   bad_worker;
+/* 2D (byte_tile, fiber/quarter/hyper-fiber) multi-phase MT contexts for Clay100 (alpha >= 256). */
+struct ClayMtStage12dCtx {
+    const ClayEnginePlan*        plan;
+    const ClayEncodeGroupQ4Args* grps_tmpl;
+    const uint32_t             (*grp_ext)[4];
+    uint32_t                     n_grps;
+    uint32_t                     start_gi;
+    bool                         has_prior_accum;
+    const uint8_t* const*        shards;
+    uint8_t* const*              parity_shards;
+    const uint8_t*               row_scale;
+    std::size_t                  subpacket_bytes;
+    std::size_t                  shard_bytes;
+    const LayoutMaps*            maps;
+    ClayMtGeometry               geom;
+    uint8_t*                     workers_base;
+    std::size_t                  skew;
+    uint32_t                     phase_splits;
+    uint32_t                     phase_workers;
+    uint32_t                     bad_worker;
 };
+
+void LYNX_CALL clay_mt_stage1_p1a_task(
+    void*       arg,
+    uint32_t    worker,
+    std::size_t begin,
+    std::size_t end) noexcept {
+    auto* ctx = static_cast<ClayMtStage12dCtx*>(arg);
+    if (worker >= ctx->phase_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    const ClayGeometry&    g     = ctx->plan->base.geom;
+    const ClayKernelTable* ckt   = ctx->plan->ckt;
+    const uint32_t         n_fib = g.alpha >> 2u;
+    const uint32_t         sp    = ctx->phase_splits;
+    const uint32_t         f_chk = (n_fib + sp - 1u) / sp;
+
+    for (std::size_t tid = begin; tid < end; ++tid) {
+        const std::size_t bt        = tid / sp;
+        const uint32_t    fi        = static_cast<uint32_t>(tid % sp);
+        const std::size_t off_begin = bt * ctx->geom.tile_strip;
+        if (off_begin >= ctx->subpacket_bytes) continue;
+        std::size_t off_end = off_begin + ctx->geom.tile_strip;
+        if (off_end > ctx->subpacket_bytes) off_end = ctx->subpacket_bytes;
+        const std::size_t len = off_end - off_begin;
+        const uint32_t fb = fi * f_chk;
+        const uint32_t fe = (fb + f_chk > n_fib) ? n_fib : (fb + f_chk);
+        if (fb >= fe) continue;
+
+        ClayEncodeGroupQ4Args ga = ctx->grps_tmpl[0];
+        for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
+            ga.data_ptrs[j] = ctx->shards[ctx->grp_ext[0][j]] + off_begin;
+        }
+        ga.b_par       = ctx->workers_base + bt * ctx->geom.worker_stride + ctx->skew;
+        ga.len         = len;
+        ga.accumulate  = 0u;
+        ga.fiber_begin = fb;
+        ga.fiber_end   = fe;
+        ckt->encode_group_q4(&ga);
+    }
+}
+
+void LYNX_CALL clay_mt_stage1_p1b_task(
+    void*       arg,
+    uint32_t    worker,
+    std::size_t begin,
+    std::size_t end) noexcept {
+    auto* ctx = static_cast<ClayMtStage12dCtx*>(arg);
+    if (worker >= ctx->phase_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    const ClayGeometry&    g      = ctx->plan->base.geom;
+    const ClayKernelTable* ckt    = ctx->plan->ckt;
+    const uint32_t         q_fibs = g.alpha >> 4u;
+
+    for (std::size_t tid = begin; tid < end; ++tid) {
+        const std::size_t bt        = tid >> 2u;
+        const uint32_t    q_idx     = static_cast<uint32_t>(tid & 3u);
+        const std::size_t off_begin = bt * ctx->geom.tile_strip;
+        if (off_begin >= ctx->subpacket_bytes) continue;
+        std::size_t off_end = off_begin + ctx->geom.tile_strip;
+        if (off_end > ctx->subpacket_bytes) off_end = ctx->subpacket_bytes;
+        const std::size_t len    = off_end - off_begin;
+        const uint32_t    qf_beg = q_idx * q_fibs;
+        const uint32_t    qf_end = qf_beg + q_fibs;
+        uint8_t* const    b_par  = ctx->workers_base + bt * ctx->geom.worker_stride + ctx->skew;
+
+        if (ctx->start_gi >= ctx->n_grps && !ctx->has_prior_accum) {
+            std::memset(
+                b_par + static_cast<std::size_t>(q_idx) * (g.alpha >> 2u) * 4u * len,
+                0, static_cast<std::size_t>(g.alpha >> 2u) * 4u * len);
+        } else {
+            for (uint32_t gi = ctx->start_gi; gi < ctx->n_grps; ++gi) {
+                ClayEncodeGroupQ4Args ga = ctx->grps_tmpl[gi];
+                for (uint32_t j = 0u; j < ga.real_cnt; ++j) {
+                    ga.data_ptrs[j] = ctx->shards[ctx->grp_ext[gi][j]] + off_begin;
+                }
+                ga.b_par       = b_par;
+                ga.len         = len;
+                ga.accumulate  = (gi == ctx->start_gi && !ctx->has_prior_accum) ? 0u : 1u;
+                ga.fiber_begin = qf_beg;
+                ga.fiber_end   = qf_end;
+                ckt->encode_group_q4(&ga);
+            }
+        }
+
+        if (ctx->parity_shards != nullptr) {
+            ClayUncoupleParityQ4Args uargs{};
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                uargs.parity_ptrs[u] = ctx->parity_shards[u] + off_begin;
+                uargs.l2p_ptrs[u]    = ctx->maps->node_l2p[g.k + u];
+                uargs.row_scale[u]   = ctx->row_scale[u];
+            }
+            uargs.b_par           = b_par;
+            uargs.subpacket_bytes = ctx->subpacket_bytes;
+            uargs.len             = len;
+            uargs.alpha           = g.alpha;
+            uargs.dim_stride      = ctx->plan->base.dim_stride[g.t - 1u];
+            uargs.coupling_c      = g.coupling_c;
+            const std::size_t nt_min_bytes =
+                (ctx->plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
+            uargs.use_nt_stores   = (ctx->shard_bytes >= nt_min_bytes && len >= 2048u && (off_begin & 63u) == 0u) ? 1u : 0u;
+            uargs.fiber_begin     = qf_beg;
+            uargs.fiber_end       = qf_end;
+            ckt->uncouple_parity_q4(&uargs);
+        }
+    }
+}
+
+void LYNX_CALL clay_mt_uncouple_2d_task(
+    void*       arg,
+    uint32_t    worker,
+    std::size_t begin,
+    std::size_t end) noexcept {
+    auto* ctx = static_cast<ClayMtStage12dCtx*>(arg);
+    if (worker >= ctx->phase_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    const ClayGeometry&    g     = ctx->plan->base.geom;
+    const ClayKernelTable* ckt   = ctx->plan->ckt;
+    const uint32_t         n_fib = g.alpha >> 2u;
+    const uint32_t         sp    = ctx->phase_splits;
+    const uint32_t         f_chk = (n_fib + sp - 1u) / sp;
+
+    for (std::size_t tid = begin; tid < end; ++tid) {
+        const std::size_t bt        = tid / sp;
+        const uint32_t    fi        = static_cast<uint32_t>(tid % sp);
+        const std::size_t off_begin = bt * ctx->geom.tile_strip;
+        if (off_begin >= ctx->subpacket_bytes) continue;
+        std::size_t off_end = off_begin + ctx->geom.tile_strip;
+        if (off_end > ctx->subpacket_bytes) off_end = ctx->subpacket_bytes;
+        const std::size_t len = off_end - off_begin;
+        const uint32_t fb = fi * f_chk;
+        const uint32_t fe = (fb + f_chk > n_fib) ? n_fib : (fb + f_chk);
+        if (fb >= fe) continue;
+
+        uint8_t* const b_par = ctx->workers_base + bt * ctx->geom.worker_stride + ctx->skew;
+        ClayUncoupleParityQ4Args uargs{};
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uargs.parity_ptrs[u] = ctx->parity_shards[u] + off_begin;
+            uargs.l2p_ptrs[u]    = ctx->maps->node_l2p[g.k + u];
+            uargs.row_scale[u]   = ctx->row_scale[u];
+        }
+        uargs.b_par           = b_par;
+        uargs.subpacket_bytes = ctx->subpacket_bytes;
+        uargs.len             = len;
+        uargs.alpha           = g.alpha;
+        uargs.dim_stride      = ctx->plan->base.dim_stride[g.t - 1u];
+        uargs.coupling_c      = g.coupling_c;
+        const std::size_t nt_min_bytes =
+            (ctx->plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
+        uargs.use_nt_stores   = (ctx->shard_bytes >= nt_min_bytes && len >= 2048u && (off_begin & 63u) == 0u) ? 1u : 0u;
+        uargs.fiber_begin     = fb;
+        uargs.fiber_end       = fe;
+        ckt->uncouple_parity_q4(&uargs);
+    }
+}
+
+struct ClayMtDecodeCtx {
+    const ClayEnginePlan*               plan;
+    const uint32_t*                     erased_nodes;
+    uint32_t                            num_erased;
+    const uint8_t* const*               in_shards;
+    uint8_t* const*                     out_recovered;
+    std::size_t                         subpacket_bytes;
+    const LayoutMaps*                   maps;
+    const uint32_t*                     mother_to_ext;
+    const uint8_t*                      is_erased_mother;
+    const uint8_t*                      erased_slot;
+    bool                                single_group_fast;
+    bool                                two_groups_fast;
+    bool                                multigroup_frontier_fast;
+    uint32_t                            single_erased_grp;
+    const ClayTwoGroupsQ4Plan*          plan_2g;
+    const ClayMultiGroupFrontierQ4Plan* plan_mg;
+    const uint8_t*                      left_inv;
+    const uint16_t*                     plane_order;
+    ClayMtGeometry                      geom;
+    uint8_t*                            workers_base;
+    uint32_t                            bad_worker;
+};
+
+struct ClayMtDecode2dStage2Ctx {
+    const ClayEnginePlan*               plan;
+    const uint32_t*                     erased_nodes;
+    uint32_t                            num_erased;
+    const uint8_t* const*               in_shards;
+    uint8_t* const*                     out_recovered;
+    std::size_t                         subpacket_bytes;
+    std::size_t                         shard_bytes;
+    const LayoutMaps*                   maps;
+    const uint8_t*                      is_erased_mother;
+    const uint8_t*                      erased_slot;
+    uint32_t                            single_erased_grp;
+    const uint8_t*                      sg_row_scale;
+    bool                                single_group_fast;
+    bool                                two_groups_fast;
+    const ClayTwoGroupsQ4Plan*          plan_2g;
+    const ClayMultiGroupFrontierQ4Plan* plan_mg;
+    ClayMtGeometry                      geom;
+    uint8_t*                            workers_base;
+    std::size_t                         skew;
+    uint32_t                            n_items;
+    uint32_t                            phase_splits;
+    uint32_t                            phase_workers;
+    uint32_t                            bad_worker;
+};
+
+void LYNX_CALL clay_mt_decode_2d_p2_task(
+    void*       arg,
+    uint32_t    worker,
+    std::size_t begin,
+    std::size_t end) noexcept {
+    auto* ctx = static_cast<ClayMtDecode2dStage2Ctx*>(arg);
+    if (worker >= ctx->phase_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    const ClayGeometry&               g   = ctx->plan->base.geom;
+    const lynx_internal::KernelTable* kt  = ctx->plan->kt;
+    const ClayKernelTable*            ckt = ctx->plan->ckt;
+    const uint32_t                    sp  = ctx->phase_splits;
+    const uint32_t                    chk = (ctx->n_items + sp - 1u) / sp;
+
+    std::size_t tid = begin;
+    while (tid < end) {
+        const std::size_t bt     = tid / sp;
+        const uint32_t    si_beg = static_cast<uint32_t>(tid % sp);
+        uint32_t          si_end = si_beg + 1u;
+        ++tid;
+        while (tid < end && (tid / sp) == bt) {
+            si_end = static_cast<uint32_t>(tid % sp) + 1u;
+            ++tid;
+        }
+        const std::size_t off_begin = bt * ctx->geom.tile_strip;
+        if (off_begin >= ctx->subpacket_bytes) continue;
+        std::size_t off_end = off_begin + ctx->geom.tile_strip;
+        if (off_end > ctx->subpacket_bytes) off_end = ctx->subpacket_bytes;
+        const std::size_t len = off_end - off_begin;
+        const uint32_t ib = si_beg * chk;
+        const uint32_t ie = (si_end * chk > ctx->n_items) ? ctx->n_items : (si_end * chk);
+        if (ib >= ie) continue;
+
+        uint8_t* const scratch = ctx->workers_base + bt * ctx->geom.worker_stride + ctx->skew;
+
+        if (ctx->single_group_fast) {
+            const uint32_t s_er    = ctx->plan->base.dim_stride[ctx->single_erased_grp];
+            const uint32_t step_er = 4u * s_er;
+            uint8_t  slot_is_er[4]{};
+            uint32_t slot_ei[4]{};
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint32_t m = (ctx->single_erased_grp << 2u) | u;
+                slot_is_er[u] = ctx->is_erased_mother[m];
+                if (slot_is_er[u] != 0u) slot_ei[u] = ctx->erased_slot[m];
+            }
+            if (ctx->num_erased == 4u) {
+                ClayUncoupleParityQ4Args uargs{};
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    const uint32_t ei = slot_ei[u];
+                    uargs.parity_ptrs[u] = ctx->out_recovered[ei] + off_begin;
+                    uargs.l2p_ptrs[u]    = ctx->maps->node_l2p[ctx->erased_nodes[ei]];
+                    uargs.row_scale[u]   = ctx->sg_row_scale[u];
+                }
+                uargs.b_par           = scratch;
+                uargs.subpacket_bytes = ctx->subpacket_bytes;
+                uargs.len             = len;
+                uargs.alpha           = g.alpha;
+                uargs.dim_stride      = s_er;
+                uargs.coupling_c      = g.coupling_c;
+                const std::size_t nt_min_bytes =
+                    (ctx->plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
+                uargs.use_nt_stores   = (ctx->shard_bytes >= nt_min_bytes && len >= 2048u && (off_begin & 63u) == 0u) ? 1u : 0u;
+                uargs.fiber_begin     = ib;
+                uargs.fiber_end       = ie;
+                ckt->uncouple_parity_q4(&uargs);
+            } else {
+                const uint8_t c      = g.coupling_c;
+                const uint8_t inv_c1 = gf_inv(static_cast<uint8_t>(1u ^ c));
+                for (uint32_t fidx = ib; fidx < ie; ++fidx) {
+                    const uint32_t base = (fidx / s_er) * step_er + (fidx % s_er);
+                    const uint32_t z_f[4] = { base, base + s_er, base + 2u * s_er, base + 3u * s_er };
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        if (slot_is_er[j] == 0u) continue;
+                        const uint32_t ei_j = slot_ei[j];
+                        const uint32_t pj   = map_l2p(*ctx->maps, ctx->erased_nodes[ei_j], z_f[j]);
+                        std::memcpy(
+                            ctx->out_recovered[ei_j] + static_cast<std::size_t>(pj) * ctx->subpacket_bytes + off_begin,
+                            scratch + (static_cast<std::size_t>(z_f[j]) * 4u + j) * len,
+                            len);
+                        for (uint32_t u = 0u; u < 4u; ++u) {
+                            if (u == j) continue;
+                            if (slot_is_er[u] != 0u) {
+                                if (j < u) {
+                                    const uint32_t ei_u = slot_ei[u];
+                                    uint8_t* out_j = ctx->out_recovered[ei_j] +
+                                        static_cast<std::size_t>(map_l2p(*ctx->maps, ctx->erased_nodes[ei_j], z_f[u])) * ctx->subpacket_bytes + off_begin;
+                                    uint8_t* out_u = ctx->out_recovered[ei_u] +
+                                        static_cast<std::size_t>(map_l2p(*ctx->maps, ctx->erased_nodes[ei_u], z_f[j])) * ctx->subpacket_bytes + off_begin;
+                                    const uint8_t* bj = scratch + (static_cast<std::size_t>(z_f[u]) * 4u + j) * len;
+                                    const uint8_t* bu = scratch + (static_cast<std::size_t>(z_f[j]) * 4u + u) * len;
+                                    ckt->couple_pair(out_j, out_u, bj, bu, c, len);
+                                }
+                            } else {
+                                uint8_t* out_j = ctx->out_recovered[ei_j] +
+                                    static_cast<std::size_t>(map_l2p(*ctx->maps, ctx->erased_nodes[ei_j], z_f[u])) * ctx->subpacket_bytes + off_begin;
+                                const uint8_t* bj = scratch + (static_cast<std::size_t>(z_f[u]) * 4u + j) * len;
+                                kt->gf8_mul(out_j, bj, inv_c1, len);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (ctx->two_groups_fast) {
+            decode_two_groups_q4_fast(
+                ctx->plan, *ctx->plan_2g, ctx->erased_nodes,
+                ctx->in_shards, ctx->out_recovered, ctx->subpacket_bytes, *ctx->maps,
+                scratch, ctx->geom.tile_strip, off_begin, off_end, ib, ie, true);
+        } else {
+            decode_multigroup_frontier_q4_fast(
+                ctx->plan, *ctx->plan_mg, ctx->erased_nodes,
+                ctx->in_shards, ctx->out_recovered, ctx->subpacket_bytes, *ctx->maps,
+                scratch, ctx->geom.tile_strip, off_begin, off_end, ib, ie, true);
+        }
+    }
+}
 
 void LYNX_CALL clay_mt_decode_task(
     void*       arg,
@@ -5258,6 +6980,13 @@ void LYNX_CALL clay_mt_decode_task(
     if (ctx->two_groups_fast) {
         decode_two_groups_q4_fast(
             ctx->plan, *ctx->plan_2g, ctx->erased_nodes,
+            ctx->in_shards, ctx->out_recovered, ctx->subpacket_bytes, *ctx->maps,
+            wbase, strip, off_begin, off_end);
+        return;
+    }
+    if (ctx->multigroup_frontier_fast) {
+        decode_multigroup_frontier_q4_fast(
+            ctx->plan, *ctx->plan_mg, ctx->erased_nodes,
             ctx->in_shards, ctx->out_recovered, ctx->subpacket_bytes, *ctx->maps,
             wbase, strip, off_begin, off_end);
         return;
@@ -7659,22 +9388,39 @@ LynxResult clay_engine_decode(
             return LYNX_SUCCESS;
         }
         if (erased_grp_cnt == 2u && g.profile != LYNX_CLAY_SHARED16) {
-            const std::size_t strip_2g = static_cast<std::size_t>(plan->strip_bytes);
-            uint8_t* syn_buf_2g = arena_alloc_bytes(
-                arena, static_cast<std::size_t>(4u) * alpha * strip_2g);
-            if (!syn_buf_2g) {
-                return LYNX_WORKSPACE_TOO_SMALL;
-            }
             ClayTwoGroupsQ4Plan plan_2g{};
             if (!build_two_groups_q4_plan(
                     plan, two_grp_a, two_grp_b, erased_nodes, num_erased,
                     subpacket_bytes, maps, mother_to_ext, is_erased_mother, &plan_2g)) {
                 return LYNX_UNCORRECTABLE;
             }
+            const std::size_t strip_2g = static_cast<std::size_t>(plan->strip_bytes);
+            uint8_t* syn_buf_2g = arena_alloc_bytes(
+                arena, static_cast<std::size_t>(4u) * alpha * strip_2g);
+            if (!syn_buf_2g) {
+                return LYNX_WORKSPACE_TOO_SMALL;
+            }
             decode_two_groups_q4_fast(
                 plan, plan_2g, erased_nodes, in_shards, out_recovered,
                 subpacket_bytes, maps, syn_buf_2g, strip_2g);
             return LYNX_SUCCESS;
+        }
+        if (erased_grp_cnt >= 3u && g.profile != LYNX_CLAY_SHARED16) {
+            ClayMultiGroupFrontierQ4Plan plan_mg{};
+            if (build_multigroup_frontier_q4_plan(
+                    plan, erased_nodes, num_erased, subpacket_bytes, maps,
+                    mother_to_ext, is_erased_mother, &plan_mg)) {
+                const std::size_t strip_mg = static_cast<std::size_t>(plan->strip_bytes);
+                uint8_t* syn_buf_mg = arena_alloc_bytes(
+                    arena, static_cast<std::size_t>(4u) * alpha * strip_mg);
+                if (!syn_buf_mg) {
+                    return LYNX_WORKSPACE_TOO_SMALL;
+                }
+                decode_multigroup_frontier_q4_fast(
+                    plan, plan_mg, erased_nodes, in_shards, out_recovered,
+                    subpacket_bytes, maps, syn_buf_mg, strip_mg);
+                return LYNX_SUCCESS;
+            }
         }
     }
 
@@ -8183,9 +9929,113 @@ LynxResult clay_engine_encode_mt(
         return rc;
     }
     uint8_t* workers_base = arena_alloc_bytes(
-        arena, static_cast<std::size_t>(geom.eff_workers) * geom.worker_stride);
+        arena, geom.scratch_slots * geom.worker_stride);
     if (!workers_base) {
         return LYNX_WORKSPACE_TOO_SMALL;
+    }
+
+    if (geom.sub_splits > 1u && g.r == 4u) {
+        const uint32_t t     = g.t;
+        const uint8_t  c     = g.coupling_c;
+        const uint8_t  c1    = static_cast<uint8_t>(1u ^ c);
+        const uint32_t s_top = g.alpha >> 2u;
+
+        ClayEncodeGroupQ4Args gargs_tmpl[kClayMaxT];
+        uint32_t              grp_ext[kClayMaxT][4]{};
+        uint32_t              n_act = 0u;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t grp = 0u; grp < t - 1u; ++grp) {
+                const bool is_top = (plan->base.dim_stride[grp] == s_top);
+                if ((pass == 0u) != is_top) continue;
+                uint32_t rc_cnt = 0u;
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    if (grp * 4u + j < g.k) ++rc_cnt;
+                }
+                if (rc_cnt == 0u) continue;
+                ClayEncodeGroupQ4Args& ga = gargs_tmpl[n_act];
+                std::memset(&ga, 0, sizeof(ga));
+                for (uint32_t j = 0u; j < rc_cnt; ++j) {
+                    const uint32_t m = grp * 4u + j;
+                    grp_ext[n_act][j] = m;
+                    ga.l2p_ptrs[j]    = maps.node_l2p[m];
+                }
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        const uint8_t h = plan->base.h_sys[r][grp * 4u + j];
+                        ga.h_grp[r][j]    = h;
+                        ga.h_grp_c[r][j]  = gf_mul(h, c);
+                        ga.h_grp_c1[r][j] = gf_mul(h, c1);
+                    }
+                }
+                ga.subpacket_bytes = subpacket_bytes;
+                ga.alpha           = g.alpha;
+                ga.dim_stride      = plan->base.dim_stride[grp];
+                ga.coupling_c      = c;
+                ga.real_cnt        = static_cast<uint8_t>(rc_cnt);
+                ++n_act;
+            }
+        }
+        uint8_t enc_row_scale[4] = { 1u, 1u, 1u, 1u };
+        (void)clay_try_prenorm_groups_q4(gargs_tmpl, n_act, c, c1, enc_row_scale);
+
+        const std::size_t skew = (geom.tile_strip >= 1024u) ? 512u : 0u;
+        const bool has_top = (n_act > 0u && gargs_tmpl[0].dim_stride == s_top);
+
+        if (has_top) {
+            std::size_t p1_sp = (static_cast<std::size_t>(geom.eff_workers) + geom.byte_tiles - 1u) / geom.byte_tiles;
+            if (p1_sp < 4u) p1_sp = 4u;
+            if (p1_sp > s_top) p1_sp = s_top;
+            const std::size_t p1_tasks = geom.byte_tiles * p1_sp;
+            const uint32_t    p1_w     = (static_cast<std::size_t>(geom.eff_workers) < p1_tasks)
+                                             ? geom.eff_workers
+                                             : static_cast<uint32_t>(p1_tasks);
+            ClayMtStage12dCtx p1_ctx{
+                plan, gargs_tmpl, grp_ext, n_act, 0u, false,
+                data_shards, nullptr, enc_row_scale, subpacket_bytes, shard_bytes, &maps,
+                geom, workers_base, skew, static_cast<uint32_t>(p1_sp), p1_w, 0u
+            };
+            exec->parallel_for(exec->ctx, p1_w, p1_tasks, &clay_mt_stage1_p1a_task, &p1_ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&p1_ctx.bad_worker) != 0u) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+        }
+
+        const bool par_is_top = (plan->base.dim_stride[t - 1u] == s_top);
+        if (!has_top || n_act > 1u || !par_is_top) {
+            const std::size_t p2_tasks = geom.byte_tiles * 4u;
+            const uint32_t    p2_w     = (static_cast<std::size_t>(geom.eff_workers) < p2_tasks)
+                                             ? geom.eff_workers
+                                             : static_cast<uint32_t>(p2_tasks);
+            ClayMtStage12dCtx p2_ctx{
+                plan, gargs_tmpl, grp_ext, n_act, has_top ? 1u : 0u, has_top,
+                data_shards, par_is_top ? nullptr : parity_shards, enc_row_scale,
+                subpacket_bytes, shard_bytes, &maps,
+                geom, workers_base, skew, 4u, p2_w, 0u
+            };
+            exec->parallel_for(exec->ctx, p2_w, p2_tasks, &clay_mt_stage1_p1b_task, &p2_ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&p2_ctx.bad_worker) != 0u) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+        }
+        if (par_is_top) {
+            std::size_t p3_sp = (static_cast<std::size_t>(geom.eff_workers) + geom.byte_tiles - 1u) / geom.byte_tiles;
+            if (p3_sp < 4u) p3_sp = 4u;
+            if (p3_sp > s_top) p3_sp = s_top;
+            const std::size_t p3_tasks = geom.byte_tiles * p3_sp;
+            const uint32_t    p3_w     = (static_cast<std::size_t>(geom.eff_workers) < p3_tasks)
+                                             ? geom.eff_workers
+                                             : static_cast<uint32_t>(p3_tasks);
+            ClayMtStage12dCtx p3_ctx{
+                plan, nullptr, nullptr, 0u, 0u, true,
+                data_shards, parity_shards, enc_row_scale, subpacket_bytes, shard_bytes, &maps,
+                geom, workers_base, skew, static_cast<uint32_t>(p3_sp), p3_w, 0u
+            };
+            exec->parallel_for(exec->ctx, p3_w, p3_tasks, &clay_mt_uncouple_2d_task, &p3_ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&p3_ctx.bad_worker) != 0u) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+        }
+        return LYNX_SUCCESS;
     }
 
     ClayMtEncodeCtx ctx{
@@ -8370,12 +10220,15 @@ LynxResult clay_engine_decode_mt(
     uint32_t mother_to_ext[kClayMaxMotherN];
     build_mother_to_ext(g, mother_to_ext);
 
-    bool     single_group_fast = false;
-    bool     two_groups_fast   = false;
-    uint32_t single_erased_grp = 0u;
-    uint32_t two_grp_a         = UINT32_MAX;
-    uint32_t two_grp_b         = UINT32_MAX;
-    ClayTwoGroupsQ4Plan plan_2g_stk{};
+    bool     single_group_fast        = false;
+    bool     two_groups_fast          = false;
+    bool     multigroup_frontier_fast = false;
+    uint32_t single_erased_grp        = 0u;
+    uint32_t two_grp_a                = UINT32_MAX;
+    uint32_t two_grp_b                = UINT32_MAX;
+    uint8_t  sg_m_inv[16]{};
+    ClayTwoGroupsQ4Plan          plan_2g_stk{};
+    ClayMultiGroupFrontierQ4Plan plan_mg_stk{};
     if (g.r == 4u) {
         uint32_t erased_grp_cnt = 0u;
         for (uint32_t grp = 0u; grp < g.t; ++grp) {
@@ -8390,13 +10243,13 @@ LynxResult clay_engine_decode_mt(
             }
         }
         if (erased_grp_cnt == 1u) {
-            uint8_t m_e[16], m_inv[16];
+            uint8_t m_e[16];
             for (uint32_t r = 0u; r < 4u; ++r) {
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     m_e[r * 4u + j] = plan->base.v_raw[r][(single_erased_grp << 2u) | j];
                 }
             }
-            if (!gf_invert_small(4u, m_e, m_inv)) {
+            if (!gf_invert_small(4u, m_e, sg_m_inv)) {
                 return LYNX_UNCORRECTABLE;
             }
             single_group_fast = true;
@@ -8407,12 +10260,18 @@ LynxResult clay_engine_decode_mt(
                 return LYNX_UNCORRECTABLE;
             }
             two_groups_fast = true;
+        } else if (erased_grp_cnt >= 3u && g.profile != LYNX_CLAY_SHARED16) {
+            if (build_multigroup_frontier_q4_plan(
+                    plan, erased_nodes, num_erased, subpacket_bytes, maps,
+                    mother_to_ext, is_erased_mother, &plan_mg_stk)) {
+                multigroup_frontier_fast = true;
+            }
         }
     }
 
     uint8_t*  left_inv    = nullptr;
     uint16_t* plane_order = nullptr;
-    if (!single_group_fast && !two_groups_fast) {
+    if (!single_group_fast && !two_groups_fast && !multigroup_frontier_fast) {
         if (g.profile == LYNX_CLAY_SHARED16) {
             uint8_t* aug_buf = arena_alloc_bytes(arena, 64u * 128u);
             left_inv         = arena_alloc_bytes(arena, 64u * 64u);
@@ -8432,12 +10291,12 @@ LynxResult clay_engine_decode_mt(
     }
 
     uint8_t* workers_base = arena_alloc_bytes(
-        arena, static_cast<std::size_t>(geom.eff_workers) * geom.worker_stride);
+        arena, geom.scratch_slots * geom.worker_stride);
     if (!workers_base) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    if (!single_group_fast && !two_groups_fast && g.profile != LYNX_CLAY_SHARED16) {
+    if (!single_group_fast && !two_groups_fast && !multigroup_frontier_fast && g.profile != LYNX_CLAY_SHARED16) {
         /* Verify MDS solvability upfront using worker 0's flag scratch BEFORE mutating outputs. */
         const std::size_t flg_a = align64_checked(static_cast<std::size_t>(g.r) * g.alpha);
         if (!clay100_dry_run_solvable(
@@ -8447,14 +10306,165 @@ LynxResult clay_engine_decode_mt(
         }
     }
 
+    if (geom.sub_splits > 1u && g.r == 4u &&
+        (single_group_fast || two_groups_fast || multigroup_frontier_fast)) {
+        const uint32_t s_top = g.alpha >> 2u;
+        ClayEncodeGroupQ4Args sg_grps[kClayMaxT];
+        uint32_t              sg_ext[kClayMaxT][4]{};
+        uint32_t              sg_n_act = 0u;
+        uint8_t               sg_row_scale[4] = { 1u, 1u, 1u, 1u };
+
+        const ClayEncodeGroupQ4Args* s1_grps = nullptr;
+        const uint32_t             (*s1_ext)[4] = nullptr;
+        uint32_t                     s1_n_act = 0u;
+        std::size_t                  skew = 0u;
+        uint32_t                     n_p2_items = 0u;
+
+        if (single_group_fast) {
+            const uint8_t c  = g.coupling_c;
+            const uint8_t c1 = static_cast<uint8_t>(1u ^ c);
+            skew = (geom.tile_strip >= 1024u) ? 512u : 0u;
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint32_t grp = 0u; grp < g.t; ++grp) {
+                    const bool is_top = (plan->base.dim_stride[grp] == s_top);
+                    if ((pass == 0u) != is_top) continue;
+                    ClayEncodeGroupQ4Args& ga = sg_grps[sg_n_act];
+                    std::memset(&ga, 0, sizeof(ga));
+                    uint32_t rc_cnt = 0u;
+                    uint32_t v_pos  = 3u;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const uint32_t m   = (grp << 2u) | j;
+                        const uint32_t ext = mother_to_ext[m];
+                        if (ext != UINT32_MAX && !is_erased_mother[m]) {
+                            ga.slot_perm[rc_cnt]     = static_cast<uint8_t>(j);
+                            sg_ext[sg_n_act][rc_cnt] = ext;
+                            ga.l2p_ptrs[rc_cnt]      = maps.node_l2p[ext];
+                            ++rc_cnt;
+                        } else {
+                            ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
+                        }
+                    }
+                    if (rc_cnt == 0u) continue;
+                    ga.real_cnt = static_cast<uint8_t>(rc_cnt);
+                    for (uint32_t pos = 0u; pos < 4u; ++pos) {
+                        const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
+                        for (uint32_t u = 0u; u < 4u; ++u) {
+                            if (is_erased_mother[(single_erased_grp << 2u) | u] == 0u) {
+                                ga.h_grp[u][pos] = 0u; ga.h_grp_c[u][pos] = 0u; ga.h_grp_c1[u][pos] = 0u;
+                                continue;
+                            }
+                            uint8_t h_eff = 0u;
+                            for (uint32_t r = 0u; r < 4u; ++r) {
+                                h_eff = static_cast<uint8_t>(h_eff ^ gf_mul(sg_m_inv[u * 4u + r], plan->base.v_raw[r][m]));
+                            }
+                            ga.h_grp[u][pos]    = h_eff;
+                            ga.h_grp_c[u][pos]  = gf_mul(h_eff, c);
+                            ga.h_grp_c1[u][pos] = gf_mul(h_eff, c1);
+                        }
+                    }
+                    ga.subpacket_bytes = subpacket_bytes;
+                    ga.alpha           = g.alpha;
+                    ga.dim_stride      = plan->base.dim_stride[grp];
+                    ga.coupling_c      = c;
+                    ++sg_n_act;
+                }
+            }
+            if (num_erased == 4u) {
+                (void)clay_try_prenorm_groups_q4(sg_grps, sg_n_act, c, c1, sg_row_scale);
+            }
+            s1_grps    = sg_grps;
+            s1_ext     = sg_ext;
+            s1_n_act   = sg_n_act;
+            n_p2_items = g.alpha >> 2u;
+        } else if (two_groups_fast) {
+            s1_grps    = plan_2g_stk.grp_tmpl;
+            s1_ext     = plan_2g_stk.grp_ext;
+            s1_n_act   = plan_2g_stk.n_active_grps;
+            n_p2_items = g.alpha >> 4u;
+        } else {
+            s1_grps    = plan_mg_stk.grp_tmpl;
+            s1_ext     = plan_mg_stk.grp_ext;
+            s1_n_act   = plan_mg_stk.n_active_grps;
+            n_p2_items = plan_mg_stk.n_hyper;
+        }
+
+        const bool has_top = (s1_n_act > 0u && s1_grps[0].dim_stride == s_top);
+        if (has_top) {
+            std::size_t p1a_sp = (static_cast<std::size_t>(geom.eff_workers) + geom.byte_tiles - 1u) / geom.byte_tiles;
+            if (p1a_sp < 4u) p1a_sp = 4u;
+            if (p1a_sp > s_top) p1a_sp = s_top;
+            const std::size_t p1a_tasks = geom.byte_tiles * p1a_sp;
+            const uint32_t    p1a_w     = (static_cast<std::size_t>(geom.eff_workers) < p1a_tasks)
+                                              ? geom.eff_workers
+                                              : static_cast<uint32_t>(p1a_tasks);
+            ClayMtStage12dCtx p1a_ctx{
+                plan, s1_grps, s1_ext, s1_n_act, 0u, false,
+                in_shards, nullptr, sg_row_scale, subpacket_bytes, shard_bytes, &maps,
+                geom, workers_base, skew, static_cast<uint32_t>(p1a_sp), p1a_w, 0u
+            };
+            exec->parallel_for(exec->ctx, p1a_w, p1a_tasks, &clay_mt_stage1_p1a_task, &p1a_ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&p1a_ctx.bad_worker) != 0u) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+        }
+
+        if (!has_top || s1_n_act > 1u) {
+            const std::size_t p1b_tasks = geom.byte_tiles * 4u;
+            const uint32_t    p1b_w     = (static_cast<std::size_t>(geom.eff_workers) < p1b_tasks)
+                                              ? geom.eff_workers
+                                              : static_cast<uint32_t>(p1b_tasks);
+            ClayMtStage12dCtx p1b_ctx{
+                plan, s1_grps, s1_ext, s1_n_act, has_top ? 1u : 0u, has_top,
+                in_shards, nullptr, sg_row_scale, subpacket_bytes, shard_bytes, &maps,
+                geom, workers_base, skew, 4u, p1b_w, 0u
+            };
+            exec->parallel_for(exec->ctx, p1b_w, p1b_tasks, &clay_mt_stage1_p1b_task, &p1b_ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&p1b_ctx.bad_worker) != 0u) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+        }
+
+        std::size_t p2_sp = (static_cast<std::size_t>(geom.eff_workers) + geom.byte_tiles - 1u) / geom.byte_tiles;
+        if (p2_sp < 4u && n_p2_items >= 4u) p2_sp = 4u;
+        if (p2_sp > n_p2_items) p2_sp = n_p2_items;
+        if (p2_sp == 0u) p2_sp = 1u;
+        const std::size_t p2_tasks = geom.byte_tiles * p2_sp;
+        const uint32_t    p2_w     = (static_cast<std::size_t>(geom.eff_workers) < p2_tasks)
+                                         ? geom.eff_workers
+                                         : static_cast<uint32_t>(p2_tasks);
+        ClayMtDecode2dStage2Ctx p2_ctx{
+            plan, erased_nodes, num_erased, in_shards, out_recovered,
+            subpacket_bytes, shard_bytes, &maps, is_erased_mother, erased_slot,
+            single_erased_grp, sg_row_scale, single_group_fast, two_groups_fast,
+            two_groups_fast ? &plan_2g_stk : nullptr,
+            multigroup_frontier_fast ? &plan_mg_stk : nullptr,
+            geom, workers_base, skew, n_p2_items, static_cast<uint32_t>(p2_sp), p2_w, 0u
+        };
+        exec->parallel_for(exec->ctx, p2_w, p2_tasks, &clay_mt_decode_2d_p2_task, &p2_ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&p2_ctx.bad_worker) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        return LYNX_SUCCESS;
+    }
+
+    ClayMtGeometry eff_geom = geom;
+    if (geom.sub_splits > 1u) {
+        eff_geom.sub_splits  = 1u;
+        eff_geom.tile_count  = geom.byte_tiles;
+        eff_geom.eff_workers = (static_cast<std::size_t>(geom.eff_workers) < geom.byte_tiles)
+                                   ? geom.eff_workers
+                                   : static_cast<uint32_t>(geom.byte_tiles);
+    }
+
     ClayMtDecodeCtx ctx{
         plan, erased_nodes, num_erased, in_shards, out_recovered, subpacket_bytes,
         &maps, mother_to_ext, is_erased_mother, erased_slot,
-        single_group_fast, two_groups_fast, single_erased_grp,
+        single_group_fast, two_groups_fast, multigroup_frontier_fast, single_erased_grp,
         two_groups_fast ? &plan_2g_stk : nullptr,
-        left_inv, plane_order, geom, workers_base, 0u
+        multigroup_frontier_fast ? &plan_mg_stk : nullptr,
+        left_inv, plane_order, eff_geom, workers_base, 0u
     };
-    exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &clay_mt_decode_task, &ctx);
+    exec->parallel_for(exec->ctx, eff_geom.eff_workers, eff_geom.tile_count, &clay_mt_decode_task, &ctx);
     if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -8553,7 +10563,7 @@ LynxResult clay_engine_verify_stripe_mt(
 
     ClayMtStatusSlot* slots = clay_mt_init_status(arena, geom.eff_workers);
     uint8_t* workers_base   = arena_alloc_bytes(
-        arena, static_cast<std::size_t>(geom.eff_workers) * geom.worker_stride);
+        arena, geom.scratch_slots * geom.worker_stride);
     if (!slots || !workers_base) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }

@@ -2895,4 +2895,85 @@ LYNX_NOINLINE void dft15_pfa_avx2_gfni(
     }
 }
 
+LYNX_NOINLINE void e16_mul_gamma_aos_avx2_gfni(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const __m128i sh128 = _mm_setr_epi8(
+        15, 15, -1, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i ml128 = _mm_setr_epi8(
+        static_cast<char>(kE16PolyC0), 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i sh256 = _mm256_broadcastsi128_si256(sh128);
+    const __m256i ml256 = _mm256_broadcastsi128_si256(ml128);
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i t = _mm256_gf2p8mul_epi8(_mm256_shuffle_epi8(a, sh256), ml256);
+        const __m256i s = _mm256_bslli_epi128(a, 1);
+        const __m256i o = _mm256_xor_si256(_mm256_xor_si256(a, s), t);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), o);
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i t = _mm_gf2p8mul_epi8(_mm_shuffle_epi8(a, sh128), ml128);
+        const __m128i s = _mm_bslli_si128(a, 1);
+        const __m128i o = _mm_xor_si128(_mm_xor_si128(a, s), t);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), o);
+    }
+}
+
+LYNX_NOINLINE void e16_mul_gamma_inv_aos_avx2_gfni(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const __m128i sh128  = _mm_setr_epi8(0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m128i inv128 = _mm_set1_epi8(static_cast<char>(kE16Inv07));
+    const __m256i sh256  = _mm256_broadcastsi128_si256(sh128);
+    const __m256i inv256 = _mm256_set1_epi8(static_cast<char>(kE16Inv07));
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i x1 = _mm256_xor_si256(a,  _mm256_bsrli_epi128(a,  8));
+        const __m256i x2 = _mm256_xor_si256(x1, _mm256_bsrli_epi128(x1, 4));
+        const __m256i x3 = _mm256_xor_si256(x2, _mm256_bsrli_epi128(x2, 2));
+        const __m256i x4 = _mm256_xor_si256(x3, _mm256_bsrli_epi128(x3, 1));
+        const __m256i S  = _mm256_bsrli_epi128(x4, 1);
+        const __m256i bv = _mm256_gf2p8mul_epi8(_mm256_shuffle_epi8(x4, sh256), inv256);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(S, bv));
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i x1 = _mm_xor_si128(a,  _mm_bsrli_si128(a,  8));
+        const __m128i x2 = _mm_xor_si128(x1, _mm_bsrli_si128(x1, 4));
+        const __m128i x3 = _mm_xor_si128(x2, _mm_bsrli_si128(x2, 2));
+        const __m128i x4 = _mm_xor_si128(x3, _mm_bsrli_si128(x3, 1));
+        const __m128i S  = _mm_bsrli_si128(x4, 1);
+        const __m128i bv = _mm_gf2p8mul_epi8(_mm_shuffle_epi8(x4, sh128), inv128);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(S, bv));
+    }
+}
+
+LYNX_NOINLINE void e16_mul_z_inv_aos_avx2_gfni(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const __m128i sh128  = _mm_setr_epi8(0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    const __m128i inv128 = _mm_set1_epi8(static_cast<char>(kE16Inv06));
+    const __m256i sh256  = _mm256_broadcastsi128_si256(sh128);
+    const __m256i inv256 = _mm256_set1_epi8(static_cast<char>(kE16Inv06));
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i bv = _mm256_gf2p8mul_epi8(_mm256_shuffle_epi8(a, sh256), inv256);
+        const __m256i s  = _mm256_bsrli_epi128(a, 1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(s, bv));
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i bv = _mm_gf2p8mul_epi8(_mm_shuffle_epi8(a, sh128), inv128);
+        const __m128i s  = _mm_bsrli_si128(a, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(s, bv));
+    }
+}
+
 } // namespace lynx_internal

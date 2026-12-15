@@ -307,6 +307,127 @@ inline uint8x16_t neon_muladd_nibs(
     return veorq_u8(acc, p);
 }
 
+inline uint8_t neon_gf_inv(uint8_t x) noexcept {
+    if (x <= 1u) return x;
+    const uint8_t x2   = neon_gf8_byte(x, x);
+    const uint8_t x4   = neon_gf8_byte(x2, x2);
+    const uint8_t x8   = neon_gf8_byte(x4, x4);
+    const uint8_t x16  = neon_gf8_byte(x8, x8);
+    const uint8_t x32  = neon_gf8_byte(x16, x16);
+    const uint8_t x64  = neon_gf8_byte(x32, x32);
+    const uint8_t x128 = neon_gf8_byte(x64, x64);
+    return neon_gf8_byte(x2, neon_gf8_byte(x4, neon_gf8_byte(x8, neon_gf8_byte(x16, neon_gf8_byte(x32, neon_gf8_byte(x64, x128))))));
+}
+
+inline bool neon_is_xor_conv1(const uint8_t h[4][4]) noexcept {
+    return (h[0][0] == h[1][1] && h[0][0] == h[2][2] && h[0][0] == h[3][3]) &&
+           (h[0][1] == h[1][0] && h[0][1] == h[2][3] && h[0][1] == h[3][2]) &&
+           (h[0][2] == h[2][0] && h[0][2] == h[1][3] && h[0][2] == h[3][1]) &&
+           (h[0][3] == h[3][0] && h[0][3] == h[1][2] && h[0][3] == h[2][1]) &&
+           (static_cast<uint8_t>(h[0][0] ^ h[0][1] ^ h[0][2] ^ h[0][3]) == 1u);
+}
+
+inline bool neon_is_col_scaled_xorconv1(
+    const uint8_t h[4][4],
+    uint8_t       out_v[4],
+    uint8_t       out_d[4]) noexcept {
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (h[r][j] == 0u) return false;
+        }
+    }
+    const uint8_t inv_h00 = neon_gf_inv(h[0][0]);
+    const uint8_t dr[4] = {
+        1u,
+        neon_gf8_byte(h[1][1], inv_h00),
+        neon_gf8_byte(h[2][2], inv_h00),
+        neon_gf8_byte(h[3][3], inv_h00)
+    };
+    const uint8_t d0 = static_cast<uint8_t>(
+        h[0][0] ^ neon_gf8_byte(h[0][1], neon_gf_inv(dr[1])) ^
+        neon_gf8_byte(h[0][2], neon_gf_inv(dr[2])) ^ neon_gf8_byte(h[0][3], neon_gf_inv(dr[3])));
+    if (d0 == 0u) return false;
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        out_d[j] = neon_gf8_byte(d0, dr[j]);
+        out_v[j] = neon_gf8_byte(h[0][j], neon_gf_inv(out_d[j]));
+    }
+    if (static_cast<uint8_t>(out_v[0] ^ out_v[1] ^ out_v[2] ^ out_v[3]) != 1u) return false;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (neon_gf8_byte(out_v[r ^ j], out_d[j]) != h[r][j]) return false;
+        }
+    }
+    return true;
+}
+
+inline void neon_couple_pair_vecs(
+    uint8x16_t va, uint8x16_t vb, uint8_t c,
+    uint8x16_t poly, uint8x16_t lo_c, uint8x16_t hi_c, uint8x16_t mask_0f,
+    uint8x16_t& oa, uint8x16_t& ob) noexcept {
+    const uint8x16_t d = veorq_u8(va, vb);
+    const uint8x16_t t = (c == 0x02u) ? neon_xtime_vec(d, poly) : neon_mul_vec(d, lo_c, hi_c, mask_0f);
+    oa = veorq_u8(va, t);
+    ob = veorq_u8(vb, t);
+}
+
+inline void neon_project5_plane(
+    uint8_t* bp_u, std::size_t len, std::size_t i, bool accum,
+    uint8x16_t x0, uint8x16_t x1, uint8x16_t x2, uint8x16_t x3,
+    uint8x16_t lo_B, uint8x16_t hi_B,
+    uint8x16_t lo_C, uint8x16_t hi_C,
+    uint8x16_t lo_D, uint8x16_t hi_D,
+    uint8x16_t mask_0f) noexcept {
+    const uint8x16_t u  = veorq_u8(x1, x3);
+    const uint8x16_t v  = veorq_u8(x2, x3);
+    const uint8x16_t s  = veorq_u8(veorq_u8(x0, x2), u);
+    const uint8x16_t sl = vandq_u8(s, mask_0f);
+    const uint8x16_t sh = vshrq_n_u8(s, 4);
+    const uint8x16_t p  = veorq_u8(vqtbl1q_u8(lo_B, sl), vqtbl1q_u8(hi_B, sh));
+    const uint8x16_t q  = veorq_u8(vqtbl1q_u8(lo_C, sl), vqtbl1q_u8(hi_C, sh));
+    const uint8x16_t ds = veorq_u8(vqtbl1q_u8(lo_D, sl), vqtbl1q_u8(hi_D, sh));
+    const uint8x16_t bv = neon_mul_vec(v, lo_B, hi_B, mask_0f);
+    const uint8x16_t cu = neon_mul_vec(u, lo_C, hi_C, mask_0f);
+    const uint8x16_t w  = veorq_u8(veorq_u8(bv, cu), ds);
+    uint8x16_t y0 = veorq_u8(x0, veorq_u8(veorq_u8(p, q), w));
+    uint8x16_t y1 = veorq_u8(x1, veorq_u8(p, w));
+    uint8x16_t y2 = veorq_u8(x2, veorq_u8(q, w));
+    uint8x16_t y3 = veorq_u8(x3, w);
+    if (accum) {
+        y0 = veorq_u8(y0, vld1q_u8(bp_u + 0u * len + i));
+        y1 = veorq_u8(y1, vld1q_u8(bp_u + 1u * len + i));
+        y2 = veorq_u8(y2, vld1q_u8(bp_u + 2u * len + i));
+        y3 = veorq_u8(y3, vld1q_u8(bp_u + 3u * len + i));
+    }
+    vst1q_u8(bp_u + 0u * len + i, y0);
+    vst1q_u8(bp_u + 1u * len + i, y1);
+    vst1q_u8(bp_u + 2u * len + i, y2);
+    vst1q_u8(bp_u + 3u * len + i, y3);
+}
+
+inline void neon_plane_rc4(
+    uint8_t* bp_u, std::size_t len, std::size_t i, bool accum,
+    uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3,
+    const uint8_t h_grp[4][4], uint8x16_t zero, uint8x16_t mask_0f) noexcept {
+    uint8x16_t a0 = accum ? vld1q_u8(bp_u + 0u * len + i) : zero;
+    uint8x16_t a1 = accum ? vld1q_u8(bp_u + 1u * len + i) : zero;
+    uint8x16_t a2 = accum ? vld1q_u8(bp_u + 2u * len + i) : zero;
+    uint8x16_t a3 = accum ? vld1q_u8(bp_u + 3u * len + i) : zero;
+    const uint8x16_t vx_arr[4] = { v0, v1, v2, v3 };
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint8x16_t vx   = vx_arr[j];
+        const uint8x16_t x_lo = vandq_u8(vx, mask_0f);
+        const uint8x16_t x_hi = vshrq_n_u8(vx, 4);
+        a0 = neon_muladd_nibs(a0, vx, x_lo, x_hi, h_grp[0][j]);
+        a1 = neon_muladd_nibs(a1, vx, x_lo, x_hi, h_grp[1][j]);
+        a2 = neon_muladd_nibs(a2, vx, x_lo, x_hi, h_grp[2][j]);
+        a3 = neon_muladd_nibs(a3, vx, x_lo, x_hi, h_grp[3][j]);
+    }
+    vst1q_u8(bp_u + 0u * len + i, a0);
+    vst1q_u8(bp_u + 1u * len + i, a1);
+    vst1q_u8(bp_u + 2u * len + i, a2);
+    vst1q_u8(bp_u + 3u * len + i, a3);
+}
+
 } // namespace
 
 LYNX_NOINLINE void clay_encode_group_q4_neon(
@@ -329,7 +450,6 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
     const uint8x16_t  lo_c     = neon_load_lo(c);
     const uint8x16_t  hi_c     = neon_load_hi(c);
 
-    alignas(16) uint8_t fb[12][16];
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);
     const uint32_t sp[4]    = {
@@ -339,9 +459,29 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
         (has_perm ? static_cast<uint32_t>(args->slot_perm[3]) : 3u) * s
     };
 
-    for (uint32_t hi = 0u; hi < alpha; hi += step) {
-        for (uint32_t lo = 0u; lo < s; ++lo) {
-            const uint32_t base = hi + lo;
+    const bool xc1 = (real_cnt == 4u) && neon_is_xor_conv1(args->h_grp);
+    uint8_t cs_v[4]{}, cs_d[4]{};
+    const bool xc_col = (!xc1 && real_cnt == 4u) && neon_is_col_scaled_xorconv1(args->h_grp, cs_v, cs_d);
+    const bool use_xc = xc1 || xc_col;
+    const uint8_t b_c = xc_col ? static_cast<uint8_t>(cs_v[1] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
+    const uint8_t c_c = xc_col ? static_cast<uint8_t>(cs_v[2] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
+    const uint8_t d_c = xc_col ? cs_v[3] : args->h_grp[0][3];
+    const uint8x16_t lo_B = use_xc ? neon_load_lo(b_c) : zero, hi_B = use_xc ? neon_load_hi(b_c) : zero;
+    const uint8x16_t lo_C = use_xc ? neon_load_lo(c_c) : zero, hi_C = use_xc ? neon_load_hi(c_c) : zero;
+    const uint8x16_t lo_D = use_xc ? neon_load_lo(d_c) : zero, hi_D = use_xc ? neon_load_hi(d_c) : zero;
+    const uint8x16_t lo_d0 = xc_col ? neon_load_lo(cs_d[0]) : zero, hi_d0 = xc_col ? neon_load_hi(cs_d[0]) : zero;
+    const uint8x16_t lo_d1 = xc_col ? neon_load_lo(cs_d[1]) : zero, hi_d1 = xc_col ? neon_load_hi(cs_d[1]) : zero;
+    const uint8x16_t lo_d2 = xc_col ? neon_load_lo(cs_d[2]) : zero, hi_d2 = xc_col ? neon_load_hi(cs_d[2]) : zero;
+    const uint8x16_t lo_d3 = xc_col ? neon_load_lo(cs_d[3]) : zero, hi_d3 = xc_col ? neon_load_hi(cs_d[3]) : zero;
+
+    const uint32_t n_fib_tot  = alpha >> 2u;
+    const uint32_t fib_beg    = args->fiber_begin;
+    const uint32_t fib_end    = (args->fiber_end == 0u || args->fiber_end > n_fib_tot) ? n_fib_tot : args->fiber_end;
+    const bool     compact_bp = ((args->reserved0 & 1u) != 0u);
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        {
+            const uint32_t base = (fidx / s) * step + (fidx % s);
             const uint32_t z_f[4] = { base + sp[0], base + sp[1], base + sp[2], base + sp[3] };
             const uint8_t* in_p[4][4]{};
             for (uint32_t j = 0u; j < real_cnt; ++j) {
@@ -357,62 +497,116 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
             }
             uint8_t* bp_u[4];
             for (uint32_t u = 0u; u < 4u; ++u) {
-                bp_u[u] = args->b_par + static_cast<std::size_t>(z_f[u]) * 4u * len;
+                const uint32_t slot_u = has_perm ? static_cast<uint32_t>(args->slot_perm[u]) : u;
+                const uint32_t bp_idx = compact_bp ? ((fidx - fib_beg) * 4u + slot_u) : z_f[u];
+                bp_u[u] = args->b_par + static_cast<std::size_t>(bp_idx) * 4u * len;
             }
 
             std::size_t i = 0u;
-            for (; len - i >= 16u; i += 16u) {
-                uint32_t fb_idx[4][4]{};
-                uint32_t fslot = 0u;
-                for (uint32_t u = 1u; u < real_cnt; ++u) {
-                    for (uint32_t j = 0u; j < u; ++j) {
-                        const uint8x16_t va = vld1q_u8(in_p[u][j] + i);
-                        const uint8x16_t vb = vld1q_u8(in_p[j][u] + i);
-                        const uint8x16_t d  = veorq_u8(va, vb);
-                        const uint8x16_t t  = (c == 0x02u)
-                                                  ? neon_xtime_vec(d, poly)
-                                                  : neon_mul_vec(d, lo_c, hi_c, mask_0f);
-                        fb_idx[u][j] = fslot;
-                        vst1q_u8(fb[fslot++], veorq_u8(va, t));
-                        fb_idx[j][u] = fslot;
-                        vst1q_u8(fb[fslot++], veorq_u8(vb, t));
+            if (real_cnt == 4u) {
+                for (; len - i >= 16u; i += 16u) {
+                    /* C5: 100% register-resident triangular couple + project5/rc4 (0 fb[12] stack traffic!). */
+                    uint8x16_t u10, u01, u20, u02, u30, u03;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[1][0] + i), vld1q_u8(in_p[0][1] + i), c, poly, lo_c, hi_c, mask_0f, u10, u01);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[2][0] + i), vld1q_u8(in_p[0][2] + i), c, poly, lo_c, hi_c, mask_0f, u20, u02);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][0] + i), vld1q_u8(in_p[0][3] + i), c, poly, lo_c, hi_c, mask_0f, u30, u03);
+                    uint8x16_t d00 = vld1q_u8(in_p[0][0] + i);
+                    if (xc_col) {
+                        d00 = neon_mul_vec(d00, lo_d0, hi_d0, mask_0f);
+                        u10 = neon_mul_vec(u10, lo_d0, hi_d0, mask_0f);
+                        u20 = neon_mul_vec(u20, lo_d0, hi_d0, mask_0f);
+                        u30 = neon_mul_vec(u30, lo_d0, hi_d0, mask_0f);
+                        u01 = neon_mul_vec(u01, lo_d1, hi_d1, mask_0f);
+                        u02 = neon_mul_vec(u02, lo_d2, hi_d2, mask_0f);
+                        u03 = neon_mul_vec(u03, lo_d3, hi_d3, mask_0f);
+                    }
+                    if (use_xc) {
+                        neon_project5_plane(bp_u[0], len, i, accum, d00, u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                    } else {
+                        neon_plane_rc4(bp_u[0], len, i, accum, d00, u01, u02, u03, args->h_grp, zero, mask_0f);
+                    }
+
+                    uint8x16_t u21, u12, u31, u13;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[2][1] + i), vld1q_u8(in_p[1][2] + i), c, poly, lo_c, hi_c, mask_0f, u21, u12);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][1] + i), vld1q_u8(in_p[1][3] + i), c, poly, lo_c, hi_c, mask_0f, u31, u13);
+                    uint8x16_t d11 = vld1q_u8(in_p[1][1] + i);
+                    if (xc_col) {
+                        d11 = neon_mul_vec(d11, lo_d1, hi_d1, mask_0f);
+                        u21 = neon_mul_vec(u21, lo_d1, hi_d1, mask_0f);
+                        u31 = neon_mul_vec(u31, lo_d1, hi_d1, mask_0f);
+                        u12 = neon_mul_vec(u12, lo_d2, hi_d2, mask_0f);
+                        u13 = neon_mul_vec(u13, lo_d3, hi_d3, mask_0f);
+                    }
+                    if (use_xc) {
+                        neon_project5_plane(bp_u[1], len, i, accum, u10, d11, u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                    } else {
+                        neon_plane_rc4(bp_u[1], len, i, accum, u10, d11, u12, u13, args->h_grp, zero, mask_0f);
+                    }
+
+                    uint8x16_t u32, u23;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][2] + i), vld1q_u8(in_p[2][3] + i), c, poly, lo_c, hi_c, mask_0f, u32, u23);
+                    uint8x16_t d22 = vld1q_u8(in_p[2][2] + i);
+                    uint8x16_t d33 = vld1q_u8(in_p[3][3] + i);
+                    if (xc_col) {
+                        d22 = neon_mul_vec(d22, lo_d2, hi_d2, mask_0f);
+                        u32 = neon_mul_vec(u32, lo_d2, hi_d2, mask_0f);
+                        u23 = neon_mul_vec(u23, lo_d3, hi_d3, mask_0f);
+                        d33 = neon_mul_vec(d33, lo_d3, hi_d3, mask_0f);
+                    }
+                    if (use_xc) {
+                        neon_project5_plane(bp_u[2], len, i, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                        neon_project5_plane(bp_u[3], len, i, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                    } else {
+                        neon_plane_rc4(bp_u[2], len, i, accum, u20, u21, d22, u23, args->h_grp, zero, mask_0f);
+                        neon_plane_rc4(bp_u[3], len, i, accum, u30, u31, u32, d33, args->h_grp, zero, mask_0f);
                     }
                 }
-                for (uint32_t u = 0u; u < 4u; ++u) {
-                    uint8x16_t a0 = accum ? vld1q_u8(bp_u[u] + 0u * len + i) : zero;
-                    uint8x16_t a1 = accum ? vld1q_u8(bp_u[u] + 1u * len + i) : zero;
-                    uint8x16_t a2 = accum ? vld1q_u8(bp_u[u] + 2u * len + i) : zero;
-                    uint8x16_t a3 = accum ? vld1q_u8(bp_u[u] + 3u * len + i) : zero;
-
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        uint8x16_t vx;
-                        uint8_t w0, w1, w2, w3;
-                        if (j < real_cnt && u < real_cnt) {
-                            vx = (j == u) ? vld1q_u8(in_p[u][j] + i) : vld1q_u8(fb[fb_idx[u][j]]);
-                            w0 = args->h_grp[0][j]; w1 = args->h_grp[1][j];
-                            w2 = args->h_grp[2][j]; w3 = args->h_grp[3][j];
-                        } else if (j < real_cnt && u >= real_cnt) {
-                            vx = vld1q_u8(in_p[u][j] + i);
-                            w0 = args->h_grp_c1[0][j]; w1 = args->h_grp_c1[1][j];
-                            w2 = args->h_grp_c1[2][j]; w3 = args->h_grp_c1[3][j];
-                        } else if (j >= real_cnt && u < real_cnt) {
-                            vx = vld1q_u8(in_p[j][u] + i);
-                            w0 = args->h_grp_c[0][j]; w1 = args->h_grp_c[1][j];
-                            w2 = args->h_grp_c[2][j]; w3 = args->h_grp_c[3][j];
-                        } else {
-                            continue;
+            } else {
+                for (; len - i >= 16u; i += 16u) {
+                    /* Register-direct partial/shortened group (0 stack fb[12]!). */
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        uint8x16_t a0 = accum ? vld1q_u8(bp_u[u] + 0u * len + i) : zero;
+                        uint8x16_t a1 = accum ? vld1q_u8(bp_u[u] + 1u * len + i) : zero;
+                        uint8x16_t a2 = accum ? vld1q_u8(bp_u[u] + 2u * len + i) : zero;
+                        uint8x16_t a3 = accum ? vld1q_u8(bp_u[u] + 3u * len + i) : zero;
+                        for (uint32_t j = 0u; j < 4u; ++j) {
+                            uint8x16_t vx;
+                            uint8_t w0, w1, w2, w3;
+                            if (j < real_cnt && u < real_cnt) {
+                                if (j == u) {
+                                    vx = vld1q_u8(in_p[u][j] + i);
+                                } else {
+                                    const uint8x16_t va = vld1q_u8(in_p[u][j] + i);
+                                    const uint8x16_t vb = vld1q_u8(in_p[j][u] + i);
+                                    const uint8x16_t d  = veorq_u8(va, vb);
+                                    const uint8x16_t t  = (c == 0x02u) ? neon_xtime_vec(d, poly) : neon_mul_vec(d, lo_c, hi_c, mask_0f);
+                                    vx = veorq_u8(va, t);
+                                }
+                                w0 = args->h_grp[0][j]; w1 = args->h_grp[1][j];
+                                w2 = args->h_grp[2][j]; w3 = args->h_grp[3][j];
+                            } else if (j < real_cnt && u >= real_cnt) {
+                                vx = vld1q_u8(in_p[u][j] + i);
+                                w0 = args->h_grp_c1[0][j]; w1 = args->h_grp_c1[1][j];
+                                w2 = args->h_grp_c1[2][j]; w3 = args->h_grp_c1[3][j];
+                            } else if (j >= real_cnt && u < real_cnt) {
+                                vx = vld1q_u8(in_p[j][u] + i);
+                                w0 = args->h_grp_c[0][j]; w1 = args->h_grp_c[1][j];
+                                w2 = args->h_grp_c[2][j]; w3 = args->h_grp_c[3][j];
+                            } else {
+                                continue;
+                            }
+                            const uint8x16_t x_lo = vandq_u8(vx, mask_0f);
+                            const uint8x16_t x_hi = vshrq_n_u8(vx, 4);
+                            a0 = neon_muladd_nibs(a0, vx, x_lo, x_hi, w0);
+                            a1 = neon_muladd_nibs(a1, vx, x_lo, x_hi, w1);
+                            a2 = neon_muladd_nibs(a2, vx, x_lo, x_hi, w2);
+                            a3 = neon_muladd_nibs(a3, vx, x_lo, x_hi, w3);
                         }
-                        const uint8x16_t x_lo = vandq_u8(vx, mask_0f);
-                        const uint8x16_t x_hi = vshrq_n_u8(vx, 4);
-                        a0 = neon_muladd_nibs(a0, vx, x_lo, x_hi, w0);
-                        a1 = neon_muladd_nibs(a1, vx, x_lo, x_hi, w1);
-                        a2 = neon_muladd_nibs(a2, vx, x_lo, x_hi, w2);
-                        a3 = neon_muladd_nibs(a3, vx, x_lo, x_hi, w3);
+                        vst1q_u8(bp_u[u] + 0u * len + i, a0);
+                        vst1q_u8(bp_u[u] + 1u * len + i, a1);
+                        vst1q_u8(bp_u[u] + 2u * len + i, a2);
+                        vst1q_u8(bp_u[u] + 3u * len + i, a3);
                     }
-                    vst1q_u8(bp_u[u] + 0u * len + i, a0);
-                    vst1q_u8(bp_u[u] + 1u * len + i, a1);
-                    vst1q_u8(bp_u[u] + 2u * len + i, a2);
-                    vst1q_u8(bp_u[u] + 3u * len + i, a3);
                 }
             }
             for (; i < len; ++i) {
@@ -474,19 +668,54 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
     const uint8x16_t  lo_c    = neon_load_lo(c);
     const uint8x16_t  hi_c    = neon_load_hi(c);
 
-    for (uint32_t hi = 0u; hi < alpha; hi += step) {
-        for (uint32_t lo = 0u; lo < s; ++lo) {
-            const uint32_t z_f[4] = {
-                hi + lo,
-                hi + lo + s,
-                hi + lo + 2u * s,
-                hi + lo + 3u * s
+    const uint32_t n_fib_tot  = alpha >> 2u;
+    const uint32_t fib_beg    = args->fiber_begin;
+    const uint32_t fib_end    = (args->fiber_end == 0u || args->fiber_end > n_fib_tot) ? n_fib_tot : args->fiber_end;
+    const bool     compact_bp = ((args->reserved[0] & 1u) != 0u);
+    const bool     has_rs     = ((args->row_scale[0] | args->row_scale[1] | args->row_scale[2] | args->row_scale[3]) != 0u) &&
+                                !(args->row_scale[0] == 1u && args->row_scale[1] == 1u &&
+                                  args->row_scale[2] == 1u && args->row_scale[3] == 1u);
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        {
+            const uint32_t base = (fidx / s) * step + (fidx % s);
+            const uint32_t z_f[4] = { base, base + s, base + 2u * s, base + 3u * s };
+            const uint32_t bp_z[4] = {
+                compact_bp ? ((fidx - fib_beg) * 4u + 0u) : z_f[0],
+                compact_bp ? ((fidx - fib_beg) * 4u + 1u) : z_f[1],
+                compact_bp ? ((fidx - fib_beg) * 4u + 2u) : z_f[2],
+                compact_bp ? ((fidx - fib_beg) * 4u + 3u) : z_f[3]
             };
+            if (has_rs) {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    uint8_t* dst = args->parity_ptrs[u] +
+                        static_cast<std::size_t>(args->l2p_ptrs[u][z_f[u]]) * sub_b;
+                    const uint8_t* src = args->b_par +
+                        (static_cast<std::size_t>(bp_z[u]) * 4u + u) * len;
+                    neon_scale_one(dst, src, args->row_scale[u], len);
+                }
+                for (uint32_t u = 1u; u < 4u; ++u) {
+                    for (uint32_t j = 0u; j < u; ++j) {
+                        uint8_t* out1 = args->parity_ptrs[j] +
+                            static_cast<std::size_t>(args->l2p_ptrs[j][z_f[u]]) * sub_b;
+                        uint8_t* out2 = args->parity_ptrs[u] +
+                            static_cast<std::size_t>(args->l2p_ptrs[u][z_f[j]]) * sub_b;
+                        const uint8_t* bp1 = args->b_par +
+                            (static_cast<std::size_t>(bp_z[u]) * 4u + j) * len;
+                        const uint8_t* bp2 = args->b_par +
+                            (static_cast<std::size_t>(bp_z[j]) * 4u + u) * len;
+                        neon_scale_one(out1, bp1, args->row_scale[j], len);
+                        neon_scale_one(out2, bp2, args->row_scale[u], len);
+                        clay_couple_pair_neon(out1, out2, out1, out2, c, len);
+                    }
+                }
+                continue;
+            }
             for (uint32_t u = 0u; u < 4u; ++u) {
                 uint8_t* dst = args->parity_ptrs[u] +
                     static_cast<std::size_t>(args->l2p_ptrs[u][z_f[u]]) * sub_b;
                 const uint8_t* src = args->b_par +
-                    (static_cast<std::size_t>(z_f[u]) * 4u + u) * len;
+                    (static_cast<std::size_t>(bp_z[u]) * 4u + u) * len;
                 std::memcpy(dst, src, len);
             }
             for (uint32_t u = 1u; u < 4u; ++u) {
@@ -496,9 +725,9 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
                     uint8_t* out2 = args->parity_ptrs[u] +
                         static_cast<std::size_t>(args->l2p_ptrs[u][z_f[j]]) * sub_b;
                     const uint8_t* bp1 = args->b_par +
-                        (static_cast<std::size_t>(z_f[u]) * 4u + j) * len;
+                        (static_cast<std::size_t>(bp_z[u]) * 4u + j) * len;
                     const uint8_t* bp2 = args->b_par +
-                        (static_cast<std::size_t>(z_f[j]) * 4u + u) * len;
+                        (static_cast<std::size_t>(bp_z[j]) * 4u + u) * len;
                     std::size_t i = 0u;
                     for (; len - i >= 16u; i += 16u) {
                         const uint8x16_t va = vld1q_u8(bp1 + i);
@@ -516,6 +745,104 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
                         const uint8_t t  = neon_gf8_byte(c, static_cast<uint8_t>(va ^ vb));
                         out1[i] = static_cast<uint8_t>(va ^ t);
                         out2[i] = static_cast<uint8_t>(vb ^ t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
+    const ClayEncodeFusedPairQ4Args* fargs) noexcept {
+    if (!fargs || fargs->n_grps == 0u || fargs->n_grps > 3u || !fargs->grps[0]) {
+        return;
+    }
+    const ClayEncodeGroupQ4Args* g0 = fargs->grps[0];
+    const std::size_t full_len = g0->len;
+    const uint32_t    alpha    = g0->alpha;
+    const uint32_t    s        = g0->dim_stride;
+    if (full_len == 0u || alpha < 4u || s == 0u) {
+        return;
+    }
+    const uint32_t n_fib_tot = alpha >> 2u;
+    const uint32_t fib_beg   = g0->fiber_begin;
+    const uint32_t fib_end   = (g0->fiber_end == 0u || g0->fiber_end > n_fib_tot) ? n_fib_tot : g0->fiber_end;
+    if (fib_beg >= fib_end) {
+        return;
+    }
+    const uint32_t step = 4u * s;
+    constexpr std::size_t kSub = 512u;
+    alignas(64) uint8_t fbuf[16u * kSub];
+
+    for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
+        if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
+            return;
+        }
+        const uint32_t base = (fidx / s) * step + (fidx % s);
+        for (std::size_t off = 0u; off < full_len; off += kSub) {
+            const std::size_t slen = (full_len - off < kSub) ? (full_len - off) : kSub;
+            if (g0->accumulate != 0u) {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    const uint8_t* src_bp = g0->b_par + static_cast<std::size_t>(base + u * s) * 4u * full_len + off;
+                    uint8_t*       dst_fb = fbuf + static_cast<std::size_t>(u) * 4u * slen;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        std::memcpy(dst_fb + static_cast<std::size_t>(r) * slen,
+                                    src_bp + static_cast<std::size_t>(r) * full_len, slen);
+                    }
+                }
+            }
+            for (uint32_t gi = 0u; gi < fargs->n_grps; ++gi) {
+                ClayEncodeGroupQ4Args lg = *fargs->grps[gi];
+                for (uint32_t j = 0u; j < lg.real_cnt; ++j) {
+                    if (lg.data_ptrs[j] != nullptr) {
+                        lg.data_ptrs[j] += off;
+                    }
+                }
+                lg.subpkt_off  += off;
+                lg.b_par        = fbuf;
+                lg.len          = slen;
+                lg.accumulate   = (gi == 0u) ? g0->accumulate : 1u;
+                lg.reserved0    = static_cast<uint8_t>(lg.reserved0 | 1u);
+                lg.fiber_begin  = fidx;
+                lg.fiber_end    = fidx + 1u;
+                clay_encode_group_q4_neon(&lg);
+            }
+            if (fargs->uncouple != nullptr) {
+                ClayUncoupleParityQ4Args lu = *fargs->uncouple;
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    lu.parity_ptrs[u] += off;
+                }
+                lu.b_par         = fbuf;
+                lu.len           = slen;
+                lu.use_nt_stores = (lu.use_nt_stores != 0u && (off & 63u) == 0u && (slen & 63u) == 0u) ? 1u : 0u;
+                lu.reserved[0]   = static_cast<uint8_t>(lu.reserved[0] | 1u);
+                lu.fiber_begin   = fidx;
+                lu.fiber_end     = fidx + 1u;
+                clay_uncouple_parity_q4_neon(&lu);
+            } else if (fargs->verify_nonzero != nullptr) {
+                uint64_t nz = 0u;
+                const std::size_t tot = 16u * slen;
+                std::size_t k = 0u;
+                for (; tot - k >= 8u; k += 8u) {
+                    uint64_t v = 0u;
+                    std::memcpy(&v, fbuf + k, 8u);
+                    nz |= v;
+                }
+                for (; k < tot; ++k) {
+                    nz |= fbuf[k];
+                }
+                if (nz != 0u) {
+                    *fargs->verify_nonzero = 1u;
+                    return;
+                }
+            } else {
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    uint8_t*       dst_bp = g0->b_par + static_cast<std::size_t>(base + u * s) * 4u * full_len + off;
+                    const uint8_t* src_fb = fbuf + static_cast<std::size_t>(u) * 4u * slen;
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        std::memcpy(dst_bp + static_cast<std::size_t>(r) * full_len,
+                                    src_fb + static_cast<std::size_t>(r) * slen, slen);
                     }
                 }
             }
@@ -556,10 +883,14 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_neon(
                     if (j == job.uf_slot) {
                         vst1q_u8(job.out_ptrs[j] + i, bv);
                     } else if (job.peer_ptrs[j] != nullptr) {
-                        const uint8x16_t p0 = neon_mul_vec(bv, lo_ic, hi_ic, mask_0f);
                         const uint8x16_t pv = vld1q_u8(job.peer_ptrs[j] + i);
-                        const uint8x16_t p1 = neon_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
-                        vst1q_u8(job.out_ptrs[j] + i, veorq_u8(p0, p1));
+                        if (static_cast<uint8_t>(job.inv_c ^ job.inv_c_c1) == 1u) {
+                            vst1q_u8(job.out_ptrs[j] + i, veorq_u8(pv, neon_mul_vec(veorq_u8(bv, pv), lo_ic, hi_ic, mask_0f)));
+                        } else {
+                            const uint8x16_t p0 = neon_mul_vec(bv, lo_ic, hi_ic, mask_0f);
+                            const uint8x16_t p1 = neon_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
+                            vst1q_u8(job.out_ptrs[j] + i, veorq_u8(p0, p1));
+                        }
                     } else {
                         vst1q_u8(job.out_ptrs[j] + i, neon_mul_vec(bv, lo_ic, hi_ic, mask_0f));
                     }
@@ -623,10 +954,14 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_neon(
                     if (j == job.uf_slot) {
                         vst1q_u8(job.out_ptrs[j] + i, acc_v[j]);
                     } else if (job.peer_ptrs[j] != nullptr) {
-                        const uint8x16_t p0 = neon_mul_vec(acc_v[j], lo_ic, hi_ic, mask_0f);
                         const uint8x16_t pv = vld1q_u8(job.peer_ptrs[j] + i);
-                        const uint8x16_t p1 = neon_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
-                        vst1q_u8(job.out_ptrs[j] + i, veorq_u8(p0, p1));
+                        if (static_cast<uint8_t>(job.inv_c ^ job.inv_c_c1) == 1u) {
+                            vst1q_u8(job.out_ptrs[j] + i, veorq_u8(pv, neon_mul_vec(veorq_u8(acc_v[j], pv), lo_ic, hi_ic, mask_0f)));
+                        } else {
+                            const uint8x16_t p0 = neon_mul_vec(acc_v[j], lo_ic, hi_ic, mask_0f);
+                            const uint8x16_t p1 = neon_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
+                            vst1q_u8(job.out_ptrs[j] + i, veorq_u8(p0, p1));
+                        }
                     } else {
                         vst1q_u8(job.out_ptrs[j] + i, neon_mul_vec(acc_v[j], lo_ic, hi_ic, mask_0f));
                     }
@@ -704,10 +1039,21 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_neon(
         for (; len - i >= 16u; i += 16u) {
             uint8x16_t a0 = zero, a1 = zero, a2 = zero, a3 = zero;
             for (std::size_t c = 0u; c < t.n_cols; ++c) {
-                const uint8x16_t x    = vld1q_u8(t.col_ptrs[c] + i);
+                const uint8_t* w = t.col_w + c * 4u;
+                const uint8_t w_or = static_cast<uint8_t>(
+                    w[0] | ((n_rows > 1u) ? w[1] : 0u) |
+                    ((n_rows > 2u) ? w[2] : 0u) | ((n_rows > 3u) ? w[3] : 0u));
+                if (w_or == 0u) continue;
+                const uint8x16_t x = vld1q_u8(t.col_ptrs[c] + i);
+                if (w_or == 1u) {
+                    if (w[0] != 0u) a0 = veorq_u8(a0, x);
+                    if (n_rows > 1u && w[1] != 0u) a1 = veorq_u8(a1, x);
+                    if (n_rows > 2u && w[2] != 0u) a2 = veorq_u8(a2, x);
+                    if (n_rows > 3u && w[3] != 0u) a3 = veorq_u8(a3, x);
+                    continue;
+                }
                 const uint8x16_t x_lo = vandq_u8(x, mask_0f);
                 const uint8x16_t x_hi = vshrq_n_u8(x, 4);
-                const uint8_t*   w    = t.col_w + c * 4u;
                 a0 = neon_muladd_nibs(a0, x, x_lo, x_hi, w[0]);
                 if (n_rows > 1u) a1 = neon_muladd_nibs(a1, x, x_lo, x_hi, w[1]);
                 if (n_rows > 2u) a2 = neon_muladd_nibs(a2, x, x_lo, x_hi, w[2]);

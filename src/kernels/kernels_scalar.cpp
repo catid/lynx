@@ -1671,4 +1671,74 @@ LYNX_NOINLINE void soa16_to_aos16_scalar(
     }
 }
 
+LYNX_NOINLINE void e16_mul_gamma_aos_scalar(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const uint8_t* a = src + off;
+        uint8_t o[16];
+        const uint8_t a15 = a[15];
+        o[0] = static_cast<uint8_t>(a[0] ^ scalar_gf8_mul_byte(kE16PolyC0, a15));
+        o[1] = static_cast<uint8_t>(a[1] ^ a[0] ^ a15);
+        o[2] = static_cast<uint8_t>(a[2] ^ a[1]);
+        o[3] = static_cast<uint8_t>(a[3] ^ a[2] ^ a15);
+        for (std::size_t k = 4u; k < 16u; ++k) {
+            o[k] = static_cast<uint8_t>(a[k] ^ a[k - 1u]);
+        }
+        std::memcpy(dst + off, o, 16u);
+    }
+}
+
+LYNX_NOINLINE void e16_mul_gamma_inv_aos_scalar(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const uint8_t* a = src + off;
+        uint8_t tot = 0u;
+        for (std::size_t k = 0u; k < 16u; ++k) {
+            tot = static_cast<uint8_t>(tot ^ a[k]);
+        }
+        const uint8_t b15 = scalar_gf8_mul_byte(kE16Inv07, tot);
+        uint8_t b[16];
+        b[15] = b15;
+        for (std::size_t k = 15u; k >= 4u; --k) {
+            b[k - 1u] = static_cast<uint8_t>(a[k] ^ b[k]);
+        }
+        b[2] = static_cast<uint8_t>(a[3] ^ b[3] ^ b15);
+        b[1] = static_cast<uint8_t>(a[2] ^ b[2]);
+        b[0] = static_cast<uint8_t>(a[1] ^ b[1] ^ b15);
+        std::memcpy(dst + off, b, 16u);
+    }
+}
+
+LYNX_NOINLINE void e16_mul_z_inv_aos_scalar(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const uint8_t* a = src + off;
+        const uint8_t b15 = scalar_gf8_mul_byte(kE16Inv06, a[0]);
+        uint8_t b[16];
+        b[0] = static_cast<uint8_t>(a[1] ^ b15);
+        b[1] = a[2];
+        b[2] = static_cast<uint8_t>(a[3] ^ b15);
+        for (std::size_t k = 3u; k < 15u; ++k) {
+            b[k] = a[k + 1u];
+        }
+        b[15] = b15;
+        std::memcpy(dst + off, b, 16u);
+    }
+}
+
 } // namespace lynx_internal

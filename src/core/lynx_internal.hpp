@@ -315,6 +315,42 @@ using soa16_to_aos16_fn = void (*)(
     uint8_t*              dst,
     std::size_t           n_stripes) noexcept;
 
+/* Native 128-bit AoS E_16 = GF(2^8)[z]/(z^16 + z^3 + z + 0x06) primitives (never null). */
+using e16_aos_unary_fn = void (*)(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept;
+
+consteval uint8_t e16_gf8_mul_ce(uint8_t a, uint8_t b) noexcept {
+    uint8_t r = 0u;
+    for (unsigned bit = 0u; bit < 8u; ++bit) {
+        if ((b & 1u) != 0u) r = static_cast<uint8_t>(r ^ a);
+        const bool hi = (a & 0x80u) != 0u;
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) a = static_cast<uint8_t>(a ^ 0x1Bu);
+        b = static_cast<uint8_t>(b >> 1u);
+    }
+    return r;
+}
+
+consteval uint8_t e16_gf8_inv_ce(uint8_t a) noexcept {
+    uint8_t r = 1u;
+    uint8_t base = a;
+    unsigned e = 254u;
+    while (e > 0u) {
+        if ((e & 1u) != 0u) r = e16_gf8_mul_ce(r, base);
+        base = e16_gf8_mul_ce(base, base);
+        e >>= 1u;
+    }
+    return r;
+}
+
+inline constexpr uint8_t kE16PolyC0 = 0x06u;
+inline constexpr uint8_t kE16Inv06  = e16_gf8_inv_ce(0x06u);
+inline constexpr uint8_t kE16Inv07  = e16_gf8_inv_ce(0x07u);
+static_assert(e16_gf8_mul_ce(0x06u, kE16Inv06) == 1u, "0x06 * inv(0x06) == 1 in GF(2^8) 0x11B");
+static_assert(kE16Inv07 == 0xD1u && e16_gf8_mul_ce(0x07u, kE16Inv07) == 1u, "0x07 * 0xD1 == 1");
+
 struct KernelTable {
     LynxCpuIsa            isa;
     xor_fn                xor_acc;
@@ -350,6 +386,10 @@ struct KernelTable {
         const uint8_t* const in_p[15],
         uint8_t* const       out_p[15],
         std::size_t          bytes) noexcept;
+    /* Round-2 native 128-bit AoS E_16 gamma / gamma^-1 / z^-1 transforms (never null). */
+    e16_aos_unary_fn      e16_mul_gamma_aos;
+    e16_aos_unary_fn      e16_mul_gamma_inv_aos;
+    e16_aos_unary_fn      e16_mul_z_inv_aos;
 };
 
 /* Kernel table lookup & runtime host-ISA dispatchers (src/kernels/kernels_dispatch.cpp). */
@@ -555,7 +595,13 @@ LynxResult gf16_matvec_checked(
         std::size_t n_stripes) noexcept;                                      \
     void soa16_to_aos16_##suffix(                                             \
         const uint8_t* const* src_lanes, uint8_t* dst,                        \
-        std::size_t n_stripes) noexcept
+        std::size_t n_stripes) noexcept;                                      \
+    void e16_mul_gamma_aos_##suffix(                                          \
+        const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
+    void e16_mul_gamma_inv_aos_##suffix(                                      \
+        const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
+    void e16_mul_z_inv_aos_##suffix(                                          \
+        const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept
 
 LYNX_DECLARE_ISA_KERNELS(scalar);
 
@@ -585,6 +631,48 @@ LYNX_DECLARE_ISA_KERNELS(neon);
 
 #undef LYNX_DECLARE_ISA_KERNELS
 
+
+#if defined(LYNX_HAS_SSSE3_KERNELS)
+void t16_cauchy145_ssse3(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+void dft15_pfa_ssse3(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept;
+#endif
+
+#if defined(LYNX_HAS_AVX2_KERNELS)
+void t16_cauchy145_avx2(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+void dft15_pfa_avx2(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept;
+#endif
+
+#if defined(LYNX_HAS_NEON_KERNELS)
+void t16_cauchy145_neon(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+void dft15_pfa_neon(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept;
+#endif
 
 #if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
 void t16_cauchy145_avx2_gfni(

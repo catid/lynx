@@ -239,6 +239,70 @@ LynxResult t16_repair_two_same_group_planes_simd(const FlatT16Plan&             
                                                  size_t                            ws_bytes,
                                                  uint32_t*                         out_planes_read) noexcept;
 
+// Immutable precomputed Y-CAT [D, P] block-reduced T16 erasure decode plan (<= 128 KiB POD).
+// Can be built once before parallel_for in MT decode/repair (+0 B workspace growth).
+struct alignas(64) T16ErasureDecodePlan {
+    uint32_t e;
+    uint32_t m;
+    uint32_t m1;     // |D|: affected groups with surviving parity (data-only erasures)
+    uint32_t m2;     // |P|: affected groups whose parity node is erased
+    uint32_t q_cnt;  // 16 - e residual parity check rows
+    uint8_t  dd_mode;      // 0: m1==0, 1: m1==1, 2: B_DD^2 == c*I, 3: general m1 x m1 recurrence
+    uint8_t  pd_mode;      // 0: m1==0||m2==0, 1: m1==1, 2: B_DD^2 == c*I, 3: (16*m1)x(16*m1) inv
+    uint8_t  dd_scalar_c;  // scalar c when B_DD^2 == c * I_{m1}
+    uint8_t  distinct_groups; // 1 iff m == e
+
+    uint8_t  is_erased_alg[kT16N];
+    uint32_t E_alg[kT16R];
+    uint32_t G_E[kT16Alpha];      // [D_0..D_{m1-1}, P_0..P_{m2-1}]
+    int32_t  g_to_idx[kT16Alpha]; // 0..m-1 or -1
+    uint32_t R_E[kT16R];          // [G_E[0..m-1], extra parity rows]
+    uint32_t Q_E[kT16R];          // {0..15} \ R_E
+    uint32_t u_gidx[kT16R];       // g_to_idx[E_alg[u] % 16]
+    uint32_t hi_to_u[kT16Alpha];  // valid when m == e
+
+    uint32_t ge_surv_peers[kT16Alpha][5];
+    uint32_t ge_surv_cnt[kT16Alpha];
+    uint32_t ge_erased_u[kT16Alpha][5];
+    uint32_t ge_erased_cnt[kT16Alpha];
+
+    uint8_t V_RE_inv[256]; // e x e
+    uint8_t V_inv_m[256];  // e x m (first m cols of V_RE_inv)
+    uint8_t V_QE[256];     // q_cnt x e
+    uint8_t B_DD[256];     // m1 x m1
+    uint8_t B_PD[256];     // m2 x m1
+
+    uint8_t dd_inv16[256];        // (1 + B_DD[0]*gamma)^-1 when m1 == 1
+    uint8_t pd_inv16[256];        // (1 + B_DD[0]*gamma^2)^-1 when m1 == 1 && m2 > 0
+    uint8_t dd_inv_1_c2_g4[256];  // (1 + c^2 * gamma^4)^-1 when dd_mode == 2 && c > 1
+    uint8_t pd_inv_1_c_g4[256];   // (1 + c * gamma^4)^-1 when pd_mode == 2 && c > 1
+
+    uint8_t m_inv[65536];             // (m1^2) x (m1^2) when dd_mode == 3
+    uint8_t pd_blk2_inv[240u * 240u]; // (16*m1) x (16*m1) when pd_mode == 3 (m1 <= 15)
+};
+
+static_assert(sizeof(T16ErasureDecodePlan) <= 131072u,
+              "T16ErasureDecodePlan must fit within <= 128 KiB reserved workspace slot");
+
+bool build_t16_erasure_decode_plan(const FlatT16Plan&                plan,
+                                   const lynx_internal::KernelTable& kt,
+                                   const uint32_t*                   erasure_pos_ext,
+                                   uint32_t                          erasure_count,
+                                   T16ErasureDecodePlan*             out_plan,
+                                   void*                             setup_tmp,
+                                   size_t                            setup_tmp_bytes) noexcept;
+
+LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&                plan,
+                                                  const lynx_internal::KernelTable& kt,
+                                                  const uint32_t*                   targets_ext,
+                                                  uint32_t                          target_count,
+                                                  const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                  uint8_t* const*                   target_outs,
+                                                  size_t                            subpacket_bytes,
+                                                  void*                             ws,
+                                                  size_t                            ws_bytes,
+                                                  uint32_t*                         out_planes_read) noexcept;
+
 LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                plan,
                                            const lynx_internal::KernelTable& kt,
                                            const uint8_t* const*             shards,
@@ -250,7 +314,8 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                                            size_t                            ws_bytes,
                                            bool                              skip_final_verify,
                                            bool*                             out_has_preverified_parity = nullptr,
-                                           LynxResult*                       out_preverified_parity_rc  = nullptr) noexcept;
+                                           LynxResult*                       out_preverified_parity_rc  = nullptr,
+                                           const T16ErasureDecodePlan*       pre_plan                   = nullptr) noexcept;
 
 } // namespace detail
 } // namespace cyclic

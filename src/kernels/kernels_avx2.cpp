@@ -2284,4 +2284,351 @@ LYNX_NOINLINE void soa16_to_aos16_avx2(
     }
 }
 
+namespace {
+
+template <bool kFull>
+inline __m256i avx2_t16_ld_tail(const uint8_t* p, std::size_t rem) noexcept {
+    if constexpr (kFull) {
+        (void)rem;
+        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    } else {
+        alignas(32) uint8_t tmp[32] = {};
+        std::memcpy(tmp, p, rem);
+        return _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp));
+    }
+}
+
+template <bool kFull>
+inline void avx2_t16_st_tail(uint8_t* p, std::size_t rem, __m256i v) noexcept {
+    if constexpr (kFull) {
+        (void)rem;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v);
+    } else {
+        alignas(32) uint8_t tmp[32];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), v);
+        std::memcpy(p, tmp, rem);
+    }
+}
+
+struct T16AffTwiddlesAvx2 {
+    uint8_t s0[8];
+    uint8_t s1[4];
+    uint8_t s2[2];
+    uint8_t s3;
+};
+
+constexpr T16AffTwiddlesAvx2 kT16DataTwAvx2[4] = {
+    {{0x10u, 0x12u, 0x14u, 0x16u, 0x18u, 0x1au, 0x1cu, 0x1eu}, {0x78u, 0x7eu, 0x64u, 0x62u}, {0x67u, 0x71u}, 0x0du},
+    {{0x20u, 0x22u, 0x24u, 0x26u, 0x28u, 0x2au, 0x2cu, 0x2eu}, {0xebu, 0xedu, 0xf7u, 0xf1u}, {0x52u, 0x44u}, 0xc8u},
+    {{0x30u, 0x32u, 0x34u, 0x36u, 0x38u, 0x3au, 0x3cu, 0x3eu}, {0x93u, 0x95u, 0x8fu, 0x89u}, {0x35u, 0x23u}, 0xc5u},
+    {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xa1u, 0xa7u, 0xbdu, 0xbbu}, {0xbcu, 0xaau}, 0x3fu},
+};
+
+template <bool kFull, bool kFirstGroup>
+LYNX_NOINLINE void avx2_t16_inv_group_strip(
+    const uint8_t* const*    LYNX_RESTRICT dm,
+    uint8_t                  (* LYNX_RESTRICT acc)[320],
+    uint8_t                  (* LYNX_RESTRICT dx_acc)[320],
+    const T16AffTwiddlesAvx2&              tw,
+    std::size_t                            base_off,
+    std::size_t                            strip_len,
+    std::size_t                            tail_rem) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    #define LYNX_T16_LD(PTR) (((PTR) == nullptr) ? _mm256_setzero_si256() : avx2_t16_ld_tail<kFull>((PTR) + off, tail_rem))
+    #define LYNX_AFF_INV_BF(A, B, C_U8) do { \
+        (B) = _mm256_xor_si256((A), (B)); \
+        (A) = _mm256_xor_si256((A), avx2_gf8_mul_vec256((B), avx2_load_lo256(C_U8), avx2_load_hi256(C_U8), m0f)); \
+    } while (0)
+
+    for (std::size_t s = 0u; s < strip_len; s += 32u) {
+        const std::size_t off = base_off + s;
+        __m256i x[16];
+        for (std::size_t u = 0u; u < 16u; ++u) x[u] = LYNX_T16_LD(dm[u]);
+        if (dx_acc != nullptr) {
+            for (std::size_t u = 0u; u < 16u; ++u) {
+                __m256i v = kFirstGroup ? x[u] : _mm256_xor_si256(x[u], _mm256_load_si256(reinterpret_cast<const __m256i*>(dx_acc[u] + s)));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(dx_acc[u] + s), v);
+            }
+        }
+        LYNX_AFF_INV_BF(x[0],  x[1],  tw.s0[0]); LYNX_AFF_INV_BF(x[2],  x[3],  tw.s0[1]);
+        LYNX_AFF_INV_BF(x[4],  x[5],  tw.s0[2]); LYNX_AFF_INV_BF(x[6],  x[7],  tw.s0[3]);
+        LYNX_AFF_INV_BF(x[8],  x[9],  tw.s0[4]); LYNX_AFF_INV_BF(x[10], x[11], tw.s0[5]);
+        LYNX_AFF_INV_BF(x[12], x[13], tw.s0[6]); LYNX_AFF_INV_BF(x[14], x[15], tw.s0[7]);
+        LYNX_AFF_INV_BF(x[0],  x[2],  tw.s1[0]); LYNX_AFF_INV_BF(x[1],  x[3],  tw.s1[0]);
+        LYNX_AFF_INV_BF(x[4],  x[6],  tw.s1[1]); LYNX_AFF_INV_BF(x[5],  x[7],  tw.s1[1]);
+        LYNX_AFF_INV_BF(x[8],  x[10], tw.s1[2]); LYNX_AFF_INV_BF(x[9],  x[11], tw.s1[2]);
+        LYNX_AFF_INV_BF(x[12], x[14], tw.s1[3]); LYNX_AFF_INV_BF(x[13], x[15], tw.s1[3]);
+        LYNX_AFF_INV_BF(x[0],  x[4],  tw.s2[0]); LYNX_AFF_INV_BF(x[1],  x[5],  tw.s2[0]);
+        LYNX_AFF_INV_BF(x[2],  x[6],  tw.s2[0]); LYNX_AFF_INV_BF(x[3],  x[7],  tw.s2[0]);
+        LYNX_AFF_INV_BF(x[8],  x[12], tw.s2[1]); LYNX_AFF_INV_BF(x[9],  x[13], tw.s2[1]);
+        LYNX_AFF_INV_BF(x[10], x[14], tw.s2[1]); LYNX_AFF_INV_BF(x[11], x[15], tw.s2[1]);
+        LYNX_AFF_INV_BF(x[0],  x[8],  tw.s3);    LYNX_AFF_INV_BF(x[1],  x[9],  tw.s3);
+        LYNX_AFF_INV_BF(x[2],  x[10], tw.s3);    LYNX_AFF_INV_BF(x[3],  x[11], tw.s3);
+        LYNX_AFF_INV_BF(x[4],  x[12], tw.s3);    LYNX_AFF_INV_BF(x[5],  x[13], tw.s3);
+        LYNX_AFF_INV_BF(x[6],  x[14], tw.s3);    LYNX_AFF_INV_BF(x[7],  x[15], tw.s3);
+        for (std::size_t u = 0u; u < 16u; ++u) {
+            __m256i v = kFirstGroup ? x[u] : _mm256_xor_si256(x[u], _mm256_load_si256(reinterpret_cast<const __m256i*>(acc[u] + s)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(acc[u] + s), v);
+        }
+    }
+    #undef LYNX_AFF_INV_BF
+    #undef LYNX_T16_LD
+}
+
+template <bool kFull>
+LYNX_NOINLINE void avx2_t16_fwd_strip(
+    const uint8_t         (* LYNX_RESTRICT acc)[320],
+    const uint8_t         (* LYNX_RESTRICT dx_acc)[320],
+    uint8_t* const*       LYNX_RESTRICT y_out,
+    uint8_t* const*       LYNX_RESTRICT dxor_out,
+    bool                               xor_diag_into_y,
+    std::size_t                        base_off,
+    std::size_t                        strip_len,
+    std::size_t                        tail_rem) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    #define LYNX_T16_STU(PTR, V) avx2_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
+    #define LYNX_AFF_FWD_BF(A, B, C_U8) do { \
+        (A) = _mm256_xor_si256((A), avx2_gf8_mul_vec256((B), avx2_load_lo256(C_U8), avx2_load_hi256(C_U8), m0f)); \
+        (B) = _mm256_xor_si256((A), (B)); \
+    } while (0)
+    #define LYNX_AFF_FWD_BF0(A, B) do { (B) = _mm256_xor_si256((A), (B)); } while (0)
+
+    for (std::size_t s = 0u; s < strip_len; s += 32u) {
+        const std::size_t off = base_off + s;
+        __m256i x[16];
+        for (std::size_t u = 0u; u < 16u; ++u) x[u] = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc[u] + s));
+        LYNX_AFF_FWD_BF0(x[0], x[8]);  LYNX_AFF_FWD_BF0(x[1], x[9]);
+        LYNX_AFF_FWD_BF0(x[2], x[10]); LYNX_AFF_FWD_BF0(x[3], x[11]);
+        LYNX_AFF_FWD_BF0(x[4], x[12]); LYNX_AFF_FWD_BF0(x[5], x[13]);
+        LYNX_AFF_FWD_BF0(x[6], x[14]); LYNX_AFF_FWD_BF0(x[7], x[15]);
+        LYNX_AFF_FWD_BF0(x[0], x[4]);  LYNX_AFF_FWD_BF0(x[1], x[5]);
+        LYNX_AFF_FWD_BF0(x[2], x[6]);  LYNX_AFF_FWD_BF0(x[3], x[7]);
+        LYNX_AFF_FWD_BF(x[8],  x[12], 0x16u); LYNX_AFF_FWD_BF(x[9],  x[13], 0x16u);
+        LYNX_AFF_FWD_BF(x[10], x[14], 0x16u); LYNX_AFF_FWD_BF(x[11], x[15], 0x16u);
+        LYNX_AFF_FWD_BF0(x[0], x[2]);  LYNX_AFF_FWD_BF0(x[1], x[3]);
+        LYNX_AFF_FWD_BF(x[4],  x[6],  0x06u); LYNX_AFF_FWD_BF(x[5],  x[7],  0x06u);
+        LYNX_AFF_FWD_BF(x[8],  x[10], 0x1cu); LYNX_AFF_FWD_BF(x[9],  x[11], 0x1cu);
+        LYNX_AFF_FWD_BF(x[12], x[14], 0x1au); LYNX_AFF_FWD_BF(x[13], x[15], 0x1au);
+        LYNX_AFF_FWD_BF0(x[0], x[1]);
+        LYNX_AFF_FWD_BF(x[2],  x[3],  0x02u); LYNX_AFF_FWD_BF(x[4],  x[5],  0x04u);
+        LYNX_AFF_FWD_BF(x[6],  x[7],  0x06u); LYNX_AFF_FWD_BF(x[8],  x[9],  0x08u);
+        LYNX_AFF_FWD_BF(x[10], x[11], 0x0au); LYNX_AFF_FWD_BF(x[12], x[13], 0x0cu);
+        LYNX_AFF_FWD_BF(x[14], x[15], 0x0eu);
+        if (dxor_out != nullptr) {
+            for (std::size_t u = 0u; u < 16u; ++u) LYNX_T16_STU(dxor_out[u], _mm256_load_si256(reinterpret_cast<const __m256i*>(dx_acc[u] + s)));
+        }
+        if (xor_diag_into_y) {
+            for (std::size_t u = 0u; u < 16u; ++u) x[u] = _mm256_xor_si256(x[u], _mm256_load_si256(reinterpret_cast<const __m256i*>(dx_acc[u] + s)));
+        }
+        for (std::size_t u = 0u; u < 16u; ++u) LYNX_T16_STU(y_out[u], x[u]);
+    }
+    #undef LYNX_AFF_FWD_BF0
+    #undef LYNX_AFF_FWD_BF
+    #undef LYNX_T16_STU
+}
+
+template <bool kFull, bool kInverse>
+inline void avx2_dft15_pfa_step(
+    const uint8_t* const* LYNX_RESTRICT in_p,
+    uint8_t* const*       LYNX_RESTRICT out_p,
+    std::size_t                        off,
+    std::size_t                        rem) noexcept {
+    const __m256i m0f    = _mm256_set1_epi8(0x0F);
+    const __m256i lo_w1  = avx2_load_lo256(0xbdu), hi_w1  = avx2_load_hi256(0xbdu);
+    const __m256i lo_w2  = avx2_load_lo256(0x5du), hi_w2  = avx2_load_hi256(0x5du);
+    const __m256i lo_w3  = avx2_load_lo256(0xedu), hi_w3  = avx2_load_hi256(0xedu);
+    const __m256i lo_w12 = avx2_load_lo256(0xe0u), hi_w12 = avx2_load_hi256(0xe0u);
+    #define LYNX_PFA_LD(IDX) avx2_t16_ld_tail<kFull>((in_p[IDX]) + off, rem)
+    #define LYNX_PFA_ST(IDX, V) avx2_t16_st_tail<kFull>((out_p[IDX]) + off, rem, (V))
+
+    __m256i m00, m10, m20, m01, m11, m21, m02, m12, m22, m03, m13, m23, m04, m14, m24;
+    #define LYNX_PFA3(I0, I1, I2, M0, M1, M2) do { \
+        const __m256i a = LYNX_PFA_LD(I0), b = LYNX_PFA_LD(I1), c = LYNX_PFA_LD(I2); \
+        const __m256i s_bc = _mm256_xor_si256(b, c); \
+        (M0) = _mm256_xor_si256(a, s_bc); \
+        (M1) = _mm256_xor_si256(_mm256_xor_si256(a, c), avx2_gf8_mul_vec256(s_bc, lo_w1, hi_w1, m0f)); \
+        (M2) = _mm256_xor_si256((M1), s_bc); \
+    } while (0)
+    LYNX_PFA3(0u,  5u, 10u, m00, m10, m20);
+    LYNX_PFA3(3u,  8u, 13u, m01, m11, m21);
+    LYNX_PFA3(6u, 11u,  1u, m02, m12, m22);
+    LYNX_PFA3(9u, 14u,  4u, m03, m13, m23);
+    LYNX_PFA3(12u, 2u,  7u, m04, m14, m24);
+    #undef LYNX_PFA3
+
+    #define LYNX_PFA5(O0, O1, O2, O3, O4, IO0, IO1, IO2, IO3, IO4, X0, M1, M2, M3, M4) do { \
+        const __m256i A1  = _mm256_xor_si256((M3), (M2)); \
+        const __m256i A2  = _mm256_xor_si256((M4), (M2)); \
+        const __m256i A0  = _mm256_xor_si256(_mm256_xor_si256((M1), (M4)), A1); \
+        const __m256i a0l = _mm256_and_si256(A0, m0f); \
+        const __m256i a0h = _mm256_and_si256(_mm256_srli_epi16(A0, 4), m0f); \
+        const __m256i p0  = avx2_gf8_mul_nib256(a0l, a0h, lo_w1, hi_w1); \
+        const __m256i p3  = avx2_gf8_mul_nib256(a0l, a0h, lo_w3, hi_w3); \
+        const __m256i a1l = _mm256_and_si256(A1, m0f); \
+        const __m256i a1h = _mm256_and_si256(_mm256_srli_epi16(A1, 4), m0f); \
+        const __m256i p1  = avx2_gf8_mul_nib256(a1l, a1h, lo_w2, hi_w2); \
+        const __m256i p2  = avx2_gf8_mul_nib256(_mm256_xor_si256(a0l, a1l), _mm256_xor_si256(a0h, a1h), lo_w12, hi_w12); \
+        const __m256i p4  = avx2_gf8_mul_vec256(A2, lo_w1, hi_w1, m0f); \
+        const __m256i y0  = _mm256_xor_si256((X0), A0); \
+        const __m256i C1  = _mm256_xor_si256(A1, p0); \
+        const __m256i C2  = _mm256_xor_si256(_mm256_xor_si256(A2, p2), _mm256_xor_si256(p0, p1)); \
+        const __m256i z3  = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256((M2), p3), p1), p4), (X0)); \
+        const __m256i z1  = _mm256_xor_si256(C1, z3); \
+        const __m256i z2  = _mm256_xor_si256(C2, z3); \
+        const __m256i z0  = _mm256_xor_si256(A0, _mm256_xor_si256(_mm256_xor_si256(z1, z2), z3)); \
+        if constexpr (kInverse) { \
+            LYNX_PFA_ST(IO0, y0); LYNX_PFA_ST(IO1, z0); LYNX_PFA_ST(IO2, z1); LYNX_PFA_ST(IO3, z3); LYNX_PFA_ST(IO4, z2); \
+        } else { \
+            LYNX_PFA_ST(O0,  y0); LYNX_PFA_ST(O1,  z0); LYNX_PFA_ST(O2,  z1); LYNX_PFA_ST(O3,  z3); LYNX_PFA_ST(O4,  z2); \
+        } \
+    } while (0)
+    LYNX_PFA5(0u,  6u, 12u, 3u,  9u,  0u,  9u,  3u, 12u,  6u, m00, m01, m02, m03, m04);
+    LYNX_PFA5(10u, 1u,  7u, 13u, 4u,  5u, 14u,  8u,  2u, 11u, m10, m11, m12, m13, m14);
+    LYNX_PFA5(5u, 11u,  2u,  8u, 14u, 10u, 4u, 13u,  7u,  1u, m20, m21, m22, m23, m24);
+    #undef LYNX_PFA5
+    #undef LYNX_PFA_ST
+    #undef LYNX_PFA_LD
+}
+
+template <bool kInverse>
+LYNX_NOINLINE void avx2_dft15_pfa_loop(
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept {
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) avx2_dft15_pfa_step<true, kInverse>(in_p, out_p, off, 32u);
+    if (off < bytes) avx2_dft15_pfa_step<false, kInverse>(in_p, out_p, off, bytes - off);
+}
+
+} // namespace
+
+LYNX_NOINLINE void t16_cauchy145_avx2(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept {
+    alignas(64) uint8_t acc_strip[16][320];
+    alignas(64) uint8_t dx_strip[16][320];
+    uint8_t (*dx_ptr)[320] = ((dxor_out != nullptr) || xor_diag_into_y) ? dx_strip : nullptr;
+    std::size_t off = 0u;
+    for (; off + 256u <= bytes; off += 256u) {
+        avx2_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwAvx2[0], off, 256u, 32u);
+        avx2_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwAvx2[1], off, 256u, 32u);
+        avx2_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwAvx2[2], off, 256u, 32u);
+        avx2_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwAvx2[3], off, 256u, 32u);
+        avx2_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 256u, 32u);
+    }
+    const std::size_t full_rem = ((bytes - off) / 32u) * 32u;
+    if (full_rem > 0u) {
+        avx2_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwAvx2[0], off, full_rem, 32u);
+        avx2_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwAvx2[1], off, full_rem, 32u);
+        avx2_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwAvx2[2], off, full_rem, 32u);
+        avx2_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwAvx2[3], off, full_rem, 32u);
+        avx2_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, full_rem, 32u);
+        off += full_rem;
+    }
+    if (off < bytes) {
+        const std::size_t rem = bytes - off;
+        avx2_t16_inv_group_strip<false, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwAvx2[0], off, 32u, rem);
+        avx2_t16_inv_group_strip<false, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwAvx2[1], off, 32u, rem);
+        avx2_t16_inv_group_strip<false, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwAvx2[2], off, 32u, rem);
+        avx2_t16_inv_group_strip<false, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwAvx2[3], off, 32u, rem);
+        avx2_t16_fwd_strip<false>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 32u, rem);
+    }
+}
+
+LYNX_NOINLINE void dft15_pfa_avx2(
+    bool                 inverse,
+    const uint8_t* const in_p[15],
+    uint8_t* const       out_p[15],
+    std::size_t          bytes) noexcept {
+    if (inverse) avx2_dft15_pfa_loop<true>(in_p, out_p, bytes);
+    else         avx2_dft15_pfa_loop<false>(in_p, out_p, bytes);
+}
+
+LYNX_NOINLINE void e16_mul_gamma_aos_avx2(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const __m128i lo128  = avx2_load_lo128(kE16PolyC0), hi128 = avx2_load_hi128(kE16PolyC0);
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m128i sb0_1  = _mm_setr_epi8(15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m128i sb13_1 = _mm_setr_epi8(-1, 15, -1, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m256i lo256  = _mm256_broadcastsi128_si256(lo128), hi256 = _mm256_broadcastsi128_si256(hi128);
+    const __m256i m0f256 = _mm256_set1_epi8(0x0F);
+    const __m256i sb0_2  = _mm256_broadcastsi128_si256(sb0_1), sb13_2 = _mm256_broadcastsi128_si256(sb13_1);
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i p06 = avx2_gf8_mul_vec256(a, lo256, hi256, m0f256);
+        const __m256i t0  = _mm256_shuffle_epi8(p06, sb0_2);
+        const __m256i t13 = _mm256_shuffle_epi8(a,   sb13_2);
+        const __m256i s   = _mm256_bslli_epi128(a, 1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(_mm256_xor_si256(a, s), _mm256_xor_si256(t0, t13)));
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i p06 = avx2_gf8_mul_vec128(a, lo128, hi128, m0f128);
+        const __m128i t0  = _mm_shuffle_epi8(p06, sb0_1);
+        const __m128i t13 = _mm_shuffle_epi8(a,   sb13_1);
+        const __m128i s   = _mm_bslli_si128(a, 1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(_mm_xor_si128(a, s), _mm_xor_si128(t0, t13)));
+    }
+}
+
+LYNX_NOINLINE void e16_mul_gamma_inv_aos_avx2(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const __m128i lo128  = avx2_load_lo128(kE16Inv07), hi128 = avx2_load_hi128(kE16Inv07);
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m128i sh128  = _mm_setr_epi8(0, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i lo256  = _mm256_broadcastsi128_si256(lo128), hi256 = _mm256_broadcastsi128_si256(hi128);
+    const __m256i m0f256 = _mm256_set1_epi8(0x0F), sh256 = _mm256_broadcastsi128_si256(sh128);
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i x1 = _mm256_xor_si256(a,  _mm256_bsrli_epi128(a,  8));
+        const __m256i x2 = _mm256_xor_si256(x1, _mm256_bsrli_epi128(x1, 4));
+        const __m256i x3 = _mm256_xor_si256(x2, _mm256_bsrli_epi128(x2, 2));
+        const __m256i x4 = _mm256_xor_si256(x3, _mm256_bsrli_epi128(x3, 1));
+        const __m256i S  = _mm256_bsrli_epi128(x4, 1);
+        const __m256i bv = _mm256_shuffle_epi8(avx2_gf8_mul_vec256(x4, lo256, hi256, m0f256), sh256);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(S, bv));
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i x1 = _mm_xor_si128(a,  _mm_bsrli_si128(a,  8));
+        const __m128i x2 = _mm_xor_si128(x1, _mm_bsrli_si128(x1, 4));
+        const __m128i x3 = _mm_xor_si128(x2, _mm_bsrli_si128(x2, 2));
+        const __m128i x4 = _mm_xor_si128(x3, _mm_bsrli_si128(x3, 1));
+        const __m128i S  = _mm_bsrli_si128(x4, 1);
+        const __m128i bv = _mm_shuffle_epi8(avx2_gf8_mul_vec128(x4, lo128, hi128, m0f128), sh128);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(S, bv));
+    }
+}
+
+LYNX_NOINLINE void e16_mul_z_inv_aos_avx2(
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const __m128i lo128  = avx2_load_lo128(kE16Inv06), hi128 = avx2_load_hi128(kE16Inv06);
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m128i sh128  = _mm_setr_epi8(0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    const __m256i lo256  = _mm256_broadcastsi128_si256(lo128), hi256 = _mm256_broadcastsi128_si256(hi128);
+    const __m256i m0f256 = _mm256_set1_epi8(0x0F), sh256 = _mm256_broadcastsi128_si256(sh128);
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i bv = _mm256_shuffle_epi8(avx2_gf8_mul_vec256(a, lo256, hi256, m0f256), sh256);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(_mm256_bsrli_epi128(a, 1), bv));
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i bv = _mm_shuffle_epi8(avx2_gf8_mul_vec128(a, lo128, hi128, m0f128), sh128);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(_mm_bsrli_si128(a, 1), bv));
+    }
+}
+
 } // namespace lynx_internal
