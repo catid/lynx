@@ -504,7 +504,9 @@ bool lrc_mt_compute_geometry_geom(
 
     std::size_t min_tile_pkt = pkt_unit;
     if (shard_bytes >= 65536u) {
-        const std::size_t min_from_shard = (4096u + geom.alpha - 1u) / geom.alpha;
+        const std::size_t min_target_shard =
+            (!is_sector_4k && workers > 16u && shard_bytes <= 131072u) ? 1024u : 4096u;
+        const std::size_t min_from_shard = (min_target_shard + geom.alpha - 1u) / geom.alpha;
         const std::size_t min_aligned    = ((min_from_shard + pkt_unit - 1u) / pkt_unit) * pkt_unit;
         if (min_aligned > min_tile_pkt) {
             min_tile_pkt = min_aligned;
@@ -569,11 +571,16 @@ bool lrc_mt_compute_geometry_geom(
     std::size_t ptr_cnt = 0u;
     std::size_t stage_shards = 0u;
     if (op == LRC_OP_ENCODE) {
-        ptr_cnt      = static_cast<std::size_t>(geom.k + geom.l + geom.r);
-        stage_shards = (geom.alpha == 1u) ? 0u : static_cast<std::size_t>(geom.k + geom.l + geom.r);
+        ptr_cnt = is_transpose_4k
+                      ? (static_cast<std::size_t>(geom.k) * static_cast<std::size_t>(geom.alpha) +
+                         static_cast<std::size_t>(geom.l + geom.r))
+                      : static_cast<std::size_t>(geom.k + geom.l + geom.r);
+        stage_shards = (geom.alpha == 1u || is_transpose_4k)
+                           ? 0u
+                           : static_cast<std::size_t>(geom.k + geom.l + geom.r);
     } else if (op == LRC_OP_VERIFY) {
         ptr_cnt      = static_cast<std::size_t>(geom.n);
-        stage_shards = (geom.alpha == 1u) ? 0u : static_cast<std::size_t>(geom.n);
+        stage_shards = (geom.alpha == 1u || is_transpose_4k) ? 0u : static_cast<std::size_t>(geom.n);
     } else {
         ptr_cnt      = static_cast<std::size_t>(geom.n) * static_cast<std::size_t>(geom.alpha) +
                        static_cast<std::size_t>(geom.l + geom.r);
@@ -712,7 +719,15 @@ void LYNX_CALL lrc_mt_encode_task(
     const bool         active = is_active_variant(plan->variant);
     uint8_t* const     wbase  = ctx->workers_base + static_cast<std::size_t>(worker) * ctx->geom.worker_stride_bytes;
 
-    const std::size_t k_b = static_cast<std::size_t>(plan->k) * sizeof(const uint8_t*);
+    const bool is_tr4k =
+        (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
+         plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
+         plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+         plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE);
+    const std::size_t k_slots = is_tr4k
+                                    ? (static_cast<std::size_t>(plan->k) * static_cast<std::size_t>(plan->alpha))
+                                    : static_cast<std::size_t>(plan->k);
+    const std::size_t k_b = k_slots * sizeof(const uint8_t*);
     const std::size_t p_b = static_cast<std::size_t>(plan->l + plan->r) * sizeof(uint8_t*);
     auto** d_ptrs = static_cast<const uint8_t**>(std::memmove(wbase, wbase, k_b));
     auto** l_ptrs = static_cast<uint8_t**>(std::memmove(wbase + k_b, wbase + k_b, p_b));
@@ -748,6 +763,23 @@ void LYNX_CALL lrc_mt_encode_task(
             rc = active
                      ? encode_active(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail)
                      : encode_challenger(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail);
+        } else if (is_tr4k) {
+            const uint32_t h = plan->alpha;
+            for (uint32_t i = 0u; i < plan->k; ++i) {
+                for (uint32_t ps = 0u; ps < h; ++ps) {
+                    d_ptrs[i * h + ps] =
+                        ctx->data_shards[i] + static_cast<std::size_t>(ps) * ctx->geom.pkt_bytes + pkt_off;
+                }
+            }
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                l_ptrs[g] = ctx->local_parities[g] + pkt_off;
+            }
+            for (uint32_t j = 0u; j < plan->r; ++j) {
+                g_ptrs[j] = ctx->global_parities[j] + pkt_off;
+            }
+            encode_transpose_stripe_pkts_strided(
+                plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, ctx->geom.pkt_bytes, sub_ws, sub_ws_avail);
+            rc = LYNX_SUCCESS;
         } else {
             for (uint32_t i = 0u; i < plan->k; ++i) {
                 uint8_t* dt = stage_base + static_cast<std::size_t>(i) * ctx->geom.tile_shard_bytes;
@@ -823,20 +855,34 @@ void LYNX_CALL lrc_mt_verify_task(
         const std::size_t cur_pkt = (rem_pkt < ctx->geom.tile_pkt_bytes) ? rem_pkt : ctx->geom.tile_pkt_bytes;
         const std::size_t cur_shard = static_cast<std::size_t>(plan->alpha) * cur_pkt;
 
+        const bool is_tr4k =
+            (plan->variant == LRC_VAR_ARENA_D32_TRANSPOSE ||
+             plan->variant == LRC_VAR_ARENA_A32_TRANSPOSE ||
+             plan->variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
+             plan->variant == LRC_VAR_ARENA_A64_TRANSPOSE);
+        LynxResult rc = LYNX_SUCCESS;
         if (plan->alpha == 1u) {
             for (uint32_t i = 0u; i < plan->n; ++i) {
                 s_ptrs[i] = ctx->all_shards[i] + pkt_off;
             }
+            rc = active
+                     ? verify_active(plan, kref, s_ptrs, cur_shard, sub_ws, sub_ws_avail)
+                     : verify_challenger(plan, kref, s_ptrs, cur_shard, sub_ws, sub_ws_avail);
+        } else if (is_tr4k) {
+            for (uint32_t i = 0u; i < plan->n; ++i) {
+                s_ptrs[i] = ctx->all_shards[i] + pkt_off;
+            }
+            rc = verify_transpose_stripe_strided(plan, kref, s_ptrs, cur_shard, ctx->geom.pkt_bytes, sub_ws);
         } else {
             for (uint32_t i = 0u; i < plan->n; ++i) {
                 uint8_t* st = stage_base + static_cast<std::size_t>(i) * ctx->geom.tile_shard_bytes;
                 lrc_mt_pack_shard_tile(ctx->all_shards[i], st, plan->alpha, ctx->geom.pkt_bytes, pkt_off, cur_pkt);
                 s_ptrs[i] = st;
             }
+            rc = active
+                     ? verify_active(plan, kref, s_ptrs, cur_shard, sub_ws, sub_ws_avail)
+                     : verify_challenger(plan, kref, s_ptrs, cur_shard, sub_ws, sub_ws_avail);
         }
-        const LynxResult rc = active
-                                  ? verify_active(plan, kref, s_ptrs, cur_shard, sub_ws, sub_ws_avail)
-                                  : verify_challenger(plan, kref, s_ptrs, cur_shard, sub_ws, sub_ws_avail);
         if (rc != LYNX_SUCCESS) {
             ctx->status[worker].fail_tile = t;
             ctx->status[worker].fail_rc   = rc;

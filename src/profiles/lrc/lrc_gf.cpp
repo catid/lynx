@@ -398,13 +398,63 @@ uint16_t gf16_pow_s(uint16_t a, uint32_t e) noexcept {
     return res;
 }
 
-uint16_t gf16_frob_s(uint16_t a, uint32_t j) noexcept {
-    const uint32_t steps = j & 15u;
-    uint16_t cur = a;
-    for (uint32_t s = 0u; s < steps; ++s) {
-        cur = gf16_mul_s(cur, cur);
+namespace {
+
+struct Frob16NibbleLut {
+    alignas(64) uint16_t tab[16][4][16]; /* 16 shifts * 4 nibbles * 16 * 2 B == 2,048 B (2 KiB) */
+};
+
+consteval uint8_t ce_gf8_mul_11b(uint8_t a, uint8_t b) noexcept {
+    uint8_t r = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if ((b & 1u) != 0u) {
+            r = static_cast<uint8_t>(r ^ a);
+        }
+        const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi != 0u) {
+            a = static_cast<uint8_t>(a ^ 0x1Bu);
+        }
+        b = static_cast<uint8_t>(b >> 1u);
     }
-    return cur;
+    return r;
+}
+
+consteval uint16_t ce_gf16_sq(uint16_t a) noexcept {
+    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
+    const uint8_t a1 = static_cast<uint8_t>((a >> 8u) & 0xFFu);
+    const uint8_t p0 = ce_gf8_mul_11b(a0, a0);
+    const uint8_t p1 = ce_gf8_mul_11b(a1, a1);
+    const uint8_t lo = static_cast<uint8_t>(p0 ^ ce_gf8_mul_11b(0x20u, p1));
+    const uint8_t hi = p1; /* In char 2 with u^2 + u = 0x20: (a0 + a1*u)^2 = (a0^2 + 0x20*a1^2) + a1^2*u */
+    return static_cast<uint16_t>(static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8u));
+}
+
+consteval Frob16NibbleLut build_frob16_nibble_lut() noexcept {
+    Frob16NibbleLut out{};
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        for (uint32_t nib = 0u; nib < 16u; ++nib) {
+            uint16_t cur = static_cast<uint16_t>(nib << (4u * k));
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                out.tab[s][k][nib] = cur;
+                cur = ce_gf16_sq(cur);
+            }
+        }
+    }
+    return out;
+}
+
+constinit const Frob16NibbleLut kFrob16NibbleLut = build_frob16_nibble_lut();
+
+} // namespace
+
+uint16_t gf16_frob_s(uint16_t a, uint32_t j) noexcept {
+    const uint32_t s = j & 15u;
+    return static_cast<uint16_t>(
+        kFrob16NibbleLut.tab[s][0][a & 0x0Fu] ^
+        kFrob16NibbleLut.tab[s][1][(a >> 4u) & 0x0Fu] ^
+        kFrob16NibbleLut.tab[s][2][(a >> 8u) & 0x0Fu] ^
+        kFrob16NibbleLut.tab[s][3][(a >> 12u) & 0x0Fu]);
 }
 
 uint32_t gf32_mul_s(uint32_t a, uint32_t b) noexcept {
@@ -2102,6 +2152,60 @@ void moore64_eval_all8_strip(
                 for (uint32_t j = 0u; j < 8u; ++j) {
                     std::memset(dst8_sub[j], 0, sub_b);
                 }
+                return;
+            }
+            if (kt.moore64_ag_sub != nullptr) {
+                const uint8_t* in_ev8[8] = {};
+                const uint8_t* in_od8[8] = {};
+                for (uint32_t g = g_start; g < 8u; ++g) {
+                    const uint32_t sl = is_a64 ? (g - 1u) : g;
+                    const uint8_t* pev = (pair_ev[q][g] != nullptr) ? (pair_ev[q][g] + sub_off) : nullptr;
+                    const uint8_t* pod = (pair_od[q][g] != nullptr) ? (pair_od[q][g] + sub_off) : nullptr;
+                    const bool hs = (s8_ptr[g] != nullptr);
+                    if (pev == nullptr && pod == nullptr && !hs) {
+                        continue;
+                    }
+                    if (pod == nullptr && !hs) {
+                        in_ev8[sl] = pev;
+                        in_od8[sl] = pev;
+                    } else if (pod == nullptr && hs) {
+                        if (pev == nullptr) {
+                            in_ev8[sl] = s8_ev_buf[g];
+                            in_od8[sl] = s8_od_buf[g];
+                        } else {
+                            kt.xor_diff(pev, s8_ev_buf[g], eo_buf[2u * sl], sub_b);
+                            kt.xor_diff(pev, s8_od_buf[g], eo_buf[2u * sl + 1u], sub_b);
+                            in_ev8[sl] = eo_buf[2u * sl];
+                            in_od8[sl] = eo_buf[2u * sl + 1u];
+                        }
+                    } else {
+                        uint8_t* eb = eo_buf[2u * sl];
+                        uint8_t* ob = eo_buf[2u * sl + 1u];
+                        if (pev == nullptr && !hs) {
+                            kt.gf8_mul(eb, pod, 0x12u, sub_b);
+                            kt.xor_diff(eb, pod, ob, sub_b);
+                        } else if (pev != nullptr && hs) {
+                            kt.xor_diff(pev, s8_ev_buf[g], eb, sub_b);
+                            kt.gf8_muladd(eb, pod, 0x12u, sub_b);
+                            const uint8_t* o3[3] = {eb, pod, s8_ptr[g] + sub_off};
+                            kt.xor_multi_region(ob, o3, 3u, sub_b, false);
+                        } else if (pev != nullptr) {
+                            std::memcpy(eb, pev, sub_b);
+                            kt.gf8_muladd(eb, pod, 0x12u, sub_b);
+                            kt.xor_diff(eb, pod, ob, sub_b);
+                        } else {
+                            std::memcpy(eb, s8_ev_buf[g], sub_b);
+                            kt.gf8_muladd(eb, pod, 0x12u, sub_b);
+                            const uint8_t* o3[3] = {eb, pod, s8_ptr[g] + sub_off};
+                            kt.xor_multi_region(ob, o3, 3u, sub_b, false);
+                        }
+                        in_ev8[sl] = eb;
+                        in_od8[sl] = ob;
+                    }
+                }
+                /* 32-reg ISAs (AVX512/NEON) & scalar run 15-scale; 16-reg ISAs (AVX2/SSSE3) run 6-LUT 19-scale (verified by TB-4 ABBA). */
+                const bool use_15 = true;
+                kt.moore64_ag_sub(use_15, in_ev8, in_od8, dst8_sub, sub_b);
                 return;
             }
             const uint8_t* in_ev[8];

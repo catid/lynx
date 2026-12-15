@@ -359,6 +359,268 @@ void build_vandermonde_probe(
  * across all `l + r` rows. Uses exact LRC group-pivot Schur-complement reduction onto the
  * d_ex = Delta(cand) <= r <= 4 global system (no 24-node cap, < 3 KiB stack!).
  */
+bool solve_p308_w3_linear_basis(
+    const LrcPlan* plan,
+    const uint32_t cand[3],
+    const uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t       basis_dim,
+    uint8_t        out_coeff[3][6],
+    uint32_t       out_nz[8],
+    uint32_t*      out_aw) noexcept {
+    if (plan->l != 2u || plan->r != 4u || plan->base_field_bits != 8u || basis_dim == 0u) {
+        return false;
+    }
+    bool seen[kLrcMaxNodes]{};
+    uint32_t grp_act[2] = {UINT32_MAX, UINT32_MAX};
+    uint32_t act_g[2] = {0u, 0u};
+    uint32_t act_piv_node[2] = {0u, 0u};
+    uint32_t act_cnt = 0u;
+    uint32_t ex_node[3] = {0u, 0u, 0u};
+    uint32_t ex_act_idx[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    uint32_t ex_cnt = 0u;
+    bool is_piv[3] = {false, false, false};
+    uint32_t slot_idx[3] = {0u, 0u, 0u};
+
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        const uint32_t nd = cand[c];
+        if (nd >= plan->n || seen[nd]) {
+            return false;
+        }
+        seen[nd] = true;
+        const uint32_t g = node_group_of(plan, nd);
+        if (g < 2u) {
+            if (grp_act[g] == UINT32_MAX) {
+                grp_act[g]            = act_cnt;
+                act_g[act_cnt]        = g;
+                act_piv_node[act_cnt] = nd;
+                is_piv[c]             = true;
+                slot_idx[c]           = act_cnt;
+                ++act_cnt;
+            } else {
+                ex_node[ex_cnt]    = nd;
+                ex_act_idx[ex_cnt] = grp_act[g];
+                is_piv[c]          = false;
+                slot_idx[c]        = ex_cnt;
+                ++ex_cnt;
+            }
+        } else {
+            ex_node[ex_cnt]    = nd;
+            ex_act_idx[ex_cnt] = UINT32_MAX;
+            is_piv[c]          = false;
+            slot_idx[c]        = ex_cnt;
+            ++ex_cnt;
+        }
+    }
+
+    uint32_t inact_g[2] = {0u, 0u};
+    uint32_t inact_cnt = 0u;
+    for (uint32_t g = 0u; g < 2u; ++g) {
+        if (grp_act[g] == UINT32_MAX) {
+            inact_g[inact_cnt++] = g;
+        }
+    }
+
+    uint8_t act_glob[4][2]{};
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            act_glob[j][ai] = static_cast<uint8_t>(h_entry(plan, 2u + j, act_piv_node[ai]));
+        }
+    }
+
+    uint8_t a_red[4][3]{};
+    for (uint32_t k = 0u; k < ex_cnt; ++k) {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            uint8_t v = static_cast<uint8_t>(h_entry(plan, 2u + j, ex_node[k]));
+            if (ex_act_idx[k] != UINT32_MAX) {
+                v = static_cast<uint8_t>(v ^ act_glob[j][ex_act_idx[k]]);
+            }
+            a_red[j][k] = v;
+        }
+    }
+
+    uint32_t sel_g[4] = {0u, 1u, 2u, 3u};
+    uint8_t inv_ex[9]{};
+    if (ex_cnt > 0u) {
+        uint8_t a_work[4][3];
+        uint32_t row_id[4] = {0u, 1u, 2u, 3u};
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                a_work[j][k] = a_red[j][k];
+            }
+        }
+        for (uint32_t col = 0u; col < ex_cnt; ++col) {
+            uint32_t piv = col;
+            while (piv < 4u && a_work[piv][col] == 0u) {
+                ++piv;
+            }
+            if (piv == 4u) {
+                return false;
+            }
+            if (piv != col) {
+                const uint32_t tr = row_id[col];
+                row_id[col]       = row_id[piv];
+                row_id[piv]       = tr;
+                for (uint32_t cc = col; cc < ex_cnt; ++cc) {
+                    const uint8_t tv = a_work[col][cc];
+                    a_work[col][cc]  = a_work[piv][cc];
+                    a_work[piv][cc]  = tv;
+                }
+            }
+            const uint8_t iv = gf8_inv_s(a_work[col][col]);
+            for (uint32_t j = col + 1u; j < 4u; ++j) {
+                if (a_work[j][col] == 0u) {
+                    continue;
+                }
+                const uint8_t f = gf8_mul_s(a_work[j][col], iv);
+                for (uint32_t cc = col; cc < ex_cnt; ++cc) {
+                    if (a_work[col][cc] != 0u) {
+                        a_work[j][cc] = static_cast<uint8_t>(a_work[j][cc] ^ gf8_mul_s(f, a_work[col][cc]));
+                    }
+                }
+            }
+            sel_g[col] = row_id[col];
+        }
+        uint8_t sq8[9];
+        for (uint32_t a = 0u; a < ex_cnt; ++a) {
+            for (uint32_t b = 0u; b < ex_cnt; ++b) {
+                sq8[a * ex_cnt + b] = a_red[sel_g[a]][b];
+            }
+        }
+        if (!mat_inv_gf8(sq8, inv_ex, ex_cnt)) {
+            return false;
+        }
+    }
+
+    /* Complete F_{2^8} basis check: necessary and sufficient across all shard_bytes columns! */
+    for (uint32_t b = 0u; b < basis_dim; ++b) {
+        for (uint32_t ii = 0u; ii < inact_cnt; ++ii) {
+            if (syn_basis[b][inact_g[ii]] != 0u) {
+                return false;
+            }
+        }
+        uint8_t g_rhs[4];
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            g_rhs[j] = static_cast<uint8_t>(syn_basis[b][2u + j]);
+        }
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            const uint8_t sv = static_cast<uint8_t>(syn_basis[b][act_g[ai]]);
+            if (sv == 0u) {
+                continue;
+            }
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (act_glob[j][ai] != 0u) {
+                    g_rhs[j] = static_cast<uint8_t>(g_rhs[j] ^ gf8_mul_s(act_glob[j][ai], sv));
+                }
+            }
+        }
+        if (ex_cnt == 0u) {
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (g_rhs[j] != 0u) {
+                    return false;
+                }
+            }
+        } else {
+            uint8_t ex_err[3];
+            for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                uint8_t acc = 0u;
+                for (uint32_t a = 0u; a < ex_cnt; ++a) {
+                    const uint8_t coeff = inv_ex[k * ex_cnt + a];
+                    const uint8_t rv    = g_rhs[sel_g[a]];
+                    if (coeff != 0u && rv != 0u) {
+                        acc = static_cast<uint8_t>(acc ^ gf8_mul_s(coeff, rv));
+                    }
+                }
+                ex_err[k] = acc;
+            }
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint8_t pred = 0u;
+                for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                    if (a_red[j][k] != 0u && ex_err[k] != 0u) {
+                        pred = static_cast<uint8_t>(pred ^ gf8_mul_s(a_red[j][k], ex_err[k]));
+                    }
+                }
+                if (pred != g_rhs[j]) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    uint8_t rhs_c[4][6]{};
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        rhs_c[j][2u + j] = 1u;
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            rhs_c[j][act_g[ai]] = static_cast<uint8_t>(rhs_c[j][act_g[ai]] ^ act_glob[j][ai]);
+        }
+    }
+
+    uint8_t ex_c[3][6]{};
+    for (uint32_t k = 0u; k < ex_cnt; ++k) {
+        for (uint32_t a = 0u; a < ex_cnt; ++a) {
+            const uint8_t coeff = inv_ex[k * ex_cnt + a];
+            if (coeff == 0u) {
+                continue;
+            }
+            const uint32_t sg = sel_g[a];
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                if (rhs_c[sg][r] != 0u) {
+                    ex_c[k][r] = static_cast<uint8_t>(ex_c[k][r] ^ gf8_mul_s(coeff, rhs_c[sg][r]));
+                }
+            }
+        }
+    }
+
+    uint8_t piv_c[2][6]{};
+    for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+        piv_c[ai][act_g[ai]] = 1u;
+        for (uint32_t k = 0u; k < ex_cnt; ++k) {
+            if (ex_act_idx[k] == ai) {
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    piv_c[ai][r] = static_cast<uint8_t>(piv_c[ai][r] ^ ex_c[k][r]);
+                }
+            }
+        }
+    }
+
+    uint32_t nz_cnt = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out_nz[i] = 0u;
+    }
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        const uint8_t* src_c = is_piv[c] ? piv_c[slot_idx[c]] : ex_c[slot_idx[c]];
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            out_coeff[c][r] = src_c[r];
+        }
+        bool any_nz = false;
+        for (uint32_t b = 0u; b < basis_dim; ++b) {
+            uint8_t val = 0u;
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                if (src_c[r] != 0u && syn_basis[b][r] != 0u) {
+                    val = static_cast<uint8_t>(val ^ gf8_mul_s(src_c[r], static_cast<uint8_t>(syn_basis[b][r])));
+                }
+            }
+            if (val != 0u) {
+                any_nz = true;
+                break;
+            }
+        }
+        if (any_nz) {
+            out_nz[nz_cnt++] = cand[c];
+        }
+    }
+    for (uint32_t i = 1u; i < nz_cnt; ++i) {
+        const uint32_t key = out_nz[i];
+        uint32_t j = i;
+        while (j > 0u && out_nz[j - 1u] > key) {
+            out_nz[j] = out_nz[j - 1u];
+            --j;
+        }
+        out_nz[j] = key;
+    }
+    *out_aw = nz_cnt;
+    return true;
+}
+
 bool verify_and_solve_support(
     const LrcPlan*  plan,
     const uint32_t* cand,
@@ -3601,8 +3863,7 @@ LynxResult lrc_p308_auth_locate_e3(
         uint16_t syn_probe[kMaxScalarSynRows];
 
         bool located = false;
-        const std::size_t max_w3_batch_slots = (stride > 0u) ? (sub_ws_bytes / (3u * stride)) : 0u;
-        const std::size_t w3_batch_cap = (max_w3_batch_slots > 16u) ? 16u : max_w3_batch_slots;
+        constexpr std::size_t w3_batch_cap = 16u;
 
         /* First run exact 18-probe cross-group e <= 3 locator across Vandermonde probes */
         for (uint32_t pk = 1u; pk <= num_probes && !located && !sctx.terminal_digest_reject; ++pk) {
@@ -3629,9 +3890,12 @@ LynxResult lrc_p308_auth_locate_e3(
                 continue;
             }
 
-            /* 2. Multi-buffer SIMD SHA-256 disambiguation when >= 2 valid w == 3 candidates collide! */
-            if (w3_cnt >= 2u && w3_batch_cap >= 2u && auth != nullptr) {
+            /* 2. 16-lane strip-batched SIMD SHA-256 disambiguation (+0 B workspace, 16/16 AVX-512 lanes)! */
+            if (w3_cnt >= 2u && auth != nullptr) {
                 uint32_t valid_ci[32];
+                uint8_t  valid_coeff[32][3][6];
+                uint32_t valid_nz[32][8];
+                uint32_t valid_aw[32];
                 uint32_t valid_cnt = 0u;
                 for (uint32_t wi = 0u; wi < w3_cnt; ++wi) {
                     const uint32_t ci = w3_indices[wi];
@@ -3641,92 +3905,120 @@ LynxResult lrc_p308_auth_locate_e3(
                     if (delta > (plan->r - 1u) && !pure_glob) {
                         continue;
                     }
-                    if (verify_and_solve_support(
-                            plan, cnd, 3u, syn_rows, staged_bufs, shard_bytes, false,
-                            sctx.syn_basis, sctx.basis_dim)) {
-                        valid_ci[valid_cnt++] = ci;
+                    uint8_t  c_mat[3][6];
+                    uint32_t nz[8];
+                    uint32_t aw = 0u;
+                    if (!solve_p308_w3_linear_basis(plan, cnd, syn_basis, basis_dim, c_mat, nz, &aw)) {
+                        continue;
                     }
+                    valid_ci[valid_cnt] = ci;
+                    valid_aw[valid_cnt] = aw;
+                    for (uint32_t q = 0u; q < 3u; ++q) {
+                        for (uint32_t r = 0u; r < 6u; ++r) {
+                            valid_coeff[valid_cnt][q][r] = c_mat[q][r];
+                        }
+                    }
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        valid_nz[valid_cnt][k] = nz[k];
+                    }
+                    ++valid_cnt;
                 }
 
                 if (valid_cnt >= 2u) {
+                    alignas(64) uint8_t stack_strips[16u][256u];
+                    const std::size_t ws_per_lane = (sub_ws_bytes / 16u) & ~std::size_t(63u);
+                    const bool use_ws_strips = (ws_per_lane >= 256u);
+                    const std::size_t strip_stride = use_ws_strips
+                        ? ((ws_per_lane >= 4096u) ? 4096u : ws_per_lane)
+                        : 256u;
+                    uint8_t* const strip_base = use_ws_strips ? sub_ws : &stack_strips[0][0];
+
                     for (uint32_t base = 0u; base < valid_cnt && !located && !sctx.terminal_digest_reject; ) {
-                        uint32_t batch_ci[16];
-                        uint32_t batch_nz[16][8];
-                        uint32_t batch_aw[16];
-                        lynx_ro_t batch_ro[16u * 16u];
-                        uint64_t sids[16];
-                        uint64_t gens[16];
+                        uint32_t batch_vi[16];
                         std::size_t active_b = 0u;
 
                         while (base < valid_cnt && active_b < w3_batch_cap) {
-                            const uint32_t ci = valid_ci[base++];
-                            const uint32_t* cnd = clist.nodes[ci];
-                            uint8_t* cand_bufs[22];
-                            for (uint32_t d = 0u; d < 22u; ++d) {
-                                cand_bufs[d] = staged_bufs[d];
-                            }
-                            uint8_t* slot_base = sub_ws + (active_b * 3u) * stride;
-                            for (uint32_t k = 0u; k < 3u; ++k) {
-                                const uint32_t nd = cnd[k];
-                                uint8_t* delta_buf = slot_base + static_cast<std::size_t>(k) * stride;
-                                std::memcpy(delta_buf, caller_shards[nd].data, shard_bytes);
-                                cand_bufs[nd] = delta_buf;
-                            }
-                            uint32_t nz[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-                            uint32_t aw = 0u;
-                            if (!verify_and_solve_support(
-                                    plan, cnd, 3u, syn_rows, cand_bufs, shard_bytes, true,
-                                    sctx.syn_basis, sctx.basis_dim, no_erased, nz, &aw)) {
-                                continue;
-                            }
+                            const uint32_t vi = base++;
                             ++sctx.stat_full_solves;
-                            if (canonical_support_already_rejected(&sctx, nz, aw)) {
+                            if (canonical_support_already_rejected(&sctx, valid_nz[vi], valid_aw[vi])) {
                                 continue;
                             }
-                            batch_ci[active_b] = ci;
-                            batch_aw[active_b] = aw;
-                            for (uint32_t k = 0u; k < 8u; ++k) {
-                                batch_nz[active_b][k] = nz[k];
-                            }
-                            for (uint32_t d = 0u; d < 16u; ++d) {
-                                batch_ro[active_b * 16u + d] = {cand_bufs[d], shard_bytes};
-                            }
-                            sids[active_b] = auth->stripe_id;
-                            gens[active_b] = auth->generation;
-                            ++active_b;
+                            batch_vi[active_b++] = vi;
                         }
 
                         if (active_b == 0u) {
                             continue;
                         }
+
+                        integrity::Sha256StripeMbStream mb;
+                        const LynxResult irc = integrity::sha256_stripe_mb_init(
+                            &mb, plan->wire_hash, auth->stripe_id, auth->generation,
+                            active_b, 16u, shard_bytes, kref.isa);
+                        if (irc != LYNX_SUCCESS) {
+                            return irc;
+                        }
+
+                        for (uint32_t d = 0u; d < 16u; ++d) {
+                            for (std::size_t off = 0u; off < shard_bytes; off += strip_stride) {
+                                const std::size_t len =
+                                    (shard_bytes - off > strip_stride) ? strip_stride : (shard_bytes - off);
+                                const uint8_t* syn_strip[6] = {
+                                    syn_rows[0] + off, syn_rows[1] + off, syn_rows[2] + off,
+                                    syn_rows[3] + off, syn_rows[4] + off, syn_rows[5] + off,
+                                };
+                                const uint8_t* lane_ptrs[16u]{};
+                                for (std::size_t bi = 0u; bi < active_b; ++bi) {
+                                    const uint32_t vi = batch_vi[bi];
+                                    const uint32_t* cnd = clist.nodes[valid_ci[vi]];
+                                    uint32_t hit_q = 3u;
+                                    if (cnd[0] == d) hit_q = 0u;
+                                    else if (cnd[1] == d) hit_q = 1u;
+                                    else if (cnd[2] == d) hit_q = 2u;
+
+                                    if (hit_q == 3u) {
+                                        lane_ptrs[bi] = staged_bufs[d] + off;
+                                    } else {
+                                        uint8_t* slot = strip_base + bi * strip_stride;
+                                        std::memcpy(slot, staged_bufs[d] + off, len);
+                                        kref.gf8_lincomb(
+                                            slot, syn_strip, valid_coeff[vi][hit_q], 6u, len, true);
+                                        lane_ptrs[bi] = slot;
+                                    }
+                                }
+                                integrity::sha256_stripe_mb_update(&mb, lane_ptrs, len);
+                            }
+                        }
+
                         lynx_hash_t digests[16];
                         sctx.stat_sha_calls += static_cast<uint32_t>(active_b);
-                        const LynxResult brc = integrity::compute_stripe_digests_batch(
-                            plan->wire_hash, sids, gens, batch_ro,
-                            active_b, 16u, shard_bytes, digests, kref.isa);
-                        if (brc != LYNX_SUCCESS) {
-                            return brc;
-                        }
+                        integrity::sha256_stripe_mb_final(&mb, digests);
+
+                        const uint8_t* syn_const[6] = {
+                            syn_rows[0], syn_rows[1], syn_rows[2],
+                            syn_rows[3], syn_rows[4], syn_rows[5],
+                        };
                         for (std::size_t bi = 0u; bi < active_b; ++bi) {
-                            const uint32_t ci = batch_ci[bi];
-                            const uint32_t* cnd = clist.nodes[ci];
+                            const uint32_t vi = batch_vi[bi];
+                            const uint32_t* cnd = clist.nodes[valid_ci[vi]];
                             if (integrity::digest_equal_ct(digests[bi].bytes, auth->expected_digest.bytes)) {
-                                (void)verify_and_solve_support(
-                                    plan, cnd, 3u, syn_rows, staged_bufs, shard_bytes, true,
-                                    sctx.syn_basis, sctx.basis_dim);
-                                err_cnt = batch_aw[bi];
+                                for (uint32_t q = 0u; q < 3u; ++q) {
+                                    kref.gf8_lincomb(
+                                        staged_bufs[cnd[q]], syn_const, valid_coeff[vi][q],
+                                        6u, shard_bytes, true);
+                                }
+                                err_cnt = valid_aw[vi];
                                 for (uint32_t k = 0u; k < err_cnt; ++k) {
-                                    err_nodes[k] = batch_nz[bi][k];
+                                    err_nodes[k] = valid_nz[vi][k];
                                 }
                                 located = true;
                                 break;
                             }
                             sctx.saw_digest_failure = true;
-                            if (static_cast<uint64_t>(batch_aw[bi]) + 3ULL < static_cast<uint64_t>(plan->distance)) {
+                            if (static_cast<uint64_t>(valid_aw[vi]) + 3ULL < static_cast<uint64_t>(plan->distance)) {
                                 sctx.terminal_digest_reject = true;
                                 break;
                             }
-                            record_rejected_canonical_support(&sctx, batch_nz[bi], batch_aw[bi]);
+                            record_rejected_canonical_support(&sctx, valid_nz[vi], valid_aw[vi]);
                         }
                     }
                     continue;

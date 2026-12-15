@@ -132,85 +132,108 @@ void sha256_compress_x8_avx2(
         return;
     }
 
-    const __m256i bswap_mask = _mm256_setr_epi8(
-        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-
-    __m256i s0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[0]));
-    __m256i s1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[1]));
-    __m256i s2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[2]));
-    __m256i s3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[3]));
-    __m256i s4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[4]));
-    __m256i s5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[5]));
-    __m256i s6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[6]));
-    __m256i s7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[7]));
-
     const uint8_t* cur[8] = {
         blocks[0], blocks[1], blocks[2], blocks[3],
         blocks[4], blocks[5], blocks[6], blocks[7],
     };
 
+#define LYNX_AVX2_RND0(A, B, C, D, E, F, G, H, IDX) \
+    do { \
+        const __m256i kv_ = _mm256_set1_epi32(static_cast<int>(kAvx2Sha256K[(IDX)])); \
+        const __m256i t1_ = _mm256_add_epi32( \
+            _mm256_add_epi32((H), avx2_sha_S1((E))), \
+            _mm256_add_epi32(avx2_sha_ch((E), (F), (G)), _mm256_add_epi32(kv_, w[(IDX)]))); \
+        const __m256i t2_ = _mm256_add_epi32(avx2_sha_S0((A)), avx2_sha_maj((A), (B), (C))); \
+        (D) = _mm256_add_epi32((D), t1_); \
+        (H) = _mm256_add_epi32(t1_, t2_); \
+    } while (false)
+
+#define LYNX_AVX2_RND(A, B, C, D, E, F, G, H, RND_IDX) \
+    do { \
+        constexpr unsigned idx_ = (RND_IDX) & 15u; \
+        const __m256i wi_ = _mm256_add_epi32( \
+            _mm256_add_epi32(w[idx_], w[(idx_ + 9u) & 15u]), \
+            _mm256_add_epi32(avx2_sha_s0(w[(idx_ + 1u) & 15u]), avx2_sha_s1(w[(idx_ + 14u) & 15u]))); \
+        w[idx_] = wi_; \
+        const __m256i kv_ = _mm256_set1_epi32(static_cast<int>(kAvx2Sha256K[(RND_IDX)])); \
+        const __m256i t1_ = _mm256_add_epi32( \
+            _mm256_add_epi32((H), avx2_sha_S1((E))), \
+            _mm256_add_epi32(avx2_sha_ch((E), (F), (G)), _mm256_add_epi32(kv_, wi_))); \
+        const __m256i t2_ = _mm256_add_epi32(avx2_sha_S0((A)), avx2_sha_maj((A), (B), (C))); \
+        (D) = _mm256_add_epi32((D), t1_); \
+        (H) = _mm256_add_epi32(t1_, t2_); \
+    } while (false)
+
+#define LYNX_AVX2_BLK8(BASE) \
+    LYNX_AVX2_RND(a, b, c, d, e, f, g, h, (BASE) + 0u); \
+    LYNX_AVX2_RND(h, a, b, c, d, e, f, g, (BASE) + 1u); \
+    LYNX_AVX2_RND(g, h, a, b, c, d, e, f, (BASE) + 2u); \
+    LYNX_AVX2_RND(f, g, h, a, b, c, d, e, (BASE) + 3u); \
+    LYNX_AVX2_RND(e, f, g, h, a, b, c, d, (BASE) + 4u); \
+    LYNX_AVX2_RND(d, e, f, g, h, a, b, c, (BASE) + 5u); \
+    LYNX_AVX2_RND(c, d, e, f, g, h, a, b, (BASE) + 6u); \
+    LYNX_AVX2_RND(b, c, d, e, f, g, h, a, (BASE) + 7u)
+
     for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
-        __m256i w[16];
-        avx2_sha_load_transpose_8x8(cur, 0u,  bswap_mask, &w[0]);
-        avx2_sha_load_transpose_8x8(cur, 32u, bswap_mask, &w[8]);
+        alignas(32) __m256i w[16];
+        {
+            const __m256i bswap_mask = _mm256_setr_epi8(
+                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            avx2_sha_load_transpose_8x8(cur, 0u,  bswap_mask, &w[0]);
+            avx2_sha_load_transpose_8x8(cur, 32u, bswap_mask, &w[8]);
+        }
         for (unsigned l = 0u; l < 8u; ++l) {
             cur[l] += 64u;
         }
 
-        __m256i a = s0;
-        __m256i b = s1;
-        __m256i c = s2;
-        __m256i d = s3;
-        __m256i e = s4;
-        __m256i f = s5;
-        __m256i g = s6;
-        __m256i h = s7;
+        __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[0]));
+        __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[1]));
+        __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[2]));
+        __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[3]));
+        __m256i e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[4]));
+        __m256i f = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[5]));
+        __m256i g = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[6]));
+        __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[7]));
 
-        for (unsigned i = 0u; i < 64u; ++i) {
-            if (i >= 16u) {
-                const unsigned idx = i & 15u;
-                const __m256i t_s0 = avx2_sha_s0(w[(idx + 1u) & 15u]);
-                const __m256i t_s1 = avx2_sha_s1(w[(idx + 14u) & 15u]);
-                w[idx] = _mm256_add_epi32(
-                    _mm256_add_epi32(w[idx], w[(idx + 9u) & 15u]),
-                    _mm256_add_epi32(t_s0, t_s1));
-            }
-            const __m256i wi = w[i & 15u];
-            const __m256i kv = _mm256_set1_epi32(static_cast<int>(kAvx2Sha256K[i]));
-            const __m256i t1 = _mm256_add_epi32(
-                _mm256_add_epi32(h, avx2_sha_S1(e)),
-                _mm256_add_epi32(avx2_sha_ch(e, f, g), _mm256_add_epi32(kv, wi)));
-            const __m256i t2 = _mm256_add_epi32(avx2_sha_S0(a), avx2_sha_maj(a, b, c));
+        LYNX_AVX2_RND0(a, b, c, d, e, f, g, h, 0u);
+        LYNX_AVX2_RND0(h, a, b, c, d, e, f, g, 1u);
+        LYNX_AVX2_RND0(g, h, a, b, c, d, e, f, 2u);
+        LYNX_AVX2_RND0(f, g, h, a, b, c, d, e, 3u);
+        LYNX_AVX2_RND0(e, f, g, h, a, b, c, d, 4u);
+        LYNX_AVX2_RND0(d, e, f, g, h, a, b, c, 5u);
+        LYNX_AVX2_RND0(c, d, e, f, g, h, a, b, 6u);
+        LYNX_AVX2_RND0(b, c, d, e, f, g, h, a, 7u);
 
-            h = g;
-            g = f;
-            f = e;
-            e = _mm256_add_epi32(d, t1);
-            d = c;
-            c = b;
-            b = a;
-            a = _mm256_add_epi32(t1, t2);
-        }
+        LYNX_AVX2_RND0(a, b, c, d, e, f, g, h, 8u);
+        LYNX_AVX2_RND0(h, a, b, c, d, e, f, g, 9u);
+        LYNX_AVX2_RND0(g, h, a, b, c, d, e, f, 10u);
+        LYNX_AVX2_RND0(f, g, h, a, b, c, d, e, 11u);
+        LYNX_AVX2_RND0(e, f, g, h, a, b, c, d, 12u);
+        LYNX_AVX2_RND0(d, e, f, g, h, a, b, c, 13u);
+        LYNX_AVX2_RND0(c, d, e, f, g, h, a, b, 14u);
+        LYNX_AVX2_RND0(b, c, d, e, f, g, h, a, 15u);
 
-        s0 = _mm256_add_epi32(s0, a);
-        s1 = _mm256_add_epi32(s1, b);
-        s2 = _mm256_add_epi32(s2, c);
-        s3 = _mm256_add_epi32(s3, d);
-        s4 = _mm256_add_epi32(s4, e);
-        s5 = _mm256_add_epi32(s5, f);
-        s6 = _mm256_add_epi32(s6, g);
-        s7 = _mm256_add_epi32(s7, h);
+        LYNX_AVX2_BLK8(16u);
+        LYNX_AVX2_BLK8(24u);
+        LYNX_AVX2_BLK8(32u);
+        LYNX_AVX2_BLK8(40u);
+        LYNX_AVX2_BLK8(48u);
+        LYNX_AVX2_BLK8(56u);
+
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[0]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[0])), a));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[1]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[1])), b));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[2]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[2])), c));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[3]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[3])), d));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[4]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[4])), e));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[5]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[5])), f));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[6]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[6])), g));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[7]), _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(state[7])), h));
     }
 
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[0]), s0);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[1]), s1);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[2]), s2);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[3]), s3);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[4]), s4);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[5]), s5);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[6]), s6);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(state[7]), s7);
+#undef LYNX_AVX2_BLK8
+#undef LYNX_AVX2_RND
+#undef LYNX_AVX2_RND0
 }
 #endif
 

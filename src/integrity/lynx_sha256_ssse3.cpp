@@ -116,88 +116,107 @@ void sha256_compress_x4_ssse3(
         return;
     }
 
-    const __m128i bswap_mask = _mm_setr_epi8(
-        3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-
-    __m128i s0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[0]));
-    __m128i s1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[1]));
-    __m128i s2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[2]));
-    __m128i s3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[3]));
-    __m128i s4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[4]));
-    __m128i s5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[5]));
-    __m128i s6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[6]));
-    __m128i s7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[7]));
-
     const uint8_t* p0 = blocks[0];
     const uint8_t* p1 = blocks[1];
     const uint8_t* p2 = blocks[2];
     const uint8_t* p3 = blocks[3];
 
+#define LYNX_SSSE3_RND0(A, B, C, D, E, F, G, H, IDX) \
+    do { \
+        const __m128i kv_ = _mm_set1_epi32(static_cast<int>(kSsse3Sha256K[(IDX)])); \
+        const __m128i t1_ = _mm_add_epi32( \
+            _mm_add_epi32((H), ssse3_sha_S1((E))), \
+            _mm_add_epi32(ssse3_sha_ch((E), (F), (G)), _mm_add_epi32(kv_, w[(IDX)]))); \
+        const __m128i t2_ = _mm_add_epi32(ssse3_sha_S0((A)), ssse3_sha_maj((A), (B), (C))); \
+        (D) = _mm_add_epi32((D), t1_); \
+        (H) = _mm_add_epi32(t1_, t2_); \
+    } while (false)
+
+#define LYNX_SSSE3_RND(A, B, C, D, E, F, G, H, RND_IDX) \
+    do { \
+        constexpr unsigned idx_ = (RND_IDX) & 15u; \
+        const __m128i wi_ = _mm_add_epi32( \
+            _mm_add_epi32(w[idx_], w[(idx_ + 9u) & 15u]), \
+            _mm_add_epi32(ssse3_sha_s0(w[(idx_ + 1u) & 15u]), ssse3_sha_s1(w[(idx_ + 14u) & 15u]))); \
+        w[idx_] = wi_; \
+        const __m128i kv_ = _mm_set1_epi32(static_cast<int>(kSsse3Sha256K[(RND_IDX)])); \
+        const __m128i t1_ = _mm_add_epi32( \
+            _mm_add_epi32((H), ssse3_sha_S1((E))), \
+            _mm_add_epi32(ssse3_sha_ch((E), (F), (G)), _mm_add_epi32(kv_, wi_))); \
+        const __m128i t2_ = _mm_add_epi32(ssse3_sha_S0((A)), ssse3_sha_maj((A), (B), (C))); \
+        (D) = _mm_add_epi32((D), t1_); \
+        (H) = _mm_add_epi32(t1_, t2_); \
+    } while (false)
+
+#define LYNX_SSSE3_BLK8(BASE) \
+    LYNX_SSSE3_RND(a, b, c, d, e, f, g, h, (BASE) + 0u); \
+    LYNX_SSSE3_RND(h, a, b, c, d, e, f, g, (BASE) + 1u); \
+    LYNX_SSSE3_RND(g, h, a, b, c, d, e, f, (BASE) + 2u); \
+    LYNX_SSSE3_RND(f, g, h, a, b, c, d, e, (BASE) + 3u); \
+    LYNX_SSSE3_RND(e, f, g, h, a, b, c, d, (BASE) + 4u); \
+    LYNX_SSSE3_RND(d, e, f, g, h, a, b, c, (BASE) + 5u); \
+    LYNX_SSSE3_RND(c, d, e, f, g, h, a, b, (BASE) + 6u); \
+    LYNX_SSSE3_RND(b, c, d, e, f, g, h, a, (BASE) + 7u)
+
     for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
-        __m128i w[16];
-        ssse3_sha_load_transpose_4x4(p0 + 0u,  p1 + 0u,  p2 + 0u,  p3 + 0u,  bswap_mask, w[0],  w[1],  w[2],  w[3]);
-        ssse3_sha_load_transpose_4x4(p0 + 16u, p1 + 16u, p2 + 16u, p3 + 16u, bswap_mask, w[4],  w[5],  w[6],  w[7]);
-        ssse3_sha_load_transpose_4x4(p0 + 32u, p1 + 32u, p2 + 32u, p3 + 32u, bswap_mask, w[8],  w[9],  w[10], w[11]);
-        ssse3_sha_load_transpose_4x4(p0 + 48u, p1 + 48u, p2 + 48u, p3 + 48u, bswap_mask, w[12], w[13], w[14], w[15]);
-
-        p0 += 64u;
-        p1 += 64u;
-        p2 += 64u;
-        p3 += 64u;
-
-        __m128i a = s0;
-        __m128i b = s1;
-        __m128i c = s2;
-        __m128i d = s3;
-        __m128i e = s4;
-        __m128i f = s5;
-        __m128i g = s6;
-        __m128i h = s7;
-
-        for (unsigned i = 0u; i < 64u; ++i) {
-            if (i >= 16u) {
-                const unsigned idx = i & 15u;
-                const __m128i t_s0 = ssse3_sha_s0(w[(idx + 1u) & 15u]);
-                const __m128i t_s1 = ssse3_sha_s1(w[(idx + 14u) & 15u]);
-                w[idx] = _mm_add_epi32(
-                    _mm_add_epi32(w[idx], w[(idx + 9u) & 15u]),
-                    _mm_add_epi32(t_s0, t_s1));
-            }
-            const __m128i wi = w[i & 15u];
-            const __m128i kv = _mm_set1_epi32(static_cast<int>(kSsse3Sha256K[i]));
-            const __m128i t1 = _mm_add_epi32(
-                _mm_add_epi32(h, ssse3_sha_S1(e)),
-                _mm_add_epi32(ssse3_sha_ch(e, f, g), _mm_add_epi32(kv, wi)));
-            const __m128i t2 = _mm_add_epi32(ssse3_sha_S0(a), ssse3_sha_maj(a, b, c));
-
-            h = g;
-            g = f;
-            f = e;
-            e = _mm_add_epi32(d, t1);
-            d = c;
-            c = b;
-            b = a;
-            a = _mm_add_epi32(t1, t2);
+        alignas(16) __m128i w[16];
+        {
+            const __m128i bswap_mask = _mm_setr_epi8(
+                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            ssse3_sha_load_transpose_4x4(p0 + 0u,  p1 + 0u,  p2 + 0u,  p3 + 0u,  bswap_mask, w[0],  w[1],  w[2],  w[3]);
+            ssse3_sha_load_transpose_4x4(p0 + 16u, p1 + 16u, p2 + 16u, p3 + 16u, bswap_mask, w[4],  w[5],  w[6],  w[7]);
+            ssse3_sha_load_transpose_4x4(p0 + 32u, p1 + 32u, p2 + 32u, p3 + 32u, bswap_mask, w[8],  w[9],  w[10], w[11]);
+            ssse3_sha_load_transpose_4x4(p0 + 48u, p1 + 48u, p2 + 48u, p3 + 48u, bswap_mask, w[12], w[13], w[14], w[15]);
         }
+        p0 += 64u; p1 += 64u; p2 += 64u; p3 += 64u;
 
-        s0 = _mm_add_epi32(s0, a);
-        s1 = _mm_add_epi32(s1, b);
-        s2 = _mm_add_epi32(s2, c);
-        s3 = _mm_add_epi32(s3, d);
-        s4 = _mm_add_epi32(s4, e);
-        s5 = _mm_add_epi32(s5, f);
-        s6 = _mm_add_epi32(s6, g);
-        s7 = _mm_add_epi32(s7, h);
+        __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[0]));
+        __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[1]));
+        __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[2]));
+        __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[3]));
+        __m128i e = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[4]));
+        __m128i f = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[5]));
+        __m128i g = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[6]));
+        __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state[7]));
+
+        LYNX_SSSE3_RND0(a, b, c, d, e, f, g, h, 0u);
+        LYNX_SSSE3_RND0(h, a, b, c, d, e, f, g, 1u);
+        LYNX_SSSE3_RND0(g, h, a, b, c, d, e, f, 2u);
+        LYNX_SSSE3_RND0(f, g, h, a, b, c, d, e, 3u);
+        LYNX_SSSE3_RND0(e, f, g, h, a, b, c, d, 4u);
+        LYNX_SSSE3_RND0(d, e, f, g, h, a, b, c, 5u);
+        LYNX_SSSE3_RND0(c, d, e, f, g, h, a, b, 6u);
+        LYNX_SSSE3_RND0(b, c, d, e, f, g, h, a, 7u);
+
+        LYNX_SSSE3_RND0(a, b, c, d, e, f, g, h, 8u);
+        LYNX_SSSE3_RND0(h, a, b, c, d, e, f, g, 9u);
+        LYNX_SSSE3_RND0(g, h, a, b, c, d, e, f, 10u);
+        LYNX_SSSE3_RND0(f, g, h, a, b, c, d, e, 11u);
+        LYNX_SSSE3_RND0(e, f, g, h, a, b, c, d, 12u);
+        LYNX_SSSE3_RND0(d, e, f, g, h, a, b, c, 13u);
+        LYNX_SSSE3_RND0(c, d, e, f, g, h, a, b, 14u);
+        LYNX_SSSE3_RND0(b, c, d, e, f, g, h, a, 15u);
+
+        LYNX_SSSE3_BLK8(16u);
+        LYNX_SSSE3_BLK8(24u);
+        LYNX_SSSE3_BLK8(32u);
+        LYNX_SSSE3_BLK8(40u);
+        LYNX_SSSE3_BLK8(48u);
+        LYNX_SSSE3_BLK8(56u);
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[0]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[0])), a));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[1]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[1])), b));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[2]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[2])), c));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[3]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[3])), d));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[4]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[4])), e));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[5]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[5])), f));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[6]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[6])), g));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state[7]), _mm_add_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state[7])), h));
     }
 
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[0]), s0);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[1]), s1);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[2]), s2);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[3]), s3);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[4]), s4);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[5]), s5);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[6]), s6);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state[7]), s7);
+#undef LYNX_SSSE3_BLK8
+#undef LYNX_SSSE3_RND
+#undef LYNX_SSSE3_RND0
 }
 #endif
 

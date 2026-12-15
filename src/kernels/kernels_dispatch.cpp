@@ -68,6 +68,9 @@ constexpr KernelTable kKernelTableScalar = {
     &e16_mul_gamma_aos_scalar,
     &e16_mul_gamma_inv_aos_scalar,
     &e16_mul_z_inv_aos_scalar,
+    &moore64_ag_sub_scalar,
+    &frob16_conj136_prep_scalar,
+    &gf8_lrc_fused_encode_scalar,
 };
 
 #if defined(LYNX_HAS_SSSE3_KERNELS)
@@ -98,6 +101,9 @@ constexpr KernelTable kKernelTableSsse3 = {
     &e16_mul_gamma_aos_ssse3,
     &e16_mul_gamma_inv_aos_ssse3,
     &e16_mul_z_inv_aos_ssse3,
+    &moore64_ag_sub_ssse3,
+    &frob16_conj136_prep_ssse3,
+    &gf8_lrc_fused_encode_ssse3,
 };
 #endif
 
@@ -129,6 +135,9 @@ constexpr KernelTable kKernelTableAvx2 = {
     &e16_mul_gamma_aos_avx2,
     &e16_mul_gamma_inv_aos_avx2,
     &e16_mul_z_inv_aos_avx2,
+    &moore64_ag_sub_avx2,
+    &frob16_conj136_prep_avx2,
+    &gf8_lrc_fused_encode_avx2,
 };
 #endif
 
@@ -160,6 +169,9 @@ constexpr KernelTable kKernelTableAvx2Gfni = {
     &e16_mul_gamma_aos_avx2_gfni,
     &e16_mul_gamma_inv_aos_avx2_gfni,
     &e16_mul_z_inv_aos_avx2_gfni,
+    nullptr,
+    &frob16_conj136_prep_avx2_gfni,
+    &gf8_lrc_fused_encode_avx2_gfni,
 };
 #endif
 
@@ -191,6 +203,9 @@ constexpr KernelTable kKernelTableAvx512 = {
     &e16_mul_gamma_aos_avx512,
     &e16_mul_gamma_inv_aos_avx512,
     &e16_mul_z_inv_aos_avx512,
+    &moore64_ag_sub_avx512,
+    &frob16_conj136_prep_avx512,
+    &gf8_lrc_fused_encode_avx512,
 };
 #endif
 
@@ -222,6 +237,9 @@ constexpr KernelTable kKernelTableAvx512Gfni = {
     &e16_mul_gamma_aos_avx512_gfni,
     &e16_mul_gamma_inv_aos_avx512_gfni,
     &e16_mul_z_inv_aos_avx512_gfni,
+    nullptr,
+    &frob16_conj136_prep_avx512_gfni,
+    &gf8_lrc_fused_encode_avx512_gfni,
 };
 #endif
 
@@ -253,6 +271,9 @@ constexpr KernelTable kKernelTableNeon = {
     &e16_mul_gamma_aos_neon,
     &e16_mul_gamma_inv_aos_neon,
     &e16_mul_z_inv_aos_neon,
+    &moore64_ag_sub_neon,
+    &frob16_conj136_prep_neon,
+    &gf8_lrc_fused_encode_neon,
 };
 #endif
 

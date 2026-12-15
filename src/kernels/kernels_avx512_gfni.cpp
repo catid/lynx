@@ -4145,4 +4145,310 @@ LYNX_NOINLINE void e16_mul_z_inv_aos_avx512_gfni(
     }
 }
 
+
+LYNX_NOINLINE void moore64_ag_sub_avx512_gfni(
+    bool                 use_15_scale,
+    const uint8_t* const in_ev[8],
+    const uint8_t* const in_od[8],
+    uint8_t* const       out8[8],
+    std::size_t          bytes) noexcept {
+    moore64_ag_sub_avx512(use_15_scale, in_ev, in_od, out8, bytes);
+}
+
+LYNX_NOINLINE void frob16_conj136_prep_avx512_gfni(
+    const uint8_t* const in32[32],
+    const uint8_t        pair_x[16],
+    const uint8_t        pair_y[16],
+    uint8_t* const       local_parities[4],
+    std::size_t          loc_off,
+    uint8_t* const       uv_buf[32],
+    std::size_t          bytes) noexcept {
+    const __m512i v_20   = _mm512_set1_epi8(0x20);
+    const __m512i m_hi16 = _mm512_set1_epi16(static_cast<short>(0xFF00));
+
+    std::size_t off = 0u;
+    for (; off + 64u <= bytes; off += 64u) {
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            __m512i loc_g = _mm512_setzero_si512();
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const uint32_t p0 = 4u * g + 2u * c;
+                const uint32_t p1 = p0 + 1u;
+                const __m512i xa = _mm512_loadu_si512(in32[pair_x[p0]] + off);
+                const __m512i ya = _mm512_loadu_si512(in32[pair_y[p0]] + off);
+                const __m512i xb = _mm512_loadu_si512(in32[pair_x[p1]] + off);
+                const __m512i yb = _mm512_loadu_si512(in32[pair_y[p1]] + off);
+
+                const __m512i ua = _mm512_xor_si512(xa, ya);
+                const __m512i ub = _mm512_xor_si512(xb, yb);
+                _mm512_storeu_si512(uv_buf[p0] + off, ua);
+                _mm512_storeu_si512(uv_buf[p1] + off, ub);
+                loc_g = _mm512_ternarylogic_epi64(loc_g, ua, ub, 0x96);
+
+                const __m512i s1_ab = _mm512_ternarylogic_epi64(_mm512_srli_epi16(ua, 8), ub, m_hi16, 0xD8);
+                const __m512i t1_ab = _mm512_gf2p8mul_epi8(s1_ab, v_20);
+
+                const __m512i va = _mm512_ternarylogic_epi64(
+                    _mm512_xor_si512(ya, t1_ab),
+                    _mm512_xor_si512(xa, _mm512_slli_epi16(ua, 8)),
+                    m_hi16, 0xD8);
+                const __m512i vb = _mm512_ternarylogic_epi64(
+                    _mm512_xor_si512(yb, _mm512_srli_epi16(t1_ab, 8)),
+                    _mm512_xor_si512(xb, _mm512_slli_epi16(ub, 8)),
+                    m_hi16, 0xD8);
+
+                _mm512_storeu_si512(uv_buf[16u + p0] + off, va);
+                _mm512_storeu_si512(uv_buf[16u + p1] + off, vb);
+            }
+            _mm512_storeu_si512(local_parities[g] + loc_off + off, loc_g);
+        }
+    }
+    if (off < bytes) {
+        const uint8_t* ti[32];
+        uint8_t* tuv[32];
+        for (uint32_t d = 0u; d < 32u; ++d) {
+            ti[d]  = in32[d] + off;
+            tuv[d] = uv_buf[d] + off;
+        }
+        frob16_conj136_prep_avx2_gfni(ti, pair_x, pair_y, local_parities, loc_off + off, tuv, bytes - off);
+    }
+}
+
+
+namespace {
+
+template <std::size_t RB, std::size_t CB, bool AccGlob, bool AccLoc>
+LYNX_NOINLINE void avx512_gfni_lrc_tile_rc_impl(
+    uint8_t* const       outs[4],
+    uint8_t*             loc_dst,
+    const uint8_t* const srcs[4],
+    const uint8_t        cm[4][4],
+    std::size_t          len) noexcept {
+    const uint8_t* const s0 = srcs[0];
+    const uint8_t* const s1 = (CB > 1u) ? srcs[1] : s0;
+    const uint8_t* const s2 = (CB > 2u) ? srcs[2] : s0;
+    const uint8_t* const s3 = (CB > 3u) ? srcs[3] : s0;
+    uint8_t* const o0 = outs[0];
+    uint8_t* const o1 = (RB >= 2u) ? outs[1] : o0;
+    uint8_t* const o2 = (RB >= 3u) ? outs[2] : o0;
+    uint8_t* const o3 = (RB >= 4u) ? outs[3] : o0;
+
+    const __m512i k00 = avx512_gfni_bcast512(cm[0][0]);
+    const __m512i k01 = (CB > 1u) ? avx512_gfni_bcast512(cm[0][1]) : k00;
+    const __m512i k02 = (CB > 2u) ? avx512_gfni_bcast512(cm[0][2]) : k00;
+    const __m512i k03 = (CB > 3u) ? avx512_gfni_bcast512(cm[0][3]) : k00;
+
+    const __m512i k10 = (RB >= 2u) ? avx512_gfni_bcast512(cm[1][0]) : k00;
+    const __m512i k11 = (RB >= 2u && CB > 1u) ? avx512_gfni_bcast512(cm[1][1]) : k00;
+    const __m512i k12 = (RB >= 2u && CB > 2u) ? avx512_gfni_bcast512(cm[1][2]) : k00;
+    const __m512i k13 = (RB >= 2u && CB > 3u) ? avx512_gfni_bcast512(cm[1][3]) : k00;
+
+    const __m512i k20 = (RB >= 3u) ? avx512_gfni_bcast512(cm[2][0]) : k00;
+    const __m512i k21 = (RB >= 3u && CB > 1u) ? avx512_gfni_bcast512(cm[2][1]) : k00;
+    const __m512i k22 = (RB >= 3u && CB > 2u) ? avx512_gfni_bcast512(cm[2][2]) : k00;
+    const __m512i k23 = (RB >= 3u && CB > 3u) ? avx512_gfni_bcast512(cm[2][3]) : k00;
+
+    const __m512i k30 = (RB >= 4u) ? avx512_gfni_bcast512(cm[3][0]) : k00;
+    const __m512i k31 = (RB >= 4u && CB > 1u) ? avx512_gfni_bcast512(cm[3][1]) : k00;
+    const __m512i k32 = (RB >= 4u && CB > 2u) ? avx512_gfni_bcast512(cm[3][2]) : k00;
+    const __m512i k33 = (RB >= 4u && CB > 3u) ? avx512_gfni_bcast512(cm[3][3]) : k00;
+
+    auto apply_row = [&](uint8_t* dst_r, std::size_t idx, __m512i x0, __m512i x1, __m512i x2, __m512i x3,
+                         __m512i c0, __m512i c1, __m512i c2, __m512i c3) noexcept {
+        __m512i a;
+        if constexpr (CB == 1u) {
+            a = _mm512_gf2p8mul_epi8(x0, c0);
+            if constexpr (AccGlob) a = _mm512_xor_si512(a, _mm512_loadu_si512(dst_r + idx));
+        } else if constexpr (CB == 2u) {
+            a = AccGlob ? _mm512_ternarylogic_epi32(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1), _mm512_loadu_si512(dst_r + idx), 0x96)
+                        : _mm512_xor_si512(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1));
+        } else if constexpr (CB == 3u) {
+            a = _mm512_ternarylogic_epi32(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1), _mm512_gf2p8mul_epi8(x2, c2), 0x96);
+            if constexpr (AccGlob) a = _mm512_xor_si512(a, _mm512_loadu_si512(dst_r + idx));
+        } else {
+            a = AccGlob ? _mm512_ternarylogic_epi32(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1), _mm512_loadu_si512(dst_r + idx), 0x96)
+                        : _mm512_xor_si512(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1));
+            a = _mm512_ternarylogic_epi32(a, _mm512_gf2p8mul_epi8(x2, c2), _mm512_gf2p8mul_epi8(x3, c3), 0x96);
+        }
+        _mm512_storeu_si512(dst_r + idx, a);
+    };
+
+    const std::size_t vec_end = len & ~std::size_t(63u);
+    for (std::size_t i = 0u; i < vec_end; i += 64u) {
+        const __m512i x0 = _mm512_loadu_si512(s0 + i);
+        const __m512i x1 = (CB > 1u) ? _mm512_loadu_si512(s1 + i) : x0;
+        const __m512i x2 = (CB > 2u) ? _mm512_loadu_si512(s2 + i) : x0;
+        const __m512i x3 = (CB > 3u) ? _mm512_loadu_si512(s3 + i) : x0;
+
+        __m512i loc;
+        if constexpr (CB == 1u) {
+            loc = AccLoc ? _mm512_xor_si512(x0, _mm512_loadu_si512(loc_dst + i)) : x0;
+        } else if constexpr (CB == 2u) {
+            loc = AccLoc ? _mm512_ternarylogic_epi32(x0, x1, _mm512_loadu_si512(loc_dst + i), 0x96) : _mm512_xor_si512(x0, x1);
+        } else if constexpr (CB == 3u) {
+            loc = _mm512_ternarylogic_epi32(x0, x1, x2, 0x96);
+            if constexpr (AccLoc) loc = _mm512_xor_si512(loc, _mm512_loadu_si512(loc_dst + i));
+        } else {
+            loc = _mm512_ternarylogic_epi32(x0, x1, x2, 0x96);
+            loc = AccLoc ? _mm512_ternarylogic_epi32(loc, x3, _mm512_loadu_si512(loc_dst + i), 0x96) : _mm512_xor_si512(loc, x3);
+        }
+        _mm512_storeu_si512(loc_dst + i, loc);
+
+        apply_row(o0, i, x0, x1, x2, x3, k00, k01, k02, k03);
+        if constexpr (RB >= 2u) apply_row(o1, i, x0, x1, x2, x3, k10, k11, k12, k13);
+        if constexpr (RB >= 3u) apply_row(o2, i, x0, x1, x2, x3, k20, k21, k22, k23);
+        if constexpr (RB >= 4u) apply_row(o3, i, x0, x1, x2, x3, k30, k31, k32, k33);
+    }
+    if (vec_end < len) {
+        const __mmask64 m = avx512_gfni_tail_mask(len - vec_end);
+        const __m512i x0 = _mm512_maskz_loadu_epi8(m, s0 + vec_end);
+        const __m512i x1 = (CB > 1u) ? _mm512_maskz_loadu_epi8(m, s1 + vec_end) : x0;
+        const __m512i x2 = (CB > 2u) ? _mm512_maskz_loadu_epi8(m, s2 + vec_end) : x0;
+        const __m512i x3 = (CB > 3u) ? _mm512_maskz_loadu_epi8(m, s3 + vec_end) : x0;
+
+        __m512i loc;
+        if constexpr (CB == 1u) {
+            loc = AccLoc ? _mm512_xor_si512(x0, _mm512_maskz_loadu_epi8(m, loc_dst + vec_end)) : x0;
+        } else if constexpr (CB == 2u) {
+            loc = AccLoc ? _mm512_ternarylogic_epi32(x0, x1, _mm512_maskz_loadu_epi8(m, loc_dst + vec_end), 0x96) : _mm512_xor_si512(x0, x1);
+        } else if constexpr (CB == 3u) {
+            loc = _mm512_ternarylogic_epi32(x0, x1, x2, 0x96);
+            if constexpr (AccLoc) loc = _mm512_xor_si512(loc, _mm512_maskz_loadu_epi8(m, loc_dst + vec_end));
+        } else {
+            loc = _mm512_ternarylogic_epi32(x0, x1, x2, 0x96);
+            loc = AccLoc ? _mm512_ternarylogic_epi32(loc, x3, _mm512_maskz_loadu_epi8(m, loc_dst + vec_end), 0x96) : _mm512_xor_si512(loc, x3);
+        }
+        _mm512_mask_storeu_epi8(loc_dst + vec_end, m, loc);
+
+        auto apply_tail = [&](uint8_t* dst_r, __m512i c0, __m512i c1, __m512i c2, __m512i c3) noexcept {
+            __m512i a;
+            if constexpr (CB == 1u) {
+                a = _mm512_gf2p8mul_epi8(x0, c0);
+                if constexpr (AccGlob) a = _mm512_xor_si512(a, _mm512_maskz_loadu_epi8(m, dst_r + vec_end));
+            } else if constexpr (CB == 2u) {
+                a = AccGlob ? _mm512_ternarylogic_epi32(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1), _mm512_maskz_loadu_epi8(m, dst_r + vec_end), 0x96)
+                            : _mm512_xor_si512(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1));
+            } else if constexpr (CB == 3u) {
+                a = _mm512_ternarylogic_epi32(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1), _mm512_gf2p8mul_epi8(x2, c2), 0x96);
+                if constexpr (AccGlob) a = _mm512_xor_si512(a, _mm512_maskz_loadu_epi8(m, dst_r + vec_end));
+            } else {
+                a = AccGlob ? _mm512_ternarylogic_epi32(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1), _mm512_maskz_loadu_epi8(m, dst_r + vec_end), 0x96)
+                            : _mm512_xor_si512(_mm512_gf2p8mul_epi8(x0, c0), _mm512_gf2p8mul_epi8(x1, c1));
+                a = _mm512_ternarylogic_epi32(a, _mm512_gf2p8mul_epi8(x2, c2), _mm512_gf2p8mul_epi8(x3, c3), 0x96);
+            }
+            _mm512_mask_storeu_epi8(dst_r + vec_end, m, a);
+        };
+        apply_tail(o0, k00, k01, k02, k03);
+        if constexpr (RB >= 2u) apply_tail(o1, k10, k11, k12, k13);
+        if constexpr (RB >= 3u) apply_tail(o2, k20, k21, k22, k23);
+        if constexpr (RB >= 4u) apply_tail(o3, k30, k31, k32, k33);
+    }
+}
+
+template <std::size_t RB>
+inline void avx512_gfni_lrc_dispatch_cb(
+    std::size_t          cb,
+    bool                 acc_glob,
+    bool                 acc_loc,
+    uint8_t* const       outs[4],
+    uint8_t*             loc_dst,
+    const uint8_t* const srcs[4],
+    const uint8_t        cm[4][4],
+    std::size_t          len) noexcept {
+    switch (cb) {
+        case 4u:
+            if (acc_glob) {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 4u, true, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 4u, true, false>(outs, loc_dst, srcs, cm, len);
+            } else {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 4u, false, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 4u, false, false>(outs, loc_dst, srcs, cm, len);
+            }
+            return;
+        case 3u:
+            if (acc_glob) {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 3u, true, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 3u, true, false>(outs, loc_dst, srcs, cm, len);
+            } else {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 3u, false, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 3u, false, false>(outs, loc_dst, srcs, cm, len);
+            }
+            return;
+        case 2u:
+            if (acc_glob) {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 2u, true, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 2u, true, false>(outs, loc_dst, srcs, cm, len);
+            } else {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 2u, false, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 2u, false, false>(outs, loc_dst, srcs, cm, len);
+            }
+            return;
+        default:
+            if (acc_glob) {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 1u, true, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 1u, true, false>(outs, loc_dst, srcs, cm, len);
+            } else {
+                if (acc_loc) avx512_gfni_lrc_tile_rc_impl<RB, 1u, false, true>(outs, loc_dst, srcs, cm, len);
+                else         avx512_gfni_lrc_tile_rc_impl<RB, 1u, false, false>(outs, loc_dst, srcs, cm, len);
+            }
+            return;
+    }
+}
+
+} // namespace
+
+LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
+    const uint8_t*        matrix,
+    std::size_t           rows,
+    std::size_t           num_groups,
+    const uint32_t*       group_sizes,
+    const uint8_t* const* data_in,
+    uint8_t* const*       local_out,
+    uint8_t* const*       global_out,
+    std::size_t           bytes,
+    bool                  accumulate_globals) noexcept {
+    if (bytes == 0u || rows == 0u || rows > 4u) {
+        return;
+    }
+    std::size_t total_k = 0u;
+    for (std::size_t g = 0u; g < num_groups; ++g) {
+        total_k += group_sizes[g];
+    }
+    constexpr std::size_t kStrip = 4096u;
+    for (std::size_t strip_off = 0u; strip_off < bytes; strip_off += kStrip) {
+        const std::size_t len = (bytes - strip_off > kStrip) ? kStrip : (bytes - strip_off);
+        uint8_t* outs[4] = {
+            global_out[0] + strip_off,
+            (rows >= 2u) ? (global_out[1] + strip_off) : (global_out[0] + strip_off),
+            (rows >= 3u) ? (global_out[2] + strip_off) : (global_out[0] + strip_off),
+            (rows >= 4u) ? (global_out[3] + strip_off) : (global_out[0] + strip_off),
+        };
+        std::size_t col = 0u;
+        bool acc_glob = accumulate_globals;
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            const std::size_t sz = group_sizes[g];
+            bool acc_loc = false;
+            for (std::size_t s = 0u; s < sz; s += 4u) {
+                const std::size_t cb = (sz - s >= 4u) ? 4u : (sz - s);
+                const uint8_t* srcs[4] = {nullptr, nullptr, nullptr, nullptr};
+                uint8_t cm[4][4] = {};
+                for (std::size_t c = 0u; c < cb; ++c) {
+                    srcs[c] = data_in[col + c] + strip_off;
+                    for (std::size_t r = 0u; r < rows; ++r) {
+                        cm[r][c] = matrix[r * total_k + col + c];
+                    }
+                }
+                switch (rows) {
+                    case 4u: avx512_gfni_lrc_dispatch_cb<4u>(cb, acc_glob, acc_loc, outs, local_out[g] + strip_off, srcs, cm, len); break;
+                    case 3u: avx512_gfni_lrc_dispatch_cb<3u>(cb, acc_glob, acc_loc, outs, local_out[g] + strip_off, srcs, cm, len); break;
+                    case 2u: avx512_gfni_lrc_dispatch_cb<2u>(cb, acc_glob, acc_loc, outs, local_out[g] + strip_off, srcs, cm, len); break;
+                    default: avx512_gfni_lrc_dispatch_cb<1u>(cb, acc_glob, acc_loc, outs, local_out[g] + strip_off, srcs, cm, len); break;
+                }
+                col += cb;
+                acc_glob = true;
+                acc_loc  = true;
+            }
+        }
+    }
+}
+
 } // namespace lynx_internal

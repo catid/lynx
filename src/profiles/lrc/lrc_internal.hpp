@@ -487,6 +487,26 @@ void eval_13g_80x_plane(
     uint8_t*              wires20_base) noexcept;
 
 /* Exact FROB16 chart builder shared by plan_init & orbit table builder */
+
+void encode_transpose_stripe_pkts_strided(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_pkt_ptrs,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    std::size_t           out_pkt_stride,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept;
+
+LynxResult verify_transpose_stripe_strided(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* all_shards,
+    std::size_t           shard_bytes,
+    std::size_t           in_pkt_stride,
+    uint8_t*              ws) noexcept;
+
 void build_frob16_chart(Frob16SeedKind seed_kind, uint16_t out_chart[4][9][4]) noexcept;
 
 } // namespace lrc

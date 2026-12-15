@@ -390,6 +390,31 @@ struct KernelTable {
     e16_aos_unary_fn      e16_mul_gamma_aos;
     e16_aos_unary_fn      e16_mul_gamma_inv_aos;
     e16_aos_unary_fn      e16_mul_z_inv_aos;
+    /* Sprint 2B L12 non-GFNI order-15 subfield transform (15-scale / 19-scale) & L8 136-prod prep. */
+    void (*moore64_ag_sub)(
+        bool                 use_15_scale,
+        const uint8_t* const in_ev[8],
+        const uint8_t* const in_od[8],
+        uint8_t* const       out8[8],
+        std::size_t          bytes) noexcept;
+    void (*frob16_conj136_prep)(
+        const uint8_t* const in32[32],
+        const uint8_t        pair_x[16],
+        const uint8_t        pair_y[16],
+        uint8_t* const       local_parities[4],
+        std::size_t          loc_off,
+        uint8_t* const       uv_buf[32],
+        std::size_t          bytes) noexcept;
+    void (*gf8_lrc_fused_encode)(
+        const uint8_t*        matrix,
+        std::size_t           rows,
+        std::size_t           num_groups,
+        const uint32_t*       group_sizes,
+        const uint8_t* const* data_in,
+        uint8_t* const*       local_out,
+        uint8_t* const*       global_out,
+        std::size_t           bytes,
+        bool                  accumulate_globals) noexcept;
 };
 
 /* Kernel table lookup & runtime host-ISA dispatchers (src/kernels/kernels_dispatch.cpp). */
@@ -601,7 +626,20 @@ LynxResult gf16_matvec_checked(
     void e16_mul_gamma_inv_aos_##suffix(                                      \
         const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
     void e16_mul_z_inv_aos_##suffix(                                          \
-        const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept
+        const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
+    void moore64_ag_sub_##suffix(                                             \
+        bool use_15_scale, const uint8_t* const in_ev[8],                     \
+        const uint8_t* const in_od[8], uint8_t* const out8[8],                \
+        std::size_t bytes) noexcept;                                          \
+    void frob16_conj136_prep_##suffix(                                        \
+        const uint8_t* const in32[32], const uint8_t pair_x[16],              \
+        const uint8_t pair_y[16], uint8_t* const local_parities[4],           \
+        std::size_t loc_off, uint8_t* const uv_buf[32], std::size_t bytes) noexcept; \
+    void gf8_lrc_fused_encode_##suffix(                                       \
+        const uint8_t* matrix, std::size_t rows, std::size_t num_groups,      \
+        const uint32_t* group_sizes, const uint8_t* const* data_in,           \
+        uint8_t* const* local_out, uint8_t* const* global_out,                \
+        std::size_t bytes, bool accumulate_globals) noexcept
 
 LYNX_DECLARE_ISA_KERNELS(scalar);
 

@@ -2371,6 +2371,24 @@ LynxResult execute_repair_core(
 /* Shared Locate / Correct Core (All 3 Families + Mandatory E-15 VTC Gate)    */
 /* ========================================================================== */
 
+struct ApiPreverifiedParityCtx {
+    uint32_t magic;
+};
+
+LynxResult api_preverified_parity_ok_cb(
+    const void*      ctx,
+    std::size_t      ctx_bytes,
+    const lynx_ro_t* staged_shards,
+    std::size_t      k,
+    std::size_t      n,
+    std::size_t      shard_bytes) noexcept {
+    if (ctx == nullptr || ctx_bytes != sizeof(ApiPreverifiedParityCtx) ||
+        staged_shards == nullptr || k == 0u || n < k || shard_bytes == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    return LYNX_SUCCESS;
+}
+
 LynxResult execute_ec_core(
     const LynxPlan*      plan,
     const lynx_ec_t*     ec,
@@ -2456,7 +2474,7 @@ LynxResult execute_ec_core(
     } else {
         /* For direct 1:1 LRC, pass caller rw directly (LRC stages internally);
          * for Clay/Cyclic or segmented pieces, stage cleanly in workspace. */
-        const bool can_direct_lrc = (plan->family == LYNX_CODE_LRC && out_view->pieces == nullptr);
+        const bool can_direct_lrc = (plan->family == LYNX_CODE_LRC && out_view->pieces == nullptr && exec->workers <= 1u);
         rc = prepare_outputs(out_view, n, shard_bytes, !can_direct_lrc, true,
                              arena, staged_ptrs, slot_staged);
         if (rc != LYNX_SUCCESS) return rc;
@@ -2485,6 +2503,92 @@ LynxResult execute_ec_core(
         if (sub_ws == nullptr) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
+
+        const bool is_p309_bdd =
+            (lrc_plan->variant == lynx_internal::lrc::LRC_VAR_P309_H4_SHIFT4 &&
+             ec->mode == LYNX_EC_BOUNDED_DISTANCE);
+        const bool is_scalar_ec =
+            (lrc_plan->alpha == 1u &&
+             (lrc_plan->base_field_bits == 8u || lrc_plan->base_field_bits == 16u));
+        if (exec->workers > 1u && ec->mode == LYNX_EC_BOUNDED_DISTANCE &&
+            (lrc_plan->caps & LYNX_CAP_BDD) != 0u && (is_p309_bdd || is_scalar_ec) &&
+            (exec->auth == nullptr || lrc_plan->has_wire_hash != 0u)) {
+            if (erased_cnt > lrc_plan->distance - 1u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            LynxResult mt_rc = LYNX_SUCCESS;
+            if (erased_cnt > 0u) {
+                const uint8_t* dec_in[LYNX_MAX_NODES];
+                uint8_t*       dec_out[LYNX_MAX_NODES];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    dec_in[i] = (is_erased[i] != 0u) ? nullptr : staged_ptrs[i];
+                }
+                for (uint32_t j = 0u; j < erased_cnt; ++j) {
+                    dec_out[j] = staged_ptrs[erased_nodes[j]];
+                }
+                mt_rc = lynx_internal::lrc::lrc_decode_erased_mt(
+                    lrc_plan, plan->kt, erased_nodes, erased_cnt,
+                    dec_in, dec_out, shard_bytes, exec, sub_ws, sub_ws_bytes);
+            }
+            if (mt_rc != LYNX_SUCCESS) {
+                return mt_rc;
+            }
+            const uint8_t* ro_ptrs[LYNX_MAX_NODES];
+            for (uint32_t i = 0u; i < n; ++i) {
+                ro_ptrs[i] = staged_ptrs[i];
+            }
+            const LynxResult vrc = lynx_internal::lrc::lrc_verify_mt(
+                lrc_plan, plan->kt, ro_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
+            if (vrc == LYNX_SUCCESS) {
+                if (apply_correction && direct_caller_rw) {
+                    lynx_ro_t staged_ro[LYNX_MAX_NODES];
+                    lynx_rw_t lrc_direct_rw[LYNX_MAX_NODES];
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        staged_ro[i]     = {staged_ptrs[i], shard_bytes};
+                        lrc_direct_rw[i] = out_view->buffers[i];
+                    }
+                    const ApiPreverifiedParityCtx pctx{0x4C524330u};
+                    const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
+                    rc = lynx_internal::integrity::verify_and_commit_stripe(
+                        ec->mode, plan->info.wire_hash, exec->auth, (erased_cnt == 0u),
+                        plan->k, n, shard_bytes, staged_ro, ec->erased, lrc_direct_rw,
+                        &api_preverified_parity_ok_cb, pctx_ro);
+                    if (rc != LYNX_SUCCESS) {
+                        return rc;
+                    }
+                } else {
+                    if (exec->auth != nullptr) {
+                        lynx_ro_t data_ro[LYNX_MAX_NODES];
+                        for (uint32_t i = 0u; i < plan->k; ++i) {
+                            data_ro[i] = {staged_ptrs[i], shard_bytes};
+                        }
+                        rc = lynx_internal::integrity::verify_stripe_digest(
+                            plan->info.wire_hash, exec->auth, data_ro, plan->k, shard_bytes);
+                        if (rc != LYNX_SUCCESS) {
+                            return rc;
+                        }
+                    }
+                    if (apply_correction) {
+                        scatter_outputs(out_view, n, shard_bytes, staged_ptrs, slot_staged, &ec->erased);
+                    }
+                }
+                rep.errors        = 0u;
+                rep.erasures      = erased_cnt;
+                rep.rank          = erased_cnt;
+                rep.authenticated = (exec->auth != nullptr) ? 1u : 0u;
+                rep.erased_nodes  = ec->erased;
+                *out_report       = rep;
+                return LYNX_SUCCESS;
+            }
+            if (vrc != LYNX_DATA_CORRUPTED && vrc != LYNX_INTEGRITY_FAILURE) {
+                return vrc;
+            }
+            /* Silent error exists (e >= 1): reject immediately if BDD error budget is 0, else fall back to 1T BDD! */
+            if ((lrc_plan->distance - 1u - erased_cnt) < 2u) {
+                return LYNX_UNCORRECTABLE;
+            }
+        }
+
         rc = lynx_internal::lrc::lrc_locate_and_correct(
             lrc_plan,
             plan->kt,
@@ -2519,6 +2623,82 @@ LynxResult execute_ec_core(
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
         if (sub_ws == nullptr) {
             return LYNX_WORKSPACE_TOO_SMALL;
+        }
+
+        if (exec->workers > 1u && ec->mode == LYNX_EC_BOUNDED_DISTANCE) {
+            if (erased_cnt > plan->r) {
+                return LYNX_UNCORRECTABLE;
+            }
+            LynxResult mt_rc = LYNX_SUCCESS;
+            if (erased_cnt > 0u) {
+                const uint8_t* dec_in[lynx_clay::kClayMaxMotherN];
+                uint8_t*       dec_out[lynx_clay::kClayMaxR];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    dec_in[i] = (is_erased[i] != 0u) ? nullptr : staged_ptrs[i];
+                }
+                for (uint32_t j = 0u; j < erased_cnt; ++j) {
+                    dec_out[j] = staged_ptrs[erased_nodes[j]];
+                }
+                mt_rc = lynx_clay::clay_engine_decode_mt(
+                    &ceng, erased_nodes, erased_cnt, dec_in, dec_out,
+                    sub_bytes, exec, sub_ws, sub_ws_bytes);
+            }
+            if (mt_rc != LYNX_SUCCESS) {
+                return mt_rc;
+            }
+            const uint8_t* ro_ptrs[lynx_clay::kClayMaxMotherN];
+            for (uint32_t i = 0u; i < n; ++i) {
+                ro_ptrs[i] = staged_ptrs[i];
+            }
+            const LynxResult vrc = lynx_clay::clay_engine_verify_stripe_mt(
+                &ceng, ro_ptrs, sub_bytes, nullptr, exec, sub_ws, sub_ws_bytes);
+            if (vrc == LYNX_SUCCESS) {
+                if (apply_correction && direct_caller_rw) {
+                    lynx_ro_t staged_ro[lynx_clay::kClayMaxMotherN];
+                    lynx_rw_t clay_direct_rw[lynx_clay::kClayMaxMotherN];
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        staged_ro[i]      = {staged_ptrs[i], shard_bytes};
+                        clay_direct_rw[i] = out_view->buffers[i];
+                    }
+                    const ApiPreverifiedParityCtx pctx{0x434C4159u};
+                    const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
+                    rc = lynx_internal::integrity::verify_and_commit_stripe(
+                        ec->mode, plan->info.wire_hash, exec->auth, (erased_cnt == 0u),
+                        plan->k, n, shard_bytes, staged_ro, ec->erased, clay_direct_rw,
+                        &api_preverified_parity_ok_cb, pctx_ro);
+                    if (rc != LYNX_SUCCESS) {
+                        return rc;
+                    }
+                } else {
+                    if (exec->auth != nullptr) {
+                        lynx_ro_t data_ro[lynx_clay::kClayMaxMotherN];
+                        for (uint32_t i = 0u; i < plan->k; ++i) {
+                            data_ro[i] = {staged_ptrs[i], shard_bytes};
+                        }
+                        rc = lynx_internal::integrity::verify_stripe_digest(
+                            plan->info.wire_hash, exec->auth, data_ro, plan->k, shard_bytes);
+                        if (rc != LYNX_SUCCESS) {
+                            return rc;
+                        }
+                    }
+                    if (apply_correction) {
+                        scatter_outputs(out_view, n, shard_bytes, staged_ptrs, slot_staged, &ec->erased);
+                    }
+                }
+                rep.errors        = 0u;
+                rep.erasures      = erased_cnt;
+                rep.rank          = erased_cnt;
+                rep.authenticated = (exec->auth != nullptr) ? 1u : 0u;
+                rep.erased_nodes  = ec->erased;
+                *out_report       = rep;
+                return LYNX_SUCCESS;
+            }
+            if (vrc != LYNX_DATA_CORRUPTED && vrc != LYNX_INTEGRITY_FAILURE) {
+                return vrc;
+            }
+            if ((plan->r - erased_cnt) < 2u) {
+                return LYNX_UNCORRECTABLE;
+            }
         }
 
         uint32_t err_nodes[lynx_clay::kClayMaxR];
@@ -3495,6 +3675,13 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                               &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY, 0u);
                 if (ver_ws == 0u) return LYNX_OVERFLOW;
                 eng_ws = (bdd_ws > ver_ws) ? bdd_ws : ver_ws;
+                if (workers > 1u) {
+                    const std::size_t dec_ws = lynx_clay::clay_engine_workspace_bytes_mt(
+                        &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_DECODE,
+                        sub_bytes, plan->r, workers);
+                    if (dec_ws == 0u) return LYNX_OVERFLOW;
+                    if (dec_ws > eng_ws) eng_ws = dec_ws;
+                }
             } else if (plan->family == LYNX_CODE_WIDE) {
                 const lynx::cyclic::CyclicEngineOp cop =
                     (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16)
@@ -3509,8 +3696,18 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 if (crc != LYNX_SUCCESS) return crc;
             } else {
                 std::size_t lrc_p = 0u;
+                std::size_t sub_need = as_lrc_plan(plan)->ws_locate;
+                if (workers > 1u) {
+                    const std::size_t dec_mt = query_lrc_mt_workspace(
+                        as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_DECODE, shard_bytes, workers);
+                    const std::size_t ver_mt = query_lrc_mt_workspace(
+                        as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_VERIFY, shard_bytes, workers);
+                    if (dec_mt == 0u || ver_mt == 0u) return LYNX_OVERFLOW;
+                    if (dec_mt > sub_need) sub_need = dec_mt;
+                    if (ver_mt > sub_need) sub_need = ver_mt;
+                }
                 if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_add_sz(lrc_p, as_lrc_plan(plan)->ws_locate, &eng_ws)) {
+                    !checked_add_sz(lrc_p, sub_need, &eng_ws)) {
                     return LYNX_OVERFLOW;
                 }
             }

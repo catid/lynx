@@ -899,6 +899,195 @@ LynxResult compute_leaf_digests_batch(
     return LYNX_SUCCESS;
 }
 
+
+LynxResult sha256_stripe_mb_init(
+    Sha256StripeMbStream* mb,
+    const lynx_hash_t&    wire_hash,
+    uint64_t              stripe_id,
+    uint64_t              generation,
+    std::size_t           count,
+    std::size_t           k,
+    std::size_t           shard_bytes,
+    LynxCpuIsa            isa) noexcept {
+    if (mb == nullptr || count == 0u || count > 16u || k == 0u || k > LYNX_MAX_NODES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!stripe_digest_len_fits(k, shard_bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    std::size_t lanes = 1u;
+    Sha256MbCompressFn compress_fn = nullptr;
+    if (!select_sha256_mb_backend(isa, &lanes, &compress_fn)) {
+        return LYNX_PLATFORM_UNSUPPORTED;
+    }
+
+    uint8_t hdr[63u];
+    build_stripe_header_bytes(wire_hash, stripe_id, generation, hdr);
+
+    std::size_t lane_shift = 0u;
+    if (lanes == 4u) lane_shift = 2u;
+    else if (lanes == 8u) lane_shift = 3u;
+    else if (lanes == 16u) lane_shift = 4u;
+
+    mb->compress_fn = compress_fn;
+    mb->lanes       = lanes;
+    mb->lane_shift  = lane_shift;
+    mb->count       = count;
+    if (lane_shift == 0u || compress_fn == nullptr || count == 1u) {
+        mb->use_scalar  = true;
+        mb->buf_len     = 0u;
+        mb->total_bytes = 0u;
+        for (std::size_t b = 0u; b < count; ++b) {
+            sha256_init(&mb->scalar_ctx[b]);
+            (void)sha256_update_checked(&mb->scalar_ctx[b], hdr, 63u);
+        }
+        return LYNX_SUCCESS;
+    }
+
+    mb->use_scalar  = false;
+    mb->buf_len     = 63u;
+    mb->total_bytes = 63u;
+    const std::size_t num_groups = (count + lanes - 1u) >> lane_shift;
+    for (std::size_t g = 0u; g < num_groups; ++g) {
+        for (std::size_t r = 0u; r < 8u; ++r) {
+            for (std::size_t l = 0u; l < lanes; ++l) {
+                mb->st[g][r * lanes + l] = kSha256InitState[r];
+            }
+        }
+    }
+    for (std::size_t b = 0u; b < count; ++b) {
+        std::memcpy(mb->lane_buf[b], hdr, 63u);
+    }
+    return LYNX_SUCCESS;
+}
+
+void sha256_stripe_mb_update(
+    Sha256StripeMbStream* mb,
+    const uint8_t* const  lane_ptrs[16u],
+    std::size_t           len) noexcept {
+    if (mb == nullptr || len == 0u) {
+        return;
+    }
+    if (mb->use_scalar) {
+        for (std::size_t b = 0u; b < mb->count; ++b) {
+            (void)sha256_update_checked(&mb->scalar_ctx[b], lane_ptrs[b], len);
+        }
+        return;
+    }
+
+    mb->total_bytes += static_cast<uint64_t>(len);
+    std::size_t off = 0u;
+    const std::size_t lanes      = mb->lanes;
+    const std::size_t count      = mb->count;
+    const std::size_t num_groups = (count + lanes - 1u) >> mb->lane_shift;
+
+    if (mb->buf_len > 0u) {
+        const std::size_t need = 64u - mb->buf_len;
+        if (len < need) {
+            for (std::size_t b = 0u; b < count; ++b) {
+                std::memcpy(mb->lane_buf[b] + mb->buf_len, lane_ptrs[b], len);
+            }
+            mb->buf_len += len;
+            return;
+        }
+        for (std::size_t b = 0u; b < count; ++b) {
+            std::memcpy(mb->lane_buf[b] + mb->buf_len, lane_ptrs[b], need);
+        }
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            const uint8_t* blk_ptrs[16u];
+            for (std::size_t l = 0u; l < lanes; ++l) {
+                const std::size_t idx = g * lanes + l;
+                blk_ptrs[l] = mb->lane_buf[(idx < count) ? idx : 0u];
+            }
+            mb->compress_fn(mb->st[g], blk_ptrs, 1u);
+        }
+        off         = need;
+        mb->buf_len = 0u;
+    }
+
+    const std::size_t nblk = (len - off) / 64u;
+    if (nblk > 0u) {
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            const uint8_t* blk_ptrs[16u];
+            for (std::size_t l = 0u; l < lanes; ++l) {
+                const std::size_t idx = g * lanes + l;
+                blk_ptrs[l] = lane_ptrs[(idx < count) ? idx : 0u] + off;
+            }
+            mb->compress_fn(mb->st[g], blk_ptrs, nblk);
+        }
+        off += nblk * 64u;
+    }
+
+    const std::size_t rem = len - off;
+    if (rem > 0u) {
+        for (std::size_t b = 0u; b < count; ++b) {
+            std::memcpy(mb->lane_buf[b], lane_ptrs[b] + off, rem);
+        }
+        mb->buf_len = rem;
+    }
+}
+
+void sha256_stripe_mb_final(
+    Sha256StripeMbStream* mb,
+    lynx_hash_t*          out_digests) noexcept {
+    if (mb == nullptr || out_digests == nullptr) {
+        return;
+    }
+    if (mb->use_scalar) {
+        for (std::size_t b = 0u; b < mb->count; ++b) {
+            sha256_final(&mb->scalar_ctx[b], out_digests[b].bytes);
+        }
+        return;
+    }
+
+    const std::size_t lanes      = mb->lanes;
+    const std::size_t count      = mb->count;
+    const std::size_t num_groups = (count + lanes - 1u) >> mb->lane_shift;
+
+    for (std::size_t b = 0u; b < count; ++b) {
+        mb->lane_buf[b][mb->buf_len] = 0x80u;
+    }
+    mb->buf_len += 1u;
+
+    if (mb->buf_len > 56u) {
+        for (std::size_t b = 0u; b < count; ++b) {
+            std::memset(mb->lane_buf[b] + mb->buf_len, 0, 64u - mb->buf_len);
+        }
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            const uint8_t* blk_ptrs[16u];
+            for (std::size_t l = 0u; l < lanes; ++l) {
+                const std::size_t idx = g * lanes + l;
+                blk_ptrs[l] = mb->lane_buf[(idx < count) ? idx : 0u];
+            }
+            mb->compress_fn(mb->st[g], blk_ptrs, 1u);
+        }
+        mb->buf_len = 0u;
+    }
+
+    const uint64_t bit_len = mb->total_bytes << 3u;
+    for (std::size_t b = 0u; b < count; ++b) {
+        std::memset(mb->lane_buf[b] + mb->buf_len, 0, 56u - mb->buf_len);
+        sha_store_be32(mb->lane_buf[b] + 56u, static_cast<uint32_t>(bit_len >> 32u));
+        sha_store_be32(mb->lane_buf[b] + 60u, static_cast<uint32_t>(bit_len & 0xFFFFFFFFu));
+    }
+    for (std::size_t g = 0u; g < num_groups; ++g) {
+        const uint8_t* blk_ptrs[16u];
+        for (std::size_t l = 0u; l < lanes; ++l) {
+            const std::size_t idx = g * lanes + l;
+            blk_ptrs[l] = mb->lane_buf[(idx < count) ? idx : 0u];
+        }
+        mb->compress_fn(mb->st[g], blk_ptrs, 1u);
+    }
+
+    for (std::size_t b = 0u; b < count; ++b) {
+        const std::size_t g = b >> mb->lane_shift;
+        const std::size_t l = b & (lanes - 1u);
+        for (unsigned r = 0u; r < 8u; ++r) {
+            sha_store_be32(out_digests[b].bytes + r * 4u, mb->st[g][r * lanes + l]);
+        }
+    }
+}
+
 LynxResult compute_stripe_digests_batch(
     const lynx_hash_t& wire_hash,
     const uint64_t*    stripe_ids,

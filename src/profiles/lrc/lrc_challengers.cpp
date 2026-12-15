@@ -2652,12 +2652,14 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     uint8_t*              ws,
-    std::size_t           ws_bytes) noexcept {
+    std::size_t           ws_bytes,
+    std::size_t           out_pkt_stride = 0u) noexcept {
     const uint32_t h        = plan->r;
     const uint32_t n_g      = (plan->is_all_symbol != 0u) ? 10u : 9u;
     const uint32_t g_start  = (plan->is_all_symbol != 0u) ? 1u : 0u;
     const bool is_all_sym   = (plan->is_all_symbol != 0u);
     const std::size_t pkt_b = shard_bytes / h;
+    const std::size_t o_stride = (out_pkt_stride != 0u) ? out_pkt_stride : pkt_b;
 
     /* Hoist invariant matrices & field inverses ONCE outside the strip loop! */
     uint32_t dj_inv[8];
@@ -2722,7 +2724,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
 
         /* 1. Per packet t = 0..h-1: Moore-Butterfly ord_P[0..h-1][t] + L_mat[g_start..h-1][t] + local XORs! */
         for (uint32_t t = 0u; t < h; ++t) {
-            const std::size_t pkt_off = static_cast<std::size_t>(t) * pkt_b + off;
+            const std::size_t pkt_off = static_cast<std::size_t>(t) * o_stride + off;
             const uint8_t* in_d[64];
             for (uint32_t d = 0u; d < plan->k; ++d) {
                 in_d[d] = data_pkt_ptrs[d * h + t] + off;
@@ -2836,7 +2838,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
             for (uint32_t t = 0u; t < h; ++t) {
                 bulk_tr_mul_z_add(
                     plan, kt,
-                    global_parities[j] + static_cast<std::size_t>(t) * pkt_b + off,
+                    global_parities[j] + static_cast<std::size_t>(t) * o_stride + off,
                     l_mat + static_cast<std::size_t>(t * h + j) * s_stride,
                     dj_inv[j], len, tmp_a, tmp_b, tmp_c);
             }
@@ -2845,7 +2847,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
         /* 4. All-symbol A32/A64: compute L_0 while global_parities[0..h-1] + off are still L2-hot! */
         if (plan->is_all_symbol != 0u) {
             for (uint32_t t = 0u; t < h; ++t) {
-                const std::size_t pkt_off = static_cast<std::size_t>(t) * pkt_b + off;
+                const std::size_t pkt_off = static_cast<std::size_t>(t) * o_stride + off;
                 const uint8_t* l0_srcs[9];
                 for (uint32_t s = 1u; s < n_g; ++s) {
                     const uint32_t ext_nd = group_slot_to_ext(plan, 0u, s);
@@ -2885,11 +2887,13 @@ LynxResult verify_transpose_stripe(
     const KernelTable&    kt,
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
-    uint8_t*              ws) noexcept {
-    const uint32_t h         = plan->r;
-    const uint32_t n_g       = (plan->is_all_symbol != 0u) ? 10u : 9u;
-    const std::size_t pkt_b  = shard_bytes / h;
-    const std::size_t stride = round_up_64(pkt_b);
+    uint8_t*              ws,
+    std::size_t           in_pkt_stride = 0u) noexcept {
+    const uint32_t h           = plan->r;
+    const uint32_t n_g         = (plan->is_all_symbol != 0u) ? 10u : 9u;
+    const std::size_t pkt_b    = shard_bytes / h;
+    const std::size_t i_stride = (in_pkt_stride != 0u) ? in_pkt_stride : pkt_b;
+    const std::size_t stride   = round_up_64(pkt_b);
 
     uint8_t* acc_buf = ws;
     uint8_t* rhs_buf = ws + stride;
@@ -2897,21 +2901,24 @@ LynxResult verify_transpose_stripe(
     uint8_t* tmp_b   = ws + 3u * stride;
     uint8_t* tmp_c   = ws + 4u * stride;
 
-    /* 1. Check all l local XOR parities via fused xor_multi_region */
+    /* 1. Check all l local XOR parities via fused xor_multi_region (strided-packet safe!) */
     uint8_t* loc_buf = ws;
     for (uint32_t g = 0u; g < h; ++g) {
-        const uint8_t* lsrcs[10];
-        lsrcs[0] = all_shards[plan->k + g];
-        for (uint32_t s = 1u; s < n_g; ++s) {
-            lsrcs[s] = all_shards[group_slot_to_ext(plan, g, s)];
-        }
-        kt.xor_multi_region(loc_buf, lsrcs, n_g, shard_bytes, false);
-        uint8_t diff = 0u;
-        for (std::size_t b = 0u; b < shard_bytes; ++b) {
-            diff = static_cast<uint8_t>(diff | loc_buf[b]);
-        }
-        if (diff != 0u) {
-            return LYNX_INTEGRITY_FAILURE;
+        for (uint32_t t = 0u; t < h; ++t) {
+            const std::size_t poff = static_cast<std::size_t>(t) * i_stride;
+            const uint8_t* lsrcs[10];
+            lsrcs[0] = all_shards[plan->k + g] + poff;
+            for (uint32_t s = 1u; s < n_g; ++s) {
+                lsrcs[s] = all_shards[group_slot_to_ext(plan, g, s)] + poff;
+            }
+            kt.xor_multi_region(loc_buf, lsrcs, n_g, pkt_b, false);
+            uint8_t diff = 0u;
+            for (std::size_t b = 0u; b < pkt_b; ++b) {
+                diff = static_cast<uint8_t>(diff | loc_buf[b]);
+            }
+            if (diff != 0u) {
+                return LYNX_INTEGRITY_FAILURE;
+            }
         }
     }
 
@@ -2996,7 +3003,7 @@ LynxResult verify_transpose_stripe(
                 const std::size_t len = (rem < v_strip) ? rem : v_strip;
                 const uint8_t* a_in[80];
                 for (uint32_t c = 0u; c < n_a; ++c) {
-                    a_in[c] = all_shards[a_ext[c]] + static_cast<std::size_t>(t) * pkt_b + off;
+                    a_in[c] = all_shards[a_ext[c]] + static_cast<std::size_t>(t) * i_stride + off;
                 }
                 if (plan->base_field_bits == 16u) {
                     kt.gf16_matvec(a_m16, h, n_a, a_in, acc_h, len, false);
@@ -3008,7 +3015,7 @@ LynxResult verify_transpose_stripe(
                     if (bcnt > 0u) {
                         const uint8_t* b_in[9];
                         for (uint32_t c = 0u; c < bcnt; ++c) {
-                            b_in[c] = all_shards[b_ext[c]] + static_cast<std::size_t>(j) * pkt_b + off;
+                            b_in[c] = all_shards[b_ext[c]] + static_cast<std::size_t>(j) * i_stride + off;
                         }
                         if (plan->base_field_bits == 16u) {
                             kt.gf16_lincomb(vrhs, b_in, b_c16, bcnt, len, false);
@@ -3037,7 +3044,7 @@ LynxResult verify_transpose_stripe(
             uint32_t a_c32[80];
             uint32_t acnt = 0u;
             if (plan->is_all_symbol == 0u) {
-                a_in[acnt]  = all_shards[plan->k + plan->l + j] + static_cast<std::size_t>(t) * pkt_b;
+                a_in[acnt]  = all_shards[plan->k + plan->l + j] + static_cast<std::size_t>(t) * i_stride;
                 a_c16[acnt] = static_cast<uint16_t>(plan->tr_d_row[j]);
                 a_c32[acnt] = plan->tr_d_row[j];
                 ++acnt;
@@ -3047,7 +3054,7 @@ LynxResult verify_transpose_stripe(
                     const uint32_t ac = plan->tr_A_cols[g][s][j];
                     if (ac != 0u) {
                         const uint32_t ext_nd = group_slot_to_ext(plan, g, s);
-                        a_in[acnt]  = all_shards[ext_nd] + static_cast<std::size_t>(t) * pkt_b;
+                        a_in[acnt]  = all_shards[ext_nd] + static_cast<std::size_t>(t) * i_stride;
                         a_c16[acnt] = static_cast<uint16_t>(ac);
                         a_c32[acnt] = ac;
                         ++acnt;
@@ -3062,7 +3069,7 @@ LynxResult verify_transpose_stripe(
                 const uint32_t bc = plan->tr_raw_b[t][s];
                 if (bc != 0u) {
                     const uint32_t ext_nd = group_slot_to_ext(plan, t, s);
-                    b_in[bcnt]  = all_shards[ext_nd] + static_cast<std::size_t>(j) * pkt_b;
+                    b_in[bcnt]  = all_shards[ext_nd] + static_cast<std::size_t>(j) * i_stride;
                     b_c16[bcnt] = static_cast<uint16_t>(bc);
                     b_c32[bcnt] = bc;
                     ++bcnt;
@@ -4005,25 +4012,55 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
             p_top[ui][sel_j[k]] = minv_b[ui * U + k];
         }
     }
+    /* L5: Generalized Reduced Schur (b^2 -> f^2 where f = |G_E \cap sel_j|)! */
+    uint8_t f_idx[4] = {};
+    uint8_t f_of_mg[4] = {255u, 255u, 255u, 255u};
+    uint32_t f_cnt = 0u;
+    for (uint32_t d = 0u; d < mg_cnt; ++d) {
+        if (sel_k_of_p[multi_grps[d]] != 255u) {
+            f_of_mg[d] = static_cast<uint8_t>(f_cnt);
+            f_idx[f_cnt++] = static_cast<uint8_t>(d);
+        }
+    }
+
     uint16_t pmg16[8 * 4];
     uint32_t pmg32[8 * 4];
-    bool schur_decoupled = true;
-    for (uint32_t ui = 0u; ui < U; ++ui) {
-        for (uint32_t d = 0u; d < mg_cnt; ++d) {
-            const uint32_t v = p_top[ui][multi_grps[d]];
-            pmg16[ui * mg_cnt + d] = static_cast<uint16_t>(v);
-            pmg32[ui * mg_cnt + d] = v;
-            if (v != 0u) {
-                schur_decoupled = false;
+    bool schur_decoupled = (f_cnt == 0u);
+    if (!schur_decoupled) {
+        bool any_nz = false;
+        for (uint32_t ui = 0u; ui < U; ++ui) {
+            for (uint32_t df = 0u; df < f_cnt; ++df) {
+                const uint32_t v = p_top[ui][multi_grps[f_idx[df]]];
+                pmg16[ui * f_cnt + df] = static_cast<uint16_t>(v);
+                pmg32[ui * f_cnt + df] = v;
+                if (v != 0u) {
+                    any_nz = true;
+                }
             }
+        }
+        if (!any_nz) {
+            schur_decoupled = true;
+        }
+    }
+
+    /* Precompute U <= 2 normalized row coefficients on D64/A64 for direct 1xN / 2xN row-matvec pruning! */
+    const bool use_direct_u2_32 = (plan->base_field_bits == 32u && U <= 2u);
+    uint32_t u2_dj_inv[2] = {0u, 0u};
+    if (use_direct_u2_32) {
+        for (uint32_t k = 0u; k < U; ++k) {
+            u2_dj_inv[k] = gf32_inv_s(plan->tr_d_row[sel_j[k]]);
         }
     }
 
     /* Compute exact single-pass strip_b fitting all L2-hot buffers cleanly in caller ws! */
-    const uint32_t sdim = mg_cnt * mg_cnt;
-    const std::size_t p1_slots = (plan->base_field_bits == 16u) ? 24u : (all_hi4 ? 16u : 19u);
-    const std::size_t p2_slots = static_cast<std::size_t>(mg_cnt * yk_t_cnt) +
-                                 static_cast<std::size_t>((schur_decoupled ? 0u : (2u * sdim)) + U + 3u);
+    const uint32_t sdim = schur_decoupled ? 0u : (f_cnt * f_cnt);
+    const std::size_t c_slots = schur_decoupled ? 0u : static_cast<std::size_t>(mg_cnt * f_cnt);
+    const std::size_t y_slots = schur_decoupled ? 0u : static_cast<std::size_t>(sdim + ((f_cnt < mg_cnt) ? f_cnt : 0u));
+    const std::size_t p1_slots = (plan->base_field_bits == 16u)
+                                     ? 24u
+                                     : (use_direct_u2_32 ? 4u : (all_hi4 ? 16u : 19u));
+    const std::size_t p2_slots = static_cast<std::size_t>(mg_cnt * yk_t_cnt) + c_slots + y_slots +
+                                 static_cast<std::size_t>(U + 3u);
     const std::size_t sc_slots = (p1_slots > p2_slots) ? p1_slots : p2_slots;
     const std::size_t tot_slots = static_cast<std::size_t>(mg_cnt * h + 2u * h * U) + sc_slots;
     const std::size_t mat_need  = (!schur_decoupled && plan->base_field_bits == 32u) ? 16384u : 0u;
@@ -4050,7 +4087,9 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
     }
     const std::size_t s_str = round_up_64((pkt_b < strip_b) ? pkt_b : strip_b);
 
-    /* Invert tiny sdim x sdim Schur matrix ONLY when multi_grps couples into sel_j! */
+    /* Invert reduced f^2 x f^2 Schur matrix ONLY when G_E \cap sel_j != empty! */
+    uint32_t  k_schur[4][4];
+    std::memset(k_schur, 0, sizeof(k_schur));
     Gf64Elem  sinv64[16 * 16];
     Gf256Elem sinv256[16 * 16];
     uint16_t  sinv_m16[16 * 16];
@@ -4058,8 +4097,6 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
         ? start_u32_array(ws + tot_slots * s_str, 4096u)
         : nullptr;
     if (!schur_decoupled) {
-        uint32_t k_schur[4][4];
-        std::memset(k_schur, 0, sizeof(k_schur));
         for (uint32_t r = 0u; r < mg_cnt; ++r) {
             const uint32_t gr = multi_grps[r];
             for (uint32_t d = 0u; d < mg_cnt; ++d) {
@@ -4073,8 +4110,15 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
                 k_schur[r][d] = acc;
             }
         }
+        uint32_t k_red[4][4];
+        std::memset(k_red, 0, sizeof(k_red));
+        for (uint32_t rf = 0u; rf < f_cnt; ++rf) {
+            for (uint32_t df = 0u; df < f_cnt; ++df) {
+                k_red[rf][df] = k_schur[f_idx[rf]][f_idx[df]];
+            }
+        }
         if (plan->base_field_bits == 16u) {
-            if (!build_and_inv_schur_64(k_schur, mg_cnt, sinv64)) {
+            if (!build_and_inv_schur_64(k_red, f_cnt, sinv64)) {
                 return false;
             }
             if (sdim <= 4u) {
@@ -4096,7 +4140,7 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
                 }
             }
         } else {
-            if (!build_and_inv_schur_256(k_schur, mg_cnt, sinv256)) {
+            if (!build_and_inv_schur_256(k_red, f_cnt, sinv256)) {
                 return false;
             }
             if (sdim <= 4u) {
@@ -4127,10 +4171,9 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
 
     /* Pass-2/3 scratch aliases inside sc_base */
     uint8_t* const yk_base = sc_base;
-    const std::size_t schur_slots = schur_decoupled ? 0u : static_cast<std::size_t>(sdim);
     uint8_t* const c_buf   = yk_base + static_cast<std::size_t>(mg_cnt * yk_t_cnt) * s_str;
-    uint8_t* const y_unk   = c_buf + schur_slots * s_str;
-    uint8_t* const z_acc   = y_unk + schur_slots * s_str;
+    uint8_t* const y_unk   = c_buf + c_slots * s_str;
+    uint8_t* const z_acc   = y_unk + y_slots * s_str;
     uint8_t* const tmp_a   = z_acc + static_cast<std::size_t>(U) * s_str;
     uint8_t* const tmp_b   = tmp_a + s_str;
     uint8_t* const tmp_c   = tmp_b + s_str;
@@ -4142,9 +4185,11 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
     const uint8_t* c_ptrs[16] = {};
     uint8_t* y_ptrs[16] = {};
     if (!schur_decoupled) {
-        for (uint32_t i = 0u; i < sdim; ++i) {
-            c_ptrs[i] = c_buf + static_cast<std::size_t>(i) * s_str;
-            y_ptrs[i] = y_unk + static_cast<std::size_t>(i) * s_str;
+        for (uint32_t rf = 0u; rf < f_cnt; ++rf) {
+            for (uint32_t cf = 0u; cf < f_cnt; ++cf) {
+                c_ptrs[rf * f_cnt + cf] = c_buf + static_cast<std::size_t>(f_idx[rf] * f_cnt + cf) * s_str;
+                y_ptrs[rf * f_cnt + cf] = y_unk + static_cast<std::size_t>(rf * f_cnt + cf) * s_str;
+            }
         }
     }
 
@@ -4235,7 +4280,66 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
                         }
                     }
                 }
-                if (all_hi4) {
+                if (use_direct_u2_32) {
+                    const uint8_t* u_in[74];
+                    uint32_t u_mat[2 * 74];
+                    std::size_t u_cols = 0u;
+                    for (std::size_t ti = 0u; ti < n_terms; ++ti) {
+                        const uint32_t tg = terms[ti].g;
+                        const uint32_t ts = static_cast<uint32_t>(terms[ti].s) + 1u;
+                        uint32_t c0 = gf32_mul_s(plan->tr_A_cols[tg][ts][sel_j[0]], u2_dj_inv[0]);
+                        uint32_t c1 = (U == 2u) ? gf32_mul_s(plan->tr_A_cols[tg][ts][sel_j[1]], u2_dj_inv[1]) : 0u;
+                        if ((c0 | c1) != 0u) {
+                            u_in[u_cols] = terms[ti].ptr;
+                            u_mat[0u * 74u + u_cols] = c0;
+                            if (U == 2u) {
+                                u_mat[1u * 74u + u_cols] = c1;
+                            }
+                            ++u_cols;
+                        }
+                    }
+                    if (!is_all_sym) {
+                        for (uint32_t k = 0u; k < U; ++k) {
+                            const uint32_t ext_g = plan->k + plan->l + sel_j[k];
+                            u_in[u_cols] = avail_pkt[ext_g][p] + off;
+                            u_mat[0u * 74u + u_cols] = (k == 0u) ? 1u : 0u;
+                            if (U == 2u) {
+                                u_mat[1u * 74u + u_cols] = (k == 1u) ? 1u : 0u;
+                            }
+                            ++u_cols;
+                        }
+                    }
+                    if (U == 2u && u_cols > 0u) {
+                        std::memmove(&u_mat[u_cols], &u_mat[74u], u_cols * sizeof(uint32_t));
+                    }
+                    uint8_t* a_out_u[2] = {
+                        a_rhs + static_cast<std::size_t>(p * U + 0u) * s_str,
+                        (U == 2u) ? (a_rhs + static_cast<std::size_t>(p * U + 1u) * s_str) : nullptr
+                    };
+                    if (u_cols == 0u) {
+                        for (uint32_t k = 0u; k < U; ++k) {
+                            std::memset(a_out_u[k], 0, len);
+                        }
+                    } else {
+                        bulk_gf256_scale_matvec(kt, u_mat, U, u_cols, u_in, a_out_u, len, false);
+                    }
+                    if (kp != 255u) {
+                        uint8_t* tmp3[3] = {sc_base + 0u * s_str, sc_base + 1u * s_str, sc_base + 2u * s_str};
+                        for (uint32_t g = 0u; g < 8u; ++g) {
+                            const uint8_t* slot_ptrs[9] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+                            for (uint32_t s = 1u; s < n_g; ++s) {
+                                const uint32_t ext_nd = group_slot_to_ext(plan, g, s);
+                                if (!is_erased[ext_nd]) {
+                                    slot_ptrs[s - 1u] = avail_pkt[ext_nd][p] + off;
+                                } else if (grp_piv_slot[g] == s) {
+                                    slot_ptrs[s - 1u] = loc_all + static_cast<std::size_t>(grp_to_mg[g] * 8u + p) * s_str;
+                                }
+                            }
+                            uint8_t* const bdst = b_rhs + static_cast<std::size_t>(g * U + kp) * s_str;
+                            fast_gf32_tr_rawb_strip(kt, is_all_sym, true, slot_ptrs, bdst, tmp3, len);
+                        }
+                    }
+                } else if (all_hi4) {
                     /* Direct write into a_rhs[p][k] + extra8 single-read slots 4..7 (0 moore_scale_kb8_split!). */
                     uint8_t* p47[4];
                     uint32_t un_idx = 0u;
@@ -4432,6 +4536,10 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
                 }
                 continue;
             }
+            const uint8_t cf = f_of_mg[c];
+            if (cf == 255u) {
+                continue;
+            }
             for (uint32_t r = 0u; r < mg_cnt; ++r) {
                 const uint32_t gr = multi_grps[r];
                 const uint8_t* cin[8];
@@ -4446,7 +4554,7 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
                         ++ccnt;
                     }
                 }
-                uint8_t* cdst = c_buf + static_cast<std::size_t>(r * mg_cnt + c) * s_str;
+                uint8_t* cdst = c_buf + static_cast<std::size_t>(r * f_cnt + cf) * s_str;
                 if (ccnt == 0u) {
                     std::memset(cdst, 0, len);
                 } else if (plan->base_field_bits == 16u) {
@@ -4461,7 +4569,7 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
             continue;
         }
 
-        /* Step 4: Apply pre-expanded Schur inverse (0 matrix rebuilds for mg_cnt <= 2!). */
+        /* Step 4: Apply pre-expanded f^2 x f^2 Schur inverse (0 matrix rebuilds for f_cnt <= 2!). */
         if (plan->base_field_bits == 16u) {
             if (sdim <= 4u) {
                 const std::size_t md = 4u * sdim;
@@ -4507,17 +4615,48 @@ LYNX_NOINLINE bool repair_transpose_mode3_schur(
             }
         }
 
-        /* Step 5 & 6: Batched P_top * y_row + mul_z_add + L1D-hot pivot recovery! */
+        /* Step 5 & 6: Back-substitute c \notin F (when f_cnt < mg_cnt), batched U x f_cnt P_top * y_row + pivots! */
+        uint8_t* const y_nonf = y_unk + static_cast<std::size_t>(sdim) * s_str;
         for (uint32_t c = 0u; c < mg_cnt; ++c) {
             const uint32_t gc = multi_grps[c];
             const uint8_t* y_row[4];
-            for (uint32_t d = 0u; d < mg_cnt; ++d) {
-                y_row[d] = y_unk + static_cast<std::size_t>(c * mg_cnt + d) * s_str;
+            const uint8_t rf = f_of_mg[c];
+            if (rf != 255u) {
+                for (uint32_t df = 0u; df < f_cnt; ++df) {
+                    y_row[df] = y_unk + static_cast<std::size_t>(rf * f_cnt + df) * s_str;
+                }
+            } else {
+                for (uint32_t df = 0u; df < f_cnt; ++df) {
+                    uint8_t* const ydst = y_nonf + static_cast<std::size_t>(df) * s_str;
+                    std::memcpy(ydst, c_buf + static_cast<std::size_t>(c * f_cnt + df) * s_str, len);
+                    const uint8_t* ky_in[4];
+                    uint16_t ky_c16[4];
+                    uint32_t ky_c32[4];
+                    uint32_t ky_cnt = 0u;
+                    for (uint32_t df2 = 0u; df2 < f_cnt; ++df2) {
+                        const uint32_t kv = k_schur[c][f_idx[df2]];
+                        if (kv != 0u) {
+                            ky_in[ky_cnt]  = y_unk + static_cast<std::size_t>(df * f_cnt + df2) * s_str;
+                            ky_c16[ky_cnt] = static_cast<uint16_t>(kv);
+                            ky_c32[ky_cnt] = kv;
+                            ++ky_cnt;
+                        }
+                    }
+                    if (ky_cnt > 0u) {
+                        if (plan->base_field_bits == 16u) {
+                            kt.gf16_lincomb(za_ptrs[0], ky_in, ky_c16, ky_cnt, len, false);
+                        } else {
+                            bulk_gf256_scale_matvec(kt, ky_c32, 1u, ky_cnt, ky_in, &za_ptrs[0], len, false);
+                        }
+                        bulk_tr_mul_z_add(plan, kt, ydst, za_ptrs[0], 1u, len, tmp_a, tmp_b, tmp_c);
+                    }
+                    y_row[df] = ydst;
+                }
             }
             if (plan->base_field_bits == 16u) {
-                kt.gf16_matvec(pmg16, U, mg_cnt, y_row, za_ptrs, len, false);
+                kt.gf16_matvec(pmg16, U, f_cnt, y_row, za_ptrs, len, false);
             } else {
-                bulk_gf256_scale_matvec(kt, pmg32, U, mg_cnt, y_row, za_ptrs, len, false);
+                bulk_gf256_scale_matvec(kt, pmg32, U, f_cnt, y_row, za_ptrs, len, false);
             }
             uint8_t* out_u[8];
             for (uint32_t ui = 0u; ui < U; ++ui) {
@@ -4987,7 +5126,7 @@ LYNX_NOINLINE void repair_transpose_erased_globals_pkts(
                 mat16[r * 32u + d] = static_cast<uint16_t>(plan->c32[j][d]);
             }
         }
-    } else if (!all_hi4 && n_er <= 2u) {
+    } else if (n_er <= 2u) {
         for (uint32_t r = 0u; r < n_er; ++r) {
             std::memcpy(&mat32_er[r * 64u], plan->c32[er_j[r]], 64u * sizeof(uint32_t));
         }
@@ -5017,7 +5156,7 @@ LYNX_NOINLINE void repair_transpose_erased_globals_pkts(
                     out_er[r] = out_glob[er_j[r]] + pkt_off;
                 }
                 kt.gf16_matvec(mat16, n_er, 32u, in32, out_er, len, false);
-            } else if (!all_hi4 && n_er <= 2u) {
+            } else if (n_er <= 2u) {
                 const uint8_t* in64[64];
                 for (uint32_t d = 0u; d < 64u; ++d) {
                     in64[d] = avail_pkt[d][t] + off;
@@ -6008,16 +6147,36 @@ LynxResult solve_frob16_core(
         }
     }
 
+    uint16_t solve_mat[4][4];
+    std::memset(solve_mat, 0, sizeof(solve_mat));
     if (table != nullptr) {
         const LynxResult lr = frob16_orbit_lookup_inverse(table, padded_mask, row_inv, nullptr, nullptr);
         if (lr != LYNX_SUCCESS) {
             return lr;
         }
+        for (uint32_t u = 0u; u < num_unk; ++u) {
+            const uint32_t col_in_inv = unk_row_in_padded[u];
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                solve_mat[u][k] = row_inv[k][col_in_inv];
+            }
+        }
     } else {
-        uint16_t mat16[16];
-        uint16_t inv16[16];
-        std::memset(mat16, 0, sizeof(mat16));
-        uint32_t row = 0u;
+        /* TB-2 / OPT-LX-R2-9: Schur-identity inverse pruning (4x4 -> 1x1 gf16_inv, 2x2 Cramer, or 3x3). */
+        const uint16_t pad_bits = static_cast<uint16_t>(((padded_mask ^ mask40) >> 36u) & 0xFu);
+        const uint16_t orig_gg  = static_cast<uint16_t>((mask40 >> 36u) & 0xFu);
+        uint32_t act_cols[4];
+        uint32_t n_act = 0u;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (((pad_bits >> j) & 1u) == 0u) {
+                act_cols[n_act++] = j;
+            }
+        }
+        uint16_t sub_m[16];
+        uint16_t sub_inv[16];
+        std::memset(sub_m, 0, sizeof(sub_m));
+        uint32_t act_rows[4];
+        uint32_t r_cnt = 0u;
+        uint32_t full_row = 0u;
         for (uint32_t g = 0u; g < 4u; ++g) {
             const uint16_t gm = static_cast<uint16_t>((padded_mask >> (9u * g)) & 0x1FFu);
             if (gm == 0u) {
@@ -6029,12 +6188,13 @@ LynxResult solve_frob16_core(
                     if (piv == 9u) {
                         piv = s;
                     } else {
-                        for (uint32_t j = 0u; j < 4u; ++j) {
+                        for (uint32_t c = 0u; c < n_act; ++c) {
+                            const uint32_t j = act_cols[c];
                             const uint16_t cs = (s == 0u) ? 0u : plan->c16[j][8u * g + (s - 1u)];
                             const uint16_t cp = (piv == 0u) ? 0u : plan->c16[j][8u * g + (piv - 1u)];
-                            mat16[row * 4u + j] = static_cast<uint16_t>(cs ^ cp);
+                            sub_m[r_cnt * n_act + c] = static_cast<uint16_t>(cs ^ cp);
                         }
-                        ++row;
+                        act_rows[r_cnt++] = full_row++;
                     }
                 }
             }
@@ -6042,30 +6202,48 @@ LynxResult solve_frob16_core(
         const uint16_t gg = static_cast<uint16_t>((padded_mask >> 36u) & 0xFu);
         for (uint32_t j = 0u; j < 4u; ++j) {
             if (((gg >> j) & 1u) != 0u) {
-                mat16[row * 4u + j] = 1u;
-                ++row;
+                if (((orig_gg >> j) & 1u) != 0u) {
+                    for (uint32_t c = 0u; c < n_act; ++c) {
+                        sub_m[r_cnt * n_act + c] = (act_cols[c] == j) ? 1u : 0u;
+                    }
+                    act_rows[r_cnt++] = full_row;
+                }
+                ++full_row;
             }
         }
-        if (!mat_inv_gf16(mat16, inv16, 4u)) {
-            return LYNX_UNCORRECTABLE;
-        }
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            for (uint32_t c = 0u; c < 4u; ++c) {
-                row_inv[r][c] = inv16[r * 4u + c];
+        if (n_act == 1u) {
+            if (sub_m[0] == 0u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            sub_inv[0] = gf16_inv_s(sub_m[0]);
+        } else if (n_act == 2u) {
+            const uint16_t det = static_cast<uint16_t>(
+                gf16_mul_s(sub_m[0], sub_m[3]) ^ gf16_mul_s(sub_m[1], sub_m[2]));
+            if (det == 0u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            const uint16_t idet = gf16_inv_s(det);
+            sub_inv[0] = gf16_mul_s(sub_m[3], idet);
+            sub_inv[1] = gf16_mul_s(sub_m[1], idet);
+            sub_inv[2] = gf16_mul_s(sub_m[2], idet);
+            sub_inv[3] = gf16_mul_s(sub_m[0], idet);
+        } else {
+            if (!mat_inv_gf16(sub_m, sub_inv, n_act)) {
+                return LYNX_UNCORRECTABLE;
             }
         }
-    }
-
-    /*
-     * 4. Associative Pre-Fold: M_fused[num_unk x active_cols] = solve_mat * rhs_mat!
-     *    For same-group pair repair (num_unk == 1), 3 of 4 entries in the selected column of row_inv are
-     *    identically 0, collapsing 4x36 + 1x4 matvecs into ONE <= 1x32 matvec with ZERO glob_rhs DRAM writes (~6x faster!).
-     */
-    uint16_t solve_mat[4][4];
-    for (uint32_t u = 0u; u < num_unk; ++u) {
-        const uint32_t col_in_inv = unk_row_in_padded[u];
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            solve_mat[u][k] = row_inv[k][col_in_inv];
+        for (uint32_t u = 0u; u < num_unk; ++u) {
+            const uint32_t target_full = unk_row_in_padded[u];
+            uint32_t r_sub = 0u;
+            for (uint32_t r = 0u; r < r_cnt; ++r) {
+                if (act_rows[r] == target_full) {
+                    r_sub = r;
+                    break;
+                }
+            }
+            for (uint32_t c = 0u; c < n_act; ++c) {
+                solve_mat[u][act_cols[c]] = sub_inv[c * n_act + r_sub];
+            }
         }
     }
 
@@ -6261,6 +6439,32 @@ void build_frob16_chart(Frob16SeedKind seed_kind, uint16_t out_chart[4][9][4]) n
     build_es01_chart(out_chart);
 }
 
+
+void encode_transpose_stripe_pkts_strided(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_pkt_ptrs,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    std::size_t           out_pkt_stride,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
+    encode_transpose_stripe_pkts(
+        plan, kt, data_pkt_ptrs, local_parities, global_parities,
+        shard_bytes, ws, ws_bytes, out_pkt_stride);
+}
+
+LynxResult verify_transpose_stripe_strided(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* all_shards,
+    std::size_t           shard_bytes,
+    std::size_t           in_pkt_stride,
+    uint8_t*              ws) noexcept {
+    return verify_transpose_stripe(plan, kt, all_shards, shard_bytes, ws, in_pkt_stride);
+}
+
 LynxResult init_challenger_plan(
     LrcArenaVariant variant,
     Frob16SeedKind  frob16_seed,
@@ -6383,19 +6587,25 @@ LynxResult encode_challenger(
         case LRC_VAR_ARENA_FROB16_ONDEMAND:
         case LRC_VAR_ARENA_FROB16_ORBIT_SORTED: {
             if (plan->frob16_has_conj_pairs != 0u &&
+                kt.frob16_conj136_prep != nullptr &&
                 kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) {
-                /* L8: Validated Frobenius conjugate-pair encoder (192 -> 144 GFNI byte products/64B):
-                 * (a + b*z)*x ^ ((a^b) + b*z)*y = (a + b*z)*(x ^ y) ^ b*y in 1 KiB L1D strips (16 KiB stack). */
-                uint16_t mat16[4 * 16];
-                uint8_t  mat8[4 * 16];
+                /* L8 (Round 2): Exact 136-byte-product fused conjugate-pair + local-parity projection!
+                 * Pre-scales t1 = 0x20 * s1 ONCE per pair (8 byte products across 16 pairs), accumulates
+                 * local_parities[0..3] from the same L1d loads, and evaluates all 4 global parities via
+                 * ONE 4x32 GF(2^8) matvec (128 byte products -> 136 total vs 192 baseline = -29.17%!). */
+                uint8_t mat8_uv[4 * 32];
                 for (uint32_t j = 0u; j < 4u; ++j) {
-                    std::memcpy(&mat16[j * 16u], plan->frob16_c16_pair[j], 16u * sizeof(uint16_t));
-                    std::memcpy(&mat8[j * 16u],  plan->frob16_c8_b[j],     16u);
+                    for (uint32_t p = 0u; p < 16u; ++p) {
+                        mat8_uv[j * 32u + p]       = static_cast<uint8_t>(plan->frob16_c16_pair[j][p] & 0xFFu);
+                        mat8_uv[j * 32u + 16u + p] = plan->frob16_c8_b[j][p];
+                    }
                 }
-                alignas(64) uint8_t xy_buf[16][1024];
-                const uint8_t* xy_ptrs[16];
-                for (uint32_t p = 0u; p < 16u; ++p) {
-                    xy_ptrs[p] = xy_buf[p];
+                alignas(64) uint8_t uv_storage[32][1024];
+                uint8_t* uv_rw[32];
+                const uint8_t* uv_ro[32];
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    uv_rw[i] = uv_storage[i];
+                    uv_ro[i] = uv_storage[i];
                 }
                 const std::size_t strip_b = 1024u;
                 for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
@@ -6405,22 +6615,13 @@ LynxResult encode_challenger(
                     for (uint32_t d = 0u; d < 32u; ++d) {
                         in32[d] = data_shards[d] + off;
                     }
-                    for (uint32_t g = 0u; g < 4u; ++g) {
-                        kt.xor_multi_region(local_parities[g] + off, in32 + 8u * g, 8u, len, false);
-                    }
-                    const uint8_t* y_ptrs[16];
-                    for (uint32_t p = 0u; p < 16u; ++p) {
-                        const uint8_t* xp = in32[plan->frob16_pair_x[p]];
-                        const uint8_t* yp = in32[plan->frob16_pair_y[p]];
-                        kt.xor_diff(xp, yp, xy_buf[p], len);
-                        y_ptrs[p] = yp;
-                    }
+                    kt.frob16_conj136_prep(in32, plan->frob16_pair_x, plan->frob16_pair_y,
+                                           local_parities, off, uv_rw, len);
                     uint8_t* out4[4] = {
                         global_parities[0] + off, global_parities[1] + off,
                         global_parities[2] + off, global_parities[3] + off
                     };
-                    kt.gf16_matvec(mat16, 4u, 16u, xy_ptrs, out4, len, false);
-                    kt.gf8_matvec(mat8,   4u, 16u, y_ptrs,  out4, len, true);
+                    kt.gf8_matvec(mat8_uv, 4u, 32u, uv_ro, out4, len, false);
                 }
                 return LYNX_SUCCESS;
             }

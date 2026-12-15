@@ -158,6 +158,39 @@ LynxResult compute_leaf_digests_batch(
  * preimage in lockstep across 16/8/4 SIMD lanes (never cross-shard hashing a
  * single stripe!). `batch_data_shards[b * k + d]` gives data shard `d` of stripe `b`.
  */
+
+struct Sha256StripeMbStream {
+    alignas(64) uint32_t st[4u][8u * 16u];
+    alignas(64) uint8_t  lane_buf[16u][64u];
+    Sha256Ctx            scalar_ctx[16u];
+    void                 (*compress_fn)(uint32_t*, const uint8_t* const*, std::size_t) noexcept;
+    std::size_t          lanes;
+    std::size_t          lane_shift;
+    std::size_t          count;
+    std::size_t          buf_len;
+    uint64_t             total_bytes;
+    bool                 use_scalar;
+};
+
+LynxResult sha256_stripe_mb_init(
+    Sha256StripeMbStream* mb,
+    const lynx_hash_t&    wire_hash,
+    uint64_t              stripe_id,
+    uint64_t              generation,
+    std::size_t           count,
+    std::size_t           k,
+    std::size_t           shard_bytes,
+    LynxCpuIsa            isa) noexcept;
+
+void sha256_stripe_mb_update(
+    Sha256StripeMbStream* mb,
+    const uint8_t* const  lane_ptrs[16u],
+    std::size_t           len) noexcept;
+
+void sha256_stripe_mb_final(
+    Sha256StripeMbStream* mb,
+    lynx_hash_t*          out_digests) noexcept;
+
 LynxResult compute_stripe_digests_batch(
     const lynx_hash_t& wire_hash,
     const uint64_t*    stripe_ids,

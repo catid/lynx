@@ -1741,4 +1741,197 @@ LYNX_NOINLINE void e16_mul_z_inv_aos_scalar(
     }
 }
 
+
+LYNX_NOINLINE void moore64_ag_sub_scalar(
+    bool                 use_15_scale,
+    const uint8_t* const in_ev[8],
+    const uint8_t* const in_od[8],
+    uint8_t* const       out8[8],
+    std::size_t          bytes) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t i = 0u; i < bytes; ++i) {
+        const uint8_t e0 = (in_ev[0] != nullptr) ? in_ev[0][i] : 0u;
+        const uint8_t e1 = (in_ev[1] != nullptr) ? in_ev[1][i] : 0u;
+        const uint8_t e2 = (in_ev[2] != nullptr) ? in_ev[2][i] : 0u;
+        const uint8_t e3 = (in_ev[3] != nullptr) ? in_ev[3][i] : 0u;
+        const uint8_t e4 = (in_ev[4] != nullptr) ? in_ev[4][i] : 0u;
+        const uint8_t e5 = (in_ev[5] != nullptr) ? in_ev[5][i] : 0u;
+        const uint8_t e6 = (in_ev[6] != nullptr) ? in_ev[6][i] : 0u;
+        const uint8_t e7 = (in_ev[7] != nullptr) ? in_ev[7][i] : 0u;
+
+        const uint8_t o0 = (in_od[0] != nullptr) ? in_od[0][i] : 0u;
+        const uint8_t o1 = (in_od[1] != nullptr) ? in_od[1][i] : 0u;
+        const uint8_t o2 = (in_od[2] != nullptr) ? in_od[2][i] : 0u;
+        const uint8_t o3 = (in_od[3] != nullptr) ? in_od[3][i] : 0u;
+        const uint8_t o4 = (in_od[4] != nullptr) ? in_od[4][i] : 0u;
+        const uint8_t o5 = (in_od[5] != nullptr) ? in_od[5][i] : 0u;
+        const uint8_t o6 = (in_od[6] != nullptr) ? in_od[6][i] : 0u;
+        const uint8_t o7 = (in_od[7] != nullptr) ? in_od[7][i] : 0u;
+
+        if (use_15_scale) {
+            const uint8_t p34 = static_cast<uint8_t>(e3 ^ e4);
+            const uint8_t p67 = static_cast<uint8_t>(e6 ^ e7);
+            const uint8_t p12 = static_cast<uint8_t>(e1 ^ e2);
+            const uint8_t p03 = static_cast<uint8_t>(e0 ^ e3);
+            const uint8_t p56 = static_cast<uint8_t>(e5 ^ e6);
+            const uint8_t p14 = static_cast<uint8_t>(e1 ^ e4);
+            const uint8_t ms2 = static_cast<uint8_t>(p03 ^ e5);
+            const uint8_t t_mid = static_cast<uint8_t>(
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(p14 ^ e5 ^ e7)) ^
+                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(e2 ^ p56)));
+            out8[0][i] = static_cast<uint8_t>(p03 ^ p12 ^ e4 ^ p56 ^ e7);
+            out8[2][i] = static_cast<uint8_t>(e3 ^ p67 ^ t_mid ^ scalar_gf8_mul_byte(0x5Cu, static_cast<uint8_t>(ms2 ^ e1 ^ p67)));
+            out8[4][i] = static_cast<uint8_t>(p14 ^ e3 ^ p56 ^ t_mid ^ scalar_gf8_mul_byte(0xE0u, static_cast<uint8_t>(p03 ^ p12 ^ e7)));
+            out8[6][i] = static_cast<uint8_t>(
+                p34 ^
+                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(p12 ^ p67)) ^
+                scalar_gf8_mul_byte(0x50u, ms2) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e1 ^ e3 ^ e6)));
+
+            const uint8_t q0235  = static_cast<uint8_t>(o0 ^ o2 ^ o3 ^ o5);
+            const uint8_t q_s0   = static_cast<uint8_t>(q0235 ^ o6);
+            const uint8_t q17    = static_cast<uint8_t>(o1 ^ o7);
+            const uint8_t q26    = static_cast<uint8_t>(o2 ^ o6);
+            const uint8_t q47    = static_cast<uint8_t>(o4 ^ o7);
+            const uint8_t q_s67  = static_cast<uint8_t>(q17 ^ o2 ^ o5);
+            const uint8_t t_0011 = scalar_gf8_mul_byte(0x0Cu, q_s0);
+            const uint8_t t_0111 = scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o3 ^ q47 ^ o1 ^ o6));
+            const uint8_t t_1001 = scalar_gf8_mul_byte(0x50u, q0235);
+            const uint8_t t_1010 = scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ q26 ^ q47));
+            const uint8_t t_1011 = static_cast<uint8_t>(
+                scalar_gf8_mul_byte(0x5Cu, static_cast<uint8_t>(q17 ^ q26)) ^
+                scalar_gf8_mul_byte(0xB0u, q17));
+            out8[1][i] = static_cast<uint8_t>(o0 ^ q47 ^ t_0011 ^ t_0111 ^ t_1001 ^ t_1011 ^ scalar_gf8_mul_byte(0x0Cu, q_s67));
+            out8[3][i] = static_cast<uint8_t>(o2 ^ q47 ^ t_0011 ^ t_0111 ^ t_1010 ^ t_1011);
+            out8[5][i] = static_cast<uint8_t>(q_s0 ^ t_0111);
+            out8[7][i] = static_cast<uint8_t>(o1 ^ o3 ^ q47 ^ t_1001 ^ t_1010 ^ t_1011 ^ scalar_gf8_mul_byte(0xE0u, q_s67));
+        } else {
+            const uint8_t ma = static_cast<uint8_t>(e0 ^ e1 ^ e3 ^ e5 ^ e6 ^ e7);
+            const uint8_t mb = static_cast<uint8_t>(e0 ^ e1 ^ e2 ^ e3 ^ e7);
+            out8[0][i] = static_cast<uint8_t>(e0 ^ e1 ^ e2 ^ e3 ^ e4 ^ e5 ^ e6 ^ e7);
+            out8[2][i] = static_cast<uint8_t>(
+                e3 ^ e6 ^ e7 ^
+                scalar_gf8_mul_byte(0x0Cu, ma) ^
+                scalar_gf8_mul_byte(0x50u, mb) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e1 ^ e4 ^ e5 ^ e7)));
+            out8[4][i] = static_cast<uint8_t>(
+                e1 ^ e3 ^ e4 ^ e5 ^ e6 ^
+                scalar_gf8_mul_byte(0x50u, ma) ^
+                scalar_gf8_mul_byte(0x0Cu, mb) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e0 ^ e2 ^ e3 ^ e4 ^ e5)));
+            out8[6][i] = static_cast<uint8_t>(
+                e3 ^ e4 ^
+                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(e1 ^ e2 ^ e6 ^ e7)) ^
+                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(e0 ^ e3 ^ e5)) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(e1 ^ e3 ^ e6)));
+
+            out8[1][i] = static_cast<uint8_t>(
+                o0 ^ o4 ^ o7 ^
+                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(o0 ^ o1 ^ o2 ^ o3 ^ o7)) ^
+                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(o0 ^ o1 ^ o3 ^ o5 ^ o6 ^ o7)) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o3 ^ o4 ^ o6)));
+            out8[3][i] = static_cast<uint8_t>(
+                o2 ^ o4 ^ o7 ^
+                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(o0 ^ o3 ^ o5)) ^
+                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(o1 ^ o2 ^ o6 ^ o7)) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o2 ^ o3 ^ o7)));
+            out8[5][i] = static_cast<uint8_t>(
+                o0 ^ o2 ^ o3 ^ o5 ^ o6 ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o1 ^ o3 ^ o4 ^ o6 ^ o7)));
+            out8[7][i] = static_cast<uint8_t>(
+                o1 ^ o3 ^ o4 ^ o7 ^
+                scalar_gf8_mul_byte(0x0Cu, static_cast<uint8_t>(o1 ^ o5 ^ o6 ^ o7)) ^
+                scalar_gf8_mul_byte(0x50u, static_cast<uint8_t>(o0 ^ o2 ^ o3 ^ o6)) ^
+                scalar_gf8_mul_byte(0xBCu, static_cast<uint8_t>(o0 ^ o4 ^ o5 ^ o6 ^ o7)));
+        }
+    }
+}
+
+LYNX_NOINLINE void frob16_conj136_prep_scalar(
+    const uint8_t* const in32[32],
+    const uint8_t        pair_x[16],
+    const uint8_t        pair_y[16],
+    uint8_t* const       local_parities[4],
+    std::size_t          loc_off,
+    uint8_t* const       uv_buf[32],
+    std::size_t          bytes) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (uint32_t g = 0u; g < 4u; ++g) {
+        uint8_t* const lp = local_parities[g] + loc_off;
+        for (std::size_t off = 0u; off + 2u <= bytes; off += 2u) {
+            uint8_t l0 = 0u, l1 = 0u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t p = 4u * g + k;
+                const uint8_t* const xp = in32[pair_x[p]] + off;
+                const uint8_t* const yp = in32[pair_y[p]] + off;
+                const uint8_t x0 = xp[0], x1 = xp[1];
+                const uint8_t y0 = yp[0], y1 = yp[1];
+                const uint8_t s0 = static_cast<uint8_t>(x0 ^ y0);
+                const uint8_t s1 = static_cast<uint8_t>(x1 ^ y1);
+                uv_buf[p][off]        = s0;
+                uv_buf[p][off + 1u]   = s1;
+                uv_buf[16u + p][off]      = static_cast<uint8_t>(y0 ^ kGf8Tables.x20[s1]);
+                uv_buf[16u + p][off + 1u] = static_cast<uint8_t>(s0 ^ x1);
+                l0 = static_cast<uint8_t>(l0 ^ s0);
+                l1 = static_cast<uint8_t>(l1 ^ s1);
+            }
+            lp[off]      = l0;
+            lp[off + 1u] = l1;
+        }
+    }
+}
+
+
+LYNX_NOINLINE void gf8_lrc_fused_encode_scalar(
+    const uint8_t*        matrix,
+    std::size_t           rows,
+    std::size_t           num_groups,
+    const uint32_t*       group_sizes,
+    const uint8_t* const* data_in,
+    uint8_t* const*       local_out,
+    uint8_t* const*       global_out,
+    std::size_t           bytes,
+    bool                  accumulate_globals) noexcept {
+    std::size_t total_k = 0u;
+    for (std::size_t g = 0u; g < num_groups; ++g) {
+        total_k += group_sizes[g];
+    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t i = 0u; i < bytes; ++i) {
+        uint8_t g_acc[4] = {
+            static_cast<uint8_t>((accumulate_globals && rows > 0u) ? global_out[0][i] : 0u),
+            static_cast<uint8_t>((accumulate_globals && rows > 1u) ? global_out[1][i] : 0u),
+            static_cast<uint8_t>((accumulate_globals && rows > 2u) ? global_out[2][i] : 0u),
+            static_cast<uint8_t>((accumulate_globals && rows > 3u) ? global_out[3][i] : 0u)
+        };
+        std::size_t col = 0u;
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            uint8_t l_acc = 0u;
+            const std::size_t sz = group_sizes[g];
+            for (std::size_t s = 0u; s < sz; ++s, ++col) {
+                const uint8_t x = data_in[col][i];
+                l_acc = static_cast<uint8_t>(l_acc ^ x);
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    const uint8_t c = matrix[r * total_k + col];
+                    if (c == 1u) {
+                        g_acc[r] = static_cast<uint8_t>(g_acc[r] ^ x);
+                    } else if (c != 0u) {
+                        g_acc[r] = static_cast<uint8_t>(g_acc[r] ^ scalar_gf8_mul_byte(c, x));
+                    }
+                }
+            }
+            local_out[g][i] = l_acc;
+        }
+        for (std::size_t r = 0u; r < rows; ++r) {
+            global_out[r][i] = g_acc[r];
+        }
+    }
+}
+
 } // namespace lynx_internal
