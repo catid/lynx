@@ -1937,4 +1937,175 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_scalar(
     }
 }
 
+
+namespace {
+
+LYNX_NOINLINE void scalar_wire_step16(
+    uint32_t       dim,
+    const uint8_t* B,
+    const uint8_t* x,
+    const uint8_t* rhs,
+    uint8_t*       out,
+    const uint8_t* extra) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (uint32_t i = 0u; i < dim; ++i) {
+        for (uint32_t j = 0u; j < dim; ++j) {
+            const std::size_t off = static_cast<std::size_t>(i * dim + j) * 16u;
+            uint8_t y[16];
+            if (rhs != nullptr) {
+                for (std::size_t s = 0u; s < 16u; ++s) y[s] = rhs[off + s];
+            } else {
+                for (std::size_t s = 0u; s < 16u; ++s) y[s] = 0u;
+            }
+            if (extra != nullptr) {
+                for (std::size_t s = 0u; s < 16u; ++s) y[s] = static_cast<uint8_t>(y[s] ^ extra[off + s]);
+            }
+            for (uint32_t k = 0u; k < dim; ++k) {
+                const uint8_t bik = B[i * dim + k];
+                if (bik == 0u) continue;
+                const uint8_t* xk = x + static_cast<std::size_t>(j * dim + k) * 16u;
+                for (std::size_t s = 0u; s < 16u; ++s) {
+                    y[s] = static_cast<uint8_t>(y[s] ^ scalar_gf8_mul_byte(bik, xk[s]));
+                }
+            }
+            std::memcpy(out + off, y, 16u);
+        }
+    }
+}
+
+LYNX_NOINLINE void scalar_wire_dense16(
+    uint32_t       dim2,
+    const uint8_t* mat,
+    const uint8_t* src,
+    uint8_t*       out) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (uint32_t r = 0u; r < dim2; ++r) {
+        uint8_t y[16] = {};
+        const uint8_t* m_row = mat + static_cast<std::size_t>(r) * dim2;
+        for (uint32_t c = 0u; c < dim2; ++c) {
+            const uint8_t mc = m_row[c];
+            if (mc == 0u) continue;
+            const uint8_t* xc = src + static_cast<std::size_t>(c) * 16u;
+            for (std::size_t s = 0u; s < 16u; ++s) {
+                y[s] = static_cast<uint8_t>(y[s] ^ scalar_gf8_mul_byte(mc, xc[s]));
+            }
+        }
+        std::memcpy(out + static_cast<std::size_t>(r) * 16u, y, 16u);
+    }
+}
+
+} // namespace
+
+LYNX_NOINLINE void e16_xor_mul_gamma_pow_aos_scalar(
+    uint32_t       exp_pow,
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const uint8_t* x = src + off;
+        uint8_t* d = dst + off;
+        if (exp_pow == 16u) {
+            uint8_t v31[16] = {};
+            v31[0] = static_cast<uint8_t>(x[13] ^ x[15]);
+            v31[1] = x[14];
+            v31[2] = x[15];
+            for (std::size_t i = 0u; i < 16u; ++i) {
+                uint8_t acc = scalar_gf8_mul_byte(0x07u, x[i]);
+                acc = static_cast<uint8_t>(acc ^ scalar_gf8_mul_byte(0x06u, v31[i]));
+                if (i >= 3u) acc = static_cast<uint8_t>(acc ^ x[i - 3u] ^ v31[i - 3u]);
+                if (i >= 1u) acc = static_cast<uint8_t>(acc ^ x[i - 1u] ^ v31[i - 1u]);
+                d[i] = static_cast<uint8_t>(d[i] ^ acc);
+            }
+        } else {
+            const std::size_t s = static_cast<std::size_t>(exp_pow);
+            uint8_t v[16] = {};
+            for (std::size_t i = 0u; i < s; ++i) v[i] = x[16u - s + i];
+            for (std::size_t i = 0u; i < 16u; ++i) {
+                uint8_t zs = scalar_gf8_mul_byte(0x06u, v[i]);
+                if (i >= s)  zs = static_cast<uint8_t>(zs ^ x[i - s]);
+                if (i >= 3u) zs = static_cast<uint8_t>(zs ^ v[i - 3u]);
+                if (i >= 1u) zs = static_cast<uint8_t>(zs ^ v[i - 1u]);
+                d[i] = static_cast<uint8_t>(d[i] ^ x[i] ^ zs);
+            }
+        }
+    }
+}
+
+LYNX_NOINLINE void t16_wire_reciprocal_scalar(
+    uint32_t       dim,
+    const uint8_t* B,
+    const uint8_t* inv,
+    uint8_t*       D_aos,
+    uint8_t*       work,
+    std::size_t    m_stride,
+    std::size_t    n_st,
+    std::size_t    tile_bytes) noexcept {
+    if (dim == 0u || n_st == 0u) return;
+    const uint32_t dim2 = dim * dim;
+    const std::size_t active_bytes = static_cast<std::size_t>(dim2) * 16u;
+    const std::size_t pitch = active_bytes + 64u;
+    uint8_t* p = work + 16u * pitch;
+    uint8_t* last = p + 2u * pitch;
+
+    for (std::size_t st_off = 0u; st_off < n_st; st_off += 16u) {
+        const std::size_t rem = (n_st - st_off < 16u) ? (n_st - st_off) : 16u;
+        const std::size_t byte_off = st_off * 16u;
+        for (uint32_t i = 0u; i < dim; ++i) {
+            for (uint32_t j = 0u; j < dim; ++j) {
+                const uint8_t* cell = D_aos + (static_cast<std::size_t>(i) * m_stride + j) * tile_bytes + byte_off;
+                const std::size_t w_off = static_cast<std::size_t>(i * dim + j) * 16u;
+                for (std::size_t s = 0u; s < 16u; ++s) {
+                    uint8_t c[16] = {};
+                    if (s < rem) std::memcpy(c, cell + s * 16u, 16u);
+                    for (uint32_t bit = 1u; bit < 16u; bit <<= 1u) {
+                        for (uint32_t h = 0u; h < 16u; ++h) {
+                            if ((h & bit) == 0u) c[h] = static_cast<uint8_t>(c[h] ^ c[h + bit]);
+                        }
+                    }
+                    for (uint32_t h = 0u; h < 16u; ++h) {
+                        work[h * pitch + w_off + s] = c[h];
+                    }
+                }
+            }
+        }
+        for (uint32_t h = 1u; h <= 15u; ++h) {
+            const uint8_t* x_in = (h == 1u) ? work : (p + ((h - 1u) & 1u) * pitch);
+            scalar_wire_step16(dim, B, x_in, work + h * pitch, p + (h & 1u) * pitch, nullptr);
+        }
+        scalar_wire_dense16(dim2, inv, p + pitch, last);
+        scalar_wire_step16(dim, B, last, nullptr, p + pitch, nullptr);
+        for (std::size_t k = 0u; k < active_bytes; ++k) {
+            work[k] = static_cast<uint8_t>(work[k] ^ scalar_gf8_mul_byte(0x07u, p[pitch + k]));
+        }
+        for (uint32_t h = 1u; h < 15u; ++h) {
+            const uint8_t* ext = (h == 2u || h == 3u) ? (p + pitch) : nullptr;
+            scalar_wire_step16(dim, B, work + (h - 1u) * pitch, work + h * pitch, work + h * pitch, ext);
+        }
+        std::memcpy(work + 15u * pitch, last, active_bytes);
+        for (uint32_t i = 0u; i < dim; ++i) {
+            for (uint32_t j = 0u; j < dim; ++j) {
+                uint8_t* cell = D_aos + (static_cast<std::size_t>(i) * m_stride + j) * tile_bytes + byte_off;
+                const std::size_t w_off = static_cast<std::size_t>(i * dim + j) * 16u;
+                for (std::size_t s = 0u; s < rem; ++s) {
+                    uint8_t c[16];
+                    for (uint32_t h = 0u; h < 16u; ++h) c[h] = work[h * pitch + w_off + s];
+                    for (uint32_t bit = 1u; bit < 16u; bit <<= 1u) {
+                        for (uint32_t h = 0u; h < 16u; ++h) {
+                            if ((h & bit) == 0u) c[h] = static_cast<uint8_t>(c[h] ^ c[h + bit]);
+                        }
+                    }
+                    std::memcpy(cell + s * 16u, c, 16u);
+                }
+            }
+        }
+    }
+}
+
 } // namespace lynx_internal

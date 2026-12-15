@@ -12,7 +12,7 @@
 Because $`15`$ is odd ($`\gcd(15, 2) = 1`$), the group algebra $`\mathbb{F}_{2^8}[G]`$ over the finite Abelian group
 
 ```math
-G = (\mathbb{Z} / 15\mathbb{Z})^{g - 1}, \qquad \alpha = 15^{g - 1}, \qquad \omega_{15} = \mathtt{0x03}^{17} = \mathtt{0xE1} \in \mathbb{F}_{2^8}^{\times}
+G = (\mathbb{Z} / 15\mathbb{Z})^{g - 1}, \qquad \alpha = 15^{g - 1}, \qquad \omega_{15} = \mathtt{0x02}^{17} = \mathtt{0x98} \in \mathbb{F}_{2^8}^{\times}
 ```
 
 splits semisimply under a $`(g - 1)`$-dimensional DFT (`src/profiles/cyclic/cyclic_dft.cpp`):
@@ -23,7 +23,7 @@ splits semisimply under a $`(g - 1)`$-dimensional DFT (`src/profiles/cyclic/cycl
 Nodes partition into $`g`$ balanced contiguous groups with constraints $`15 \le r \le \lfloor n / g \rfloor`$ and $`\lceil n / g \rceil \le 30`$. For node $`i`$ in group $`a \in \{0, \dots, g - 1\}`$ at local index $`u`$, set
 
 ```math
-\beta_i = \mathtt{0x03}^{2 a + \lfloor u / 15 \rfloor}\, \omega_{15}^{u \bmod 15}.
+\beta_i = \mathtt{0x02}^{2 a + \lfloor u / 15 \rfloor}\, \omega_{15}^{u \bmod 15}.
 ```
 
 Let $`e_a \in G`$ be the $`a`$-th standard basis shift for $`a < g - 1`$ and $`e_{g - 1} = 0`$. The spatial parity-check equations over $`w \in G`$ are:
@@ -38,7 +38,7 @@ Taking the $`(g - 1)`$-dimensional DFT at frequency $`\xi \in G`$ converts shift
 x_i(\xi) = \beta_i\, \omega_{15}^{-\xi_{a_i}} \qquad (\xi_{g - 1} := 0).
 ```
 
-Because the cosets $`\mathtt{0x03}^{2 a + \lfloor u / 15 \rfloor} \langle \omega_{15} \rangle`$ are pairwise disjoint across groups and sub-blocks, all $`n`$ evaluation points $`x_i(\xi)`$ are distinct at every frequency $`\xi`$, giving exact Vandermonde MDS recovery of any $`r`$ node failures.
+Because the cosets $`\mathtt{0x02}^{2 a + \lfloor u / 15 \rfloor} \langle \omega_{15} \rangle`$ are pairwise disjoint across groups and sub-blocks, all $`n`$ evaluation points $`x_i(\xi)`$ are distinct at every frequency $`\xi`$, giving exact Vandermonde MDS recovery of any $`r`$ node failures.
 
 ### Grouped Repair Volume & `Gray-Bucket` Coalescing
 
@@ -73,11 +73,11 @@ The exact cyclotomic polynomials over $`\mathbb{F}_2`$ are:
 
 | Profile | $`p`$ | $`\alpha = \varphi(p)`$ | Transform Field | Primitive $`p`$-th Root | Frobenius Orbits | CRT Subroots |
 | :--- | ---: | ---: | :--- | :--- | ---: | :--- |
-| **`211`** | `255` | `128` | $`\mathbb{F}_{2^8}`$ | `0x03` | `16` | Order-17: $`\mathtt{0x03}^{120} = \mathtt{0x2F}`$ |
-| **`212`** | `257` | `256` | $`\mathbb{F}_{2^{16}}`$ | $`\omega_{257} = \gamma_{16}^{255} = \mathtt{0xF414}`$ | `16` | Rader generator $`3 \bmod 257`$ |
-| **`213`** | `4369` | `4096` | $`\mathbb{F}_{2^{16}}`$ | $`\omega_{4369} = \gamma_{16}^{15} = \mathtt{0x203A}`$ | `256` | Order-17: $`\omega_{4369}^{2313} = \mathtt{0x00E8}`$; order-257: $`\omega_{4369}^{2057} = \mathtt{0x1BCB}`$ |
+| **`211`** | `255` | `128` | $`\mathbb{F}_{2^8}`$ | `0x02` | `16` | Order-17: $`\mathtt{0x02}^{120} = \mathtt{0x3B}`$ |
+| **`212`** | `257` | `256` | $`\mathbb{F}_{2^{16}}`$ | $`\omega_{257} = \gamma_{16}^{255} = \mathtt{0xA40F}`$ | `16` | Rader generator $`3 \bmod 257`$ (`5,695` muls) |
+| **`213`** | `4369` | `4096` | $`\mathbb{F}_{2^{16}}`$ | $`\omega_{4369} = \gamma_{16}^{15} = \mathtt{0x63F3}`$ | `256` | Order-17: $`\omega_{4369}^{2313} = \mathtt{0x0060}`$; order-257: $`\omega_{4369}^{2057} = \mathtt{0x6DE0}`$ |
 
-Here $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20})`$ with primitive generator $`\gamma_{16} = \mathtt{0x0108}`$, and Rader's prime-length FFT uses integer generator $`3`$ modulo both $`17`$ and $`257`$.
+Here $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20})`$ over `0x11D` with primitive generator $`\gamma_{16} = \mathtt{0x0104}`$, and Rader's prime-length FFT uses integer generator $`3`$ modulo both $`17`$ and $`257`$.
 
 ---
 
@@ -87,7 +87,7 @@ Here $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20})`$ wit
 
 ### Degree-16 Extension Field & Coupled Matrix Equation
 
-Extend the AES base field $`F = \mathbb{F}_{2^8}`$ to the degree-16 field $`E_{16}`$ (16 bytes per symbol) with twist scalar $`\gamma`$:
+Extend the `0x11D` base field $`F = \mathbb{F}_{2^8}`$ to the degree-16 field $`E_{16}`$ (16 bytes per symbol) with twist scalar $`\gamma`$:
 
 ```math
 E_{16} = F[z] / (z^{16} + z^3 + z + \mathtt{0x06}), \qquad \gamma = 1 + z.
@@ -130,6 +130,24 @@ To heal a single failed node $`f`$ in group $`g = \mathrm{grp}(f)`$, the decoder
 | **Diagonal single-plane** (internal) | $`63 + 1 = 64`$ | **`4.00 S`** | — | Reads plane $`t`$ from 63 data + parity $`64 + t`$ |
 
 *(Implementation note: the internal diagonal single-plane routine exists in `transpose_flat_t16.cpp`, while the public repair planner currently rejects sub-shard target requests.)*
+
+### Multi-Erasure Coupled-Recurrence Nonsingularity & Collision-Quotient Boundary
+
+For general $`e`$-erasure decoding ($`1 \le e \le 16`$) affecting $`m`$ groups ($`d`$ surviving-parity data groups and $`m_2`$ erased-parity groups, $`m = d + m_2`$), augmenting the selected check set $`R_E`$ with surviving idle parity rows $`p \notin G_E`$ partitions the affected groups into $`[J, P, H]`$ with $`m_1 = \lvert J \rvert = \max(0, d - (16 - m))`$ and $`m_3 = \lvert H \rvert = d - m_1`$. Eliminating $`R_E`$ reduces Stage 1 to two coupled operators over $`F = \mathbb{F}_{2^8}`$:
+
+```math
+\mathcal{L}_{DD}(Y_{JJ}) = Y_{JJ} + \gamma B_{DD} Y_{JJ}^{\mathsf{T}}, \qquad \mathcal{L}_{PD}(Y_{PJ}) = Y_{PJ} + \gamma^2 Y_{PJ} B_{DD}^{\mathsf{T}},
+```
+
+where $`B_{DD} \in F^{m_1 \times m_1}`$ ($`m_1 \le 16`$). Note that $`\gamma = 1 + z \in E_{16}`$ satisfies $`\gamma^{16} + \gamma^3 + \gamma^2 + \mathtt{0x07} = 0`$ identically in $`\mathbb{F}_{2^8}`$ (`0x11D`), so $`[F(\gamma):F] = [F(\gamma^2):F] = 16`$ and $`\mathtt{0x07}^2 = \mathtt{0x15}`$:
+
+1. **Compositum Eigenvalue Nonsingularity:** Over $`\overline{F}`$, the eigenvalues of $`B_{DD} \otimes (\gamma^2 I)`$ and of the squared transpose operator $`W \mapsto \gamma^2 B_{DD} W B_{DD}^{\mathsf{T}}`$ have the form $`\lambda \gamma^2`$ and $`\lambda \mu \gamma^2`$ for eigenvalues $`\lambda, \mu`$ of $`B_{DD}`$ of degree $`d_1, d_2 \le m_1 \le 16`$ over $`F`$. Whenever $`d_1, d_2 < 16`$, $`[F(\lambda, \mu):F] = \operatorname{lcm}(d_1, d_2)`$ cannot be divisible by the prime power $`16 = 2^4`$, so $`\gamma^{-2} \notin F(\lambda, \mu)`$ and $`1 + \lambda \mu \gamma^2 \ne 0`$ unconditionally; the remaining irreducible $`m_1 = 16`$ case is excluded from kernel collision by global `Flat T16` MDS uniqueness (`transposed_parity_mds_charTwo`).
+2. **Affine-Rank Quotient & Collision-Class Rank Boundary:** When a 16-erasure set lies on an affine high-nibble coset $`a + H \subset \{0, 16, 32, 48, 64\}`$ without residue collisions ($`m = 16`$), the vanishing polynomial $`w(x) = \prod_{h \in H}(x \oplus h)`$ satisfies $`w(x \oplus a) = w(x) \oplus w(a)`$, forcing an exact affine quotient of dimension $`K = 16 / \lvert H \rvert \in \{4, 8, 16\}`$. When duplicate low-nibble residues occur ($`m < 16`$), however, the summed $`m \times m`$ group-quotient matrix $`Q_{GG}`$ is **not** universally nonsingular: although $`\operatorname{rank}(Q_{GG}) \ge K`$ always holds via the $`K`$-step Vandermonde chain on $`w(g)`$, minor deficiencies $`\operatorname{rank}(Q_{GG}) = m - 1`$ arise across all three collision classes $`K \in \{8, 4, 2\}`$ (for example, under `0x11D`, external shard sets `{0,5,6,8,9,11,17,18,19,21,22,24,25,28,29,31}` at $`K = 8, m = 12`$; `{0,1,3,12,13,17,25,26,27,29,38,40,41,43,44,47}` at $`K = 4, m = 11`$; and `{4,12,15,19,23,25,30,33,38,46,47,50,51,52,60,61}` at $`K = 2, m = 11`$). Any collision-quotient shortcut must therefore validate $`\operatorname{rank}(Q_{GG}) = m`$ before inversion.
+3. **Production SIMD Erasure Solvers (`src/profiles/cyclic/cyclic_simd_t16.cpp`):**
+   - **Idle-Row Direct & Reduced Solve (`E5`):** Whenever $`d + m \le 16`$ (including all $`e \le 8`$), $`m_1 = 0`$ eliminates Stage 1 completely; checked decode replays all $`16 - e`$ residual equations in $`Q_E`$ (including $`H`$) before committing output bytes.
+   - **Itoh–Tsujii Frobenius Norm Setup (`E1`):** Inverts $`1 + g x^{-1}`$ in $`F[g, x]/(g^{16} + g^3 + g^2 + \mathtt{0x07}, f(x))`$ ($`f = \min_F(B_{DD})`$) via a 6-multiply Frobenius norm chain ($`256^{16} - 1`$) and four batched $`F`$-matrix Kronecker contractions.
+   - **Immutable `Cross` PD Operator (`E2`):** Precomputes $`R^{-1} = (I_{m_1} + A_0 + \mathtt{0x15}\, B_{DD}^{16})^{-1}`$, $`A_0, A_1, A_2`$, and $`B_{DD}, B_{DD}^2, B_{DD}^4, B_{DD}^8`$ in `2,048 B` of `const` plan state (`sizeof(T16ErasureDecodePlan) = 71.1 KiB`), solving $`\mathcal{L}_{PD}`$ in native AoS via `e16_xor_mul_gamma_pow_aos`.
+   - **7-ISA Wire-Basis Reciprocal (`E3`):** Evaluates $`\mathcal{L}_{DD}^{-1}`$ in the Zeta basis $`\{(1 + z)^h\}_{h=0}^{15}`$ via in-register bit-plane transpose and $`2 \times 4`$ outer-product steps (`t16_wire_reciprocal`, `+0 B` workspace).
 
 ---
 
@@ -178,7 +196,7 @@ To heal a single failed node $`f`$ in group $`g = \mathrm{grp}(f)`$, the decoder
 ```
 
   Unique recovery of a failed node alongside one corrupt remote disk additionally assumes the projection/shift identities, invertible $`A P`$, nonzero evaluation points $`x_i`$, and injective corruption tags $`\lambda_{\mathrm{grp}(i)} - c / x_i`$.
-- **Explicit Scope Boundaries:** The Lean formalization does not exhaustively verify the C++ AES lookup tables or prove an information-theoretic cut-set converse; `nonvacuous_rack_T8_64_plus_16` certifies ordinary 4-moment rack repair without instantiating all extra 5-moment hypotheses.
+- **Explicit Scope Boundaries:** The Lean formalization does not exhaustively verify the C++ `0x11D` lookup tables or prove an information-theoretic cut-set converse; `nonvacuous_rack_T8_64_plus_16` certifies ordinary 4-moment rack repair without instantiating all extra 5-moment hypotheses.
 
 ---
 

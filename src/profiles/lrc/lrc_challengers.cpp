@@ -191,7 +191,7 @@ void init_as_pack4_plan(LrcPlan* plan, bool read_focused) noexcept {
             plan->as4_lt[i] = 4u;
         }
     } else {
-        /* 5-class Simplex lambda = 512 (= 2*theta) with d = (117, 252, 232, 97) & E_printed */
+        /* 5-class Simplex lambda = 512 (= 2*theta) with d = (115, 130, 150, 103) & E_printed */
         static const uint8_t kD[4] = {115u, 130u, 150u, 103u};
         static const uint8_t kE[4][4] = {
             {217u, 161u, 0u,  0u},

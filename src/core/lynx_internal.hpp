@@ -432,6 +432,21 @@ struct KernelTable {
         uint8_t* const*       global_out,
         std::size_t           bytes,
         bool                  accumulate_globals) noexcept;
+    /* Track-4 Cyc230 native-AoS gamma^{2,4,8,16} XOR-accumulate & wire-basis DD solver (never null). */
+    void (*e16_xor_mul_gamma_pow_aos)(
+        uint32_t              exp_pow,
+        const uint8_t*        src,
+        uint8_t*              dst,
+        std::size_t           bytes) noexcept;
+    void (*t16_wire_reciprocal)(
+        uint32_t              dim,
+        const uint8_t*        B,
+        const uint8_t*        inv,
+        uint8_t*              D_aos,
+        uint8_t*              work,
+        std::size_t           m_stride,
+        std::size_t           n_st,
+        std::size_t           tile_bytes) noexcept;
 };
 
 /* Kernel table lookup & runtime host-ISA dispatchers (src/kernels/kernels_dispatch.cpp). */
@@ -656,7 +671,14 @@ LynxResult gf16_matvec_checked(
         const uint8_t* matrix, std::size_t rows, std::size_t num_groups,      \
         const uint32_t* group_sizes, const uint8_t* const* data_in,           \
         uint8_t* const* local_out, uint8_t* const* global_out,                \
-        std::size_t bytes, bool accumulate_globals) noexcept
+        std::size_t bytes, bool accumulate_globals) noexcept;                 \
+    void e16_xor_mul_gamma_pow_aos_##suffix(                                  \
+        uint32_t exp_pow, const uint8_t* src, uint8_t* dst,                   \
+        std::size_t bytes) noexcept;                                          \
+    void t16_wire_reciprocal_##suffix(                                        \
+        uint32_t dim, const uint8_t* B, const uint8_t* inv,                   \
+        uint8_t* D_aos, uint8_t* work, std::size_t m_stride,                  \
+        std::size_t n_st, std::size_t tile_bytes) noexcept
 
 LYNX_DECLARE_ISA_KERNELS(scalar);
 

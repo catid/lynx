@@ -3,16 +3,16 @@
 [← Ch. 1: Repair I/O & 4 KiB Coalescing](01-distributed-storage-repair-io.md) · [**Chapter Index**](../../math_details.md) · [5-Min Overview](../../math.md) · [Ch. 3: Wide-Stripe Cyclic & Transposed-Parity →](03-wide-cyclic-and-transposed-parity.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** The exact involutory pairwise coupling of Coupled-Layer (CLAY) codes over the AES field $`\mathbb{F}_{2^8}`$, the precise structural differences between Standard CLAY (`Profile 100`, Normalized Cauchy, exact MSR) and `Shared16` (`Profile 101`, Vandermonde, $`\alpha = 16`$, sibling-helper bandwidth), and all seven subpacket layouts — including the exact `Helper-Minimax` transition lower bound attained by all 14 embedded permutations.
+> **What you'll learn in this chapter:** The exact involutory pairwise coupling of Coupled-Layer (CLAY) codes over the primitive RS field $`\mathbb{F}_{2^8}`$ (`0x11D`), the precise structural differences between Standard CLAY (`Profile 100`, Normalized Cauchy, exact MSR) and `Shared16` (`Profile 101`, Vandermonde, $`\alpha = 16`$, sibling-helper bandwidth), and all seven subpacket layouts — including the exact `Helper-Minimax` transition lower bound attained by all 14 embedded permutations.
 
 ---
 
 ## 2.1 Base Field and Involutory Pairwise Coupling
 
-Both CLAY profiles operate over the AES finite field
+Both CLAY profiles operate over the primitive Reed–Solomon finite field
 
 ```math
-F = \mathbb{F}_{2^8} = \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x + 1) \qquad (\text{hex } \mathtt{0x11B},\;\; \text{primitive generator } \mathtt{0x03}),
+F = \mathbb{F}_{2^8} = \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) \qquad (\text{hex } \mathtt{0x11D},\;\; \text{primitive generator } \mathtt{0x02}),
 ```
 
 where addition is bitwise XOR. Given a nonzero coupling scalar $`c \in F^{\times}`$, the pairwise transform (PFT) between stored symbols $`(a, b)`$ and uncoupled symbols $`(a', b')`$ is the exact involution:
@@ -59,7 +59,7 @@ Although both profiles share the same involutory coupling skeleton (`src/profile
 | Parity count $`q = r`$ | $`2, 3, 4`$ | $`4`$ |
 | Groups $`t = \lceil (k + r) / r \rceil`$ | $`t \le 12`$, $`k \ge 2`$, $`q t \le 24`$ | $`k \in \{6, 10, 12, 16, 20\}`$ |
 | Sub-packetization $`\alpha`$ | $`q^t \le 4096`$ | $`16`$ (fixed) |
-| Coupling scalar $`c`$ | `0x02` | `0x29` |
+| Coupling scalar $`c`$ | `0x02` | `0x07` |
 | Digit dimension $`d(g)`$ | $`g`$ (distinct per group) | $`g \bmod 2`$ (shared across groups) |
 | Uncoupled check matrix $`H`$ | Normalized Cauchy $`[C \mid I_r]`$ | Systematic Vandermonde $`V_P^{-1} V`$ |
 | Minimum distance $`d_{\min}`$ | $`r + 1`$ | $`5`$ |
@@ -86,7 +86,7 @@ B_{100} = \frac{n - 1}{r}\, S.
 
 ### Profile 101: Shared-Plane 16-Subpacket `Shared16`
 
-To eliminate the $`q^t`$ explosion (e.g., $`\alpha = 1024`$ on `16+4`), `Shared16` fixes $`r = 4`$ and $`\alpha = 4^2 = 16`$ by folding all $`t`$ groups onto two digit dimensions $`d(g) = g \bmod 2`$, using coupling constant $`c = \mathtt{0x29}`$ and mother-node Vandermonde checks:
+To eliminate the $`q^t`$ explosion (e.g., $`\alpha = 1024`$ on `16+4`), `Shared16` fixes $`r = 4`$ and $`\alpha = 4^2 = 16`$ by folding all $`t`$ groups onto two digit dimensions $`d(g) = g \bmod 2`$, using coupling constant $`c = \mathtt{0x07}`$ and mother-node Vandermonde checks:
 
 ```math
 V_{a, i} = i^a \quad (0^0 = 1,\;\; 0 \le a < 4,\;\; 0 \le i < 4t), \qquad H_{\mathrm{sys}} = V_P^{-1} V.

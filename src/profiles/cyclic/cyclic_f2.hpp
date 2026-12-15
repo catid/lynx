@@ -12,7 +12,7 @@
 //
 // Implementation notes (C0 scalar reference -> Cycle-1 handoff):
 //   - `dft257_gf16` uses the portable C0 Fermat-Rader-Zeta triangular product
-//     (~30k muls); Cycle-1 optimization will plug in the audited 5,683-mul
+//     (~30k muls); Cycle-1 optimization will plug in the audited 5,695-mul
 //     decomposed Fermat-257 transform behind the identical wire contract.
 //   - Direct coefficient-access single-node repair on p=257 reads 192/256 per
 //     helper, beating K-shard full-MDS reads whenever K > 3*(R - 1) (e.g.,

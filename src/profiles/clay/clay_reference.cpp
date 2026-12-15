@@ -1053,7 +1053,7 @@ LynxResult clay_plan_init(
         for (uint32_t grp = 0u; grp < g.t; ++grp) {
             tmp.dim_stride[grp] = ((grp & 1u) == 0u) ? 1u : 4u;
         }
-        /* AES-GF(256) Vandermonde V_{r, i} = i^r (0^0 = 1), systematic H_sys = V_P^{-1} V. */
+        /* GF(2^8) (0x11D) Vandermonde V_{r, i} = i^r (0^0 = 1), systematic H_sys = V_P^{-1} V. */
         for (uint32_t r = 0u; r < 4u; ++r) {
             for (uint32_t i = 0u; i < g.n_mother; ++i) {
                 tmp.v_raw[r][i] = gf_pow(static_cast<uint8_t>(i), r);

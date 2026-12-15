@@ -38,7 +38,7 @@ void init_identity_pkt_order(uint32_t alpha, LrcPlan* plan) noexcept {
     }
 }
 
-/* Build Part 1 AES orbit G_A[9][4], G_B[9][4] (slot 0 = (0,0,0,0), seed (49,216,143,205)). */
+/* Build Part 1 GF(2^8) (0x11D) orbit G_A[9][4], G_B[9][4] (slot 0 = (0,0,0,0), seed (35,180,247,161)). */
 void build_part1_aes_orbit(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
     std::memset(ga[0], 0, 4u);
     std::memset(gb[0], 0, 4u);

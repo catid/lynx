@@ -1955,6 +1955,80 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
         }
     }
 
+    /* Track-4 Cyc230 Kernels: e16_xor_mul_gamma_pow_aos & t16_wire_reciprocal */
+    {
+        if (kt.e16_xor_mul_gamma_pow_aos == nullptr || kt.t16_wire_reciprocal == nullptr) {
+            std::fprintf(stderr, "FAIL [%s]: null Track-4 Cyc230 kernel pointers\n", isa_name(kt.isa));
+            return false;
+        }
+        const std::size_t gp_lens[] = {0u, 16u, 32u, 48u, 64u, 80u, 128u, 240u, 272u, 1040u};
+        const uint32_t gp_pows[] = {2u, 4u, 8u, 16u};
+        for (const uint32_t pw : gp_pows) {
+            for (const std::size_t len : gp_lens) {
+                const std::size_t off = kGuard;
+                const std::size_t total = off + len + kGuard;
+                std::vector<uint8_t> src(total, kCanary), got(total, kCanary), want(total, kCanary), alg(total, kCanary);
+                if (len > 0u) {
+                    fill_rand(src.data() + off, len, rng);
+                    fill_rand(got.data() + off, len, rng);
+                }
+                want = got;
+                alg  = got;
+                kt.e16_xor_mul_gamma_pow_aos(pw, src.data() + off, got.data() + off, len);
+                ref_kt.e16_xor_mul_gamma_pow_aos(pw, src.data() + off, want.data() + off, len);
+
+                /* Algebraic ground-truth: compose e16_mul_gamma_aos pw times and XOR into alg! */
+                if (len > 0u) {
+                    std::vector<uint8_t> cur(src.data() + off, src.data() + off + len);
+                    std::vector<uint8_t> nxt(len);
+                    for (uint32_t step = 0u; step < pw; ++step) {
+                        ref_kt.e16_mul_gamma_aos(cur.data(), nxt.data(), len);
+                        cur.swap(nxt);
+                    }
+                    ref_kt.xor_acc(alg.data() + off, cur.data(), len);
+                }
+                if (got != want || got != alg || !check_canaries(got, off, len, "e16_xor_mul_gamma_pow_aos")) {
+                    std::fprintf(stderr, "FAIL [%s]: e16_xor_mul_gamma_pow_aos exp=%u len=%zu\n",
+                                 isa_name(kt.isa), pw, len);
+                    return false;
+                }
+            }
+        }
+
+        const uint32_t wire_dims[] = {2u, 3u, 6u, 8u, 12u, 15u, 16u};
+        const std::size_t wire_nsts[] = {1u, 4u, 15u, 16u, 17u, 31u, 32u, 33u, 48u, 63u, 64u, 65u, 96u};
+        std::vector<uint8_t> work_got(327680u, 0u), work_want(327680u, 0u);
+        for (const uint32_t dim : wire_dims) {
+            const uint32_t dim2 = dim * dim;
+            std::vector<uint8_t> B(dim2), inv(static_cast<std::size_t>(dim2) * dim2);
+            fill_rand(B.data(), B.size(), rng);
+            fill_rand(inv.data(), inv.size(), rng);
+            const std::size_t strides[2] = {static_cast<std::size_t>(dim), 16u};
+            for (const std::size_t m_stride : strides) {
+                if (m_stride < dim) continue;
+                for (const std::size_t n_st : wire_nsts) {
+                    if (dim != 6u && dim != 16u && (n_st != 15u && n_st != 17u && n_st != 65u)) {
+                        continue;
+                    }
+                    const std::size_t tile_bytes = (n_st + 2u) * 16u;
+                    const std::size_t daos_bytes = m_stride * m_stride * tile_bytes;
+                    std::vector<uint8_t> d_got(daos_bytes), d_want(daos_bytes);
+                    fill_rand(d_got.data(), daos_bytes, rng);
+                    d_want = d_got;
+                    kt.t16_wire_reciprocal(dim, B.data(), inv.data(), d_got.data(),
+                                           work_got.data(), m_stride, n_st, tile_bytes);
+                    ref_kt.t16_wire_reciprocal(dim, B.data(), inv.data(), d_want.data(),
+                                               work_want.data(), m_stride, n_st, tile_bytes);
+                    if (d_got != d_want) {
+                        std::fprintf(stderr, "FAIL [%s]: t16_wire_reciprocal dim=%u stride=%zu n_st=%zu\n",
+                                     isa_name(kt.isa), dim, m_stride, n_st);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     return true;
 }
 

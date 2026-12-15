@@ -27,6 +27,7 @@
 #include "profiles/clay/clay_engine.hpp"
 #include "profiles/clay/clay_reference.hpp"
 #include "profiles/cyclic/cyclic_engine.hpp"
+#include "profiles/cyclic/cyclic_simd_internal.hpp"
 #include "profiles/lrc/lrc_arena.hpp"
 #include "profiles/lrc/lrc_internal.hpp"
 
@@ -4695,6 +4696,521 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
     return true;
 }
 
+// ============================================================================
+// Track-4 Cyc230 (230_flat_t16) Upgrades & LX-T4-PROOF Singular-Q_GG Suite
+// ============================================================================
+
+uint8_t t4_gf8_mul_11d(uint8_t a, uint8_t b) noexcept {
+    uint8_t p = 0u;
+    while (b != 0u) {
+        if ((b & 1u) != 0u) p = static_cast<uint8_t>(p ^ a);
+        const bool hi = (a & 0x80u) != 0u;
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) a = static_cast<uint8_t>(a ^ 0x1Du);
+        b = static_cast<uint8_t>(b >> 1u);
+    }
+    return p;
+}
+
+uint8_t t4_gf8_inv_11d(uint8_t a) noexcept {
+    if (a == 0u) return 0u;
+    uint8_t r = 1u, base = a, e = 254u;
+    while (e != 0u) {
+        if ((e & 1u) != 0u) r = t4_gf8_mul_11d(r, base);
+        base = t4_gf8_mul_11d(base, base);
+        e = static_cast<uint8_t>(e >> 1u);
+    }
+    return r;
+}
+
+uint32_t t4_collision_qgg_rank_11d(const uint32_t loss[16], uint32_t* out_m) noexcept {
+    uint32_t pts[16];
+    uint32_t grps[16];
+    uint32_t m = 0u;
+    uint16_t seen = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        pts[i] = (loss[i] + 16u) % 80u;
+        const uint32_t g = loss[i] % 16u;
+        if ((seen & (1u << g)) == 0u) {
+            seen = static_cast<uint16_t>(seen | (1u << g));
+            grps[m++] = g;
+        }
+    }
+    for (uint32_t i = 1u; i < m; ++i) {
+        const uint32_t v = grps[i];
+        uint32_t j = i;
+        while (j > 0u && grps[j - 1u] > v) { grps[j] = grps[j - 1u]; --j; }
+        grps[j] = v;
+    }
+    *out_m = m;
+    uint8_t den[16];
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        uint8_t pr = 1u;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            if (k != j) pr = t4_gf8_mul_11d(pr, static_cast<uint8_t>(pts[j] ^ pts[k]));
+        }
+        den[j] = t4_gf8_inv_11d(pr);
+    }
+    uint8_t c_mat[16][16] = {};
+    for (uint32_t i = 0u; i < m; ++i) {
+        const uint8_t x = static_cast<uint8_t>(grps[i]);
+        uint8_t t = 1u;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            t = t4_gf8_mul_11d(t, static_cast<uint8_t>(x ^ pts[j]));
+        }
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t y = static_cast<uint8_t>(pts[j]);
+            uint8_t b = 0u;
+            if (t != 0u) {
+                b = t4_gf8_mul_11d(t, t4_gf8_mul_11d(t4_gf8_inv_11d(static_cast<uint8_t>(x ^ y)), den[j]));
+            } else {
+                b = (x == y) ? 1u : 0u;
+            }
+            uint32_t r_idx = 0u;
+            while (r_idx < m && grps[r_idx] != (pts[j] % 16u)) ++r_idx;
+            c_mat[r_idx][i] = static_cast<uint8_t>(c_mat[r_idx][i] ^ b);
+        }
+    }
+    uint32_t rk = 0u;
+    for (uint32_t col = 0u; col < m; ++col) {
+        uint32_t piv = rk;
+        while (piv < m && c_mat[piv][col] == 0u) ++piv;
+        if (piv == m) continue;
+        if (piv != rk) {
+            for (uint32_t j = 0u; j < m; ++j) {
+                const uint8_t tmp = c_mat[rk][j]; c_mat[rk][j] = c_mat[piv][j]; c_mat[piv][j] = tmp;
+            }
+        }
+        const uint8_t iv = t4_gf8_inv_11d(c_mat[rk][col]);
+        for (uint32_t j = col; j < m; ++j) c_mat[rk][j] = t4_gf8_mul_11d(c_mat[rk][j], iv);
+        for (uint32_t r = 0u; r < m; ++r) {
+            if (r != rk && c_mat[r][col] != 0u) {
+                const uint8_t f = c_mat[r][col];
+                for (uint32_t j = col; j < m; ++j) {
+                    c_mat[r][j] = static_cast<uint8_t>(c_mat[r][j] ^ t4_gf8_mul_11d(f, c_mat[rk][j]));
+                }
+            }
+        }
+        ++rk;
+    }
+    return rk;
+}
+
+bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8) {
+    using namespace lynx::cyclic;
+    using namespace lynx::cyclic::detail;
+
+    lynx_config_t cfg = init_abi<lynx_config_t>();
+    cfg.family      = LYNX_CODE_WIDE;
+    cfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+    cfg.layout      = LYNX_LAYOUT_LINEAR;
+    cfg.k           = 64u;
+    cfg.r           = 16u;
+    cfg.shard_bytes = 0ULL;
+
+    CyclicEnginePlan eng{};
+    CHECK_TRUE(cyclic_engine_init(&eng, &cfg, LYNX_ISA_AUTO) == LYNX_SUCCESS, "T4 init unbound Cyc230");
+    const FlatT16Plan& t16 = eng.impl.t16;
+    const lynx_internal::KernelTable& kt = *eng.kt;
+
+    AlignedBuf setup_tmp(3u * 65536u);
+    AlignedBuf m_norm(65536u), m_ref(65536u);
+
+    /* ---------------------------------------------------------------------- */
+    /* T4-1 (E1): build_norm_recurrence_inv_11d == build_gamma_recurrence_inv_ref_11d */
+    /* ---------------------------------------------------------------------- */
+    {
+        /* Explicit companion matrices forcing f(1) == 0 ((x+1)|f(x)) and f(1) != 0, plus reducible blocks */
+        for (uint32_t dim = 2u; dim <= 16u; ++dim) {
+            const std::size_t sys_bytes = static_cast<std::size_t>(dim * dim) * (dim * dim);
+            /* Case A: Companion of x^dim + x + 0 -> f(1) == 0 (for dim >= 2, since 1 ^ 1 == 0)! */
+            uint8_t B_f1_zero[256] = {};
+            for (uint32_t i = 0u; i + 1u < dim; ++i) B_f1_zero[(i + 1u) * dim + i] = 1u;
+            B_f1_zero[1u * dim + (dim - 1u)] = 1u;
+            CHECK_TRUE(build_norm_recurrence_inv_11d(kt, dim, B_f1_zero, m_norm.ptr, setup_tmp.ptr, setup_tmp.bytes),
+                       "T4-1 E1 companion f(1)==0 succeeds");
+            CHECK_TRUE(build_gamma_recurrence_inv_ref_11d(t16, kt, dim, B_f1_zero, m_ref.ptr, setup_tmp.ptr, setup_tmp.bytes),
+                       "T4-1 ref companion f(1)==0 succeeds");
+            CHECK_TRUE(std::memcmp(m_norm.ptr, m_ref.ptr, sys_bytes) == 0,
+                       "T4-1 E1 == ref byte-exact on f(1)==0");
+
+            /* Case B: Companion of x^dim + x + 0x03 -> f(1) == 0x03 != 0 */
+            uint8_t B_f1_nz[256] = {};
+            for (uint32_t i = 0u; i + 1u < dim; ++i) B_f1_nz[(i + 1u) * dim + i] = 1u;
+            B_f1_nz[0u * dim + (dim - 1u)] = 0x03u;
+            B_f1_nz[1u * dim + (dim - 1u)] = 1u;
+            CHECK_TRUE(build_norm_recurrence_inv_11d(kt, dim, B_f1_nz, m_norm.ptr, setup_tmp.ptr, setup_tmp.bytes),
+                       "T4-1 E1 companion f(1)!=0 succeeds");
+            CHECK_TRUE(build_gamma_recurrence_inv_ref_11d(t16, kt, dim, B_f1_nz, m_ref.ptr, setup_tmp.ptr, setup_tmp.bytes),
+                       "T4-1 ref companion f(1)!=0 succeeds");
+            CHECK_TRUE(std::memcmp(m_norm.ptr, m_ref.ptr, sys_bytes) == 0,
+                       "T4-1 E1 == ref byte-exact on f(1)!=0");
+        }
+
+        /* All 49 length-16 data bursts [b..b+15] (0 <= b <= 48) + 7001 + 7002 + 10007 + 128 seeded e=16 masks */
+        auto verify_mask_e1 = [&](const uint32_t* er, uint32_t ec) -> bool {
+            auto dp = std::make_unique<T16ErasureDecodePlan>();
+            CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, er, ec, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true),
+                       "T4-1 build_t16_erasure_decode_plan");
+            if (dp->dd_mode == 3u && dp->m1 >= 2u) {
+                const std::size_t sys_b = static_cast<std::size_t>(dp->m1 * dp->m1) * (dp->m1 * dp->m1);
+                CHECK_TRUE(build_norm_recurrence_inv_11d(kt, dp->m1, dp->B_DD, m_norm.ptr, setup_tmp.ptr, setup_tmp.bytes),
+                           "T4-1 E1 real B_DD");
+                CHECK_TRUE(build_gamma_recurrence_inv_ref_11d(t16, kt, dp->m1, dp->B_DD, m_ref.ptr, setup_tmp.ptr, setup_tmp.bytes),
+                           "T4-1 ref real B_DD");
+                CHECK_TRUE(std::memcmp(m_norm.ptr, m_ref.ptr, sys_b) == 0 &&
+                           std::memcmp(dp->m_inv, m_ref.ptr, sys_b) == 0,
+                           "T4-1 dp->m_inv == E1 == ref byte-exact");
+            }
+            return true;
+        };
+
+        for (uint32_t b = 0u; b <= 48u; ++b) {
+            uint32_t er[16];
+            for (uint32_t j = 0u; j < 16u; ++j) er[j] = b + j;
+            if (!verify_mask_e1(er, 16u)) return false;
+        }
+        const uint32_t m7001[16]  = {1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31};
+        const uint32_t m7002[16]  = {0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30};
+        const uint32_t m10007[16] = {0,1,2,3, 16,17,18,19, 32,33,34,35, 48,49,50,51};
+        if (!verify_mask_e1(m7001, 16u)) return false;
+        if (!verify_mask_e1(m7002, 16u)) return false;
+        if (!verify_mask_e1(m10007, 16u)) return false;
+
+        uint64_t rng = UINT64_C(0x7411D000BEEF1234);
+        for (uint32_t it = 0u; it < 128u; ++it) {
+            uint32_t perm[80];
+            for (uint32_t i = 0u; i < 80u; ++i) perm[i] = i;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                const uint32_t j = i + static_cast<uint32_t>(rng % (80u - i));
+                const uint32_t t = perm[i]; perm[i] = perm[j]; perm[j] = t;
+            }
+            if (!verify_mask_e1(perm, 16u)) return false;
+        }
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* T4-2 (E2) & T4-3 (E3): Cross PD + Immutable const plan 8T reuse +      */
+    /* arbitrary shard/tile sizes (n_st = 1, 3, 15, 16, 17, 47, 65, 256)      */
+    /* ---------------------------------------------------------------------- */
+    {
+        const uint32_t m7001[16]   = {1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31};
+        const uint32_t m10007[16]  = {0,1,2,3, 16,17,18,19, 32,33,34,35, 48,49,50,51};
+        const uint32_t mix_b50[16] = {3,4,5,6,7,8,9,10,11,12,13,14,15,16, 65,66};       // 14d+2p -> pd_mode==3
+        const uint32_t mix_12_4[16]= {4,5,6,7,8,9,10,11,12,13,14,15, 64,65,66,67};      // 12d+4p -> pd_mode==3 (multi-col)
+        const uint32_t* masks[4]   = {m7001, m10007, mix_b50, mix_12_4};
+
+        /* Check tiny subpackets (n_st = 1, 3, 15, 16, 17, 47, 65) directly via t16_encode_simd + t16_decode_erasures_staged_simd */
+        const std::size_t subpkts[] = {16u, 48u, 240u, 256u, 272u, 752u, 1040u};
+        AlignedBuf ws_t16_enc(t16_simd_encode_ws_bytes());
+        AlignedBuf ws_t16_dec(t16_simd_decode_ws_bytes());
+
+        for (std::size_t sp_b : subpkts) {
+            const std::size_t S = sp_b * 16u;
+            std::vector<AlignedBuf> ref(80u), out_sh(16u);
+            const uint8_t* d_in[64];
+            uint8_t* p_out[16];
+            for (uint32_t i = 0u; i < 80u; ++i) {
+                CHECK_TRUE(ref[i].alloc(S), "T4-3 alloc ref");
+                if (i < 64u) {
+                    fill_prng(ref[i].ptr, S, 0x743000ULL + sp_b * 97ULL + i);
+                    d_in[i] = ref[i].ptr;
+                } else {
+                    p_out[i - 64u] = ref[i].ptr;
+                }
+            }
+            CHECK_TRUE(t16_encode_simd(t16, kt, d_in, p_out, sp_b, ws_t16_enc.ptr, ws_t16_enc.bytes) == LYNX_SUCCESS,
+                       "T4-3 t16_encode_simd arbitrary subpacket");
+
+            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                const uint32_t* er = masks[mi];
+                const uint8_t* sh_in[80];
+                for (uint32_t i = 0u; i < 80u; ++i) sh_in[i] = ref[i].ptr;
+                uint8_t* staged[16];
+                for (uint32_t u = 0u; u < 16u; ++u) {
+                    sh_in[er[u]] = nullptr;
+                    CHECK_TRUE(out_sh[u].alloc(S, 0xCCu), "T4-3 alloc staged");
+                    staged[u] = out_sh[u].ptr;
+                }
+                lynx_bench::alloc_audit_begin();
+                const LynxResult rc = t16_decode_erasures_staged_simd(
+                    t16, kt, sh_in, er, 16u, sp_b, staged, ws_t16_dec.ptr, ws_t16_dec.bytes, false);
+                const auto ac = lynx_bench::alloc_audit_end();
+                CHECK_TRUE(rc == LYNX_SUCCESS, "T4-3 arbitrary subpacket decode LYNX_SUCCESS");
+                CHECK_TRUE(check_zero_hot_alloc(ac, "T4-3 zero hot alloc"), "T4-3 zero hot alloc");
+                for (uint32_t u = 0u; u < 16u; ++u) {
+                    CHECK_TRUE(std::memcmp(staged[u], ref[er[u]].ptr, S) == 0,
+                               "T4-3 arbitrary subpacket bit-exact");
+                }
+            }
+        }
+
+        /* Concurrent 8T reuse of a single const T16ErasureDecodePlan on pd_mode==3 (mix_12_4) + 64 KiB cyclic_engine_decode_mt */
+        {
+            auto dp = std::make_unique<T16ErasureDecodePlan>();
+            CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, mix_12_4, 16u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true),
+                       "T4-2 build mix_12_4 plan");
+            CHECK_TRUE(dp->dd_mode == 3u && dp->pd_mode == 3u && dp->m1 == 12u && dp->m2 == 4u,
+                       "T4-2 mix_12_4 uses dd_mode==3 & pd_mode==3");
+            auto dp_snap = std::make_unique<T16ErasureDecodePlan>(*dp);
+
+            const std::size_t S = 65536u;
+            const std::size_t sp_b = S / 16u;
+            std::vector<AlignedBuf> ref(80u);
+            const uint8_t* d_in[64];
+            uint8_t* p_out[16];
+            for (uint32_t i = 0u; i < 80u; ++i) {
+                CHECK_TRUE(ref[i].alloc(S), "T4-2 alloc ref64k");
+                if (i < 64u) { fill_prng(ref[i].ptr, S, 0x74200ULL + i); d_in[i] = ref[i].ptr; }
+                else { p_out[i - 64u] = ref[i].ptr; }
+            }
+            CHECK_TRUE(t16_encode_simd(t16, kt, d_in, p_out, sp_b, ws_t16_enc.ptr, ws_t16_enc.bytes) == LYNX_SUCCESS,
+                       "T4-2 encode 64KiB");
+
+            struct ParCheckCtx {
+                const FlatT16Plan*          t16;
+                const lynx_internal::KernelTable* kt;
+                const T16ErasureDecodePlan* dp;
+                const uint32_t*             er;
+                const AlignedBuf*           ref;
+                std::size_t                 S;
+                std::size_t                 sp_b;
+                AlignedBuf                  ws[8];
+                AlignedBuf                  outs[8][16];
+                LynxResult                  rc[8];
+            };
+            auto pctx = std::make_unique<ParCheckCtx>();
+            pctx->t16 = &t16; pctx->kt = &kt; pctx->dp = dp.get();
+            pctx->er = mix_12_4; pctx->ref = ref.data(); pctx->S = S; pctx->sp_b = sp_b;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                CHECK_TRUE(pctx->ws[w].alloc(t16_simd_decode_ws_bytes()), "T4-2 ws8");
+                for (uint32_t u = 0u; u < 16u; ++u) CHECK_TRUE(pctx->outs[w][u].alloc(S, 0xEEu), "T4-2 out8");
+                pctx->rc[w] = LYNX_INVALID_ARGUMENT;
+            }
+            lynx_exec_t ex8 = pool8.make_exec(nullptr, 0u);
+            ex8.parallel_for(ex8.ctx, 8u, 8u,
+                [](void* vctx, uint32_t, size_t begin, size_t end) LYNX_CALL noexcept {
+                    auto* c = static_cast<ParCheckCtx*>(vctx);
+                    for (size_t tid = begin; tid < end; ++tid) {
+                        const uint8_t* sh_in[80];
+                        for (uint32_t i = 0u; i < 80u; ++i) sh_in[i] = c->ref[i].ptr;
+                        uint8_t* stg[16];
+                        for (uint32_t u = 0u; u < 16u; ++u) {
+                            sh_in[c->er[u]] = nullptr;
+                            stg[u] = c->outs[tid][u].ptr;
+                        }
+                        c->rc[tid] = t16_decode_erasures_staged_simd(
+                            *c->t16, *c->kt, sh_in, c->er, 16u, c->sp_b, stg,
+                            c->ws[tid].ptr, c->ws[tid].bytes, false, nullptr, nullptr, c->dp);
+                    }
+                }, pctx.get());
+
+            CHECK_TRUE(std::memcmp(dp.get(), dp_snap.get(), sizeof(T16ErasureDecodePlan)) == 0,
+                       "T4-2 const T16ErasureDecodePlan 0 bytes mutated across 8 concurrent threads!");
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                CHECK_TRUE(pctx->rc[w] == LYNX_SUCCESS, "T4-2 8T worker LYNX_SUCCESS");
+                for (uint32_t u = 0u; u < 16u; ++u) {
+                    CHECK_TRUE(std::memcmp(pctx->outs[w][u].ptr, ref[mix_12_4[u]].ptr, S) == 0,
+                               "T4-2 8T worker bit-exact");
+                }
+            }
+
+            /* Also exercise cyclic_engine_decode_mt (4T & 8T) on 7001, 10007, mix_b50, mix_12_4 */
+            std::size_t b4_dec = 0u, b8_dec = 0u;
+            CHECK_TRUE(cyclic_engine_workspace_bytes_mt(eng, CYCLIC_OP_DECODE_ERASURES, S, 4u, &b4_dec) == LYNX_SUCCESS &&
+                       cyclic_engine_workspace_bytes_mt(eng, CYCLIC_OP_DECODE_ERASURES, S, 8u, &b8_dec) == LYNX_SUCCESS,
+                       "T4-3 MT ws query");
+            AlignedBuf ws4_d(b4_dec), ws8_d(b8_dec);
+            lynx_exec_t ex4_d = pool4.make_exec(ws4_d.ptr, ws4_d.bytes);
+            lynx_exec_t ex8_d = pool8.make_exec(ws8_d.ptr, ws8_d.bytes);
+            std::vector<AlignedBuf> work_sh(80u);
+            uint8_t* work_ptrs[80];
+            for (uint32_t i = 0u; i < 80u; ++i) { CHECK_TRUE(work_sh[i].alloc(S), "T4-3 work_sh"); work_ptrs[i] = work_sh[i].ptr; }
+            for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                const uint32_t* er = masks[mi];
+                for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                    for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(work_sh[i].ptr, ref[i].ptr, S);
+                    for (uint32_t u = 0u; u < 16u; ++u) std::memset(work_sh[er[u]].ptr, 0x55, S);
+                    lynx_exec_t* ex_use = (pass == 0u) ? &ex4_d : &ex8_d;
+                    AlignedBuf& ws_use  = (pass == 0u) ? ws4_d : ws8_d;
+                    CHECK_TRUE(cyclic_engine_decode_mt(
+                                   eng, work_ptrs, er, 16u, S, LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
+                                   ex_use, ws_use.ptr, ws_use.bytes, nullptr, nullptr) == LYNX_SUCCESS,
+                               "T4-3 cyclic_engine_decode_mt 4T/8T");
+                    for (uint32_t i = 0u; i < 80u; ++i) {
+                        CHECK_TRUE(std::memcmp(work_sh[i].ptr, ref[i].ptr, S) == 0,
+                                   "T4-3 cyclic_engine_decode_mt bit-exact");
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* T4-4 (E5): Idle parity-row [J, P, H] dimensions, Y3 allow_idle_rows=0, */
+    /* and 100% single-bit survivor corruption rejection with 0 mutations!    */
+    /* ---------------------------------------------------------------------- */
+    {
+        auto dp = std::make_unique<T16ErasureDecodePlan>();
+        const uint32_t e8_dist[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, e8_dist, 8u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true), "E5 e8");
+        CHECK_TRUE(dp->m1 == 0u && dp->m2 == 0u && dp->m3 == 8u && dp->dd_mode == 0u, "E5 e8 -> m1=0, m3=8");
+
+        CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, e8_dist, 8u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, false), "E5 Y3 allow_idle=false");
+        CHECK_TRUE(dp->m1 == 8u && dp->m2 == 0u && dp->m3 == 0u, "E5 allow_idle_rows=false preserves m3=0 for Y3");
+
+        const uint32_t e8_7d1p[8] = {0, 1, 2, 3, 4, 5, 6, 71}; // 7 data (grps 0..6) + parity grp 7 (ext 64+7=71)
+        CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, e8_7d1p, 8u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true), "E5 7d1p");
+        CHECK_TRUE(dp->m1 == 0u && dp->m2 == 1u && dp->m3 == 7u, "E5 7d1p -> m1=0, m2=1, m3=7");
+
+        const uint32_t e10_dist[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, e10_dist, 10u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true), "E5 e10");
+        CHECK_TRUE(dp->m1 == 4u && dp->m2 == 0u && dp->m3 == 6u, "E5 e10 -> m1=4, m3=6");
+
+        const uint32_t e2_same[2] = {0u, 16u}; // d=2, m=1 -> 15 idle rows -> m1=0, m3=1
+        CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, e2_same, 2u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true), "E5 same-grp");
+        CHECK_TRUE(dp->m1 == 0u && dp->m2 == 0u && dp->m3 == 1u, "E5 {0,16} -> m1=0, m3=1");
+
+        const uint32_t e2_mix_sg[2] = {0u, 64u}; // data 0 + parity 0 in same group -> m2=1, m1=0, m3=0
+        CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, e2_mix_sg, 2u, dp.get(), setup_tmp.ptr, setup_tmp.bytes, true), "E5 {0,64}");
+        CHECK_TRUE(dp->m1 == 0u && dp->m2 == 1u && dp->m3 == 0u, "E5 {0,64} -> m1=0, m2=1, m3=0");
+
+        /* Adversarial 1-bit survivor corruption rejection across e in {1, 3, 4, 8, 10, 12, 15} */
+        const std::size_t S = 4096u;
+        std::size_t b_enc = 0u, b_dec = 0u;
+        CHECK_TRUE(cyclic_engine_workspace_bytes(eng, CYCLIC_OP_ENCODE, S, &b_enc) == LYNX_SUCCESS &&
+                   cyclic_engine_workspace_bytes(eng, CYCLIC_OP_DECODE_ERASURES, S, &b_dec) == LYNX_SUCCESS,
+                   "E5 ws query");
+        AlignedBuf ws_e(b_enc), ws_d(b_dec);
+        std::vector<AlignedBuf> clean(80u), work(80u);
+        const uint8_t* d_in[64];
+        uint8_t* p_out[16];
+        uint8_t* w_ptrs[80];
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            CHECK_TRUE(clean[i].alloc(S) && work[i].alloc(S), "E5 alloc");
+            w_ptrs[i] = work[i].ptr;
+            if (i < 64u) { fill_prng(clean[i].ptr, S, 0xE500ULL + i); d_in[i] = clean[i].ptr; }
+            else { p_out[i - 64u] = clean[i].ptr; }
+        }
+        CHECK_TRUE(cyclic_engine_encode(eng, d_in, p_out, S, ws_e.ptr, ws_e.bytes) == LYNX_SUCCESS, "E5 encode");
+
+        const uint32_t e_counts[] = {1u, 3u, 4u, 8u, 10u, 12u, 15u};
+        const uint32_t base_er[15] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 17, 33, 68};
+        for (uint32_t ec : e_counts) {
+            uint8_t is_er[80] = {};
+            for (uint32_t u = 0u; u < ec; ++u) is_er[base_er[u]] = 1u;
+
+            /* First confirm clean decode recovers 100% bit-exact */
+            for (uint32_t i = 0u; i < 80u; ++i) {
+                if (is_er[i]) std::memset(work[i].ptr, 0xA5, S);
+                else std::memcpy(work[i].ptr, clean[i].ptr, S);
+            }
+            CHECK_TRUE(cyclic_engine_decode(eng, w_ptrs, base_er, ec, S, LYNX_EC_BOUNDED_DISTANCE,
+                                            false, nullptr, ws_d.ptr, ws_d.bytes, nullptr, nullptr) == LYNX_SUCCESS,
+                       "E5 clean checked decode");
+            for (uint32_t u = 0u; u < ec; ++u) {
+                CHECK_TRUE(std::memcmp(work[base_er[u]].ptr, clean[base_er[u]].ptr, S) == 0, "E5 clean exact");
+            }
+
+            /* Flip 1 bit in surviving data, surviving H parity (grp 0 -> ext 64), and surviving idle parity (ext 79) */
+            const uint32_t probe_survivors[4] = {15u, 48u, 64u, 79u};
+            for (uint32_t surv : probe_survivors) {
+                if (is_er[surv]) continue;
+                for (uint32_t i = 0u; i < 80u; ++i) {
+                    if (is_er[i]) std::memset(work[i].ptr, 0x5Au, S);
+                    else std::memcpy(work[i].ptr, clean[i].ptr, S);
+                }
+                work[surv].ptr[(ec * 137u + surv * 19u) % S] ^= 0x04u;
+                const LynxResult bad_rc = cyclic_engine_decode(
+                    eng, w_ptrs, base_er, ec, S, LYNX_EC_BOUNDED_DISTANCE,
+                    false, nullptr, ws_d.ptr, ws_d.bytes, nullptr, nullptr);
+                CHECK_TRUE(bad_rc == LYNX_INTEGRITY_FAILURE,
+                           "E5 1-bit survivor corruption rejected with LYNX_INTEGRITY_FAILURE");
+                for (uint32_t u = 0u; u < ec; ++u) {
+                    for (std::size_t b = 0u; b < S; ++b) {
+                        if (work[base_er[u]].ptr[b] != 0x5Au) {
+                            CHECK_TRUE(false, "E5 failed checked decode left 0 caller output bytes mutated!");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* T4-5 (LX-T4-PROOF): All 13 singular-Q_GG collision-class witnesses     */
+    /*   - 8 true singular-Q_GG masks from 0x11B seed=7752                    */
+    /*   - 2 true singular-Q_GG masks from 0x11D seed=7752 (1023, 1386)       */
+    /*   - 3 explicit 0x11D singular-Q_GG witnesses across K in {8, 4, 2}     */
+    /* ---------------------------------------------------------------------- */
+    {
+        static const uint32_t kSingularWitnesses[13][16] = {
+            /* 0..7: 0x11B seed=7752 true singular Q_GG IDs 378, 591, 1107, 1149, 1396, 1453, 1851, 1852 */
+            {7, 8, 9, 10, 12, 18, 19, 20, 22, 24, 25, 26, 27, 28, 29, 31},
+            {17, 19, 20, 21, 22, 24, 25, 27, 28, 31, 35, 36, 39, 42, 43, 45},
+            {1, 3, 9, 14, 15, 17, 19, 20, 24, 26, 27, 29, 66, 67, 72, 77},
+            {1, 2, 9, 11, 12, 14, 15, 16, 20, 28, 30, 31, 66, 70, 74, 76},
+            {18, 19, 26, 30, 31, 37, 40, 41, 42, 45, 48, 52, 53, 57, 59, 61},
+            {18, 19, 21, 22, 24, 25, 26, 32, 34, 42, 43, 64, 76, 77, 78, 79},
+            {8, 10, 11, 12, 15, 33, 34, 35, 37, 44, 53, 62, 65, 67, 70, 73},
+            {7, 11, 32, 36, 37, 40, 41, 43, 44, 50, 52, 56, 60, 64, 71, 73},
+            /* 8..9: 0x11D seed=7752 true singular Q_GG IDs 1023 (K=4, m=9, rk=8) & 1386 (K=4, m=11, rk=10) */
+            {1, 3, 4, 6, 8, 10, 12, 17, 20, 21, 24, 26, 27, 28, 36, 42},
+            {17, 18, 22, 24, 25, 36, 37, 38, 42, 46, 47, 49, 51, 52, 53, 63},
+            /* 10..12: Explicit 0x11D singular-Q_GG witnesses across K=8 (12->11), K=4 (11->10), K=2 (11->10) */
+            {0, 5, 6, 8, 9, 11, 17, 18, 19, 21, 22, 24, 25, 28, 29, 31},
+            {0, 1, 3, 12, 13, 17, 25, 26, 27, 29, 38, 40, 41, 43, 44, 47},
+            {4, 12, 15, 19, 23, 25, 30, 33, 38, 46, 47, 50, 51, 52, 60, 61}
+        };
+
+        /* Prove live in CTest that all 5 0x11D witnesses (indices 8..12) genuinely have rank(Q_GG) < m! */
+        for (uint32_t wi = 8u; wi < 13u; ++wi) {
+            uint32_t m_grp = 0u;
+            const uint32_t rk = t4_collision_qgg_rank_11d(kSingularWitnesses[wi], &m_grp);
+            CHECK_TRUE(rk + 1u == m_grp, "LX-T4-PROOF 0x11D witness has rank-deficient Q_GG (rank == m - 1)");
+        }
+
+        const std::size_t S = 4096u;
+        std::size_t b_enc = 0u, b_dec = 0u;
+        CHECK_TRUE(cyclic_engine_workspace_bytes(eng, CYCLIC_OP_ENCODE, S, &b_enc) == LYNX_SUCCESS &&
+                   cyclic_engine_workspace_bytes(eng, CYCLIC_OP_DECODE_ERASURES, S, &b_dec) == LYNX_SUCCESS,
+                   "T4-5 ws query");
+        AlignedBuf ws_e(b_enc), ws_d(b_dec);
+        std::vector<AlignedBuf> clean(80u), work(80u);
+        const uint8_t* d_in[64];
+        uint8_t* p_out[16];
+        uint8_t* w_ptrs[80];
+        for (uint32_t i = 0u; i < 80u; ++i) {
+            CHECK_TRUE(clean[i].alloc(S) && work[i].alloc(S), "T4-5 alloc");
+            w_ptrs[i] = work[i].ptr;
+            if (i < 64u) { fill_prng(clean[i].ptr, S, 0x74500ULL + i); d_in[i] = clean[i].ptr; }
+            else { p_out[i - 64u] = clean[i].ptr; }
+        }
+        CHECK_TRUE(cyclic_engine_encode(eng, d_in, p_out, S, ws_e.ptr, ws_e.bytes) == LYNX_SUCCESS, "T4-5 encode");
+
+        for (uint32_t wi = 0u; wi < 13u; ++wi) {
+            const uint32_t* er = kSingularWitnesses[wi];
+            for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(work[i].ptr, clean[i].ptr, S);
+            for (uint32_t u = 0u; u < 16u; ++u) std::memset(work[er[u]].ptr, 0x7Eu, S);
+            lynx_bench::alloc_audit_begin();
+            const LynxResult rc = cyclic_engine_decode(
+                eng, w_ptrs, er, 16u, S, LYNX_EC_BOUNDED_DISTANCE,
+                false, nullptr, ws_d.ptr, ws_d.bytes, nullptr, nullptr);
+            const auto ac = lynx_bench::alloc_audit_end();
+            CHECK_TRUE(rc == LYNX_SUCCESS, "LX-T4-PROOF singular-Q_GG witness decoded cleanly by Cyc230!");
+            CHECK_TRUE(check_zero_hot_alloc(ac, "LX-T4-PROOF zero alloc"), "LX-T4-PROOF zero alloc");
+            for (uint32_t u = 0u; u < 16u; ++u) {
+                CHECK_TRUE(std::memcmp(work[er[u]].ptr, clean[er[u]].ptr, S) == 0,
+                           "LX-T4-PROOF singular-Q_GG witness 100% bit-exact");
+            }
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4732,6 +5248,7 @@ int main(int argc, char** argv) {
     if (!test_sprint2a_regressions(pool8)) return 1;
     if (!test_sprint2b_regressions(pool8)) return 1;
     if (!test_round2_p1_review_fixes(pool8)) return 1;
+    if (!test_track4_cyc230_upgrades(pool4, pool8)) return 1;
 
     if (run_bench) {
         run_wave3_benchmarks();

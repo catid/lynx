@@ -1927,4 +1927,265 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_neon(
     }
 }
 
+
+namespace {
+
+inline void neon_wire16_transpose_in(const uint8_t* src, uint8_t* dst, std::size_t pitch) noexcept {
+    static constexpr uint8_t kRev4[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+    uint8x16_t x[16];
+    for (int j = 0; j < 16; ++j) x[j] = vld1q_u8(src + j * 16);
+    for (int b = 0; b < 16; b += 2) {
+        const uint8x16_t a = x[b], c = x[b+1];
+        x[b] = vzip1q_u8(a, c); x[b+1] = vzip2q_u8(a, c);
+    }
+    for (int b = 0; b < 16; b += 4) for (int o = 0; o < 2; ++o) {
+        const uint16x8_t a = vreinterpretq_u16_u8(x[b+o]), c = vreinterpretq_u16_u8(x[b+o+2]);
+        x[b+o] = vreinterpretq_u8_u16(vzip1q_u16(a, c)); x[b+o+2] = vreinterpretq_u8_u16(vzip2q_u16(a, c));
+    }
+    for (int b = 0; b < 16; b += 8) for (int o = 0; o < 4; ++o) {
+        const uint32x4_t a = vreinterpretq_u32_u8(x[b+o]), c = vreinterpretq_u32_u8(x[b+o+4]);
+        x[b+o] = vreinterpretq_u8_u32(vzip1q_u32(a, c)); x[b+o+4] = vreinterpretq_u8_u32(vzip2q_u32(a, c));
+    }
+    for (int o = 0; o < 8; ++o) {
+        const uint64x2_t a = vreinterpretq_u64_u8(x[o]), c = vreinterpretq_u64_u8(x[o+8]);
+        x[o] = vreinterpretq_u8_u64(vzip1q_u64(a, c)); x[o+8] = vreinterpretq_u8_u64(vzip2q_u64(a, c));
+    }
+    for (int o = 0; o < 8; ++o) x[o] = veorq_u8(x[o], x[o+8]);
+    for (int b = 0; b < 16; b += 8) for (int o = 0; o < 4; ++o) x[b+o] = veorq_u8(x[b+o], x[b+o+4]);
+    for (int b = 0; b < 16; b += 4) for (int o = 0; o < 2; ++o) x[b+o] = veorq_u8(x[b+o], x[b+o+2]);
+    for (int b = 0; b < 16; b += 2) x[b] = veorq_u8(x[b], x[b+1]);
+    for (int h = 0; h < 16; ++h) vst1q_u8(dst + static_cast<std::size_t>(h) * pitch, x[kRev4[h]]);
+}
+
+inline void neon_wire16_transpose_out(const uint8_t* src, uint8_t* dst, std::size_t pitch) noexcept {
+    static constexpr uint8_t kRev4[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+    uint8x16_t x[16];
+    for (int h = 0; h < 16; ++h) x[h] = vld1q_u8(src + static_cast<std::size_t>(h) * pitch);
+    for (int b = 0; b < 16; b += 2) x[b] = veorq_u8(x[b], x[b+1]);
+    for (int b = 0; b < 16; b += 4) for (int o = 0; o < 2; ++o) x[b+o] = veorq_u8(x[b+o], x[b+o+2]);
+    for (int b = 0; b < 16; b += 8) for (int o = 0; o < 4; ++o) x[b+o] = veorq_u8(x[b+o], x[b+o+4]);
+    for (int o = 0; o < 8; ++o) x[o] = veorq_u8(x[o], x[o+8]);
+    for (int b = 0; b < 16; b += 2) {
+        const uint8x16_t a = x[b], c = x[b+1];
+        x[b] = vzip1q_u8(a, c); x[b+1] = vzip2q_u8(a, c);
+    }
+    for (int b = 0; b < 16; b += 4) for (int o = 0; o < 2; ++o) {
+        const uint16x8_t a = vreinterpretq_u16_u8(x[b+o]), c = vreinterpretq_u16_u8(x[b+o+2]);
+        x[b+o] = vreinterpretq_u8_u16(vzip1q_u16(a, c)); x[b+o+2] = vreinterpretq_u8_u16(vzip2q_u16(a, c));
+    }
+    for (int b = 0; b < 16; b += 8) for (int o = 0; o < 4; ++o) {
+        const uint32x4_t a = vreinterpretq_u32_u8(x[b+o]), c = vreinterpretq_u32_u8(x[b+o+4]);
+        x[b+o] = vreinterpretq_u8_u32(vzip1q_u32(a, c)); x[b+o+4] = vreinterpretq_u8_u32(vzip2q_u32(a, c));
+    }
+    for (int o = 0; o < 8; ++o) {
+        const uint64x2_t a = vreinterpretq_u64_u8(x[o]), c = vreinterpretq_u64_u8(x[o+8]);
+        x[o] = vreinterpretq_u8_u64(vzip1q_u64(a, c)); x[o+8] = vreinterpretq_u8_u64(vzip2q_u64(a, c));
+    }
+    for (int j = 0; j < 16; ++j) vst1q_u8(dst + j * 16, x[kRev4[j]]);
+}
+
+LYNX_NOINLINE void neon_wire16_step(
+    uint32_t       dim,
+    const uint8_t* B,
+    const uint8_t* x,
+    const uint8_t* rhs,
+    uint8_t*       out,
+    const uint8_t* extra) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    for (uint32_t j = 0u; j < dim; j += 4u) {
+        const uint32_t c_cnt = (dim - j >= 4u) ? 4u : (dim - j);
+        for (uint32_t i = 0u; i < dim; i += 2u) {
+            const uint32_t r_cnt = (dim - i >= 2u) ? 2u : 1u;
+            uint8x16_t y[8];
+            for (int u = 0; u < 8; ++u) y[u] = vdupq_n_u8(0u);
+            for (uint32_t r = 0u; r < r_cnt; ++r) {
+                for (uint32_t c = 0u; c < c_cnt; ++c) {
+                    const std::size_t off = static_cast<std::size_t>((i + r) * dim + (j + c)) * 16u;
+                    if (rhs != nullptr) y[r * 4u + c] = vld1q_u8(rhs + off);
+                    if (extra != nullptr) y[r * 4u + c] = veorq_u8(y[r * 4u + c], vld1q_u8(extra + off));
+                }
+            }
+            for (uint32_t k = 0u; k < dim; ++k) {
+                uint8x16_t xl[4], xh[4];
+                for (uint32_t c = 0u; c < c_cnt; ++c) {
+                    const uint8x16_t xv = vld1q_u8(x + static_cast<std::size_t>((j + c) * dim + k) * 16u);
+                    xl[c] = vandq_u8(xv, m0f);
+                    xh[c] = vshrq_n_u8(xv, 4);
+                }
+                for (uint32_t r = 0u; r < r_cnt; ++r) {
+                    const uint8_t brk = B[(i + r) * dim + k];
+                    if (brk == 0u) continue;
+                    const uint8x16_t lo = neon_load_lo(brk), hi = neon_load_hi(brk);
+                    for (uint32_t c = 0u; c < c_cnt; ++c) {
+                        y[r * 4u + c] = veorq_u8(y[r * 4u + c], veorq_u8(vqtbl1q_u8(lo, xl[c]), vqtbl1q_u8(hi, xh[c])));
+                    }
+                }
+            }
+            for (uint32_t r = 0u; r < r_cnt; ++r) {
+                for (uint32_t c = 0u; c < c_cnt; ++c) {
+                    vst1q_u8(out + static_cast<std::size_t>((i + r) * dim + (j + c)) * 16u, y[r * 4u + c]);
+                }
+            }
+        }
+    }
+}
+
+LYNX_NOINLINE void neon_wire16_dense(
+    uint32_t       dim2,
+    const uint8_t* mat,
+    const uint8_t* src,
+    uint8_t*       out) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    uint32_t r = 0u;
+    for (; r + 8u <= dim2; r += 8u) {
+        uint8x16_t y0 = vdupq_n_u8(0u), y1 = vdupq_n_u8(0u), y2 = vdupq_n_u8(0u), y3 = vdupq_n_u8(0u);
+        uint8x16_t y4 = vdupq_n_u8(0u), y5 = vdupq_n_u8(0u), y6 = vdupq_n_u8(0u), y7 = vdupq_n_u8(0u);
+        for (uint32_t c = 0u; c < dim2; ++c) {
+            const uint8x16_t xv = vld1q_u8(src + static_cast<std::size_t>(c) * 16u);
+            const uint8x16_t xl = vandq_u8(xv, m0f), xh = vshrq_n_u8(xv, 4);
+            const uint8_t m0 = mat[static_cast<std::size_t>(r) * dim2 + c];
+            const uint8_t m1 = mat[static_cast<std::size_t>(r + 1u) * dim2 + c];
+            const uint8_t m2 = mat[static_cast<std::size_t>(r + 2u) * dim2 + c];
+            const uint8_t m3 = mat[static_cast<std::size_t>(r + 3u) * dim2 + c];
+            const uint8_t m4 = mat[static_cast<std::size_t>(r + 4u) * dim2 + c];
+            const uint8_t m5 = mat[static_cast<std::size_t>(r + 5u) * dim2 + c];
+            const uint8_t m6 = mat[static_cast<std::size_t>(r + 6u) * dim2 + c];
+            const uint8_t m7 = mat[static_cast<std::size_t>(r + 7u) * dim2 + c];
+            if (m0) y0 = veorq_u8(y0, veorq_u8(vqtbl1q_u8(neon_load_lo(m0), xl), vqtbl1q_u8(neon_load_hi(m0), xh)));
+            if (m1) y1 = veorq_u8(y1, veorq_u8(vqtbl1q_u8(neon_load_lo(m1), xl), vqtbl1q_u8(neon_load_hi(m1), xh)));
+            if (m2) y2 = veorq_u8(y2, veorq_u8(vqtbl1q_u8(neon_load_lo(m2), xl), vqtbl1q_u8(neon_load_hi(m2), xh)));
+            if (m3) y3 = veorq_u8(y3, veorq_u8(vqtbl1q_u8(neon_load_lo(m3), xl), vqtbl1q_u8(neon_load_hi(m3), xh)));
+            if (m4) y4 = veorq_u8(y4, veorq_u8(vqtbl1q_u8(neon_load_lo(m4), xl), vqtbl1q_u8(neon_load_hi(m4), xh)));
+            if (m5) y5 = veorq_u8(y5, veorq_u8(vqtbl1q_u8(neon_load_lo(m5), xl), vqtbl1q_u8(neon_load_hi(m5), xh)));
+            if (m6) y6 = veorq_u8(y6, veorq_u8(vqtbl1q_u8(neon_load_lo(m6), xl), vqtbl1q_u8(neon_load_hi(m6), xh)));
+            if (m7) y7 = veorq_u8(y7, veorq_u8(vqtbl1q_u8(neon_load_lo(m7), xl), vqtbl1q_u8(neon_load_hi(m7), xh)));
+        }
+        vst1q_u8(out + static_cast<std::size_t>(r) * 16u, y0);
+        vst1q_u8(out + static_cast<std::size_t>(r + 1u) * 16u, y1);
+        vst1q_u8(out + static_cast<std::size_t>(r + 2u) * 16u, y2);
+        vst1q_u8(out + static_cast<std::size_t>(r + 3u) * 16u, y3);
+        vst1q_u8(out + static_cast<std::size_t>(r + 4u) * 16u, y4);
+        vst1q_u8(out + static_cast<std::size_t>(r + 5u) * 16u, y5);
+        vst1q_u8(out + static_cast<std::size_t>(r + 6u) * 16u, y6);
+        vst1q_u8(out + static_cast<std::size_t>(r + 7u) * 16u, y7);
+    }
+    for (; r < dim2; ++r) {
+        uint8x16_t y0 = vdupq_n_u8(0u);
+        for (uint32_t c = 0u; c < dim2; ++c) {
+            const uint8_t m0 = mat[static_cast<std::size_t>(r) * dim2 + c];
+            if (!m0) continue;
+            const uint8x16_t xv = vld1q_u8(src + static_cast<std::size_t>(c) * 16u);
+            y0 = veorq_u8(y0, neon_gf8_mul_vec(xv, neon_load_lo(m0), neon_load_hi(m0), m0f));
+        }
+        vst1q_u8(out + static_cast<std::size_t>(r) * 16u, y0);
+    }
+}
+
+} // namespace
+
+LYNX_NOINLINE void e16_xor_mul_gamma_pow_aos_neon(
+    uint32_t       exp_pow,
+    const uint8_t* src,
+    uint8_t*       dst,
+    std::size_t    bytes) noexcept {
+    const uint8x16_t lo06 = neon_load_lo(0x06u), hi06 = neon_load_hi(0x06u);
+    const uint8x16_t lo07 = neon_load_lo(0x07u), hi07 = neon_load_hi(0x07u);
+    const uint8x16_t m0f  = vdupq_n_u8(0x0Fu), z = vdupq_n_u8(0u);
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const uint8x16_t x = vld1q_u8(src + off);
+        const uint8x16_t d = vld1q_u8(dst + off);
+        uint8x16_t g;
+        if (exp_pow == 2u) {
+            const uint8x16_t v = vextq_u8(x, z, 14);
+            g = veorq_u8(x, veorq_u8(vextq_u8(z, x, 14),
+                veorq_u8(veorq_u8(vextq_u8(z, v, 13), vextq_u8(z, v, 15)),
+                         neon_gf8_mul_vec(v, lo06, hi06, m0f))));
+        } else if (exp_pow == 4u) {
+            const uint8x16_t v = vextq_u8(x, z, 12);
+            g = veorq_u8(x, veorq_u8(vextq_u8(z, x, 12),
+                veorq_u8(veorq_u8(vextq_u8(z, v, 13), vextq_u8(z, v, 15)),
+                         neon_gf8_mul_vec(v, lo06, hi06, m0f))));
+        } else if (exp_pow == 8u) {
+            const uint8x16_t v = vextq_u8(x, z, 8);
+            g = veorq_u8(x, veorq_u8(vextq_u8(z, x, 8),
+                veorq_u8(veorq_u8(vextq_u8(z, v, 13), vextq_u8(z, v, 15)),
+                         neon_gf8_mul_vec(v, lo06, hi06, m0f))));
+        } else {
+            const uint8x16_t v31 = veorq_u8(vextq_u8(x, z, 13), vextq_u8(x, z, 15));
+            const uint8x16_t sx  = veorq_u8(vextq_u8(z, x, 13), vextq_u8(z, x, 15));
+            const uint8x16_t sv  = veorq_u8(vextq_u8(z, v31, 13), vextq_u8(z, v31, 15));
+            g = veorq_u8(veorq_u8(sx, sv),
+                veorq_u8(neon_gf8_mul_vec(v31, lo06, hi06, m0f),
+                         neon_gf8_mul_vec(x,   lo07, hi07, m0f)));
+        }
+        vst1q_u8(dst + off, veorq_u8(d, g));
+    }
+}
+
+LYNX_NOINLINE void t16_wire_reciprocal_neon(
+    uint32_t       dim,
+    const uint8_t* B,
+    const uint8_t* inv,
+    uint8_t*       D_aos,
+    uint8_t*       work,
+    std::size_t    m_stride,
+    std::size_t    n_st,
+    std::size_t    tile_bytes) noexcept {
+    if (dim == 0u || n_st == 0u) return;
+    const uint32_t dim2 = dim * dim;
+    const std::size_t active_bytes = static_cast<std::size_t>(dim2) * 16u;
+    const std::size_t pitch = active_bytes + 64u;
+    uint8_t* p = work + 16u * pitch;
+    uint8_t* last = p + 2u * pitch;
+    const uint8x16_t lo07 = neon_load_lo(0x07u), hi07 = neon_load_hi(0x07u), m0f = vdupq_n_u8(0x0Fu);
+
+    for (std::size_t st_off = 0u; st_off < n_st; st_off += 16u) {
+        const std::size_t rem = (n_st - st_off < 16u) ? (n_st - st_off) : 16u;
+        const std::size_t byte_off = st_off * 16u;
+        for (uint32_t i = 0u; i < dim; ++i) {
+            for (uint32_t j = 0u; j < dim; ++j) {
+                const uint8_t* cell = D_aos + (static_cast<std::size_t>(i) * m_stride + j) * tile_bytes + byte_off;
+                uint8_t* wcell = work + static_cast<std::size_t>(i * dim + j) * 16u;
+                if (rem == 16u) {
+                    neon_wire16_transpose_in(cell, wcell, pitch);
+                } else {
+                    alignas(64) uint8_t pad[256];
+                    std::memcpy(pad, cell, rem * 16u);
+                    std::memset(pad + rem * 16u, 0, (16u - rem) * 16u);
+                    neon_wire16_transpose_in(pad, wcell, pitch);
+                }
+            }
+        }
+        for (uint32_t h = 1u; h <= 15u; ++h) {
+            const uint8_t* x_in = (h == 1u) ? work : (p + ((h - 1u) & 1u) * pitch);
+            neon_wire16_step(dim, B, x_in, work + h * pitch, p + (h & 1u) * pitch, nullptr);
+        }
+        neon_wire16_dense(dim2, inv, p + pitch, last);
+        neon_wire16_step(dim, B, last, nullptr, p + pitch, nullptr);
+        for (std::size_t k = 0u; k < active_bytes; k += 16u) {
+            const uint8x16_t wk = vld1q_u8(work + k);
+            const uint8x16_t pk = vld1q_u8(p + pitch + k);
+            vst1q_u8(work + k, veorq_u8(wk, neon_gf8_mul_vec(pk, lo07, hi07, m0f)));
+        }
+        for (uint32_t h = 1u; h < 15u; ++h) {
+            const uint8_t* ext = (h == 2u || h == 3u) ? (p + pitch) : nullptr;
+            neon_wire16_step(dim, B, work + (h - 1u) * pitch, work + h * pitch, work + h * pitch, ext);
+        }
+        std::memcpy(work + 15u * pitch, last, active_bytes);
+        for (uint32_t i = 0u; i < dim; ++i) {
+            for (uint32_t j = 0u; j < dim; ++j) {
+                uint8_t* cell = D_aos + (static_cast<std::size_t>(i) * m_stride + j) * tile_bytes + byte_off;
+                const uint8_t* wcell = work + static_cast<std::size_t>(i * dim + j) * 16u;
+                if (rem == 16u) {
+                    neon_wire16_transpose_out(wcell, cell, pitch);
+                } else {
+                    alignas(64) uint8_t pad[256];
+                    neon_wire16_transpose_out(wcell, pad, pitch);
+                    std::memcpy(cell, pad, rem * 16u);
+                }
+            }
+        }
+    }
+}
+
 } // namespace lynx_internal
