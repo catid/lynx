@@ -742,6 +742,26 @@ LynxResult alloc_and_init_lrc_plan(
     return LYNX_SUCCESS;
 }
 
+LYNX_NOINLINE std::size_t query_lrc_mt_workspace(
+    const LrcLynxPlan*        lrc_plan,
+    lynx_internal::lrc::LrcOp op,
+    std::size_t               shard_bytes,
+    uint32_t                  workers) noexcept {
+    lynx_internal::lrc::LrcPlan tmp_lrc;
+    std::memset(&tmp_lrc, 0, sizeof(tmp_lrc));
+    const LynxResult rc = lynx_internal::lrc::lrc_plan_init(
+        static_cast<lynx_internal::lrc::LrcArenaVariant>(lrc_plan->variant),
+        lrc_plan->base.k,
+        lrc_plan->base.l,
+        lrc_plan->base.r,
+        &lrc_plan->base.info.wire_hash,
+        &tmp_lrc);
+    if (rc != LYNX_SUCCESS) {
+        return 0u;
+    }
+    return lynx_internal::lrc::lrc_workspace_bytes_mt(&tmp_lrc, op, shard_bytes, workers);
+}
+
 /* ========================================================================== */
 /* Segmented Input / Output Validation, Overlap & Materialization Engine      */
 /* ========================================================================== */
@@ -1924,6 +1944,7 @@ LynxResult materialize_io_plan(
 struct ClayApiParityCtx {
     const lynx_clay::ClayEnginePlan* engine;
     std::size_t                      subpacket_bytes;
+    const lynx_exec_t*               exec;
     void*                            verify_ws;
     std::size_t                      verify_ws_bytes;
 };
@@ -1952,9 +1973,9 @@ LynxResult clay_api_parity_verify_cb(
         }
         ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
     }
-    return lynx_clay::clay_engine_verify_stripe(
+    return lynx_clay::clay_engine_verify_stripe_mt(
         pctx->engine, ptrs, pctx->subpacket_bytes, nullptr,
-        pctx->verify_ws, pctx->verify_ws_bytes);
+        pctx->exec, pctx->verify_ws, pctx->verify_ws_bytes);
 }
 
 /* ========================================================================== */
@@ -2134,7 +2155,7 @@ LynxResult execute_repair_core(
         if (sub_ws == nullptr) {
             return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
         }
-        run_rc = lynx_clay::clay_engine_repair_from_coalesced(
+        run_rc = lynx_clay::clay_engine_repair_from_coalesced_mt(
             &as_clay_plan(plan)->engine,
             schedule->repair_erased,
             rep_cnt,
@@ -2145,6 +2166,7 @@ LynxResult execute_repair_core(
             sub_bytes,
             nullptr,
             engine_target_auth,
+            exec,
             sub_ws,
             sub_ws_bytes);
     } else if (plan->family == LYNX_CODE_WIDE) {
@@ -2155,7 +2177,7 @@ LynxResult execute_repair_core(
             return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
         }
         const bool verify_witness = (schedule->request_flags & LYNX_WITNESS) != 0u;
-        run_rc = lynx::cyclic::cyclic_engine_repair_from_sources(
+        run_rc = lynx::cyclic::cyclic_engine_repair_from_sources_mt(
             as_cyclic_plan(plan)->engine,
             schedule->repair_erased,
             rep_cnt,
@@ -2166,6 +2188,7 @@ LynxResult execute_repair_core(
             shard_bytes,
             verify_witness,
             engine_target_auth,
+            exec,
             sub_ws,
             sub_ws_bytes);
     } else {
@@ -2268,7 +2291,7 @@ LynxResult execute_repair_core(
         if (sub_ws == nullptr) {
             return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
         }
-        run_rc = lynx_internal::lrc::lrc_repair_subpackets(
+        run_rc = lynx_internal::lrc::lrc_repair_subpackets_mt(
             lrc_plan,
             plan->kt,
             schedule->repair_erased,
@@ -2276,6 +2299,7 @@ LynxResult execute_repair_core(
             helper_pkts,
             decode_dst,
             shard_bytes,
+            exec,
             sub_ws,
             sub_ws_bytes);
     }
@@ -2492,7 +2516,7 @@ LynxResult execute_ec_core(
                 staged_ro[i]      = {staged_ptrs[i], shard_bytes};
                 clay_direct_rw[i] = out_view->buffers[i];
             }
-            ClayApiParityCtx pctx{&ceng, sub_bytes, sub_ws, sub_ws_bytes};
+            ClayApiParityCtx pctx{&ceng, sub_bytes, exec, sub_ws, sub_ws_bytes};
             const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
             rc = lynx_internal::integrity::verify_and_commit_stripe(
                 ec->mode, plan->info.wire_hash, exec->auth, syndrome_is_zero,
@@ -2506,8 +2530,8 @@ LynxResult execute_ec_core(
             for (uint32_t i = 0u; i < n; ++i) {
                 ro_ptrs[i] = staged_ptrs[i];
             }
-            rc = lynx_clay::clay_engine_verify_stripe(
-                &ceng, ro_ptrs, sub_bytes, exec->auth, sub_ws, sub_ws_bytes);
+            rc = lynx_clay::clay_engine_verify_stripe_mt(
+                &ceng, ro_ptrs, sub_bytes, exec->auth, exec, sub_ws, sub_ws_bytes);
             if (rc != LYNX_SUCCESS) {
                 return rc;
             }
@@ -2539,7 +2563,7 @@ LynxResult execute_ec_core(
 
     uint32_t err_nodes[lynx::cyclic::kMaxParity];
     uint32_t err_cnt = 0u;
-    rc = lynx::cyclic::cyclic_engine_decode(
+    rc = lynx::cyclic::cyclic_engine_decode_mt(
         cyc,
         staged_ptrs,
         (erased_cnt > 0u) ? erased_nodes : nullptr,
@@ -2548,6 +2572,7 @@ LynxResult execute_ec_core(
         ec->mode,
         allow_silent,
         exec->auth,
+        exec,
         sub_ws,
         sub_ws_bytes,
         allow_silent ? err_nodes : nullptr,
@@ -3134,16 +3159,34 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
     switch (op) {
         case LYNX_OP_ENCODE: {
             if (plan->family == LYNX_CODE_CLAY) {
-                eng_ws = lynx_clay::clay_engine_workspace_bytes(
-                    &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_ENCODE, 0u);
+                eng_ws = (workers > 1u)
+                             ? lynx_clay::clay_engine_workspace_bytes_mt(
+                                   &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_ENCODE,
+                                   sub_bytes, 0u, workers)
+                             : lynx_clay::clay_engine_workspace_bytes(
+                                   &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_ENCODE, 0u);
+                if (eng_ws == 0u) return LYNX_OVERFLOW;
             } else if (plan->family == LYNX_CODE_WIDE) {
-                const LynxResult crc = lynx::cyclic::cyclic_engine_workspace_bytes(
-                    as_cyclic_plan(plan)->engine, lynx::cyclic::CYCLIC_OP_ENCODE, shard_bytes, &eng_ws);
+                const LynxResult crc = (workers > 1u)
+                                           ? lynx::cyclic::cyclic_engine_workspace_bytes_mt(
+                                                 as_cyclic_plan(plan)->engine,
+                                                 lynx::cyclic::CYCLIC_OP_ENCODE,
+                                                 shard_bytes, workers, &eng_ws)
+                                           : lynx::cyclic::cyclic_engine_workspace_bytes(
+                                                 as_cyclic_plan(plan)->engine,
+                                                 lynx::cyclic::CYCLIC_OP_ENCODE,
+                                                 shard_bytes, &eng_ws);
                 if (crc != LYNX_SUCCESS) return crc;
             } else {
+                const std::size_t lrc_ws =
+                    (workers > 1u)
+                        ? query_lrc_mt_workspace(
+                              as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_ENCODE, shard_bytes, workers)
+                        : as_lrc_plan(plan)->ws_encode;
                 std::size_t lrc_p = 0u;
-                if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_add_sz(lrc_p, as_lrc_plan(plan)->ws_encode, &eng_ws)) {
+                if (lrc_ws == 0u ||
+                    !checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
+                    !checked_add_sz(lrc_p, lrc_ws, &eng_ws)) {
                     return LYNX_OVERFLOW;
                 }
             }
@@ -3160,16 +3203,34 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
 
         case LYNX_OP_VERIFY: {
             if (plan->family == LYNX_CODE_CLAY) {
-                eng_ws = lynx_clay::clay_engine_workspace_bytes(
-                    &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY, 0u);
+                eng_ws = (workers > 1u)
+                             ? lynx_clay::clay_engine_workspace_bytes_mt(
+                                   &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY,
+                                   sub_bytes, 0u, workers)
+                             : lynx_clay::clay_engine_workspace_bytes(
+                                   &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY, 0u);
+                if (eng_ws == 0u) return LYNX_OVERFLOW;
             } else if (plan->family == LYNX_CODE_WIDE) {
-                const LynxResult crc = lynx::cyclic::cyclic_engine_workspace_bytes(
-                    as_cyclic_plan(plan)->engine, lynx::cyclic::CYCLIC_OP_VERIFY, shard_bytes, &eng_ws);
+                const LynxResult crc = (workers > 1u)
+                                           ? lynx::cyclic::cyclic_engine_workspace_bytes_mt(
+                                                 as_cyclic_plan(plan)->engine,
+                                                 lynx::cyclic::CYCLIC_OP_VERIFY,
+                                                 shard_bytes, workers, &eng_ws)
+                                           : lynx::cyclic::cyclic_engine_workspace_bytes(
+                                                 as_cyclic_plan(plan)->engine,
+                                                 lynx::cyclic::CYCLIC_OP_VERIFY,
+                                                 shard_bytes, &eng_ws);
                 if (crc != LYNX_SUCCESS) return crc;
             } else {
+                const std::size_t lrc_ws =
+                    (workers > 1u)
+                        ? query_lrc_mt_workspace(
+                              as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_VERIFY, shard_bytes, workers)
+                        : as_lrc_plan(plan)->ws_verify;
                 std::size_t lrc_p = 0u;
-                if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_add_sz(lrc_p, as_lrc_plan(plan)->ws_verify, &eng_ws)) {
+                if (lrc_ws == 0u ||
+                    !checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
+                    !checked_add_sz(lrc_p, lrc_ws, &eng_ws)) {
                     return LYNX_OVERFLOW;
                 }
             }
@@ -3271,13 +3332,22 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
             }
 
             if (plan->family == LYNX_CODE_CLAY) {
-                eng_ws = lynx_clay::clay_engine_coalesced_repair_workspace_bytes(
-                    &as_clay_plan(plan)->engine,
-                    sub_bytes,
-                    rep_cnt,
-                    ex_cnt,
-                    logical_b,
-                    true);
+                eng_ws = (workers > 1u)
+                             ? lynx_clay::clay_engine_coalesced_repair_workspace_bytes_mt(
+                                   &as_clay_plan(plan)->engine,
+                                   sub_bytes,
+                                   rep_cnt,
+                                   ex_cnt,
+                                   logical_b,
+                                   true,
+                                   workers)
+                             : lynx_clay::clay_engine_coalesced_repair_workspace_bytes(
+                                   &as_clay_plan(plan)->engine,
+                                   sub_bytes,
+                                   rep_cnt,
+                                   ex_cnt,
+                                   logical_b,
+                                   true);
                 if (eng_ws == 0u) {
                     return LYNX_OVERFLOW;
                 }
@@ -3294,13 +3364,19 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                     tmp_co.map          = const_cast<lynx_piece_t*>(schedule->info.map);
                     tmp_co.map_cap      = schedule->info.map_count;
                     tmp_co.map_count    = schedule->info.map_count;
-                    const LynxResult crc = lynx::cyclic::cyclic_engine_repair_from_sources_workspace_bytes(
-                        cyc, rep_cnt, &tmp_co, shard_bytes, &eng_ws);
+                    const LynxResult crc = (workers > 1u)
+                                               ? lynx::cyclic::cyclic_engine_repair_from_sources_workspace_bytes_mt(
+                                                     cyc, rep_cnt, &tmp_co, shard_bytes, workers, &eng_ws)
+                                               : lynx::cyclic::cyclic_engine_repair_from_sources_workspace_bytes(
+                                                     cyc, rep_cnt, &tmp_co, shard_bytes, &eng_ws);
                     if (crc != LYNX_SUCCESS) return crc;
                 } else {
                     std::size_t base_rep = 0u;
-                    const LynxResult crc = lynx::cyclic::cyclic_engine_workspace_bytes(
-                        cyc, lynx::cyclic::CYCLIC_OP_REPAIR, shard_bytes, &base_rep);
+                    const LynxResult crc = (workers > 1u)
+                                               ? lynx::cyclic::cyclic_engine_workspace_bytes_mt(
+                                                     cyc, lynx::cyclic::CYCLIC_OP_REPAIR, shard_bytes, workers, &base_rep)
+                                               : lynx::cyclic::cyclic_engine_workspace_bytes(
+                                                     cyc, lynx::cyclic::CYCLIC_OP_REPAIR, shard_bytes, &base_rep);
                     if (crc != LYNX_SUCCESS) return crc;
                     std::size_t sub_ptrs = 0u;
                     if (!checked_mul_sz(static_cast<std::size_t>(plan->n) * plan->alpha,
@@ -3319,6 +3395,14 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                     return LYNX_OVERFLOW;
                 }
             } else {
+                const std::size_t lrc_ws =
+                    (workers > 1u)
+                        ? query_lrc_mt_workspace(
+                              as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_REPAIR_SUBPKT, shard_bytes, workers)
+                        : as_lrc_plan(plan)->ws_repair;
+                if (lrc_ws == 0u) {
+                    return LYNX_OVERFLOW;
+                }
                 std::size_t lrc_p = 0u;
                 std::size_t ex_ro_b = 0u;
                 std::size_t h_ptrs = 0u;
@@ -3337,7 +3421,7 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                     !checked_add_sz(eng_ws, h_ptrs, &eng_ws) ||
                     !checked_add_sz(eng_ws, logical_b, &eng_ws) ||
                     !checked_add_sz(eng_ws, ex_pad, &eng_ws) ||
-                    !checked_add_sz(eng_ws, as_lrc_plan(plan)->ws_repair, &eng_ws)) {
+                    !checked_add_sz(eng_ws, lrc_ws, &eng_ws)) {
                     return LYNX_OVERFLOW;
                 }
             }
@@ -3363,16 +3447,26 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
             if (plan->family == LYNX_CODE_CLAY) {
                 const std::size_t bdd_ws = lynx_clay::clay_workspace_bytes(
                     &as_clay_plan(plan)->engine.base, lynx_clay::CLAY_OP_CORRECT);
-                const std::size_t ver_ws = lynx_clay::clay_engine_workspace_bytes(
-                    &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY, 0u);
+                const std::size_t ver_ws =
+                    (workers > 1u)
+                        ? lynx_clay::clay_engine_workspace_bytes_mt(
+                              &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY,
+                              sub_bytes, 0u, workers)
+                        : lynx_clay::clay_engine_workspace_bytes(
+                              &as_clay_plan(plan)->engine, lynx_clay::CLAY_ENGINE_OP_VERIFY, 0u);
+                if (ver_ws == 0u) return LYNX_OVERFLOW;
                 eng_ws = (bdd_ws > ver_ws) ? bdd_ws : ver_ws;
             } else if (plan->family == LYNX_CODE_WIDE) {
                 const lynx::cyclic::CyclicEngineOp cop =
                     (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16)
                         ? lynx::cyclic::CYCLIC_OP_DECODE_ERASURES
                         : lynx::cyclic::CYCLIC_OP_DECODE_BDD;
-                const LynxResult crc = lynx::cyclic::cyclic_engine_workspace_bytes(
-                    as_cyclic_plan(plan)->engine, cop, shard_bytes, &eng_ws);
+                const LynxResult crc =
+                    (workers > 1u && cop == lynx::cyclic::CYCLIC_OP_DECODE_ERASURES)
+                        ? lynx::cyclic::cyclic_engine_workspace_bytes_mt(
+                              as_cyclic_plan(plan)->engine, cop, shard_bytes, workers, &eng_ws)
+                        : lynx::cyclic::cyclic_engine_workspace_bytes(
+                              as_cyclic_plan(plan)->engine, cop, shard_bytes, &eng_ws);
                 if (crc != LYNX_SUCCESS) return crc;
             } else {
                 std::size_t lrc_p = 0u;
@@ -3477,15 +3571,15 @@ LYNX_API LynxResult LYNX_CALL lynx_encode(
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
         if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-        rc = lynx_clay::clay_engine_encode(
-            &as_clay_plan(plan)->engine, data_ptrs, par_ptrs, sub_bytes, sub_ws, sub_ws_bytes);
+        rc = lynx_clay::clay_engine_encode_mt(
+            &as_clay_plan(plan)->engine, data_ptrs, par_ptrs, sub_bytes, exec, sub_ws, sub_ws_bytes);
     } else if (plan->family == LYNX_CODE_WIDE) {
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
         if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-        rc = lynx::cyclic::cyclic_engine_encode(
-            as_cyclic_plan(plan)->engine, data_ptrs, par_ptrs, shard_bytes, sub_ws, sub_ws_bytes);
+        rc = lynx::cyclic::cyclic_engine_encode_mt(
+            as_cyclic_plan(plan)->engine, data_ptrs, par_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
     } else {
         lynx_internal::lrc::LrcPlan* lrc_plan = nullptr;
         rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), arena, &lrc_plan);
@@ -3494,9 +3588,9 @@ LYNX_API LynxResult LYNX_CALL lynx_encode(
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
         if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-        rc = lynx_internal::lrc::lrc_encode(
+        rc = lynx_internal::lrc::lrc_encode_mt(
             lrc_plan, plan->kt, data_ptrs, par_ptrs, par_ptrs + plan->l,
-            shard_bytes, sub_ws, sub_ws_bytes);
+            shard_bytes, exec, sub_ws, sub_ws_bytes);
     }
 
     if (rc == LYNX_SUCCESS) {
@@ -4458,16 +4552,16 @@ LYNX_API LynxResult LYNX_CALL lynx_verify(
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
         if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-        return lynx_clay::clay_engine_verify_stripe(
-            &as_clay_plan(plan)->engine, ptrs, sub_bytes, exec->auth, sub_ws, sub_ws_bytes);
+        return lynx_clay::clay_engine_verify_stripe_mt(
+            &as_clay_plan(plan)->engine, ptrs, sub_bytes, exec->auth, exec, sub_ws, sub_ws_bytes);
     }
     if (plan->family == LYNX_CODE_WIDE) {
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
         if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-        return lynx::cyclic::cyclic_engine_verify_stripe(
-            as_cyclic_plan(plan)->engine, ptrs, shard_bytes, exec->auth, sub_ws, sub_ws_bytes);
+        return lynx::cyclic::cyclic_engine_verify_stripe_mt(
+            as_cyclic_plan(plan)->engine, ptrs, shard_bytes, exec->auth, exec, sub_ws, sub_ws_bytes);
     }
 
     /* Active LRC: full parity verify + mandatory A3 stripe SHA-256 when auth != NULL. */
@@ -4479,7 +4573,8 @@ LYNX_API LynxResult LYNX_CALL lynx_verify(
     bump_remaining(arena, &sub_ws, &sub_ws_bytes);
     if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
-    rc = lynx_internal::lrc::lrc_verify(lrc_plan, plan->kt, ptrs, shard_bytes, sub_ws, sub_ws_bytes);
+    rc = lynx_internal::lrc::lrc_verify_mt(
+        lrc_plan, plan->kt, ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
     if (rc != LYNX_SUCCESS) {
         return rc;
     }

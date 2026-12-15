@@ -257,6 +257,80 @@ LynxResult clay_engine_decode_vtc(
     void*                   workspace,
     std::size_t             workspace_bytes) noexcept;
 
+/* ========================================================================== */
+/* Caller-Scheduled Strip-Parallel Execution (lynx_exec_t::parallel_for)      */
+/* ========================================================================== */
+
+std::size_t clay_engine_workspace_bytes_mt(
+    const ClayEnginePlan* plan,
+    ClayEngineOp          op,
+    std::size_t           subpacket_bytes,
+    std::size_t           aux_param,
+    uint32_t              workers) noexcept;
+
+std::size_t clay_engine_coalesced_repair_workspace_bytes_mt(
+    const ClayEnginePlan* plan,
+    std::size_t           subpacket_bytes,
+    uint32_t              num_erased,
+    std::size_t           exact_count,
+    std::size_t           max_stitched_bytes,
+    bool                  with_target_vtc,
+    uint32_t              workers) noexcept;
+
+LynxResult clay_engine_encode_mt(
+    const ClayEnginePlan* plan,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       parity_shards,
+    std::size_t           subpacket_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+LynxResult clay_engine_repair_single_mt(
+    const ClayEnginePlan* plan,
+    uint32_t              failed_node,
+    const uint8_t* const* helper_subpackets,
+    uint8_t*              out_repaired_shard,
+    std::size_t           subpacket_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+LynxResult clay_engine_repair_from_coalesced_mt(
+    const ClayEnginePlan*                     plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    std::size_t                               source_buffer_count,
+    uint8_t* const*                           out_recovered,
+    std::size_t                               subpacket_bytes,
+    const lynx_integrity_t*                   helper_auth,
+    const lynx_integrity_t*                   target_auth,
+    const lynx_exec_t*                        exec,
+    void*                                     workspace,
+    std::size_t                               workspace_bytes) noexcept;
+
+LynxResult clay_engine_decode_mt(
+    const ClayEnginePlan* plan,
+    const uint32_t*       erased_nodes,
+    uint32_t              num_erased,
+    const uint8_t* const* in_shards,
+    uint8_t* const*       out_recovered,
+    std::size_t           subpacket_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+LynxResult clay_engine_verify_stripe_mt(
+    const ClayEnginePlan*   plan,
+    const uint8_t* const*   all_shards,
+    std::size_t             subpacket_bytes,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    std::size_t             workspace_bytes) noexcept;
+
 } // namespace lynx_clay
 
 #endif /* LYNX_PROFILES_CLAY_ENGINE_HPP */

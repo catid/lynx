@@ -222,6 +222,12 @@ std::size_t lrc_workspace_bytes(
     LrcOp          op,
     std::size_t    shard_bytes) noexcept;
 
+std::size_t lrc_workspace_bytes_mt(
+    const LrcPlan* plan,
+    LrcOp          op,
+    std::size_t    shard_bytes,
+    uint32_t       workers) noexcept;
+
 /* ========================================================================== */
 /* Core Encode, Verify, Sub-Packet Repair & Multi-Loss Decode (7-ISA Routed)  */
 /* ========================================================================== */
@@ -300,6 +306,51 @@ LynxResult lrc_decode_erased(
     const uint8_t* const* in_shards,
     uint8_t* const*       out_recovered,
     std::size_t           shard_bytes,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+/* Caller-scheduled strip-parallel execution via lynx_exec_t::parallel_for (0 alloc, 1T bit-exact). */
+LynxResult lrc_encode_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+LynxResult lrc_verify_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint8_t* const* all_shards,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+LynxResult lrc_repair_subpackets_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept;
+
+LynxResult lrc_decode_erased_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    const uint8_t* const* in_shards,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
     void*                 workspace,
     std::size_t           workspace_bytes) noexcept;
 

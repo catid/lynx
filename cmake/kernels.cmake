@@ -12,15 +12,18 @@ lynx_add_sources(ISA SCALAR
 if(LYNX_ARCH_X86_64)
     lynx_add_sources(ISA SSSE3
         src/kernels/kernels_ssse3.cpp
+        src/integrity/lynx_sha256_ssse3.cpp
     )
     lynx_add_sources(ISA AVX2
         src/kernels/kernels_avx2.cpp
+        src/integrity/lynx_sha256_avx2.cpp
     )
     lynx_add_sources(ISA AVX2_GFNI
         src/kernels/kernels_avx2_gfni.cpp
     )
     lynx_add_sources(ISA AVX512
         src/kernels/kernels_avx512.cpp
+        src/integrity/lynx_sha256_avx512.cpp
     )
     lynx_add_sources(ISA AVX512_GFNI
         src/kernels/kernels_avx512_gfni.cpp
@@ -42,6 +45,7 @@ endif()
 if(LYNX_ARCH_ARM64)
     lynx_add_sources(ISA NEON
         src/kernels/kernels_neon.cpp
+        src/integrity/lynx_sha256_neon.cpp
     )
     target_compile_definitions(lynx PRIVATE LYNX_HAS_NEON_KERNELS=1)
     if(TARGET lynx_shared)

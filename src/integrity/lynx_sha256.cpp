@@ -9,6 +9,7 @@
 #define LYNX_ENFORCE_BASELINE_TU 1
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
+#include "integrity/lynx_sha256_mb.hpp"
 
 #include <cstring>
 
@@ -232,6 +233,358 @@ inline bool addr_spans_overlap(const AddrSpan& a, const AddrSpan& b) noexcept {
         return false;
     }
     return a.lo < b.hi && b.lo < a.hi;
+}
+
+constexpr uint32_t kSha256InitState[8] = {
+    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+    0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+};
+
+using Sha256MbCompressFn = void (*)(
+    uint32_t*            state_flat,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept;
+
+#if defined(LYNX_HAS_SSSE3_KERNELS)
+void wrap_sha256_x4_ssse3(
+    uint32_t*            state_flat,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept {
+    sha256_compress_x4_ssse3(reinterpret_cast<uint32_t (*)[4]>(state_flat), blocks, num_blocks);
+}
+#endif
+
+#if defined(LYNX_HAS_AVX2_KERNELS)
+void wrap_sha256_x8_avx2(
+    uint32_t*            state_flat,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept {
+    sha256_compress_x8_avx2(reinterpret_cast<uint32_t (*)[8]>(state_flat), blocks, num_blocks);
+}
+#endif
+
+#if defined(LYNX_HAS_AVX512_KERNELS)
+void wrap_sha256_x16_avx512(
+    uint32_t*            state_flat,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept {
+    sha256_compress_x16_avx512(reinterpret_cast<uint32_t (*)[16]>(state_flat), blocks, num_blocks);
+}
+#endif
+
+#if defined(LYNX_HAS_NEON_KERNELS)
+void wrap_sha256_x4_neon(
+    uint32_t*            state_flat,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept {
+    sha256_compress_x4_neon(reinterpret_cast<uint32_t (*)[4]>(state_flat), blocks, num_blocks);
+}
+#endif
+
+bool select_sha256_mb_backend(
+    LynxCpuIsa          requested_isa,
+    std::size_t*        out_lanes,
+    Sha256MbCompressFn* out_fn) noexcept {
+    LynxCpuIsa isa = requested_isa;
+    if (isa == LYNX_ISA_AUTO) {
+        isa = active_kernel_table().isa;
+    } else if (!isa_is_supported(isa)) {
+        return false;
+    }
+
+    switch (isa) {
+#if defined(LYNX_HAS_AVX512_KERNELS)
+        case LYNX_ISA_AVX512:
+        case LYNX_ISA_AVX512_GFNI:
+            *out_lanes = 16u;
+            *out_fn    = &wrap_sha256_x16_avx512;
+            return true;
+#endif
+#if defined(LYNX_HAS_AVX2_KERNELS)
+        case LYNX_ISA_AVX2:
+        case LYNX_ISA_AVX2_GFNI:
+            *out_lanes = 8u;
+            *out_fn    = &wrap_sha256_x8_avx2;
+            return true;
+#endif
+#if defined(LYNX_HAS_SSSE3_KERNELS)
+        case LYNX_ISA_SSSE3:
+            *out_lanes = 4u;
+            *out_fn    = &wrap_sha256_x4_ssse3;
+            return true;
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+        case LYNX_ISA_NEON:
+            *out_lanes = 4u;
+            *out_fn    = &wrap_sha256_x4_neon;
+            return true;
+#endif
+        case LYNX_ISA_SCALAR:
+            *out_lanes = 1u;
+            *out_fn    = nullptr;
+            return true;
+        default:
+            return false;
+    }
+}
+
+void build_leaf_header_bytes(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    uint64_t            leaf_generation,
+    const lynx_range_t& range,
+    uint8_t             out_hdr[81]) noexcept {
+    std::memcpy(out_hdr, LYNX_LEAF_DIGEST_DOMAIN, LYNX_LEAF_DIGEST_DOMAIN_BYTES);
+    std::memcpy(out_hdr + 13u, wire_hash.bytes, LYNX_HASH_BYTES);
+    sha_store_le64(out_hdr + 45u, stripe_id);
+    sha_store_le64(out_hdr + 53u, leaf_generation);
+    sha_store_le32(out_hdr + 61u, range.node);
+    sha_store_le64(out_hdr + 65u, range.off);
+    sha_store_le64(out_hdr + 73u, range.len);
+}
+
+void build_stripe_header_bytes(
+    const lynx_hash_t& wire_hash,
+    uint64_t           stripe_id,
+    uint64_t           generation,
+    uint8_t            out_hdr[63]) noexcept {
+    std::memcpy(out_hdr, LYNX_STRIPE_DIGEST_DOMAIN, LYNX_STRIPE_DIGEST_DOMAIN_BYTES);
+    std::memcpy(out_hdr + 15u, wire_hash.bytes, LYNX_HASH_BYTES);
+    sha_store_le64(out_hdr + 47u, stripe_id);
+    sha_store_le64(out_hdr + 55u, generation);
+}
+
+/*
+ * Zero-allocation segmented multi-buffer FIPS 180-4 SHA-256 streamer (`1 <= active <= lanes <= 16`).
+ *   - For leaves (`is_leaf == true`): `hdrs[l]` has 81 B and `seg_count == 1` (`segs[l]` is leaf payload).
+ *   - For stripes (`is_leaf == false`): `hdrs[l]` has 63 B and `seg_count == k` (`segs[l * k + s]` is shard `s`).
+ * Streams sequential 64 B blocks zero-copy directly from caller buffers whenever active lanes are aligned!
+ */
+void hash_segmented_chunk_mb(
+    std::size_t        lanes,
+    std::size_t        active,
+    Sha256MbCompressFn compress_fn,
+    bool               is_leaf,
+    const uint8_t      hdrs[16][81],
+    const lynx_ro_t*   segs,
+    std::size_t        seg_count,
+    std::size_t        seg_stride,
+    lynx_hash_t*       out_digests) noexcept {
+    alignas(64) uint32_t st[8u * 16u];
+    alignas(64) uint8_t  lane_buf[16u][64u];
+    alignas(64) uint8_t  dummy_blk[64u]{};
+
+    std::size_t buf_len[16u]{};
+    std::size_t seg_idx[16u]{};
+    std::size_t seg_off[16u]{};
+    uint64_t    total_bytes[16u]{};
+    bool        padded_0x80[16u]{};
+    bool        done[16u]{};
+
+    for (std::size_t r = 0u; r < 8u; ++r) {
+        for (std::size_t l = 0u; l < lanes; ++l) {
+            st[r * lanes + l] = kSha256InitState[r];
+        }
+    }
+    for (std::size_t l = 0u; l < lanes; ++l) {
+        done[l] = (l >= active);
+    }
+
+    const std::size_t hdr_len = is_leaf ? 81u : 63u;
+    for (std::size_t l = 0u; l < active; ++l) {
+        uint64_t tot = static_cast<uint64_t>(hdr_len);
+        for (std::size_t s = 0u; s < seg_count; ++s) {
+            tot += static_cast<uint64_t>(segs[l * seg_stride + s].bytes);
+        }
+        total_bytes[l] = tot;
+    }
+
+    const uint8_t* blk_ptrs[16u]{};
+    if (hdr_len >= 64u) {
+        for (std::size_t l = 0u; l < lanes; ++l) {
+            blk_ptrs[l] = (l < active) ? hdrs[l] : hdrs[0];
+        }
+        compress_fn(st, blk_ptrs, 1u);
+        const std::size_t rem_hdr = hdr_len - 64u;
+        for (std::size_t l = 0u; l < active; ++l) {
+            std::memcpy(lane_buf[l], hdrs[l] + 64u, rem_hdr);
+            buf_len[l] = rem_hdr;
+        }
+    } else {
+        for (std::size_t l = 0u; l < active; ++l) {
+            std::memcpy(lane_buf[l], hdrs[l], hdr_len);
+            buf_len[l] = hdr_len;
+        }
+    }
+
+    for (;;) {
+        std::size_t ref_lane = lanes;
+        for (std::size_t l = 0u; l < active; ++l) {
+            if (done[l]) {
+                continue;
+            }
+            while (seg_idx[l] < seg_count &&
+                   seg_off[l] >= segs[l * seg_stride + seg_idx[l]].bytes) {
+                ++seg_idx[l];
+                seg_off[l] = 0u;
+            }
+            if (ref_lane == lanes) {
+                ref_lane = l;
+            }
+        }
+        if (ref_lane == lanes) {
+            break; /* All active lanes finalized! */
+        }
+
+        /* Check zero-copy multi-block direct-pointer fastpath across all unfinished lanes. */
+        bool can_bulk = true;
+        std::size_t min_blocks = SIZE_MAX;
+        for (std::size_t l = 0u; l < active; ++l) {
+            if (done[l]) {
+                continue;
+            }
+            if (buf_len[l] != 0u || seg_idx[l] >= seg_count) {
+                can_bulk = false;
+                break;
+            }
+            const std::size_t rem = segs[l * seg_stride + seg_idx[l]].bytes - seg_off[l];
+            if (rem < 64u) {
+                can_bulk = false;
+                break;
+            }
+            const std::size_t nblk = rem / 64u;
+            if (nblk < min_blocks) {
+                min_blocks = nblk;
+            }
+        }
+
+        if (can_bulk && min_blocks > 0u && min_blocks != SIZE_MAX) {
+            uint32_t saved_st[8u][16u]{};
+            bool any_done = false;
+            const uint8_t* ref_ptr =
+                static_cast<const uint8_t*>(segs[ref_lane * seg_stride + seg_idx[ref_lane]].data) +
+                seg_off[ref_lane];
+
+            for (std::size_t l = 0u; l < lanes; ++l) {
+                if (l < active && !done[l]) {
+                    blk_ptrs[l] =
+                        static_cast<const uint8_t*>(segs[l * seg_stride + seg_idx[l]].data) +
+                        seg_off[l];
+                } else {
+                    blk_ptrs[l] = ref_ptr; /* Guaranteed >= min_blocks * 64 readable bytes! */
+                    if (l < active) {
+                        any_done = true;
+                        for (std::size_t r = 0u; r < 8u; ++r) {
+                            saved_st[r][l] = st[r * lanes + l];
+                        }
+                    }
+                }
+            }
+
+            compress_fn(st, blk_ptrs, min_blocks);
+
+            if (any_done) {
+                for (std::size_t l = 0u; l < active; ++l) {
+                    if (done[l]) {
+                        for (std::size_t r = 0u; r < 8u; ++r) {
+                            st[r * lanes + l] = saved_st[r][l];
+                        }
+                    }
+                }
+            }
+            const std::size_t adv = min_blocks * 64u;
+            for (std::size_t l = 0u; l < active; ++l) {
+                if (!done[l]) {
+                    seg_off[l] += adv;
+                }
+            }
+            continue;
+        }
+
+        /* Single-block boundary / FIPS 180-4 padding step. */
+        uint32_t saved_st[8u][16u]{};
+        bool will_finish[16u]{};
+        bool any_done = false;
+
+        for (std::size_t l = 0u; l < lanes; ++l) {
+            if (l >= active || done[l]) {
+                blk_ptrs[l] = dummy_blk;
+                if (l < active) {
+                    any_done = true;
+                    for (std::size_t r = 0u; r < 8u; ++r) {
+                        saved_st[r][l] = st[r * lanes + l];
+                    }
+                }
+                continue;
+            }
+
+            while (buf_len[l] < 64u && seg_idx[l] < seg_count) {
+                const lynx_ro_t& cur_seg = segs[l * seg_stride + seg_idx[l]];
+                if (seg_off[l] >= cur_seg.bytes) {
+                    ++seg_idx[l];
+                    seg_off[l] = 0u;
+                    continue;
+                }
+                const std::size_t avail = cur_seg.bytes - seg_off[l];
+                const std::size_t space = 64u - buf_len[l];
+                const std::size_t take  = (avail < space) ? avail : space;
+                std::memcpy(
+                    lane_buf[l] + buf_len[l],
+                    static_cast<const uint8_t*>(cur_seg.data) + seg_off[l],
+                    take);
+                buf_len[l] += take;
+                seg_off[l] += take;
+                if (seg_off[l] == cur_seg.bytes) {
+                    ++seg_idx[l];
+                    seg_off[l] = 0u;
+                }
+            }
+
+            if (buf_len[l] == 64u) {
+                buf_len[l] = 0u;
+            } else {
+                if (!padded_0x80[l]) {
+                    lane_buf[l][buf_len[l]++] = 0x80u;
+                    padded_0x80[l] = true;
+                }
+                if (buf_len[l] > 56u) {
+                    std::memset(lane_buf[l] + buf_len[l], 0, 64u - buf_len[l]);
+                    buf_len[l] = 0u;
+                } else {
+                    std::memset(lane_buf[l] + buf_len[l], 0, 56u - buf_len[l]);
+                    const uint64_t bit_len = total_bytes[l] << 3u;
+                    sha_store_be32(lane_buf[l] + 56u, static_cast<uint32_t>(bit_len >> 32u));
+                    sha_store_be32(lane_buf[l] + 60u, static_cast<uint32_t>(bit_len & 0xFFFFFFFFu));
+                    buf_len[l]     = 0u;
+                    will_finish[l] = true;
+                }
+            }
+            blk_ptrs[l] = lane_buf[l];
+        }
+
+        compress_fn(st, blk_ptrs, 1u);
+
+        if (any_done) {
+            for (std::size_t l = 0u; l < active; ++l) {
+                if (done[l]) {
+                    for (std::size_t r = 0u; r < 8u; ++r) {
+                        st[r * lanes + l] = saved_st[r][l];
+                    }
+                }
+            }
+        }
+        for (std::size_t l = 0u; l < active; ++l) {
+            if (will_finish[l]) {
+                done[l] = true;
+            }
+        }
+    }
+
+    for (std::size_t l = 0u; l < active; ++l) {
+        for (unsigned r = 0u; r < 8u; ++r) {
+            sha_store_be32(out_digests[l].bytes + r * 4u, st[r * lanes + l]);
+        }
+    }
 }
 
 } // namespace
@@ -487,12 +840,202 @@ LynxResult compute_leaf_digest(
     return LYNX_SUCCESS;
 }
 
-LynxResult verify_leaf_digests(
+LynxResult compute_leaf_digests_batch(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    const uint64_t*     leaf_generations,
+    const lynx_range_t* ranges,
+    const lynx_ro_t*    payloads,
+    std::size_t         count,
+    lynx_hash_t*        out_digests,
+    LynxCpuIsa          isa) noexcept {
+    if (count == 0u || leaf_generations == nullptr || ranges == nullptr ||
+        payloads == nullptr || out_digests == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (count > SIZE_MAX / sizeof(uint64_t) ||
+        count > SIZE_MAX / sizeof(lynx_range_t) ||
+        count > SIZE_MAX / sizeof(lynx_ro_t) ||
+        count > SIZE_MAX / sizeof(lynx_hash_t)) {
+        return LYNX_OVERFLOW;
+    }
+    for (std::size_t i = 0u; i < count; ++i) {
+        const LynxResult valid_rc =
+            validate_leaf_range_and_payload(ranges[i], payloads[i].data, payloads[i].bytes);
+        if (valid_rc != LYNX_SUCCESS) {
+            return valid_rc;
+        }
+    }
+
+    std::size_t lanes = 1u;
+    Sha256MbCompressFn compress_fn = nullptr;
+    if (!select_sha256_mb_backend(isa, &lanes, &compress_fn)) {
+        return LYNX_PLATFORM_UNSUPPORTED;
+    }
+
+    if (lanes <= 1u || compress_fn == nullptr || count == 1u) {
+        for (std::size_t i = 0u; i < count; ++i) {
+            const LynxResult rc = compute_leaf_digest(
+                wire_hash, stripe_id, leaf_generations[i], ranges[i],
+                payloads[i].data, payloads[i].bytes, &out_digests[i]);
+            if (rc != LYNX_SUCCESS) {
+                return rc;
+            }
+        }
+        return LYNX_SUCCESS;
+    }
+
+    for (std::size_t base = 0u; base < count; base += lanes) {
+        const std::size_t active = ((count - base) < lanes) ? (count - base) : lanes;
+        alignas(64) uint8_t hdrs[16u][81u]{};
+        for (std::size_t l = 0u; l < active; ++l) {
+            build_leaf_header_bytes(
+                wire_hash, stripe_id, leaf_generations[base + l], ranges[base + l], hdrs[l]);
+        }
+        hash_segmented_chunk_mb(
+            lanes, active, compress_fn, true, hdrs,
+            payloads + base, 1u, 1u, out_digests + base);
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult compute_stripe_digests_batch(
+    const lynx_hash_t& wire_hash,
+    const uint64_t*    stripe_ids,
+    const uint64_t*    generations,
+    const lynx_ro_t*   batch_data_shards,
+    std::size_t        batch_count,
+    std::size_t        k,
+    std::size_t        shard_bytes,
+    lynx_hash_t*       out_digests,
+    LynxCpuIsa         isa) noexcept {
+    if (batch_count == 0u || stripe_ids == nullptr || generations == nullptr ||
+        batch_data_shards == nullptr || out_digests == nullptr ||
+        k == 0u || k > LYNX_MAX_NODES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!stripe_digest_len_fits(k, shard_bytes) ||
+        batch_count > SIZE_MAX / k ||
+        (batch_count * k) > SIZE_MAX / sizeof(lynx_ro_t) ||
+        batch_count > SIZE_MAX / sizeof(lynx_hash_t)) {
+        return LYNX_OVERFLOW;
+    }
+    for (std::size_t b = 0u; b < batch_count; ++b) {
+        const lynx_ro_t* row = batch_data_shards + b * k;
+        for (std::size_t d = 0u; d < k; ++d) {
+            if (row[d].bytes != 0u && row[d].data == nullptr) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+            if (row[d].bytes != shard_bytes) {
+                return LYNX_INVALID_SIZE;
+            }
+        }
+    }
+
+    std::size_t lanes = 1u;
+    Sha256MbCompressFn compress_fn = nullptr;
+    if (!select_sha256_mb_backend(isa, &lanes, &compress_fn)) {
+        return LYNX_PLATFORM_UNSUPPORTED;
+    }
+
+    if (lanes <= 1u || compress_fn == nullptr || batch_count == 1u) {
+        for (std::size_t b = 0u; b < batch_count; ++b) {
+            const LynxResult rc = compute_stripe_digest(
+                wire_hash, stripe_ids[b], generations[b],
+                batch_data_shards + b * k, k, shard_bytes, &out_digests[b]);
+            if (rc != LYNX_SUCCESS) {
+                return rc;
+            }
+        }
+        return LYNX_SUCCESS;
+    }
+
+    for (std::size_t base = 0u; base < batch_count; base += lanes) {
+        const std::size_t active = ((batch_count - base) < lanes) ? (batch_count - base) : lanes;
+        alignas(64) uint8_t hdrs[16u][81u]{};
+        for (std::size_t l = 0u; l < active; ++l) {
+            build_stripe_header_bytes(
+                wire_hash, stripe_ids[base + l], generations[base + l], hdrs[l]);
+        }
+        hash_segmented_chunk_mb(
+            lanes, active, compress_fn, false, hdrs,
+            batch_data_shards + base * k, k, k, out_digests + base);
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult verify_stripe_digests_batch(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auths,
+    const lynx_ro_t*        batch_data_shards,
+    std::size_t             batch_count,
+    std::size_t             k,
+    std::size_t             shard_bytes,
+    bool*                   out_matches,
+    LynxCpuIsa              isa) noexcept {
+    if (auths == nullptr) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (batch_count == 0u || batch_data_shards == nullptr || out_matches == nullptr ||
+        k == 0u || k > LYNX_MAX_NODES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    for (std::size_t b = 0u; b < batch_count; ++b) {
+        if (auths[b].struct_size != sizeof(lynx_integrity_t)) {
+            return LYNX_ABI_MISMATCH;
+        }
+        if (auths[b].scheme != LYNX_STRIPE_SHA256) {
+            return LYNX_AUTH_REQUIRED;
+        }
+        if (auths[b].leaves != nullptr || auths[b].leaf_count != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+    }
+    if (!stripe_digest_len_fits(k, shard_bytes) ||
+        batch_count > SIZE_MAX / k) {
+        return LYNX_OVERFLOW;
+    }
+
+    std::size_t lanes = 1u;
+    Sha256MbCompressFn compress_fn = nullptr;
+    if (!select_sha256_mb_backend(isa, &lanes, &compress_fn)) {
+        return LYNX_PLATFORM_UNSUPPORTED;
+    }
+
+    bool all_ok = true;
+    for (std::size_t base = 0u; base < batch_count; base += 16u) {
+        const std::size_t chunk = ((batch_count - base) < 16u) ? (batch_count - base) : 16u;
+        uint64_t    sids[16u]{};
+        uint64_t    gens[16u]{};
+        lynx_hash_t digests[16u]{};
+        for (std::size_t l = 0u; l < chunk; ++l) {
+            sids[l] = auths[base + l].stripe_id;
+            gens[l] = auths[base + l].generation;
+        }
+        const LynxResult rc = compute_stripe_digests_batch(
+            wire_hash, sids, gens, batch_data_shards + base * k,
+            chunk, k, shard_bytes, digests, isa);
+        if (rc != LYNX_SUCCESS) {
+            return rc;
+        }
+        for (std::size_t l = 0u; l < chunk; ++l) {
+            const bool match = digest_equal_ct(digests[l].bytes, auths[base + l].expected_digest.bytes);
+            out_matches[base + l] = match;
+            if (!match) {
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+}
+
+LynxResult verify_leaf_digests_for_isa(
     const lynx_hash_t&      wire_hash,
     const lynx_integrity_t* auth,
     const lynx_range_t*     ranges,
     const lynx_ro_t*        payloads,
-    std::size_t             count) noexcept {
+    std::size_t             count,
+    LynxCpuIsa              isa) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -531,25 +1074,65 @@ LynxResult verify_leaf_digests(
         }
     }
 
+    std::size_t lanes = 1u;
+    Sha256MbCompressFn compress_fn = nullptr;
+    if (!select_sha256_mb_backend(isa, &lanes, &compress_fn)) {
+        return LYNX_PLATFORM_UNSUPPORTED;
+    }
+
     bool all_match = true;
-    for (std::size_t i = 0u; i < count; ++i) {
-        lynx_hash_t computed{};
-        const LynxResult rc = compute_leaf_digest(
-            wire_hash,
-            auth->stripe_id,
-            auth->leaves[i].generation,
-            ranges[i],
-            payloads[i].data,
-            payloads[i].bytes,
-            &computed);
-        if (rc != LYNX_SUCCESS) {
-            return rc;
+    if (lanes <= 1u || compress_fn == nullptr || count == 1u) {
+        for (std::size_t i = 0u; i < count; ++i) {
+            lynx_hash_t computed{};
+            const LynxResult rc = compute_leaf_digest(
+                wire_hash,
+                auth->stripe_id,
+                auth->leaves[i].generation,
+                ranges[i],
+                payloads[i].data,
+                payloads[i].bytes,
+                &computed);
+            if (rc != LYNX_SUCCESS) {
+                return rc;
+            }
+            if (!digest_equal_ct(computed.bytes, auth->leaves[i].digest.bytes)) {
+                all_match = false;
+            }
         }
-        if (!digest_equal_ct(computed.bytes, auth->leaves[i].digest.bytes)) {
-            all_match = false;
+        return all_match ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+    }
+
+    for (std::size_t base = 0u; base < count; base += lanes) {
+        const std::size_t active = ((count - base) < lanes) ? (count - base) : lanes;
+        alignas(64) uint8_t hdrs[16u][81u]{};
+        lynx_hash_t computed[16u];
+        for (std::size_t l = 0u; l < active; ++l) {
+            build_leaf_header_bytes(
+                wire_hash,
+                auth->stripe_id,
+                auth->leaves[base + l].generation,
+                ranges[base + l],
+                hdrs[l]);
+        }
+        hash_segmented_chunk_mb(
+            lanes, active, compress_fn, true, hdrs,
+            payloads + base, 1u, 1u, computed);
+        for (std::size_t l = 0u; l < active; ++l) {
+            if (!digest_equal_ct(computed[l].bytes, auth->leaves[base + l].digest.bytes)) {
+                all_match = false;
+            }
         }
     }
     return all_match ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+}
+
+LynxResult verify_leaf_digests(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    const lynx_range_t*     ranges,
+    const lynx_ro_t*        payloads,
+    std::size_t             count) noexcept {
+    return verify_leaf_digests_for_isa(wire_hash, auth, ranges, payloads, count, LYNX_ISA_AUTO);
 }
 
 LynxResult validate_ec_auth_preread(

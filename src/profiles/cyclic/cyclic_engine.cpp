@@ -3350,5 +3350,1792 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
     return LYNX_SUCCESS;
 }
 
+// ============================================================================
+// Strip-Parallel (LX-MT) Engine Implementation (0 edits to DFT/T16 SIMD leaves)
+// ============================================================================
+
+namespace {
+
+struct alignas(64) CycMtStatusSlot {
+    size_t     fail_tile;
+    LynxResult fail_rc;
+    uint32_t   has_tile0;
+    uint64_t   tile0_units_read;
+    uint8_t    pad_bytes[64u - sizeof(size_t) - sizeof(LynxResult) - sizeof(uint32_t) - sizeof(uint64_t)];
+};
+static_assert(sizeof(CycMtStatusSlot) == 64u, "CycMtStatusSlot must occupy one 64B cache line");
+
+struct CycMtGeometry {
+    bool     use_mt;
+    uint32_t eff_workers;
+    size_t   sub_bytes;
+    size_t   tile_sub_bytes;
+    size_t   tile_shard_bytes;
+    size_t   tile_count;
+    size_t   ptr_block_bytes;
+    size_t   stage_shards_per_worker;
+    size_t   backend_ws_bytes;
+    size_t   worker_stride_bytes;
+    size_t   status_bytes;
+    size_t   workers_pool_bytes;
+};
+
+LynxResult cyc_mt_validate_exec(const lynx_exec_t* exec, uint32_t* out_workers) noexcept {
+    if (exec == nullptr) {
+        *out_workers = 1u;
+        return LYNX_SUCCESS;
+    }
+    if (!detail::addr_span_valid(exec, sizeof(lynx_exec_t))) {
+        return LYNX_OVERFLOW;
+    }
+    if (exec->struct_size != sizeof(lynx_exec_t)) {
+        return LYNX_ABI_MISMATCH;
+    }
+    if (exec->workers == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (exec->parallel_for == nullptr && exec->workers != 1u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    *out_workers = exec->workers;
+    return LYNX_SUCCESS;
+}
+
+bool cyc_is_subk_repair(const CyclicEnginePlan& plan, uint32_t target_count) noexcept {
+    if (target_count == 1u) {
+        if (is_dft_profile(plan.profile) || is_t16_profile(plan.profile)) {
+            return true;
+        }
+        if (is_f2_profile(plan.profile) && f2_supports_sub_k_single_repair(plan.impl.f2)) {
+            return true;
+        }
+        return false;
+    }
+    if (target_count == 2u && is_t16_profile(plan.profile)) {
+        return true;
+    }
+    return false;
+}
+
+LynxResult cyc_mt_compute_pool_geometry(
+    const CyclicEnginePlan& plan,
+    CyclicEngineOp          op,
+    bool                    subk_mode,
+    uint32_t                stage_targets,
+    size_t                  shard_bytes,
+    uint32_t                workers,
+    CycMtGeometry*          out) noexcept {
+    CycMtGeometry g{};
+    size_t sub_bytes = 0u;
+    const LynxResult sz_rc = check_engine_shard_bytes(plan, shard_bytes, &sub_bytes);
+    if (sz_rc != LYNX_SUCCESS) {
+        return sz_rc;
+    }
+    g.sub_bytes = sub_bytes;
+    if (workers <= 1u || op == CYCLIC_OP_PLAN_REPAIR || op == CYCLIC_OP_DECODE_BDD) {
+        g.use_mt      = false;
+        g.eff_workers = 1u;
+        *out          = g;
+        return LYNX_SUCCESS;
+    }
+
+    const size_t sub_unit = (plan.alpha >= 1020u || sub_bytes < 128u) ? 16u : 64u;
+    if (sub_bytes < 2u * sub_unit) {
+        g.use_mt      = false;
+        g.eff_workers = 1u;
+        *out          = g;
+        return LYNX_SUCCESS;
+    }
+
+    size_t max_tile_shard = 16384u;
+    if (subk_mode) {
+        max_tile_shard = 65536u;
+    } else if (plan.alpha >= 1020u) {
+        max_tile_shard = 65536u;
+    }
+    size_t max_tile_sub = (max_tile_shard / plan.alpha / sub_unit) * sub_unit;
+    if (max_tile_sub < sub_unit) {
+        max_tile_sub = sub_unit;
+    }
+
+    size_t target_tiles = static_cast<size_t>(workers);
+    if (target_tiles <= (SIZE_MAX / 2u)) {
+        target_tiles *= 2u;
+    }
+    size_t tile_sub = (sub_bytes / target_tiles / sub_unit) * sub_unit;
+    if (tile_sub < sub_unit) {
+        tile_sub = sub_unit;
+    }
+    if (tile_sub > max_tile_sub) {
+        tile_sub = max_tile_sub;
+    }
+    if (tile_sub >= sub_bytes) {
+        tile_sub = ((sub_bytes / 2u) / sub_unit) * sub_unit;
+        if (tile_sub < sub_unit) {
+            tile_sub = sub_unit;
+        }
+    }
+
+    const size_t tile_count = (sub_bytes + tile_sub - 1u) / tile_sub;
+    const uint32_t eff_w = (static_cast<size_t>(workers) < tile_count)
+                               ? workers
+                               : static_cast<uint32_t>(tile_count);
+    if (eff_w <= 1u) {
+        g.use_mt      = false;
+        g.eff_workers = 1u;
+        *out          = g;
+        return LYNX_SUCCESS;
+    }
+
+    size_t tile_shard_raw = 0u;
+    size_t tile_shard_a64 = 0u;
+    if (!detail::checked_mul_sz(static_cast<size_t>(plan.alpha), tile_sub, &tile_shard_raw) ||
+        !detail::checked_align64_sz(tile_shard_raw, &tile_shard_a64)) {
+        return LYNX_OVERFLOW;
+    }
+
+    size_t ptr_cnt = 0u;
+    size_t stage_shards = 0u;
+    size_t b_ws = 0u;
+    if (op == CYCLIC_OP_ENCODE) {
+        ptr_cnt      = static_cast<size_t>(plan.k + plan.r);
+        stage_shards = static_cast<size_t>(plan.k + plan.r);
+        b_ws         = backend_encode_ws_bytes(plan);
+    } else if (op == CYCLIC_OP_VERIFY) {
+        ptr_cnt      = static_cast<size_t>(plan.n);
+        stage_shards = static_cast<size_t>(plan.n);
+        b_ws         = backend_verify_ws_bytes(plan);
+    } else if (op == CYCLIC_OP_REPAIR && subk_mode) {
+        // Zero-copy helper subpacket pointers + only 1 or 2 output tile shards!
+        ptr_cnt      = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha) +
+                       static_cast<size_t>(plan.n) + static_cast<size_t>(stage_targets);
+        stage_shards = static_cast<size_t>(stage_targets);
+        b_ws         = backend_repair_ws_bytes(plan);
+    } else {
+        const size_t rep_ws = backend_repair_ws_bytes(plan);
+        const size_t dec_ws = backend_decode_ws_bytes(plan);
+        const size_t ver_ws = backend_verify_ws_bytes(plan);
+        b_ws = (op == CYCLIC_OP_REPAIR)
+                   ? ((rep_ws > dec_ws) ? rep_ws : dec_ws)
+                   : ((dec_ws > ver_ws) ? dec_ws : ver_ws);
+        // Reserve max(subk ptrs, full-MDS ptrs) & full-MDS n + r tile shards when Worst-Case sizing.
+        const size_t subk_ptrs = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha) +
+                                 static_cast<size_t>(plan.n) + static_cast<size_t>(plan.r);
+        const size_t mds_ptrs  = static_cast<size_t>(plan.n + plan.r);
+        ptr_cnt      = (op == CYCLIC_OP_REPAIR && subk_ptrs > mds_ptrs) ? subk_ptrs : mds_ptrs;
+        stage_shards = static_cast<size_t>(plan.n) + static_cast<size_t>(stage_targets);
+    }
+
+    size_t ptr_raw = 0u, ptr_a64 = 0u, b_ws_a64 = 0u;
+    size_t stage_b = 0u, w_stride = 0u, status_b = 0u, all_w = 0u, pool_b = 0u;
+    if (!detail::checked_mul_sz(ptr_cnt, sizeof(void*), &ptr_raw) ||
+        !detail::checked_align64_sz(ptr_raw, &ptr_a64) ||
+        !detail::checked_align64_sz(b_ws, &b_ws_a64) ||
+        !detail::checked_mul_sz(stage_shards, tile_shard_a64, &stage_b) ||
+        !detail::checked_add_sz(ptr_a64, stage_b, &w_stride) ||
+        !detail::checked_add_sz(w_stride, b_ws_a64, &w_stride) ||
+        !detail::checked_mul_sz(static_cast<size_t>(eff_w), sizeof(CycMtStatusSlot), &status_b) ||
+        !detail::checked_mul_sz(static_cast<size_t>(eff_w), w_stride, &all_w) ||
+        !detail::checked_add_sz(status_b, all_w, &pool_b)) {
+        return LYNX_OVERFLOW;
+    }
+
+    g.use_mt                  = true;
+    g.eff_workers             = eff_w;
+    g.tile_sub_bytes          = tile_sub;
+    g.tile_shard_bytes        = tile_shard_a64;
+    g.tile_count              = tile_count;
+    g.ptr_block_bytes         = ptr_a64;
+    g.stage_shards_per_worker = stage_shards;
+    g.backend_ws_bytes        = b_ws_a64;
+    g.worker_stride_bytes     = w_stride;
+    g.status_bytes            = status_b;
+    g.workers_pool_bytes      = pool_b;
+    *out                      = g;
+    return LYNX_SUCCESS;
+}
+
+CycMtStatusSlot* cyc_mt_init_status(uint8_t* base, uint32_t eff_workers) noexcept {
+    const size_t bytes = static_cast<size_t>(eff_workers) * sizeof(CycMtStatusSlot);
+    auto* slots = static_cast<CycMtStatusSlot*>(memmove(base, base, bytes));
+    for (uint32_t w = 0u; w < eff_workers; ++w) {
+        slots[w].fail_tile        = SIZE_MAX;
+        slots[w].fail_rc          = LYNX_SUCCESS;
+        slots[w].has_tile0        = 0u;
+        slots[w].tile0_units_read = 0u;
+    }
+    return slots;
+}
+
+LynxResult cyc_mt_reduce_status(
+    const CycMtStatusSlot* slots,
+    uint32_t               eff_workers,
+    uint64_t*              out_tile0_units = nullptr) noexcept {
+    size_t     best_tile = SIZE_MAX;
+    LynxResult best_rc   = LYNX_SUCCESS;
+    for (uint32_t w = 0u; w < eff_workers; ++w) {
+        if (out_tile0_units != nullptr && slots[w].has_tile0 != 0u) {
+            *out_tile0_units = slots[w].tile0_units_read;
+        }
+        if (slots[w].fail_rc != LYNX_SUCCESS && slots[w].fail_tile < best_tile) {
+            best_tile = slots[w].fail_tile;
+            best_rc   = slots[w].fail_rc;
+        }
+    }
+    return best_rc;
+}
+
+void cyc_mt_pack_shard(
+    const uint8_t* src_shard,
+    uint8_t*       dst_tile,
+    uint32_t       alpha,
+    size_t         full_sub_bytes,
+    size_t         sub_off,
+    size_t         cur_sub_len) noexcept {
+    for (uint32_t u = 0u; u < alpha; ++u) {
+        memcpy(
+            dst_tile + static_cast<size_t>(u) * cur_sub_len,
+            src_shard + static_cast<size_t>(u) * full_sub_bytes + sub_off,
+            cur_sub_len);
+    }
+}
+
+void cyc_mt_unpack_shard(
+    const uint8_t* src_tile,
+    uint8_t*       dst_shard,
+    uint32_t       alpha,
+    size_t         full_sub_bytes,
+    size_t         sub_off,
+    size_t         cur_sub_len) noexcept {
+    for (uint32_t u = 0u; u < alpha; ++u) {
+        memcpy(
+            dst_shard + static_cast<size_t>(u) * full_sub_bytes + sub_off,
+            src_tile + static_cast<size_t>(u) * cur_sub_len,
+            cur_sub_len);
+    }
+}
+
+struct CycMtEncodeCtx {
+    const CyclicEnginePlan* plan;
+    const uint8_t* const*   data_shards;
+    uint8_t* const*         parity_shards;
+    CycMtGeometry           geom;
+    CycMtStatusSlot*        status;
+    uint8_t*                workers_base;
+};
+
+void LYNX_CALL cyc_mt_encode_task(
+    void*    arg,
+    uint32_t worker,
+    size_t   begin,
+    size_t   end) noexcept {
+    auto* ctx = static_cast<CycMtEncodeCtx*>(arg);
+    if (worker >= ctx->geom.eff_workers || begin >= end) {
+        return;
+    }
+    const CyclicEnginePlan& plan = *ctx->plan;
+    uint8_t* const wbase = ctx->workers_base + static_cast<size_t>(worker) * ctx->geom.worker_stride_bytes;
+
+    const size_t k_b = static_cast<size_t>(plan.k) * sizeof(const uint8_t*);
+    const size_t r_b = static_cast<size_t>(plan.r) * sizeof(uint8_t*);
+    auto** d_ptrs = static_cast<const uint8_t**>(memmove(wbase, wbase, k_b));
+    auto** p_ptrs = static_cast<uint8_t**>(memmove(wbase + k_b, wbase + k_b, r_b));
+
+    uint8_t* const stage_base = wbase + ctx->geom.ptr_block_bytes;
+    void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
+    const size_t   b_ws_bytes = ctx->geom.backend_ws_bytes;
+
+    for (uint32_t p = 0u; p < plan.r; ++p) {
+        p_ptrs[p] = stage_base + static_cast<size_t>(plan.k + p) * ctx->geom.tile_shard_bytes;
+    }
+
+    for (size_t t = begin; t < end; ++t) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+            break;
+        }
+        const size_t sub_off = t * ctx->geom.tile_sub_bytes;
+        if (sub_off >= ctx->geom.sub_bytes) {
+            break;
+        }
+        const size_t rem_sub = ctx->geom.sub_bytes - sub_off;
+        const size_t cur_sub = (rem_sub < ctx->geom.tile_sub_bytes) ? rem_sub : ctx->geom.tile_sub_bytes;
+
+        for (uint32_t d = 0u; d < plan.k; ++d) {
+            uint8_t* dt = stage_base + static_cast<size_t>(d) * ctx->geom.tile_shard_bytes;
+            cyc_mt_pack_shard(ctx->data_shards[d], dt, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            d_ptrs[d] = dt;
+        }
+
+        LynxResult rc = LYNX_INTERNAL_ERROR;
+        if (is_dft_profile(plan.profile)) {
+            rc = detail::dft_encode_simd(plan.impl.dft, *plan.kt, d_ptrs, p_ptrs, cur_sub, b_ws, b_ws_bytes);
+        } else if (is_f2_profile(plan.profile)) {
+            rc = detail::f2_encode_simd(plan.impl.f2, *plan.kt, d_ptrs, p_ptrs, cur_sub, b_ws, b_ws_bytes);
+        } else {
+            rc = detail::t16_encode_simd(plan.impl.t16, *plan.kt, d_ptrs, p_ptrs, cur_sub, b_ws, b_ws_bytes);
+        }
+        if (rc != LYNX_SUCCESS) {
+            ctx->status[worker].fail_tile = t;
+            ctx->status[worker].fail_rc   = rc;
+            break;
+        }
+        for (uint32_t p = 0u; p < plan.r; ++p) {
+            cyc_mt_unpack_shard(p_ptrs[p], ctx->parity_shards[p], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+        }
+    }
+}
+
+struct CycMtVerifyCtx {
+    const CyclicEnginePlan* plan;
+    const uint8_t* const*   shards;
+    CycMtGeometry           geom;
+    CycMtStatusSlot*        status;
+    uint8_t*                workers_base;
+};
+
+void LYNX_CALL cyc_mt_verify_task(
+    void*    arg,
+    uint32_t worker,
+    size_t   begin,
+    size_t   end) noexcept {
+    auto* ctx = static_cast<CycMtVerifyCtx*>(arg);
+    if (worker >= ctx->geom.eff_workers || begin >= end) {
+        return;
+    }
+    const CyclicEnginePlan& plan = *ctx->plan;
+    uint8_t* const wbase = ctx->workers_base + static_cast<size_t>(worker) * ctx->geom.worker_stride_bytes;
+
+    auto** s_ptrs = start_u8_ptr_array(wbase, plan.n);
+    uint8_t* const stage_base = wbase + ctx->geom.ptr_block_bytes;
+    void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
+    const size_t   b_ws_bytes = ctx->geom.backend_ws_bytes;
+
+    for (size_t t = begin; t < end; ++t) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+            break;
+        }
+        const size_t sub_off = t * ctx->geom.tile_sub_bytes;
+        if (sub_off >= ctx->geom.sub_bytes) {
+            break;
+        }
+        const size_t rem_sub = ctx->geom.sub_bytes - sub_off;
+        const size_t cur_sub = (rem_sub < ctx->geom.tile_sub_bytes) ? rem_sub : ctx->geom.tile_sub_bytes;
+
+        for (uint32_t i = 0u; i < plan.n; ++i) {
+            uint8_t* st = stage_base + static_cast<size_t>(i) * ctx->geom.tile_shard_bytes;
+            cyc_mt_pack_shard(ctx->shards[i], st, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            s_ptrs[i] = st;
+        }
+
+        LynxResult rc = LYNX_INTERNAL_ERROR;
+        if (is_dft_profile(plan.profile)) {
+            rc = detail::dft_verify_simd(plan.impl.dft, *plan.kt, s_ptrs, cur_sub, b_ws, b_ws_bytes);
+        } else if (is_f2_profile(plan.profile)) {
+            rc = detail::f2_verify_simd(plan.impl.f2, *plan.kt, s_ptrs, cur_sub, b_ws, b_ws_bytes);
+        } else {
+            rc = detail::t16_verify_simd(plan.impl.t16, *plan.kt, s_ptrs, cur_sub, b_ws, b_ws_bytes);
+        }
+        if (rc != LYNX_SUCCESS) {
+            ctx->status[worker].fail_tile = t;
+            ctx->status[worker].fail_rc   = rc;
+            break;
+        }
+    }
+}
+
+struct CycMtSubkRepairCtx {
+    const CyclicEnginePlan* plan;
+    const uint32_t*         targets_local;
+    uint32_t                target_count;
+    const uint8_t* const*   whole_shards;  // Non-null when called from cyclic_engine_repair_mt
+    const uint8_t* const*   base_sub_grid; // Non-null when called from cyclic_engine_repair_from_sources_mt
+    const uint16_t*         t16_same_masks;
+    uint8_t* const*         staged_outs;
+    bool                    verify_witness;
+    bool                    map_inv_arg_to_bad_slice;
+    CycMtGeometry           geom;
+    CycMtStatusSlot*        status;
+    uint8_t*                workers_base;
+};
+
+void LYNX_CALL cyc_mt_subk_repair_task(
+    void*    arg,
+    uint32_t worker,
+    size_t   begin,
+    size_t   end) noexcept {
+    auto* ctx = static_cast<CycMtSubkRepairCtx*>(arg);
+    if (worker >= ctx->geom.eff_workers || begin >= end) {
+        return;
+    }
+    const CyclicEnginePlan& plan = *ctx->plan;
+    uint8_t* const wbase = ctx->workers_base + static_cast<size_t>(worker) * ctx->geom.worker_stride_bytes;
+
+    const size_t total_sub = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha);
+    auto** w_sub_grid = start_u8_ptr_array(wbase, total_sub);
+    auto** w_rows = static_cast<const uint8_t* const**>(
+        memmove(wbase + total_sub * sizeof(const uint8_t*),
+                wbase + total_sub * sizeof(const uint8_t*),
+                static_cast<size_t>(plan.n) * sizeof(const uint8_t* const*)));
+
+    uint8_t* const stage_base = wbase + ctx->geom.ptr_block_bytes;
+    void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
+    const size_t   b_ws_bytes = ctx->geom.backend_ws_bytes;
+
+    uint8_t* tile_outs[2] = {
+        stage_base,
+        stage_base + ctx->geom.tile_shard_bytes
+    };
+
+    for (size_t t = begin; t < end; ++t) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+            break;
+        }
+        const size_t sub_off = t * ctx->geom.tile_sub_bytes;
+        if (sub_off >= ctx->geom.sub_bytes) {
+            break;
+        }
+        const size_t rem_sub = ctx->geom.sub_bytes - sub_off;
+        const size_t cur_sub = (rem_sub < ctx->geom.tile_sub_bytes) ? rem_sub : ctx->geom.tile_sub_bytes;
+
+        LynxResult rc = LYNX_INTERNAL_ERROR;
+        uint64_t units_read = 0u;
+
+        if (is_t16_profile(plan.profile)) {
+            const uint8_t* helper_planes[kT16N][kT16Alpha];
+            if (ctx->target_count == 1u) {
+                const uint32_t tgt = ctx->targets_local[0];
+                const uint32_t grp = t16_ext_group(tgt);
+                for (uint32_t j = 0u; j < kT16N; ++j) {
+                    for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                        const bool need = (j != tgt) && (t16_ext_group(j) == grp || pl == grp);
+                        if (!need) {
+                            helper_planes[j][pl] = nullptr;
+                        } else if (ctx->whole_shards != nullptr) {
+                            helper_planes[j][pl] = ctx->whole_shards[j] +
+                                                   static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
+                        } else {
+                            const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
+                            helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
+                        }
+                    }
+                }
+                uint32_t planes_rd = 0u;
+                rc = detail::t16_repair_single_planes_simd(
+                    plan.impl.t16, *plan.kt, tgt, helper_planes, tile_outs[0],
+                    cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &planes_rd : nullptr);
+                units_read = static_cast<uint64_t>(planes_rd);
+            } else {
+                const uint32_t t1 = ctx->targets_local[0];
+                const uint32_t t2 = ctx->targets_local[1];
+                const uint32_t g1 = t16_ext_group(t1);
+                const uint32_t g2 = t16_ext_group(t2);
+                uint32_t planes_rd = 0u;
+                if (g1 != g2) {
+                    for (uint32_t j = 0u; j < kT16N; ++j) {
+                        const uint32_t gj = t16_ext_group(j);
+                        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                            const bool need = (j != t1 && j != t2) &&
+                                              (gj == g1 || gj == g2 || pl == g1 || pl == g2);
+                            if (!need) {
+                                helper_planes[j][pl] = nullptr;
+                            } else if (ctx->whole_shards != nullptr) {
+                                helper_planes[j][pl] = ctx->whole_shards[j] +
+                                                       static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
+                            } else {
+                                const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
+                                helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
+                            }
+                        }
+                    }
+                    rc = detail::t16_repair_two_cross_group_planes_simd(
+                        plan.impl.t16, *plan.kt, t1, t2, helper_planes, tile_outs[0], tile_outs[1],
+                        cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &planes_rd : nullptr);
+                } else {
+                    for (uint32_t j = 0u; j < kT16N; ++j) {
+                        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                            const bool need = (((ctx->t16_same_masks[j] >> pl) & 1u) != 0u);
+                            if (!need) {
+                                helper_planes[j][pl] = nullptr;
+                            } else if (ctx->whole_shards != nullptr) {
+                                helper_planes[j][pl] = ctx->whole_shards[j] +
+                                                       static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
+                            } else {
+                                const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
+                                helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
+                            }
+                        }
+                    }
+                    rc = detail::t16_repair_two_same_group_planes_simd(
+                        plan.impl.t16, *plan.kt, t1, t2, helper_planes, tile_outs[0], tile_outs[1],
+                        cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &planes_rd : nullptr);
+                }
+                units_read = static_cast<uint64_t>(planes_rd);
+            }
+        } else {
+            const uint32_t tgt = ctx->targets_local[0];
+            for (uint32_t j = 0u; j < plan.n; ++j) {
+                if (j == tgt) {
+                    w_rows[j] = nullptr;
+                    continue;
+                }
+                const uint8_t** row = w_sub_grid + static_cast<size_t>(j) * plan.alpha;
+                if (ctx->whole_shards != nullptr) {
+                    const uint8_t* base = ctx->whole_shards[j] + sub_off;
+                    for (uint32_t u = 0u; u < plan.alpha; ++u) {
+                        row[u] = base + static_cast<size_t>(u) * ctx->geom.sub_bytes;
+                    }
+                } else {
+                    const uint8_t* const* src_row = ctx->base_sub_grid + static_cast<size_t>(j) * plan.alpha;
+                    for (uint32_t u = 0u; u < plan.alpha; ++u) {
+                        row[u] = (src_row[u] != nullptr) ? (src_row[u] + sub_off) : nullptr;
+                    }
+                }
+                w_rows[j] = row;
+            }
+
+            if (is_dft_profile(plan.profile)) {
+                rc = detail::dft_repair_single_subpackets_simd(
+                    plan.impl.dft, *plan.kt, tgt, w_rows, tile_outs[0],
+                    cur_sub, ctx->verify_witness, (t == 0u) ? &units_read : nullptr);
+                if (rc == LYNX_INVALID_ARGUMENT && ctx->map_inv_arg_to_bad_slice) {
+                    rc = LYNX_BAD_SLICE;
+                }
+            } else {
+                rc = detail::f2_repair_single_subpackets_simd(
+                    plan.impl.f2, *plan.kt, tgt, w_rows, tile_outs[0],
+                    cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &units_read : nullptr, nullptr);
+            }
+        }
+
+        if (rc != LYNX_SUCCESS) {
+            ctx->status[worker].fail_tile = t;
+            ctx->status[worker].fail_rc   = rc;
+            break;
+        }
+        if (t == 0u) {
+            ctx->status[worker].has_tile0        = 1u;
+            ctx->status[worker].tile0_units_read = units_read;
+        }
+        for (uint32_t i = 0u; i < ctx->target_count; ++i) {
+            cyc_mt_unpack_shard(tile_outs[i], ctx->staged_outs[i], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+        }
+    }
+}
+
+struct CycMtDecodeErasuresCtx {
+    const CyclicEnginePlan* plan;
+    const uint8_t* const*   in_shards;
+    const uint32_t*         eras_local;
+    uint32_t                erasure_count;
+    const uint8_t*          is_erased;
+    uint8_t* const*         staged_outs;
+    bool                    skip_final_verify;
+    CycMtGeometry           geom;
+    CycMtStatusSlot*        status;
+    uint8_t*                workers_base;
+};
+
+void LYNX_CALL cyc_mt_decode_erasures_task(
+    void*    arg,
+    uint32_t worker,
+    size_t   begin,
+    size_t   end) noexcept {
+    auto* ctx = static_cast<CycMtDecodeErasuresCtx*>(arg);
+    if (worker >= ctx->geom.eff_workers || begin >= end) {
+        return;
+    }
+    const CyclicEnginePlan& plan = *ctx->plan;
+    uint8_t* const wbase = ctx->workers_base + static_cast<size_t>(worker) * ctx->geom.worker_stride_bytes;
+
+    const size_t n_b = static_cast<size_t>(plan.n) * sizeof(const uint8_t*);
+    const size_t e_b = static_cast<size_t>(ctx->erasure_count) * sizeof(uint8_t*);
+    auto** in_ptrs  = static_cast<const uint8_t**>(memmove(wbase, wbase, n_b));
+    auto** out_ptrs = (e_b > 0u)
+                          ? static_cast<uint8_t**>(memmove(wbase + n_b, wbase + n_b, e_b))
+                          : nullptr;
+
+    uint8_t* const stage_base = wbase + ctx->geom.ptr_block_bytes;
+    void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
+    const size_t   b_ws_bytes = ctx->geom.backend_ws_bytes;
+
+    for (uint32_t i = 0u; i < ctx->erasure_count; ++i) {
+        out_ptrs[i] = stage_base + static_cast<size_t>(plan.n + i) * ctx->geom.tile_shard_bytes;
+    }
+
+    for (size_t t = begin; t < end; ++t) {
+        if (ctx->status[worker].fail_rc != LYNX_SUCCESS) {
+            break;
+        }
+        const size_t sub_off = t * ctx->geom.tile_sub_bytes;
+        if (sub_off >= ctx->geom.sub_bytes) {
+            break;
+        }
+        const size_t rem_sub = ctx->geom.sub_bytes - sub_off;
+        const size_t cur_sub = (rem_sub < ctx->geom.tile_sub_bytes) ? rem_sub : ctx->geom.tile_sub_bytes;
+
+        for (uint32_t j = 0u; j < plan.n; ++j) {
+            if (ctx->is_erased[j] != 0u) {
+                in_ptrs[j] = nullptr;
+            } else {
+                uint8_t* st = stage_base + static_cast<size_t>(j) * ctx->geom.tile_shard_bytes;
+                cyc_mt_pack_shard(ctx->in_shards[j], st, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+                in_ptrs[j] = st;
+            }
+        }
+
+        LynxResult rc = LYNX_INTERNAL_ERROR;
+        if (is_dft_profile(plan.profile)) {
+            rc = detail::dft_decode_erasures_staged_simd(
+                plan.impl.dft, *plan.kt, in_ptrs, ctx->eras_local, ctx->erasure_count,
+                cur_sub, out_ptrs, b_ws, b_ws_bytes, ctx->skip_final_verify);
+        } else if (is_f2_profile(plan.profile)) {
+            rc = detail::f2_decode_erasures_staged_simd(
+                plan.impl.f2, *plan.kt, in_ptrs, ctx->eras_local, ctx->erasure_count,
+                cur_sub, out_ptrs, b_ws, b_ws_bytes, ctx->skip_final_verify);
+        } else {
+            rc = detail::t16_decode_erasures_staged_simd(
+                plan.impl.t16, *plan.kt, in_ptrs, ctx->eras_local, ctx->erasure_count,
+                cur_sub, out_ptrs, b_ws, b_ws_bytes, ctx->skip_final_verify);
+        }
+        if (rc != LYNX_SUCCESS) {
+            ctx->status[worker].fail_tile = t;
+            ctx->status[worker].fail_rc   = rc;
+            break;
+        }
+        for (uint32_t i = 0u; i < ctx->erasure_count; ++i) {
+            cyc_mt_unpack_shard(out_ptrs[i], ctx->staged_outs[i], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+        }
+    }
+}
+
+struct CyclicVerifyMtCbCtx {
+    const CyclicEnginePlan* plan;
+    const lynx_exec_t*      exec;
+    void*                   ws;
+    size_t                  ws_bytes;
+};
+
+LynxResult cyclic_parity_verify_mt_cb(
+    const void*      ctx,
+    std::size_t      ctx_bytes,
+    const lynx_ro_t* staged_shards,
+    std::size_t      k,
+    std::size_t      n,
+    std::size_t      shard_bytes) noexcept {
+    if (ctx == nullptr || ctx_bytes != sizeof(CyclicVerifyMtCbCtx) || staged_shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const auto& vctx = *static_cast<const CyclicVerifyMtCbCtx*>(ctx);
+    if (vctx.plan == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const CyclicEnginePlan& plan = *vctx.plan;
+    if (!plan_valid(plan) || k != static_cast<size_t>(plan.k) || n != static_cast<size_t>(plan.n)) {
+        return LYNX_INTERNAL_ERROR;
+    }
+    const uint8_t* ptrs[kMaxNodes];
+    for (uint32_t i = 0u; i < plan.n; ++i) {
+        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    }
+    if (vctx.exec != nullptr && vctx.exec->workers > 1u && vctx.exec->parallel_for != nullptr) {
+        CycMtGeometry geom{};
+        if (cyc_mt_compute_pool_geometry(
+                plan, CYCLIC_OP_VERIFY, false, 0u, shard_bytes, vctx.exec->workers, &geom) == LYNX_SUCCESS &&
+            geom.use_mt && vctx.ws_bytes >= geom.workers_pool_bytes) {
+            uint8_t* const ws_u8 = static_cast<uint8_t*>(vctx.ws);
+            CycMtStatusSlot* slots = cyc_mt_init_status(ws_u8, geom.eff_workers);
+            CycMtVerifyCtx pctx{&plan, ptrs, geom, slots, ws_u8 + geom.status_bytes};
+            vctx.exec->parallel_for(vctx.exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_verify_task, &pctx);
+            return cyc_mt_reduce_status(slots, geom.eff_workers);
+        }
+    }
+    size_t sub_bytes = 0u;
+    const LynxResult sz_rc = check_engine_shard_bytes(plan, shard_bytes, &sub_bytes);
+    if (sz_rc != LYNX_SUCCESS) {
+        return sz_rc;
+    }
+    if (is_dft_profile(plan.profile)) {
+        return detail::dft_verify_simd(plan.impl.dft, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
+    }
+    if (is_f2_profile(plan.profile)) {
+        return detail::f2_verify_simd(plan.impl.f2, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
+    }
+    return detail::t16_verify_simd(plan.impl.t16, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
+}
+
+} // namespace
+
+LynxResult cyclic_engine_workspace_bytes_mt(
+    const CyclicEnginePlan& plan,
+    CyclicEngineOp          op,
+    size_t                  shard_bytes,
+    uint32_t                workers,
+    size_t*                 out_bytes) noexcept {
+    if (!plan_valid(plan) || out_bytes == nullptr || workers == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    size_t base_1t = 0u;
+    const LynxResult rc_1t = cyclic_engine_workspace_bytes(plan, op, shard_bytes, &base_1t);
+    if (rc_1t != LYNX_SUCCESS) {
+        return rc_1t;
+    }
+    if (workers <= 1u || op == CYCLIC_OP_PLAN_REPAIR || op == CYCLIC_OP_DECODE_BDD) {
+        *out_bytes = base_1t;
+        return LYNX_SUCCESS;
+    }
+
+    CycMtGeometry geom{};
+    const uint32_t stage_targets = (op == CYCLIC_OP_REPAIR || op == CYCLIC_OP_DECODE_ERASURES) ? plan.r : 0u;
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, op, false, stage_targets, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt) {
+        *out_bytes = base_1t;
+        return LYNX_SUCCESS;
+    }
+
+    size_t mt_total = geom.workers_pool_bytes;
+    if (op == CYCLIC_OP_REPAIR || op == CYCLIC_OP_DECODE_ERASURES) {
+        size_t stride = 0u, staged = 0u;
+        if (!detail::checked_align64_sz(shard_bytes, &stride) ||
+            !detail::checked_mul_sz(static_cast<size_t>(plan.r), stride, &staged) ||
+            !detail::checked_add_sz(staged, geom.workers_pool_bytes, &mt_total)) {
+            return LYNX_OVERFLOW;
+        }
+    }
+    *out_bytes = (mt_total > base_1t) ? mt_total : base_1t;
+    return LYNX_SUCCESS;
+}
+
+LynxResult cyclic_engine_repair_from_sources_workspace_bytes_mt(
+    const CyclicEnginePlan&                   plan,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    size_t                                    shard_bytes,
+    uint32_t                                  workers,
+    size_t*                                   out_bytes) noexcept {
+    if (!plan_valid(plan) || out_bytes == nullptr || workers == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    FromSourcesWsLayout lay{};
+    const LynxResult lrc = compute_from_sources_ws_layout(
+        plan, target_count, io_plan, shard_bytes, &lay);
+    if (lrc != LYNX_SUCCESS) {
+        return lrc;
+    }
+    if (workers <= 1u) {
+        *out_bytes = lay.total_bytes;
+        return LYNX_SUCCESS;
+    }
+
+    const bool subk = cyc_is_subk_repair(plan, target_count);
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_REPAIR, subk, target_count, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt || geom.workers_pool_bytes <= lay.backend_bytes) {
+        *out_bytes = lay.total_bytes;
+        return LYNX_SUCCESS;
+    }
+    size_t mt_total = 0u;
+    if (!detail::checked_add_sz(lay.backend_off, geom.workers_pool_bytes, &mt_total)) {
+        return LYNX_OVERFLOW;
+    }
+    *out_bytes = (mt_total > lay.total_bytes) ? mt_total : lay.total_bytes;
+    return LYNX_SUCCESS;
+}
+
+LynxResult cyclic_engine_encode_mt(
+    const CyclicEnginePlan& plan,
+    const uint8_t* const*   data_shards,
+    uint8_t* const*         parity_shards,
+    size_t                  shard_bytes,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (!plan_valid(plan) || data_shards == nullptr || parity_shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_ENCODE, false, 0u, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt) {
+        return cyclic_engine_encode(plan, data_shards, parity_shards, shard_bytes, workspace, workspace_bytes);
+    }
+
+    size_t req_ws = 0u;
+    const LynxResult wrc = cyclic_engine_workspace_bytes_mt(
+        plan, CYCLIC_OP_ENCODE, shard_bytes, workers, &req_ws);
+    if (wrc != LYNX_SUCCESS) {
+        return wrc;
+    }
+    if (workspace == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) {
+        return LYNX_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < req_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (!detail::addr_span_valid(workspace, workspace_bytes) ||
+        !detail::addr_span_valid(&plan, sizeof(plan)) ||
+        !detail::addr_span_valid(plan.kt, sizeof(*plan.kt)) ||
+        !detail::addr_span_valid(data_shards, static_cast<size_t>(plan.k) * sizeof(const uint8_t*)) ||
+        !detail::addr_span_valid(parity_shards, static_cast<size_t>(plan.r) * sizeof(uint8_t*))) {
+        return LYNX_OVERFLOW;
+    }
+
+    const ByteSpan meta_in[5] = {
+        {&plan, sizeof(plan)},
+        {plan.kt, sizeof(*plan.kt)},
+        {data_shards, static_cast<size_t>(plan.k) * sizeof(const uint8_t*)},
+        {parity_shards, static_cast<size_t>(plan.r) * sizeof(uint8_t*)},
+        {exec, sizeof(lynx_exec_t)},
+    };
+    const ByteSpan ws_span[1] = {{workspace, workspace_bytes}};
+    if (spans_lists_overlap(ws_span, 1u, meta_in, 5u)) {
+        return LYNX_OVERLAP;
+    }
+    for (uint32_t d = 0u; d < plan.k; ++d) {
+        if (data_shards[d] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(data_shards[d], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(data_shards[d], shard_bytes, workspace, workspace_bytes)) {
+            return LYNX_OVERLAP;
+        }
+    }
+    for (uint32_t p = 0u; p < plan.r; ++p) {
+        if (parity_shards[p] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(parity_shards[p], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(parity_shards[p], shard_bytes, workspace, workspace_bytes) ||
+            span_overlaps_any(parity_shards[p], shard_bytes, meta_in, 5u)) {
+            return LYNX_OVERLAP;
+        }
+        for (uint32_t d = 0u; d < plan.k; ++d) {
+            if (spans_overlap(parity_shards[p], shard_bytes, data_shards[d], shard_bytes)) {
+                return LYNX_OVERLAP;
+            }
+        }
+        for (uint32_t q = p + 1u; q < plan.r; ++q) {
+            if (parity_shards[q] != nullptr &&
+                spans_overlap(parity_shards[p], shard_bytes, parity_shards[q], shard_bytes)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    uint8_t* const ws_u8  = static_cast<uint8_t*>(workspace);
+    CycMtStatusSlot* slots = cyc_mt_init_status(ws_u8, geom.eff_workers);
+    CycMtEncodeCtx ctx{&plan, data_shards, parity_shards, geom, slots, ws_u8 + geom.status_bytes};
+    exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_encode_task, &ctx);
+    return cyc_mt_reduce_status(slots, geom.eff_workers);
+}
+
+LynxResult cyclic_engine_verify_stripe_mt(
+    const CyclicEnginePlan& plan,
+    const uint8_t* const*   shards,
+    size_t                  shard_bytes,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (!plan_valid(plan) || shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_VERIFY, false, 0u, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt) {
+        return cyclic_engine_verify_stripe(plan, shards, shard_bytes, auth, workspace, workspace_bytes);
+    }
+
+    size_t req_ws = 0u;
+    const LynxResult wrc = cyclic_engine_workspace_bytes_mt(
+        plan, CYCLIC_OP_VERIFY, shard_bytes, workers, &req_ws);
+    if (wrc != LYNX_SUCCESS) {
+        return wrc;
+    }
+    if (workspace == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) {
+        return LYNX_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < req_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (!detail::addr_span_valid(workspace, workspace_bytes) ||
+        !detail::addr_span_valid(&plan, sizeof(plan)) ||
+        !detail::addr_span_valid(plan.kt, sizeof(*plan.kt)) ||
+        !detail::addr_span_valid(shards, static_cast<size_t>(plan.n) * sizeof(const uint8_t*))) {
+        return LYNX_OVERFLOW;
+    }
+    if (auth != nullptr) {
+        if (!detail::addr_span_valid(auth, sizeof(lynx_integrity_t))) {
+            return LYNX_OVERFLOW;
+        }
+        if (auth->struct_size != sizeof(lynx_integrity_t)) {
+            return LYNX_ABI_MISMATCH;
+        }
+        if (auth->scheme != LYNX_STRIPE_SHA256) {
+            return LYNX_AUTH_REQUIRED;
+        }
+        if (auth->leaves != nullptr || auth->leaf_count != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+    }
+
+    const ByteSpan meta_in[5] = {
+        {&plan, sizeof(plan)},
+        {plan.kt, sizeof(*plan.kt)},
+        {shards, static_cast<size_t>(plan.n) * sizeof(const uint8_t*)},
+        {auth, (auth != nullptr) ? sizeof(lynx_integrity_t) : 0u},
+        {exec, sizeof(lynx_exec_t)},
+    };
+    const ByteSpan ws_span[1] = {{workspace, workspace_bytes}};
+    if (spans_lists_overlap(ws_span, 1u, meta_in, 5u)) {
+        return LYNX_OVERLAP;
+    }
+    for (uint32_t i = 0u; i < plan.n; ++i) {
+        if (shards[i] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(shards[i], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(shards[i], shard_bytes, workspace, workspace_bytes)) {
+            return LYNX_OVERLAP;
+        }
+    }
+
+    uint8_t* const ws_u8   = static_cast<uint8_t*>(workspace);
+    CycMtStatusSlot* slots = cyc_mt_init_status(ws_u8, geom.eff_workers);
+    CycMtVerifyCtx ctx{&plan, shards, geom, slots, ws_u8 + geom.status_bytes};
+    exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_verify_task, &ctx);
+    const LynxResult par_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
+    if (par_rc != LYNX_SUCCESS) {
+        return par_rc;
+    }
+
+    if (auth != nullptr) {
+        lynx_ro_t data_ro[kMaxNodes];
+        for (uint32_t d = 0u; d < plan.k; ++d) {
+            data_ro[d].data  = shards[d];
+            data_ro[d].bytes = shard_bytes;
+        }
+        return lynx_internal::integrity::verify_stripe_digest(
+            plan.wire_hash, auth, data_ro, plan.k, shard_bytes);
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult cyclic_engine_repair_mt(
+    const CyclicEnginePlan& plan,
+    const uint32_t*         targets,
+    uint32_t                target_count,
+    const uint8_t* const*   shards,
+    uint8_t* const*         target_outs,
+    size_t                  shard_bytes,
+    bool                    verify_witness,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes,
+    uint64_t*               out_logical_bytes_read) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (workers <= 1u) {
+        return cyclic_engine_repair(
+            plan, targets, target_count, shards, target_outs, shard_bytes,
+            verify_witness, auth, workspace, workspace_bytes, out_logical_bytes_read);
+    }
+    if (!plan_valid(plan) || shards == nullptr || target_outs == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    size_t sub_bytes = 0u;
+    const LynxResult sz_rc = check_engine_shard_bytes(plan, shard_bytes, &sub_bytes);
+    if (sz_rc != LYNX_SUCCESS) {
+        return sz_rc;
+    }
+    uint32_t targets_local[kMaxParity];
+    uint8_t  is_target[kMaxNodes];
+    const LynxResult t_rc = validate_distinct_targets(
+        plan, targets, target_count, targets_local, is_target);
+    if (t_rc != LYNX_SUCCESS) {
+        return t_rc;
+    }
+    if (verify_witness &&
+        (target_count != 1u || !is_dft_profile(plan.profile) || !plan.impl.dft.has_witness)) {
+        return LYNX_UNSUPPORTED;
+    }
+    const LynxResult auth_rc = validate_leaf_auth_header(auth, target_count);
+    if (auth_rc != LYNX_SUCCESS) {
+        return auth_rc;
+    }
+
+    const bool subk = cyc_is_subk_repair(plan, target_count);
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_REPAIR, subk, target_count, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt) {
+        return cyclic_engine_repair(
+            plan, targets, target_count, shards, target_outs, shard_bytes,
+            verify_witness, auth, workspace, workspace_bytes, out_logical_bytes_read);
+    }
+
+    size_t staged_stride = 0u, staged_total = 0u, req_ws = 0u;
+    if (!detail::checked_align64_sz(shard_bytes, &staged_stride) ||
+        !detail::checked_mul_sz(static_cast<size_t>(plan.r), staged_stride, &staged_total) ||
+        !detail::checked_add_sz(staged_total, geom.workers_pool_bytes, &req_ws)) {
+        return LYNX_OVERFLOW;
+    }
+    if (workspace == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) {
+        return LYNX_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < req_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (!detail::addr_span_valid(workspace, workspace_bytes) ||
+        !detail::addr_span_valid(&plan, sizeof(plan)) ||
+        !detail::addr_span_valid(plan.kt, sizeof(*plan.kt)) ||
+        !detail::addr_span_valid(shards, static_cast<size_t>(plan.n) * sizeof(const uint8_t*)) ||
+        !detail::addr_span_valid(target_outs, static_cast<size_t>(target_count) * sizeof(uint8_t*)) ||
+        (out_logical_bytes_read != nullptr && !detail::addr_span_valid(out_logical_bytes_read, sizeof(uint64_t)))) {
+        return LYNX_OVERFLOW;
+    }
+
+    const ByteSpan meta_in[8] = {
+        {&plan, sizeof(plan)},
+        {plan.kt, sizeof(*plan.kt)},
+        {targets, static_cast<size_t>(target_count) * sizeof(uint32_t)},
+        {shards, static_cast<size_t>(plan.n) * sizeof(const uint8_t*)},
+        {target_outs, static_cast<size_t>(target_count) * sizeof(uint8_t*)},
+        {auth, (auth != nullptr) ? sizeof(lynx_integrity_t) : 0u},
+        {(auth != nullptr) ? auth->leaves : nullptr,
+         (auth != nullptr) ? auth->leaf_count * sizeof(lynx_leaf_t) : 0u},
+        {exec, sizeof(lynx_exec_t)},
+    };
+    const ByteSpan meta_out[2] = {
+        {workspace, workspace_bytes},
+        {out_logical_bytes_read, (out_logical_bytes_read != nullptr) ? sizeof(uint64_t) : 0u},
+    };
+    if (spans_pairwise_overlap(meta_out, 2u) ||
+        spans_lists_overlap(meta_out, 2u, meta_in, 8u)) {
+        return LYNX_OVERLAP;
+    }
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        if (target_outs[i] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(target_outs[i], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+    }
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        if (is_target[j] != 0u) {
+            continue;
+        }
+        if (shards[j] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(shards[j], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (span_overlaps_any(shards[j], shard_bytes, meta_out, 2u)) {
+            return LYNX_OVERLAP;
+        }
+    }
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        if (span_overlaps_any(target_outs[i], shard_bytes, meta_out, 2u) ||
+            span_overlaps_any(target_outs[i], shard_bytes, meta_in, 8u)) {
+            return LYNX_OVERLAP;
+        }
+        for (uint32_t k = i + 1u; k < target_count; ++k) {
+            if (spans_overlap(target_outs[i], shard_bytes, target_outs[k], shard_bytes)) {
+                return LYNX_OVERLAP;
+            }
+        }
+        for (uint32_t j = 0u; j < plan.n; ++j) {
+            if (is_target[j] == 0u &&
+                spans_overlap(target_outs[i], shard_bytes, shards[j], shard_bytes)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    uint8_t* const ws_u8 = static_cast<uint8_t*>(workspace);
+    uint8_t* staged[kMaxParity];
+    const bool can_direct_out = (auth == nullptr && !verify_witness && subk);
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        staged[i] = can_direct_out
+                        ? target_outs[i]
+                        : (ws_u8 + static_cast<size_t>(i) * staged_stride);
+    }
+    uint8_t* const pool_base = ws_u8 + staged_total;
+    CycMtStatusSlot* slots   = cyc_mt_init_status(pool_base, geom.eff_workers);
+
+    uint64_t logical_bytes_read = 0u;
+    LynxResult rec_rc = LYNX_INTERNAL_ERROR;
+
+    if (subk) {
+        uint16_t t16_masks[kT16N]{};
+        if (target_count == 2u && is_t16_profile(plan.profile) &&
+            t16_ext_group(targets_local[0]) == t16_ext_group(targets_local[1])) {
+            build_t16_same_group_plane_masks(targets_local[0], targets_local[1], t16_masks);
+        }
+        CycMtSubkRepairCtx ctx{
+            &plan, targets_local, target_count, shards, nullptr, t16_masks,
+            staged, verify_witness, false, geom, slots, pool_base + geom.status_bytes
+        };
+        exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_subk_repair_task, &ctx);
+        uint64_t tile0_units = 0u;
+        rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers, &tile0_units);
+        logical_bytes_read = tile0_units * static_cast<uint64_t>(sub_bytes);
+    } else {
+        CycMtDecodeErasuresCtx ctx{
+            &plan, shards, targets_local, target_count, is_target,
+            staged, false, geom, slots, pool_base + geom.status_bytes
+        };
+        exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_decode_erasures_task, &ctx);
+        rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
+        logical_bytes_read = static_cast<uint64_t>(plan.n - target_count) *
+                             static_cast<uint64_t>(shard_bytes);
+    }
+
+    if (rec_rc != LYNX_SUCCESS) {
+        return rec_rc;
+    }
+    const LynxResult c_rc = commit_repaired_targets(
+        plan, targets_local, target_count, staged, target_outs, shard_bytes, auth);
+    if (c_rc != LYNX_SUCCESS) {
+        return c_rc;
+    }
+    if (out_logical_bytes_read != nullptr) {
+        *out_logical_bytes_read = logical_bytes_read;
+    }
+    return LYNX_SUCCESS;
+}
+
+LynxResult cyclic_engine_repair_from_sources_mt(
+    const CyclicEnginePlan&                   plan,
+    const uint32_t*                           targets,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    size_t                                    source_count,
+    uint8_t* const*                           target_outs,
+    size_t                                    shard_bytes,
+    bool                                      verify_witness,
+    const lynx_integrity_t*                   auth,
+    const lynx_exec_t*                        exec,
+    void*                                     workspace,
+    size_t                                    workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (workers <= 1u) {
+        return cyclic_engine_repair_from_sources(
+            plan, targets, target_count, io_plan, source_buffers, source_count,
+            target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes);
+    }
+    if (!plan_valid(plan) || io_plan == nullptr || target_outs == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    size_t sub_bytes = 0u;
+    const LynxResult sz_rc = check_engine_shard_bytes(plan, shard_bytes, &sub_bytes);
+    if (sz_rc != LYNX_SUCCESS) {
+        return sz_rc;
+    }
+    uint32_t targets_local[kMaxParity];
+    uint8_t  is_target[kMaxNodes];
+    const LynxResult t_rc = validate_distinct_targets(
+        plan, targets, target_count, targets_local, is_target);
+    if (t_rc != LYNX_SUCCESS) {
+        return t_rc;
+    }
+    if (verify_witness &&
+        (target_count != 1u || !is_dft_profile(plan.profile) || !plan.impl.dft.has_witness)) {
+        return LYNX_UNSUPPORTED;
+    }
+    const LynxResult auth_rc = validate_leaf_auth_header(auth, target_count);
+    if (auth_rc != LYNX_SUCCESS) {
+        return auth_rc;
+    }
+
+    FromSourcesWsLayout lay{};
+    const LynxResult lay_rc = compute_from_sources_ws_layout(
+        plan, target_count, io_plan, shard_bytes, &lay);
+    if (lay_rc != LYNX_SUCCESS) {
+        return lay_rc;
+    }
+
+    const bool subk = cyc_is_subk_repair(plan, target_count);
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_REPAIR, subk, target_count, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt) {
+        return cyclic_engine_repair_from_sources(
+            plan, targets, target_count, io_plan, source_buffers, source_count,
+            target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes);
+    }
+
+    size_t req_ws = lay.total_bytes;
+    if (geom.workers_pool_bytes > lay.backend_bytes) {
+        if (!detail::checked_add_sz(lay.backend_off, geom.workers_pool_bytes, &req_ws)) {
+            return LYNX_OVERFLOW;
+        }
+    }
+    if (source_count != io_plan->source_count ||
+        (source_count > 0u && source_buffers == nullptr)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (workspace == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) {
+        return LYNX_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < req_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+
+    size_t source_bufs_bytes = 0u;
+    if (!detail::checked_mul_sz(source_count, sizeof(lynx_ro_t), &source_bufs_bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    if (!detail::addr_span_valid(workspace, workspace_bytes) ||
+        !detail::addr_span_valid(&plan, sizeof(plan)) ||
+        !detail::addr_span_valid(plan.kt, sizeof(*plan.kt)) ||
+        (source_count > 0u && !detail::addr_span_valid(source_buffers, source_bufs_bytes)) ||
+        !detail::addr_span_valid(target_outs, static_cast<size_t>(target_count) * sizeof(uint8_t*))) {
+        return LYNX_OVERFLOW;
+    }
+
+    const ByteSpan meta_in[12] = {
+        {&plan, sizeof(plan)},
+        {plan.kt, sizeof(*plan.kt)},
+        {targets, static_cast<size_t>(target_count) * sizeof(uint32_t)},
+        {io_plan, sizeof(*io_plan)},
+        {io_plan->exact, lay.exact_arr_bytes},
+        {io_plan->sources, lay.sources_arr_bytes},
+        {io_plan->map, lay.map_arr_bytes},
+        {(source_count > 0u) ? source_buffers : nullptr, source_bufs_bytes},
+        {target_outs, static_cast<size_t>(target_count) * sizeof(uint8_t*)},
+        {auth, (auth != nullptr) ? sizeof(lynx_integrity_t) : 0u},
+        {(auth != nullptr) ? auth->leaves : nullptr,
+         (auth != nullptr) ? auth->leaf_count * sizeof(lynx_leaf_t) : 0u},
+        {exec, sizeof(lynx_exec_t)},
+    };
+    const ByteSpan ws_span[1] = {{workspace, workspace_bytes}};
+    if (spans_lists_overlap(ws_span, 1u, meta_in, 12u)) {
+        return LYNX_OVERLAP;
+    }
+    for (size_t s = 0u; s < source_count; ++s) {
+        if (source_buffers[s].bytes != io_plan->sources[s].len) {
+            return LYNX_INVALID_SIZE;
+        }
+        if (source_buffers[s].bytes > 0u && source_buffers[s].data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(source_buffers[s].data, source_buffers[s].bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(source_buffers[s].data, source_buffers[s].bytes, workspace, workspace_bytes)) {
+            return LYNX_OVERLAP;
+        }
+    }
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        if (target_outs[i] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(target_outs[i], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(target_outs[i], shard_bytes, workspace, workspace_bytes) ||
+            span_overlaps_any(target_outs[i], shard_bytes, meta_in, 12u)) {
+            return LYNX_OVERLAP;
+        }
+        for (uint32_t k = i + 1u; k < target_count; ++k) {
+            if (target_outs[k] != nullptr &&
+                spans_overlap(target_outs[i], shard_bytes, target_outs[k], shard_bytes)) {
+                return LYNX_OVERLAP;
+            }
+        }
+        for (size_t s = 0u; s < source_count; ++s) {
+            if (spans_overlap(target_outs[i], shard_bytes,
+                              source_buffers[s].data, source_buffers[s].bytes)) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+
+    uint8_t* const ws_u8 = static_cast<uint8_t*>(workspace);
+    uint8_t* staged[kMaxParity];
+    for (uint32_t i = 0u; i < target_count; ++i) {
+        staged[i] = ws_u8 + lay.staged_off + static_cast<size_t>(i) * lay.staged_stride;
+    }
+
+    // Assemble & validate sub_grid once on main thread (zero-copy views for direct pieces!).
+    const size_t total_sub_ptrs = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha);
+    const uint8_t** sub_grid = start_u8_ptr_array(ws_u8 + lay.subpkt_ptrs_off, total_sub_ptrs);
+    for (size_t i = 0u; i < total_sub_ptrs; ++i) {
+        sub_grid[i] = nullptr;
+    }
+
+    size_t* slot_counts = start_size_array(ws_u8 + lay.slot_meta_off, 2u * io_plan->exact_count);
+    size_t* slot_first  = slot_counts + io_plan->exact_count;
+    if (!exact_ranges_disjoint_and_nontarget(
+            io_plan->exact, io_plan->exact_count, is_target, slot_counts)) {
+        return LYNX_BAD_SLICE;
+    }
+    for (size_t e = 0u; e < io_plan->exact_count; ++e) {
+        slot_counts[e] = 0u;
+        slot_first[e]  = SIZE_MAX;
+    }
+    for (size_t m = 0u; m < io_plan->map_count; ++m) {
+        const size_t sl = static_cast<size_t>(io_plan->map[m].slot);
+        if (slot_counts[sl] == 0u) {
+            slot_first[sl] = m;
+        }
+        slot_counts[sl] += 1u;
+    }
+
+    const uint8_t* whole_shards[kMaxNodes];
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        whole_shards[j] = nullptr;
+    }
+
+    uint8_t* asm_cursor = ws_u8 + lay.asm_off;
+    size_t asm_used = 0u;
+    for (size_t e = 0u; e < io_plan->exact_count; ++e) {
+        const lynx_range_t& er = io_plan->exact[e];
+        const size_t cnt = slot_counts[e];
+        if (cnt == 0u) {
+            return LYNX_BAD_SLICE;
+        }
+        const uint8_t* exact_ptr = nullptr;
+        if (cnt == 1u) {
+            const lynx_piece_t& mp = io_plan->map[slot_first[e]];
+            if (mp.slot_off != 0u || mp.len != er.len) {
+                return LYNX_BAD_SLICE;
+            }
+            if (mp.buffer == LYNX_ZERO) {
+                size_t aligned_len = 0u;
+                (void)detail::checked_align64_sz(static_cast<size_t>(er.len), &aligned_len);
+                if (asm_used + aligned_len > lay.asm_bytes) {
+                    return LYNX_INTERNAL_ERROR;
+                }
+                uint8_t* dst = asm_cursor + asm_used;
+                memset(dst, 0, static_cast<size_t>(er.len));
+                asm_used += aligned_len;
+                exact_ptr = dst;
+            } else {
+                const uint8_t* src_base = static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
+                exact_ptr = src_base + static_cast<size_t>(mp.buffer_off);
+            }
+        } else {
+            size_t aligned_len = 0u;
+            (void)detail::checked_align64_sz(static_cast<size_t>(er.len), &aligned_len);
+            if (asm_used + aligned_len > lay.asm_bytes) {
+                return LYNX_INTERNAL_ERROR;
+            }
+            uint8_t* dst = asm_cursor + asm_used;
+            uint64_t covered = 0u;
+            size_t matched = 0u;
+            size_t hint = slot_first[e];
+            while (covered < er.len) {
+                size_t found = SIZE_MAX;
+                if (hint < io_plan->map_count &&
+                    io_plan->map[hint].slot == e &&
+                    io_plan->map[hint].slot_off == covered) {
+                    found = hint;
+                    ++hint;
+                } else {
+                    for (size_t m = slot_first[e]; m < io_plan->map_count; ++m) {
+                        if (io_plan->map[m].slot == e && io_plan->map[m].slot_off == covered) {
+                            found = m;
+                            hint = m + 1u;
+                            break;
+                        }
+                    }
+                }
+                if (found == SIZE_MAX) {
+                    return LYNX_BAD_SLICE;
+                }
+                const lynx_piece_t& mp = io_plan->map[found];
+                if (mp.len == 0u || mp.len > er.len - covered) {
+                    return LYNX_BAD_SLICE;
+                }
+                if (mp.buffer == LYNX_ZERO) {
+                    memset(dst + static_cast<size_t>(covered), 0, static_cast<size_t>(mp.len));
+                } else {
+                    const uint8_t* src_base =
+                        static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
+                    memcpy(dst + static_cast<size_t>(covered),
+                           src_base + static_cast<size_t>(mp.buffer_off),
+                           static_cast<size_t>(mp.len));
+                }
+                covered += mp.len;
+                ++matched;
+            }
+            if (matched != cnt) {
+                return LYNX_BAD_SLICE;
+            }
+            asm_used += aligned_len;
+            exact_ptr = dst;
+        }
+
+        if (er.off == 0u && er.len == static_cast<uint64_t>(shard_bytes)) {
+            whole_shards[er.node] = exact_ptr;
+        }
+        const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+        const uint64_t u_begin = (er.off == 0u) ? 0u : (1u + (er.off - 1u) / sb);
+        const uint64_t u_end = (er.off + er.len) / sb;
+        const uint8_t** node_row = sub_grid + static_cast<size_t>(er.node) * plan.alpha;
+        for (uint64_t u = u_begin; u < u_end && u < static_cast<uint64_t>(plan.alpha); ++u) {
+            const uint64_t rel_off = u * sb - er.off;
+            node_row[static_cast<size_t>(u)] = exact_ptr + static_cast<size_t>(rel_off);
+        }
+    }
+
+    // Validate required subpacket coverage upfront before launching workers!
+    uint16_t t16_masks[kT16N]{};
+    if (subk) {
+        if (is_f2_profile(plan.profile)) {
+            uint8_t mask[kF2MaxAlpha];
+            for (uint32_t j = 0u; j < plan.n; ++j) {
+                if (j == targets_local[0]) {
+                    continue;
+                }
+                const LynxResult mr = f2_single_repair_helper_mask(
+                    plan.impl.f2, targets_local[0], j, mask, nullptr);
+                if (mr != LYNX_SUCCESS) {
+                    return mr;
+                }
+                const uint8_t* const* row = sub_grid + static_cast<size_t>(j) * plan.alpha;
+                for (uint32_t u = 0u; u < plan.alpha; ++u) {
+                    if (mask[u] != 0u && row[u] == nullptr) {
+                        return LYNX_BAD_SLICE;
+                    }
+                }
+            }
+        } else if (is_t16_profile(plan.profile)) {
+            if (target_count == 1u) {
+                const uint32_t tgt = targets_local[0];
+                const uint32_t grp = t16_ext_group(tgt);
+                for (uint32_t j = 0u; j < kT16N; ++j) {
+                    for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                        const bool need = (j != tgt) && (t16_ext_group(j) == grp || pl == grp);
+                        if (need && sub_grid[static_cast<size_t>(j) * kT16Alpha + pl] == nullptr) {
+                            return LYNX_BAD_SLICE;
+                        }
+                    }
+                }
+            } else {
+                const uint32_t t1 = targets_local[0];
+                const uint32_t t2 = targets_local[1];
+                const uint32_t g1 = t16_ext_group(t1);
+                const uint32_t g2 = t16_ext_group(t2);
+                if (g1 != g2) {
+                    for (uint32_t j = 0u; j < kT16N; ++j) {
+                        const uint32_t gj = t16_ext_group(j);
+                        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                            const bool need = (j != t1 && j != t2) &&
+                                              (gj == g1 || gj == g2 || pl == g1 || pl == g2);
+                            if (need && sub_grid[static_cast<size_t>(j) * kT16Alpha + pl] == nullptr) {
+                                return LYNX_BAD_SLICE;
+                            }
+                        }
+                    }
+                } else {
+                    build_t16_same_group_plane_masks(t1, t2, t16_masks);
+                    for (uint32_t j = 0u; j < kT16N; ++j) {
+                        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                            if (((t16_masks[j] >> pl) & 1u) != 0u &&
+                                sub_grid[static_cast<size_t>(j) * kT16Alpha + pl] == nullptr) {
+                                return LYNX_BAD_SLICE;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint32_t j = 0u; j < plan.n; ++j) {
+            if (is_target[j] == 0u && whole_shards[j] == nullptr) {
+                return LYNX_BAD_SLICE;
+            }
+        }
+    }
+
+    uint8_t* const pool_base = ws_u8 + lay.backend_off;
+    CycMtStatusSlot* slots   = cyc_mt_init_status(pool_base, geom.eff_workers);
+    LynxResult rec_rc        = LYNX_INTERNAL_ERROR;
+
+    if (subk) {
+        CycMtSubkRepairCtx ctx{
+            &plan, targets_local, target_count, nullptr, sub_grid, t16_masks,
+            staged, verify_witness, true, geom, slots, pool_base + geom.status_bytes
+        };
+        exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_subk_repair_task, &ctx);
+        rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
+    } else {
+        CycMtDecodeErasuresCtx ctx{
+            &plan, whole_shards, targets_local, target_count, is_target,
+            staged, false, geom, slots, pool_base + geom.status_bytes
+        };
+        exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_decode_erasures_task, &ctx);
+        rec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
+    }
+
+    if (rec_rc != LYNX_SUCCESS) {
+        return rec_rc;
+    }
+    return commit_repaired_targets(
+        plan, targets_local, target_count, staged, target_outs, shard_bytes, auth);
+}
+
+LynxResult cyclic_engine_decode_mt(
+    const CyclicEnginePlan& plan,
+    uint8_t* const*         shards,
+    const uint32_t*         erasure_pos,
+    uint32_t                erasure_count,
+    size_t                  shard_bytes,
+    LynxEcMode              ec_mode,
+    bool                    allow_silent_errors,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes,
+    uint32_t*               out_err_pos,
+    uint32_t*               out_err_count) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (workers <= 1u || allow_silent_errors) {
+        return cyclic_engine_decode(
+            plan, shards, erasure_pos, erasure_count, shard_bytes,
+            ec_mode, allow_silent_errors, auth, workspace, workspace_bytes,
+            out_err_pos, out_err_count);
+    }
+    if (!plan_valid(plan) || shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const LynxResult auth_rc = lynx_internal::integrity::validate_ec_auth_preread(ec_mode, auth);
+    if (auth_rc != LYNX_SUCCESS) {
+        return auth_rc;
+    }
+    if (ec_mode == LYNX_EC_AUTH_MK || ec_mode == LYNX_EC_AUTH_PMDS) {
+        return LYNX_UNSUPPORTED;
+    }
+
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_DECODE_ERASURES, false, erasure_count, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
+    if (!geom.use_mt) {
+        return cyclic_engine_decode(
+            plan, shards, erasure_pos, erasure_count, shard_bytes,
+            ec_mode, false, auth, workspace, workspace_bytes,
+            out_err_pos, out_err_count);
+    }
+
+    if ((erasure_pos == nullptr) != (erasure_count == 0u)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (erasure_count > plan.r || erasure_count > kMaxParity) {
+        return LYNX_UNCORRECTABLE;
+    }
+    uint32_t eras_local[kMaxParity];
+    uint8_t  is_erased[kMaxNodes];
+    memset(is_erased, 0, plan.n);
+    if (erasure_count > 0u) {
+        if (!detail::addr_span_valid(erasure_pos, static_cast<size_t>(erasure_count) * sizeof(uint32_t))) {
+            return LYNX_OVERFLOW;
+        }
+        for (uint32_t i = 0u; i < erasure_count; ++i) {
+            const uint32_t e = erasure_pos[i];
+            if (e >= plan.n) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+            if (is_erased[e] != 0u) {
+                return LYNX_DUPLICATE;
+            }
+            is_erased[e]  = 1u;
+            eras_local[i] = e;
+        }
+    }
+
+    size_t req_ws = 0u;
+    const LynxResult wrc = cyclic_engine_workspace_bytes_mt(
+        plan, CYCLIC_OP_DECODE_ERASURES, shard_bytes, workers, &req_ws);
+    if (wrc != LYNX_SUCCESS) {
+        return wrc;
+    }
+    if (workspace == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!is_aligned64(workspace)) {
+        return LYNX_BAD_ALIGNMENT;
+    }
+    if (workspace_bytes < req_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (!detail::addr_span_valid(workspace, workspace_bytes) ||
+        !detail::addr_span_valid(&plan, sizeof(plan)) ||
+        !detail::addr_span_valid(plan.kt, sizeof(*plan.kt)) ||
+        !detail::addr_span_valid(shards, static_cast<size_t>(plan.n) * sizeof(uint8_t*)) ||
+        (auth != nullptr && !detail::addr_span_valid(auth, sizeof(lynx_integrity_t))) ||
+        (out_err_count != nullptr && !detail::addr_span_valid(out_err_count, sizeof(uint32_t)))) {
+        return LYNX_OVERFLOW;
+    }
+
+    const ByteSpan meta_in[6] = {
+        {&plan, sizeof(plan)},
+        {plan.kt, sizeof(*plan.kt)},
+        {shards, static_cast<size_t>(plan.n) * sizeof(uint8_t*)},
+        {erasure_pos, static_cast<size_t>(erasure_count) * sizeof(uint32_t)},
+        {auth, (auth != nullptr) ? sizeof(lynx_integrity_t) : 0u},
+        {exec, sizeof(lynx_exec_t)},
+    };
+    const ByteSpan meta_out[2] = {
+        {workspace, workspace_bytes},
+        {out_err_count, (out_err_count != nullptr) ? sizeof(uint32_t) : 0u},
+    };
+    if (spans_pairwise_overlap(meta_out, 2u) ||
+        spans_lists_overlap(meta_out, 2u, meta_in, 6u)) {
+        return LYNX_OVERLAP;
+    }
+    for (uint32_t i = 0u; i < plan.n; ++i) {
+        if (shards[i] == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!detail::addr_span_valid(shards[i], shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+        if (span_overlaps_any(shards[i], shard_bytes, meta_out, 2u)) {
+            return LYNX_OVERLAP;
+        }
+        if (is_erased[i] != 0u) {
+            if (span_overlaps_any(shards[i], shard_bytes, meta_in, 6u)) {
+                return LYNX_OVERLAP;
+            }
+            for (uint32_t j = 0u; j < plan.n; ++j) {
+                if (j != i && spans_overlap(shards[i], shard_bytes, shards[j], shard_bytes)) {
+                    return LYNX_OVERLAP;
+                }
+            }
+        }
+    }
+
+    size_t staged_stride = 0u;
+    (void)detail::checked_align64_sz(shard_bytes, &staged_stride);
+    uint8_t* const ws_u8 = static_cast<uint8_t*>(workspace);
+    uint8_t* staged_pool[kMaxParity];
+    for (uint32_t i = 0u; i < erasure_count; ++i) {
+        staged_pool[i] = ws_u8 + static_cast<size_t>(i) * staged_stride;
+    }
+    const size_t active_staged = static_cast<size_t>(erasure_count) * staged_stride;
+    uint8_t* const pool_base   = ws_u8 + active_staged;
+    const size_t pool_avail    = workspace_bytes - active_staged;
+
+    const uint8_t* const* ro_shards = const_cast<const uint8_t* const*>(shards);
+    lynx_ro_t staged_shards[kMaxNodes];
+    lynx_rw_t caller_shards[kMaxNodes];
+    for (uint32_t i = 0u; i < plan.n; ++i) {
+        staged_shards[i].data  = shards[i];
+        staged_shards[i].bytes = shard_bytes;
+        caller_shards[i].data  = shards[i];
+        caller_shards[i].bytes = shard_bytes;
+    }
+
+    lynx_mask_t commit_mask{};
+    bool syndrome_is_zero = false;
+    if (erasure_count == 0u) {
+        syndrome_is_zero = true;
+    } else {
+        CycMtStatusSlot* slots = cyc_mt_init_status(pool_base, geom.eff_workers);
+        CycMtDecodeErasuresCtx ctx{
+            &plan, ro_shards, eras_local, erasure_count, is_erased,
+            staged_pool, true, geom, slots, pool_base + geom.status_bytes
+        };
+        exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_decode_erasures_task, &ctx);
+        const LynxResult dec_rc = cyc_mt_reduce_status(slots, geom.eff_workers);
+        if (dec_rc != LYNX_SUCCESS) {
+            return dec_rc;
+        }
+        for (uint32_t i = 0u; i < erasure_count; ++i) {
+            const uint32_t node = eras_local[i];
+            staged_shards[node].data  = staged_pool[i];
+            staged_shards[node].bytes = shard_bytes;
+            set_mask_bit(commit_mask, node);
+        }
+    }
+
+    const CyclicVerifyMtCbCtx vctx{&plan, exec, pool_base, pool_avail};
+    const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
+    const LynxResult vtc_rc = lynx_internal::integrity::verify_and_commit_stripe(
+        ec_mode, plan.wire_hash, auth, syndrome_is_zero,
+        plan.k, plan.n, shard_bytes,
+        staged_shards, commit_mask, caller_shards,
+        &cyclic_parity_verify_mt_cb, parity_ctx);
+    if (vtc_rc != LYNX_SUCCESS) {
+        return vtc_rc;
+    }
+    if (out_err_count != nullptr) {
+        *out_err_count = 0u;
+    }
+    return LYNX_SUCCESS;
+}
+
 } // namespace cyclic
 } // namespace lynx

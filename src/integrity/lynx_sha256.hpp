@@ -127,6 +127,58 @@ LynxResult verify_leaf_digests(
     const lynx_ro_t*        payloads,
     std::size_t             count) noexcept;
 
+LynxResult verify_leaf_digests_for_isa(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    const lynx_range_t*     ranges,
+    const lynx_ro_t*        payloads,
+    std::size_t             count,
+    LynxCpuIsa              isa) noexcept;
+
+/*
+ * Multi-buffer independent-leaf SHA-256 batch computer (16-lane AVX-512,
+ * 8-lane AVX2, 4-lane SSSE3/NEON, 1-lane SCALAR; zero heap allocation).
+ * Computes `count` independent `"LYNX-LEAF-V1\0"` digests bit-identically
+ * to `compute_leaf_digest()`.
+ */
+LynxResult compute_leaf_digests_batch(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    const uint64_t*     leaf_generations,
+    const lynx_range_t* ranges,
+    const lynx_ro_t*    payloads,
+    std::size_t         count,
+    lynx_hash_t*        out_digests,
+    LynxCpuIsa          isa) noexcept;
+
+/*
+ * Multi-buffer independent-stripe SHA-256 batch computer & verifier:
+ * Each stripe `b in [0, batch_count)` hashes its own sequential
+ *   `"LYNX-STRIPE-V1\0" || wire_hash || LE64(stripe_ids[b]) || LE64(generations[b]) || D_0 || ... || D_{k-1}`
+ * preimage in lockstep across 16/8/4 SIMD lanes (never cross-shard hashing a
+ * single stripe!). `batch_data_shards[b * k + d]` gives data shard `d` of stripe `b`.
+ */
+LynxResult compute_stripe_digests_batch(
+    const lynx_hash_t& wire_hash,
+    const uint64_t*    stripe_ids,
+    const uint64_t*    generations,
+    const lynx_ro_t*   batch_data_shards,
+    std::size_t        batch_count,
+    std::size_t        k,
+    std::size_t        shard_bytes,
+    lynx_hash_t*       out_digests,
+    LynxCpuIsa         isa) noexcept;
+
+LynxResult verify_stripe_digests_batch(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auths,
+    const lynx_ro_t*        batch_data_shards,
+    std::size_t             batch_count,
+    std::size_t             k,
+    std::size_t             shard_bytes,
+    bool*                   out_matches,
+    LynxCpuIsa              isa) noexcept;
+
 /*
  * Pre-read authentication gate for full-stripe silent-corruption decoding (lynx.h:590-620):
  *   - Under LYNX_EC_AUTH_PMDS or LYNX_EC_AUTH_MK: rejects NULL auth or non-

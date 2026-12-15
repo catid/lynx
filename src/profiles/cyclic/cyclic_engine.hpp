@@ -219,6 +219,87 @@ LynxResult dft257_gf16_strip_simd(const lynx_internal::KernelTable& kt,
                                   size_t                            workspace_bytes,
                                   uint32_t*                         out_mul_count) noexcept;
 
+// ============================================================================
+// Caller-Scheduled Strip-Parallel Execution (lynx_exec_t::parallel_for)
+// ============================================================================
+
+LynxResult cyclic_engine_workspace_bytes_mt(
+    const CyclicEnginePlan& plan,
+    CyclicEngineOp          op,
+    size_t                  shard_bytes,
+    uint32_t                workers,
+    size_t*                 out_bytes) noexcept;
+
+LynxResult cyclic_engine_repair_from_sources_workspace_bytes_mt(
+    const CyclicEnginePlan&                   plan,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    size_t                                    shard_bytes,
+    uint32_t                                  workers,
+    size_t*                                   out_bytes) noexcept;
+
+LynxResult cyclic_engine_encode_mt(
+    const CyclicEnginePlan& plan,
+    const uint8_t* const*   data_shards,
+    uint8_t* const*         parity_shards,
+    size_t                  shard_bytes,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes) noexcept;
+
+LynxResult cyclic_engine_verify_stripe_mt(
+    const CyclicEnginePlan& plan,
+    const uint8_t* const*   shards,
+    size_t                  shard_bytes,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes) noexcept;
+
+LynxResult cyclic_engine_repair_mt(
+    const CyclicEnginePlan& plan,
+    const uint32_t*         targets,
+    uint32_t                target_count,
+    const uint8_t* const*   shards,
+    uint8_t* const*         target_outs,
+    size_t                  shard_bytes,
+    bool                    verify_witness,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes,
+    uint64_t*               out_logical_bytes_read) noexcept;
+
+LynxResult cyclic_engine_repair_from_sources_mt(
+    const CyclicEnginePlan&                   plan,
+    const uint32_t*                           targets,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    size_t                                    source_count,
+    uint8_t* const*                           target_outs,
+    size_t                                    shard_bytes,
+    bool                                      verify_witness,
+    const lynx_integrity_t*                   auth,
+    const lynx_exec_t*                        exec,
+    void*                                     workspace,
+    size_t                                    workspace_bytes) noexcept;
+
+LynxResult cyclic_engine_decode_mt(
+    const CyclicEnginePlan& plan,
+    uint8_t* const*         shards,
+    const uint32_t*         erasure_pos,
+    uint32_t                erasure_count,
+    size_t                  shard_bytes,
+    LynxEcMode              ec_mode,
+    bool                    allow_silent_errors,
+    const lynx_integrity_t* auth,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    size_t                  workspace_bytes,
+    uint32_t*               out_err_pos,
+    uint32_t*               out_err_count) noexcept;
+
 } // namespace cyclic
 } // namespace lynx
 

@@ -366,7 +366,12 @@ bool verify_and_solve_support(
     uint8_t* const* syn_rows,
     uint8_t* const* staged_bufs,
     std::size_t     shard_bytes,
-    bool            apply_to_staged) noexcept {
+    bool            apply_to_staged,
+    const uint16_t  (*syn_basis)[kMaxScalarSynRows] = nullptr,
+    uint32_t        basis_dim                       = 0u,
+    const bool*     is_erased                       = nullptr,
+    uint32_t        out_nz_err_nodes[8]             = nullptr,
+    uint32_t*       out_nz_err_cnt                  = nullptr) noexcept {
     const uint32_t m_rows = plan->l + plan->r;
     const uint32_t bits   = plan->base_field_bits;
     if (m == 0u || m > m_rows || m_rows > kMaxScalarSynRows ||
@@ -515,6 +520,63 @@ bool verify_and_solve_support(
         }
     }
 
+    /* Fast O(basis_dim) complete syndrome-basis precheck BEFORE touching full payload lanes! */
+    if (syn_basis != nullptr && basis_dim > 0u) {
+        for (uint32_t b = 0u; b < basis_dim; ++b) {
+            for (uint32_t ii = 0u; ii < inact_cnt; ++ii) {
+                if (syn_basis[b][inact_g[ii]] != 0u) {
+                    return false;
+                }
+            }
+            uint16_t g_rhs[4];
+            for (uint32_t j = 0u; j < plan->r; ++j) {
+                g_rhs[j] = syn_basis[b][plan->l + j];
+            }
+            for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+                const uint16_t sv = syn_basis[b][act_g[ai]];
+                if (sv == 0u) {
+                    continue;
+                }
+                for (uint32_t j = 0u; j < plan->r; ++j) {
+                    if (act_glob[j][ai] != 0u) {
+                        g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(act_glob[j][ai], sv, bits));
+                    }
+                }
+            }
+            if (ex_cnt == 0u) {
+                for (uint32_t j = 0u; j < plan->r; ++j) {
+                    if (g_rhs[j] != 0u) {
+                        return false;
+                    }
+                }
+            } else {
+                uint16_t ex_err[4];
+                for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                    uint16_t acc = 0u;
+                    for (uint32_t a = 0u; a < ex_cnt; ++a) {
+                        const uint16_t coeff = inv_ex[k * ex_cnt + a];
+                        const uint16_t rv    = g_rhs[sel_g[a]];
+                        if (coeff != 0u && rv != 0u) {
+                            acc = static_cast<uint16_t>(acc ^ field_mul(coeff, rv, bits));
+                        }
+                    }
+                    ex_err[k] = acc;
+                }
+                for (uint32_t j = 0u; j < plan->r; ++j) {
+                    uint16_t pred = 0u;
+                    for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                        if (a_red[j][k] != 0u && ex_err[k] != 0u) {
+                            pred = static_cast<uint16_t>(pred ^ field_mul(a_red[j][k], ex_err[k], bits));
+                        }
+                    }
+                    if (pred != g_rhs[j]) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     const std::size_t num_syms = shard_bytes / plan->symbol_bytes;
     /* Pass 1: Verify EVERY lane has zero residual across all inactive local rows & all r global rows */
     for (std::size_t s = 0u; s < num_syms; ++s) {
@@ -571,9 +633,11 @@ bool verify_and_solve_support(
         }
     }
 
-    /* Pass 2: Apply verified error/erasure solution into staged_bufs */
+    /* Pass 2: Apply verified error/erasure solution into staged_bufs & track actual nonzero error weight */
     if (apply_to_staged) {
         uint16_t piv_err[kMaxScalarGroups];
+        uint16_t piv_any[kMaxScalarGroups]{};
+        uint16_t ex_any[4]{};
         for (std::size_t s = 0u; s < num_syms; ++s) {
             uint16_t any_nz = 0u;
             for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
@@ -612,6 +676,7 @@ bool verify_and_solve_support(
                         }
                     }
                     xor_sym(staged_bufs[ex_node[k]], s, acc, bits);
+                    ex_any[k] = static_cast<uint16_t>(ex_any[k] | acc);
                     if (ex_act_idx[k] != UINT32_MAX) {
                         piv_err[ex_act_idx[k]] = static_cast<uint16_t>(piv_err[ex_act_idx[k]] ^ acc);
                     }
@@ -619,7 +684,42 @@ bool verify_and_solve_support(
             }
             for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
                 xor_sym(staged_bufs[act_piv_node[ai]], s, piv_err[ai], bits);
+                piv_any[ai] = static_cast<uint16_t>(piv_any[ai] | piv_err[ai]);
             }
+        }
+        if (out_nz_err_cnt != nullptr) {
+            uint32_t nz_cnt = 0u;
+            for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                const uint32_t nd = ex_node[k];
+                if (ex_any[k] != 0u && (is_erased == nullptr || !is_erased[nd])) {
+                    if (out_nz_err_nodes != nullptr && nz_cnt < 8u) {
+                        out_nz_err_nodes[nz_cnt] = nd;
+                    }
+                    ++nz_cnt;
+                }
+            }
+            for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+                const uint32_t nd = act_piv_node[ai];
+                if (piv_any[ai] != 0u && (is_erased == nullptr || !is_erased[nd])) {
+                    if (out_nz_err_nodes != nullptr && nz_cnt < 8u) {
+                        out_nz_err_nodes[nz_cnt] = nd;
+                    }
+                    ++nz_cnt;
+                }
+            }
+            if (out_nz_err_nodes != nullptr) {
+                const uint32_t sort_len = (nz_cnt <= 8u) ? nz_cnt : 8u;
+                for (uint32_t i = 1u; i < sort_len; ++i) {
+                    const uint32_t key = out_nz_err_nodes[i];
+                    uint32_t j = i;
+                    while (j > 0u && out_nz_err_nodes[j - 1u] > key) {
+                        out_nz_err_nodes[j] = out_nz_err_nodes[j - 1u];
+                        --j;
+                    }
+                    out_nz_err_nodes[j] = key;
+                }
+            }
+            *out_nz_err_cnt = nz_cnt;
         }
     }
     return true;
@@ -1375,6 +1475,8 @@ void locate_p308_18probe_collect(
 /* ========================================================================== */
 
 struct ScalarSearchCtx {
+    static constexpr uint32_t kMaxRejectedSupports = 64u;
+
     const LrcPlan*          plan;
     LynxEcMode              mode;
     uint32_t                max_errors_cap; /* 0 = unlimited within mode */
@@ -1388,6 +1490,15 @@ struct ScalarSearchCtx {
     const lynx_ro_t*        staged_ro;
     std::size_t             shard_bytes;
     bool                    saw_digest_failure;
+    bool                    terminal_digest_reject;
+    const uint16_t          (*syn_basis)[kMaxScalarSynRows];
+    uint32_t                basis_dim;
+    uint32_t                rejected_cnt;
+    uint8_t                 rejected_len[kMaxRejectedSupports];
+    uint8_t                 rejected_nodes[kMaxRejectedSupports][8];
+    uint32_t                stat_candidates;
+    uint32_t                stat_full_solves;
+    uint32_t                stat_sha_calls;
 };
 
 void revert_staged_nodes(
@@ -1404,11 +1515,70 @@ void revert_staged_nodes(
     }
 }
 
+bool canonical_support_already_rejected(
+    const ScalarSearchCtx* ctx,
+    const uint32_t         nz_nodes[8],
+    uint32_t               actual_w) noexcept {
+    if (actual_w > 8u) {
+        return false;
+    }
+    for (uint32_t r = 0u; r < ctx->rejected_cnt; ++r) {
+        if (ctx->rejected_len[r] != static_cast<uint8_t>(actual_w)) {
+            continue;
+        }
+        bool same = true;
+        for (uint32_t k = 0u; k < actual_w; ++k) {
+            if (ctx->rejected_nodes[r][k] != static_cast<uint8_t>(nz_nodes[k])) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void record_rejected_canonical_support(
+    ScalarSearchCtx* ctx,
+    const uint32_t   nz_nodes[8],
+    uint32_t         actual_w) noexcept {
+    if (actual_w > 8u || ctx->rejected_cnt >= ScalarSearchCtx::kMaxRejectedSupports) {
+        return;
+    }
+    const uint32_t slot = ctx->rejected_cnt++;
+    ctx->rejected_len[slot] = static_cast<uint8_t>(actual_w);
+    for (uint32_t k = 0u; k < actual_w; ++k) {
+        ctx->rejected_nodes[slot][k] = static_cast<uint8_t>(nz_nodes[k]);
+    }
+}
+
+uint32_t effective_max_search_error_weight(const ScalarSearchCtx* ctx) noexcept {
+    const LrcPlan* plan = ctx->plan;
+    if (ctx->max_errors_cap > 0u) {
+        return ctx->max_errors_cap;
+    }
+    if (ctx->mode == LYNX_EC_BOUNDED_DISTANCE) {
+        return (ctx->erased_count <= plan->distance - 1u)
+            ? ((plan->distance - 1u - ctx->erased_count) / 2u)
+            : 0u;
+    }
+    /* LYNX_EC_AUTH_PMDS without explicit max_errors cap: Delta <= r - 1 allows <= l + r - 1 (or r globals). */
+    const uint32_t pmds_max_w = plan->l + plan->r - 1u;
+    return (plan->r > pmds_max_w) ? plan->r : pmds_max_w;
+}
+
 bool try_accept_scalar_candidate(
     ScalarSearchCtx* ctx,
     const uint32_t*  cand,
     uint32_t         m,
     uint32_t         cand_e) noexcept {
+    if (ctx->terminal_digest_reject) {
+        return false;
+    }
+    ++ctx->stat_candidates;
+
     const LrcPlan* plan = ctx->plan;
     if (ctx->max_errors_cap > 0u && cand_e > ctx->max_errors_cap) {
         return false;
@@ -1436,21 +1606,45 @@ bool try_accept_scalar_candidate(
         }
     }
 
+    uint32_t nz_nodes[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint32_t actual_w    = 0u;
     if (!verify_and_solve_support(
-            plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true)) {
+            plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true,
+            ctx->syn_basis, ctx->basis_dim, ctx->is_erased, nz_nodes, &actual_w)) {
         return false;
     }
+    ++ctx->stat_full_solves;
 
     /* Disambiguate beyond-radius / AUTH_PMDS algebraic collisions via full-stripe SHA-256! */
     const bool need_mid_auth =
         (ctx->auth != nullptr) &&
         (ctx->mode == LYNX_EC_AUTH_PMDS || (2u * cand_e + ctx->erased_count > plan->distance - 1u));
     if (need_mid_auth) {
+        if (canonical_support_already_rejected(ctx, nz_nodes, actual_w)) {
+            revert_staged_nodes(ctx, cand, m);
+            return false;
+        }
+        ++ctx->stat_sha_calls;
         const LynxResult drc = integrity::verify_stripe_digest(
             plan->wire_hash, ctx->auth, ctx->staged_ro, plan->k, ctx->shard_bytes);
         if (drc != LYNX_SUCCESS) {
             ctx->saw_digest_failure = true;
             revert_staged_nodes(ctx, cand, m);
+
+            /*
+             * Minimum-distance uniqueness early-exit (d = plan->distance):
+             * Any distinct valid codeword in the search space differs from the received word on
+             * at most `max_search_e` non-erased shards plus the same `erased_count` erased shards.
+             * Hence any alternative codeword would differ from this verified weight-`actual_w`
+             * correction on <= actual_w + max_search_e + erased_count shards. When strictly < d
+             * (e.g. LRC308 d = 6, erased = 0, radius = 3 => actual_w <= 2), NO alternative exists!
+             */
+            const uint32_t max_search_e = effective_max_search_error_weight(ctx);
+            if (actual_w + max_search_e + ctx->erased_count < plan->distance) {
+                ctx->terminal_digest_reject = true;
+            } else {
+                record_rejected_canonical_support(ctx, nz_nodes, actual_w);
+            }
             return false;
         }
     }
@@ -1992,6 +2186,9 @@ bool find_scalar_error_support(
             *out_err_cnt = 0u;
             return true;
         }
+        if (ctx->terminal_digest_reject) {
+            return false;
+        }
     }
 
     /* Project-first basis extraction when s > 0 so pure-erasure lanes never consume basis slots! */
@@ -2013,6 +2210,8 @@ bool find_scalar_error_support(
         if (basis_dim == 0u) {
             return false;
         }
+        ctx->syn_basis = syn_basis;
+        ctx->basis_dim = basis_dim;
     } else {
         has_proj = init_erasure_projector(plan, ctx->erased_nodes, er_cnt, &proj);
         if (!has_proj) {
@@ -2023,6 +2222,8 @@ bool find_scalar_error_support(
         if (proj_dim == 0u) {
             return false;
         }
+        ctx->syn_basis = syn_basis;
+        ctx->basis_dim = proj_dim;
         if (use_proj_cache) {
             for (uint32_t u = 0u; u < plan->n; ++u) {
                 if (!ctx->is_erased[u]) {
@@ -2072,6 +2273,9 @@ bool find_scalar_error_support(
                 out_err_nodes[0] = u;
                 *out_err_cnt     = 1u;
                 return true;
+            }
+            if (ctx->terminal_digest_reject) {
+                return false;
             }
         }
     }
@@ -2136,8 +2340,15 @@ bool find_scalar_error_support(
                     *out_err_cnt     = 2u;
                     return true;
                 }
+                if (ctx->terminal_digest_reject) {
+                    return false;
+                }
             }
         }
+    }
+
+    if (ctx->terminal_digest_reject) {
+        return false;
     }
 
     /* 3. Beyond-radius Authenticated PMDS locators (LYNX_EC_AUTH_PMDS ONLY) */
@@ -2214,6 +2425,9 @@ bool find_scalar_error_support(
                 *out_err_cnt = mk_cnt;
                 return true;
             }
+            if (ctx->terminal_digest_reject) {
+                return false;
+            }
         }
     }
 
@@ -2241,9 +2455,10 @@ bool find_scalar_error_support(
     }
 
     /* 3b. Cross-group, same-group & pure-global e = 3 (and 4-global) authenticated PMDS locator (all r in 1..4) */
-    if ((ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) && (3u + er_cnt <= m_rows)) {
+    if (!ctx->terminal_digest_reject &&
+        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) && (3u + er_cnt <= m_rows)) {
         if (er_cnt == 0u) {
-            for (uint32_t pk = 1u; pk <= num_probes; ++pk) {
+            for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
                 build_vandermonde_probe(syn_basis, basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
 
                 uint32_t active_g[kMaxScalarGroups];
@@ -3311,20 +3526,21 @@ LynxResult lrc_locate_and_correct(
             if (ec->mode == LYNX_EC_BOUNDED_DISTANCE && er_cnt > plan->distance - 1u) {
                 return LYNX_UNCORRECTABLE;
             }
-            ScalarSearchCtx sctx;
-            sctx.plan               = plan;
-            sctx.mode               = static_cast<LynxEcMode>(ec->mode);
-            sctx.max_errors_cap     = ec->max_errors;
-            sctx.auth               = auth;
-            sctx.erased_nodes       = er_list;
-            sctx.erased_count       = er_cnt;
-            sctx.is_erased          = is_erased;
-            sctx.caller_shards      = caller_shards;
-            sctx.syn_rows           = syn_rows;
-            sctx.staged_bufs        = staged_bufs;
-            sctx.staged_ro          = staged_ro;
-            sctx.shard_bytes        = shard_bytes;
-            sctx.saw_digest_failure = false;
+            ScalarSearchCtx sctx{};
+            sctx.plan                   = plan;
+            sctx.mode                   = static_cast<LynxEcMode>(ec->mode);
+            sctx.max_errors_cap         = ec->max_errors;
+            sctx.auth                   = auth;
+            sctx.erased_nodes           = er_list;
+            sctx.erased_count           = er_cnt;
+            sctx.is_erased              = is_erased;
+            sctx.caller_shards          = caller_shards;
+            sctx.syn_rows               = syn_rows;
+            sctx.staged_bufs            = staged_bufs;
+            sctx.staged_ro              = staged_ro;
+            sctx.shard_bytes            = shard_bytes;
+            sctx.saw_digest_failure     = false;
+            sctx.terminal_digest_reject = false;
 
             if (!find_scalar_error_support(&sctx, err_nodes, &err_cnt)) {
                 return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
@@ -3487,20 +3703,21 @@ LynxResult lrc_p308_auth_locate_e3(
     if (!syn_zero) {
         bool no_erased[kLrcMaxNodes];
         std::memset(no_erased, 0, sizeof(no_erased));
-        ScalarSearchCtx sctx;
-        sctx.plan               = plan;
-        sctx.mode               = LYNX_EC_AUTH_PMDS;
-        sctx.max_errors_cap     = 3u;
-        sctx.auth               = auth;
-        sctx.erased_nodes       = nullptr;
-        sctx.erased_count       = 0u;
-        sctx.is_erased          = no_erased;
-        sctx.caller_shards      = caller_shards;
-        sctx.syn_rows           = syn_rows;
-        sctx.staged_bufs        = staged_bufs;
-        sctx.staged_ro          = staged_ro;
-        sctx.shard_bytes        = shard_bytes;
-        sctx.saw_digest_failure = false;
+        ScalarSearchCtx sctx{};
+        sctx.plan                   = plan;
+        sctx.mode                   = LYNX_EC_AUTH_PMDS;
+        sctx.max_errors_cap         = 3u;
+        sctx.auth                   = auth;
+        sctx.erased_nodes           = nullptr;
+        sctx.erased_count           = 0u;
+        sctx.is_erased              = no_erased;
+        sctx.caller_shards          = caller_shards;
+        sctx.syn_rows               = syn_rows;
+        sctx.staged_bufs            = staged_bufs;
+        sctx.staged_ro              = staged_ro;
+        sctx.shard_bytes            = shard_bytes;
+        sctx.saw_digest_failure     = false;
+        sctx.terminal_digest_reject = false;
 
         /* Extract Vandermonde basis lanes across ALL byte offsets */
         uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
@@ -3508,16 +3725,31 @@ LynxResult lrc_p308_auth_locate_e3(
         uint32_t syn_piv[kMaxBasisDim];
         const uint32_t basis_dim = extract_syndrome_basis(
             syn_rows, 6u, shard_bytes, 8u, 6u, syn_basis, syn_ech, syn_piv);
+        sctx.syn_basis = syn_basis;
+        sctx.basis_dim = basis_dim;
         const uint32_t num_probes = (basis_dim == 1u) ? 1u : 19u;
         uint16_t syn_probe[kMaxScalarSynRows];
 
         bool located = false;
+        const std::size_t max_w3_batch_slots = (stride > 0u) ? (sub_ws_bytes / (3u * stride)) : 0u;
+        const std::size_t w3_batch_cap = (max_w3_batch_slots > 16u) ? 16u : max_w3_batch_slots;
+
         /* First run exact 18-probe cross-group e <= 3 locator across Vandermonde probes */
-        for (uint32_t pk = 1u; pk <= num_probes && !located; ++pk) {
+        for (uint32_t pk = 1u; pk <= num_probes && !located && !sctx.terminal_digest_reject; ++pk) {
             build_vandermonde_probe(syn_basis, basis_dim, 6u, 8u, static_cast<uint16_t>(pk), syn_probe);
             P308CandList clist;
             locate_p308_18probe_collect(plan, syn_probe, &clist);
-            for (uint32_t ci = 0u; ci < clist.count; ++ci) {
+
+            /* 1. Test w <= 2 candidates immediately (distance-6 uniqueness gives 1-shot accept or terminal reject). */
+            uint32_t w3_indices[32];
+            uint32_t w3_cnt = 0u;
+            for (uint32_t ci = 0u; ci < clist.count && !sctx.terminal_digest_reject; ++ci) {
+                if (clist.len[ci] == 3u) {
+                    if (w3_cnt < 32u) {
+                        w3_indices[w3_cnt++] = ci;
+                    }
+                    continue;
+                }
                 if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], clist.len[ci], clist.len[ci])) {
                     for (uint32_t k = 0u; k < clist.len[ci]; ++k) {
                         err_nodes[k] = clist.nodes[ci][k];
@@ -3527,9 +3759,128 @@ LynxResult lrc_p308_auth_locate_e3(
                     break;
                 }
             }
+            if (located || sctx.terminal_digest_reject || w3_cnt == 0u) {
+                continue;
+            }
+
+            /* 2. Multi-buffer SIMD SHA-256 disambiguation when >= 2 valid w == 3 candidates collide! */
+            if (w3_cnt >= 2u && w3_batch_cap >= 2u && auth != nullptr) {
+                uint32_t valid_ci[32];
+                uint32_t valid_cnt = 0u;
+                for (uint32_t wi = 0u; wi < w3_cnt; ++wi) {
+                    const uint32_t ci = w3_indices[wi];
+                    const uint32_t* cnd = clist.nodes[ci];
+                    const uint32_t delta = pmds_excess(plan, cnd, 3u);
+                    const bool pure_glob = all_nodes_in_globals(plan, cnd, 3u);
+                    if (delta > (plan->r - 1u) && !pure_glob) {
+                        continue;
+                    }
+                    if (verify_and_solve_support(
+                            plan, cnd, 3u, syn_rows, staged_bufs, shard_bytes, false,
+                            sctx.syn_basis, sctx.basis_dim)) {
+                        valid_ci[valid_cnt++] = ci;
+                    }
+                }
+
+                if (valid_cnt >= 2u) {
+                    for (uint32_t base = 0u; base < valid_cnt && !located && !sctx.terminal_digest_reject; ) {
+                        uint32_t batch_ci[16];
+                        uint32_t batch_nz[16][8];
+                        uint32_t batch_aw[16];
+                        lynx_ro_t batch_ro[16u * 16u];
+                        uint64_t sids[16];
+                        uint64_t gens[16];
+                        std::size_t active_b = 0u;
+
+                        while (base < valid_cnt && active_b < w3_batch_cap) {
+                            const uint32_t ci = valid_ci[base++];
+                            const uint32_t* cnd = clist.nodes[ci];
+                            uint8_t* cand_bufs[22];
+                            for (uint32_t d = 0u; d < 22u; ++d) {
+                                cand_bufs[d] = staged_bufs[d];
+                            }
+                            uint8_t* slot_base = sub_ws + (active_b * 3u) * stride;
+                            for (uint32_t k = 0u; k < 3u; ++k) {
+                                const uint32_t nd = cnd[k];
+                                uint8_t* delta_buf = slot_base + static_cast<std::size_t>(k) * stride;
+                                std::memcpy(delta_buf, caller_shards[nd].data, shard_bytes);
+                                cand_bufs[nd] = delta_buf;
+                            }
+                            uint32_t nz[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                            uint32_t aw = 0u;
+                            if (!verify_and_solve_support(
+                                    plan, cnd, 3u, syn_rows, cand_bufs, shard_bytes, true,
+                                    sctx.syn_basis, sctx.basis_dim, no_erased, nz, &aw)) {
+                                continue;
+                            }
+                            ++sctx.stat_full_solves;
+                            if (canonical_support_already_rejected(&sctx, nz, aw)) {
+                                continue;
+                            }
+                            batch_ci[active_b] = ci;
+                            batch_aw[active_b] = aw;
+                            for (uint32_t k = 0u; k < 8u; ++k) {
+                                batch_nz[active_b][k] = nz[k];
+                            }
+                            for (uint32_t d = 0u; d < 16u; ++d) {
+                                batch_ro[active_b * 16u + d] = {cand_bufs[d], shard_bytes};
+                            }
+                            sids[active_b] = auth->stripe_id;
+                            gens[active_b] = auth->generation;
+                            ++active_b;
+                        }
+
+                        if (active_b == 0u) {
+                            continue;
+                        }
+                        lynx_hash_t digests[16];
+                        sctx.stat_sha_calls += static_cast<uint32_t>(active_b);
+                        const LynxResult brc = integrity::compute_stripe_digests_batch(
+                            plan->wire_hash, sids, gens, batch_ro,
+                            active_b, 16u, shard_bytes, digests, kref.isa);
+                        if (brc != LYNX_SUCCESS) {
+                            break;
+                        }
+                        for (std::size_t bi = 0u; bi < active_b; ++bi) {
+                            const uint32_t ci = batch_ci[bi];
+                            const uint32_t* cnd = clist.nodes[ci];
+                            if (integrity::digest_equal_ct(digests[bi].bytes, auth->expected_digest.bytes)) {
+                                (void)verify_and_solve_support(
+                                    plan, cnd, 3u, syn_rows, staged_bufs, shard_bytes, true,
+                                    sctx.syn_basis, sctx.basis_dim);
+                                for (uint32_t k = 0u; k < 3u; ++k) {
+                                    err_nodes[k] = cnd[k];
+                                }
+                                err_cnt = 3u;
+                                located = true;
+                                break;
+                            }
+                            sctx.saw_digest_failure = true;
+                            if (batch_aw[bi] + 3u < plan->distance) {
+                                sctx.terminal_digest_reject = true;
+                                break;
+                            }
+                            record_rejected_canonical_support(&sctx, batch_nz[bi], batch_aw[bi]);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            for (uint32_t wi = 0u; wi < w3_cnt && !sctx.terminal_digest_reject; ++wi) {
+                const uint32_t ci = w3_indices[wi];
+                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], 3u, 3u)) {
+                    for (uint32_t k = 0u; k < 3u; ++k) {
+                        err_nodes[k] = clist.nodes[ci][k];
+                    }
+                    err_cnt = 3u;
+                    located = true;
+                    break;
+                }
+            }
         }
         /* Fallback to unified scalar search (handles e <= 2 single-group / globals / zero-agg e = 3) */
-        if (!located) {
+        if (!located && !sctx.terminal_digest_reject) {
             located = find_scalar_error_support(&sctx, err_nodes, &err_cnt);
         }
         if (!located) {

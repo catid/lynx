@@ -734,6 +734,56 @@ if(LYNX_BUILD_TESTS)
         target_link_options(test_a3_integrity PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
     add_test(NAME test_a3_integrity COMMAND test_a3_integrity)
+
+    # 9. Wave-3 Universal Infrastructure: LX-308, LX-3 SIMD SHA-256, LX-MT (29/29) & 23-symbol zero-alloc wrap
+    find_package(Threads REQUIRED)
+    add_executable(test_wave3_infra tests/test_wave3_infra.cpp)
+    set_target_properties(test_wave3_infra PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INTERPROCEDURAL_OPTIMIZATION OFF
+    )
+    target_include_directories(test_wave3_infra PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_wave3_infra PRIVATE lynx::lynx Threads::Threads)
+    target_compile_options(test_wave3_infra PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
+    if(NOT MSVC)
+        target_compile_options(test_wave3_infra PRIVATE -Wold-style-cast -Wundef)
+    endif()
+    if(LYNX_SANITIZER_FLAGS)
+        target_link_options(test_wave3_infra PRIVATE ${LYNX_SANITIZER_FLAGS})
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=1)
+        target_link_options(test_wave3_infra PRIVATE
+            -Wl,--wrap=malloc
+            -Wl,--wrap=calloc
+            -Wl,--wrap=realloc
+            -Wl,--wrap=reallocarray
+            -Wl,--wrap=free
+            -Wl,--wrap=posix_memalign
+            -Wl,--wrap=aligned_alloc
+            -Wl,--wrap=memalign
+            -Wl,--wrap=valloc
+            -Wl,--wrap=pvalloc
+            -Wl,--wrap=_Znwm
+            -Wl,--wrap=_Znam
+            -Wl,--wrap=_ZnwmSt11align_val_t
+            -Wl,--wrap=_ZnamSt11align_val_t
+            -Wl,--wrap=_ZnwmRKSt9nothrow_t
+            -Wl,--wrap=_ZnamRKSt9nothrow_t
+            -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
+            -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
+            -Wl,--wrap=mmap
+            -Wl,--wrap=munmap
+            -Wl,--wrap=mremap
+            -Wl,--wrap=brk
+            -Wl,--wrap=sbrk
+        )
+    else()
+        target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=0)
+    endif()
+    add_test(NAME test_wave3_infra COMMAND test_wave3_infra)
 endif()
 
 # ----------------------------------------------------------------------------
