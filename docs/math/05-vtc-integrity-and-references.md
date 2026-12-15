@@ -14,14 +14,14 @@ Every persistent stripe descriptor (`lynx_wire_descriptor_t`, 64 bytes) hashes v
 - **Full-stripe commitment (`15`-byte domain prefix `"LYNX-STRIPE-V1\0"`):**
 
 ```math
-H_S = \operatorname{SHA256}\!\big( \text{\texttt{"LYNX-STRIPE-V1\textbackslash 0"}} \;\Vert\; W_{32} \;\Vert\; \operatorname{LE64}(\mathrm{stripeId}) \;\Vert\; \operatorname{LE64}(\mathrm{generation}) \;\Vert\; D_0 \;\Vert\; \cdots \;\Vert\; D_{k - 1} \big).
+H_S = \operatorname{SHA256}\!\big( \texttt{"LYNX-STRIPE-V1}\backslash\texttt{0"} \;\Vert\; W_{32} \;\Vert\; \operatorname{LE64}(\mathrm{stripeId}) \;\Vert\; \operatorname{LE64}(\mathrm{generation}) \;\Vert\; D_0 \;\Vert\; \cdots \;\Vert\; D_{k - 1} \big).
 ```
 
   Only the $`k`$ systematic data shards enter $`H_S`$; parity shards are independently verified by replaying the full algebraic parity equations over all lanes before acceptance.
 - **Stored-leaf commitment (`13`-byte domain prefix `"LYNX-LEAF-V1\0"`):**
 
 ```math
-H_L = \operatorname{SHA256}\!\big( \text{\texttt{"LYNX-LEAF-V1\textbackslash 0"}} \;\Vert\; W_{32} \;\Vert\; \operatorname{LE64}(\mathrm{stripeId}) \;\Vert\; \operatorname{LE64}(\mathrm{leafGeneration}) \;\Vert\; \operatorname{LE32}(\mathrm{node}) \;\Vert\; \operatorname{LE64}(\mathrm{offset}) \;\Vert\; \operatorname{LE64}(\mathrm{length}) \;\Vert\; \mathrm{storedBytes} \big).
+H_L = \operatorname{SHA256}\!\big( \texttt{"LYNX-LEAF-V1}\backslash\texttt{0"} \;\Vert\; W_{32} \;\Vert\; \operatorname{LE64}(\mathrm{stripeId}) \;\Vert\; \operatorname{LE64}(\mathrm{leafGeneration}) \;\Vert\; \operatorname{LE32}(\mathrm{node}) \;\Vert\; \operatorname{LE64}(\mathrm{offset}) \;\Vert\; \operatorname{LE64}(\mathrm{length}) \;\Vert\; \mathrm{storedBytes} \big).
 ```
 
 ---
