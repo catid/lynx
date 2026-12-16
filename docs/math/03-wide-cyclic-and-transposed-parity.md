@@ -26,7 +26,7 @@ Nodes partition into $`g`$ balanced contiguous groups with constraints $`15 \le 
 \beta_i = \mathtt{0x03}^{2 a + \lfloor u / 15 \rfloor}\, \omega_{15}^{u \bmod 15}.
 ```
 
-Let $`e_a \in G`$ be the $`a`$-th standard basis shift for $`a < g - 1`$ and $`e_{g - 1} = 0`$. The spatial parity-check equations over $`w \in G`$ are:
+Let $`e_a \in G`$ be the $`a`$-th standard basis shift for $`a \lt g - 1`$ and $`e_{g - 1} = 0`$. The spatial parity-check equations over $`w \in G`$ are:
 
 ```math
 \sum_{i = 0}^{n - 1} \beta_i^j\, X_i(w + j e_{a_i}) = 0 \qquad (0 \le j < r).

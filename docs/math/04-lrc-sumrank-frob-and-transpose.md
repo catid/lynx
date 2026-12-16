@@ -23,7 +23,7 @@ For any erasure support $`I \subseteq \{0, \dots, n - 1\}`$ (treating each local
 \Delta(I) = \lvert I \cap P \rvert + \sum_{g = 0}^{\ell - 1} \max\!\big(0,\, \lvert I \cap G_g \rvert - 1\big).
 ```
 
-Information-theoretically, no $`(k, \ell, h)`$ LRC can recover an erasure pattern with $`\Delta(I) > h`$, and the maximum achievable minimum distance is $`d = h + 2`$. A code is **Maximally Recoverable (MR / PMDS)** iff **every** pattern $`I`$ satisfying $`\Delta(I) \le h`$ is algebraically recoverable.
+Information-theoretically, no $`(k, \ell, h)`$ LRC can recover an erasure pattern with $`\Delta(I) \gt h`$, and the maximum achievable minimum distance is $`d = h + 2`$. A code is **Maximally Recoverable (MR / PMDS)** iff **every** pattern $`I`$ satisfying $`\Delta(I) \le h`$ is algebraically recoverable.
 
 ---
 
@@ -77,7 +77,7 @@ Both `308` and `309` are 1-byte $`\mathbb{F}_{2^8}`$ exact MR codes on `16+2+4` 
 A_{i + 1} = (b^2, a^2, c^2, d^2) \quad \text{for } A_i = (a, b, c, d), \qquad \pi(a, b, c, d) = (b, a, d, c).
 ```
 
-- **Profile `308` (Orbit, $`\alpha = 1`$):** With $`D = \operatorname{diag}(176, 225, 1, 1)`$, column vectors are $`C_i = D A_{i + 1}`$ and $`C_{8 + i} = D \pi(A_{i + 1})`$ ($`0 \le i < 8`$).
+- **Profile `308` (Orbit, $`\alpha = 1`$):** With $`D = \operatorname{diag}(176, 225, 1, 1)`$, column vectors are $`C_i = D A_{i + 1}`$ and $`C_{8 + i} = D \pi(A_{i + 1})`$ ($`0 \le i \lt 8`$).
 - **Profile `309` (Shift4, $`\alpha = 4`$):** With $`D' = \operatorname{diag}(1, 1, 177, 177)`$, set $`C_i = D'(A_i + A_8)`$ and $`C_{8 + i} = \pi(C_i)`$. Across subpackets $`y \in \{0, 1, 2, 3\}`$, the second local group couples via bitwise XOR shifts:
 
 ```math
