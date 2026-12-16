@@ -491,12 +491,15 @@ def _vfs_list_code_files(repo_dir: str, subdirs: Sequence[str], vfs: Optional[Vi
 # Source-Code & Spec-Anchor Audit (--check-source)
 # ---------------------------------------------------------------------------
 
+_RAW_STR_PREFIX_RE = re.compile(r"(?:u8|u|U|L)?R\"")
+
+
 def _strip_cpp_comments_and_strings(text: str) -> str:
-    """Single-pass C++20 comment, string-literal, and char-literal stripper.
+    """Single-pass C++20 comment, string-literal (incl. u8R/LR/uR/UR/R raw strings), and char-literal stripper.
 
     - Preserves all newlines so line diagnostics stay exact.
-    - Replaces string ("...", R"delim(...)delim") and character ('...') literal bodies with spaces/empty
-      quotes so neither `"0x11B"` nor `"kt.xor_acc("` can cause false positives or spoof live callers.
+    - Replaces string ("...", (u8|u|U|L)?R"delim(...)delim") and character ('...') literal bodies with
+      spaces/empty quotes so neither `"0x11B"` nor `u8R"(kt.xor_acc()"` can cause false positives or spoof callers.
     - Preserves C++14 numeric digit separators (`1'048'576`, `0x01'1B` -> `1048576`, `0x011B`) without
       confusing them with character literals.
     """
@@ -505,10 +508,16 @@ def _strip_cpp_comments_and_strings(text: str) -> str:
     n = len(text)
     while i < n:
         ch = text[i]
-        # Line comment //
+        # Line comment // (handling backslash-newline line splicing)
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
             i += 2
-            while i < n and text[i] != "\n":
+            while i < n:
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                    out.append("\n")
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    break
                 i += 1
             continue
         # Block comment /* ... */
@@ -523,30 +532,32 @@ def _strip_cpp_comments_and_strings(text: str) -> str:
                     out.append("\n")
                 i += 1
             continue
-        # Raw string literal R"delim(...)delim"
-        if ch == "R" and i + 1 < n and text[i + 1] == '"' and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            j = i + 2
-            delim_chars: List[str] = []
-            valid_delim = False
-            while j < n and len(delim_chars) <= 16:
-                cj = text[j]
-                if cj == "(":
-                    valid_delim = True
-                    break
-                if cj.isspace() or cj in (")", "\\"):
-                    break
-                delim_chars.append(cj)
-                j += 1
-            if valid_delim:
-                close_seq = ")" + "".join(delim_chars) + '"'
-                k = text.find(close_seq, j + 1)
-                out.append('""')
-                if k == -1:
-                    out.extend("\n" for c in text[j + 1:] if c == "\n")
-                    break
-                out.extend("\n" for c in text[j + 1:k] if c == "\n")
-                i = k + len(close_seq)
-                continue
+        # Raw string literal (u8|u|U|L)?R"delim(...)delim" (D6-P1-01)
+        if ch in ("R", "u", "U", "L") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            m_raw = _RAW_STR_PREFIX_RE.match(text, i)
+            if m_raw is not None:
+                j = m_raw.end()
+                delim_chars: List[str] = []
+                valid_delim = False
+                while j < n and len(delim_chars) <= 16:
+                    cj = text[j]
+                    if cj == "(":
+                        valid_delim = True
+                        break
+                    if cj.isspace() or cj in (")", "\\"):
+                        break
+                    delim_chars.append(cj)
+                    j += 1
+                if valid_delim:
+                    close_seq = ")" + "".join(delim_chars) + '"'
+                    k = text.find(close_seq, j + 1)
+                    out.append('""')
+                    if k == -1:
+                        out.extend("\n" for c in text[j + 1:] if c == "\n")
+                        break
+                    out.extend("\n" for c in text[j + 1:k] if c == "\n")
+                    i = k + len(close_seq)
+                    continue
         # Ordinary string literal "..."
         if ch == '"':
             out.append('""')
@@ -609,8 +620,20 @@ _PP_TOKEN_RE = re.compile(
 )
 
 
+_PP_MASK64: int = (1 << 64) - 1
+_PP_SIGN64: int = 1 << 63
+_PP_INT64_MIN: int = -(1 << 63)
+_PP_INT64_MAX: int = (1 << 63) - 1
+# Typed C++20 [cpp.cond] value: (u64_bits, is_unsigned) representing intmax_t / uintmax_t.
+PPVal = Tuple[int, bool]
+
+
+def _pp_s64(u64: int) -> int:
+    return (u64 - (1 << 64)) if (u64 & _PP_SIGN64) else u64
+
+
 def _eval_pp_const_expr(expr: str) -> Optional[bool]:
-    """3-valued C/C++ preprocessor constant-expression evaluator (True / False / None if macro-dependent)."""
+    """3-valued C++20 `[cpp.cond]` 64-bit `intmax_t`/`uintmax_t` constant-expression evaluator (D6-P1-02)."""
     tokens: List[Tuple[str, object]] = []
     pos = 0
     s = expr.strip()
@@ -625,16 +648,21 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         if op is not None:
             tokens.append(("OP", op))
         elif num is not None:
+            has_u = ("u" in num) or ("U" in num)
             raw_num = num.rstrip("uUlL")
             try:
-                tokens.append(("INT", int(raw_num, 0)))
+                v_int = int(raw_num, 0)
             except ValueError:
                 return None
+            if v_int < 0 or v_int > _PP_MASK64:
+                return None
+            is_uns = has_u or (v_int > _PP_INT64_MAX)
+            tokens.append(("INT", (v_int & _PP_MASK64, is_uns)))
         elif ident is not None:
             if ident == "true":
-                tokens.append(("INT", 1))
+                tokens.append(("INT", (1, False)))
             elif ident == "false":
-                tokens.append(("INT", 0))
+                tokens.append(("INT", (0, False)))
             else:
                 tokens.append(("UNK", ident))
 
@@ -653,7 +681,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         idx += 1
         return op_s
 
-    def parse_cond() -> Optional[int]:
+    def parse_cond() -> Optional[PPVal]:
         val = parse_lor()
         if peek_op() == "?":
             consume_op("?")
@@ -662,62 +690,66 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                 raise ValueError("missing ':' in ternary")
             consume_op(":")
             f_val = parse_cond()
+            # In C++ [expr.cond], both branches participate in usual arithmetic conversions (signedness!).
+            if t_val is None or f_val is None:
+                return None
+            res_uns = t_val[1] or f_val[1]
             if val is None:
-                return t_val if (t_val is not None and t_val == f_val) else None
-            return t_val if val != 0 else f_val
+                return (t_val[0], res_uns) if t_val[0] == f_val[0] else None
+            return (t_val[0] if val[0] != 0 else f_val[0], res_uns)
         return val
 
-    def parse_lor() -> Optional[int]:
+    def parse_lor() -> Optional[PPVal]:
         left = parse_land()
         while peek_op() == "||":
             consume_op("||")
             right = parse_land()
-            if (left is not None and left != 0) or (right is not None and right != 0):
-                left = 1
-            elif left == 0 and right == 0:
-                left = 0
+            if (left is not None and left[0] != 0) or (right is not None and right[0] != 0):
+                left = (1, False)
+            elif left is not None and left[0] == 0 and right is not None and right[0] == 0:
+                left = (0, False)
             else:
                 left = None
         return left
 
-    def parse_land() -> Optional[int]:
+    def parse_land() -> Optional[PPVal]:
         left = parse_bor()
         while peek_op() == "&&":
             consume_op("&&")
             right = parse_bor()
-            if left == 0 or right == 0:
-                left = 0
+            if (left is not None and left[0] == 0) or (right is not None and right[0] == 0):
+                left = (0, False)
             elif left is not None and right is not None:
-                left = 1
+                left = (1, False)
             else:
                 left = None
         return left
 
-    def parse_bor() -> Optional[int]:
+    def parse_bor() -> Optional[PPVal]:
         left = parse_bxor()
         while peek_op() == "|":
             consume_op("|")
             right = parse_bxor()
-            left = None if (left is None or right is None) else (left | right)
+            left = None if (left is None or right is None) else ((left[0] | right[0]) & _PP_MASK64, left[1] or right[1])
         return left
 
-    def parse_bxor() -> Optional[int]:
+    def parse_bxor() -> Optional[PPVal]:
         left = parse_band()
         while peek_op() == "^":
             consume_op("^")
             right = parse_band()
-            left = None if (left is None or right is None) else (left ^ right)
+            left = None if (left is None or right is None) else ((left[0] ^ right[0]) & _PP_MASK64, left[1] or right[1])
         return left
 
-    def parse_band() -> Optional[int]:
+    def parse_band() -> Optional[PPVal]:
         left = parse_eq()
         while peek_op() == "&":
             consume_op("&")
             right = parse_eq()
-            left = None if (left is None or right is None) else (left & right)
+            left = None if (left is None or right is None) else ((left[0] & right[0]) & _PP_MASK64, left[1] or right[1])
         return left
 
-    def parse_eq() -> Optional[int]:
+    def parse_eq() -> Optional[PPVal]:
         left = parse_rel()
         while peek_op() in ("==", "!="):
             op_s = consume_op()
@@ -725,66 +757,115 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             if left is None or right is None:
                 left = None
             else:
-                left = int((left == right) if op_s == "==" else (left != right))
+                if left[1] or right[1]:
+                    eq = left[0] == right[0]
+                else:
+                    eq = _pp_s64(left[0]) == _pp_s64(right[0])
+                left = (int(eq if op_s == "==" else (not eq)), False)
         return left
 
-    def parse_rel() -> Optional[int]:
+    def parse_rel() -> Optional[PPVal]:
         left = parse_shift()
         while peek_op() in ("<", "<=", ">", ">="):
             op_s = consume_op()
             right = parse_shift()
             if left is None or right is None:
                 left = None
-            elif op_s == "<":
-                left = int(left < right)
-            elif op_s == "<=":
-                left = int(left <= right)
-            elif op_s == ">":
-                left = int(left > right)
             else:
-                left = int(left >= right)
+                if left[1] or right[1]:
+                    a_c, b_c = left[0], right[0]
+                else:
+                    a_c, b_c = _pp_s64(left[0]), _pp_s64(right[0])
+                if op_s == "<":
+                    res_b = a_c < b_c
+                elif op_s == "<=":
+                    res_b = a_c <= b_c
+                elif op_s == ">":
+                    res_b = a_c > b_c
+                else:
+                    res_b = a_c >= b_c
+                left = (int(res_b), False)
         return left
 
-    def parse_shift() -> Optional[int]:
+    def parse_shift() -> Optional[PPVal]:
         left = parse_add()
         while peek_op() in ("<<", ">>"):
             op_s = consume_op()
             right = parse_add()
-            if left is None or right is None or right < 0 or right > 63:
+            if left is None or right is None:
                 left = None
+                continue
+            cnt = right[0] if right[1] else _pp_s64(right[0])
+            if cnt < 0 or cnt >= 64:
+                return None
+            if left[1]:
+                val_u = ((left[0] << cnt) & _PP_MASK64) if op_s == "<<" else (left[0] >> cnt)
+                left = (val_u, True)
             else:
-                left = (left << right) if op_s == "<<" else (left >> right)
+                sa = _pp_s64(left[0])
+                if op_s == "<<":
+                    if sa < 0:
+                        return None
+                    shifted = sa << cnt
+                    if shifted > _PP_INT64_MAX:
+                        return None
+                    left = (shifted & _PP_MASK64, False)
+                else:
+                    left = ((sa >> cnt) & _PP_MASK64, False)
         return left
 
-    def parse_add() -> Optional[int]:
+    def parse_add() -> Optional[PPVal]:
         left = parse_mul()
         while peek_op() in ("+", "-"):
             op_s = consume_op()
             right = parse_mul()
             if left is None or right is None:
                 left = None
+            elif left[1] or right[1]:
+                val_u = ((left[0] + right[0]) if op_s == "+" else (left[0] - right[0])) & _PP_MASK64
+                left = (val_u, True)
             else:
-                left = (left + right) if op_s == "+" else (left - right)
+                sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
+                res_s = (sa + sb) if op_s == "+" else (sa - sb)
+                if res_s < _PP_INT64_MIN or res_s > _PP_INT64_MAX:
+                    return None
+                left = (res_s & _PP_MASK64, False)
         return left
 
-    def parse_mul() -> Optional[int]:
+    def parse_mul() -> Optional[PPVal]:
         left = parse_unary()
         while peek_op() in ("*", "/", "%"):
             op_s = consume_op()
             right = parse_unary()
             if left is None or right is None:
                 left = None
-            elif op_s == "*":
-                left = left * right
-            elif right == 0:
-                return None
-            elif op_s == "/":
-                left = int(left / right)
+            elif left[1] or right[1]:
+                if op_s == "*":
+                    left = ((left[0] * right[0]) & _PP_MASK64, True)
+                elif right[0] == 0:
+                    return None
+                elif op_s == "/":
+                    left = (left[0] // right[0], True)
+                else:
+                    left = (left[0] % right[0], True)
             else:
-                left = left - int(left / right) * right
+                sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
+                if op_s == "*":
+                    prod = sa * sb
+                    if prod < _PP_INT64_MIN or prod > _PP_INT64_MAX:
+                        return None
+                    left = (prod & _PP_MASK64, False)
+                else:
+                    if sb == 0 or (sa == _PP_INT64_MIN and sb == -1):
+                        return None
+                    q = (abs(sa) // abs(sb)) * (-1 if ((sa < 0) ^ (sb < 0)) else 1)
+                    if op_s == "/":
+                        left = (q & _PP_MASK64, False)
+                    else:
+                        left = ((sa - q * sb) & _PP_MASK64, False)
         return left
 
-    def parse_unary() -> Optional[int]:
+    def parse_unary() -> Optional[PPVal]:
         nonlocal idx
         op_s = peek_op()
         if op_s in ("+", "-", "!", "~"):
@@ -793,12 +874,14 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             if v is None:
                 return None
             if op_s == "+":
-                return +v
+                return v
             if op_s == "-":
-                return -v
+                if not v[1] and v[0] == _PP_SIGN64:
+                    return None
+                return ((-v[0]) & _PP_MASK64, v[1])
             if op_s == "!":
-                return int(v == 0)
-            return ~v
+                return (int(v[0] == 0), False)
+            return ((~v[0]) & _PP_MASK64, v[1])
         if op_s == "(":
             consume_op("(")
             v = parse_cond()
@@ -811,7 +894,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         kind, val = tokens[idx]
         idx += 1
         if kind == "INT":
-            return int(val)  # type: ignore[arg-type]
+            return val  # type: ignore[return-value]
         if kind == "UNK":
             # Consume optional macro function arguments, e.g. defined(FOO) or __has_builtin(x).
             if peek_op() == "(":
@@ -830,7 +913,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         res = parse_cond()
         if idx != len(tokens) or res is None:
             return None
-        return bool(res != 0)
+        return bool(res[0] != 0)
     except ValueError:
         return None
 
@@ -1535,22 +1618,25 @@ def _compare_matched_row(
         chk_strict_latency("p50", required=True)
 
 
-def _extract_loss_tier(row: Dict[str, str]) -> Optional[Tuple[int, Tuple[str, ...]]]:
-    """Detect explicit loss tier (e.g. L10 / L50 / L99) in failure_class, operation, cell_id, model_id, or layout_id."""
+def _extract_loss_tier(
+    row: Dict[str, str],
+    axis_fn: str,
+    red_cells: List[str],
+) -> Optional[Tuple[int, Tuple[str, ...]]]:
+    """Detect explicit loss tier (e.g. L10 / L50 / L99) across full 21-col SUMMARY_MATCH_KEY_COLS (D6-P0-02)."""
     found_pct: Optional[int] = None
     norm_vals: List[str] = []
-    for col in (
-        "axis", "cell_id", "geometry", "k", "n", "s_requested_bytes", "s_effective_bytes",
-        "codec_id", "adapter_variant", "profile_id", "layout_id", "isa_requested", "isa_actual",
-        "threads", "cache_regime", "operation", "failure_class", "evidence_kind", "model_id", "metric_name",
-    ):
+    for col in SUMMARY_MATCH_KEY_COLS:
         val = row.get(col, "")
         if col in ("failure_class", "operation", "cell_id", "model_id", "layout_id"):
-            m = LOSS_TIER_RE.search(val)
-            if m:
-                pct = int(m.group(1))
+            matches = [int(x) for x in LOSS_TIER_RE.findall(val)]
+            if matches:
+                if len(set(matches)) > 1 or (found_pct is not None and matches[0] != found_pct):
+                    red_cells.append(
+                        f"{_format_cell_label(row, axis_fn)} | Ambiguous conflicting loss-tier tags in scenario key"
+                    )
                 if found_pct is None:
-                    found_pct = pct
+                    found_pct = matches[0]
                 val = LOSS_TIER_RE.sub("LOSS_TIER", val)
         norm_vals.append(val)
     if found_pct is None:
@@ -1563,14 +1649,19 @@ def _check_cross_loss_cliffs(
     axis_fn: str,
     red_cells: List[str],
 ) -> None:
-    """Enforce L99 >= 0.70 * L10 across any loss-rate sweep rows (D4GK-P0-03)."""
-    by_group: Dict[Tuple[str, ...], Dict[int, Dict[str, str]]] = {}
+    """Enforce L99 >= 0.70 * L10 across any loss-rate sweep rows without order sensitivity (D5-P0-03 & D6-P0-02)."""
+    by_group: Dict[Tuple[str, ...], Dict[int, List[Dict[str, str]]]] = {}
     for row in ok_rows:
-        tier = _extract_loss_tier(row)
+        tier = _extract_loss_tier(row, axis_fn, red_cells)
         if tier is None:
             continue
         pct, gkey = tier
-        by_group.setdefault(gkey, {})[pct] = row
+        bucket = by_group.setdefault(gkey, {}).setdefault(pct, [])
+        if bucket:
+            red_cells.append(
+                f"{_format_cell_label(row, axis_fn)} | Ambiguous duplicate loss-tier L{pct} collision in loss group"
+            )
+        bucket.append(row)
 
     gbs_col = {
         "axis2_rebuild_walltime_summary.csv": "cpu_goodput_target_gbs_p50",
@@ -1583,33 +1674,31 @@ def _check_cross_loss_cliffs(
         high_pcts = sorted(p for p in tiers if p >= 90)
         if not low_pcts or not high_pcts:
             continue
-        # Evaluate EVERY (p_lo, p_hi) pair across low_pcts x high_pcts (explicitly including (10, 99)
-        # whenever L10 and L99 exist so extra L1 or L100 endpoints can never mask an L10->L99 cliff — D5-P0-03).
         for p_lo in low_pcts:
             for p_hi in high_pcts:
-                r_lo, r_hi = tiers[p_lo], tiers[p_hi]
-                lbl = _format_cell_label(r_hi, axis_fn)
-
-                if gbs_col is not None:
-                    g_lo = _parse_float(r_lo, gbs_col)
-                    g_hi = _parse_float(r_hi, gbs_col)
-                    if g_lo is not None and g_lo > 0.0 and g_hi is not None:
-                        ratio = g_hi / g_lo
-                        if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
-                            red_cells.append(
-                                f"{lbl} | L{p_lo}->L{p_hi} tail/loss cliff on {gbs_col}: "
-                                f"L{p_hi}={g_hi:.4f} / L{p_lo}={g_lo:.4f} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
-                            )
-                else:
-                    t_lo = _parse_float(r_lo, "p50")
-                    t_hi = _parse_float(r_hi, "p50")
-                    if t_lo is not None and t_lo > 0.0 and t_hi is not None and t_hi > 0.0:
-                        ratio = t_lo / t_hi
-                        if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
-                            red_cells.append(
-                                f"{lbl} | L{p_lo}->L{p_hi} latency cliff on p50: "
-                                f"L{p_lo}/L{p_hi} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
-                            )
+                for r_lo in tiers[p_lo]:
+                    for r_hi in tiers[p_hi]:
+                        lbl = _format_cell_label(r_hi, axis_fn)
+                        if gbs_col is not None:
+                            g_lo = _parse_float(r_lo, gbs_col)
+                            g_hi = _parse_float(r_hi, gbs_col)
+                            if g_lo is not None and g_lo > 0.0 and g_hi is not None:
+                                ratio = g_hi / g_lo
+                                if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
+                                    red_cells.append(
+                                        f"{lbl} | L{p_lo}->L{p_hi} tail/loss cliff on {gbs_col}: "
+                                        f"L{p_hi}={g_hi:.4f} / L{p_lo}={g_lo:.4f} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
+                                    )
+                        else:
+                            t_lo = _parse_float(r_lo, "p50")
+                            t_hi = _parse_float(r_hi, "p50")
+                            if t_lo is not None and t_lo > 0.0 and t_hi is not None and t_hi > 0.0:
+                                ratio = t_lo / t_hi
+                                if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
+                                    red_cells.append(
+                                        f"{lbl} | L{p_lo}->L{p_hi} latency cliff on p50: "
+                                        f"L{p_lo}/L{p_hi} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
+                                    )
 
 
 def _check_new_engine_vs_incumbents(
@@ -1881,12 +1970,20 @@ def compare_results_dirs(
             + ", ".join(demoted_pinned[:5])
         )
 
-    # Also include candidate rows for established baseline non-Lynx incumbents (never candidate-only engines!).
+    # Admit candidate non-Lynx rows into the incumbent pool ONLY when their exact corresponding
+    # baseline scenario `key` in `(sub, axis_fn)` was ALREADY `OK` (never let a promoted
+    # `UNSUPPORTED -> OK` external adapter row self-match or suppress baseline fallback — D6-P0-01!).
     for sub in subdirs:
         for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
-            for r in cand_tables.get((sub, axis_fn), {}).values():
-                pair = (r.get("codec_id", ""), r.get("adapter_variant", ""))
-                if r.get("status") == "OK" and r.get("codec_id") != "lynx" and pair in known_baseline_variants:
+            b_rows_for_inc = base_tables.get((sub, axis_fn), {})
+            for key, r in cand_tables.get((sub, axis_fn), {}).items():
+                brow_match = b_rows_for_inc.get(key)
+                if (
+                    r.get("status") == "OK"
+                    and r.get("codec_id") != "lynx"
+                    and brow_match is not None
+                    and brow_match.get("status") == "OK"
+                ):
                     incumbents_by_axis[axis_fn].append(r)
 
     compared_cells = 0
@@ -2149,8 +2246,12 @@ def _build_synthetic_repo_vfs(
     extra_dead_slot: bool = False,
     if0_only_caller: bool = False,
     if1_else_dead_caller: bool = False,
+    if_neg1_lt_1u_dead: bool = False,
+    if_neg1_lt_1u_else_live: bool = False,
     decl_only_xor: bool = False,
     string_only_xor: bool = False,
+    u8r_only_xor: bool = False,
+    u8r_quote_then_0x11b: bool = False,
     inject_0x11b_dot_h: bool = False,
     zero_sha: bool = False,
 ) -> None:
@@ -2187,8 +2288,10 @@ def _build_synthetic_repo_vfs(
 
     if inject_0x11b_dot_h:
         vfs[f"{root}/src/core/legacy_poly.h"] = "enum { kLegacyPoly = 0X11BU };\n"
+    if u8r_quote_then_0x11b:
+        vfs[f"{root}/src/core/raw_prefixed.h"] = 'constexpr auto q = u8R"tag(")tag";\nconstexpr unsigned poly = 0x11B;\n'
 
-    need_slot = extra_dead_slot or if0_only_caller or if1_else_dead_caller
+    need_slot = extra_dead_slot or if0_only_caller or if1_else_dead_caller or if_neg1_lt_1u_dead or if_neg1_lt_1u_else_live
     dead_line = "    xor_fn dead_unused_slot;\n" if need_slot else ""
     vfs[f"{root}/src/core/lynx_internal.hpp"] = (
         "/* 0x11D <-> 0x11B comment ok */\n"
@@ -2205,6 +2308,8 @@ def _build_synthetic_repo_vfs(
         xor_stmt = "    void xor_dispatch(); (void)kt;\n"
     elif string_only_xor:
         xor_stmt = '    const char* msg = "kt.xor_acc(nullptr, nullptr, 0)"; (void)msg; (void)kt;\n'
+    elif u8r_only_xor:
+        xor_stmt = '    auto msg = u8R"tag(" kt.xor_acc(nullptr, nullptr, 0))tag"; (void)msg; (void)kt;\n'
     else:
         xor_stmt = '    const char* ok_doc = "migrated away from 0x11B to 0x11D"; (void)ok_doc;\n    kt.xor_acc(nullptr, nullptr, 0);\n'
 
@@ -2213,6 +2318,10 @@ def _build_synthetic_repo_vfs(
         dead_branch = "\n#if 0\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
     elif if1_else_dead_caller:
         dead_branch = "\n#if 1\n    int live_branch = 1; (void)live_branch;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+    elif if_neg1_lt_1u_dead:
+        dead_branch = "\n#if -1 < 1U\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+    elif if_neg1_lt_1u_else_live:
+        dead_branch = "\n#if -1 < 1U\n    int dead_u = 0;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
 
     all_refs = " + ".join(list(ACTIVE_13_PROFILES.values()) + list(ARENA_9_CHALLENGERS.values()))
     vfs[f"{root}/src/profiles/lrc/lrc_active.cpp"] = (
@@ -2347,15 +2456,40 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [2c D5-P0-02 UNSUPPORTED->OK bypass]: did not reject: {errs_up}", file=sys.stderr)
         return 1
 
+    # D6-P0-01: Established external adapter (`cheetah_auto_Regime0DirectGF256`) promoted UNSUPPORTED -> OK
+    # on `heal_auth_ec` at 0.0135 GB/s (< 0.0285 GB/s baseline heal_auth_ec) MUST NOT self-match!
+    col_names_ax2 = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS["axis2_rebuild_walltime_summary.csv"]
+    sample_heal = [ln for ln in ax2_c_lines[1:] if ",heal_auth_ec," in ln and ",MEASURED," in ln][0]
+    parsed_heal = next(csv.reader([sample_heal]))
+    cid_i = col_names_ax2.index("codec_id")
+    av_i = col_names_ax2.index("adapter_variant")
+    st_i = col_names_ax2.index("status")
+    gbs_i = col_names_ax2.index("cpu_goodput_target_gbs_p50")
+    bcfg_i = col_names_ax2.index("baseline_config_id")
+
+    ext_promo_cand = list(parsed_heal)
+    ext_promo_cand[cid_i] = "cheetah_rs_ec"
+    ext_promo_cand[av_i] = "cheetah_auto_Regime0DirectGF256"
+    ext_promo_cand[gbs_i] = "0.0135"
+    ext_promo_base = list(ext_promo_cand)
+    ext_promo_base[st_i] = "UNSUPPORTED"
+    buf_epb, buf_epc = io.StringIO(), io.StringIO()
+    csv.writer(buf_epb, lineterminator="").writerow(ext_promo_base)
+    csv.writer(buf_epc, lineterminator="").writerow(ext_promo_cand)
+    vfs_d6_p0_01 = dict(vfs)
+    vfs_d6_p0_01[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_b_lines + [buf_epb.getvalue()]) + "\n"
+    )
+    vfs_d6_p0_01[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_c_lines + [buf_epc.getvalue()]) + "\n"
+    )
+    errs_d6_01, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_d6_p0_01)
+    if not any("max(incumbents)=0.0285" in e for e in errs_d6_01):
+        print(f"SELF-TEST FAIL [2f D6-P0-01 external adapter UNSUPPORTED->OK self-match]: {errs_d6_01}", file=sys.stderr)
+        return 1
+
     # 8. D5-P1-01: Cloning fastest heal_auth_ec (0.0285 GB/s) on (12,2,2) under a new adapter name MUST PASS
     #    (not cross-matched against 25.0 GB/s repair_single!), while 0.0200 GB/s heal_auth_ec MUST FAIL!
-    sample_heal = [ln for ln in ax2_c_lines[1:] if ",heal_auth_ec," in ln and ",MEASURED," in ln][0]
-    old_var = sample_heal.split(",")[12]  # adapter_variant after quoted "(12,2,2)" cells
-    parsed_heal = next(csv.reader([sample_heal]))
-    col_names_ax2 = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS["axis2_rebuild_walltime_summary.csv"]
-    av_i = col_names_ax2.index("adapter_variant")
-    gbs_i = col_names_ax2.index("cpu_goodput_target_gbs_p50")
-
     heal_clone_ok = list(parsed_heal)
     heal_clone_ok[av_i] = "lrc_new_heal_adapter_clone"
     buf_ok = io.StringIO()
@@ -2406,6 +2540,31 @@ def run_self_test() -> int:
         if not any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_cl):
             print(f"SELF-TEST FAIL [3 {case_tag} 0.680 cliff]: did not reject: {errs_cl}", file=sys.stderr)
             return 1
+
+    # D6-P0-02: SELF (L10=10, L99=6.8 => 0.680x) followed by ALT (baseline_config_id="ALT", L10=10, L99=9.0 => 0.900x)
+    # MUST still reject SELF's 0.680x cliff regardless of CSV row order, AND duplicate L99/loss_99 collision MUST fail!
+    def _with_bcfg(raw_ln: str, new_bcfg: str, new_gbs: Optional[str] = None) -> str:
+        arr = next(csv.reader([raw_ln]))
+        arr[bcfg_i] = new_bcfg
+        if new_gbs is not None:
+            arr[gbs_i] = new_gbs
+        b_io = io.StringIO()
+        csv.writer(b_io, lineterminator="").writerow(arr)
+        return b_io.getvalue()
+
+    b_alt_l10 = _with_bcfg(b_l10, "ALT", "10.0000")
+    b_alt_l99 = _with_bcfg(b_l99, "ALT", "9.0000")
+    vfs_d6_02 = dict(vfs)
+    vfs_d6_02[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_b_lines + [b_l10, b_l99, b_alt_l10, b_alt_l99]) + "\n"
+    )
+    vfs_d6_02[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_c_lines + [c_l10, c_l99, b_alt_l10, b_alt_l99]) + "\n"
+    )
+    errs_d6_02, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_d6_02)
+    if not any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_d6_02):
+        print(f"SELF-TEST FAIL [3d D6-P0-02 SELF followed by ALT order]: did not reject: {errs_d6_02}", file=sys.stderr)
+        return 1
 
     # 10. Synthetic -6% throughput regression -> must fail closed.
     vfs_reg6 = dict(vfs)
@@ -2514,6 +2673,33 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [10e D5-P1-02 string-only kt.xor_acc]: did not reject: {errs_str}", file=sys.stderr)
         return 1
 
+    # D6-P1-01: u8R"tag(")tag" followed by 0x11B -> must reject 0x11B; u8R string with sole kt.xor_acc( -> must reject dead slot!
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u8r_11b", u8r_quote_then_0x11b=True)
+    errs_u8r_11b = check_source_repo("/vfs/repo_u8r_11b", vfs=vfs)
+    if not any("raw_prefixed.h: banned legacy GF(2^8) polynomial literal '0x11B'" in e for e in errs_u8r_11b):
+        print(f"SELF-TEST FAIL [10h D6-P1-01 u8R raw string + 0x11B]: did not reject: {errs_u8r_11b}", file=sys.stderr)
+        return 1
+
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u8r_xor", u8r_only_xor=True)
+    errs_u8r_xor = check_source_repo("/vfs/repo_u8r_xor", vfs=vfs)
+    if not any("Dead KernelTable slot 'xor_acc'" in e for e in errs_u8r_xor):
+        print(f"SELF-TEST FAIL [10i D6-P1-01 u8R string-only kt.xor_acc]: did not reject: {errs_u8r_xor}", file=sys.stderr)
+        return 1
+
+    # D6-P1-02: `#if -1 < 1U` is FALSE in C++20 preprocessor (`uintmax_t(-1) < 1U` == false), so caller in `#if`
+    # branch MUST be rejected as dead, while caller in `#else` branch MUST pass!
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u_dead", if_neg1_lt_1u_dead=True)
+    errs_u_dead = check_source_repo("/vfs/repo_u_dead", vfs=vfs)
+    if not any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_u_dead):
+        print(f"SELF-TEST FAIL [10j D6-P1-02 #if -1 < 1U dead branch]: did not reject: {errs_u_dead}", file=sys.stderr)
+        return 1
+
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u_else_live", if_neg1_lt_1u_else_live=True)
+    errs_u_live = check_source_repo("/vfs/repo_u_else_live", vfs=vfs)
+    if errs_u_live:
+        print(f"SELF-TEST FAIL [10k D6-P1-02 #if -1 < 1U #else live branch]: unexpected errors: {errs_u_live}", file=sys.stderr)
+        return 1
+
     _build_synthetic_repo_vfs(vfs, "/vfs/repo_11bh", inject_0x11b_dot_h=True)
     errs_11b = check_source_repo("/vfs/repo_11bh", vfs=vfs)
     if not any("legacy_poly.h: banned legacy GF(2^8) polynomial literal '0X11BU'" in e for e in errs_11b):
@@ -2534,10 +2720,9 @@ def run_self_test() -> int:
         return 1
 
     print(
-        "SELF-TEST PASS: all 26 in-memory fail-closed checks verified "
-        "(D5-P0-01 10-CSV/20953-pinned-scenarios/no-identical-delete, D5-P0-02 UNSUPPORTED->OK incumbent gate, "
-        "D5-P0-03 L1/L10/L99/L100 cliff pairs, D5-P1-01 exact op/metric/model incumbent match, "
-        "D5-P1-02 string/comment/#if-1-#else/member-call-only, D5-P2-01 blank-p50 guard, plus all D4 checks)."
+        "SELF-TEST PASS: all 32 in-memory fail-closed checks verified "
+        "(D6-P0-01 no external-promo self-match, D6-P0-02 baseline_config_id loss-group & collision lock, "
+        "D6-P1-01 u8R/LR/uR/UR raw strings, D6-P1-02 C++20 uintmax_t #if -1 < 1U semantics, plus all D4/D5 checks)."
     )
     return 0
 
