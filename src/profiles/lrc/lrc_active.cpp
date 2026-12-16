@@ -1184,9 +1184,9 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
 
     const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
     const bool single_gf16_stream = (m == 1u &&
-                                     (!is_gfni || ctx.shard_bytes <= 4096u));
+                                     (kt.isa != LYNX_ISA_AVX512_GFNI || ctx.shard_bytes <= 8192u));
     const std::size_t strip_b = single_gf16_stream
-        ? 65536u
+        ? 1048576u
         : (is_gfni ? ((plan->k <= 16u) ? 32768u : 16384u)
                    : ((plan->k <= 16u) ? 16384u : 8192u));
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
@@ -1611,7 +1611,9 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
             break;
         }
     }
-    if (has_singleton_data && ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
+    const bool is_gfni_s13 = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
+    if ((has_singleton_data || (plan->base_field_bits == 16u && !is_gfni_s13)) &&
+        ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
         if (plan->base_field_bits == 32u) {
             scalar_stage13_fused_gf32(ctx, kt);
         } else {
