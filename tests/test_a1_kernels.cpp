@@ -70,6 +70,52 @@ uint32_t ref_gf32_mul(uint32_t a, uint32_t b) noexcept {
     return static_cast<uint32_t>(c0) | (static_cast<uint32_t>(c1) << 16u);
 }
 
+void ref_packed_gf32_lincomb(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint32_t*       coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    const std::size_t n = bytes & ~std::size_t(3u);
+    for (std::size_t i = 0u; i < n; i += 4u) {
+        uint32_t acc = accumulate
+            ? (static_cast<uint32_t>(dst[i]) |
+               (static_cast<uint32_t>(dst[i + 1u]) << 8u) |
+               (static_cast<uint32_t>(dst[i + 2u]) << 16u) |
+               (static_cast<uint32_t>(dst[i + 3u]) << 24u))
+            : 0u;
+        for (std::size_t s = 0u; s < src_count; ++s) {
+            const uint32_t cf = coeffs[s];
+            if (cf == 0u) continue;
+            const uint8_t* sp = srcs[s];
+            const uint32_t v =
+                static_cast<uint32_t>(sp[i]) |
+                (static_cast<uint32_t>(sp[i + 1u]) << 8u) |
+                (static_cast<uint32_t>(sp[i + 2u]) << 16u) |
+                (static_cast<uint32_t>(sp[i + 3u]) << 24u);
+            acc ^= ref_gf32_mul(cf, v);
+        }
+        dst[i + 0u] = static_cast<uint8_t>(acc & 0xFFu);
+        dst[i + 1u] = static_cast<uint8_t>((acc >> 8u) & 0xFFu);
+        dst[i + 2u] = static_cast<uint8_t>((acc >> 16u) & 0xFFu);
+        dst[i + 3u] = static_cast<uint8_t>((acc >> 24u) & 0xFFu);
+    }
+}
+
+void ref_packed_gf32_mul_add_batch(
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    for (std::size_t r = 0u; r < rows; ++r) {
+        ref_packed_gf32_lincomb(outputs[r], inputs, matrix + r * cols, cols, bytes, accumulate);
+    }
+}
+
 bool check_canaries(const std::vector<uint8_t>& buf, std::size_t off, std::size_t len, const char* tag) {
     for (std::size_t i = 0u; i < off; ++i) {
         if (buf[i] != kCanary) {
@@ -1195,7 +1241,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             }
             const uint32_t ca = 0xDEADBEEFu, cb = 0x203A0108u, cc = 0xF4140051u;
             const uint8_t* sa[1] = {in_a.data()};
-            kt.gf32_lincomb(out_g.data(), sa, &ca, 1u, bytes, false);
+            ref_packed_gf32_lincomb(out_g.data(), sa, &ca, 1u, bytes, false);
             for (std::size_t i = 0u; i < n_el; ++i) {
                 const uint32_t va =
                     static_cast<uint32_t>(in_a[i * 4u + 0u]) |
@@ -1214,8 +1260,8 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             }
             const uint8_t* sg[1] = {out_g.data()};
             const uint32_t cab = ref_gf32_mul(cb, ca);
-            kt.gf32_lincomb(out_ab.data(), sg, &cb, 1u, bytes, false);
-            kt.gf32_lincomb(out_ba.data(), sa, &cab, 1u, bytes, false);
+            ref_packed_gf32_lincomb(out_ab.data(), sg, &cb, 1u, bytes, false);
+            ref_packed_gf32_lincomb(out_ba.data(), sa, &cab, 1u, bytes, false);
             if (out_ab != out_ba) {
                 std::fprintf(stderr, "FAIL [%s]: GF(2^32) associativity failed\n", isa_name(kt.isa));
                 return false;
@@ -1225,135 +1271,11 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             const uint8_t* sab[1] = {ab_xor.data()};
             const uint8_t* s2[2]  = {in_a.data(), in_b.data()};
             const uint32_t c2[2]  = {cc, cc};
-            kt.gf32_lincomb(lhs.data(), sab, &cc, 1u, bytes, false);
-            kt.gf32_lincomb(rhs.data(), s2, c2, 2u, bytes, false);
+            ref_packed_gf32_lincomb(lhs.data(), sab, &cc, 1u, bytes, false);
+            ref_packed_gf32_lincomb(rhs.data(), s2, c2, 2u, bytes, false);
             if (lhs != rhs) {
                 std::fprintf(stderr, "FAIL [%s]: GF(2^32) distributivity failed\n", isa_name(kt.isa));
                 return false;
-            }
-        }
-
-        const Shape b32_shapes[] = {
-            {0u, 4u}, {4u, 0u}, {1u, 1u}, {1u, 2u}, {1u, 3u}, {1u, 7u},
-            {2u, 1u}, {2u, 5u}, {3u, 4u}, {4u, 5u}, {5u, 6u}, {7u, 5u}, {8u, 7u}, {9u, 5u}
-        };
-        const std::size_t b32_lens[] = {
-            0u, 1u, 2u, 3u, 4u, 5u, 7u, 16u, 63u, 64u, 68u, 127u, 128u, 131u,
-            252u, 255u, 256u, 257u, 260u, 512u, 4096u, 4099u, 4356u, 16644u
-        };
-        for (const Shape sh : b32_shapes) {
-            std::vector<uint32_t> mat(sh.rows * sh.cols);
-            for (std::size_t i = 0u; i < mat.size(); ++i) mat[i] = static_cast<uint32_t>(splitmix64(rng));
-            if (sh.cols >= 4u && sh.rows >= 2u) {
-                for (std::size_t r = 0u; r < sh.rows; ++r) mat[r * sh.cols + 1u] = 0u;
-            }
-            if (sh.rows >= 4u && sh.cols >= 3u) {
-                mat[0u * sh.cols + 0u] = 0u; mat[1u * sh.cols + 0u] = 0u;
-                for (std::size_t c = 0u; c < sh.cols; ++c) mat[2u * sh.cols + c] = 0u;
-                if (sh.rows >= 8u) {
-                    for (std::size_t c = 0u; c < sh.cols; ++c) {
-                        mat[4u * sh.cols + c] = 0u;
-                        mat[5u * sh.cols + c] = 0u;
-                    }
-                }
-            }
-            for (const std::size_t len : b32_lens) {
-                if (len == 16644u && sh.rows != 1u && sh.rows != 9u) continue;
-                if (sh.rows >= 7u && (len == 1u || len == 2u || len == 5u || len == 16u || len == 63u || len == 68u || len == 127u || len == 131u || len == 252u || len == 255u || len == 257u)) continue;
-                const std::size_t mul4  = len & ~std::size_t(3u);
-                const std::size_t off   = kGuard + ((sh.rows + len) % 5u);
-                const std::size_t total = off + len + kGuard;
-                std::vector<std::vector<uint8_t>> iv(sh.cols, std::vector<uint8_t>(total, kCanary));
-                std::vector<const uint8_t*> ip(sh.cols, nullptr);
-                for (std::size_t c = 0u; c < sh.cols; ++c) {
-                    bool col_nz = false;
-                    for (std::size_t r = 0u; r < sh.rows; ++r) {
-                        if (mat[r * sh.cols + c] != 0u) { col_nz = true; break; }
-                    }
-                    if (col_nz) {
-                        fill_rand(iv[c].data() + off, len, rng);
-                        ip[c] = iv[c].data() + off;
-                    }
-                }
-                for (const bool acc : {false, true}) {
-                    std::vector<std::vector<uint8_t>> gv(sh.rows, std::vector<uint8_t>(total, kCanary));
-                    std::vector<std::vector<uint8_t>> wv(sh.rows, std::vector<uint8_t>(total, kCanary));
-                    std::vector<uint8_t*> gp(sh.rows), wp(sh.rows);
-                    for (std::size_t r = 0u; r < sh.rows; ++r) {
-                        fill_rand(gv[r].data() + off, mul4, rng);
-                        wv[r] = gv[r];
-                        gp[r] = gv[r].data() + off;
-                        wp[r] = wv[r].data() + off;
-                    }
-                    kt.gf32_mul_add_batch(mat.data(), sh.rows, sh.cols, ip.empty() ? nullptr : ip.data(), gp.empty() ? nullptr : gp.data(), len, acc);
-                    ref_kt.gf32_mul_add_batch(mat.data(), sh.rows, sh.cols, ip.empty() ? nullptr : ip.data(), wp.empty() ? nullptr : wp.data(), len, acc);
-                    for (std::size_t r = 0u; r < sh.rows; ++r) {
-                        if (gv[r] != wv[r] || !check_canaries(gv[r], off, mul4, "gf32_mul_add_batch")) {
-                            std::fprintf(stderr, "FAIL [%s]: gf32_mul_add_batch %zux%zu len=%zu acc=%d row=%zu\n",
-                                         isa_name(kt.isa), sh.rows, sh.cols, len, acc ? 1 : 0, r);
-                            return false;
-                        }
-                    }
-                    if (sh.rows == 1u) {
-                        std::vector<uint8_t> lg(total, kCanary), lw(total, kCanary);
-                        fill_rand(lg.data() + off, mul4, rng);
-                        lw = lg;
-                        kt.gf32_lincomb(lg.data() + off, ip.empty() ? nullptr : ip.data(), mat.data(), sh.cols, len, acc);
-                        ref_kt.gf32_lincomb(lw.data() + off, ip.empty() ? nullptr : ip.data(), mat.data(), sh.cols, len, acc);
-                        if (lg != lw || !check_canaries(lg, off, mul4, "gf32_lincomb")) {
-                            std::fprintf(stderr, "FAIL [%s]: gf32_lincomb cols=%zu len=%zu acc=%d\n",
-                                         isa_name(kt.isa), sh.cols, len, acc ? 1 : 0);
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Direct gf32_lincomb edge-case sweep: src_count == 0, all-zero nullptr
-         * srcs, mixed sparse nullptr + explicit coeff == 1u, and odd-mod-4 byte
-         * lengths in both accumulate modes. */
-        const std::size_t lc32_edge_lens[] = {
-            0u, 1u, 2u, 3u, 4u, 6u, 66u, 256u, 258u, 4100u
-        };
-        for (const std::size_t len : lc32_edge_lens) {
-            const std::size_t mul4  = len & ~std::size_t(3u);
-            const std::size_t off   = kGuard + (len % 5u);
-            const std::size_t total = off + len + kGuard;
-            std::vector<uint8_t> s1(total, kCanary), s3(total, kCanary);
-            fill_rand(s1.data() + off, len, rng);
-            fill_rand(s3.data() + off, len, rng);
-
-            const uint8_t* srcs_zero[4]  = {nullptr, nullptr, nullptr, nullptr};
-            const uint32_t coef_zero[4]  = {0u, 0u, 0u, 0u};
-            const uint8_t* srcs_mix[4]   = {nullptr, s1.data() + off, nullptr, s3.data() + off};
-            const uint32_t coef_one1[4]  = {0u, 1u, 0u, 0x203A0108u};
-            const uint32_t coef_one2[4]  = {0u, 0xF4140051u, 0u, 1u};
-
-            for (const bool acc : {false, true}) {
-                for (int kind = 0; kind < 4; ++kind) {
-                    std::vector<uint8_t> lg(total, kCanary), lw(total, kCanary);
-                    fill_rand(lg.data() + off, mul4, rng);
-                    lw = lg;
-                    if (kind == 0) {
-                        kt.gf32_lincomb(lg.data() + off, nullptr, nullptr, 0u, len, acc);
-                        ref_kt.gf32_lincomb(lw.data() + off, nullptr, nullptr, 0u, len, acc);
-                    } else if (kind == 1) {
-                        kt.gf32_lincomb(lg.data() + off, srcs_zero, coef_zero, 4u, len, acc);
-                        ref_kt.gf32_lincomb(lw.data() + off, srcs_zero, coef_zero, 4u, len, acc);
-                    } else if (kind == 2) {
-                        kt.gf32_lincomb(lg.data() + off, srcs_mix, coef_one1, 4u, len, acc);
-                        ref_kt.gf32_lincomb(lw.data() + off, srcs_mix, coef_one1, 4u, len, acc);
-                    } else {
-                        kt.gf32_lincomb(lg.data() + off, srcs_mix, coef_one2, 4u, len, acc);
-                        ref_kt.gf32_lincomb(lw.data() + off, srcs_mix, coef_one2, 4u, len, acc);
-                    }
-                    if (lg != lw || !check_canaries(lg, off, mul4, "gf32_lincomb_edge")) {
-                        std::fprintf(stderr, "FAIL [%s]: gf32_lincomb edge kind=%d len=%zu acc=%d\n",
-                                     isa_name(kt.isa), kind, len, acc ? 1 : 0);
-                        return false;
-                    }
-                }
             }
         }
 
@@ -1464,7 +1386,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             std::vector<std::vector<uint8_t>> s_out(rows, std::vector<uint8_t>(total_b, 0u));
             std::vector<uint8_t*> pop(rows), sop(rows);
             for (std::size_t r = 0u; r < rows; ++r) { pop[r] = p_out[r].data(); sop[r] = s_out[r].data(); }
-            kt.gf32_mul_add_batch(mat.data(), rows, cols, pip.data(), pop.data(), total_b, false);
+            ref_packed_gf32_mul_add_batch(mat.data(), rows, cols, pip.data(), pop.data(), total_b, false);
             kt.gf32_split_matvec(mat.data(), rows, cols, sip.data(), sop.data(), plane_b, nblks, false);
             for (std::size_t r = 0u; r < rows; ++r) {
                 for (std::size_t b = 0u; b < nblks; ++b) {
@@ -1764,7 +1686,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                     pop[r] = p_out[r].data();
                     sop[r] = s_out[r].data();
                 }
-                kt.gf32_mul_add_batch(mat.data(), rows, cols, pip.data(), pop.data(), total_b, acc);
+                ref_packed_gf32_mul_add_batch(mat.data(), rows, cols, pip.data(), pop.data(), total_b, acc);
                 kt.gf32_split_matvec(mat.data(), rows, cols, sip.data(), sop.data(), pb, nb, acc);
                 for (std::size_t r = 0u; r < rows; ++r) {
                     for (std::size_t b = 0u; b < nb; ++b) {
@@ -2270,17 +2192,7 @@ bool test_dispatch_wrappers(const lynx_internal::KernelTable& ref_kt) {
     ref_kt.gf16_lincomb(dst_want.data(), ins4, lc16, 4u, len, false);
     if (dst_got != dst_want) return false;
 
-    const std::size_t len32 = 260u;
-    std::vector<uint8_t> a32(len32), b32(len32), g32_0(len32), g32_1(len32), w32_0(len32), w32_1(len32);
-    fill_rand(a32.data(), len32, rng);
-    fill_rand(b32.data(), len32, rng);
-    const uint8_t* ins32[2] = {a32.data(), b32.data()};
-    uint8_t* og32[2] = {g32_0.data(), g32_1.data()};
-    uint8_t* ow32[2] = {w32_0.data(), w32_1.data()};
     const uint32_t m32[4] = {0x203A0108u, 0xF4140051u, 0xDEADBEEFu, 0x00010001u};
-    lynx_internal::gf32_lincomb_dispatch(g32_0.data(), ins32, m32, 2u, len32, false);
-    ref_kt.gf32_lincomb(w32_0.data(), ins32, m32, 2u, len32, false);
-    if (g32_0 != w32_0) return false;
 
     std::fill(o0.begin(), o0.end(), static_cast<uint8_t>(0xA5u));
     std::fill(o1.begin(), o1.end(), static_cast<uint8_t>(0x5Au));
@@ -2295,13 +2207,6 @@ bool test_dispatch_wrappers(const lynx_internal::KernelTable& ref_kt) {
     lynx_internal::gf16_mul_add_batch_dispatch(m16, 2u, 2u, ins, outs_g, len, false);
     ref_kt.gf16_mul_add_batch(m16, 2u, 2u, ins, outs_w, len, false);
     if (o0 != w0 || o1 != w1) return false;
-
-    std::fill(g32_0.begin(), g32_0.end(), static_cast<uint8_t>(0x69u));
-    std::fill(g32_1.begin(), g32_1.end(), static_cast<uint8_t>(0x96u));
-    w32_0 = g32_0; w32_1 = g32_1;
-    lynx_internal::gf32_mul_add_batch_dispatch(m32, 2u, 2u, ins32, og32, len32, false);
-    ref_kt.gf32_mul_add_batch(m32, 2u, 2u, ins32, ow32, len32, false);
-    if (g32_0 != w32_0 || g32_1 != w32_1) return false;
 
     std::vector<uint8_t> sp_a(512u), sp_b(512u), sp_g0(512u), sp_g1(512u), sp_w0(512u), sp_w1(512u);
     fill_rand(sp_a.data(), 512u, rng);

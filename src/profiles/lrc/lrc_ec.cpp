@@ -877,6 +877,18 @@ LYNX_NOINLINE void apply_verified_scalar_support(
                 ++nz_cnt;
             }
         }
+        if (out_nz_err_nodes != nullptr) {
+            const uint32_t sort_len = (nz_cnt <= 8u) ? nz_cnt : 8u;
+            for (uint32_t i = 1u; i < sort_len; ++i) {
+                const uint32_t key = out_nz_err_nodes[i];
+                uint32_t j = i;
+                while (j > 0u && out_nz_err_nodes[j - 1u] > key) {
+                    out_nz_err_nodes[j] = out_nz_err_nodes[j - 1u];
+                    --j;
+                }
+                out_nz_err_nodes[j] = key;
+            }
+        }
         *out_nz_err_cnt = nz_cnt;
     }
 }

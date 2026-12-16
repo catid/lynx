@@ -121,6 +121,16 @@ void bulk_gf32_muladd(
  * `bytes` MUST be a multiple of 4 (and when tiling externally, `off` MUST be a
  * multiple of 4096 B so sector boundaries align identically).
  */
+void bulk_gf32_matvec_le80(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept;
+
 void bulk_gf32_matvec(
     const KernelTable&    kt,
     const uint32_t*       matrix,
@@ -441,6 +451,18 @@ LynxResult plan_repair_active(
     const uint32_t* erased_nodes,
     uint32_t        erased_count,
     LrcRepairPlan*  out_rp) noexcept;
+
+LynxResult repair_active_subpackets_compact(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    uint8_t               glob_helper_mask,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept;
 
 LynxResult repair_active_subpackets(
     const LrcPlan*        plan,

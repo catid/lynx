@@ -143,9 +143,6 @@ extern const Gf8NibbleTables kGf8Tables;
 /*               (processing `bytes & ~size_t(1)` bytes = `bytes / 2` elems;  */
 /*               any trailing odd byte is neither read nor written).          */
 /*   - GF(2^32): Artin-Schreier tower GF(2^16)[v] / (v^2 + v + 0x2000):       */
-/*               * gf32_lincomb & gf32_mul_add_batch operate on packed LE     */
-/*                 4-byte symbols [b0, b1, b2, b3] = lo16 | (hi16 << 16)      */
-/*                 (processing `bytes & ~size_t(3)` bytes).                   */
 /*               * gf32_split_matvec operates on `num_blocks` consecutive     */
 /*                 split-plane blocks `[lo16(plane_bytes) | hi16(plane_bytes)]`*/
 /*                 (each half processes `plane_bytes & ~size_t(1)` bytes;     */
@@ -159,8 +156,8 @@ extern const Gf8NibbleTables kGf8Tables;
 /*     (dst == srcs[0]) is permitted; for src_count >= 2, dst MUST NOT        */
 /*     overlap any srcs[0..src_count) (all ISAs accumulate in 8-source chunks */
 /*     that mutate dst between chunks).                                       */
-/*   - gf8_matvec, gf16_matvec, gf8_lincomb, gf16_lincomb, gf32_lincomb,      */
-/*     gf8_mul_add_batch, gf16_mul_add_batch, gf32_mul_add_batch,             */
+/*   - gf8_matvec, gf16_matvec, gf8_lincomb, gf16_lincomb,                    */
+/*     gf8_mul_add_batch, gf16_mul_add_batch,                                 */
 /*     gf32_split_matvec: all outputs[0..rows) (or dst for *_lincomb) MUST be */
 /*     pairwise disjoint, disjoint from all referenced inputs[0..cols) /      */
 /*     srcs[0..src_count), AND disjoint from live metadata storage (selected  */
@@ -271,14 +268,6 @@ using gf16_lincomb_fn = void (*)(
     std::size_t           bytes,
     bool                  accumulate) noexcept;
 
-using gf32_lincomb_fn = void (*)(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint32_t*       coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept;
-
 using gf8_mul_add_batch_fn = void (*)(
     const uint8_t*        matrix,
     std::size_t           rows,
@@ -290,15 +279,6 @@ using gf8_mul_add_batch_fn = void (*)(
 
 using gf16_mul_add_batch_fn = void (*)(
     const uint16_t*       matrix,
-    std::size_t           rows,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept;
-
-using gf32_mul_add_batch_fn = void (*)(
-    const uint32_t*       matrix,
     std::size_t           rows,
     std::size_t           cols,
     const uint8_t* const* inputs,
@@ -384,10 +364,8 @@ struct KernelTable {
     xor_multi_region_fn   xor_multi_region;
     gf8_lincomb_fn        gf8_lincomb;
     gf16_lincomb_fn       gf16_lincomb;
-    gf32_lincomb_fn       gf32_lincomb;
     gf8_mul_add_batch_fn  gf8_mul_add_batch;
     gf16_mul_add_batch_fn gf16_mul_add_batch;
-    gf32_mul_add_batch_fn gf32_mul_add_batch;
     gf32_split_matvec_fn  gf32_split_matvec;
     aos16_to_soa16_fn     aos16_to_soa16;
     soa16_to_aos16_fn     soa16_to_aos16;
@@ -507,13 +485,6 @@ void gf16_lincomb_dispatch(
     std::size_t src_count,
     std::size_t bytes,
     bool accumulate) noexcept;
-void gf32_lincomb_dispatch(
-    uint8_t* dst,
-    const uint8_t* const* srcs,
-    const uint32_t* coeffs,
-    std::size_t src_count,
-    std::size_t bytes,
-    bool accumulate) noexcept;
 void gf8_mul_add_batch_dispatch(
     const uint8_t* matrix,
     std::size_t rows,
@@ -524,14 +495,6 @@ void gf8_mul_add_batch_dispatch(
     bool accumulate) noexcept;
 void gf16_mul_add_batch_dispatch(
     const uint16_t* matrix,
-    std::size_t rows,
-    std::size_t cols,
-    const uint8_t* const* inputs,
-    uint8_t* const* outputs,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void gf32_mul_add_batch_dispatch(
-    const uint32_t* matrix,
     std::size_t rows,
     std::size_t cols,
     const uint8_t* const* inputs,
@@ -628,19 +591,12 @@ LynxResult gf16_matvec_checked(
     void gf16_lincomb_##suffix(                                               \
         uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs,     \
         std::size_t src_count, std::size_t bytes, bool accumulate) noexcept;  \
-    void gf32_lincomb_##suffix(                                               \
-        uint8_t* dst, const uint8_t* const* srcs, const uint32_t* coeffs,     \
-        std::size_t src_count, std::size_t bytes, bool accumulate) noexcept;  \
     void gf8_mul_add_batch_##suffix(                                          \
         const uint8_t* matrix, std::size_t rows, std::size_t cols,            \
         const uint8_t* const* inputs, uint8_t* const* outputs,                \
         std::size_t bytes, bool accumulate) noexcept;                         \
     void gf16_mul_add_batch_##suffix(                                         \
         const uint16_t* matrix, std::size_t rows, std::size_t cols,           \
-        const uint8_t* const* inputs, uint8_t* const* outputs,                \
-        std::size_t bytes, bool accumulate) noexcept;                         \
-    void gf32_mul_add_batch_##suffix(                                         \
-        const uint32_t* matrix, std::size_t rows, std::size_t cols,           \
         const uint8_t* const* inputs, uint8_t* const* outputs,                \
         std::size_t bytes, bool accumulate) noexcept;                         \
     void gf32_split_matvec_##suffix(                                          \

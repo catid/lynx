@@ -943,8 +943,6 @@ void train_direct_kernels_and_wire(const std::vector<LynxCpuIsa>& isas) {
         kt->gf16_lincomb(out_p[0], in_p.data(), m16, 12u, n, false);
         kt->gf16_mul_add_batch(m16, 4u, 12u, in_p.data(), out_p.data(), n, false);
 
-        kt->gf32_lincomb(out_p[0], in_p.data(), m32, 12u, n, false);
-        kt->gf32_mul_add_batch(m32, 4u, 12u, in_p.data(), out_p.data(), n, false);
         kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 16u, 8u, false);
         kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 32u, 8u, true);
         kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 64u, 4u, false);

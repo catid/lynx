@@ -1100,7 +1100,42 @@ const KernelTable& resolve_kt(const KernelTable* kt) noexcept {
     return (kt != nullptr) ? *kt : active_kernel_table();
 }
 
-void bulk_gf32_matvec(
+namespace {
+
+LYNX_NOINLINE void bulk_gf32_matvec_large_tail(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           full_b,
+    std::size_t           rem,
+    bool                  accumulate) noexcept {
+    const uint8_t* in_tail[64];
+    uint8_t*       out_tail[8];
+    for (std::size_t r0 = 0u; r0 < rows; r0 += 8u) {
+        const std::size_t rb = (rows - r0 < 8u) ? (rows - r0) : 8u;
+        for (std::size_t r = 0u; r < rb; ++r) {
+            out_tail[r] = outputs[r0 + r] + full_b;
+        }
+        for (std::size_t c0 = 0u; c0 < cols; c0 += 64u) {
+            const std::size_t cb = (cols - c0 < 64u) ? (cols - c0) : 64u;
+            uint32_t sub_m[8 * 64];
+            for (std::size_t r = 0u; r < rb; ++r) {
+                std::memcpy(&sub_m[r * cb], &matrix[(r0 + r) * cols + c0], cb * sizeof(uint32_t));
+            }
+            for (std::size_t c = 0u; c < cb; ++c) {
+                in_tail[c] = (inputs[c0 + c] != nullptr) ? (inputs[c0 + c] + full_b) : nullptr;
+            }
+            kt.gf32_split_matvec(sub_m, rb, cb, in_tail, out_tail, rem / 2u, 1u, accumulate || (c0 > 0u));
+        }
+    }
+}
+
+} // namespace
+
+LYNX_NOINLINE void bulk_gf32_matvec_le80(
     const KernelTable&    kt,
     const uint32_t*       matrix,
     std::size_t           rows,
@@ -1127,35 +1162,40 @@ void bulk_gf32_matvec(
     const std::size_t rem = bytes - full_b;
     if (rem > 0u) {
         const uint8_t* in_tail[80];
-        uint8_t* out_tail[16];
-        if (cols <= 80u && rows <= 16u) {
-            for (std::size_t c = 0u; c < cols; ++c) {
-                in_tail[c] = (inputs[c] != nullptr) ? (inputs[c] + full_b) : nullptr;
-            }
-            for (std::size_t r = 0u; r < rows; ++r) {
-                out_tail[r] = outputs[r] + full_b;
-            }
-            kt.gf32_split_matvec(matrix, rows, cols, in_tail, out_tail, rem / 2u, 1u, accumulate);
-        } else {
-            /* Generic tail fallback for larger matrices (chunked in <= 8 rows x <= 64 cols). */
-            for (std::size_t r0 = 0u; r0 < rows; r0 += 8u) {
-                const std::size_t rb = (rows - r0 < 8u) ? (rows - r0) : 8u;
-                for (std::size_t r = 0u; r < rb; ++r) {
-                    out_tail[r] = outputs[r0 + r] + full_b;
-                }
-                for (std::size_t c0 = 0u; c0 < cols; c0 += 64u) {
-                    const std::size_t cb = (cols - c0 < 64u) ? (cols - c0) : 64u;
-                    uint32_t sub_m[8 * 64];
-                    for (std::size_t r = 0u; r < rb; ++r) {
-                        std::memcpy(&sub_m[r * cb], &matrix[(r0 + r) * cols + c0], cb * sizeof(uint32_t));
-                    }
-                    for (std::size_t c = 0u; c < cb; ++c) {
-                        in_tail[c] = (inputs[c0 + c] != nullptr) ? (inputs[c0 + c] + full_b) : nullptr;
-                    }
-                    kt.gf32_split_matvec(sub_m, rb, cb, in_tail, out_tail, rem / 2u, 1u, accumulate || (c0 > 0u));
-                }
-            }
+        uint8_t*       out_tail[16];
+        for (std::size_t c = 0u; c < cols; ++c) {
+            in_tail[c] = (inputs[c] != nullptr) ? (inputs[c] + full_b) : nullptr;
         }
+        for (std::size_t r = 0u; r < rows; ++r) {
+            out_tail[r] = outputs[r] + full_b;
+        }
+        kt.gf32_split_matvec(matrix, rows, cols, in_tail, out_tail, rem / 2u, 1u, accumulate);
+    }
+}
+
+void bulk_gf32_matvec(
+    const KernelTable&    kt,
+    const uint32_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    if (cols <= 80u && rows <= 16u) {
+        bulk_gf32_matvec_le80(kt, matrix, rows, cols, inputs, outputs, bytes, accumulate);
+        return;
+    }
+    if (rows == 0u || bytes == 0u) {
+        return;
+    }
+    const std::size_t full_b = bytes & ~std::size_t(4095u);
+    if (full_b > 0u) {
+        kt.gf32_split_matvec(matrix, rows, cols, inputs, outputs, 2048u, full_b / 4096u, accumulate);
+    }
+    const std::size_t rem = bytes - full_b;
+    if (rem > 0u) {
+        bulk_gf32_matvec_large_tail(kt, matrix, rows, cols, inputs, outputs, full_b, rem, accumulate);
     }
 }
 
@@ -2669,12 +2709,13 @@ void fast_gf32_row1_field_split(
     bool acc = accumulate;
     for (std::size_t col0 = 0u; col0 < cols; col0 += 80u) {
         const std::size_t col_end = (cols - col0 < 80u) ? cols : (col0 + 80u);
-        const uint8_t* u_in[80];
-        const uint8_t* f8_in[80];
+        const uint8_t* sub_in[80];
+        uint8_t        u_idx[80];
+        uint8_t        f8_idx[80];
         uint8_t        f8_c[80];
-        const uint8_t* f16_in[80];
+        uint8_t        f16_idx[80];
         uint16_t       f16_c[80];
-        const uint8_t* f32_in[80];
+        uint8_t        f32_idx[80];
         uint32_t       f32_c[80];
         std::size_t nu = 0u, n8 = 0u, n16 = 0u, n32 = 0u;
 
@@ -2683,59 +2724,72 @@ void fast_gf32_row1_field_split(
             if (c == 0u || inputs[i] == nullptr) {
                 continue;
             }
+            const uint8_t rel = static_cast<uint8_t>(i - col0);
             if (c == 1u) {
-                u_in[nu++] = inputs[i];
+                u_idx[nu++] = rel;
             } else if (c < 256u) {
-                f8_in[n8] = inputs[i];
-                f8_c[n8]  = static_cast<uint8_t>(c);
+                f8_idx[n8] = rel;
+                f8_c[n8]   = static_cast<uint8_t>(c);
                 ++n8;
             } else if (c < 65536u) {
-                f16_in[n16] = inputs[i];
-                f16_c[n16]  = static_cast<uint16_t>(c);
+                f16_idx[n16] = rel;
+                f16_c[n16]   = static_cast<uint16_t>(c);
                 ++n16;
             } else {
-                f32_in[n32] = inputs[i];
-                f32_c[n32]  = c;
+                f32_idx[n32] = rel;
+                f32_c[n32]   = c;
                 ++n32;
             }
         }
 
         if (nu > 0u) {
-            kt.xor_multi_region(dst, u_in, nu, bytes, acc);
+            for (std::size_t k = 0u; k < nu; ++k) {
+                sub_in[k] = inputs[col0 + u_idx[k]];
+            }
+            kt.xor_multi_region(dst, sub_in, nu, bytes, acc);
             acc = true;
         }
         if (n8 > 0u) {
+            for (std::size_t k = 0u; k < n8; ++k) {
+                sub_in[k] = inputs[col0 + f8_idx[k]];
+            }
             if (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_NEON || n8 <= 2u) {
-                kt.gf8_lincomb(dst, f8_in, f8_c, n8, bytes, acc);
+                kt.gf8_lincomb(dst, sub_in, f8_c, n8, bytes, acc);
             } else {
                 std::size_t s0 = 0u;
                 if (!acc) {
-                    kt.gf8_mul(dst, f8_in[0], f8_c[0], bytes);
+                    kt.gf8_mul(dst, sub_in[0], f8_c[0], bytes);
                     s0 = 1u;
                 }
                 for (std::size_t k = s0; k < n8; ++k) {
-                    kt.gf8_muladd(dst, f8_in[k], f8_c[k], bytes);
+                    kt.gf8_muladd(dst, sub_in[k], f8_c[k], bytes);
                 }
             }
             acc = true;
         }
         if (n16 > 0u) {
+            for (std::size_t k = 0u; k < n16; ++k) {
+                sub_in[k] = inputs[col0 + f16_idx[k]];
+            }
             if (kt.isa == LYNX_ISA_AVX512_GFNI) {
-                kt.gf16_matvec(f16_c, 1u, n16, f16_in, &dst, bytes, acc);
+                kt.gf16_matvec(f16_c, 1u, n16, sub_in, &dst, bytes, acc);
             } else {
                 std::size_t s0 = 0u;
                 if (!acc) {
-                    kt.gf16_mul(dst, f16_in[0], f16_c[0], bytes);
+                    kt.gf16_mul(dst, sub_in[0], f16_c[0], bytes);
                     s0 = 1u;
                 }
                 for (std::size_t k = s0; k < n16; ++k) {
-                    kt.gf16_muladd(dst, f16_in[k], f16_c[k], bytes);
+                    kt.gf16_muladd(dst, sub_in[k], f16_c[k], bytes);
                 }
             }
             acc = true;
         }
         if (n32 > 0u) {
-            bulk_gf32_matvec(kt, f32_c, 1u, n32, f32_in, &dst, bytes, acc);
+            for (std::size_t k = 0u; k < n32; ++k) {
+                sub_in[k] = inputs[col0 + f32_idx[k]];
+            }
+            bulk_gf32_matvec_le80(kt, f32_c, 1u, n32, sub_in, &dst, bytes, acc);
             acc = true;
         }
     }

@@ -2998,7 +2998,7 @@ void test_suite11_wide_mixed_e3_pmds() {
         run_wide_mixed_e3_case(120u, 10u, 4u, 128u, false, 0u, e_120, 11007u);
     }
 
-    /* 3. Carbon [P1-LX4-D2-EC01] Q = 256 (GF8, r = 2) wide n > 64 (64+2+16) & wide l + r > 24 (96+2+24, m_rows = 26) */
+    /* 3. Carbon [P1-LX4-D2-EC01] q = 256 over GF(2^16) (r = 2) wide n > 64 (64+2+16) & wide l + r > 24 (96+2+24, m_rows = 26) */
     {
         const uint32_t e_64_2_16[3] = {1u, 5u, 9u};
         run_wide_mixed_e3_case(64u, 16u, 2u, 64u, false, 0u, e_64_2_16, 11008u);
@@ -3009,17 +3009,64 @@ void test_suite11_wide_mixed_e3_pmds() {
         run_wide_mixed_e3_case(96u, 24u, 2u, 4096u, false, 119u, e_96_loc,  11010u);
     }
 
-    /* 4. Max-group Q = 16 (120+4+15, n = 139, r = 4 M3 & M0c) & wider Q = 256 (50+2+25 & 120+2+30, l + r = 27..32 > 24) */
+    /* 4. Max-group q = 16 over GF(2^16) (112+4+14, n = 130, r = 4 M2a, M3 & M0c) & wider q = 256 over GF(2^16) (50+2+25 & 120+2+30, l + r = 27..32 > 24) */
     {
-        const uint32_t e_112_14_m3[3]  = {1u, 9u, 17u};
+        const uint32_t e_112_14_m2a[3] = {1u, 9u, 17u};   /* node 1 in erased group 0, nodes 9 & 17 in intact groups 1 & 2 */
+        const uint32_t e_112_14_m3[3]  = {8u, 16u, 24u};  /* all 3 errors in distinct intact groups 1, 2, 3 */
         const uint32_t e_112_14_m0c[3] = {1u, 126u, 127u};
-        run_wide_mixed_e3_case(112u, 14u, 4u, 128u, false, 0u, e_112_14_m3,  11011u);
+        run_wide_mixed_e3_case(112u, 14u, 4u, 128u, false, 0u, e_112_14_m2a, 11011u);
+        run_wide_mixed_e3_case(112u, 14u, 4u, 128u, false, 0u, e_112_14_m3,  11015u);
         run_wide_mixed_e3_case(112u, 14u, 4u, 128u, false, 0u, e_112_14_m0c, 11012u);
 
         const uint32_t e_50_25[3]  = {50u, 51u, 52u};
         const uint32_t e_120_30[3] = {1u, 5u, 9u};
         run_wide_mixed_e3_case(50u,  25u, 2u, 64u, false, 75u, e_50_25,  11013u);
         run_wide_mixed_e3_case(120u, 30u, 2u, 64u, false, 0u,  e_120_30, 11014u);
+    }
+
+    /* 5. D3-P2-01 witness: 56+4+7 erasure {0}, errors {8, 9} with amplitudes {1, 2} (canonical sorted rejected-support cache + valid recovery) */
+    {
+        LrcPlan plan;
+        CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 56u, 7u, 4u, &wh, &plan) == LYNX_SUCCESS);
+        StripeBuf clean;
+        clean.init(plan, 128u, 11016u);
+        lynx_integrity_t auth = make_stripe_auth(plan, clean, 11116u, 1u);
+        std::vector<uint8_t> ws(lrc_workspace_bytes(&plan, LRC_OP_LOCATE_EC, 128u), 0u);
+
+        std::vector<std::vector<uint8_t>> work = clean.shards;
+        const uint32_t erased_nd = 0u;
+        std::fill(work[erased_nd].begin(), work[erased_nd].end(), 0xEEu);
+        work[8u][0] ^= 0x01u;
+        work[9u][0] ^= 0x02u;
+        const std::vector<std::vector<uint8_t>> snap = work;
+
+        std::vector<lynx_rw_t> rw(plan.n);
+        for (uint32_t i = 0u; i < plan.n; ++i) {
+            rw[i] = { work[i].data(), 128u };
+        }
+        lynx_ec_t ec{};
+        ec.struct_size = sizeof(ec);
+        ec.mode        = LYNX_EC_AUTH_PMDS;
+        ec.max_errors  = 3u;
+
+        /* Wrong digest exercises canonical sorted rejected-support cache ({0,8,9} & {0,57,8,9} both canonicalize to [8,9]) */
+        lynx_integrity_t bad_auth = auth;
+        bad_auth.expected_digest.bytes[0] ^= 0xFFu;
+        lynx_error_report_t bad_rep{};
+        bad_rep.struct_size = sizeof(bad_rep);
+        CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &bad_auth, &erased_nd, 1u,
+                                     rw.data(), 128u, &bad_rep, true, ws.data(), ws.size()) == LYNX_INTEGRITY_FAILURE);
+        CHECK(work == snap);
+
+        /* Valid digest recovers exact clean stripe */
+        lynx_error_report_t rep{};
+        rep.struct_size = sizeof(rep);
+        CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &auth, &erased_nd, 1u,
+                                     rw.data(), 128u, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
+        CHECK(rep.errors == 2u && rep.erasures == 1u && rep.authenticated == 1u);
+        for (uint32_t i = 0u; i < plan.n; ++i) {
+            CHECK(work[i] == clean.shards[i]);
+        }
     }
 }
 

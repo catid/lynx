@@ -50,8 +50,8 @@ Do **not** declare a documentation update complete until this command exits `0` 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** Distributed storage repair-I/O & local-reconstruction codecs (`Clay/Shared16`, `Wide Cyclic DFT/Flat-T16`, `Sum-Rank/Frobenius/PMDS LRC` Profiles `100..308`) over `0x11D`-aligned fields across 7 SIMD/Scalar TUs, exact caller-sized arenas (`0` hot-path heap/mmap).
-- **Banned Regressions:** Zero `%zmm` or NEON Q-register hot-loop spills across GCC/Clang `-O2`/`-O3`, zero `> 12,288 B` call-chain stack frames (worker OR caller/serial/coalesced paths!), zero silent `LYNX_UNCORRECTABLE` regressions on advertised `(s, e)` PMDS/MK radii.
+- **Core Invariants:** Distributed storage repair-I/O & local-reconstruction codecs (`Clay/Shared16`, `Wide Cyclic DFT/Flat-T16`, `Sum-Rank/Frobenius/PMDS LRC` Profiles `100..309` & Arena `1001..1009`) over `0x11D`-aligned fields across 7 SIMD/Scalar TUs, exact caller-sized arenas (`0` hot-path heap/mmap).
+- **Banned Regressions:** Zero `%zmm` or NEON Q-register hot-loop spills across GCC/Clang `-O2`/`-O3`, zero `> 12,288 B` call-chain stack frames across all `63T` worker threads and audited hot `1T`/`MT` encode/decode/repair/EC chains (preserving `4 KiB` L1D-strip SIMD leaf buffers and one-time cold setup per Rule 5), zero silent `LYNX_UNCORRECTABLE` regressions on advertised `(s, e)` PMDS/MK radii.
 - **Primary Floors:** All `29/29` benchmark scenarios (`--require-all-29`) `>=` pinned `results/summary/*.csv` `main` floors (and pinned `cheetah_rs_ec@2fd6eab`); exact `47`-symbol `LYNX_1.0` C11 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
 
 ### Mandatory Anti-Regression Rules (No Exceptions)

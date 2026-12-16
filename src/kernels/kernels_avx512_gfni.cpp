@@ -93,14 +93,6 @@ inline __m128i avx512_gfni_deint_mask128() noexcept {
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
 }
 
-LYNX_AVX512G_FORCEINLINE __m512i avx512_gfni_deint4_mask512() noexcept {
-    return _mm512_set_epi8(
-        15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0,
-        15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0,
-        15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0,
-        15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
-}
-
 constexpr std::size_t kAvx512GfniStripBytes = 4096u;
 
 /* Fast SIMD + scalar tail for GF(2^16) lengths < 128 B (64 B YMM -> 32 B XMM -> 16 B XMM -> scalar). */
@@ -1238,26 +1230,6 @@ inline Avx512GfniGf32Coeff avx512_gfni_pack_gf32_coeff(uint32_t cf) noexcept {
     return c;
 }
 
-LYNX_AVX512G_FORCEINLINE void avx512_gfni_gf32_deint_packed(
-    const uint8_t* p,
-    __m512i        deint4,
-    __m512i&       x0,
-    __m512i&       x1,
-    __m512i&       x2,
-    __m512i&       x3) noexcept {
-    const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(p + 0u),   deint4);
-    const __m512i s1 = _mm512_shuffle_epi8(_mm512_loadu_si512(p + 64u),  deint4);
-    const __m512i s2 = _mm512_shuffle_epi8(_mm512_loadu_si512(p + 128u), deint4);
-    const __m512i s3 = _mm512_shuffle_epi8(_mm512_loadu_si512(p + 192u), deint4);
-    const __m512i t0 = _mm512_unpacklo_epi32(s0, s1);
-    const __m512i t1 = _mm512_unpackhi_epi32(s0, s1);
-    const __m512i t2 = _mm512_unpacklo_epi32(s2, s3);
-    const __m512i t3 = _mm512_unpackhi_epi32(s2, s3);
-    x0 = _mm512_unpacklo_epi64(t0, t2);
-    x1 = _mm512_unpackhi_epi64(t0, t2);
-    x2 = _mm512_unpacklo_epi64(t1, t3);
-    x3 = _mm512_unpackhi_epi64(t1, t3);
-}
 
 LYNX_AVX512G_FORCEINLINE void avx512_gfni_gf32_deint_split(
     const uint8_t* s0,
@@ -1327,85 +1299,10 @@ LYNX_AVX512G_FORCEINLINE void avx512_gfni_gf32_acc_reg(
 }
 
 /* 1-row x 1-col hoisted-broadcast packed GF(2^32) kernel (18 ZMMs, 0 spills). */
-template <bool Init>
-LYNX_NOINLINE void avx512_gfni_gf32_packed_1x1(
-    uint8_t*                   a0,
-    uint8_t*                   a1,
-    uint8_t*                   a2,
-    uint8_t*                   a3,
-    const uint8_t*             src,
-    const Avx512GfniGf32Coeff& c,
-    std::size_t                vec_end) noexcept {
-    const __m512i deint4 = avx512_gfni_deint4_mask512();
-    const __m512i k0_0   = avx512_gfni_bcast512(c.k0_0),   k0_1b  = avx512_gfni_bcast512(c.k0_1b),  k0_01  = avx512_gfni_bcast512(c.k0_01);
-    const __m512i k1x_0  = avx512_gfni_bcast512(c.k1x_0),  k1x_1b = avx512_gfni_bcast512(c.k1x_1b), k1x_01 = avx512_gfni_bcast512(c.k1x_01);
-    const __m512i k01_0  = avx512_gfni_bcast512(c.k01_0),  k01_1b = avx512_gfni_bcast512(c.k01_1b), k01_01 = avx512_gfni_bcast512(c.k01_01);
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 256u, li += 64u) {
-        __m512i x0, x1, x2, x3;
-        avx512_gfni_gf32_deint_packed(src + i, deint4, x0, x1, x2, x3);
-        avx512_gfni_gf32_apply_hoisted<Init>(a0, a1, a2, a3, li, x0, x1, x2, x3, k0_0, k0_1b, k0_01, k1x_0, k1x_1b, k1x_01, k01_0, k01_1b, k01_01);
-    }
-}
 
 /* 1-row x 2-col fused packed GF(2^32) kernel (29 ZMMs, 2x fewer L1D acc RMWs, 2 DRAM streams, 0 spills). */
-template <bool Init>
-LYNX_NOINLINE void avx512_gfni_gf32_packed_1x2(
-    uint8_t*                   a0,
-    uint8_t*                   a1,
-    uint8_t*                   a2,
-    uint8_t*                   a3,
-    const uint8_t*             src0,
-    const uint8_t*             src1,
-    const Avx512GfniGf32Coeff& c0,
-    const Avx512GfniGf32Coeff& c1,
-    std::size_t                vec_end) noexcept {
-    const __m512i deint4   = avx512_gfni_deint4_mask512();
-    const __m512i c0_k0_0  = avx512_gfni_bcast512(c0.k0_0),  c0_k0_1b  = avx512_gfni_bcast512(c0.k0_1b),  c0_k0_01  = avx512_gfni_bcast512(c0.k0_01);
-    const __m512i c0_k1x_0 = avx512_gfni_bcast512(c0.k1x_0), c0_k1x_1b = avx512_gfni_bcast512(c0.k1x_1b), c0_k1x_01 = avx512_gfni_bcast512(c0.k1x_01);
-    const __m512i c0_k01_0 = avx512_gfni_bcast512(c0.k01_0), c0_k01_1b = avx512_gfni_bcast512(c0.k01_1b);
-    const __m512i c1_k0_0  = avx512_gfni_bcast512(c1.k0_0),  c1_k0_1b  = avx512_gfni_bcast512(c1.k0_1b),  c1_k0_01  = avx512_gfni_bcast512(c1.k0_01);
-    const __m512i c1_k1x_0 = avx512_gfni_bcast512(c1.k1x_0), c1_k1x_1b = avx512_gfni_bcast512(c1.k1x_1b), c1_k1x_01 = avx512_gfni_bcast512(c1.k1x_01);
-    const __m512i c1_k01_0 = avx512_gfni_bcast512(c1.k01_0), c1_k01_1b = avx512_gfni_bcast512(c1.k01_1b);
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 256u, li += 64u) {
-        __m512i r0 = Init ? _mm512_load_si512(a0 + li) : _mm512_setzero_si512();
-        __m512i r1 = Init ? _mm512_load_si512(a1 + li) : _mm512_setzero_si512();
-        __m512i r2 = Init ? _mm512_load_si512(a2 + li) : _mm512_setzero_si512();
-        __m512i r3 = Init ? _mm512_load_si512(a3 + li) : _mm512_setzero_si512();
-        __m512i x0, x1, x2, x3;
-        avx512_gfni_gf32_deint_packed(src0 + i, deint4, x0, x1, x2, x3);
-        avx512_gfni_gf32_acc_reg(r0, r1, r2, r3, x0, x1, x2, x3, c0_k0_0, c0_k0_1b, c0_k0_01, c0_k1x_0, c0_k1x_1b, c0_k1x_01, c0_k01_0, c0_k01_1b, c0.k01_01);
-        avx512_gfni_gf32_deint_packed(src1 + i, deint4, x0, x1, x2, x3);
-        avx512_gfni_gf32_acc_reg(r0, r1, r2, r3, x0, x1, x2, x3, c1_k0_0, c1_k0_1b, c1_k0_01, c1_k1x_0, c1_k1x_1b, c1_k1x_01, c1_k01_0, c1_k01_1b, c1.k01_01);
-        _mm512_store_si512(a0 + li, r0);
-        _mm512_store_si512(a1 + li, r1);
-        _mm512_store_si512(a2 + li, r2);
-        _mm512_store_si512(a3 + li, r3);
-    }
-}
 
 /* 2-row x 1-col hoisted-broadcast packed GF(2^32) kernel (28 ZMMs, 0 spills). */
-template <bool Init>
-LYNX_NOINLINE void avx512_gfni_gf32_packed_2x1(
-    uint8_t*                   a0_0, uint8_t* a0_1, uint8_t* a0_2, uint8_t* a0_3,
-    uint8_t*                   a1_0, uint8_t* a1_1, uint8_t* a1_2, uint8_t* a1_3,
-    const uint8_t*             src,
-    const Avx512GfniGf32Coeff& c0,
-    const Avx512GfniGf32Coeff& c1,
-    std::size_t                vec_end) noexcept {
-    const __m512i deint4   = avx512_gfni_deint4_mask512();
-    const __m512i r0_k0_0  = avx512_gfni_bcast512(c0.k0_0),  r0_k0_1b  = avx512_gfni_bcast512(c0.k0_1b),  r0_k0_01  = avx512_gfni_bcast512(c0.k0_01);
-    const __m512i r0_k1x_0 = avx512_gfni_bcast512(c0.k1x_0), r0_k1x_1b = avx512_gfni_bcast512(c0.k1x_1b), r0_k1x_01 = avx512_gfni_bcast512(c0.k1x_01);
-    const __m512i r0_k01_0 = avx512_gfni_bcast512(c0.k01_0), r0_k01_1b = avx512_gfni_bcast512(c0.k01_1b), r0_k01_01 = avx512_gfni_bcast512(c0.k01_01);
-    const __m512i r1_k0_0  = avx512_gfni_bcast512(c1.k0_0),  r1_k0_1b  = avx512_gfni_bcast512(c1.k0_1b),  r1_k0_01  = avx512_gfni_bcast512(c1.k0_01);
-    const __m512i r1_k1x_0 = avx512_gfni_bcast512(c1.k1x_0), r1_k1x_1b = avx512_gfni_bcast512(c1.k1x_1b), r1_k1x_01 = avx512_gfni_bcast512(c1.k1x_01);
-    const __m512i r1_k01_0 = avx512_gfni_bcast512(c1.k01_0), r1_k01_1b = avx512_gfni_bcast512(c1.k01_1b), r1_k01_01 = avx512_gfni_bcast512(c1.k01_01);
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 256u, li += 64u) {
-        __m512i x0, x1, x2, x3;
-        avx512_gfni_gf32_deint_packed(src + i, deint4, x0, x1, x2, x3);
-        avx512_gfni_gf32_apply_hoisted<Init>(a0_0, a0_1, a0_2, a0_3, li, x0, x1, x2, x3, r0_k0_0, r0_k0_1b, r0_k0_01, r0_k1x_0, r0_k1x_1b, r0_k1x_01, r0_k01_0, r0_k01_1b, r0_k01_01);
-        avx512_gfni_gf32_apply_hoisted<Init>(a1_0, a1_1, a1_2, a1_3, li, x0, x1, x2, x3, r1_k0_0, r1_k0_1b, r1_k0_01, r1_k1x_0, r1_k1x_1b, r1_k1x_01, r1_k01_0, r1_k01_1b, r1_k01_01);
-    }
-}
 
 /* 1-row x 1-col hoisted-broadcast split GF(2^32) kernel (multi-block coalesced, 18 ZMMs, 0 spills). */
 template <bool Init>
@@ -1515,23 +1412,6 @@ LYNX_NOINLINE void avx512_gfni_gf32_split_2x1_blocks(
 }
 
 /* Deinterleave packed GF(2^32) strip ONCE into L1D xb[4][lane] for reuse across 3..8 rows. */
-LYNX_NOINLINE void avx512_gfni_gf32_deint_packed_to_xb(
-    uint8_t*       xb0,
-    uint8_t*       xb1,
-    uint8_t*       xb2,
-    uint8_t*       xb3,
-    const uint8_t* src,
-    std::size_t    vec_end) noexcept {
-    const __m512i deint4 = avx512_gfni_deint4_mask512();
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 256u, li += 64u) {
-        __m512i x0, x1, x2, x3;
-        avx512_gfni_gf32_deint_packed(src + i, deint4, x0, x1, x2, x3);
-        _mm512_store_si512(xb0 + li, x0);
-        _mm512_store_si512(xb1 + li, x1);
-        _mm512_store_si512(xb2 + li, x2);
-        _mm512_store_si512(xb3 + li, x3);
-    }
-}
 
 /* Deinterleave split GF(2^32) blocks ONCE into L1D xb[4][lane] for reuse across 3..8 rows. */
 LYNX_NOINLINE void avx512_gfni_gf32_deint_split_to_xb(
@@ -1604,46 +1484,6 @@ LYNX_NOINLINE void avx512_gfni_gf32_apply_xb_2x1(
     }
 }
 
-LYNX_NOINLINE void avx512_gfni_gf32_store_packed_strip(
-    uint8_t*       dst,
-    const uint8_t* a0,
-    const uint8_t* a1,
-    const uint8_t* a2,
-    const uint8_t* a3,
-    std::size_t    vec_end,
-    bool           acc) noexcept {
-    if (acc) {
-        for (std::size_t i = 0u, li = 0u; i < vec_end; i += 256u, li += 64u) {
-            const __m512i y0   = _mm512_load_si512(a0 + li);
-            const __m512i y1   = _mm512_load_si512(a1 + li);
-            const __m512i y2   = _mm512_load_si512(a2 + li);
-            const __m512i y3   = _mm512_load_si512(a3 + li);
-            const __m512i p01l = _mm512_unpacklo_epi8(y0, y1);
-            const __m512i p01h = _mm512_unpackhi_epi8(y0, y1);
-            const __m512i p23l = _mm512_unpacklo_epi8(y2, y3);
-            const __m512i p23h = _mm512_unpackhi_epi8(y2, y3);
-            _mm512_storeu_si512(dst + i + 0u,   _mm512_xor_si512(_mm512_loadu_si512(dst + i + 0u),   _mm512_unpacklo_epi16(p01l, p23l)));
-            _mm512_storeu_si512(dst + i + 64u,  _mm512_xor_si512(_mm512_loadu_si512(dst + i + 64u),  _mm512_unpackhi_epi16(p01l, p23l)));
-            _mm512_storeu_si512(dst + i + 128u, _mm512_xor_si512(_mm512_loadu_si512(dst + i + 128u), _mm512_unpacklo_epi16(p01h, p23h)));
-            _mm512_storeu_si512(dst + i + 192u, _mm512_xor_si512(_mm512_loadu_si512(dst + i + 192u), _mm512_unpackhi_epi16(p01h, p23h)));
-        }
-    } else {
-        for (std::size_t i = 0u, li = 0u; i < vec_end; i += 256u, li += 64u) {
-            const __m512i y0   = _mm512_load_si512(a0 + li);
-            const __m512i y1   = _mm512_load_si512(a1 + li);
-            const __m512i y2   = _mm512_load_si512(a2 + li);
-            const __m512i y3   = _mm512_load_si512(a3 + li);
-            const __m512i p01l = _mm512_unpacklo_epi8(y0, y1);
-            const __m512i p01h = _mm512_unpackhi_epi8(y0, y1);
-            const __m512i p23l = _mm512_unpacklo_epi8(y2, y3);
-            const __m512i p23h = _mm512_unpackhi_epi8(y2, y3);
-            _mm512_storeu_si512(dst + i + 0u,   _mm512_unpacklo_epi16(p01l, p23l));
-            _mm512_storeu_si512(dst + i + 64u,  _mm512_unpackhi_epi16(p01l, p23l));
-            _mm512_storeu_si512(dst + i + 128u, _mm512_unpacklo_epi16(p01h, p23h));
-            _mm512_storeu_si512(dst + i + 192u, _mm512_unpackhi_epi16(p01h, p23h));
-        }
-    }
-}
 
 LYNX_NOINLINE void avx512_gfni_gf32_store_split_blocks(
     uint8_t*       out_base,
@@ -1690,49 +1530,6 @@ LYNX_NOINLINE void avx512_gfni_gf32_store_split_blocks(
     }
 }
 
-LYNX_NOINLINE void avx512_gfni_gf32_packed_tail(
-    const uint32_t*       matrix,
-    std::size_t           r_start,
-    std::size_t           rb,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           toff,
-    std::size_t           tlen,
-    bool                  accumulate) noexcept {
-    for (std::size_t j = 0u; j < rb; ++j) {
-        uint8_t* const out = outputs[r_start + j] + toff;
-        const uint32_t* const row = matrix + (r_start + j) * cols;
-        bool init = accumulate;
-        for (std::size_t c = 0u; c < cols; ++c) {
-            const uint32_t cv = row[c];
-            if (cv == 0u) continue;
-            const uint8_t* const inp = inputs[c] + toff;
-            const uint16_t k0  = static_cast<uint16_t>(cv & 0xFFFFu);
-            const uint16_t k1  = static_cast<uint16_t>((cv >> 16u) & 0xFFFFu);
-            const uint16_t k1x = avx512_gfni_gf16_x2000(k1);
-            const uint16_t k01 = static_cast<uint16_t>(k0 ^ k1);
-            for (std::size_t i = 0u; i < tlen; i += 4u) {
-                const uint16_t x0 = avx512_gfni_load_u16(inp + i);
-                const uint16_t x1 = avx512_gfni_load_u16(inp + i + 2u);
-                const uint16_t t0 = avx512_gfni_gf16_mul_u16(k0, x0);
-                const uint16_t t1 = avx512_gfni_gf16_mul_u16(k1x, x1);
-                const uint16_t t2 = avx512_gfni_gf16_mul_u16(k01, static_cast<uint16_t>(x0 ^ x1));
-                const uint16_t y0 = static_cast<uint16_t>(t0 ^ t1);
-                const uint16_t y1 = static_cast<uint16_t>(t2 ^ t0);
-                if (init) {
-                    avx512_gfni_store_u16(out + i,      static_cast<uint16_t>(avx512_gfni_load_u16(out + i) ^ y0));
-                    avx512_gfni_store_u16(out + i + 2u, static_cast<uint16_t>(avx512_gfni_load_u16(out + i + 2u) ^ y1));
-                } else {
-                    avx512_gfni_store_u16(out + i,      y0);
-                    avx512_gfni_store_u16(out + i + 2u, y1);
-                }
-            }
-            init = true;
-        }
-        if (!init) std::memset(out, 0, tlen);
-    }
-}
 
 LYNX_NOINLINE void avx512_gfni_gf32_split_tail(
     const uint32_t*       matrix,
@@ -1786,55 +1583,6 @@ LYNX_NOINLINE void avx512_gfni_gf32_split_tail(
 }
 
 /* 1-row GF(2^32) packed 16 KiB strip-tiled 2-col kernel (0 4K aliasing, 16.25 KiB stack). */
-LYNX_NOINLINE void avx512_gfni_gf32_packed_row1(
-    const uint32_t*       row,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t*              out_row,
-    std::size_t           n,
-    bool                  accumulate) noexcept {
-    constexpr std::size_t kStripBytes = kAvx512GfniGf32Row1Lane * 4u; /* 16384 B */
-    alignas(64) uint8_t acc[4][kAvx512GfniGf32Row1Pad];
-
-    for (std::size_t off = 0u; off < n; off += kStripBytes) {
-        const std::size_t rem     = n - off;
-        const std::size_t len     = (rem < kStripBytes) ? rem : kStripBytes;
-        const std::size_t vec_end = len & ~std::size_t(255u);
-        if (vec_end > 0u) {
-            bool init = false;
-            const uint8_t* sp[2];
-            Avx512GfniGf32Coeff cp[2];
-            std::size_t cb = 0u;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                const uint32_t cf = row[c];
-                if (cf == 0u) continue;
-                sp[cb] = inputs[c] + off;
-                cp[cb] = avx512_gfni_pack_gf32_coeff(cf);
-                ++cb;
-                if (cb == 2u) {
-                    if (init) avx512_gfni_gf32_packed_1x2<true>(acc[0], acc[1], acc[2], acc[3], sp[0], sp[1], cp[0], cp[1], vec_end);
-                    else      avx512_gfni_gf32_packed_1x2<false>(acc[0], acc[1], acc[2], acc[3], sp[0], sp[1], cp[0], cp[1], vec_end);
-                    init = true;
-                    cb = 0u;
-                }
-            }
-            if (cb == 1u) {
-                if (init) avx512_gfni_gf32_packed_1x1<true>(acc[0], acc[1], acc[2], acc[3], sp[0], cp[0], vec_end);
-                else      avx512_gfni_gf32_packed_1x1<false>(acc[0], acc[1], acc[2], acc[3], sp[0], cp[0], vec_end);
-                init = true;
-            }
-            if (!init) {
-                if (!accumulate) std::memset(out_row + off, 0, vec_end);
-            } else {
-                avx512_gfni_gf32_store_packed_strip(out_row + off, acc[0], acc[1], acc[2], acc[3], vec_end, accumulate);
-            }
-        }
-        if (vec_end < len) {
-            uint8_t* oarr[1] = {out_row};
-            avx512_gfni_gf32_packed_tail(row, 0u, 1u, cols, inputs, oarr, off + vec_end, len - vec_end, accumulate);
-        }
-    }
-}
 
 /* 1-row GF(2^32) split 16 KiB coalesced 2-col kernel (0 4K aliasing, 16.25 KiB stack). */
 LYNX_NOINLINE void avx512_gfni_gf32_split_row1(
@@ -1943,146 +1691,8 @@ struct alignas(64) Avx512GfniGf32AccRow {
 };
 
 /* 2-row GF(2^32) packed 4 KiB direct helper (~9 KiB stack, 0 xb copy, 0 4K aliasing). */
-LYNX_NOINLINE void avx512_gfni_gf32_packed_row2(
-    const uint32_t*       matrix,
-    std::size_t           r_start,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           n,
-    bool                  accumulate) noexcept {
-    constexpr std::size_t kStripBytes = kAvx512GfniGf32Lane * 4u; /* 4096 B */
-    Avx512GfniGf32AccRow acc[2];
-    const uint32_t* const row0 = matrix + (r_start + 0u) * cols;
-    const uint32_t* const row1 = matrix + (r_start + 1u) * cols;
-
-    for (std::size_t off = 0u; off < n; off += kStripBytes) {
-        const std::size_t rem     = n - off;
-        const std::size_t len     = (rem < kStripBytes) ? rem : kStripBytes;
-        const std::size_t vec_end = len & ~std::size_t(255u);
-        if (vec_end > 0u) {
-            bool init = false;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                const uint32_t cf0 = row0[c], cf1 = row1[c];
-                if ((cf0 | cf1) == 0u) continue;
-                const Avx512GfniGf32Coeff p0 = avx512_gfni_pack_gf32_coeff(cf0);
-                const Avx512GfniGf32Coeff p1 = avx512_gfni_pack_gf32_coeff(cf1);
-                if (init) {
-                    avx512_gfni_gf32_packed_2x1<true>(
-                        acc[0].lane[0], acc[0].lane[1], acc[0].lane[2], acc[0].lane[3],
-                        acc[1].lane[0], acc[1].lane[1], acc[1].lane[2], acc[1].lane[3],
-                        inputs[c] + off, p0, p1, vec_end);
-                } else {
-                    avx512_gfni_gf32_packed_2x1<false>(
-                        acc[0].lane[0], acc[0].lane[1], acc[0].lane[2], acc[0].lane[3],
-                        acc[1].lane[0], acc[1].lane[1], acc[1].lane[2], acc[1].lane[3],
-                        inputs[c] + off, p0, p1, vec_end);
-                    init = true;
-                }
-            }
-            if (!init) {
-                if (!accumulate) {
-                    std::memset(outputs[r_start + 0u] + off, 0, vec_end);
-                    std::memset(outputs[r_start + 1u] + off, 0, vec_end);
-                }
-            } else {
-                avx512_gfni_gf32_store_packed_strip(outputs[r_start + 0u] + off, acc[0].lane[0], acc[0].lane[1], acc[0].lane[2], acc[0].lane[3], vec_end, accumulate);
-                avx512_gfni_gf32_store_packed_strip(outputs[r_start + 1u] + off, acc[1].lane[0], acc[1].lane[1], acc[1].lane[2], acc[1].lane[3], vec_end, accumulate);
-            }
-        }
-        if (vec_end < len) {
-            avx512_gfni_gf32_packed_tail(matrix, r_start, 2u, cols, inputs, outputs, off + vec_end, len - vec_end, accumulate);
-        }
-    }
-}
 
 /* 3..8-row GF(2^32) packed 4 KiB single-input-read fused helper (0 4K aliasing, 0 spills). */
-LYNX_NOINLINE void avx512_gfni_gf32_packed_block(
-    const uint32_t*       matrix,
-    std::size_t           r_start,
-    std::size_t           rb,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           n,
-    bool                  accumulate) noexcept {
-    constexpr std::size_t kStripBytes = kAvx512GfniGf32Lane * 4u; /* 4096 B */
-    Avx512GfniGf32AccRow acc[8];
-    alignas(64) uint8_t xb[4][kAvx512GfniGf32Lane];
-    const std::size_t npairs = rb >> 1u;
-    const bool has_odd       = (rb & 1u) != 0u;
-
-    for (std::size_t off = 0u; off < n; off += kStripBytes) {
-        const std::size_t rem     = n - off;
-        const std::size_t len     = (rem < kStripBytes) ? rem : kStripBytes;
-        const std::size_t vec_end = len & ~std::size_t(255u);
-        if (vec_end > 0u) {
-            const std::size_t lbytes = vec_end >> 2u;
-            bool pair_init[4]        = {false, false, false, false};
-            bool odd_init            = false;
-            for (std::size_t c = 0u; c < cols; ++c) {
-                uint32_t any = 0u;
-                for (std::size_t j = 0u; j < rb; ++j) any |= matrix[(r_start + j) * cols + c];
-                if (any == 0u) continue;
-                avx512_gfni_gf32_deint_packed_to_xb(xb[0], xb[1], xb[2], xb[3], inputs[c] + off, vec_end);
-                for (std::size_t p = 0u; p < npairs; ++p) {
-                    const std::size_t j0 = p * 2u;
-                    const uint32_t cf0 = matrix[(r_start + j0 + 0u) * cols + c];
-                    const uint32_t cf1 = matrix[(r_start + j0 + 1u) * cols + c];
-                    if ((cf0 | cf1) == 0u) continue;
-                    const Avx512GfniGf32Coeff p0 = avx512_gfni_pack_gf32_coeff(cf0);
-                    const Avx512GfniGf32Coeff p1 = avx512_gfni_pack_gf32_coeff(cf1);
-                    if (pair_init[p]) {
-                        avx512_gfni_gf32_apply_xb_2x1<true>(
-                            acc[j0].lane[0], acc[j0].lane[1], acc[j0].lane[2], acc[j0].lane[3],
-                            acc[j0 + 1u].lane[0], acc[j0 + 1u].lane[1], acc[j0 + 1u].lane[2], acc[j0 + 1u].lane[3],
-                            xb[0], xb[1], xb[2], xb[3], lbytes, p0, p1);
-                    } else {
-                        avx512_gfni_gf32_apply_xb_2x1<false>(
-                            acc[j0].lane[0], acc[j0].lane[1], acc[j0].lane[2], acc[j0].lane[3],
-                            acc[j0 + 1u].lane[0], acc[j0 + 1u].lane[1], acc[j0 + 1u].lane[2], acc[j0 + 1u].lane[3],
-                            xb[0], xb[1], xb[2], xb[3], lbytes, p0, p1);
-                        pair_init[p] = true;
-                    }
-                }
-                if (has_odd) {
-                    const std::size_t jo = rb - 1u;
-                    const uint32_t cfo = matrix[(r_start + jo) * cols + c];
-                    if (cfo != 0u) {
-                        const Avx512GfniGf32Coeff po = avx512_gfni_pack_gf32_coeff(cfo);
-                        if (odd_init) {
-                            avx512_gfni_gf32_apply_xb_1x1<true>(acc[jo].lane[0], acc[jo].lane[1], acc[jo].lane[2], acc[jo].lane[3], xb[0], xb[1], xb[2], xb[3], lbytes, po);
-                        } else {
-                            avx512_gfni_gf32_apply_xb_1x1<false>(acc[jo].lane[0], acc[jo].lane[1], acc[jo].lane[2], acc[jo].lane[3], xb[0], xb[1], xb[2], xb[3], lbytes, po);
-                            odd_init = true;
-                        }
-                    }
-                }
-            }
-            for (std::size_t p = 0u; p < npairs; ++p) {
-                const std::size_t j0 = p * 2u;
-                if (pair_init[p]) {
-                    avx512_gfni_gf32_store_packed_strip(outputs[r_start + j0 + 0u] + off, acc[j0].lane[0], acc[j0].lane[1], acc[j0].lane[2], acc[j0].lane[3], vec_end, accumulate);
-                    avx512_gfni_gf32_store_packed_strip(outputs[r_start + j0 + 1u] + off, acc[j0 + 1u].lane[0], acc[j0 + 1u].lane[1], acc[j0 + 1u].lane[2], acc[j0 + 1u].lane[3], vec_end, accumulate);
-                } else if (!accumulate) {
-                    std::memset(outputs[r_start + j0 + 0u] + off, 0, vec_end);
-                    std::memset(outputs[r_start + j0 + 1u] + off, 0, vec_end);
-                }
-            }
-            if (has_odd) {
-                const std::size_t jo = rb - 1u;
-                if (odd_init) {
-                    avx512_gfni_gf32_store_packed_strip(outputs[r_start + jo] + off, acc[jo].lane[0], acc[jo].lane[1], acc[jo].lane[2], acc[jo].lane[3], vec_end, accumulate);
-                } else if (!accumulate) {
-                    std::memset(outputs[r_start + jo] + off, 0, vec_end);
-                }
-            }
-        }
-        if (vec_end < len) {
-            avx512_gfni_gf32_packed_tail(matrix, r_start, rb, cols, inputs, outputs, off + vec_end, len - vec_end, accumulate);
-        }
-    }
-}
 
 /* 2-row GF(2^32) split 4 KiB direct helper (~9 KiB stack, 0 xb copy, 0 4K aliasing). */
 LYNX_NOINLINE void avx512_gfni_gf32_split_row2(
@@ -3353,49 +2963,7 @@ LYNX_NOINLINE void gf16_lincomb_avx512_gfni(
     gf16_mul_add_batch_avx512_gfni(coeffs, 1u, src_count, srcs, &dst, bytes, accumulate);
 }
 
-LYNX_NOINLINE void gf32_mul_add_batch_avx512_gfni(
-    const uint32_t*       matrix,
-    std::size_t           rows,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    const std::size_t n = bytes & ~std::size_t(3u);
-    if (rows == 0u || n == 0u) return;
-    if (cols == 0u) {
-        if (!accumulate) {
-            for (std::size_t r = 0u; r < rows; ++r) std::memset(outputs[r], 0, n);
-        }
-        return;
-    }
-    if (n < 256u) {
-        gf32_mul_add_batch_scalar(matrix, rows, cols, inputs, outputs, n, accumulate);
-        return;
-    }
-    std::size_t r = 0u;
-    while (r < rows) {
-        const std::size_t rb = (rows - r >= 8u) ? 8u : (rows - r);
-        if (rb == 1u) {
-            avx512_gfni_gf32_packed_row1(matrix + r * cols, cols, inputs, outputs[r], n, accumulate);
-        } else if (rb == 2u) {
-            avx512_gfni_gf32_packed_row2(matrix, r, cols, inputs, outputs, n, accumulate);
-        } else {
-            avx512_gfni_gf32_packed_block(matrix, r, rb, cols, inputs, outputs, n, accumulate);
-        }
-        r += rb;
-    }
-}
 
-LYNX_NOINLINE void gf32_lincomb_avx512_gfni(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint32_t*       coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    gf32_mul_add_batch_avx512_gfni(coeffs, 1u, src_count, srcs, &dst, bytes, accumulate);
-}
 
 LYNX_NOINLINE void gf32_split_matvec_avx512_gfni(
     const uint32_t*       matrix,
