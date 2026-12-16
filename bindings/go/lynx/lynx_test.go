@@ -1,0 +1,285 @@
+package lynx_test
+
+import (
+	"bytes"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/catid/lynx/bindings/go/lynx"
+)
+
+func makePattern(seed, n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = byte(((i * 73) ^ (seed * 131) ^ ((i >> 8) * 37)) + 19)
+	}
+	return out
+}
+
+func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint32, multiLost []uint32, corruptNode int) {
+	t.Helper()
+	plan, err := lynx.NewPlan(cfg, lynx.ISAAuto)
+	if err != nil {
+		t.Fatalf("%s: NewPlan: %v", name, err)
+	}
+	defer func() {
+		if err := plan.Close(); err != nil {
+			t.Fatalf("%s: Plan.Close: %v", name, err)
+		}
+	}()
+
+	info, err := plan.Info()
+	if err != nil {
+		t.Fatalf("%s: Info: %v", name, err)
+	}
+
+	// Wire descriptor round-trip via InspectWire + NewPlanFromWire.
+	inspected, err := lynx.InspectWire(info.Wire)
+	if err != nil {
+		t.Fatalf("%s: InspectWire: %v", name, err)
+	}
+	if inspected.K != cfg.K || inspected.R != cfg.R || inspected.L != cfg.L || inspected.ShardBytes != cfg.ShardBytes {
+		t.Fatalf("%s: InspectWire mismatch: got %+v want %+v", name, inspected, cfg)
+	}
+	wirePlan, err := lynx.NewPlanFromWire(info.Wire, lynx.ISAAuto)
+	if err != nil {
+		t.Fatalf("%s: NewPlanFromWire: %v", name, err)
+	}
+	wireInfo, err := wirePlan.Info()
+	if err != nil || wireInfo.WireHash != info.WireHash {
+		t.Fatalf("%s: wirePlan.Info mismatch: err=%v", name, err)
+	}
+	if err := wirePlan.Close(); err != nil {
+		t.Fatalf("%s: wirePlan.Close: %v", name, err)
+	}
+
+	k := plan.DataShards()
+	n := plan.TotalShards()
+	s := plan.ShardBytes()
+	shards := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		if i < k {
+			shards[i] = makePattern(i+1, s)
+		} else {
+			shards[i] = make([]byte, s)
+		}
+	}
+
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+
+	if err := plan.Encode(shards[:k], shards[k:], ws); err != nil {
+		t.Fatalf("%s: Encode: %v", name, err)
+	}
+	digest, err := plan.StripeDigest(shards[:k], 42, 7, ws)
+	if err != nil {
+		t.Fatalf("%s: StripeDigest: %v", name, err)
+	}
+	auth := &lynx.StripeAuth{StripeID: 42, Generation: 7, ExpectedDigest: digest}
+	if err := plan.Verify(shards, auth, ws); err != nil {
+		t.Fatalf("%s: Verify: %v", name, err)
+	}
+
+	// 1. Sub-K minimum-I/O single-node repair (both slice-planned and lynx_repair_flat!).
+	sched, err := plan.PlanRepair([]uint32{singleLost}, []uint32{singleLost}, lynx.RepairAuto)
+	if err != nil {
+		t.Fatalf("%s: PlanRepair single: %v", name, err)
+	}
+	// Verify parent Plan.Close() is blocked while schedule is open.
+	if err := plan.Close(); err == nil {
+		t.Fatalf("%s: expected Plan.Close() to fail while schedule open", name)
+	}
+	ioInfo, err := sched.IoInfo()
+	if err != nil {
+		t.Fatalf("%s: IoInfo: %v", name, err)
+	}
+	fullRS := uint64(k) * uint64(s)
+	if ioInfo.LogicalBytes >= fullRS || ioInfo.PhysicalBytes >= fullRS {
+		t.Fatalf("%s: expected sub-K repair I/O, got logical=%d physical=%d vs K*S=%d",
+			name, ioInfo.LogicalBytes, ioInfo.PhysicalBytes, fullRS)
+	}
+
+	outSingle := [][]byte{bytes.Repeat([]byte{0xCC}, s)}
+	if err := plan.RepairShards(sched, shards, outSingle, ws); err != nil {
+		t.Fatalf("%s: RepairShards single: %v", name, err)
+	}
+	if !bytes.Equal(outSingle[0], shards[singleLost]) {
+		t.Fatalf("%s: single repair payload mismatch", name)
+	}
+
+	// Flat single-buffer repair via lynx_repair_flat.
+	var flatSrc []byte
+	inPcs := make([]lynx.Piece, len(ioInfo.Sources))
+	for i, src := range ioInfo.Sources {
+		bufOff := uint64(len(flatSrc))
+		flatSrc = append(flatSrc, shards[src.Node][src.Off:src.Off+src.Len]...)
+		inPcs[i] = lynx.Piece{Slot: uint32(i), Buffer: 0, SlotOff: 0, BufferOff: bufOff, Len: src.Len}
+	}
+	flatDst := bytes.Repeat([]byte{0x55}, s)
+	outPcs := []lynx.Piece{{Slot: 0, Buffer: 0, SlotOff: 0, BufferOff: 0, Len: uint64(s)}}
+	if err := plan.RepairFlat(sched, flatSrc, inPcs, flatDst, outPcs, ws); err != nil {
+		t.Fatalf("%s: RepairFlat: %v", name, err)
+	}
+	if !bytes.Equal(flatDst, shards[singleLost]) {
+		t.Fatalf("%s: RepairFlat payload mismatch", name)
+	}
+	if err := sched.Close(); err != nil {
+		t.Fatalf("%s: sched.Close: %v", name, err)
+	}
+
+	// 2. Multi-node repair check.
+	schedM, err := plan.PlanRepair(multiLost, multiLost, lynx.RepairAuto)
+	if err != nil {
+		t.Fatalf("%s: PlanRepair multi: %v", name, err)
+	}
+	outMulti := make([][]byte, len(multiLost))
+	for i := range outMulti {
+		outMulti[i] = bytes.Repeat([]byte{0xAA}, s)
+	}
+	if err := plan.RepairShards(schedM, shards, outMulti, ws); err != nil {
+		t.Fatalf("%s: RepairShards multi: %v", name, err)
+	}
+	for i, node := range multiLost {
+		if !bytes.Equal(outMulti[i], shards[node]) {
+			t.Fatalf("%s: multi repair mismatch at node %d", name, node)
+		}
+	}
+	if err := schedM.Close(); err != nil {
+		t.Fatalf("%s: schedM.Close: %v", name, err)
+	}
+
+	// 3. 1-bit silent corruption locate + transactional heal when LYNX_CAP_BDD supported.
+	if corruptNode >= 0 && (info.Caps&lynx.CapBDD) != 0 {
+		corrupted := make([][]byte, n)
+		for i := range shards {
+			corrupted[i] = append([]byte(nil), shards[i]...)
+		}
+		corrupted[corruptNode][77] ^= 0x80
+		if err := plan.Verify(corrupted, auth, ws); err == nil {
+			t.Fatalf("%s: Verify unexpectedly succeeded on corrupted stripe", name)
+		}
+		loc, err := plan.Locate(lynx.EcBoundedDistance, lynx.NodeMask{}, corrupted, auth, ws)
+		if err != nil {
+			t.Fatalf("%s: Locate: %v", name, err)
+		}
+		if loc.Errors != 1 || !loc.ErrorNodes.Contains(uint32(corruptNode)) || !loc.Authenticated {
+			t.Fatalf("%s: Locate report unexpected: %+v", name, loc)
+		}
+		cor, err := plan.Correct(lynx.EcBoundedDistance, lynx.NodeMask{}, corrupted, auth, ws)
+		if err != nil {
+			t.Fatalf("%s: Correct: %v", name, err)
+		}
+		if cor.Errors != 1 || !cor.ErrorNodes.Contains(uint32(corruptNode)) {
+			t.Fatalf("%s: Correct report unexpected: %+v", name, cor)
+		}
+		for i := range shards {
+			if !bytes.Equal(corrupted[i], shards[i]) {
+				t.Fatalf("%s: healed shard %d mismatch", name, i)
+			}
+		}
+	}
+}
+
+func TestABIAndHelpers(t *testing.T) {
+	if got := lynx.ABIVersion(); got != lynx.ABIVersionExpected {
+		t.Fatalf("ABIVersion = 0x%08x, want 0x%08x", got, lynx.ABIVersionExpected)
+	}
+	if lynx.DetectedISA() == lynx.ISAAuto {
+		t.Fatal("DetectedISA returned ISAAuto")
+	}
+
+	a := makePattern(11, 4096)
+	b := makePattern(29, 4096)
+	diff := make([]byte, 4096)
+	if err := lynx.XORDiff(a, b, diff); err != nil {
+		t.Fatalf("XORDiff: %v", err)
+	}
+	for i := range diff {
+		if diff[i] != a[i]^b[i] {
+			t.Fatalf("XORDiff mismatch at %d", i)
+		}
+	}
+
+	// Closed-handle safety.
+	var nilPlan *lynx.Plan
+	if _, err := nilPlan.Info(); !errors.Is(err, lynx.ErrClosed) {
+		t.Fatalf("nil Plan.Info err = %v, want ErrClosed", err)
+	}
+}
+
+func TestWinnerClay101Shared16(t *testing.T) {
+	runWinnerSuite(t, "Clay101 Shared16 10+4", lynx.ClayShared16Config(10, 4, 65536), 0, []uint32{0, 3, 7, 12}, 2)
+}
+
+func TestWinnerCyc230FlatT16(t *testing.T) {
+	runWinnerSuite(t, "Cyc230 Flat-T16 64+16", lynx.TransposeFlatT16Config(64, 16, 65536), 0, []uint32{0, 17, 45, 70}, -1)
+}
+
+func TestWinnerLRC300MRSumrank(t *testing.T) {
+	runWinnerSuite(t, "LRC300 MR-SumRank (12,2,2)", lynx.LRCMRSumrankConfig(12, 2, 2, 4096), 0, []uint32{1, 8, 14}, 3)
+}
+
+func TestWinnerLRC301Cauchy(t *testing.T) {
+	runWinnerSuite(t, "LRC301 Cauchy (12,2,2)", lynx.LRCCauchyConfig(12, 2, 2, 4096), 0, []uint32{0, 7, 15}, 4)
+}
+
+// TestEmbeddedStructCGOCheck2AndRace proves pointer-bearing Go struct buffers
+// and concurrent multi-goroutine repair work cleanly under -race and cgocheck2.
+func TestEmbeddedStructCGOCheck2AndRace(t *testing.T) {
+	type pktNode struct {
+		next *pktNode
+		buf  [4096]byte
+	}
+	plan, err := lynx.NewPlan(lynx.LRCMRSumrankConfig(12, 2, 2, 4096), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+
+	anchor := &pktNode{}
+	shards := make([][]byte, plan.TotalShards())
+	for i := range shards {
+		node := &pktNode{next: anchor}
+		anchor = node
+		if i < plan.DataShards() {
+			copy(node.buf[:], makePattern(i+77, 4096))
+		}
+		shards[i] = node.buf[:]
+	}
+	if err := plan.Encode(shards[:plan.DataShards()], shards[plan.DataShards():], nil); err != nil {
+		t.Fatalf("Encode embedded: %v", err)
+	}
+	sched, err := plan.PlanRepair([]uint32{0}, []uint32{0}, lynx.RepairAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Close()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ws := lynx.NewWorkspace()
+			defer ws.Close()
+			outNode := &pktNode{next: anchor}
+			for iter := 0; iter < 5; iter++ {
+				if err := plan.RepairShards(sched, shards, [][]byte{outNode.buf[:]}, ws); err != nil {
+					errCh <- err
+					return
+				}
+				if !bytes.Equal(outNode.buf[:], shards[0]) {
+					errCh <- errors.New("concurrent embedded repair mismatch")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent embedded repair failed: %v", err)
+	}
+}

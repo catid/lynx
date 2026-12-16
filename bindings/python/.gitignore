@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+lynx/_liblynx*.so
+lynx/_liblynx*.dylib
+lynx/_liblynx*.dll

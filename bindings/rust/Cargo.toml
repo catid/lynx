@@ -1,0 +1,12 @@
+[package]
+name = "lynx"
+version = "1.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Safe, idiomatic Rust bindings for Lynx storage-native erasure coding (LYNX_1.0)"
+
+[workspace]
+members = ["lynx-sys"]
+
+[dependencies]
+lynx-sys = { path = "lynx-sys" }

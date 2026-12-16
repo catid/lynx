@@ -1,0 +1,11 @@
+[package]
+name = "lynx-sys"
+version = "1.0.0"
+edition = "2021"
+license = "BSD-3-Clause"
+links = "lynx"
+build = "build.rs"
+description = "Low-level C11 FFI bindings for Lynx (LYNX_1.0), compiled from source with cc (zero CMake)"
+
+[build-dependencies]
+cc = "1"

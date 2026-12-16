@@ -41,3 +41,13 @@ bindings/rust/target/
 bindings/rust/Cargo.lock
 bench/competitors/third_party/
 build-competitors/
+
+# Language bindings native & test artifacts
+**/.pytest_cache/
+bindings/go/native/
+bindings/python/lynx/_liblynx*.so
+bindings/python/lynx/_liblynx*.dylib
+bindings/python/lynx/_liblynx*.dll
+bindings/python/build/
+bindings/python/dist/
+bindings/python/*.egg-info/

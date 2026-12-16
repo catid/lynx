@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import unittest
+
+import lynx
+
+
+def make_shard(seed: int, n: int) -> bytearray:
+    return bytearray((((i * 73) ^ (seed * 131) ^ ((i >> 8) * 37)) + 19) & 0xFF for i in range(n))
+
+
+class TestLynxBindings(unittest.TestCase):
+    def _run_winner(
+        self,
+        name: str,
+        cfg: lynx.Config,
+        single_lost: int,
+        multi_lost: tuple[int, ...],
+        corrupt_node: int | None,
+    ) -> None:
+        with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
+            info = plan.info()
+            inspected = lynx.inspect_wire(info.wire)
+            self.assertEqual((inspected.k, inspected.r, inspected.l, inspected.shard_bytes), (cfg.k, cfg.r, cfg.l, cfg.shard_bytes))
+
+            with lynx.Plan.from_wire(info.wire) as wire_plan:
+                self.assertEqual(wire_plan.info().wire_hash, info.wire_hash)
+
+            data = [make_shard(i + 1, cfg.shard_bytes) for i in range(cfg.k)]
+            parity = plan.encode(data, ws=ws)
+            shards = data + parity
+
+            digest = plan.stripe_digest(data, stripe_id=42, generation=7, ws=ws)
+            auth = lynx.StripeAuth(stripe_id=42, generation=7, expected_digest=digest)
+            plan.verify(shards, auth=auth, ws=ws)
+
+            # 1. Sub-K minimum-I/O single-node repair (both repair_shards and repair_flat)
+            with plan.plan_repair([single_lost], [single_lost]) as sched:
+                with self.assertRaises(lynx.LynxError):
+                    plan.close()
+                io = sched.io_info()
+                full_rs = cfg.k * cfg.shard_bytes
+                self.assertLess(io.logical_bytes, full_rs, f"{name}: logical I/O not sub-K")
+                self.assertLess(io.physical_bytes, full_rs, f"{name}: physical I/O not sub-K")
+
+                rec = plan.repair_shards(sched, shards, ws=ws)
+                self.assertEqual(rec[0], shards[single_lost], f"{name}: repair_shards mismatch")
+
+                rec_flat = plan.repair_flat(sched, shards, ws=ws)
+                self.assertEqual(rec_flat[0], shards[single_lost], f"{name}: repair_flat mismatch")
+
+            # 2. Multi-erasure repair
+            with plan.plan_repair(multi_lost, multi_lost) as sched_m:
+                rec_m = plan.repair_shards(sched_m, shards, ws=ws)
+                for got, node in zip(rec_m, multi_lost):
+                    self.assertEqual(got, shards[node], f"{name}: multi repair mismatch at {node}")
+
+            # 3. 1-bit silent corruption locate + transactional heal when BDD supported
+            if corrupt_node is not None and (info.caps & lynx.LYNX_CAP_BDD):
+                corrupted = [bytearray(s) for s in shards]
+                corrupted[corrupt_node][77] ^= 0x80
+                with self.assertRaises(lynx.LynxError):
+                    plan.verify(corrupted, auth=auth, ws=ws)
+
+                loc = plan.locate(lynx.EcMode.BOUNDED_DISTANCE, corrupted, auth=auth, ws=ws)
+                self.assertEqual(loc.errors, 1)
+                self.assertIn(corrupt_node, loc.error_nodes)
+                self.assertTrue(loc.authenticated)
+
+                cor = plan.correct(lynx.EcMode.BOUNDED_DISTANCE, corrupted, auth=auth, ws=ws)
+                self.assertEqual(cor.errors, 1)
+                self.assertIn(corrupt_node, cor.error_nodes)
+                self.assertEqual(corrupted, shards)
+
+    def test_abi_and_helpers(self) -> None:
+        self.assertEqual(lynx.abi_version(), lynx.LYNX_ABI_VERSION)
+        self.assertNotEqual(lynx.detected_isa(), lynx.Isa.AUTO)
+
+        a = make_shard(11, 4096)
+        b = make_shard(29, 4096)
+        diff = lynx.xor_diff(a, b)
+        self.assertEqual(diff, bytes(x ^ y for x, y in zip(a, b)))
+
+        plan = lynx.Plan(lynx.Config.lrc_mr_sumrank(12, 2, 2, 4096))
+        plan.close()
+        with self.assertRaises(RuntimeError):
+            plan.info()
+
+    def test_winner_clay101_shared16_10_4(self) -> None:
+        self._run_winner("Clay101 Shared16 10+4", lynx.Config.clay_shared16(10, 4, 65536), 0, (0, 3, 7, 12), 2)
+
+    def test_winner_cyc230_flat_t16_64_16(self) -> None:
+        self._run_winner("Cyc230 Flat-T16 64+16", lynx.Config.transpose_flat_t16(64, 16, 65536), 0, (0, 17, 45, 70), None)
+
+    def test_winner_lrc300_mr_sumrank_12_2_2(self) -> None:
+        self._run_winner("LRC300 MR-SumRank (12,2,2)", lynx.Config.lrc_mr_sumrank(12, 2, 2, 4096), 0, (1, 8, 14), 3)
+
+    def test_winner_lrc301_cauchy_12_2_2(self) -> None:
+        self._run_winner("LRC301 Cauchy (12,2,2)", lynx.Config.lrc_cauchy(12, 2, 2, 4096), 0, (0, 7, 15), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

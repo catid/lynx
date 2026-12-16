@@ -1,0 +1,437 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn is_lynx_root(p: &Path) -> bool {
+    p.join("include/lynx/lynx.h").is_file() && p.join("src/api/lynx_api.cpp").is_file()
+}
+
+fn find_lynx_root() -> PathBuf {
+    if let Some(dir) = env::var_os("LYNX_SRC_DIR") {
+        let p = PathBuf::from(dir);
+        if is_lynx_root(&p) {
+            return p;
+        }
+        panic!(
+            "LYNX_SRC_DIR={} does not contain include/lynx/lynx.h and src/api/lynx_api.cpp",
+            p.display()
+        );
+    }
+
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+
+    // Relative search when embedded under <repo>/bindings/rust/lynx-sys (3 levels up)
+    // or <repo>/rust/lynx-sys (2 levels up).
+    for up in [3usize, 2, 4, 1] {
+        let mut candidate = manifest_dir.clone();
+        let mut ok = true;
+        for _ in 0..up {
+            if !candidate.pop() {
+                ok = false;
+                break;
+            }
+        }
+        if ok && is_lynx_root(&candidate) {
+            return candidate;
+        }
+    }
+
+    panic!(
+        "Could not locate Lynx source root from {}. Set LYNX_SRC_DIR to the Lynx repository root.",
+        manifest_dir.display()
+    );
+}
+
+/// Parse `lynx_add_sources(ISA <TIER> src/...)` blocks from CMake manifests so the
+/// zero-CMake cc build preserves exact per-TU ISA isolation and tracks source layout
+/// changes without invoking CMake.
+fn parse_lynx_sources(root: &Path) -> BTreeMap<String, Vec<String>> {
+    let cmake_files = [
+        "CMakeLists.txt",
+        "cmake/kernels.cmake",
+        "cmake/track_clay.cmake",
+        "cmake/track_cyclic.cmake",
+        "cmake/track_lrc.cmake",
+    ];
+
+    let mut by_tier: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for rel in cmake_files {
+        let path = root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
+
+        let mut cleaned = String::with_capacity(text.len());
+        for line in text.lines() {
+            if let Some(idx) = line.find('#') {
+                cleaned.push_str(&line[..idx]);
+            } else {
+                cleaned.push_str(line);
+            }
+            cleaned.push('\n');
+        }
+
+        let mut rest = cleaned.as_str();
+        while let Some(pos) = rest.find("lynx_add_sources(") {
+            let after_open = &rest[pos + "lynx_add_sources(".len()..];
+            let Some(end) = after_open.find(')') else {
+                break;
+            };
+            let body = &after_open[..end];
+            rest = &after_open[end + 1..];
+
+            let tokens: Vec<&str> = body.split_whitespace().collect();
+            if tokens.len() < 3 || tokens[0] != "ISA" {
+                continue;
+            }
+            let tier = tokens[1].to_string();
+            for &tok in &tokens[2..] {
+                let src = tok.trim_matches('"');
+                if !src.ends_with(".cpp") && !src.ends_with(".c") {
+                    continue;
+                }
+                if !root.join(src).is_file() {
+                    continue;
+                }
+                if seen.insert(src.to_string()) {
+                    by_tier
+                        .entry(tier.clone())
+                        .or_default()
+                        .push(src.to_string());
+                }
+            }
+        }
+    }
+
+    assert!(
+        !by_tier.is_empty(),
+        "No Lynx source files parsed from {}",
+        root.display()
+    );
+    by_tier
+}
+
+fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .include(root.join("include"))
+        .include(root.join("src"))
+        .define("LYNX_STATIC", "1")
+        .warnings(true);
+
+    if env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        b.opt_level(2);
+    }
+
+    if is_msvc {
+        b.flag("/std:c++20")
+            .flag("/W4")
+            .flag("/GR-")
+            .flag("/EHs-c-");
+        if b.get_compiler().is_like_clang() {
+            b.flag("/clang:-fno-lto");
+        } else {
+            b.flag("/GL-");
+        }
+    } else {
+        b.std("c++20")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .flag("-Wpedantic")
+            .flag("-Wconversion")
+            .flag("-Wshadow")
+            .flag("-fno-exceptions")
+            .flag("-fno-rtti")
+            .flag("-fno-lto")
+            .flag("-fvisibility=hidden")
+            .flag("-fvisibility-inlines-hidden");
+    }
+    b
+}
+
+fn all_flags_supported(root: &Path, is_msvc: bool, flags: &[&str]) -> bool {
+    let probe = base_cpp_build(root, is_msvc);
+    flags
+        .iter()
+        .all(|&f| probe.is_flag_supported(f).unwrap_or(false))
+}
+
+fn probe_supported(root: &Path, is_msvc: bool, candidates: &[&str]) -> Vec<String> {
+    let probe = base_cpp_build(root, is_msvc);
+    candidates
+        .iter()
+        .filter(|&&f| probe.is_flag_supported(f).unwrap_or(false))
+        .map(|&f| f.to_string())
+        .collect()
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=LYNX_SRC_DIR");
+
+    let root = find_lynx_root();
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("include/lynx/lynx.h").display()
+    );
+
+    let sources = parse_lynx_sources(&root);
+    for files in sources.values() {
+        for rel in files {
+            println!("cargo:rerun-if-changed={}", root.join(rel).display());
+        }
+    }
+
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let is_msvc = target_env == "msvc";
+
+    let probe_compiler = base_cpp_build(&root, is_msvc).get_compiler();
+    let is_gnu = probe_compiler.is_like_gnu() && !probe_compiler.is_like_clang();
+    let is_clang = probe_compiler.is_like_clang();
+
+    let x86_baseline: Vec<String> = if !is_msvc && target_arch == "x86_64" {
+        let mut cands = vec![
+            "-march=x86-64",
+            "-mtune=generic",
+            "-mno-mmx",
+            "-mno-sse",
+            "-mno-sse2",
+            "-mno-sse3",
+            "-mno-ssse3",
+            "-mno-sse4.1",
+            "-mno-sse4.2",
+            "-mno-pclmul",
+            "-mno-vpclmulqdq",
+            "-mno-aes",
+            "-mno-vaes",
+            "-mno-sha",
+            "-mno-adx",
+            "-mno-rdrnd",
+            "-mno-rdseed",
+            "-mno-avx",
+            "-mno-avx2",
+            "-mno-avx512f",
+            "-mno-avx512vl",
+            "-mno-avx512bw",
+            "-mno-avx512dq",
+            "-mno-avx512cd",
+            "-mno-avx512vbmi",
+            "-mno-avx512vbmi2",
+            "-mno-gfni",
+            "-mno-bmi",
+            "-mno-bmi2",
+            "-mno-lzcnt",
+            "-mno-movbe",
+            "-mno-popcnt",
+            "-mno-fma",
+            "-mno-f16c",
+            "-mno-cx16",
+        ];
+        if is_gnu {
+            cands.push("-mno-sse2avx");
+        }
+        probe_supported(&root, is_msvc, &cands)
+    } else {
+        Vec::new()
+    };
+
+    let no_vec_flags: Vec<String> = if !is_msvc {
+        if is_gnu {
+            probe_supported(&root, is_msvc, &["-fno-tree-vectorize", "-fno-tree-slp-vectorize"])
+        } else if is_clang {
+            probe_supported(&root, is_msvc, &["-fno-vectorize", "-fno-slp-vectorize"])
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    let arm64_baseline: Vec<String> = if !is_msvc && target_arch == "aarch64" {
+        probe_supported(
+            &root,
+            is_msvc,
+            &["-mcpu=generic", "-march=armv8-a+nosve", "-mgeneral-regs-only"],
+        )
+    } else {
+        Vec::new()
+    };
+
+    let arm64_neon: Vec<String> = if !is_msvc && target_arch == "aarch64" {
+        probe_supported(
+            &root,
+            is_msvc,
+            &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
+        )
+    } else {
+        Vec::new()
+    };
+
+    struct SimdTier {
+        tier_key: &'static str,
+        lib_name: &'static str,
+        macro_name: &'static str,
+        required_flags: &'static [&'static str],
+        extra_flags: &'static [&'static str],
+    }
+
+    let mut active_tiers: Vec<SimdTier> = Vec::new();
+    if !is_msvc && target_arch == "x86_64" {
+        let candidates = [
+            SimdTier {
+                tier_key: "SSSE3",
+                lib_name: "lynx_isa_ssse3",
+                macro_name: "LYNX_HAS_SSSE3_KERNELS",
+                required_flags: &["-msse3", "-mssse3"],
+                extra_flags: &[
+                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
+                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                ],
+            },
+            SimdTier {
+                tier_key: "AVX2",
+                lib_name: "lynx_isa_avx2",
+                macro_name: "LYNX_HAS_AVX2_KERNELS",
+                required_flags: &["-mavx", "-mavx2"],
+                extra_flags: &[
+                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+                    "-mno-pclmul", "-mno-vpclmulqdq", "-mno-avx512f", "-mno-gfni",
+                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                ],
+            },
+            SimdTier {
+                tier_key: "AVX2_GFNI",
+                lib_name: "lynx_isa_avx2_gfni",
+                macro_name: "LYNX_HAS_AVX2_GFNI_KERNELS",
+                required_flags: &["-mavx2", "-mgfni", "-mpclmul"],
+                extra_flags: &[
+                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2", "-mgfni", "-mpclmul",
+                    "-mno-vpclmulqdq", "-mno-avx512f",
+                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                ],
+            },
+            SimdTier {
+                tier_key: "AVX512",
+                lib_name: "lynx_isa_avx512",
+                macro_name: "LYNX_HAS_AVX512_KERNELS",
+                required_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"],
+                extra_flags: &[
+                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+                    "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
+                    "-mno-avx512cd", "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                ],
+            },
+            SimdTier {
+                tier_key: "AVX512_GFNI",
+                lib_name: "lynx_isa_avx512_gfni",
+                macro_name: "LYNX_HAS_AVX512_GFNI_KERNELS",
+                required_flags: &[
+                    "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
+                    "-mgfni", "-mpclmul", "-mvpclmulqdq",
+                ],
+                extra_flags: &[
+                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+                    "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
+                    "-mgfni", "-mpclmul", "-mvpclmulqdq", "-mno-avx512cd",
+                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                ],
+            },
+        ];
+
+        for tier in candidates {
+            if sources.contains_key(tier.tier_key)
+                && all_flags_supported(&root, is_msvc, tier.required_flags)
+            {
+                active_tiers.push(tier);
+            }
+        }
+    } else if !is_msvc && target_arch == "aarch64" && sources.contains_key("NEON") {
+        active_tiers.push(SimdTier {
+            tier_key: "NEON",
+            lib_name: "lynx_isa_neon",
+            macro_name: "LYNX_HAS_NEON_KERNELS",
+            required_flags: &[],
+            extra_flags: &[],
+        });
+    }
+
+    let apply_active_macros = |b: &mut cc::Build| {
+        for tier in &active_tiers {
+            b.define(tier.macro_name, "1");
+        }
+    };
+
+    // 1. Baseline core TUs first so GNU ld resolves their calls into SIMD & scalar archives.
+    if let Some(files) = sources.get("BASELINE") {
+        let mut b = base_cpp_build(&root, is_msvc);
+        apply_active_macros(&mut b);
+        for f in &x86_baseline {
+            b.flag(f);
+        }
+        for f in &arm64_baseline {
+            b.flag(f);
+        }
+        for rel in files {
+            b.file(root.join(rel));
+        }
+        b.compile("lynx_baseline");
+    }
+
+    // 2. Each SIMD ISA tier in its own strictly isolated archive.
+    for tier in &active_tiers {
+        let Some(files) = sources.get(tier.tier_key) else {
+            continue;
+        };
+        let mut b = base_cpp_build(&root, is_msvc);
+        apply_active_macros(&mut b);
+        if tier.tier_key == "NEON" {
+            for f in &arm64_neon {
+                b.flag(f);
+            }
+        } else {
+            for f in probe_supported(&root, is_msvc, tier.extra_flags) {
+                b.flag(&f);
+            }
+            if tier.tier_key == "SSSE3" && is_gnu {
+                b.flag_if_supported("-mno-sse2avx");
+            }
+        }
+        for rel in files {
+            b.file(root.join(rel));
+        }
+        b.compile(tier.lib_name);
+    }
+
+    // 3. Scalar fallback TUs last so both baseline and any SIMD tail fallback resolve cleanly.
+    if let Some(files) = sources.get("SCALAR") {
+        let mut b = base_cpp_build(&root, is_msvc);
+        apply_active_macros(&mut b);
+        for f in &x86_baseline {
+            b.flag(f);
+        }
+        for f in &arm64_baseline {
+            b.flag(f);
+        }
+        for f in &no_vec_flags {
+            b.flag(f);
+        }
+        for rel in files {
+            b.file(root.join(rel));
+        }
+        b.compile("lynx_scalar");
+    }
+}
