@@ -624,9 +624,10 @@ _PP_MASK64: int = (1 << 64) - 1
 _PP_SIGN64: int = 1 << 63
 _PP_INT64_MIN: int = -(1 << 63)
 _PP_INT64_MAX: int = (1 << 63) - 1
-# Typed C++20 [cpp.cond] AST value: (u64_bits_or_None, is_unsigned_or_None) separating static
-# intmax_t/uintmax_t signedness determination from runtime value evaluation (D7-P1-01 & D7-P1-02).
-PPNode = Tuple[Optional[int], Optional[bool]]
+# Typed C++20 [cpp.cond] AST value: (u64_bits_or_None, is_unsigned_or_None, has_eval_err)
+# separating static signedness, short-circuited value selection, unknown macros (`err=False`),
+# and invalid evaluated operations (`1 / 0`, `1 << 64` -> `err=True`) (D7-P1-01/02 & D8-P1-01/02).
+PPNode = Tuple[Optional[int], Optional[bool], bool]
 
 
 def _pp_s64(u64: int) -> int:
@@ -666,12 +667,12 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             if v_int < 0 or v_int > _PP_MASK64:
                 return None
             is_uns = has_u or (v_int > _PP_INT64_MAX)
-            tokens.append(("INT", (v_int & _PP_MASK64, is_uns)))
+            tokens.append(("INT", (v_int & _PP_MASK64, is_uns, False)))
         elif ident is not None:
             if ident == "true":
-                tokens.append(("INT", (1, False)))
+                tokens.append(("INT", (1, False, False)))
             elif ident == "false":
-                tokens.append(("INT", (0, False)))
+                tokens.append(("INT", (0, False, False)))
             else:
                 tokens.append(("UNK", ident))
 
@@ -699,14 +700,16 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                 raise ValueError("missing ':' in ternary")
             consume_op(":")
             f_node = parse_cond()
-            # Separate static operand signedness (participates across both branches per C++ [expr.cond])
-            # from short-circuited value selection so unevaluated `1 / 0` never taints the chosen branch (D7-P1-02).
             res_uns = _pp_combine_uns(t_node[1], f_node[1])
+            if cond[2]:
+                return (None, res_uns, True)
             if cond[0] is not None:
-                sel_val = t_node[0] if cond[0] != 0 else f_node[0]
-            else:
-                sel_val = t_node[0] if (t_node[0] is not None and t_node[0] == f_node[0]) else None
-            return (sel_val, res_uns)
+                chosen = t_node if cond[0] != 0 else f_node
+                return (chosen[0], res_uns, chosen[2])
+            if t_node[2] or f_node[2]:
+                return (None, res_uns, True)
+            sel_val = t_node[0] if (t_node[0] is not None and t_node[0] == f_node[0]) else None
+            return (sel_val, res_uns, False)
         return cond
 
     def parse_lor() -> PPNode:
@@ -714,13 +717,19 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() == "||":
             consume_op("||")
             right = parse_land()
-            # Strict left-to-right C++ short-circuit: only LHS != 0 short-circuits an unknown/unevaluated RHS.
-            if left[0] is not None and left[0] != 0:
-                left = (1, False)
-            elif left[0] == 0 and right[0] is not None:
-                left = (int(right[0] != 0), False)
+            if not left[2] and left[0] is not None and left[0] != 0:
+                # Valid truthy LHS short-circuits RHS (clearing any unevaluated RHS div-by-zero).
+                left = (1, False, False)
+            elif left[2] or right[2]:
+                # Evaluated error on LHS (or non-short-circuited RHS), e.g. `(1 / 0) || 1`.
+                left = (None, False, True)
+            elif right[0] is not None and right[0] != 0:
+                # Unknown macro LHS (`err=False`) absorbed by truthy RHS, e.g. `defined(FEATURE) || 1` (D8-P1-01).
+                left = (1, False, False)
+            elif left[0] == 0 and right[0] == 0:
+                left = (0, False, False)
             else:
-                left = (None, False)
+                left = (None, False, False)
         return left
 
     def parse_land() -> PPNode:
@@ -728,13 +737,19 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() == "&&":
             consume_op("&&")
             right = parse_bor()
-            # Strict left-to-right C++ short-circuit: only LHS == 0 short-circuits an unknown/unevaluated RHS.
-            if left[0] is not None and left[0] == 0:
-                left = (0, False)
+            if not left[2] and left[0] is not None and left[0] == 0:
+                # Valid falsy LHS short-circuits RHS (clearing any unevaluated RHS div-by-zero).
+                left = (0, False, False)
+            elif left[2] or right[2]:
+                # Evaluated error on LHS (or non-short-circuited RHS), e.g. `(1 / 0) && 0`.
+                left = (None, False, True)
+            elif right[0] is not None and right[0] == 0:
+                # Unknown macro LHS (`err=False`) absorbed by falsy RHS, e.g. `defined(FEATURE) && 0` (D8-P1-01).
+                left = (0, False, False)
             elif left[0] is not None and right[0] is not None:
-                left = (int(right[0] != 0), False)
+                left = (int(right[0] != 0), False, False)
             else:
-                left = (None, False)
+                left = (None, False, False)
         return left
 
     def parse_bor() -> PPNode:
@@ -743,8 +758,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             consume_op("|")
             right = parse_bxor()
             c_uns = _pp_combine_uns(left[1], right[1])
-            val = None if (left[0] is None or right[0] is None) else ((left[0] | right[0]) & _PP_MASK64)
-            left = (val, c_uns)
+            err = left[2] or right[2]
+            val = None if (err or left[0] is None or right[0] is None) else ((left[0] | right[0]) & _PP_MASK64)
+            left = (val, c_uns, err)
         return left
 
     def parse_bxor() -> PPNode:
@@ -753,8 +769,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             consume_op("^")
             right = parse_band()
             c_uns = _pp_combine_uns(left[1], right[1])
-            val = None if (left[0] is None or right[0] is None) else ((left[0] ^ right[0]) & _PP_MASK64)
-            left = (val, c_uns)
+            err = left[2] or right[2]
+            val = None if (err or left[0] is None or right[0] is None) else ((left[0] ^ right[0]) & _PP_MASK64)
+            left = (val, c_uns, err)
         return left
 
     def parse_band() -> PPNode:
@@ -763,8 +780,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             consume_op("&")
             right = parse_eq()
             c_uns = _pp_combine_uns(left[1], right[1])
-            val = None if (left[0] is None or right[0] is None) else ((left[0] & right[0]) & _PP_MASK64)
-            left = (val, c_uns)
+            err = left[2] or right[2]
+            val = None if (err or left[0] is None or right[0] is None) else ((left[0] & right[0]) & _PP_MASK64)
+            left = (val, c_uns, err)
         return left
 
     def parse_eq() -> PPNode:
@@ -773,11 +791,12 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             op_s = consume_op()
             right = parse_rel()
             c_uns = _pp_combine_uns(left[1], right[1])
-            if left[0] is None or right[0] is None or c_uns is None:
-                left = (None, False)
+            err = left[2] or right[2]
+            if err or left[0] is None or right[0] is None or c_uns is None:
+                left = (None, False, err)
             else:
                 eq = (left[0] == right[0]) if c_uns else (_pp_s64(left[0]) == _pp_s64(right[0]))
-                left = (int(eq if op_s == "==" else (not eq)), False)
+                left = (int(eq if op_s == "==" else (not eq)), False, False)
         return left
 
     def parse_rel() -> PPNode:
@@ -786,8 +805,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             op_s = consume_op()
             right = parse_shift()
             c_uns = _pp_combine_uns(left[1], right[1])
-            if left[0] is None or right[0] is None or c_uns is None:
-                left = (None, False)
+            err = left[2] or right[2]
+            if err or left[0] is None or right[0] is None or c_uns is None:
+                left = (None, False, err)
             else:
                 a_c, b_c = (left[0], right[0]) if c_uns else (_pp_s64(left[0]), _pp_s64(right[0]))
                 if op_s == "<":
@@ -798,7 +818,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                     res_b = a_c > b_c
                 else:
                     res_b = a_c >= b_c
-                left = (int(res_b), False)
+                left = (int(res_b), False, False)
         return left
 
     def parse_shift() -> PPNode:
@@ -807,23 +827,27 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             op_s = consume_op()
             right = parse_add()
             l_uns = left[1]
-            if right[0] is None or right[1] is None:
-                left = (None, l_uns)
+            err = left[2] or right[2]
+            if err or right[0] is None or right[1] is None:
+                left = (None, l_uns, err)
                 continue
             cnt = right[0] if right[1] else _pp_s64(right[0])
-            if cnt < 0 or cnt >= 64 or left[0] is None:
-                left = (None, l_uns)
+            if cnt < 0 or cnt >= 64:
+                left = (None, l_uns, True)
+                continue
+            if left[0] is None:
+                left = (None, l_uns, False)
                 continue
             if op_s == "<<":
                 # C++20 [expr.shift]: two's-complement modulo-2^64 left shift preserving LHS signedness (D7-P1-01).
-                left = ((left[0] << cnt) & _PP_MASK64, l_uns)
+                left = ((left[0] << cnt) & _PP_MASK64, l_uns, False)
             else:
                 if l_uns is None:
-                    left = (None, None)
+                    left = (None, None, False)
                 elif l_uns:
-                    left = (left[0] >> cnt, True)
+                    left = (left[0] >> cnt, True, False)
                 else:
-                    left = ((_pp_s64(left[0]) >> cnt) & _PP_MASK64, False)
+                    left = ((_pp_s64(left[0]) >> cnt) & _PP_MASK64, False, False)
         return left
 
     def parse_add() -> PPNode:
@@ -832,11 +856,12 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             op_s = consume_op()
             right = parse_mul()
             c_uns = _pp_combine_uns(left[1], right[1])
-            if left[0] is None or right[0] is None:
-                left = (None, c_uns)
+            err = left[2] or right[2]
+            if err or left[0] is None or right[0] is None:
+                left = (None, c_uns, err)
             else:
                 val_u = ((left[0] + right[0]) if op_s == "+" else (left[0] - right[0])) & _PP_MASK64
-                left = (val_u, c_uns)
+                left = (val_u, c_uns, False)
         return left
 
     def parse_mul() -> PPNode:
@@ -845,23 +870,28 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             op_s = consume_op()
             right = parse_unary()
             c_uns = _pp_combine_uns(left[1], right[1])
+            err = left[2] or right[2]
             if op_s == "*":
-                val = None if (left[0] is None or right[0] is None) else ((left[0] * right[0]) & _PP_MASK64)
-                left = (val, c_uns)
+                val = None if (err or left[0] is None or right[0] is None) else ((left[0] * right[0]) & _PP_MASK64)
+                left = (val, c_uns, err)
             else:
-                if left[0] is None or right[0] is None or right[0] == 0 or c_uns is None:
-                    left = (None, c_uns)
+                if not right[2] and right[0] is not None and right[0] == 0:
+                    # Match GCC libcpp `num_div_op`: when divisor == 0 in an unevaluated arm, GCC returns
+                    # `lhs` before `lhs.unsignedp | rhs.unsignedp`, preserving `left[1]` signedness (D8-P1-02).
+                    left = (None, left[1], True)
+                elif err or left[0] is None or right[0] is None or c_uns is None:
+                    left = (None, c_uns, err)
                 elif c_uns:
                     val = (left[0] // right[0]) if op_s == "/" else (left[0] % right[0])
-                    left = (val & _PP_MASK64, True)
+                    left = (val & _PP_MASK64, True, False)
                 else:
                     sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
                     if sa == _PP_INT64_MIN and sb == -1:
-                        left = (None, False)
+                        left = (None, False, True)
                     else:
                         q = (abs(sa) // abs(sb)) * (-1 if ((sa < 0) ^ (sb < 0)) else 1)
                         res_s = q if op_s == "/" else (sa - q * sb)
-                        left = (res_s & _PP_MASK64, False)
+                        left = (res_s & _PP_MASK64, False, False)
         return left
 
     def parse_unary() -> PPNode:
@@ -873,10 +903,10 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             if op_s == "+":
                 return v
             if op_s == "-":
-                return (None if v[0] is None else ((-v[0]) & _PP_MASK64), v[1])
+                return (None if (v[2] or v[0] is None) else ((-v[0]) & _PP_MASK64), v[1], v[2])
             if op_s == "!":
-                return (None if v[0] is None else int(v[0] == 0), False)
-            return (None if v[0] is None else ((~v[0]) & _PP_MASK64), v[1])
+                return (None if (v[2] or v[0] is None) else int(v[0] == 0), False, v[2])
+            return (None if (v[2] or v[0] is None) else ((~v[0]) & _PP_MASK64), v[1], v[2])
         if op_s == "(":
             consume_op("(")
             v = parse_cond()
@@ -901,12 +931,12 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                     elif peek_op() == ")":
                         depth -= 1
                     idx += 1
-            return (None, None)
+            return (None, None, False)
         raise ValueError(f"unexpected token {kind}:{val}")
 
     try:
         res = parse_cond()
-        if idx != len(tokens) or res[0] is None:
+        if idx != len(tokens) or res[2] or res[0] is None:
             return None
         return bool(res[0] != 0)
     except ValueError:
@@ -2243,6 +2273,8 @@ def _build_synthetic_repo_vfs(
     if1_else_dead_caller: bool = False,
     custom_pp_dead_expr: Optional[str] = None,
     custom_pp_else_live_expr: Optional[str] = None,
+    custom_pp_true_if_live_expr: Optional[str] = None,
+    custom_pp_true_else_dead_expr: Optional[str] = None,
     decl_only_xor: bool = False,
     string_only_xor: bool = False,
     raw_prefix_only_xor: Optional[str] = None,
@@ -2295,6 +2327,8 @@ def _build_synthetic_repo_vfs(
         or if1_else_dead_caller
         or custom_pp_dead_expr is not None
         or custom_pp_else_live_expr is not None
+        or custom_pp_true_if_live_expr is not None
+        or custom_pp_true_else_dead_expr is not None
     )
     dead_line = "    xor_fn dead_unused_slot;\n" if need_slot else ""
     vfs[f"{root}/src/core/lynx_internal.hpp"] = (
@@ -2326,6 +2360,10 @@ def _build_synthetic_repo_vfs(
         dead_branch = f"\n#if {custom_pp_dead_expr}\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
     elif custom_pp_else_live_expr is not None:
         dead_branch = f"\n#if {custom_pp_else_live_expr}\n    int dead_u = 0;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+    elif custom_pp_true_if_live_expr is not None:
+        dead_branch = f"\n#if {custom_pp_true_if_live_expr}\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#else\n    int dead_e = 0;\n#endif\n"
+    elif custom_pp_true_else_dead_expr is not None:
+        dead_branch = f"\n#if {custom_pp_true_else_dead_expr}\n    int live_t = 1; (void)live_t;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
 
     all_refs = " + ".join(list(ACTIVE_13_PROFILES.values()) + list(ARENA_9_CHALLENGERS.values()))
     vfs[f"{root}/src/profiles/lrc/lrc_active.cpp"] = (
@@ -2666,9 +2704,11 @@ def run_self_test() -> int:
                 e_rxor,
             )
 
-        # Exercise C++20 preprocessor false expressions (inactive `#if` rejected, active `#else` accepted)
-        # covering D6-P1-02 (`-1 < 1U`), D7-P1-01 (`(-1LL << 1) > 0`, `(1LL << 63) > 0`), and
-        # D7-P1-02 (`0 ? (1 / 0) : 0`, `1 ? 0 : (1 / 0)`, `(0 ? (1U / 0U) : -1) < 0`)!
+        # Exercise C++20 / GCC-libcpp preprocessor false expressions (inactive `#if` rejected, active `#else` accepted)
+        # covering D6-P1-02 (`-1 < 1U`), D7-P1-01 (`(-1LL << 1) > 0`, `(1LL << 63) > 0`),
+        # D7-P1-02 (`0 ? (1 / 0) : 0`, `1 ? 0 : (1 / 0)`, `(0 ? (1U / 0U) : -1) < 0`),
+        # D8-P1-01 (`defined(FEATURE) && 0`, `0 && defined(FEATURE)`), and
+        # D8-P1-02 (`(0 ? (1 / 0U) : -1) > 0`, `(1 ? -1 : (1 % 0U)) > 0`)!
         for pp_tag, false_expr in (
             ("neg1_lt_1u", "-1 < 1U"),
             ("neg1_shl1", "(-1LL << 1) > 0"),
@@ -2676,6 +2716,10 @@ def run_self_test() -> int:
             ("tern_div0_f", "0 ? (1 / 0) : 0"),
             ("tern_div0_t", "1 ? 0 : (1 / 0)"),
             ("tern_utype_div0", "(0 ? (1U / 0U) : -1) < 0"),
+            ("def_and_0", "defined(FEATURE) && 0"),
+            ("zero_and_def", "0 && defined(FEATURE)"),
+            ("sdiv_u0_tern", "(0 ? (1 / 0U) : -1) > 0"),
+            ("smod_u0_tern", "(1 ? -1 : (1 % 0U)) > 0"),
         ):
             _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_dead_{pp_tag}", custom_pp_dead_expr=false_expr)
             e_dead = check_source_repo(f"/vfs/repo_pp_dead_{pp_tag}", vfs=vfs)
@@ -2688,6 +2732,31 @@ def run_self_test() -> int:
             _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_live_{pp_tag}", custom_pp_else_live_expr=false_expr)
             e_live = check_source_repo(f"/vfs/repo_pp_live_{pp_tag}", vfs=vfs)
             _expect(not e_live, f"10i #if {false_expr} #else live", e_live)
+
+        # Exercise C++20 / GCC-libcpp preprocessor true expressions (active `#if` accepted, inactive `#else` rejected)
+        # covering D8-P1-01 (`defined(FEATURE) || 1`, `1 || defined(FEATURE)`) and D8-P1-02 (`(0 ? (1U / 0) : -1) > 0`),
+        # plus evaluated-error distinction (`(1 / 0) && 0` and `(1 / 0) || 1` must evaluate to None)!
+        for pp_tag_t, true_expr in (
+            ("def_or_1", "defined(FEATURE) || 1"),
+            ("one_or_def", "1 || defined(FEATURE)"),
+            ("udiv_s0_tern", "(0 ? (1U / 0) : -1) > 0"),
+        ):
+            _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_tif_{pp_tag_t}", custom_pp_true_if_live_expr=true_expr)
+            e_tif = check_source_repo(f"/vfs/repo_pp_tif_{pp_tag_t}", vfs=vfs)
+            _expect(not e_tif, f"10h2 #if {true_expr} live", e_tif)
+
+            _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_telse_{pp_tag_t}", custom_pp_true_else_dead_expr=true_expr)
+            e_telse = check_source_repo(f"/vfs/repo_pp_telse_{pp_tag_t}", vfs=vfs)
+            _expect(
+                any("Dead KernelTable slot 'dead_unused_slot'" in e for e in e_telse),
+                f"10i2 #if {true_expr} #else dead",
+                e_telse,
+            )
+
+        _expect(
+            _eval_pp_const_expr("(1 / 0) && 0") is None and _eval_pp_const_expr("(1 / 0) || 1") is None,
+            "10i3 evaluated LHS div-by-zero returns None",
+        )
 
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_11bh", inject_0x11b_dot_h=True)
         errs_11b = check_source_repo("/vfs/repo_11bh", vfs=vfs)
@@ -2711,8 +2780,8 @@ def run_self_test() -> int:
 
     print(
         f"SELF-TEST PASS: all {checks_run} executed in-memory fail-closed checks verified "
-        "(D7-P1-01 modulo-64 signed<<, D7-P1-02 ternary type/short-circuit, "
-        "D7-P2-01 R/u8R/LR/uR/UR + SELF<->ALT + dup-tier + dynamic count, plus all D4/D5/D6 checks)."
+        "(D8-P1-01 Kleene RHS absorption + eval-err guard, D8-P1-02 GCC-libcpp zero-divisor ternary signedness, "
+        "plus all D4/D5/D6/D7 checks)."
     )
     return 0
 
