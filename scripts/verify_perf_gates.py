@@ -638,10 +638,13 @@ def _pp_s64(u64: int) -> int:
 
 
 def _pp_combine_uns(u1: Optional[bool], u2: Optional[bool]) -> Optional[bool]:
-    # Never guess common signedness if either operand has unresolved signedness (D10-P1-01).
-    if u1 is None or u2 is None:
-        return None
-    return bool(u1 or u2)
+    # Kleene monotone OR semilattice over sealed operands (`True` = uintmax_t is top — D11-P1-02):
+    # unsealed subexpressions already pass `safe = False` and force `uns = None` at the operator site.
+    if u1 is True or u2 is True:
+        return True
+    if u1 is False and u2 is False:
+        return False
+    return None
 
 
 def _eval_pp_const_expr(expr: str) -> Optional[bool]:
@@ -723,19 +726,20 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             consume_op("||")
             right = parse_land()
             safe = left[3] and right[3]
+            u_bool = False if safe else None
             if safe and not left[2] and left[0] is not None and left[0] != 0:
                 # Valid bounded truthy LHS short-circuits bounded RHS (clearing unevaluated RHS div-by-zero).
                 left = (1, False, False, True)
             elif left[2] or right[2]:
                 # Evaluated error (or unresolved potential `/0` / bad shift) on LHS or non-short-circuited RHS.
-                left = (None, False, True, safe)
+                left = (None, u_bool, True, safe)
             elif safe and right[0] is not None and right[0] != 0:
                 # Bounded unknown LHS (`defined(F)` or `(F)`) absorbed by truthy RHS (D8-P1-01 & D9-P1-01).
                 left = (1, False, False, True)
             elif safe and left[0] == 0 and right[0] == 0:
                 left = (0, False, False, True)
             else:
-                left = (None, False, False, safe)
+                left = (None, u_bool, False, safe)
         return left
 
     def parse_land() -> PPNode:
@@ -744,19 +748,20 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             consume_op("&&")
             right = parse_bor()
             safe = left[3] and right[3]
+            u_bool = False if safe else None
             if safe and not left[2] and left[0] is not None and left[0] == 0:
                 # Valid bounded falsy LHS short-circuits bounded RHS (clearing unevaluated RHS div-by-zero).
                 left = (0, False, False, True)
             elif left[2] or right[2]:
                 # Evaluated error (or unresolved potential `/0` / bad shift) on LHS or non-short-circuited RHS.
-                left = (None, False, True, safe)
+                left = (None, u_bool, True, safe)
             elif safe and right[0] is not None and right[0] == 0:
                 # Bounded unknown LHS (`defined(F)` or `(F)`) absorbed by falsy RHS (D8-P1-01 & D9-P1-01).
                 left = (0, False, False, True)
             elif safe and left[0] is not None and right[0] is not None:
                 left = (int(right[0] != 0), False, False, True)
             else:
-                left = (None, False, False, safe)
+                left = (None, u_bool, False, safe)
         return left
 
     def parse_bor() -> PPNode:
@@ -896,10 +901,20 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                     # GCC returns `lhs` before `lhs.unsignedp | rhs.unsignedp`, preserving `left[1]` (D8-P1-02).
                     left = (None, left[1], True, True)
                 elif err or not safe or right[0] is None:
-                    # Unresolved divisor (e.g. `1 / (FEATURE ? 0U : 0U)` or `1 / (0U * defined(F))`) could
-                    # evaluate to 0 (`left[1]`) or non-zero (`left[1] | right[1]`) under GCC libcpp ->
-                    # signedness is uncertain (`uns = None`) and `has_eval_err = True` (D9-P1-02 & D10-P1-01)!
-                    left = (None, None, True, safe)
+                    # GCC libcpp `num_div_op` yields `left[1]` when `right == 0` and `_pp_combine_uns(left[1], right[1])`
+                    # when `right != 0`. Taking the exact semilattice meet across `{right == 0, right != 0}` when `safe`:
+                    #   - `True` if `left[1] is True` (`True` under both outcomes — D11-P1-01),
+                    #   - `False` if `left[1] is False and right[1] is False` (`False` under both outcomes),
+                    #   - `None` otherwise (e.g. `1 / (FEATURE ? 0U : 0U)` or `1 / (0U * defined(F))` — D10-P1-01)!
+                    if not safe:
+                        div_uns: Optional[bool] = None
+                    elif left[1] is True:
+                        div_uns = True
+                    elif left[1] is False and right[1] is False:
+                        div_uns = False
+                    else:
+                        div_uns = None
+                    left = (None, div_uns, True, safe)
                 elif left[0] is None or c_uns is None:
                     may_ovf = (c_uns is not True) and (_pp_s64(right[0]) == -1)
                     left = (None, c_uns, may_ovf, safe)
@@ -2760,6 +2775,15 @@ def run_self_test() -> int:
             ("zero_and_def_div0", "0 && (1 / (defined(FEATURE) - defined(FEATURE)))"),
             ("sdiv_u0_tern", "(0 ? (1 / 0U) : -1) > 0"),
             ("smod_u0_tern", "(1 ? -1 : (1 % 0U)) > 0"),
+            ("d11_udiv_def", "(0 ? (1U / (1 + defined(FEATURE))) : -1) < 0"),
+            ("d11_umod_def", "(0 ? (1U % (1 + defined(FEATURE))) : -1) < 0"),
+            ("d11_sdiv_def", "(0 ? (1 / (1 + defined(FEATURE))) : -1) > 0"),
+            ("d11_uadd_pf", "(0 ? (1U + (FEATURE)) : -1) < 0"),
+            ("d11_usub_pf", "(0 ? (1U - (FEATURE)) : -1) < 0"),
+            ("d11_umul_pf", "(0 ? (1U * (FEATURE)) : -1) < 0"),
+            ("d11_uand_pf", "(0 ? (1U & (FEATURE)) : -1) < 0"),
+            ("d11_uor_pf", "(0 ? (1U | (FEATURE)) : -1) < 0"),
+            ("d11_uxor_pf", "(0 ? (1U ^ (FEATURE)) : -1) < 0"),
         ):
             _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_dead_{pp_tag}", custom_pp_dead_expr=false_expr)
             e_dead = check_source_repo(f"/vfs/repo_pp_dead_{pp_tag}", vfs=vfs)
@@ -2869,6 +2893,18 @@ def run_self_test() -> int:
                 f"10i5 {unk_expr} returns None",
             )
 
+        # D11 exhaustive `{True, False, None} x {True, False, None} x {sealed, unsealed}` semilattice invariant check.
+        for op in ("+", "-", "*", "&", "|", "^"):
+            _expect(_eval_pp_const_expr(f"(0 ? (1U {op} (FEATURE)) : -1) < 0") is False, f"10i6a 1U {op} (F)")
+            _expect(_eval_pp_const_expr(f"(0 ? ((FEATURE) {op} 1U) : -1) < 0") is False, f"10i6b (F) {op} 1U")
+            _expect(_eval_pp_const_expr(f"(0 ? (FEATURE {op} 1U) : -1) < 0") is None, f"10i6c unsealed F {op} 1U")
+            _expect(_eval_pp_const_expr(f"(0 ? (1 {op} (1 + defined(FEATURE))) : -1) < 0") is True, f"10i6d signed {op}")
+        for op in ("/", "%"):
+            _expect(_eval_pp_const_expr(f"(0 ? (1U {op} (FEATURE)) : -1) < 0") is False, f"10i6e 1U {op} (F)")
+            _expect(_eval_pp_const_expr(f"(0 ? ((FEATURE) {op} 1U) : -1) < 0") is False, f"10i6f (F) {op} 1U nonzero-u")
+            _expect(_eval_pp_const_expr(f"(0 ? (1 {op} (0U + (FEATURE))) : -1) < 0") is None, f"10i6g 1 {op} ambig-u-div")
+            _expect(_eval_pp_const_expr(f"(0 ? (1 {op} (1 + defined(FEATURE))) : -1) < 0") is True, f"10i6h 1 {op} s_unk")
+
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_11bh", inject_0x11b_dot_h=True)
         errs_11b = check_source_repo("/vfs/repo_11bh", vfs=vfs)
         _expect(any("legacy_poly.h: banned legacy GF(2^8) polynomial literal '0X11BU'" in e for e in errs_11b), "10j 0X11BU in .h", errs_11b)
@@ -2891,7 +2927,7 @@ def run_self_test() -> int:
 
     print(
         f"SELF-TEST PASS: all {checks_run} executed in-memory fail-closed checks verified "
-        "(D10-P1-01 unresolved-divisor/unsealed-macro signedness uncertainty, plus all D4..D9 checks)."
+        "(D11-P1-01/02 Kleene monotone signedness semilattice, D10-P1-01 unsealed/ambiguous-divisor guard, plus all D4..D9 checks)."
     )
     return 0
 
