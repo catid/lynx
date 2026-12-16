@@ -35,11 +35,6 @@ namespace cyclic {
 static constexpr uint16_t kGf8Poly    = 0x011Du;
 static constexpr uint8_t  kGf8Gamma   = 0x02u; // primitive root in GF(2^8)
 static constexpr uint8_t  kGf8Omega15 = 0x98u; // kGf8Gamma^17, exact order 15
-static constexpr uint8_t  kGf16Beta   = 0x20u; // u^2 + u + 0x20 over GF(2^8)
-static constexpr uint16_t kGf16Gamma  = 0x0104u;
-static constexpr uint16_t kGf16Eta15  = 0x0098u;
-static constexpr uint16_t kGf16W257   = 0xA40Fu; // exact order 257 in GF(2^16)
-static constexpr uint16_t kGf16W4369  = 0x63F3u; // exact order 4369 in GF(2^16)
 
 static constexpr uint8_t  kE16Const   = 0x06u; // z^16 + z^3 + z + 0x06
 
@@ -146,51 +141,11 @@ static inline uint8_t gf8_div(uint8_t a, uint8_t b) noexcept {
 uint8_t gf8_pow(uint8_t a, uint32_t e) noexcept;
 
 // GF(2^16) quadratic tower arithmetic: lo + hi*u, u^2 + u + 0x20 = 0.
-static inline uint16_t gf16_mul(uint16_t a, uint16_t b) noexcept {
-    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
-    const uint8_t a1 = static_cast<uint8_t>(a >> 8u);
-    const uint8_t b0 = static_cast<uint8_t>(b & 0xFFu);
-    const uint8_t b1 = static_cast<uint8_t>(b >> 8u);
-    const uint8_t p0 = gf8_mul(a0, b0);
-    const uint8_t p1 = gf8_mul(a1, b1);
-    const uint8_t p2 = gf8_mul(static_cast<uint8_t>(a0 ^ a1),
-                               static_cast<uint8_t>(b0 ^ b1));
-    const uint8_t c0 = static_cast<uint8_t>(p0 ^ gf8_mul(kGf16Beta, p1));
-    const uint8_t c1 = static_cast<uint8_t>(p2 ^ p0);
-    return static_cast<uint16_t>(static_cast<uint16_t>(c0) |
-                                 (static_cast<uint16_t>(c1) << 8u));
-}
-
-static inline uint16_t gf16_inv(uint16_t a) noexcept {
-    if (a == 0u) {
-        return 0u;
-    }
-    const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
-    const uint8_t a1 = static_cast<uint8_t>(a >> 8u);
-    const uint8_t a01 = static_cast<uint8_t>(a0 ^ a1);
-    const uint8_t norm = static_cast<uint8_t>(
-        gf8_mul(a0, a01) ^ gf8_mul(kGf16Beta, gf8_mul(a1, a1)));
-    const uint8_t inv_norm = gf8_inv(norm);
-    const uint8_t r0 = gf8_mul(a01, inv_norm);
-    const uint8_t r1 = gf8_mul(a1, inv_norm);
-    return static_cast<uint16_t>(static_cast<uint16_t>(r0) |
-                                 (static_cast<uint16_t>(r1) << 8u));
-}
-
-static inline uint16_t gf16_div(uint16_t a, uint16_t b) noexcept {
-    if (a == 0u || b == 0u) {
-        return 0u;
-    }
-    return gf16_mul(a, gf16_inv(b));
-}
-
-uint16_t gf16_pow(uint16_t a, uint32_t e) noexcept;
 
 // Dense square matrix inversion over GF(2^8) and GF(2^16) (row-major n x n, n <= 256).
 // `mat`, `inv`, and `work` MUST be pairwise non-overlapping buffers of at least
 // `n * n` elements each. Returns false if singular, overlapping, or n > 256.
 bool gf8_mat_inv(const uint8_t* mat, uint8_t* inv, uint32_t n, uint8_t* work) noexcept;
-bool gf16_mat_inv(const uint16_t* mat, uint16_t* inv, uint32_t n, uint16_t* work) noexcept;
 
 // E_16 = GF(2^8)[z] / (z^16 + z^3 + z + 0x06) element (16 bytes LE).
 struct E16 {
@@ -231,16 +186,7 @@ bool e16_inv(const E16& a, E16* out) noexcept;
 //   - Without outer cryptographic authentication, beyond-radius corruptions
 //     (2*e + s > r) or s == r with corrupted survivors can land within radius
 //     of another valid codeword.
-bool grs_bdd_gf8(uint32_t n,
-                 uint32_t r,
-                 const uint8_t* x,
-                 const uint8_t* synd,
-                 const uint32_t* erasure_pos,
-                 uint32_t erasure_count,
-                 uint32_t* out_err_pos,
-                 uint8_t* out_err_val,
-                 uint32_t* out_err_count,
-                 uint8_t* out_erasure_val) noexcept;
+
 
 bool grs_bdd_gf16(uint32_t n,
                   uint32_t r,

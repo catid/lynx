@@ -121,8 +121,8 @@ AllocAuditResult run_positive_control_zero_malloc_audit(
     lynx_config_t cfg{};
     cfg.struct_size = sizeof(cfg);
     cfg.family = LYNX_CODE_CLAY;
-    cfg.profile = LYNX_PROFILE_CLAY_STANDARD;
-    cfg.layout = LYNX_LAYOUT_LINEAR;
+    cfg.profile = LYNX_CLAY_SHARED16;
+    cfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
     cfg.k = 10U;
     cfg.r = 4U;
     cfg.shard_bytes = 262144ULL;

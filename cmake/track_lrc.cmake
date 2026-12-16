@@ -14,7 +14,6 @@
 lynx_add_sources(ISA BASELINE
     src/profiles/lrc/lrc_gf.cpp
     src/profiles/lrc/lrc_active.cpp
-    src/profiles/lrc/lrc_challengers.cpp
     src/profiles/lrc/lrc_ec.cpp
     src/profiles/lrc/lrc_arena.cpp
 )

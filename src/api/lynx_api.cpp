@@ -435,11 +435,8 @@ bool plan_supports_witness(const LynxPlan* plan) noexcept {
     if (plan == nullptr || plan->family != LYNX_CODE_WIDE) {
         return false;
     }
-    if (plan->profile != LYNX_PROFILE_CYCLIC_DFT_G3 &&
-        plan->profile != LYNX_PROFILE_CYCLIC_DFT_G4) {
-        return false;
-    }
-    return as_cyclic_plan(plan)->engine.impl.dft.has_witness;
+    (void)plan;
+    return false;
 }
 
 LynxResult record_repair_diag(
@@ -2504,9 +2501,7 @@ LynxResult execute_ec_core(
             return LYNX_WORKSPACE_TOO_SMALL;
         }
 
-        const bool is_p309_bdd =
-            (lrc_plan->variant == lynx_internal::lrc::LRC_VAR_P309_H4_SHIFT4 &&
-             ec->mode == LYNX_EC_BOUNDED_DISTANCE);
+        const bool is_p309_bdd = false;
         const bool is_scalar_ec =
             (lrc_plan->alpha == 1u &&
              (lrc_plan->base_field_bits == 8u || lrc_plan->base_field_bits == 16u));
@@ -3207,11 +3202,8 @@ LYNX_API LynxResult LYNX_CALL lynx_node_info(
     } else if (plan->family == LYNX_CODE_WIDE) {
         const lynx::cyclic::CyclicEnginePlan& cyc = as_cyclic_plan(plan)->engine;
         tmp.kind = (node_index < plan->k) ? LYNX_DATA : LYNX_GLOBAL;
-        if (plan->profile == LYNX_PROFILE_CYCLIC_DFT_G3 ||
-            plan->profile == LYNX_PROFILE_CYCLIC_DFT_G4) {
-            tmp.repair_group = cyc.impl.dft.node_group[node_index];
-            tmp.position     = cyc.impl.dft.node_local[node_index];
-        } else if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16) {
+        (void)cyc;
+        if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16) {
             const uint32_t alg = lynx::cyclic::t16_ext_to_alg(node_index);
             tmp.repair_group = alg % lynx::cyclic::kT16Alpha;
             tmp.position     = alg / lynx::cyclic::kT16Alpha;
@@ -3277,14 +3269,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plane_slot(
             as_clay_plan(plan)->engine.base.geom, node_index, logical_plane, out_physical_slot);
     }
     if (plan->family == LYNX_CODE_WIDE) {
-        const lynx::cyclic::CyclicEnginePlan& cyc = as_cyclic_plan(plan)->engine;
-        if (plan->profile == LYNX_PROFILE_CYCLIC_DFT_G3 ||
-            plan->profile == LYNX_PROFILE_CYCLIC_DFT_G4) {
-            const uint32_t grp = cyc.impl.dft.node_group[node_index];
-            *out_physical_slot = static_cast<uint32_t>(
-                lynx::cyclic::dft_phys_of_logical(cyc.impl.dft, grp, logical_plane));
-            return LYNX_SUCCESS;
-        }
+
         *out_physical_slot = logical_plane;
         return LYNX_SUCCESS;
     }

@@ -19,8 +19,6 @@
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
 #include "io/lynx_io_coalescer.hpp"
-#include "cyclic_dft.hpp"
-#include "cyclic_f2.hpp"
 #include "transpose_flat_t16.hpp"
 
 namespace lynx {
@@ -28,7 +26,6 @@ namespace cyclic {
 
 static constexpr uint32_t kCyclicEngineMagic     = 0x43594331u; // "CYC1"
 static constexpr size_t   kCyclicEngineAlignment = 64u;         // LYNX_ALIGNMENT
-static constexpr uint32_t kDft257ExactMulCount   = 5695u;
 
 enum CyclicEngineOp : uint32_t {
     CYCLIC_OP_ENCODE          = 1u,
@@ -57,8 +54,6 @@ struct CyclicEnginePlan {
     lynx_hash_t                       wire_hash;
     const lynx_internal::KernelTable* kt;
     union {
-        DftPlan     dft;
-        F2Plan      f2;
         FlatT16Plan t16;
     } impl;
 };
@@ -204,20 +199,6 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
                                 size_t                  workspace_bytes,
                                 uint32_t*               out_err_pos,
                                 uint32_t*               out_err_count) noexcept;
-
-// Direct 5,683-mul Rader-Zeta Short-Karatsuba 257-point DFT over Artin-Schreier
-// GF(2^16) (packed little-endian 2-byte [lo, hi] strips) via A1 KernelTable.
-// `strip_bytes` must be even and > 0. Writes exact GF(2^16) mul count (= 5695)
-// into `*out_mul_count` when non-null.
-size_t dft257_gf16_strip_workspace_bytes(size_t strip_bytes) noexcept;
-
-LynxResult dft257_gf16_strip_simd(const lynx_internal::KernelTable& kt,
-                                  const uint8_t* const*             in_rows,
-                                  uint8_t* const*                   out_rows,
-                                  size_t                            strip_bytes,
-                                  void*                             workspace,
-                                  size_t                            workspace_bytes,
-                                  uint32_t*                         out_mul_count) noexcept;
 
 // ============================================================================
 // Caller-Scheduled Strip-Parallel Execution (lynx_exec_t::parallel_for)

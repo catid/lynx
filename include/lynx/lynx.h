@@ -218,20 +218,17 @@ enum {
  *   200 = LYNX_CYCLIC_GROUPED_DFT (alias LYNX_GROUPED_DFT)
  *   210 = LYNX_CYCLIC_F2_EXP5     (alias LYNX_F2_EXP5)
  *
- * 13 Active TIER-A v1.0 Persistent Profiles:
- *   100 = LYNX_PROFILE_CLAY_STANDARD          (alias LYNX_CLAY_MSR)
- *   101 = LYNX_CLAY_SHARED16                  (Vandermonde i^r, c=0x07, d=g%2)
- *   201 = LYNX_PROFILE_CYCLIC_DFT_G3          (alias LYNX_DFT_G3, alpha=225)
- *   202 = LYNX_PROFILE_CYCLIC_DFT_G4          (alias LYNX_DFT_G4, alpha=3375)
- *   211 = LYNX_PROFILE_CYCLIC_F2_255          (alias LYNX_F2_255, alpha=128)
- *   212 = LYNX_PROFILE_CYCLIC_F2_257          (alias LYNX_F2_257, alpha=256)
- *   213 = LYNX_PROFILE_CYCLIC_F2_4369         (alias LYNX_F2_4369, alpha=4096)
- *   230 = LYNX_PROFILE_TRANSPOSE_FLAT_T16     (64+16, a=16, E_16=GF(256^16))
- *   300 = LYNX_LRC_MR_SUMRANK                 (alias LYNX_MR_LRC, physical check)
- *   301 = LYNX_LRC_CAUCHY_OPT_DIST            (alias LYNX_CAUCHY_LRC, d=h+2)
- *   305 = LYNX_PROFILE_LRC_1BYTE_H3_CERTIFIED (1-byte GF(2^8) exact PMDS h=3)
- *   308 = LYNX_PROFILE_LRC_1BYTE_H4_ORBIT     (1-byte GF(2^8) 16+2+4 exact MR, alpha=1)
- *   309 = LYNX_PROFILE_LRC_1BYTE_H4_SHIFT4    (1-byte GF(2^8) 16+2+4 exact MR, alpha=4)
+ * 4 Active Orthogonal Production Profiles on main:
+ *   101 = LYNX_PROFILE_CLAY_SHARED16          (alias LYNX_CLAY_SHARED16; alpha=16 MSR)
+ *   230 = LYNX_PROFILE_TRANSPOSE_FLAT_T16     (64+16, alpha=16, E_16=GF(256^16))
+ *   300 = LYNX_PROFILE_LRC_MR_SUMRANK         (aliases LYNX_LRC_MR_SUMRANK, LYNX_MR_LRC)
+ *   301 = LYNX_PROFILE_LRC_CAUCHY_OPT         (aliases LYNX_LRC_CAUCHY_OPT_DIST, LYNX_CAUCHY_LRC)
+ *
+ * Archived Arena / Research Profile IDs (preserved on archive/lynx-29-arena;
+ * reserved in enum and return LYNX_UNSUPPORTED on main):
+ *   100 = LYNX_PROFILE_CLAY_STANDARD, 200..202 = GROUPED_DFT / DFT_G3 / DFT_G4,
+ *   210..213 = F2_EXP5 / F2_255 / F2_257 / F2_4369,
+ *   305 = LRC_1BYTE_H3_CERTIFIED, 308 = LRC_1BYTE_H4_ORBIT, 309 = LRC_1BYTE_H4_SHIFT4
  *
  * Reserved TIER-B / Future Persistent Profile IDs (return LYNX_UNSUPPORTED in
  * v1.0; kept collision-free so LRC Frontier and v1.1+ profiles append cleanly):
@@ -274,9 +271,12 @@ enum {
     LYNX_PROFILE_TRANSPOSE_FLAT_T16    = 230, /* Family 2 wide transposed array (ratified A0) */
     LYNX_TRANSPOSE_FLAT_T16            = 230,
 
-    /* TIER-A Family 3: Locally Repairable Codes (5 active persistent IDs). */
+    /* Family 3: Locally Repairable Codes (300 & 301 active; 305/308/309 archived). */
+    LYNX_PROFILE_LRC_MR_SUMRANK        = 300,
     LYNX_LRC_MR_SUMRANK                = 300,
     LYNX_MR_LRC                        = 300,
+    LYNX_PROFILE_LRC_CAUCHY_OPT        = 301,
+    LYNX_PROFILE_LRC_CAUCHY_OPT_DIST   = 301,
     LYNX_LRC_CAUCHY_OPT_DIST           = 301,
     LYNX_CAUCHY_LRC                    = 301,
     LYNX_PROFILE_LRC_1BYTE_H3_CERTIFIED = 305,

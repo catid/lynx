@@ -326,7 +326,7 @@ void arena_remaining(WorkspaceArena& a, void** out_ptr, std::size_t* out_bytes) 
 /* ========================================================================== */
 
 bool layout_is_node_dependent(LynxLayout lay) noexcept {
-    return (lay == LYNX_HELPER_MINIMAX) || (lay == LYNX_SHARED_ROTATE);
+    return (lay == LYNX_SHARED_ROTATE);
 }
 
 uint32_t choose_strip_bytes(uint32_t alpha) noexcept {
@@ -347,10 +347,12 @@ bool engine_plan_is_valid(const ClayEnginePlan* plan) noexcept {
         return false;
     }
     const ClayGeometry& g = plan->base.geom;
-    if (g.profile != LYNX_PROFILE_CLAY_STANDARD && g.profile != LYNX_CLAY_SHARED16) {
+    if (g.profile != LYNX_CLAY_SHARED16 ||
+        (g.layout != LYNX_LAYOUT_LINEAR && g.layout != LYNX_SHARED_ROTATE) ||
+        g.layout_parameter != 0u) {
         return false;
     }
-    if (g.r < 2u || g.r > kClayMaxR ||
+    if (g.r != 4u || g.alpha != kShared16Alpha || g.coupling_c != kClayShared16C ||
         g.t < 2u || g.t > kClayMaxT ||
         g.k == 0u || g.k > g.k0 ||
         g.k0 != g.r * (g.t - 1u) ||
@@ -363,32 +365,10 @@ bool engine_plan_is_valid(const ClayEnginePlan* plan) noexcept {
         g.l != 0u) {
         return false;
     }
-    if (g.profile == LYNX_PROFILE_CLAY_STANDARD) {
-        if (g.coupling_c != kClayStandardC) {
+    for (uint32_t grp = 0u; grp < g.t; ++grp) {
+        const uint32_t expected_stride = ((grp & 1u) == 0u) ? 1u : 4u;
+        if (plan->base.dim_stride[grp] != expected_stride) {
             return false;
-        }
-        uint32_t stride = 1u;
-        for (uint32_t grp = 0u; grp < g.t; ++grp) {
-            if (plan->base.dim_stride[grp] != stride) {
-                return false;
-            }
-            if (stride > kClayMaxAlpha / g.r) {
-                return false;
-            }
-            stride *= g.r;
-        }
-        if (g.alpha != stride || g.alpha > kClayMaxAlpha) {
-            return false;
-        }
-    } else {
-        if (g.r != 4u || g.alpha != kShared16Alpha || g.coupling_c != kClayShared16C) {
-            return false;
-        }
-        for (uint32_t grp = 0u; grp < g.t; ++grp) {
-            const uint32_t expected_stride = ((grp & 1u) == 0u) ? 1u : 4u;
-            if (plan->base.dim_stride[grp] != expected_stride) {
-                return false;
-            }
         }
     }
     if (g.shard_bytes != 0u) {
@@ -2559,37 +2539,6 @@ void simd_accum_up_to_4(
  * repair_single_core validates ALL requested helpers BEFORE writing a single
  * byte of caller workspace (0 workspace corruption on LYNX_OVERLAP / NEED_MORE_DATA).
  */
-inline uint32_t clay_hot_group_l2p_one(const ClayGeometry& g, uint32_t z) noexcept {
-    const uint32_t q     = g.r;
-    const uint32_t hot_g = g.layout_parameter;
-    const uint32_t msb_g = g.t - 1u;
-    if (hot_g >= msb_g) {
-        return z;
-    }
-    if (q == 4u) {
-        const uint32_t sh_hot    = 2u * hot_g;
-        const uint32_t sh_msb    = 2u * msb_g;
-        const uint32_t keep_mask = ~((3u << sh_hot) | (3u << sh_msb));
-        const uint32_t d_hot     = (z >> sh_hot) & 3u;
-        const uint32_t d_msb     = (z >> sh_msb) & 3u;
-        return (z & keep_mask) | (d_msb << sh_hot) | (d_hot << sh_msb);
-    }
-    if (q == 2u) {
-        const uint32_t keep_mask = ~((1u << hot_g) | (1u << msb_g));
-        const uint32_t d_hot     = (z >> hot_g) & 1u;
-        const uint32_t d_msb     = (z >> msb_g) & 1u;
-        return (z & keep_mask) | (d_msb << hot_g) | (d_hot << msb_g);
-    }
-    uint32_t w_hot = 1u;
-    for (uint32_t i = 0u; i < hot_g; ++i) {
-        w_hot *= q;
-    }
-    const uint32_t w_msb = g.alpha / q;
-    const uint32_t d_hot = (z / w_hot) % q;
-    const uint32_t d_msb = z / w_msb;
-    return z - d_hot * w_hot - d_msb * w_msb + d_msb * w_hot + d_hot * w_msb;
-}
-
 inline LynxResult clay_prepare_node_l2p_1024(
     const ClayGeometry& g,
     uint32_t            ext_node,
@@ -2598,13 +2547,6 @@ inline LynxResult clay_prepare_node_l2p_1024(
     const uint16_t* st = clay_layout_static_l2p(g, ext_node);
     if (st != nullptr) {
         *out_tbl = st;
-        return LYNX_SUCCESS;
-    }
-    if (g.layout == LYNX_LAYOUT_HOT_GROUP) {
-        if (g.profile != LYNX_PROFILE_CLAY_STANDARD || g.layout_parameter >= g.t) {
-            return LYNX_INVALID_GEOMETRY;
-        }
-        *out_tbl = nullptr;
         return LYNX_SUCCESS;
     }
     if (g.alpha > 1024u) {
@@ -2622,7 +2564,8 @@ inline uint32_t clay_eval_l2p_1024(
     const ClayGeometry& g,
     const uint16_t*     tbl,
     uint32_t            z) noexcept {
-    return (tbl != nullptr) ? static_cast<uint32_t>(tbl[z]) : clay_hot_group_l2p_one(g, z);
+    (void)g;
+    return (tbl != nullptr) ? static_cast<uint32_t>(tbl[z]) : z;
 }
 
 inline bool is_single_repair_plane_q(

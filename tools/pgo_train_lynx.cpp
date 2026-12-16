@@ -386,9 +386,6 @@ void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
     };
     /* Sizes strictly disjoint from all Microscope requested & effective tiers! */
     const ClaySpec specs[] = {
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u,  49152ull}, /* 3*16384 */
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 131072ull}, /* 2*65536 */
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u, 131072ull}, /* 2*65536 */
         {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,  24576ull}, /* 6*4096  */
         {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  24576ull}  /* 6*4096  */
     };
@@ -397,8 +394,8 @@ void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
     {
         lynx_config_t rcfg = lynx::zero_init<lynx_config_t>();
         rcfg.family      = LYNX_CODE_CLAY;
-        rcfg.profile     = LYNX_PROFILE_CLAY_STANDARD;
-        rcfg.layout      = LYNX_LAYOUT_HELPER_MINIMAX;
+        rcfg.profile     = LYNX_CLAY_SHARED16;
+        rcfg.layout      = LYNX_LAYOUT_SHARED_ROTATE;
         rcfg.k           = 10u;
         rcfg.r           = 4u;
         rcfg.shard_bytes = 32768ull; /* 2*16384, holdout-disjoint */
@@ -489,11 +486,7 @@ void train_cyclic(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
     };
     /* Sizes strictly disjoint from all Microscope requested & effective tiers! */
     const CyclicSpec specs[] = {
-        {LYNX_PROFILE_CYCLIC_DFT_G3,      LYNX_LAYOUT_GRAY_BUCKET, 64u, 16u,  43200ull}, /* 3*14400  */
-        {LYNX_PROFILE_CYCLIC_DFT_G4,      LYNX_LAYOUT_GRAY_BUCKET, 64u, 16u, 648000ull}, /* 3*216000 */
-        {LYNX_PROFILE_CYCLIC_F2_255,      LYNX_LAYOUT_LINEAR,      64u, 16u,  24576ull}, /* 3*8192   */
-        {LYNX_PROFILE_CYCLIC_F2_257,      LYNX_LAYOUT_LINEAR,      64u, 16u,  32768ull}, /* 2*16384  */
-        {LYNX_PROFILE_CYCLIC_F2_4369,     LYNX_LAYOUT_LINEAR,      64u, 16u, 524288ull}, /* 2*262144 */
+
         {LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR,      64u, 16u,  24576ull}  /* 24*1024  */
     };
 
@@ -564,10 +557,7 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
         {LYNX_LRC_MR_SUMRANK,                16u, 2u, 4u, true},
         {LYNX_LRC_MR_SUMRANK,                32u, 4u, 4u, true},
         {LYNX_LRC_CAUCHY_OPT_DIST,           12u, 2u, 2u, false},
-        {LYNX_LRC_CAUCHY_OPT_DIST,           16u, 2u, 4u, false},
-        {LYNX_PROFILE_LRC_1BYTE_H3_CERTIFIED,16u, 2u, 3u, true},
-        {LYNX_PROFILE_LRC_1BYTE_H4_ORBIT,    16u, 2u, 4u, false},
-        {LYNX_PROFILE_LRC_1BYTE_H4_SHIFT4,   16u, 2u, 4u, false}
+        {LYNX_LRC_CAUCHY_OPT_DIST,           16u, 2u, 4u, false}
     };
     /* Strictly holdout-disjoint sizes (never matching Microscope {4K,16K,64K,256K,1M,4M}). */
     const uint64_t sizes[] = {12288ull, 24576ull};
@@ -704,157 +694,6 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
 /* ========================================================================== */
 /* Family 3B: ALL 10 ARENA-PROMOTE LRC Contenders (1001..1009, 5B & 8B 1004)  */
 /* ========================================================================== */
-void train_lrc_arena_promote(const std::vector<LynxCpuIsa>& isas, uint32_t iters, bool smoke) {
-    using namespace lynx_internal::lrc;
-    struct ArenaSpec {
-        LrcArenaVariant variant;
-        uint32_t        k;
-        uint32_t        l;
-        uint32_t        r;
-        Frob16KeyMode   key_mode;
-    };
-    const ArenaSpec specs[] = {
-        {LRC_VAR_ARENA_AS_PACK4_LW,         16u, 2u, 4u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_AS_PACK4_RF,         16u, 2u, 4u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_FROB16_ONDEMAND,     32u, 4u, 4u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_FROB16_ORBIT_SORTED, 32u, 4u, 4u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_FROB16_ORBIT_SORTED, 32u, 4u, 4u, FROB16_KEY_8B_U64},
-        {LRC_VAR_ARENA_D32_TRANSPOSE,       32u, 4u, 4u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_A32_TRANSPOSE,       32u, 4u, 4u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_D64_TRANSPOSE,       64u, 8u, 8u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_A64_TRANSPOSE,       64u, 8u, 8u, FROB16_KEY_5B_PACKED},
-        {LRC_VAR_ARENA_SCALAR_64_8_8,       64u, 8u, 8u, FROB16_KEY_5B_PACKED}
-    };
-
-    /* Build 5B (8.89 MiB) and 8B (9.61 MiB) FROB16 orbit tables once; free scratch immediately. */
-    lynx::Workspace frob5_ws, frob8_ws;
-    Frob16OrbitTable frob5_tbl{}, frob8_tbl{};
-    {
-        const std::size_t sc_b = frob16_orbit_build_scratch_bytes();
-        lynx::Workspace sc_ws;
-        PGO_CHECK_OK(sc_ws.allocate(sc_b));
-
-        const std::size_t s5 = frob16_orbit_storage_bytes(FROB16_KEY_5B_PACKED);
-        PGO_CHECK_OK(frob5_ws.allocate(s5));
-        PGO_CHECK_OK(frob16_orbit_table_build(
-            FROB16_SEED_KUMMER_VK, FROB16_KEY_5B_PACKED,
-            frob5_ws.data(), frob5_ws.size(), sc_ws.data(), sc_ws.size(), &frob5_tbl, nullptr));
-
-        const std::size_t s8 = frob16_orbit_storage_bytes(FROB16_KEY_8B_U64);
-        PGO_CHECK_OK(frob8_ws.allocate(s8));
-        PGO_CHECK_OK(frob16_orbit_table_build(
-            FROB16_SEED_KUMMER_VK, FROB16_KEY_8B_U64,
-            frob8_ws.data(), frob8_ws.size(), sc_ws.data(), sc_ws.size(), &frob8_tbl, nullptr));
-    }
-
-    /* Strictly holdout-disjoint sizes (6144 hits 24B/48B small-plane coalescing on 1007/1008). */
-    const std::vector<std::size_t> sizes = smoke
-        ? std::vector<std::size_t>{6144u}
-        : std::vector<std::size_t>{6144u, 12288u};
-
-    for (std::size_t si = 0u; si < sizeof(specs) / sizeof(specs[0]); ++si) {
-        ++g_contenders;
-        const ArenaSpec& sp = specs[si];
-        LrcPlan plan{};
-        PGO_CHECK_OK(lrc_plan_init(sp.variant, sp.k, sp.l, sp.r, nullptr, &plan));
-        if (sp.variant == LRC_VAR_ARENA_FROB16_ORBIT_SORTED) {
-            const Frob16OrbitTable* tbl = (sp.key_mode == FROB16_KEY_5B_PACKED) ? &frob5_tbl : &frob8_tbl;
-            PGO_CHECK_OK(lrc_plan_attach_frob16_orbit_table(&plan, tbl));
-        }
-
-        for (std::size_t sb : sizes) {
-            const uint32_t n = plan.n;
-            const std::size_t pkt_b = sb / plan.alpha;
-            std::vector<std::vector<uint8_t>> shards(n, std::vector<uint8_t>(sb, 0u));
-            for (uint32_t i = 0u; i < plan.k; ++i) {
-                fill_bytes(shards[i].data(), sb, kSeedBase + 70000u + 1000u * si + i);
-            }
-            std::vector<const uint8_t*> d_ptrs(plan.k);
-            std::vector<uint8_t*> l_ptrs(plan.l);
-            std::vector<uint8_t*> g_ptrs(plan.r);
-            std::vector<const uint8_t*> all_ptrs(n);
-            for (uint32_t i = 0u; i < plan.k; ++i) d_ptrs[i] = shards[i].data();
-            for (uint32_t i = 0u; i < plan.l; ++i) l_ptrs[i] = shards[plan.k + i].data();
-            for (uint32_t i = 0u; i < plan.r; ++i) g_ptrs[i] = shards[plan.k + plan.l + i].data();
-            for (uint32_t i = 0u; i < n; ++i)      all_ptrs[i] = shards[i].data();
-
-            const std::size_t ws_b = std::max({
-                lrc_workspace_bytes(&plan, LRC_OP_ENCODE, sb),
-                lrc_workspace_bytes(&plan, LRC_OP_VERIFY, sb),
-                lrc_workspace_bytes(&plan, LRC_OP_REPAIR_SUBPKT, sb),
-                lrc_workspace_bytes(&plan, LRC_OP_DECODE, sb)
-            });
-            lynx::Workspace ws;
-            ensure_ws(ws, ws_b);
-
-            for (LynxCpuIsa isa : isas) {
-                if (isa == LYNX_ISA_SCALAR && sb > 6144u) {
-                    continue;
-                }
-                const uint32_t isa_iters = (isa == LYNX_ISA_SCALAR) ? 1u : iters;
-                const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(isa);
-                PGO_CHECK(kt != nullptr);
-
-                for (uint32_t it = 0u; it < isa_iters; ++it) {
-                    PGO_CHECK_OK(lrc_encode(&plan, kt, d_ptrs.data(), l_ptrs.data(), g_ptrs.data(), sb, ws.data(), ws.size()));
-                }
-                PGO_CHECK_OK(lrc_verify(&plan, kt, all_ptrs.data(), sb, ws.data(), ws.size()));
-
-                /* Single data repair, single global parity repair, pair repair, multi-erasure decode */
-                uint32_t g_a = 0u, g_b = 0u;
-                bool has_a = false, has_b = false;
-                for (uint32_t g = 0u; g < plan.l; ++g) {
-                    if (plan.group_sizes[g] >= 2u) {
-                        if (!has_a) { g_a = g; has_a = true; }
-                        else { g_b = g; has_b = true; break; }
-                    }
-                }
-                PGO_CHECK(has_a);
-                const uint32_t a0 = plan.group_starts[g_a];
-                const uint32_t a1 = a0 + 1u;
-                std::vector<std::vector<uint32_t>> patterns = {
-                    {a0},
-                    {plan.k + plan.l},
-                    {a0, a1}
-                };
-                if (has_b) {
-                    const uint32_t b0 = plan.group_starts[g_b];
-                    const uint32_t b1 = b0 + 1u;
-                    patterns.push_back({a0, a1, b0, b1});
-                } else {
-                    patterns.push_back({a0, a1, plan.k + plan.l});
-                }
-                for (const auto& er : patterns) {
-                    const uint32_t ec = static_cast<uint32_t>(er.size());
-                    if (ec > plan.r) continue;
-                    LrcRepairPlan rplan{};
-                    PGO_CHECK_OK(lrc_plan_repair(&plan, er.data(), ec, &rplan));
-                    std::vector<const uint8_t*> hp(static_cast<std::size_t>(n) * plan.alpha, nullptr);
-                    for (uint32_t nd = 0u; nd < n; ++nd) {
-                        for (uint32_t ps = 0u; ps < plan.alpha; ++ps) {
-                            if (rplan.helper_mask[nd * plan.alpha + ps] != 0u) {
-                                hp[nd * plan.alpha + ps] = shards[nd].data() + ps * pkt_b;
-                            }
-                        }
-                    }
-                    std::vector<std::vector<uint8_t>> rec(ec, std::vector<uint8_t>(sb, 0u));
-                    std::vector<uint8_t*> rec_p(ec);
-                    for (uint32_t j = 0u; j < ec; ++j) rec_p[j] = rec[j].data();
-                    for (uint32_t it = 0u; it < ((ec == 1u) ? iters : 1u); ++it) {
-                        PGO_CHECK_OK(lrc_repair_subpackets(
-                            &plan, kt, er.data(), ec, hp.data(), rec_p.data(), sb, ws.data(), ws.size()));
-                    }
-                    for (uint32_t j = 0u; j < ec; ++j) {
-                        PGO_CHECK(std::memcmp(rec[j].data(), shards[er[j]].data(), sb) == 0);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/* ========================================================================== */
-/* Direct A1 Kernel & Public Helper Exercise (all host ISAs)                  */
 /* ========================================================================== */
 void train_direct_kernels_and_wire(const std::vector<LynxCpuIsa>& isas) {
     /* Public wire & helper coverage */
@@ -905,11 +744,9 @@ void train_direct_kernels_and_wire(const std::vector<LynxCpuIsa>& isas) {
 
     uint8_t  m8[4u * 12u];
     uint16_t m16[4u * 12u];
-    uint32_t m32[4u * 12u];
     for (std::size_t i = 0u; i < 48u; ++i) {
         m8[i]  = static_cast<uint8_t>((i % 7u == 0u) ? 1u : ((i * 37u + 3u) & 0xFFu));
         m16[i] = static_cast<uint16_t>((i % 5u == 0u) ? 1u : ((i * 257u + 0x0103u) & 0xFFFFu));
-        m32[i] = static_cast<uint32_t>(0x01020305u * static_cast<uint32_t>(i + 1u));
     }
 
     std::vector<uint8_t> aos(16u * 256u, 0u), aos_rt(16u * 256u, 0u);
@@ -940,13 +777,7 @@ void train_direct_kernels_and_wire(const std::vector<LynxCpuIsa>& isas) {
 
         kt->gf16_mul(out_p[0], in_p[0], 0x1234u, n);
         kt->gf16_muladd(out_p[0], in_p[1], 0x5678u, n);
-        kt->gf16_lincomb(out_p[0], in_p.data(), m16, 12u, n, false);
         kt->gf16_mul_add_batch(m16, 4u, 12u, in_p.data(), out_p.data(), n, false);
-
-        kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 16u, 8u, false);
-        kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 32u, 8u, true);
-        kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 64u, 4u, false);
-        kt->gf32_split_matvec(m32, 4u, 12u, in_p.data(), out_p.data(), 128u, 4u, true);
 
         kt->aos16_to_soa16(aos.data(), soa_w.data(), 256u);
         kt->soa16_to_aos16(soa_r.data(), aos_rt.data(), 256u);
@@ -1005,8 +836,7 @@ int main(int argc, char** argv) {
     train_clay(isas, iters);
     train_cyclic(isas, iters);
     train_lrc_active(isas, iters);
-    train_lrc_arena_promote(isas, iters, smoke);
-    PGO_CHECK(g_contenders == 29u);
+    PGO_CHECK(g_contenders == 8u);
 
     const uint64_t peak_rss_kib = current_peak_rss_kib();
     const uint64_t mib_hundredths = (peak_rss_kib * 100ull + 512ull) / 1024ull;

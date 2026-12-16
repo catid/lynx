@@ -87,7 +87,6 @@ constexpr Gf8InvTable kGf8InvGen = make_gf8_inv();
 // Traits for internal local-linkage GRS BDD decoder (zero weak COMDAT).
 struct Gf8Traits {
     using Elem = uint8_t;
-    static constexpr uint32_t kMaxFieldN = 255u; // |GF(2^8)*| = 255 nonzero distinct points
     static Elem add(Elem a, Elem b) noexcept {
         return static_cast<Elem>(a ^ b);
     }
@@ -102,22 +101,6 @@ struct Gf8Traits {
     }
 };
 
-struct Gf16Traits {
-    using Elem = uint16_t;
-    static constexpr uint32_t kMaxFieldN = kMaxNodes; // 256 <= 65535
-    static Elem add(Elem a, Elem b) noexcept {
-        return static_cast<Elem>(a ^ b);
-    }
-    static Elem mul(Elem a, Elem b) noexcept {
-        return gf16_mul(a, b);
-    }
-    static Elem inv(Elem a) noexcept {
-        return gf16_inv(a);
-    }
-    static Elem div(Elem a, Elem b) noexcept {
-        return gf16_div(a, b);
-    }
-};
 
 template <typename Field>
 bool mat_inv_impl(const typename Field::Elem* mat,
@@ -195,281 +178,6 @@ bool mat_inv_impl(const typename Field::Elem* mat,
     return true;
 }
 
-template <typename Field>
-bool grs_bdd_impl(uint32_t n,
-                  uint32_t r,
-                  const typename Field::Elem* x,
-                  const typename Field::Elem* synd,
-                  const uint32_t* erasure_pos,
-                  uint32_t erasure_count,
-                  uint32_t* out_err_pos,
-                  typename Field::Elem* out_err_val,
-                  uint32_t* out_err_count,
-                  typename Field::Elem* out_erasure_val) noexcept {
-    using Elem = typename Field::Elem;
-
-    if (out_err_count == nullptr) {
-        return false;
-    }
-    if (n == 0u || n > Field::kMaxFieldN || r > kMaxParity || r > n || erasure_count > r) {
-        return false;
-    }
-    if (x == nullptr || (r > 0u && synd == nullptr)) {
-        return false;
-    }
-    if (erasure_count > 0u && erasure_pos == nullptr) {
-        return false;
-    }
-
-    if (r == 0u) {
-        // erasure_count == 0u guaranteed by erasure_count <= r.
-        *out_err_count = 0u;
-        return true;
-    }
-
-    uint8_t is_erased[kMaxNodes];
-    memset(is_erased, 0, sizeof(is_erased));
-    for (uint32_t i = 0u; i < erasure_count; ++i) {
-        const uint32_t p = erasure_pos[i];
-        if (p >= n || is_erased[p] != 0u) {
-            return false;
-        }
-        is_erased[p] = 1u;
-    }
-
-    // Fast path: check if all syndromes are identically zero.
-    bool all_zero = true;
-    for (uint32_t k = 0u; k < r; ++k) {
-        if (synd[k] != 0u) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero) {
-        *out_err_count = 0u;
-        if (out_erasure_val != nullptr && erasure_count > 0u) {
-            memset(out_erasure_val, 0, static_cast<size_t>(erasure_count) * sizeof(Elem));
-        }
-        return true;
-    }
-
-    // Step 1: Erasure locator Gamma(z) = prod_{j in E} (1 + x[j] z).
-    Elem gamma[kMaxParity + 1u];
-    memset(gamma, 0, (static_cast<size_t>(r) + 1u) * sizeof(Elem));
-    gamma[0] = static_cast<Elem>(1u);
-    for (uint32_t i = 0u; i < erasure_count; ++i) {
-        const Elem xi = x[erasure_pos[i]];
-        if (xi == 0u) {
-            return false;
-        }
-        for (uint32_t d = i + 1u; d >= 1u; --d) {
-            gamma[d] = Field::add(gamma[d], Field::mul(gamma[d - 1u], xi));
-        }
-    }
-
-    // Step 2: Modified Forney syndrome T(z) = Gamma(z) * S(z) mod z^r.
-    Elem forney_s[kMaxParity];
-    for (uint32_t k = 0u; k < r; ++k) {
-        Elem acc = 0u;
-        const uint32_t lim = (k < erasure_count) ? k : erasure_count;
-        for (uint32_t j = 0u; j <= lim; ++j) {
-            if (gamma[j] != 0u && synd[k - j] != 0u) {
-                acc = Field::add(acc, Field::mul(gamma[j], synd[k - j]));
-            }
-        }
-        forney_s[k] = acc;
-    }
-
-    // Step 3: Berlekamp-Massey on T[s .. r-1] (length M = r - s).
-    const uint32_t m_len = r - erasure_count;
-    Elem C[kMaxParity + 1u];
-    Elem B[kMaxParity + 1u];
-    Elem T_poly[kMaxParity + 1u];
-    memset(C, 0, (static_cast<size_t>(m_len) + 1u) * sizeof(Elem));
-    memset(B, 0, (static_cast<size_t>(m_len) + 1u) * sizeof(Elem));
-    C[0] = static_cast<Elem>(1u);
-    B[0] = static_cast<Elem>(1u);
-
-    uint32_t L = 0u;
-    uint32_t shift = 1u;
-    Elem b_last = static_cast<Elem>(1u);
-
-    for (uint32_t k = 0u; k < m_len; ++k) {
-        Elem disc = forney_s[erasure_count + k];
-        for (uint32_t i = 1u; i <= L; ++i) {
-            if (C[i] != 0u && forney_s[erasure_count + k - i] != 0u) {
-                disc = Field::add(disc, Field::mul(C[i], forney_s[erasure_count + k - i]));
-            }
-        }
-        if (disc == 0u) {
-            ++shift;
-            continue;
-        }
-        memcpy(T_poly, C, (static_cast<size_t>(m_len) + 1u) * sizeof(Elem));
-        const Elem coef = Field::div(disc, b_last);
-        for (uint32_t i = 0u; i + shift <= m_len; ++i) {
-            if (B[i] != 0u) {
-                C[i + shift] = Field::add(C[i + shift], Field::mul(coef, B[i]));
-            }
-        }
-        if (2u * L <= k) {
-            L = k + 1u - L;
-            memcpy(B, T_poly, (static_cast<size_t>(m_len) + 1u) * sizeof(Elem));
-            b_last = disc;
-            shift = 1u;
-        } else {
-            ++shift;
-        }
-    }
-
-    if (2u * L > m_len) {
-        return false;
-    }
-    if (L > 0u && C[L] == 0u) {
-        return false;
-    }
-
-    // Step 4: Chien search for unknown error positions F disjoint from E.
-    uint32_t found_pos[kMaxParity];
-    uint32_t found_count = 0u;
-    if (L > 0u) {
-        for (uint32_t j = 0u; j < n; ++j) {
-            if (is_erased[j] != 0u) {
-                continue;
-            }
-            if (x[j] == 0u) {
-                return false;
-            }
-            const Elem x_inv = Field::inv(x[j]);
-            Elem eval = C[L];
-            for (uint32_t d = L; d > 0u; --d) {
-                eval = Field::add(Field::mul(eval, x_inv), C[d - 1u]);
-            }
-            if (eval == 0u) {
-                if (found_count >= L) {
-                    return false;
-                }
-                found_pos[found_count++] = j;
-            }
-        }
-    }
-    if (found_count != L) {
-        return false;
-    }
-    if (2u * found_count + erasure_count > r) {
-        return false;
-    }
-
-    // Step 5: Combined locator Psi(z) = Lambda(z) * Gamma(z), deg = L + s <= r.
-    const uint32_t tot = found_count + erasure_count;
-    Elem psi[kMaxParity + 1u];
-    memset(psi, 0, (static_cast<size_t>(tot) + 1u) * sizeof(Elem));
-    for (uint32_t i = 0u; i <= found_count; ++i) {
-        if (C[i] == 0u) {
-            continue;
-        }
-        for (uint32_t j = 0u; j <= erasure_count; ++j) {
-            if (gamma[j] != 0u) {
-                psi[i + j] = Field::add(psi[i + j], Field::mul(C[i], gamma[j]));
-            }
-        }
-    }
-
-    // Error evaluator Omega(z) = Psi(z) * S(z) mod z^tot.
-    Elem omega[kMaxParity];
-    for (uint32_t k = 0u; k < tot; ++k) {
-        Elem acc = 0u;
-        for (uint32_t j = 0u; j <= k; ++j) {
-            if (psi[j] != 0u && synd[k - j] != 0u) {
-                acc = Field::add(acc, Field::mul(psi[j], synd[k - j]));
-            }
-        }
-        omega[k] = acc;
-    }
-
-    // Evaluate Forney magnitudes for all positions in F and E.
-    Elem err_vals[kMaxParity];
-    Elem eras_vals[kMaxParity];
-
-    auto eval_forney = [&](uint32_t pos, Elem* out_mag) noexcept -> bool {
-        const Elem xj = x[pos];
-        if (xj == 0u) {
-            return false;
-        }
-        const Elem x_inv = Field::inv(xj);
-        Elem num = 0u;
-        for (uint32_t d = tot; d > 0u; --d) {
-            num = Field::add(Field::mul(num, x_inv), omega[d - 1u]);
-        }
-        const Elem x_inv2 = Field::mul(x_inv, x_inv);
-        Elem den = 0u;
-        const uint32_t top_odd = (tot % 2u == 1u) ? tot : (tot > 0u ? tot - 1u : 0u);
-        if (tot > 0u) {
-            for (int32_t idx = static_cast<int32_t>(top_odd); idx >= 1; idx -= 2) {
-                den = Field::add(Field::mul(den, x_inv2), psi[static_cast<uint32_t>(idx)]);
-            }
-        }
-        if (den == 0u) {
-            return false;
-        }
-        *out_mag = Field::mul(xj, Field::div(num, den));
-        return true;
-    };
-
-    for (uint32_t i = 0u; i < found_count; ++i) {
-        if (!eval_forney(found_pos[i], &err_vals[i]) || err_vals[i] == 0u) {
-            return false;
-        }
-    }
-    for (uint32_t i = 0u; i < erasure_count; ++i) {
-        if (!eval_forney(erasure_pos[i], &eras_vals[i])) {
-            return false;
-        }
-    }
-
-    // Step 6: Mandatory full-R syndrome verification!
-    Elem all_x[kMaxParity];
-    Elem all_e[kMaxParity];
-    Elem x_pow[kMaxParity];
-    for (uint32_t i = 0u; i < found_count; ++i) {
-        all_x[i] = x[found_pos[i]];
-        all_e[i] = err_vals[i];
-        x_pow[i] = static_cast<Elem>(1u);
-    }
-    for (uint32_t i = 0u; i < erasure_count; ++i) {
-        all_x[found_count + i] = x[erasure_pos[i]];
-        all_e[found_count + i] = eras_vals[i];
-        x_pow[found_count + i] = static_cast<Elem>(1u);
-    }
-
-    for (uint32_t k = 0u; k < r; ++k) {
-        Elem check = 0u;
-        for (uint32_t i = 0u; i < tot; ++i) {
-            if (all_e[i] != 0u) {
-                check = Field::add(check, Field::mul(all_e[i], x_pow[i]));
-            }
-            x_pow[i] = Field::mul(x_pow[i], all_x[i]);
-        }
-        if (check != synd[k]) {
-            return false;
-        }
-    }
-
-    // Commit outputs ONLY after 100% full-R syndrome verification succeeds.
-    *out_err_count = found_count;
-    if (found_count > 0u) {
-        if (out_err_pos != nullptr) {
-            memcpy(out_err_pos, found_pos, static_cast<size_t>(found_count) * sizeof(uint32_t));
-        }
-        if (out_err_val != nullptr) {
-            memcpy(out_err_val, err_vals, static_cast<size_t>(found_count) * sizeof(Elem));
-        }
-    }
-    if (out_erasure_val != nullptr && erasure_count > 0u) {
-        memcpy(out_erasure_val, eras_vals, static_cast<size_t>(erasure_count) * sizeof(Elem));
-    }
-    return true;
-}
 
 int32_t poly_deg_gf8(const uint8_t* p, uint32_t max_len) noexcept {
     for (int32_t i = static_cast<int32_t>(max_len) - 1; i >= 0; --i) {
@@ -537,27 +245,11 @@ uint8_t gf8_pow(uint8_t a, uint32_t e) noexcept {
     return kGf8Exp[exp_idx];
 }
 
-uint16_t gf16_pow(uint16_t a, uint32_t e) noexcept {
-    uint16_t res = 1u;
-    uint16_t base = a;
-    uint32_t exp = e;
-    while (exp > 0u) {
-        if ((exp & 1u) != 0u) {
-            res = gf16_mul(res, base);
-        }
-        base = gf16_mul(base, base);
-        exp >>= 1u;
-    }
-    return res;
-}
 
 bool gf8_mat_inv(const uint8_t* mat, uint8_t* inv, uint32_t n, uint8_t* work) noexcept {
     return mat_inv_impl<Gf8Traits>(mat, inv, n, work);
 }
 
-bool gf16_mat_inv(const uint16_t* mat, uint16_t* inv, uint32_t n, uint16_t* work) noexcept {
-    return mat_inv_impl<Gf16Traits>(mat, inv, n, work);
-}
 
 E16 e16_zero() noexcept {
     E16 r{};
@@ -738,35 +430,7 @@ bool e16_inv(const E16& a, E16* out) noexcept {
     return true;
 }
 
-bool grs_bdd_gf8(uint32_t n,
-                 uint32_t r,
-                 const uint8_t* x,
-                 const uint8_t* synd,
-                 const uint32_t* erasure_pos,
-                 uint32_t erasure_count,
-                 uint32_t* out_err_pos,
-                 uint8_t* out_err_val,
-                 uint32_t* out_err_count,
-                 uint8_t* out_erasure_val) noexcept {
-    return grs_bdd_impl<Gf8Traits>(n, r, x, synd, erasure_pos, erasure_count,
-                                   out_err_pos, out_err_val, out_err_count,
-                                   out_erasure_val);
-}
 
-bool grs_bdd_gf16(uint32_t n,
-                  uint32_t r,
-                  const uint16_t* x,
-                  const uint16_t* synd,
-                  const uint32_t* erasure_pos,
-                  uint32_t erasure_count,
-                  uint32_t* out_err_pos,
-                  uint16_t* out_err_val,
-                  uint32_t* out_err_count,
-                  uint16_t* out_erasure_val) noexcept {
-    return grs_bdd_impl<Gf16Traits>(n, r, x, synd, erasure_pos, erasure_count,
-                                    out_err_pos, out_err_val, out_err_count,
-                                    out_erasure_val);
-}
 
 } // namespace cyclic
 } // namespace lynx

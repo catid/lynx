@@ -260,13 +260,6 @@ using gf8_lincomb_fn = void (*)(
     std::size_t           bytes,
     bool                  accumulate) noexcept;
 
-using gf16_lincomb_fn = void (*)(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint16_t*       coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept;
 
 using gf8_mul_add_batch_fn = void (*)(
     const uint8_t*        matrix,
@@ -286,15 +279,6 @@ using gf16_mul_add_batch_fn = void (*)(
     std::size_t           bytes,
     bool                  accumulate) noexcept;
 
-using gf32_split_matvec_fn = void (*)(
-    const uint32_t*       matrix,
-    std::size_t           rows,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           plane_bytes,
-    std::size_t           num_blocks,
-    bool                  accumulate) noexcept;
 
 /*
  * 16-lane AoS <-> SoA byte transpose helpers (used by flagship 230_flat_t16):
@@ -363,10 +347,8 @@ struct KernelTable {
     /* Cycle-1 additive fused batch, lincomb & 16-lane transpose pointers (never null). */
     xor_multi_region_fn   xor_multi_region;
     gf8_lincomb_fn        gf8_lincomb;
-    gf16_lincomb_fn       gf16_lincomb;
     gf8_mul_add_batch_fn  gf8_mul_add_batch;
     gf16_mul_add_batch_fn gf16_mul_add_batch;
-    gf32_split_matvec_fn  gf32_split_matvec;
     aos16_to_soa16_fn     aos16_to_soa16;
     soa16_to_aos16_fn     soa16_to_aos16;
     /* Wave-3 optional in-register algebraic transform leaves (nullable -> baseline kt fallback). */
@@ -376,30 +358,11 @@ struct KernelTable {
         uint8_t* const       dxor_out[16],
         bool                 xor_diag_into_y,
         std::size_t          bytes) noexcept;
-    void (*dft15_pfa)(
-        bool                 inverse,
-        const uint8_t* const in_p[15],
-        uint8_t* const       out_p[15],
-        std::size_t          bytes) noexcept;
     /* Round-2 native 128-bit AoS E_16 gamma / gamma^-1 / z^-1 transforms (never null). */
     e16_aos_unary_fn      e16_mul_gamma_aos;
     e16_aos_unary_fn      e16_mul_gamma_inv_aos;
     e16_aos_unary_fn      e16_mul_z_inv_aos;
     /* Sprint 2B L12 non-GFNI order-15 subfield transform (15-scale / 19-scale) & L8 136-prod prep. */
-    void (*moore64_ag_sub)(
-        bool                 use_15_scale,
-        const uint8_t* const in_ev[8],
-        const uint8_t* const in_od[8],
-        uint8_t* const       out8[8],
-        std::size_t          bytes) noexcept;
-    void (*frob16_conj136_prep)(
-        const uint8_t* const in32[32],
-        const uint8_t        pair_x[16],
-        const uint8_t        pair_y[16],
-        uint8_t* const       local_parities[4],
-        std::size_t          loc_off,
-        uint8_t* const       uv_buf[32],
-        std::size_t          bytes) noexcept;
     void (*gf8_lrc_fused_encode)(
         const uint8_t*        matrix,
         std::size_t           rows,
@@ -478,13 +441,6 @@ void gf8_lincomb_dispatch(
     std::size_t src_count,
     std::size_t bytes,
     bool accumulate) noexcept;
-void gf16_lincomb_dispatch(
-    uint8_t* dst,
-    const uint8_t* const* srcs,
-    const uint16_t* coeffs,
-    std::size_t src_count,
-    std::size_t bytes,
-    bool accumulate) noexcept;
 void gf8_mul_add_batch_dispatch(
     const uint8_t* matrix,
     std::size_t rows,
@@ -500,15 +456,6 @@ void gf16_mul_add_batch_dispatch(
     const uint8_t* const* inputs,
     uint8_t* const* outputs,
     std::size_t bytes,
-    bool accumulate) noexcept;
-void gf32_split_matvec_dispatch(
-    const uint32_t* matrix,
-    std::size_t rows,
-    std::size_t cols,
-    const uint8_t* const* inputs,
-    uint8_t* const* outputs,
-    std::size_t plane_bytes,
-    std::size_t num_blocks,
     bool accumulate) noexcept;
 void aos16_to_soa16_dispatch(
     const uint8_t* src,
@@ -599,10 +546,6 @@ LynxResult gf16_matvec_checked(
         const uint16_t* matrix, std::size_t rows, std::size_t cols,           \
         const uint8_t* const* inputs, uint8_t* const* outputs,                \
         std::size_t bytes, bool accumulate) noexcept;                         \
-    void gf32_split_matvec_##suffix(                                          \
-        const uint32_t* matrix, std::size_t rows, std::size_t cols,           \
-        const uint8_t* const* inputs, uint8_t* const* outputs,                \
-        std::size_t plane_bytes, std::size_t num_blocks, bool accumulate) noexcept; \
     void aos16_to_soa16_##suffix(                                             \
         const uint8_t* src, uint8_t* const* dst_lanes,                        \
         std::size_t n_stripes) noexcept;                                      \
@@ -615,14 +558,6 @@ LynxResult gf16_matvec_checked(
         const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
     void e16_mul_z_inv_aos_##suffix(                                          \
         const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
-    void moore64_ag_sub_##suffix(                                             \
-        bool use_15_scale, const uint8_t* const in_ev[8],                     \
-        const uint8_t* const in_od[8], uint8_t* const out8[8],                \
-        std::size_t bytes) noexcept;                                          \
-    void frob16_conj136_prep_##suffix(                                        \
-        const uint8_t* const in32[32], const uint8_t pair_x[16],              \
-        const uint8_t pair_y[16], uint8_t* const local_parities[4],           \
-        std::size_t loc_off, uint8_t* const uv_buf[32], std::size_t bytes) noexcept; \
     void gf8_lrc_fused_encode_##suffix(                                       \
         const uint8_t* matrix, std::size_t rows, std::size_t num_groups,      \
         const uint32_t* group_sizes, const uint8_t* const* data_in,           \
@@ -672,11 +607,6 @@ void t16_cauchy145_ssse3(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
-void dft15_pfa_ssse3(
-    bool                 inverse,
-    const uint8_t* const in_p[15],
-    uint8_t* const       out_p[15],
-    std::size_t          bytes) noexcept;
 #endif
 
 #if defined(LYNX_HAS_AVX2_KERNELS)
@@ -685,11 +615,6 @@ void t16_cauchy145_avx2(
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
-    std::size_t          bytes) noexcept;
-void dft15_pfa_avx2(
-    bool                 inverse,
-    const uint8_t* const in_p[15],
-    uint8_t* const       out_p[15],
     std::size_t          bytes) noexcept;
 #endif
 
@@ -700,11 +625,6 @@ void t16_cauchy145_neon(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
-void dft15_pfa_neon(
-    bool                 inverse,
-    const uint8_t* const in_p[15],
-    uint8_t* const       out_p[15],
-    std::size_t          bytes) noexcept;
 #endif
 
 #if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
@@ -713,11 +633,6 @@ void t16_cauchy145_avx2_gfni(
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
-    std::size_t          bytes) noexcept;
-void dft15_pfa_avx2_gfni(
-    bool                 inverse,
-    const uint8_t* const in_p[15],
-    uint8_t* const       out_p[15],
     std::size_t          bytes) noexcept;
 #endif
 
@@ -728,11 +643,6 @@ void t16_cauchy145_avx512(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
-void dft15_pfa_avx512(
-    bool                 inverse,
-    const uint8_t* const in_p[15],
-    uint8_t* const       out_p[15],
-    std::size_t          bytes) noexcept;
 #endif
 
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
@@ -741,11 +651,6 @@ void t16_cauchy145_avx512_gfni(
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
-    std::size_t          bytes) noexcept;
-void dft15_pfa_avx512_gfni(
-    bool                 inverse,
-    const uint8_t* const in_p[15],
-    uint8_t* const       out_p[15],
     std::size_t          bytes) noexcept;
 #endif
 

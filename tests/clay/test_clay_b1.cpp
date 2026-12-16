@@ -390,44 +390,31 @@ void test_encode_case(
 }
 
 void suite_2_encode_and_kats(const std::vector<LynxCpuIsa>& live_isas) {
-    std::printf("[Suite 2] 7-ISA cache-blocked zero-B_D encode differential & frozen B0 KATs...\n");
+    std::printf("[Suite 2] 7-ISA encode differential vs B0 reference & frozen KAT SHA-256 digests...\n");
 
-    const std::size_t sub_sizes_small[] = { 1u, 7u, 17u, 63u, 64u, 65u, 129u, 257u };
-    for (std::size_t sb : sub_sizes_small) {
-        test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         10u, 4u, sb, live_isas, 0x201u + sb);
-        test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, sb, live_isas, 0x202u + sb);
-        test_encode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, sb, live_isas, 0x203u + sb);
+    const std::size_t odd_sbs[] = { 1u, 15u, 16u, 17u, 31u, 32u, 63u, 64u, 65u, 129u, 513u, 2049u };
+    for (std::size_t sb : odd_sbs) {
+        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, sb, live_isas, 0x201u + sb);
+        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, sb, live_isas, 0x202u + sb);
+        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, sb, live_isas, 0x203u + sb);
     }
 
-    /* All valid Clay 100 layouts on 10+4 (t=4) and 16+4 (t=5, incl. SECTOR_AWARE & nonzero HOT_GROUP param). */
-    const LynxLayout clay100_10_4_layouts[] = {
-        LYNX_LAYOUT_LINEAR, LYNX_LAYOUT_BALANCED, LYNX_LAYOUT_HOT_GROUP, LYNX_LAYOUT_HELPER_MINIMAX
-    };
-    for (LynxLayout lay : clay100_10_4_layouts) {
-        test_encode_case(LYNX_PROFILE_CLAY_STANDARD, lay, 10u, 4u, 193u, live_isas, 0x210u + lay);
+    /* All 5 SHARED16 geometries across LINEAR & SHARED_ROTATE, plus retired Clay 100 rejection. */
+    {
+        const lynx_config_t retired100 = make_cfg(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR, 10u, 4u, 0u);
+        ClayEnginePlan retired_eng{};
+        CHECK(clay_engine_init(&retired100, LYNX_ISA_AUTO, &retired_eng) == LYNX_UNSUPPORTED);
     }
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP, 10u, 4u, 193u, live_isas, 0x21Au, 2u);
-    const LynxLayout clay100_16_4_layouts[] = {
-        LYNX_LAYOUT_LINEAR, LYNX_LAYOUT_BALANCED, LYNX_LAYOUT_HOT_GROUP,
-        LYNX_LAYOUT_SECTOR_AWARE, LYNX_LAYOUT_HELPER_MINIMAX
-    };
-    for (LynxLayout lay : clay100_16_4_layouts) {
-        test_encode_case(LYNX_PROFILE_CLAY_STANDARD, lay, 16u, 4u,  97u, live_isas, 0x220u + lay);
+    const uint32_t s16_ks[5] = { 6u, 10u, 12u, 16u, 20u };
+    for (uint32_t k : s16_ks) {
+        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        k, 4u, 193u, live_isas, 0x210u + k);
+        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, k, 4u, 193u, live_isas, 0x220u + k);
     }
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP, 16u, 4u,  97u, live_isas, 0x22Au, 2u);
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         6u, 2u, 131u, live_isas, 0x230u);
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         6u, 3u,  73u, live_isas, 0x231u);
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 9u, 4u, 145u, live_isas, 0x232u);
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX,13u, 4u,  71u, live_isas, 0x233u);
-    test_encode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,        10u, 4u, 2500u, live_isas, 0x234u);
-    test_encode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u, 2500u, live_isas, 0x235u);
+    test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, 2500u, live_isas, 0x234u);
+    test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u, 2500u, live_isas, 0x235u);
+    test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 4096u, live_isas, 0x242u);
 
-    /* Large multi-strip shard checks: 1 MiB shards on 10+4 and 16+4, 64 KiB on SHARED16. */
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 4096u, live_isas, 0x240u);
-    test_encode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u, 1024u, live_isas, 0x241u);
-    test_encode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 4096u, live_isas, 0x242u);
-
-    /* All 8/8 Frozen B0 Golden wire-order KAT full 64-char SHA-256 verification across ALL live ISAs! */
+    /* Frozen 1 B/subpacket KATs matching B0 wire-order SHA-256 digests across all 5 SHARED16 geometries. */
     struct KatSpec {
         LynxProfile profile;
         LynxLayout  layout;
@@ -435,9 +422,6 @@ void suite_2_encode_and_kats(const std::vector<LynxCpuIsa>& live_isas) {
         const char* expected_sha64;
     };
     const KatSpec kats[] = {
-        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 10u, "22106bae4c5b2efee307ce32ff6192a25deca03bc7df0ad30b1adb180d6668a3" },
-        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 12u, "b1359171d9187b0b6d6f86aecadb9c2100302043fb102895f84aa0fe64dcbcc1" },
-        { LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX, 16u, "d7ed2da67923f906f5aa28499c228657f6dd4aa38921d9340051827a7544e2de" },
         { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952fa14ae77cb163fb0cff8a035a2782f2c5" },
         { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037ad93d3289b113e50acb1cad0e7f50f1c0" },
         { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d293514fe4620cc42dcf87736d73b59ed1fd8f" },
@@ -598,19 +582,16 @@ void test_single_repair_case(
 }
 
 void suite_3_single_repair(const std::vector<LynxCpuIsa>& live_isas) {
-    std::printf("[Suite 3] 7-ISA minimum-bandwidth single-node repair (nullptr-poisoned)...\n");
+    std::printf("[Suite 3] 7-ISA nullptr-poisoned & whole-shard single-node repair...\n");
 
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u,   19u, {0u, 3u, 8u, 10u, 13u}, live_isas, 0x301u);
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_BALANCED,       10u, 4u, 4163u, {1u, 7u, 11u}, live_isas, 0x302u);
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP,      10u, 4u,   83u, {0u, 8u, 11u}, live_isas, 0x30Au, 2u);
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX,  9u, 4u,   67u, {0u, 8u, 9u, 12u}, live_isas, 0x303u);
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u,  129u, {0u, 5u, 15u, 16u, 19u}, live_isas, 0x304u);
-    test_single_repair_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 4163u, {0u, 4u, 9u, 10u, 13u}, live_isas, 0x305u);
-    test_single_repair_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  257u, {0u, 5u, 10u, 13u}, live_isas, 0x30Bu);
-    test_single_repair_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 5000u, {0u, 5u, 12u, 16u, 19u}, live_isas, 0x306u);
-    test_single_repair_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         16u, 4u,  513u, {1u, 9u, 16u, 19u}, live_isas, 0x30Cu);
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,          6u, 2u,  131u, {0u, 5u, 6u, 7u}, live_isas, 0x307u);
-    test_single_repair_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,          6u, 3u,   73u, {0u, 3u, 6u, 8u}, live_isas, 0x308u);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u,   19u, {0u, 3u, 6u, 9u}, live_isas, 0x301u);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,         6u, 4u,  131u, {0u, 5u, 6u, 9u}, live_isas, 0x302u);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 4163u, {0u, 4u, 9u, 10u, 13u}, live_isas, 0x305u);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u,  257u, {0u, 5u, 10u, 13u}, live_isas, 0x30Bu);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 12u, 4u,   83u, {0u, 7u, 12u, 15u}, live_isas, 0x303u);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 5000u, {0u, 5u, 12u, 16u, 19u}, live_isas, 0x306u);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        16u, 4u,  513u, {1u, 9u, 16u, 19u}, live_isas, 0x30Cu);
+    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u,  129u, {0u, 8u, 19u, 20u, 23u}, live_isas, 0x308u);
 }
 
 /* ========================================================================== */
@@ -694,9 +675,8 @@ void suite_4_multi_decode(const std::vector<LynxCpuIsa>& live_isas) {
         {1u, 6u, 9u, 13u},      /* Mixed 3D+1P P0-FIX-2 */
         {3u, 10u, 11u, 13u},    /* Mixed 1D+3P P0-FIX-2 */
     };
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u,   17u, er_10_4, live_isas, 0x401u);
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_BALANCED,       10u, 4u,  389u, er_10_4, live_isas, 0x402u);
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP,      10u, 4u,   83u, {{0u, 5u, 10u, 12u}, {1u, 9u, 13u}}, live_isas, 0x40Au, 2u);
+    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u,   17u, {{0u, 6u}, {0u, 3u, 7u, 9u}, {6u, 7u, 8u, 9u}}, live_isas, 0x401u);
+    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 12u, 4u,  389u, {{0u, 12u}, {1u, 5u, 11u, 15u}, {12u, 13u, 14u, 15u}}, live_isas, 0x402u);
     test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,   65u, er_10_4, live_isas, 0x403u);
     test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  257u, er_10_4, live_isas, 0x40Bu);
     test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 2500u, er_10_4, live_isas, 0x404u);
@@ -704,15 +684,11 @@ void suite_4_multi_decode(const std::vector<LynxCpuIsa>& live_isas) {
     const std::vector<std::vector<uint32_t>> er_16_4 = {
         {0u}, {19u}, {0u, 16u}, {3u, 7u, 11u}, {0u, 5u, 12u, 18u}, {16u, 17u, 18u, 19u}
     };
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,  16u, 4u,  131u, er_16_4, live_isas, 0x405u);
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,  16u, 4u, 1024u, {{2u, 17u}, {1u, 8u, 15u, 19u}}, live_isas, 0x406u);
     test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 2501u, er_16_4, live_isas, 0x407u);
     test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,        16u, 4u,  513u, er_16_4, live_isas, 0x40Cu);
 
     /* Shortened virtual groups + q=2 + q=3 (R=3). */
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 9u, 4u,   73u, {{0u, 8u, 9u, 12u}, {4u, 8u, 10u}}, live_isas, 0x408u);
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         6u, 2u,  131u, {{0u, 7u}, {2u, 5u}, {6u, 7u}}, live_isas, 0x409u);
-    test_multi_decode_case(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         6u, 3u,   73u, {{0u, 4u, 7u}, {1u, 6u, 8u}, {6u, 7u, 8u}}, live_isas, 0x40Du);
+    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u,   73u, {{0u, 8u, 20u, 23u}, {4u, 12u, 21u}}, live_isas, 0x408u);
 }
 
 /* ========================================================================== */
@@ -892,19 +868,15 @@ void test_a2_roundtrip(
 void suite_5_a2_coalescer(const std::vector<LynxCpuIsa>& live_isas) {
     std::printf("[Suite 5] Frozen A2 4 KiB-aligned coalescing & max_transfer split-stitching...\n");
 
-    /* 10+4 HELPER_MINIMAX at 1 MiB shards (exact 4 KiB subpackets, data + parity node). */
-    test_a2_roundtrip(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 1048576u,
-                      {0u}, 0u, nullptr, live_isas, 0x501u, false, 64u, 64u);
-    test_a2_roundtrip(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 1048576u,
-                      {12u}, 0u, nullptr, live_isas, 0x502u, false, 64u, 64u);
-
-    /* 16+4 SECTOR_AWARE at 1 MiB shards (1 KiB subpackets -> real 4 KiB over-read coalescing, 84..92 blocks/helper!). */
-    test_a2_roundtrip(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE, 16u, 4u, 1048576u,
-                      {3u}, 0u, nullptr, live_isas, 0x503u, false, 84u, 92u);
-    test_a2_roundtrip(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE, 16u, 4u, 1048576u,
-                      {18u}, 0u, nullptr, live_isas, 0x504u, false, 84u, 92u);
-
-    /* 16+4 SHARED16 SHARED_ROTATE at 64 KiB shards (4 KiB subpackets). */
+    /* 10+4 & 16+4 SHARED16 SHARED_ROTATE at 64 KiB (exact 4 KiB subpackets) & 16 KiB (1 KiB subpackets -> real 4 KiB over-read coalescing!). */
+    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u,
+                      {0u}, 0u, nullptr, live_isas, 0x501u, false, 4u, 16u);
+    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u,
+                      {12u}, 0u, nullptr, live_isas, 0x502u, false, 4u, 16u);
+    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 16384u,
+                      {3u}, 0u, nullptr, live_isas, 0x503u, false, 1u, 4u);
+    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        16u, 4u, 16384u,
+                      {18u}, 0u, nullptr, live_isas, 0x504u, false, 4u, 4u);
     test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
                       {2u}, 0u, nullptr, live_isas, 0x505u, false, 4u, 16u);
     test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
@@ -916,11 +888,11 @@ void suite_5_a2_coalescer(const std::vector<LynxCpuIsa>& live_isas) {
     split_lim.policy       = LYNX_IO_MIN_BYTES;
     split_lim.sector_bytes = 4096u;
     split_lim.max_transfer = 8192u; /* Splits contiguous 16 KiB..64 KiB runs! */
-    test_a2_roundtrip(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 1048576u,
-                      {4u}, 0u, &split_lim, live_isas, 0x507u, true, 64u, 64u);
+    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 262144u,
+                      {4u}, 0u, &split_lim, live_isas, 0x507u, true, 16u, 64u);
     test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
                       {1u, 7u, 18u}, 0u, &split_lim, live_isas, 0x508u, true, 0u, 0u);
-    test_a2_roundtrip(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 262144u,
+    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, 65536u,
                       {0u, 5u, 10u, 13u}, 0u, &split_lim, live_isas, 0x509u, true, 0u, 0u);
 
     /* LYNX_WHOLE_HELPERS | LYNX_EQUAL_PACKED flag roundtrip. */
@@ -1405,13 +1377,13 @@ void suite_6_a3_vtc(const std::vector<LynxCpuIsa>& live_isas) {
     std::printf("[Suite 6] Frozen A3 LYNX-LEAF-V1 & LYNX-STRIPE-V1 VTC (0 mutation on 1-bit flip)...\n");
 
     /* Leaf VTC on Clay 100 (1-node + 2-node unsorted) and SHARED16 (1-node + 3-node unsorted). */
-    test_a3_leaf_vtc(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 262144u, {2u}, 0x601u);
-    test_a3_leaf_vtc(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 262144u, {11u, 1u}, 0x602u);
+    test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, {2u}, 0x601u);
+    test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,  65536u, {11u, 1u}, 0x602u);
     test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, {4u}, 0x603u);
     test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, {18u, 7u, 0u}, 0x604u);
 
     /* Full-stripe VTC on Clay 100 and SHARED16. */
-    test_a3_stripe_vtc(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 262144u, live_isas, 0x605u);
+    test_a3_stripe_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, live_isas, 0x605u);
     test_a3_stripe_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, live_isas, 0x606u);
 }
 
@@ -1518,18 +1490,9 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
         CHECK(clay_engine_workspace_bytes(&bad, CLAY_ENGINE_OP_ENCODE, 0u) == 0u);
         CHECK(clay_engine_encode(&bad, d_ptrs.data(), p_ptrs.data(), sub, ws.data(), ws.size()) == LYNX_NOT_INITIALIZED);
 
-        lynx_config_t cfg100 = make_cfg(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR, 10u, 4u, 0u);
-        ClayEnginePlan eng100{};
-        REQUIRE(clay_engine_init(&cfg100, LYNX_ISA_AUTO, &eng100) == LYNX_SUCCESS);
-        ClayEnginePlan bad100 = eng100;
-        bad100.base.dim_stride[0] = 3u;
-        CHECK(clay_engine_workspace_bytes(&bad100, CLAY_ENGINE_OP_ENCODE, 0u) == 0u);
-        bad100 = eng100;
-        bad100.base.geom.alpha = 128u; /* != r^t = 256 */
-        CHECK(clay_engine_workspace_bytes(&bad100, CLAY_ENGINE_OP_ENCODE, 0u) == 0u);
-        bad100 = eng100;
-        bad100.base.geom.coupling_c = kClayShared16C; /* Wrong c for Clay 100 */
-        CHECK(clay_engine_workspace_bytes(&bad100, CLAY_ENGINE_OP_ENCODE, 0u) == 0u);
+        ClayEnginePlan forged100 = eng;
+        forged100.base.geom.profile = LYNX_PROFILE_CLAY_STANDARD;
+        CHECK(clay_engine_workspace_bytes(&forged100, CLAY_ENGINE_OP_ENCODE, 0u) == 0u);
     }
 
     /* Odd-aligned plan_repair + repair_single + repair_from_coalesced + decode + verify + decode_vtc + R2 regressions. */
@@ -2367,15 +2330,10 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
             uint32_t    failed;
         };
         const PlanCase cases[] = {
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         10u, 4u, 0u,  65536u,  0u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_BALANCED,       10u, 4u, 0u, 262144u, 11u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP,      10u, 4u, 1u, 1048576u, 5u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 0u,  65536u,  3u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 12u, 4u, 0u, 262144u, 14u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 0u, 262144u,  0u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 0u, 1048576u, 19u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u, 0u, 262144u,  7u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 4u, 0u, 1048576u, 18u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,          6u, 4u, 0u,  16384u,  0u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u, 0u,  65536u, 11u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  12u, 4u, 0u,  65536u, 14u },
+            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         16u, 4u, 0u,  16384u,  7u },
             { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,   6u, 4u, 0u,  65536u,  2u },
             { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 0u,  16384u,  9u },
             { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 0u,  65536u, 17u },
@@ -2633,17 +2591,17 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
         /* P1-3: aggregate uint64_t logical/physical overflow in 4 KiB default planner fast path */
         if (sizeof(std::size_t) >= 8u) {
             const lynx_config_t cfg = make_cfg(
-                LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 4u, 0u, 0u);
+                LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 0u, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const uint32_t erased4[4] = { 0u, 1u, 2u, 3u };
             std::vector<uint8_t> pws(clay_engine_plan_repair_workspace_bytes(&eng, nullptr, 0u));
 
-            /* Case A: total_logical == 16 * 1024 * 2^50 == 2^64 (logical & physical overflow)
-             * Case B: total_logical == 2^64 - 16384 (fits), total_physical == 2^64 (physical-only overflow) */
+            /* Case A: total_logical == 16 * 16 * 2^56 == 2^64 (logical & physical overflow)
+             * Case B: total_logical == 2^64 - 256 (fits), total_physical == 16 * align4k(2^60 - 16) == 2^64 */
             const std::size_t ov_subs[2] = {
-                static_cast<std::size_t>(UINT64_C(1) << 50),
-                static_cast<std::size_t>((UINT64_C(1) << 50) - UINT64_C(1))
+                static_cast<std::size_t>(UINT64_C(1) << 56),
+                static_cast<std::size_t>((UINT64_C(1) << 56) - UINT64_C(1))
             };
             for (std::size_t ov_sub : ov_subs) {
                 ClayRepairPlanRequest req{};
@@ -2683,10 +2641,10 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
             }
         }
 
-        /* P1-4: validate_single_repair_exact_ranges LYNX_BAD_SLICE precedes LYNX_NEED_MORE_DATA across words */
+        /* P1-4: validate_single_repair_exact_ranges LYNX_BAD_SLICE precedes LYNX_NEED_MORE_DATA */
         {
             const lynx_config_t cfg = make_cfg(
-                LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR, 10u, 4u, 65536u, 0u);
+                LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 10u, 4u, 65536u, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
@@ -2726,7 +2684,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
             REQUIRE(ex_bad[0].node == 1u);
             REQUIRE(ex_bad[0].off == 0u);
             REQUIRE(ex_bad[0].len == sub);
-            ex_bad[0].off = static_cast<uint64_t>(65u) * static_cast<uint64_t>(sub);
+            ex_bad[0].off = static_cast<uint64_t>(1u) * static_cast<uint64_t>(sub);
             lynx_internal::io::CoalesceOutputs io_bad = io;
             io_bad.exact = ex_bad.data();
             CHECK(clay_engine_repair_from_coalesced(
@@ -2749,21 +2707,16 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                 uint32_t   k;
                 uint32_t   param;
             };
-            const DynCase dyn_cases[3] = {
-                { LYNX_LAYOUT_HELPER_MINIMAX, 10u, 0u }, /* static consteval .rodata */
-                { LYNX_LAYOUT_HELPER_MINIMAX, 11u, 0u }, /* genuinely dynamic layout_map_bytes > 0 */
-                { LYNX_LAYOUT_HOT_GROUP,      10u, 1u }  /* genuinely dynamic layout_map_bytes > 0 */
+            const DynCase dyn_cases[2] = {
+                { LYNX_LAYOUT_LINEAR,        10u, 0u },
+                { LYNX_LAYOUT_SHARED_ROTATE, 16u, 0u }
             };
-            for (int li = 0; li < 3; ++li) {
+            for (int li = 0; li < 2; ++li) {
                 const lynx_config_t cfg = make_cfg(
-                    LYNX_PROFILE_CLAY_STANDARD, dyn_cases[li].layout, dyn_cases[li].k, 4u, 65536u, dyn_cases[li].param);
+                    LYNX_CLAY_SHARED16, dyn_cases[li].layout, dyn_cases[li].k, 4u, 65536u, dyn_cases[li].param);
                 ClayEnginePlan eng{};
                 REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
-                if (li == 0) {
-                    CHECK(clay_layout_static_l2p(eng.base.geom, 0u) != nullptr);
-                } else {
-                    CHECK(clay_layout_static_l2p(eng.base.geom, 0u) == nullptr);
-                }
+                CHECK(clay_layout_static_l2p(eng.base.geom, 0u) != nullptr);
                 const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
                 const uint32_t failed = 0u;
 
@@ -2830,7 +2783,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
         /* Optional P2 (#2833): SIZE_MAX workspace_bytes in repair_single returns LYNX_OVERFLOW cleanly */
         {
             const lynx_config_t cfg = make_cfg(
-                LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 4u, 65536u, 0u);
+                LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
@@ -3141,15 +3094,12 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
             uint64_t    shard_b;
         };
         const PlanCase pcases[] = {
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,         10u, 0u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_BALANCED,       10u, 0u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HOT_GROUP,      10u, 1u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 0u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   16u, 0u, 262144u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 10u, 0u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 12u, 0u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 16u, 0u,  65536u },
-            { LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, 11u, 0u,  65536u },
+            { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,          6u, 0u,  16384u },
+            { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,   6u, 0u,  65536u },
+            { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,         10u, 0u,  16384u },
+            { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  12u, 0u,  65536u },
+            { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,         16u, 0u,  16384u },
+            { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  20u, 0u,  65536u },
             { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  10u, 0u,  65536u },
             { LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  16u, 0u, 262144u },
         };
@@ -3225,12 +3175,12 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
 
     /* [C2-4] Fused 1-pass validate_single_repair_exact_ranges + all_whole_shard & adversarial non-bypass tests. */
     {
-        const LynxLayout test_lays[2] = { LYNX_LAYOUT_SECTOR_AWARE, LYNX_LAYOUT_HELPER_MINIMAX };
+        const LynxLayout test_lays[2] = { LYNX_LAYOUT_LINEAR, LYNX_LAYOUT_SHARED_ROTATE };
         for (LynxLayout lay : test_lays) {
             constexpr uint32_t k = 16u;
             constexpr uint32_t n = 20u;
-            constexpr std::size_t sb = 65536u;
-            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_STANDARD, lay, k, 4u, sb, 0u);
+            constexpr std::size_t sb = 4096u;
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, lay, k, 4u, sb, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const std::size_t sub = sb / static_cast<std::size_t>(eng.base.geom.alpha);
@@ -3305,7 +3255,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
             /* 3) Bad map dev_pos != log_pos on canonical all_whole_shard plan -> MUST fall back and return LYNX_BAD_SLICE, 0 mutation! */
             {
                 std::vector<lynx_piece_t> mp_bad(mp.begin(), mp.begin() + static_cast<std::ptrdiff_t>(io.map_count));
-                mp_bad[0].buffer_off = sub; /* mismatches ex[0].off == 0 */
+                mp_bad[0].buffer_off = (ex[0].off == 0u) ? sub : 0u; /* mismatches ex[0].off */
                 lynx_internal::io::CoalesceOutputs io_bad = io;
                 io_bad.map = mp_bad.data();
                 CHECK(clay_engine_repair_from_coalesced(

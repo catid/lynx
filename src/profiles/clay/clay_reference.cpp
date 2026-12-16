@@ -306,7 +306,7 @@ bool ranges_overlap(
 }
 
 bool layout_is_node_dependent(LynxLayout lay) noexcept {
-    return (lay == LYNX_HELPER_MINIMAX) || (lay == LYNX_SHARED_ROTATE);
+    return (lay == LYNX_SHARED_ROTATE);
 }
 
 bool plan_is_valid(const ClayPlan* plan) noexcept {
@@ -314,10 +314,12 @@ bool plan_is_valid(const ClayPlan* plan) noexcept {
         return false;
     }
     const ClayGeometry& g = plan->geom;
-    if (g.alpha == 0u || g.alpha > kClayMaxAlpha ||
-        g.r < 2u || g.r > kClayMaxR ||
+    if (g.profile != LYNX_CLAY_SHARED16 || g.alpha != kShared16Alpha ||
+        g.r != 4u || g.coupling_c != kClayShared16C ||
+        (g.layout != LYNX_LAYOUT_LINEAR && g.layout != LYNX_SHARED_ROTATE) ||
+        g.layout_parameter != 0u ||
         g.n_real == 0u || g.n_mother > kClayMaxMotherN ||
-        g.t == 0u || g.t > kClayMaxT) {
+        g.t < 2u || g.t > kClayMaxT) {
         return false;
     }
     return true;
@@ -1025,31 +1027,7 @@ LynxResult clay_plan_init(
     tmp.magic = kClayPlanMagic;
     tmp.geom  = g;
 
-    if (g.profile == LYNX_PROFILE_CLAY_STANDARD) {
-        uint32_t stride = 1u;
-        for (uint32_t grp = 0u; grp < g.t; ++grp) {
-            tmp.dim_stride[grp] = stride;
-            stride *= g.r;
-        }
-        /* Normalized mother Cauchy C_{r,j} = (x_r * (K0 ^ y_j)) / (K0 * (x_r ^ y_j)). */
-        for (uint32_t r = 0u; r < g.r; ++r) {
-            const uint8_t xr = static_cast<uint8_t>(g.k0 + r);
-            for (uint32_t j = 0u; j < g.k0; ++j) {
-                const uint8_t yj  = static_cast<uint8_t>(j);
-                const uint8_t num = gf_mul(xr, static_cast<uint8_t>(g.k0 ^ yj));
-                const uint8_t den = gf_mul(static_cast<uint8_t>(g.k0),
-                                           static_cast<uint8_t>(xr ^ yj));
-                const uint8_t val = gf_mul(num, gf_inv(den));
-                tmp.h_sys[r][j] = val;
-                tmp.v_raw[r][j] = val;
-            }
-            for (uint32_t p = 0u; p < g.r; ++p) {
-                const uint8_t id = (r == p) ? 1u : 0u;
-                tmp.h_sys[r][g.k0 + p] = id;
-                tmp.v_raw[r][g.k0 + p] = id;
-            }
-        }
-    } else if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_CLAY_SHARED16) {
         for (uint32_t grp = 0u; grp < g.t; ++grp) {
             tmp.dim_stride[grp] = ((grp & 1u) == 0u) ? 1u : 4u;
         }

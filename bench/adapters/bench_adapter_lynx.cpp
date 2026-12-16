@@ -969,9 +969,6 @@ struct ClaySpec {
 
 bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas, ArenaOutputs& out) {
     static const ClaySpec specs[] = {
-        {"10+4", "lynx_clay100_minimax",      LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, "6", 10U, 4U, 65536ULL, false},
-        {"16+4", "lynx_clay100_minimax",      LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_HELPER_MINIMAX, "6", 16U, 4U, 65536ULL, false},
-        {"16+4", "lynx_clay100_sector_aware", LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE,   "4", 16U, 4U, 65536ULL, false},
         {"10+4", "lynx_clay101_shared16",     LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  "7", 10U, 4U, 16384ULL, true},
         {"16+4", "lynx_clay101_shared16",     LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  "7", 16U, 4U, 16384ULL, false}
     };
@@ -1639,22 +1636,14 @@ struct CyclicSpec {
 };
 
 int32_t cyclic_target_group_exact(const lynx::cyclic::CyclicEnginePlan& plan, uint32_t t) noexcept {
-    if (plan.profile == LYNX_PROFILE_CYCLIC_DFT_G3 || plan.profile == LYNX_PROFILE_CYCLIC_DFT_G4) {
-        return static_cast<int32_t>(plan.impl.dft.node_group[t]);
-    }
     if (plan.profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16) {
         return static_cast<int32_t>(lynx::cyclic::t16_ext_group(t));
     }
-    return -1; // 211/212/213 F2 profiles are ungrouped MDS
+    return -1;
 }
 
 bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas, ArenaOutputs& out) {
     static const CyclicSpec specs[] = {
-        {"lynx_cyc201_dft_g3",   LYNX_PROFILE_CYCLIC_DFT_G3,      LYNX_LAYOUT_GRAY_BUCKET, "5", 64U, 16U,  225U,   64U, true,  true,  false},
-        {"lynx_cyc202_dft_g4",   LYNX_PROFILE_CYCLIC_DFT_G4,      LYNX_LAYOUT_GRAY_BUCKET, "5", 64U, 16U, 3375U,   16U, true,  true,  false},
-        {"lynx_cyc211_f2_255",   LYNX_PROFILE_CYCLIC_F2_255,      LYNX_LAYOUT_LINEAR,      "1", 64U, 16U,  128U,   64U, true,  false, false},
-        {"lynx_cyc212_f2_257",   LYNX_PROFILE_CYCLIC_F2_257,      LYNX_LAYOUT_LINEAR,      "1", 64U, 16U,  256U,   64U, true,  false, false},
-        {"lynx_cyc213_f2_4369",  LYNX_PROFILE_CYCLIC_F2_4369,     LYNX_LAYOUT_LINEAR,      "1", 64U, 16U, 4096U,   16U, true,  false, false},
         {"lynx_cyc230_flat_t16", LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR,      "1", 64U, 16U,   16U, 1024U, false, false, true}
     };
 
@@ -2258,19 +2247,6 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                         // Flat T16: same group = {0, 16} (60.625S), cross group = {0, 1} (16.75S).
                         if (!run_cyc_multi({0U, 16U}, "repair_pair_same_group", "pair", true)) return false;
                         if (!run_cyc_multi({0U, 1U}, "repair_pair_cross_group", "pair", true)) return false;
-                    } else if (sp.profile == LYNX_PROFILE_CYCLIC_DFT_G3 || sp.profile == LYNX_PROFILE_CYCLIC_DFT_G4) {
-                        // Select pairs strictly from real plan.impl.dft.node_group[] boundaries!
-                        const uint8_t g0 = plan.impl.dft.node_group[0];
-                        uint32_t same_b = 1U;
-                        uint32_t cross_b = 1U;
-                        for (uint32_t j = 1U; j < sp.k; ++j) {
-                            if (plan.impl.dft.node_group[j] == g0) { same_b = j; break; }
-                        }
-                        for (uint32_t j = 1U; j < sp.k; ++j) {
-                            if (plan.impl.dft.node_group[j] != g0) { cross_b = j; break; }
-                        }
-                        if (!run_cyc_multi({0U, same_b}, "repair_pair_same_group", "pair", false)) return false;
-                        if (!run_cyc_multi({0U, cross_b}, "repair_pair_cross_group", "pair", false)) return false;
                     } else {
                         // 211/212/213 F2 profiles are ungrouped MDS -> use group-neutral pair op names!
                         if (!run_cyc_multi({0U, 1U}, "repair_pair", "pair", false)) return false;
@@ -2475,7 +2451,6 @@ struct LrcSpec {
     uint32_t k;
     uint32_t l;
     uint32_t r;
-    lynx_internal::lrc::Frob16KeyMode frob_key_mode;
     bool isa_smoke_rep;
 };
 
@@ -2526,24 +2501,11 @@ TargetRepairIoSummary lrc_repair_plan_to_io(
 bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas, ArenaOutputs& out) {
     using namespace lynx_internal::lrc;
     static const LrcSpec specs[] = {
-        {"lrc300_mr_sumrank",       "(12,2,2)", LRC_VAR_P300_SUMRANK,             12U, 2U, 2U, FROB16_KEY_5B_PACKED, false},
-        {"lrc300_mr_sumrank",       "(16,2,4)", LRC_VAR_P300_SUMRANK,             16U, 2U, 4U, FROB16_KEY_5B_PACKED, true},
-        {"lrc300_mr_sumrank",       "(32,4,4)", LRC_VAR_P300_SUMRANK,             32U, 4U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc301_cauchy_opt_dist",  "(12,2,2)", LRC_VAR_P301_CAUCHY,              12U, 2U, 2U, FROB16_KEY_5B_PACKED, false},
-        {"lrc301_cauchy_opt_dist",  "(16,2,4)", LRC_VAR_P301_CAUCHY,              16U, 2U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc305_h3_certified",     "(16,2,3)", LRC_VAR_P305_H3_CERTIFIED,        16U, 2U, 3U, FROB16_KEY_5B_PACKED, false},
-        {"lrc308_h4_orbit_1b",      "(16,2,4)", LRC_VAR_P308_H4_ORBIT,            16U, 2U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc309_h4_shift4_a4",     "(16,2,4)", LRC_VAR_P309_H4_SHIFT4,           16U, 2U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1001_as_pack4_lw",     "(16,2,4)", LRC_VAR_ARENA_AS_PACK4_LW,        16U, 2U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1002_as_pack4_rf",     "(16,2,4)", LRC_VAR_ARENA_AS_PACK4_RF,        16U, 2U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1003_frob16_ondemand", "(32,4,4)", LRC_VAR_ARENA_FROB16_ONDEMAND,    32U, 4U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1004_frob16_orbit_5b", "(32,4,4)", LRC_VAR_ARENA_FROB16_ORBIT_SORTED,32U, 4U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1004_frob16_orbit_8b", "(32,4,4)", LRC_VAR_ARENA_FROB16_ORBIT_SORTED,32U, 4U, 4U, FROB16_KEY_8B_U64,    false},
-        {"lrc1005_d32_transpose",   "(32,4,4)", LRC_VAR_ARENA_D32_TRANSPOSE,      32U, 4U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1006_a32_transpose",   "(32,4,4)", LRC_VAR_ARENA_A32_TRANSPOSE,      32U, 4U, 4U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1007_d64_transpose",   "(64,8,8)", LRC_VAR_ARENA_D64_TRANSPOSE,      64U, 8U, 8U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1008_a64_transpose",   "(64,8,8)", LRC_VAR_ARENA_A64_TRANSPOSE,      64U, 8U, 8U, FROB16_KEY_5B_PACKED, false},
-        {"lrc1009_scalar_64_8_8",   "(64,8,8)", LRC_VAR_ARENA_SCALAR_64_8_8,      64U, 8U, 8U, FROB16_KEY_5B_PACKED, false}
+        {"lrc300_mr_sumrank",      "(12,2,2)", LRC_VAR_P300_SUMRANK, 12U, 2U, 2U, false},
+        {"lrc300_mr_sumrank",      "(16,2,4)", LRC_VAR_P300_SUMRANK, 16U, 2U, 4U, true},
+        {"lrc300_mr_sumrank",      "(32,4,4)", LRC_VAR_P300_SUMRANK, 32U, 4U, 4U, false},
+        {"lrc301_cauchy_opt_dist", "(12,2,2)", LRC_VAR_P301_CAUCHY,  12U, 2U, 2U, false},
+        {"lrc301_cauchy_opt_dist", "(16,2,4)", LRC_VAR_P301_CAUCHY,  16U, 2U, 4U, false}
     };
 
     const LynxCpuIsa best_isa = lynx_detected_isa();
@@ -2552,43 +2514,6 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
         std::fprintf(stderr, "[bench_adapter_lynx] Missing best_isa kernel table\n");
         return false;
     }
-
-    // Build BOTH 5B (8.89 MiB) and 8B (9.61 MiB) FROB16_ORBIT_SORTED tables once under zero-alloc audit!
-    AlignedBuffer frob5_storage, frob8_storage, frob_scratch;
-    Frob16OrbitTable frob5_tbl{}, frob8_tbl{};
-    uint64_t frob5_build_ns = 0ULL, frob8_build_ns = 0ULL;
-    {
-        const size_t s5 = frob16_orbit_storage_bytes(FROB16_KEY_5B_PACKED);
-        const size_t s8 = frob16_orbit_storage_bytes(FROB16_KEY_8B_U64);
-        const size_t sc = frob16_orbit_build_scratch_bytes();
-        if (!frob5_storage.allocate(s5, 64U) || !frob8_storage.allocate(s8, 64U) || !frob_scratch.allocate(sc, 64U)) {
-            return false;
-        }
-        lynx_hash_t sha5{}, sha8{};
-        alloc_audit_begin();
-        const uint64_t t5 = steady_now_ns();
-        const LynxResult r5 = frob16_orbit_table_build(
-            FROB16_SEED_KUMMER_VK, FROB16_KEY_5B_PACKED,
-            frob5_storage.data(), s5, frob_scratch.data(), sc, &frob5_tbl, &sha5);
-        frob5_build_ns = steady_now_ns() - t5;
-        const uint64_t t8 = steady_now_ns();
-        const LynxResult r8 = frob16_orbit_table_build(
-            FROB16_SEED_KUMMER_VK, FROB16_KEY_8B_U64,
-            frob8_storage.data(), s8, frob_scratch.data(), sc, &frob8_tbl, &sha8);
-        frob8_build_ns = steady_now_ns() - t8;
-        const AllocWindowCounts wc_f = alloc_audit_end();
-        if (r5 != LYNX_SUCCESS || r8 != LYNX_SUCCESS || !check_zero_alloc(out, "frob16_orbit_table_build", wc_f) ||
-            std::memcmp(sha5.bytes, sha8.bytes, LYNX_HASH_BYTES) != 0) {
-            std::fprintf(stderr, "[bench_adapter_lynx] frob16_orbit_table_build failed r5=%d r8=%d\n",
-                         static_cast<int>(r5), static_cast<int>(r8));
-            return false;
-        }
-        std::printf("[bench_adapter_lynx] [FROB16] Built 251,895-orbit tables: 5B=%zu B (alloc=%zu B, %.1f ms) | 8B=%zu B (alloc=%zu B, %.1f ms) sha=%s\n",
-                    frob5_tbl.logical_bytes, frob5_storage.size(), static_cast<double>(frob5_build_ns) * 1e-6,
-                    frob8_tbl.logical_bytes, frob8_storage.size(), static_cast<double>(frob8_build_ns) * 1e-6,
-                    hash_to_hex(sha5, 8U).c_str());
-    }
-
     for (const auto& sp : specs) {
         const std::vector<LynxCpuIsa> isas =
             (cli.isa_sweep || (cli.smoke && sp.isa_smoke_rep))
@@ -2598,9 +2523,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
         // Use canonical frozen C11 wire_hash for active persistent LRC profiles (300/301/305/308/309),
         // and deterministic domain-tagged SHA-256 for non-wire ARENA-PROMOTE challengers 1001..1009.
         lynx_hash_t wire_hash{};
-        const bool is_active_lrc = (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P301_CAUCHY ||
-                                    sp.var == LRC_VAR_P305_H3_CERTIFIED || sp.var == LRC_VAR_P308_H4_ORBIT ||
-                                    sp.var == LRC_VAR_P309_H4_SHIFT4);
+        const bool is_active_lrc = (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P301_CAUCHY);
         if (is_active_lrc) {
             lynx_config_t wcfg{};
             wcfg.struct_size = sizeof(wcfg);
@@ -2627,9 +2550,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
         if (!plan) return false;
         const uint64_t p0 = steady_now_ns();
         alloc_audit_begin();
-        const LynxResult ir = (sp.var == LRC_VAR_ARENA_FROB16_ONDEMAND || sp.var == LRC_VAR_ARENA_FROB16_ORBIT_SORTED)
-            ? lrc_plan_init_frob16(sp.var, FROB16_SEED_KUMMER_VK, &wire_hash, plan.get())
-            : lrc_plan_init(sp.var, sp.k, sp.l, sp.r, &wire_hash, plan.get());
+        const LynxResult ir = lrc_plan_init(sp.var, sp.k, sp.l, sp.r, &wire_hash, plan.get());
         const AllocWindowCounts wc_init = alloc_audit_end();
         uint64_t plan_ns = steady_now_ns() - p0;
         if (ir != LYNX_SUCCESS || !check_zero_alloc(out, sp.variant_name, wc_init)) {
@@ -2638,22 +2559,8 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
             return false;
         }
 
-        const Frob16OrbitTable* active_frob_tbl = nullptr;
-        uint64_t extra_table_logical = 0ULL;
-        uint64_t extra_table_alloc = 0ULL;
-        if (sp.var == LRC_VAR_ARENA_FROB16_ORBIT_SORTED) {
-            active_frob_tbl = (sp.frob_key_mode == FROB16_KEY_5B_PACKED) ? &frob5_tbl : &frob8_tbl;
-            extra_table_logical = active_frob_tbl->logical_bytes;
-            extra_table_alloc = (sp.frob_key_mode == FROB16_KEY_5B_PACKED) ? frob5_storage.size() : frob8_storage.size();
-            plan_ns += (sp.frob_key_mode == FROB16_KEY_5B_PACKED) ? frob5_build_ns : frob8_build_ns;
-#if defined(LYNX_BENCH_HAS_FROB16_ATTACH) && LYNX_BENCH_HAS_FROB16_ATTACH
-            if (lrc_plan_attach_frob16_orbit_table(plan.get(), active_frob_tbl) != LYNX_SUCCESS) {
-                std::fprintf(stderr, "[bench_adapter_lynx] lrc_plan_attach_frob16_orbit_table failed\n");
-                return false;
-            }
-#endif
-        }
-
+        const uint64_t extra_table_logical = 0ULL;
+        const uint64_t extra_table_alloc = 0ULL;
         const std::string wh = hash_to_hex(plan->wire_hash, 8U);
         const uint32_t n = plan->n;
         const uint32_t gpar0 = plan->k + plan->l;
@@ -3032,10 +2939,9 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                             }
 
                             const uint64_t g0 = steady_now_ns();
-                            if (use_frob_orbit && active_frob_tbl != nullptr) {
-                                for (uint32_t i = 0U; i < n; ++i) in_s[i] = ref_shards[static_cast<size_t>(ps) * n + i].data();
-                                for (uint32_t e : erased) in_s[e] = nullptr;
-                            } else {
+                            (void)use_frob_orbit;
+                            (void)in_s;
+                            {
                                 std::fill(hp.begin(), hp.end(), nullptr);
                                 for (uint32_t h = 0U; h < n; ++h) {
                                     for (uint32_t s = 0U; s < plan->alpha; ++s) {
@@ -3051,11 +2957,9 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                             for (auto& ob : outs) ob.poison(0x55);
                             alloc_audit_begin();
                             const uint64_t x0 = steady_now_ns();
-                            const LynxResult rr = (use_frob_orbit && active_frob_tbl != nullptr)
-                                ? lrc_decode_erased_frob16_orbit(plan.get(), active_frob_tbl, kt, erased.data(), ne,
-                                                                 in_s.data(), out_ptrs.data(), static_cast<size_t>(s_eff), ws.data(), dec_ws_b)
-                                : lrc_repair_subpackets(plan.get(), kt, erased.data(), ne,
-                                                        hp.data(), out_ptrs.data(), static_cast<size_t>(s_eff), ws.data(), rep_ws_b);
+                            (void)dec_ws_b;
+                            const LynxResult rr = lrc_repair_subpackets(plan.get(), kt, erased.data(), ne,
+                                                                        hp.data(), out_ptrs.data(), static_cast<size_t>(s_eff), ws.data(), rep_ws_b);
                             const uint64_t exec_ns = steady_now_ns() - x0;
                             const AllocWindowCounts wc_r = alloc_audit_end();
                             if (rr != LYNX_SUCCESS || !check_zero_alloc(out, "lrc_repair", wc_r)) {
@@ -3095,15 +2999,15 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                     if (!run_lrc_repair({0U}, "repair_single", "single", &target0_io, false)) return false;
                     // 2. Single global parity repair (target k + l)
                     if (!run_lrc_repair({gpar0}, "repair_single_parity", "single", &gpar0_io,
-                                        sp.var == LRC_VAR_ARENA_FROB16_ORBIT_SORTED)) return false;
+                                        false)) return false;
                     // 3. Same-group pair
                     if (!run_lrc_repair(pair_same_er, "repair_pair_same_group", "pair", nullptr,
-                                        sp.var == LRC_VAR_ARENA_FROB16_ORBIT_SORTED)) return false;
+                                        false)) return false;
                     // 4. Cross-group pair
                     if (!run_lrc_repair(pair_cross_er, "repair_pair_cross_group", "pair", nullptr, false)) return false;
                     // 5. Multi-node decode (genuine reduced-cost-4 6-erasure witness on FROB16 5B & 8B!)
                     if (!run_lrc_repair(multi_er, "decode_multi", "multi", nullptr,
-                                        sp.var == LRC_VAR_ARENA_FROB16_ORBIT_SORTED)) return false;
+                                        false)) return false;
 
                     // 6. Axis 7 + Axis 2 heal_auth_ec: zero-memcpy rotating cold-ring heal + FULL forged-digest proofs!
                     {
@@ -3116,12 +3020,12 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                         const uint64_t log_b = static_cast<uint64_t>(n) * s_eff;
                         const uint64_t phys_b = aligned_4k_stripe_phys_bytes(n, s_eff);
 
-                        const bool use_p308_e3 = (sp.var == LRC_VAR_P308_H4_ORBIT);
+                        const bool use_p308_e3 = false;
                         const bool use_auth_pmds = ((plan->caps & LYNX_CAP_AUTH_PMDS) != 0ULL) &&
-                                                   (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P305_H3_CERTIFIED);
-                        const bool use_bdd = (!use_p308_e3) && (!use_auth_pmds) &&
+                                                   (sp.var == LRC_VAR_P300_SUMRANK);
+                        const bool use_bdd = (!use_auth_pmds) &&
                                              ((plan->caps & LYNX_CAP_BDD) != 0ULL) &&
-                                             (sp.var == LRC_VAR_P301_CAUCHY || sp.var == LRC_VAR_P309_H4_SHIFT4);
+                                             (sp.var == LRC_VAR_P301_CAUCHY);
 
                         if (use_p308_e3 || use_auth_pmds || use_bdd) {
                             // Positive e=1 silent corruption heal rotating across pre-corrupted cold-ring slots!
@@ -3147,11 +3051,8 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
 
                                 alloc_audit_begin();
                                 const uint64_t h0 = steady_now_ns();
-                                const LynxResult hr = use_p308_e3
-                                    ? lrc_p308_auth_locate_e3(plan.get(), kt, &sauth, rw_views.data(),
-                                                              static_cast<size_t>(s_eff), &report, true, ws.data(), ec_ws_b)
-                                    : lrc_locate_and_correct(plan.get(), kt, &ec, &sauth, nullptr, 0U, rw_views.data(),
-                                                             static_cast<size_t>(s_eff), &report, true, ws.data(), ec_ws_b);
+                                const LynxResult hr = lrc_locate_and_correct(plan.get(), kt, &ec, &sauth, nullptr, 0U, rw_views.data(),
+                                                                             static_cast<size_t>(s_eff), &report, true, ws.data(), ec_ws_b);
                                 const uint64_t heal_ns = steady_now_ns() - h0;
                                 const AllocWindowCounts wc_h = alloc_audit_end();
 
@@ -3202,11 +3103,8 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
 
                             alloc_audit_begin();
                             const uint64_t f0 = steady_now_ns();
-                            const LynxResult br = use_p308_e3
-                                ? lrc_p308_auth_locate_e3(plan.get(), kt, &bad_auth, rw_views.data(),
-                                                          static_cast<size_t>(s_eff), &bad_rep, true, ws.data(), ec_ws_b)
-                                : lrc_locate_and_correct(plan.get(), kt, &ec, &bad_auth, nullptr, 0U, rw_views.data(),
-                                                         static_cast<size_t>(s_eff), &bad_rep, true, ws.data(), ec_ws_b);
+                            const LynxResult br = lrc_locate_and_correct(plan.get(), kt, &ec, &bad_auth, nullptr, 0U, rw_views.data(),
+                                                                         static_cast<size_t>(s_eff), &bad_rep, true, ws.data(), ec_ws_b);
                             const uint64_t rej_ns = steady_now_ns() - f0;
                             const AllocWindowCounts wc_f = alloc_audit_end();
                             const uint64_t mut_pay = count_mutated_bytes_all(rw_copy, orig_snap, n, static_cast<size_t>(s_eff));
@@ -3402,8 +3300,8 @@ int main(int argc, char** argv) {
         lynx_config_t cfg{};
         cfg.struct_size = sizeof(cfg);
         cfg.family = LYNX_CODE_CLAY;
-        cfg.profile = LYNX_PROFILE_CLAY_STANDARD;
-        cfg.layout = LYNX_LAYOUT_HELPER_MINIMAX;
+        cfg.profile = LYNX_CLAY_SHARED16;
+        cfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
         cfg.k = 10U;
         cfg.r = 4U;
         cfg.shard_bytes = 262144ULL;
