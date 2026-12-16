@@ -1204,7 +1204,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512(
         return;
     }
     const uint32_t step = 4u * s;
-    constexpr std::size_t kSub = 512u;
+    constexpr std::size_t kSub = 128u;
     alignas(64) uint8_t fbuf[16u * kSub];
 
     ClayEncodeGroupQ4Args lg[3]{};
@@ -1251,6 +1251,9 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512(
                 }
             }
             for (uint32_t gi = 0u; gi < fargs->n_grps; ++gi) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t j = 0u; j < lg[gi].real_cnt; ++j) {
                     if (base_d[gi][j] != nullptr) {
                         lg[gi].data_ptrs[j] = base_d[gi][j] + off;
@@ -1263,6 +1266,9 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512(
                 clay_encode_group_q4_avx512(&lg[gi]);
             }
             if (fargs->uncouple != nullptr) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t u = 0u; u < 4u; ++u) {
                     lu.parity_ptrs[u] = base_p[u] + off;
                 }

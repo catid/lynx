@@ -1005,19 +1005,19 @@ std::size_t lrc_workspace_bytes_mt(
     return geom.mt_total_bytes;
 }
 
-LynxResult lrc_encode(
+namespace {
+
+LYNX_NOINLINE LynxResult preflight_lrc_encode(
     const LrcPlan*        plan,
-    const KernelTable*    kt,
+    const KernelTable&    kref,
     const uint8_t* const* data_shards,
     uint8_t* const*       local_parities,
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     void*                 workspace,
-    std::size_t           workspace_bytes) noexcept {
-    if (!lrc_plan_valid(plan) || data_shards == nullptr ||
-        local_parities == nullptr || global_parities == nullptr) {
-        return LYNX_INVALID_ARGUMENT;
-    }
+    std::size_t           workspace_bytes,
+    uint8_t**             out_ws,
+    std::size_t*          out_ws_avail) noexcept {
     if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
         return LYNX_INVALID_SIZE;
     }
@@ -1038,9 +1038,6 @@ LynxResult lrc_encode(
         return LYNX_INVALID_ARGUMENT;
     }
 
-    const KernelTable& kref = resolve_kt(kt);
-
-    /* Validate workspace disjointness from all live control/descriptor metadata & attached orbit table */
     if (spans_overlap(workspace, workspace_bytes, plan, sizeof(*plan)) ||
         overlaps_attached_orbit_table(plan, workspace, workspace_bytes) ||
         spans_overlap(workspace, workspace_bytes, &kref, sizeof(kref)) ||
@@ -1050,7 +1047,6 @@ LynxResult lrc_encode(
         return LYNX_OVERLAP;
     }
 
-    /* Validate every input and output pointer & strict disjointness BEFORE mutating any output */
     for (uint32_t i = 0u; i < plan->k; ++i) {
         if (data_shards[i] == nullptr || !span_valid(data_shards[i], shard_bytes)) {
             return LYNX_INVALID_ARGUMENT;
@@ -1101,7 +1097,35 @@ LynxResult lrc_encode(
     if (ws == nullptr) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
+    *out_ws = ws;
+    *out_ws_avail = ws_avail;
+    return LYNX_SUCCESS;
+}
 
+} // namespace
+
+LynxResult lrc_encode(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    if (!lrc_plan_valid(plan) || data_shards == nullptr ||
+        local_parities == nullptr || global_parities == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const KernelTable& kref = resolve_kt(kt);
+    uint8_t* ws = nullptr;
+    std::size_t ws_avail = 0u;
+    const LynxResult prc = preflight_lrc_encode(
+        plan, kref, data_shards, local_parities, global_parities,
+        shard_bytes, workspace, workspace_bytes, &ws, &ws_avail);
+    if (prc != LYNX_SUCCESS) {
+        return prc;
+    }
     if (is_active_variant(plan->variant)) {
         return encode_active(plan, kref, data_shards, local_parities, global_parities, shard_bytes, ws, ws_avail);
     }

@@ -72,12 +72,12 @@
       "name": "Cheetah-RS (Fixed-Rate MDS RS and Shard-EC Ceiling)",
       "repo": "https://github.com/catid/cheetah.git",
       "ref": "main",
-      "commit": "632893ea3dfe5fd653ca728ffa455b4bf5ec004d",
+      "commit": "2fd6eab9eb74f5391efd24584a6a2e94061d98cf",
       "pinned_revisions": [
         {"label": "v1.1.0", "commit": "6ec66729c2a00769744c80d5d1c86445b14bcdff"},
         {"label": "v2.1.0", "commit": "99383d013ca974aad82ab524697254e96ca796ac"},
         {"label": "v2.1_pre_nw", "commit": "38dd215db6a0a65b87636ad704d07cb369f0b11f"},
-        {"label": "main", "commit": "632893ea3dfe5fd653ca728ffa455b4bf5ec004d"}
+        {"label": "main", "commit": "2fd6eab9eb74f5391efd24584a6a2e94061d98cf"}
       ],
       "license": "BSD-3-Clause",
       "compile_target": true,

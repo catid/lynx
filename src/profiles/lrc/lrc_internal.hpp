@@ -421,6 +421,21 @@ LynxResult verify_active(
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept;
 
+LynxResult verify_active_ec(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* all_shards,
+    std::size_t           shard_bytes,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept;
+
+LynxResult verify_p308_k64(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* all_shards,
+    std::size_t           shard_bytes,
+    uint8_t*              ws) noexcept;
+
 LynxResult plan_repair_active(
     const LrcPlan*  plan,
     const uint32_t* erased_nodes,

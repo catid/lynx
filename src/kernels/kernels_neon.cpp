@@ -1361,8 +1361,8 @@ constexpr T16AffTwiddlesNeon kT16DataTwNeon[4] = {
 template <bool kFull, bool kFirstGroup>
 LYNX_NOINLINE void neon_t16_inv_group_strip(
     const uint8_t* const*    LYNX_RESTRICT dm,
-    uint8_t                  (* LYNX_RESTRICT acc)[256],
-    uint8_t                  (* LYNX_RESTRICT dx_acc)[256],
+    uint8_t                  (* LYNX_RESTRICT acc)[128],
+    uint8_t                  (* LYNX_RESTRICT dx_acc)[128],
     const T16AffTwiddlesNeon&              tw,
     std::size_t                            base_off,
     std::size_t                            strip_len,
@@ -1411,8 +1411,8 @@ LYNX_NOINLINE void neon_t16_inv_group_strip(
 
 template <bool kFull>
 LYNX_NOINLINE void neon_t16_fwd_strip(
-    const uint8_t         (* LYNX_RESTRICT acc)[256],
-    const uint8_t         (* LYNX_RESTRICT dx_acc)[256],
+    const uint8_t         (* LYNX_RESTRICT acc)[128],
+    const uint8_t         (* LYNX_RESTRICT dx_acc)[128],
     uint8_t* const*       LYNX_RESTRICT y_out,
     uint8_t* const*       LYNX_RESTRICT dxor_out,
     bool                               xor_diag_into_y,
@@ -1542,16 +1542,16 @@ LYNX_NOINLINE void t16_cauchy145_neon(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept {
-    alignas(64) uint8_t acc_strip[16][256];
-    alignas(64) uint8_t dx_strip[16][256];
-    uint8_t (*dx_ptr)[256] = ((dxor_out != nullptr) || xor_diag_into_y) ? dx_strip : nullptr;
+    alignas(64) uint8_t acc_strip[16][128];
+    alignas(64) uint8_t dx_strip[16][128];
+    uint8_t (*dx_ptr)[128] = ((dxor_out != nullptr) || xor_diag_into_y) ? dx_strip : nullptr;
     std::size_t off = 0u;
-    for (; off + 256u <= bytes; off += 256u) {
-        neon_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwNeon[0], off, 256u, 16u);
-        neon_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwNeon[1], off, 256u, 16u);
-        neon_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwNeon[2], off, 256u, 16u);
-        neon_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwNeon[3], off, 256u, 16u);
-        neon_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 256u, 16u);
+    for (; off + 128u <= bytes; off += 128u) {
+        neon_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwNeon[0], off, 128u, 16u);
+        neon_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwNeon[1], off, 128u, 16u);
+        neon_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwNeon[2], off, 128u, 16u);
+        neon_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwNeon[3], off, 128u, 16u);
+        neon_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 128u, 16u);
     }
     const std::size_t full_rem = ((bytes - off) / 16u) * 16u;
     if (full_rem > 0u) {

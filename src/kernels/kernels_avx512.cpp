@@ -1843,8 +1843,13 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx512(
         return;
     }
 
-    alignas(64) uint8_t acc_lo[4][kAvx512Gf16AccStride];
-    alignas(64) uint8_t acc_hi[4][kAvx512Gf16AccStride];
+    alignas(64) uint8_t acc_lo_storage[4][kAvx512Gf16AccStride];
+    alignas(64) uint8_t acc_hi_storage[4][kAvx512Gf16AccStride];
+    auto* acc_lo = acc_lo_storage;
+    auto* acc_hi = acc_hi_storage;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(acc_lo), "+r"(acc_hi));
+#endif
     alignas(64) uint8_t x_lo[kAvx512Gf16AccStride];
     alignas(64) uint8_t x_hi[kAvx512Gf16AccStride];
     alignas(64) uint8_t x_01[kAvx512Gf16AccStride];
@@ -1905,17 +1910,22 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx512(
                 }
                 for (std::size_t j = 0u; j < rb; ++j) {
                     uint8_t* const out = outputs[r + j] + off;
+                    const uint8_t* alo = acc_lo[j];
+                    const uint8_t* ahi = acc_hi[j];
+#if defined(__GNUC__) || defined(__clang__)
+                    __asm__ volatile("" : "+r"(alo), "+r"(ahi));
+#endif
                     if (accumulate) {
                         for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
-                            const __m512i lo = _mm512_load_si512(acc_lo[j] + li);
-                            const __m512i hi = _mm512_load_si512(acc_hi[j] + li);
+                            const __m512i lo = _mm512_load_si512(alo + li);
+                            const __m512i hi = _mm512_load_si512(ahi + li);
                             _mm512_storeu_si512(out + i, _mm512_xor_si512(_mm512_loadu_si512(out + i), _mm512_unpacklo_epi8(lo, hi)));
                             _mm512_storeu_si512(out + i + 64u, _mm512_xor_si512(_mm512_loadu_si512(out + i + 64u), _mm512_unpackhi_epi8(lo, hi)));
                         }
                     } else {
                         for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
-                            const __m512i lo = _mm512_load_si512(acc_lo[j] + li);
-                            const __m512i hi = _mm512_load_si512(acc_hi[j] + li);
+                            const __m512i lo = _mm512_load_si512(alo + li);
+                            const __m512i hi = _mm512_load_si512(ahi + li);
                             _mm512_storeu_si512(out + i, _mm512_unpacklo_epi8(lo, hi));
                             _mm512_storeu_si512(out + i + 64u, _mm512_unpackhi_epi8(lo, hi));
                         }
@@ -2810,8 +2820,8 @@ constexpr T16AffTwiddles kT16DataTw[4] = {
 template <bool kFull, bool kFirstGroup>
 LYNX_NOINLINE void avx512_t16_inv_group_strip(
     const uint8_t* const* LYNX_RESTRICT dm,
-    uint8_t               (* LYNX_RESTRICT acc)[320],
-    uint8_t               (* LYNX_RESTRICT dx_acc)[320],
+    uint8_t               (* LYNX_RESTRICT acc)[128],
+    uint8_t               (* LYNX_RESTRICT dx_acc)[128],
     const T16AffTwiddles&              tw_in,
     std::size_t                        base_off,
     std::size_t                        strip_len,
@@ -2960,8 +2970,8 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
 
 template <bool kFull>
 LYNX_NOINLINE void avx512_t16_fwd_strip(
-    const uint8_t         (* LYNX_RESTRICT acc)[320],
-    const uint8_t         (* LYNX_RESTRICT dx_acc)[320],
+    const uint8_t         (* LYNX_RESTRICT acc)[128],
+    const uint8_t         (* LYNX_RESTRICT dx_acc)[128],
     uint8_t* const*       LYNX_RESTRICT y_out,
     uint8_t* const*       LYNX_RESTRICT dxor_out,
     bool                               xor_diag_into_y,
@@ -3166,34 +3176,38 @@ LYNX_NOINLINE void t16_cauchy145_avx512(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept {
-    alignas(64) uint8_t acc_strip[16][320];
-    alignas(64) uint8_t dx_strip[16][320];
-    uint8_t (*dx_ptr)[320] = ((dxor_out != nullptr) || xor_diag_into_y) ? dx_strip : nullptr;
+    alignas(64) uint8_t acc_strip[16][128];
+    alignas(64) uint8_t dx_strip[16][128];
+    uint8_t (*acc_ptr)[128] = acc_strip;
+    uint8_t (*dx_ptr)[128] = ((dxor_out != nullptr) || xor_diag_into_y) ? dx_strip : nullptr;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(acc_ptr), "+r"(dx_ptr));
+#endif
 
     std::size_t off = 0u;
-    for (; off + 256u <= bytes; off += 256u) {
-        avx512_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTw[0], off, 256u, static_cast<__mmask64>(~0ULL));
-        avx512_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTw[1], off, 256u, static_cast<__mmask64>(~0ULL));
-        avx512_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTw[2], off, 256u, static_cast<__mmask64>(~0ULL));
-        avx512_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTw[3], off, 256u, static_cast<__mmask64>(~0ULL));
-        avx512_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 256u, static_cast<__mmask64>(~0ULL));
+    for (; off + 128u <= bytes; off += 128u) {
+        avx512_t16_inv_group_strip<true, true>(data_in + 0u,  acc_ptr, dx_ptr, kT16DataTw[0], off, 128u, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, false>(data_in + 16u, acc_ptr, dx_ptr, kT16DataTw[1], off, 128u, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, false>(data_in + 32u, acc_ptr, dx_ptr, kT16DataTw[2], off, 128u, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, false>(data_in + 48u, acc_ptr, dx_ptr, kT16DataTw[3], off, 128u, static_cast<__mmask64>(~0ULL));
+        avx512_t16_fwd_strip<true>(acc_ptr, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 128u, static_cast<__mmask64>(~0ULL));
     }
     const std::size_t full_rem = ((bytes - off) / 64u) * 64u;
     if (full_rem > 0u) {
-        avx512_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTw[0], off, full_rem, static_cast<__mmask64>(~0ULL));
-        avx512_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTw[1], off, full_rem, static_cast<__mmask64>(~0ULL));
-        avx512_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTw[2], off, full_rem, static_cast<__mmask64>(~0ULL));
-        avx512_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTw[3], off, full_rem, static_cast<__mmask64>(~0ULL));
-        avx512_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, full_rem, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, true>(data_in + 0u,  acc_ptr, dx_ptr, kT16DataTw[0], off, full_rem, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, false>(data_in + 16u, acc_ptr, dx_ptr, kT16DataTw[1], off, full_rem, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, false>(data_in + 32u, acc_ptr, dx_ptr, kT16DataTw[2], off, full_rem, static_cast<__mmask64>(~0ULL));
+        avx512_t16_inv_group_strip<true, false>(data_in + 48u, acc_ptr, dx_ptr, kT16DataTw[3], off, full_rem, static_cast<__mmask64>(~0ULL));
+        avx512_t16_fwd_strip<true>(acc_ptr, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, full_rem, static_cast<__mmask64>(~0ULL));
         off += full_rem;
     }
     if (off < bytes) {
         const std::size_t rem = bytes - off;
-        avx512_t16_inv_group_strip<false, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTw[0], off, 64u, avx512_tail_mask(rem));
-        avx512_t16_inv_group_strip<false, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTw[1], off, 64u, avx512_tail_mask(rem));
-        avx512_t16_inv_group_strip<false, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTw[2], off, 64u, avx512_tail_mask(rem));
-        avx512_t16_inv_group_strip<false, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTw[3], off, 64u, avx512_tail_mask(rem));
-        avx512_t16_fwd_strip<false>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 64u, avx512_tail_mask(rem));
+        avx512_t16_inv_group_strip<false, true>(data_in + 0u,  acc_ptr, dx_ptr, kT16DataTw[0], off, 64u, avx512_tail_mask(rem));
+        avx512_t16_inv_group_strip<false, false>(data_in + 16u, acc_ptr, dx_ptr, kT16DataTw[1], off, 64u, avx512_tail_mask(rem));
+        avx512_t16_inv_group_strip<false, false>(data_in + 32u, acc_ptr, dx_ptr, kT16DataTw[2], off, 64u, avx512_tail_mask(rem));
+        avx512_t16_inv_group_strip<false, false>(data_in + 48u, acc_ptr, dx_ptr, kT16DataTw[3], off, 64u, avx512_tail_mask(rem));
+        avx512_t16_fwd_strip<false>(acc_ptr, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 64u, avx512_tail_mask(rem));
     }
 }
 

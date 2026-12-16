@@ -3991,14 +3991,18 @@ bool run_on_128k_pthread(bool (*fn)(void*) noexcept, void* arg) noexcept {
     }
 #endif
     if (pthread_attr_setstacksize(&attr, stk) != 0) {
-        pthread_attr_destroy(&attr);
+        (void)pthread_attr_destroy(&attr);
         return false;
     }
     ConstrainedStackJob job{fn, arg, false};
     pthread_t tid{};
     const int rc = pthread_create(&tid, &attr, &constrained_stack_entry, &job);
-    pthread_attr_destroy(&attr);
+    const int drc = pthread_attr_destroy(&attr);
     if (rc != 0) return false;
+    if (drc != 0) {
+        (void)pthread_join(tid, nullptr);
+        return false;
+    }
     if (pthread_join(tid, nullptr) != 0) return false;
     return job.ok;
 }
@@ -4056,7 +4060,9 @@ void LYNX_CALL parallel_for_128k_pthreads(
         } else {
             g_128k_pthread_spawn_failures.fetch_add(1u, std::memory_order_relaxed);
         }
-        pthread_attr_destroy(&attr);
+        if (pthread_attr_destroy(&attr) != 0) {
+            g_128k_pthread_spawn_failures.fetch_add(1u, std::memory_order_relaxed);
+        }
     }
     for (std::size_t i = 0u; i < eff_w; ++i) {
         if (spawned[i]) {
@@ -4777,8 +4783,13 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
 
     /* 7. P1-LX-STK-01..05 (B-P1-3 & B-P1-4): Execute Clay/Cyclic/LRC inside real 128 KiB OS pthread stacks! */
 #if defined(__linux__) && !LYNX_HAS_ACTIVE_SANITIZER
+    g_128k_pthread_spawn_failures.store(0u, std::memory_order_relaxed);
+    g_128k_pthread_spawn_total.store(0u, std::memory_order_relaxed);
     CHECK_TRUE(run_on_128k_pthread(&stack128k_all_families_body, nullptr),
                "P1-LX-STK-01..05 all families pass inside 128 KiB pthread caller + 128 KiB pthread workers!");
+    CHECK_TRUE(g_128k_pthread_spawn_failures.load(std::memory_order_relaxed) == 0u &&
+                   g_128k_pthread_spawn_total.load(std::memory_order_relaxed) > 0u,
+               "DB-P2-03 zero 128 KiB pthread spawn/join/attr failures across all families!");
 #endif
 
     return true;
@@ -4983,12 +4994,28 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
     /* arbitrary shard/tile sizes (n_st = 1, 3, 15, 16, 17, 47, 65, 256)      */
     /* ---------------------------------------------------------------------- */
     {
-        const uint32_t m7001[16]   = {1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31};
-        const uint32_t m10007[16]  = {0,1,2,3, 16,17,18,19, 32,33,34,35, 48,49,50,51};
-        const uint32_t mix_b50[16] = {3,4,5,6,7,8,9,10,11,12,13,14,15,16, 65,66};       // 14d+2p -> pd_mode==3
-        const uint32_t mix_12_4[16]= {4,5,6,7,8,9,10,11,12,13,14,15, 64,65,66,67};      // 12d+4p -> pd_mode==3 (multi-col)
-        const uint32_t mix_15_1[16]= {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14, 64};          // 15d+1p -> pd_mode==1 (B-P2-05)
-        const uint32_t* masks[5]   = {m7001, m10007, mix_b50, mix_12_4, mix_15_1};
+        const uint32_t m7001[16]       = {1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31};
+        const uint32_t m10007[16]      = {0,1,2,3, 16,17,18,19, 32,33,34,35, 48,49,50,51};
+        const uint32_t mix_b50[16]     = {3,4,5,6,7,8,9,10,11,12,13,14,15,16, 65,66};       // m1=14,m2=2 -> pd_mode==3
+        const uint32_t mix_12_4[16]    = {4,5,6,7,8,9,10,11,12,13,14,15, 64,65,66,67};      // m1=12,m2=4 -> pd_mode==3 (multi-col)
+        const uint32_t mix_15_1[16]    = {0, 65,66,67,68,69,70,71,72,73,74,75,76,77,78,79}; // DB-P2-01: m1=1,m2=15,m3=0 -> dd_mode==1 & pd_mode==1!
+        const uint32_t mix_15_1_col[16]= {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 64};         // DB-P2-01: m1=15,m2=1,m3=0 -> dd_mode==3 & pd_mode==3 (1-col Cross)!
+        const uint32_t mix_14_1_i1[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14, 64};          // m=15 (1 idle), m1=14,m2=1
+        const uint32_t* masks[7]       = {m7001, m10007, mix_b50, mix_12_4, mix_15_1, mix_15_1_col, mix_14_1_i1};
+
+        {
+            auto dp_chk = std::make_unique<T16ErasureDecodePlan>();
+            CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, mix_15_1, 16u, dp_chk.get(), setup_tmp.ptr, setup_tmp.bytes, true),
+                       "DB-P2-01 build mix_1_15 plan");
+            CHECK_TRUE(dp_chk->m1 == 1u && dp_chk->m2 == 15u && dp_chk->m3 == 0u &&
+                           dp_chk->dd_mode == 1u && dp_chk->pd_mode == 1u,
+                       "DB-P2-01 mix_1_15 hits exact m1=1, m2=15, dd_mode=1, pd_mode=1!");
+            CHECK_TRUE(build_t16_erasure_decode_plan(t16, kt, mix_15_1_col, 16u, dp_chk.get(), setup_tmp.ptr, setup_tmp.bytes, true),
+                       "DB-P2-01 build mix_15_1_col plan");
+            CHECK_TRUE(dp_chk->m1 == 15u && dp_chk->m2 == 1u && dp_chk->m3 == 0u &&
+                           dp_chk->dd_mode == 3u && dp_chk->pd_mode == 3u,
+                       "DB-P2-01 mix_15_1_col hits exact m1=15, m2=1, dd_mode=3, pd_mode=3 (1-col Cross)!");
+        }
 
         /* Check tiny subpackets (n_st = 1, 3, 15, 16, 17, 47, 65) directly via t16_encode_simd + t16_decode_erasures_staged_simd */
         const std::size_t subpkts[] = {16u, 48u, 240u, 256u, 272u, 752u, 1040u};
@@ -5012,7 +5039,7 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
             CHECK_TRUE(t16_encode_simd(t16, kt, d_in, p_out, sp_b, ws_t16_enc.ptr, ws_t16_enc.bytes) == LYNX_SUCCESS,
                        "T4-3 t16_encode_simd arbitrary subpacket");
 
-            for (uint32_t mi = 0u; mi < 5u; ++mi) {
+            for (uint32_t mi = 0u; mi < 7u; ++mi) {
                 const uint32_t* er = masks[mi];
                 const uint8_t* sh_in[80];
                 for (uint32_t i = 0u; i < 80u; ++i) sh_in[i] = ref[i].ptr;
@@ -5134,8 +5161,12 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
                 }
             }
 
-            /* B-P2-04: 63-worker (kMaxMtWorkers=63) shared const T16ErasureDecodePlan reuse & bytewise immutability! */
+            /* B-P2-04 & DB-P2-02: True 63-OS-thread FixedThreadPool(63u) shared const T16ErasureDecodePlan reuse,
+             * observed_worker_mask == (1ULL << 63) - 1, and bytewise immutability! */
             {
+                FixedThreadPool pool63(63u);
+                lynx_exec_t ex63_direct = pool63.make_exec(nullptr, 0u);
+
                 struct ParCheck63Ctx {
                     const FlatT16Plan*                t16;
                     const lynx_internal::KernelTable* kt;
@@ -5144,6 +5175,7 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
                     const AlignedBuf*                 ref;
                     std::size_t                       S;
                     std::size_t                       sp_b;
+                    std::atomic<uint64_t>             observed_worker_mask{0ULL};
                     AlignedBuf                        ws[63];
                     AlignedBuf                        outs[63][16];
                     LynxResult                        rc[63];
@@ -5167,9 +5199,12 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
                     for (uint32_t u = 0u; u < 16u; ++u) CHECK_TRUE(c63->outs[w][u].alloc(S63, 0xCCu), "B-P2-04 out63");
                     c63->rc[w] = LYNX_INVALID_ARGUMENT;
                 }
-                ex8.parallel_for(ex8.ctx, 63u, 63u,
-                    [](void* vctx, uint32_t, size_t begin, size_t end) LYNX_CALL noexcept {
+                ex63_direct.parallel_for(ex63_direct.ctx, 63u, 63u,
+                    [](void* vctx, uint32_t worker_id, size_t begin, size_t end) LYNX_CALL noexcept {
                         auto* c = static_cast<ParCheck63Ctx*>(vctx);
+                        if (worker_id < 63u) {
+                            c->observed_worker_mask.fetch_or(uint64_t{1u} << worker_id, std::memory_order_relaxed);
+                        }
                         for (size_t slot = begin; slot < end; ++slot) {
                             const uint8_t* sh_in[80];
                             for (uint32_t i = 0u; i < 80u; ++i) sh_in[i] = c->ref[i].ptr;
@@ -5183,8 +5218,11 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
                                 c->ws[slot].ptr, c->ws[slot].bytes, false, nullptr, nullptr, c->dp);
                         }
                     }, c63.get());
+                constexpr uint64_t kAll63WorkersMask = (uint64_t{1u} << 63u) - 1u;
+                CHECK_TRUE(c63->observed_worker_mask.load(std::memory_order_relaxed) == kAll63WorkersMask,
+                           "DB-P2-02 all 63 real OS worker IDs [0..62] concurrently observed!");
                 CHECK_TRUE(std::memcmp(dp.get(), dp_snap.get(), sizeof(T16ErasureDecodePlan)) == 0,
-                           "B-P2-04 const T16ErasureDecodePlan 0 bytes mutated across 63 worker tasks!");
+                           "B-P2-04 const T16ErasureDecodePlan 0 bytes mutated across 63 OS worker threads!");
                 for (uint32_t w = 0u; w < 63u; ++w) {
                     CHECK_TRUE(c63->rc[w] == LYNX_SUCCESS, "B-P2-04 63T slot LYNX_SUCCESS");
                     for (uint32_t u = 0u; u < 16u; ++u) {
@@ -5193,7 +5231,8 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
                     }
                 }
 
-                /* Also exercise cyclic_engine_decode_mt with workers=63 on S=163,840 B (640 stripes >= 63 workers)! */
+                /* Also exercise cyclic_engine_decode_mt with 63 real OS worker threads on S=163,840 B (640 stripes >= 63 workers)
+                 * across BOTH mix_15_1 (m1=1,m2=15,dd_mode=1,pd_mode=1) and mix_15_1_col (m1=15,m2=1,dd_mode=3,pd_mode=3)! */
                 constexpr std::size_t S_mt63 = 163840u;
                 std::size_t b63_dec = 0u;
                 CHECK_TRUE(cyclic_engine_workspace_bytes_mt(eng, CYCLIC_OP_DECODE_ERASURES, S_mt63, 63u, &b63_dec) == LYNX_SUCCESS, "B-P2-04 ws63_mt");
@@ -5209,34 +5248,117 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
                     else { pm63[i - 64u] = ref_mt63[i].ptr; }
                 }
                 CHECK_TRUE(cyclic_engine_encode(eng, dm63, pm63, S_mt63, ws63_e.ptr, ws63_e.bytes) == LYNX_SUCCESS, "B-P2-04 mt63 enc");
-                for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(io_mt63[i].ptr, ref_mt63[i].ptr, S_mt63);
-                for (uint32_t u = 0u; u < 16u; ++u) std::memset(io_mt63[mix_15_1[u]].ptr, 0x77, S_mt63);
-                lynx_exec_t ex63 = pool8.make_exec(ws63_mt.ptr, ws63_mt.bytes);
+
+                struct Pool63AuditCtx {
+                    FixedThreadPool*      pool;
+                    std::atomic<uint64_t> mask{0ULL};
+                } audit63{&pool63};
+
+                lynx_exec_t ex63 = pool63.make_exec(ws63_mt.ptr, ws63_mt.bytes);
+                ex63.ctx = &audit63;
                 ex63.workers = 63u;
-                ex63.parallel_for = [](void* pctx_raw, uint32_t w_req, size_t items, LynxTaskFn fn, void* tctx) LYNX_CALL noexcept {
-                    struct Mux63 { uint32_t w_req; size_t items; LynxTaskFn fn; void* tctx; } mux{w_req, items, fn, tctx};
-                    auto* pool = static_cast<FixedThreadPool*>(pctx_raw);
-                    lynx_exec_t pex = pool->make_exec(nullptr, 0u);
-                    const uint32_t eff = (w_req < items) ? w_req : static_cast<uint32_t>(items);
-                    pex.parallel_for(pex.ctx, 8u, eff,
-                        [](void* mraw, uint32_t, size_t wb, size_t we) LYNX_CALL noexcept {
-                            auto* m = static_cast<Mux63*>(mraw);
-                            const size_t nw = (m->w_req < m->items) ? m->w_req : m->items;
-                            for (size_t wid = wb; wid < we; ++wid) {
-                                const size_t b = (m->items * wid) / nw;
-                                const size_t e = (m->items * (wid + 1u)) / nw;
-                                m->fn(m->tctx, static_cast<uint32_t>(wid), b, e);
+                ex63.parallel_for = [](void* actx_raw, uint32_t w_req, size_t items, LynxTaskFn fn, void* tctx) LYNX_CALL noexcept {
+                    auto* a = static_cast<Pool63AuditCtx*>(actx_raw);
+                    struct WrapTask {
+                        Pool63AuditCtx* a;
+                        LynxTaskFn      fn;
+                        void*           tctx;
+                    } wt{a, fn, tctx};
+                    lynx_exec_t pex = a->pool->make_exec(nullptr, 0u);
+                    pex.parallel_for(pex.ctx, w_req, items,
+                        [](void* wraw, uint32_t wid, size_t b, size_t e) LYNX_CALL noexcept {
+                            auto* w = static_cast<WrapTask*>(wraw);
+                            if (wid < 63u) {
+                                w->a->mask.fetch_or(uint64_t{1u} << wid, std::memory_order_relaxed);
                             }
-                        }, &mux);
+                            w->fn(w->tctx, wid, b, e);
+                        }, &wt);
                 };
-                ex63.ctx = &pool8;
-                CHECK_TRUE(cyclic_engine_decode_mt(
-                               eng, iop63, mix_15_1, 16u, S_mt63, LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
-                               &ex63, ws63_mt.ptr, ws63_mt.bytes, nullptr, nullptr) == LYNX_SUCCESS,
-                           "B-P2-04 cyclic_engine_decode_mt 63-worker shared const plan");
+
+                const uint32_t* mt63_masks[2] = {mix_15_1, mix_15_1_col};
+                for (uint32_t mi = 0u; mi < 2u; ++mi) {
+                    audit63.mask.store(0ULL, std::memory_order_relaxed);
+                    for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(io_mt63[i].ptr, ref_mt63[i].ptr, S_mt63);
+                    for (uint32_t u = 0u; u < 16u; ++u) std::memset(io_mt63[mt63_masks[mi][u]].ptr, 0x77, S_mt63);
+                    CHECK_TRUE(cyclic_engine_decode_mt(
+                                   eng, iop63, mt63_masks[mi], 16u, S_mt63, LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
+                                   &ex63, ws63_mt.ptr, ws63_mt.bytes, nullptr, nullptr) == LYNX_SUCCESS,
+                               "B-P2-04 cyclic_engine_decode_mt 63-OS-thread shared const plan");
+                    CHECK_TRUE(audit63.mask.load(std::memory_order_relaxed) == kAll63WorkersMask,
+                               "DB-P2-02 cyclic_engine_decode_mt dispatched across all 63 real OS worker threads!");
+                    for (uint32_t i = 0u; i < 80u; ++i) {
+                        CHECK_TRUE(std::memcmp(io_mt63[i].ptr, ref_mt63[i].ptr, S_mt63) == 0,
+                                   "B-P2-04 cyclic_engine_decode_mt 63-OS-thread bit-exact");
+                    }
+                }
+            }
+
+            /* DA2-P1-05: Direct exact-sized workspace (t16_simd_decode_ws_bytes() == 1,352,192 B)
+             * unchecked staged decode across e=1, e=2 cross-group, e=2 same-group, and e=3..8 distinct-group! */
+            {
+                constexpr std::size_t S_da2 = 65536u;
+                constexpr std::size_t sp_da2 = S_da2 / 16u;
+                AlignedBuf ws_exact_dec(t16_simd_decode_ws_bytes());
+                CHECK_TRUE(ws_exact_dec.bytes == t16_simd_decode_ws_bytes(), "DA2-P1-05 exact ws bytes");
+                std::vector<AlignedBuf> ref_da2(80u), out_da2(8u);
+                const uint8_t* d_da2[64];
+                uint8_t* p_da2[16];
                 for (uint32_t i = 0u; i < 80u; ++i) {
-                    CHECK_TRUE(std::memcmp(io_mt63[i].ptr, ref_mt63[i].ptr, S_mt63) == 0,
-                               "B-P2-04 cyclic_engine_decode_mt 63-worker bit-exact");
+                    CHECK_TRUE(ref_da2[i].alloc(S_da2), "DA2-P1-05 alloc ref");
+                    if (i < 64u) {
+                        fill_prng(ref_da2[i].ptr, S_da2, 0xDA2105ULL + i);
+                        d_da2[i] = ref_da2[i].ptr;
+                    } else {
+                        p_da2[i - 64u] = ref_da2[i].ptr;
+                    }
+                }
+                for (uint32_t u = 0u; u < 8u; ++u) {
+                    CHECK_TRUE(out_da2[u].alloc(S_da2), "DA2-P1-05 alloc out");
+                }
+                CHECK_TRUE(t16_encode_simd(t16, kt, d_da2, p_da2, sp_da2, ws_t16_enc.ptr, ws_t16_enc.bytes) == LYNX_SUCCESS,
+                           "DA2-P1-05 encode");
+
+                struct CaseDa2 {
+                    uint32_t er[8];
+                    uint32_t cnt;
+                };
+                const CaseDa2 cases_da2[] = {
+                    {{0}, 1u},
+                    {{64}, 1u},
+                    {{0, 1}, 2u},
+                    {{0, 65}, 2u},
+                    {{0, 16}, 2u},
+                    {{0, 64}, 2u},
+                    {{0, 1, 2}, 3u},
+                    {{0, 1, 2, 3}, 4u},
+                    {{0, 1, 2, 3, 4}, 5u},
+                    {{0, 1, 2, 3, 4, 5}, 6u},
+                    {{0, 1, 2, 3, 4, 5, 6}, 7u},
+                    {{0, 1, 2, 3, 4, 5, 6, 7}, 8u},
+                };
+                for (const auto& cs : cases_da2) {
+                    const uint8_t* sh_in[80];
+                    for (uint32_t i = 0u; i < 80u; ++i) sh_in[i] = ref_da2[i].ptr;
+                    uint8_t* stg[8];
+                    for (uint32_t u = 0u; u < cs.cnt; ++u) {
+                        sh_in[cs.er[u]] = nullptr;
+                        std::memset(out_da2[u].ptr, 0xA5, S_da2);
+                        stg[u] = out_da2[u].ptr;
+                    }
+                    lynx_bench::alloc_audit_begin();
+                    const LynxResult rc = t16_decode_erasures_staged_simd(
+                        t16, kt, sh_in, cs.er, cs.cnt, sp_da2, stg,
+                        ws_exact_dec.ptr, ws_exact_dec.bytes,
+                        /*skip_final_verify=*/true,
+                        /*out_has_preverified_parity=*/nullptr,
+                        /*out_preverified_parity_rc=*/nullptr);
+                    const auto ac = lynx_bench::alloc_audit_end();
+                    CHECK_TRUE(rc == LYNX_SUCCESS, "DA2-P1-05 exact ws unchecked decode LYNX_SUCCESS");
+                    CHECK_TRUE(check_zero_hot_alloc(ac, "DA2-P1-05 zero hot alloc"), "DA2-P1-05 zero hot alloc");
+                    for (uint32_t u = 0u; u < cs.cnt; ++u) {
+                        CHECK_TRUE(std::memcmp(stg[u], ref_da2[cs.er[u]].ptr, S_da2) == 0,
+                                   "DA2-P1-05 exact ws unchecked decode bit-exact");
+                    }
                 }
             }
         }

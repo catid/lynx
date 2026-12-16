@@ -4010,7 +4010,11 @@ void LYNX_CALL cyc_mt_subk_repair_task(
     void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
     const size_t   b_ws_bytes = ctx->geom.backend_ws_bytes;
 
-    uint8_t* tile_outs[kMaxParity];
+    if (ctx->target_count > kT16Alpha) {
+        ctx->status[worker].fail_rc = LYNX_INTERNAL_ERROR;
+        return;
+    }
+    uint8_t* tile_outs[kT16Alpha];
     for (uint32_t i = 0u; i < ctx->target_count; ++i) {
         tile_outs[i] = stage_base + static_cast<size_t>(i) * ctx->geom.tile_shard_bytes;
     }

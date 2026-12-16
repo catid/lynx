@@ -772,7 +772,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
         return;
     }
     const uint32_t step = 4u * s;
-    constexpr std::size_t kSub = 512u;
+    constexpr std::size_t kSub = 128u;
     alignas(64) uint8_t fbuf[16u * kSub];
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {

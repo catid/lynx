@@ -557,7 +557,7 @@ LYNX_NOINLINE void clay_encode_group_q4_scalar(
         row_nz[r] = nz;
     }
 
-    constexpr std::size_t kTile = 256u;
+    constexpr std::size_t kTile = 64u;
     uint8_t fb[12][kTile];
 
     const uint32_t n_fib_tot  = alpha >> 2u;
@@ -710,7 +710,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_scalar(
         return;
     }
     const uint32_t step = 4u * s;
-    constexpr std::size_t kSub = 512u;
+    constexpr std::size_t kSub = 128u;
     alignas(64) uint8_t fbuf[16u * kSub];
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
@@ -791,7 +791,7 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_scalar(
     if (!jobs || job_count == 0u) {
         return;
     }
-    constexpr std::size_t kTile = 512u;
+    constexpr std::size_t kTile = 128u;
     uint8_t acc_buf[4][kTile];
     uint8_t pair_tmp[kTile];
 

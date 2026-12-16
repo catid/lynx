@@ -312,7 +312,7 @@ void init_as_pack4_plan(LrcPlan* plan, bool read_focused) noexcept {
 }
 
 /* Single-pass L2-strip-tiled encoder for AS_PACK4_LW (0 wires19, 0 temp buffers, 1 cold-DRAM read!). */
-void encode_as_pack4_lw_fast(
+LYNX_NOINLINE void encode_as_pack4_lw_fast(
     const LrcPlan*        plan,
     const KernelTable&    kt,
     const uint8_t* const* data_shards,
@@ -444,7 +444,7 @@ void encode_as_pack4_lw_fast(
  * Exploits Y-block binary transform + pure GF(2^8) diagonal a_mat + Rank-1 perturbation
  * 512 * E[u][r] * sum_i da[i]*z[i][u] (~11x fewer GF ops than dense 24x64 GF16 matvec!).
  */
-void encode_as_pack4_rf_matvec(
+LYNX_NOINLINE void encode_as_pack4_rf_matvec(
     const LrcPlan*        plan,
     const KernelTable&    kt,
     const uint8_t* const* data_shards,
@@ -2653,7 +2653,8 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
     std::size_t           shard_bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes,
-    std::size_t           out_pkt_stride = 0u) noexcept {
+    std::size_t           out_pkt_stride = 0u,
+    const uint8_t* const* direct_data_shards = nullptr) noexcept {
     const uint32_t h        = plan->r;
     const uint32_t n_g      = (plan->is_all_symbol != 0u) ? 10u : 9u;
     const uint32_t g_start  = (plan->is_all_symbol != 0u) ? 1u : 0u;
@@ -2727,7 +2728,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
             const std::size_t pkt_off = static_cast<std::size_t>(t) * o_stride + off;
             const uint8_t* in_d[64];
             for (uint32_t d = 0u; d < plan->k; ++d) {
-                in_d[d] = data_pkt_ptrs[d * h + t] + off;
+                in_d[d] = ((data_pkt_ptrs != nullptr) ? data_pkt_ptrs[d * h + t] : (direct_data_shards[d] + static_cast<std::size_t>(t) * pkt_b)) + off;
             }
             if (plan->base_field_bits == 16u) {
                 const uint8_t* grp_ptrs[4][9] = {};
@@ -2852,7 +2853,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
                 for (uint32_t s = 1u; s < n_g; ++s) {
                     const uint32_t ext_nd = group_slot_to_ext(plan, 0u, s);
                     l0_srcs[s - 1u] = (ext_nd < plan->k)
-                        ? (data_pkt_ptrs[ext_nd * h + t] + off)
+                        ? (((data_pkt_ptrs != nullptr) ? data_pkt_ptrs[ext_nd * h + t] : (direct_data_shards[ext_nd] + static_cast<std::size_t>(t) * pkt_b)) + off)
                         : (global_parities[ext_nd - (plan->k + plan->l)] + pkt_off);
                 }
                 kt.xor_multi_region(local_parities[0] + pkt_off, l0_srcs, n_g - 1u, len, false);
@@ -2861,7 +2862,7 @@ LYNX_NOINLINE void encode_transpose_stripe_pkts(
     }
 }
 
-void encode_transpose_stripe(
+LYNX_NOINLINE void encode_transpose_stripe(
     const LrcPlan*        plan,
     const KernelTable&    kt,
     const uint8_t* const* data_shards,
@@ -2870,15 +2871,9 @@ void encode_transpose_stripe(
     std::size_t           shard_bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
-    const uint32_t h        = plan->r;
-    const std::size_t pkt_b = shard_bytes / h;
-    const uint8_t* data_pkts[64 * 8];
-    for (uint32_t d = 0u; d < plan->k; ++d) {
-        for (uint32_t t = 0u; t < h; ++t) {
-            data_pkts[d * h + t] = data_shards[d] + static_cast<std::size_t>(t) * pkt_b;
-        }
-    }
-    encode_transpose_stripe_pkts(plan, kt, data_pkts, local_parities, global_parities, shard_bytes, ws, ws_bytes);
+    encode_transpose_stripe_pkts(
+        plan, kt, nullptr, local_parities, global_parities,
+        shard_bytes, ws, ws_bytes, 0u, data_shards);
 }
 
 /* Exact check of all local + h^2 global equations on D32/A32/D64/A64 */
@@ -6582,7 +6577,7 @@ LYNX_NOINLINE void encode_frob16_conj136_fast(
             mat8_uv[j * 32u + 16u + p] = plan->frob16_c8_b[j][p];
         }
     }
-    static constexpr std::size_t kConj136StripB = 128u;
+    static constexpr std::size_t kConj136StripB = 64u;
     alignas(64) uint8_t uv_storage[32][kConj136StripB];
     uint8_t* uv_rw[32];
     const uint8_t* uv_ro[32];
@@ -6607,6 +6602,36 @@ LYNX_NOINLINE void encode_frob16_conj136_fast(
     }
 }
 
+LYNX_NOINLINE void encode_frob16_gf16_matvec(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes) noexcept {
+    uint16_t mat[4 * 32];
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        std::memcpy(&mat[j * 32u], plan->c16[j], 32u * sizeof(uint16_t));
+    }
+    const std::size_t strip_b = 16384u;
+    for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+        const std::size_t rem = shard_bytes - off;
+        const std::size_t len = (rem < strip_b) ? rem : strip_b;
+        const uint8_t* in32[32];
+        for (uint32_t d = 0u; d < 32u; ++d) {
+            in32[d] = data_shards[d] + off;
+        }
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            kt.xor_multi_region(local_parities[g] + off, in32 + 8u * g, 8u, len, false);
+        }
+        uint8_t* out4[4] = {
+            global_parities[0] + off, global_parities[1] + off,
+            global_parities[2] + off, global_parities[3] + off
+        };
+        kt.gf16_matvec(mat, 4u, 32u, in32, out4, len, false);
+    }
+}
+
 LynxResult encode_challenger(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -6624,36 +6649,15 @@ LynxResult encode_challenger(
             encode_as_pack4_rf_matvec(plan, kt, data_shards, local_parities, global_parities, shard_bytes, ws, ws_bytes);
             return LYNX_SUCCESS;
         case LRC_VAR_ARENA_FROB16_ONDEMAND:
-        case LRC_VAR_ARENA_FROB16_ORBIT_SORTED: {
+        case LRC_VAR_ARENA_FROB16_ORBIT_SORTED:
             if (plan->frob16_has_conj_pairs != 0u &&
                 kt.frob16_conj136_prep != nullptr &&
                 kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) {
                 encode_frob16_conj136_fast(plan, kt, data_shards, local_parities, global_parities, shard_bytes);
-                return LYNX_SUCCESS;
-            }
-            uint16_t mat[4 * 32];
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                std::memcpy(&mat[j * 32u], plan->c16[j], 32u * sizeof(uint16_t));
-            }
-            const std::size_t strip_b = 16384u;
-            for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
-                const std::size_t rem = shard_bytes - off;
-                const std::size_t len = (rem < strip_b) ? rem : strip_b;
-                const uint8_t* in32[32];
-                for (uint32_t d = 0u; d < 32u; ++d) {
-                    in32[d] = data_shards[d] + off;
-                }
-                for (uint32_t g = 0u; g < 4u; ++g) {
-                    kt.xor_multi_region(local_parities[g] + off, in32 + 8u * g, 8u, len, false);
-                }
-                uint8_t* out4[4] = {
-                    global_parities[0] + off, global_parities[1] + off,
-                    global_parities[2] + off, global_parities[3] + off
-                };
-                kt.gf16_matvec(mat, 4u, 32u, in32, out4, len, false);
+            } else {
+                encode_frob16_gf16_matvec(plan, kt, data_shards, local_parities, global_parities, shard_bytes);
             }
             return LYNX_SUCCESS;
-        }
         case LRC_VAR_ARENA_D32_TRANSPOSE:
         case LRC_VAR_ARENA_A32_TRANSPOSE:
         case LRC_VAR_ARENA_D64_TRANSPOSE:

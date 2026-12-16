@@ -95,6 +95,94 @@ struct LrcVtcParityCtx {
     std::size_t        verify_ws_bytes;
 };
 
+LYNX_NOINLINE LynxResult verify_active_checked_ws(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint8_t* const* all_shards,
+    std::size_t           shard_bytes,
+    void*                 verify_ws,
+    std::size_t           verify_ws_bytes) noexcept {
+    const std::size_t need_ws = lrc_workspace_bytes(plan, LRC_OP_VERIFY, shard_bytes);
+    if (verify_ws == nullptr || !span_valid(verify_ws, verify_ws_bytes)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (verify_ws_bytes < need_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    std::size_t ws_avail = 0u;
+    uint8_t* ws = align_up_64(verify_ws, verify_ws_bytes, &ws_avail);
+    if (ws == nullptr) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    return verify_active_ec(plan, resolve_kt(kt), all_shards, shard_bytes, ws, ws_avail);
+}
+
+LYNX_NOINLINE LynxResult lrc_vtc_parity_cb_n64(
+    const LrcVtcParityCtx* pc,
+    const lynx_ro_t*       staged_shards,
+    std::size_t            n,
+    std::size_t            shard_bytes) noexcept {
+    const uint8_t* ptrs[64];
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    }
+    return verify_active_checked_ws(pc->plan, pc->kt, ptrs, shard_bytes, pc->verify_ws, pc->verify_ws_bytes);
+}
+
+LYNX_NOINLINE LynxResult lrc_vtc_parity_cb_wide(
+    const LrcVtcParityCtx* pc,
+    const lynx_ro_t*       staged_shards,
+    std::size_t            n,
+    std::size_t            shard_bytes) noexcept {
+    const uint8_t* ptrs[kLrcMaxNodes];
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    }
+    return verify_active_checked_ws(pc->plan, pc->kt, ptrs, shard_bytes, pc->verify_ws, pc->verify_ws_bytes);
+}
+
+LynxResult p308_vtc_parity_cb(
+    const void*      ctx,
+    std::size_t      ctx_bytes,
+    const lynx_ro_t* staged_shards,
+    std::size_t      k,
+    std::size_t      n,
+    std::size_t      shard_bytes) noexcept {
+    if (ctx == nullptr || ctx_bytes != sizeof(LrcVtcParityCtx) || staged_shards == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const LrcVtcParityCtx* pc = static_cast<const LrcVtcParityCtx*>(ctx);
+    if (!lrc_plan_valid(pc->plan) || pc->plan->k != k || pc->plan->n != n || n != 22u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const std::size_t need_ws = lrc_workspace_bytes(pc->plan, LRC_OP_VERIFY, shard_bytes);
+    if (pc->verify_ws == nullptr || !span_valid(pc->verify_ws, pc->verify_ws_bytes)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (pc->verify_ws_bytes < need_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    std::size_t ws_avail = 0u;
+    uint8_t* ws = align_up_64(pc->verify_ws, pc->verify_ws_bytes, &ws_avail);
+    if (ws == nullptr) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    const uint8_t* ptrs[22];
+    for (std::size_t i = 0u; i < 22u; ++i) {
+        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    }
+    return verify_p308_k64(pc->plan, resolve_kt(pc->kt), ptrs, shard_bytes, ws);
+}
+
 LynxResult lrc_vtc_parity_cb(
     const void*      ctx,
     std::size_t      ctx_bytes,
@@ -109,14 +197,10 @@ LynxResult lrc_vtc_parity_cb(
     if (!lrc_plan_valid(pc->plan) || pc->plan->k != k || pc->plan->n != n) {
         return LYNX_INVALID_ARGUMENT;
     }
-    const uint8_t* ptrs[kLrcMaxNodes];
-    for (std::size_t i = 0u; i < n; ++i) {
-        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    if (n <= 64u) {
+        return lrc_vtc_parity_cb_n64(pc, staged_shards, n, shard_bytes);
     }
-    return lrc_verify(pc->plan, pc->kt, ptrs, shard_bytes, pc->verify_ws, pc->verify_ws_bytes);
+    return lrc_vtc_parity_cb_wide(pc, staged_shards, n, shard_bytes);
 }
 
 /* ========================================================================== */
@@ -264,19 +348,83 @@ bool compute_scalar_syndromes(
  * vectors across ALL symbol lanes in a single pass over `0..num_syms-1`,
  * also returning the row-reduced echelon basis and pivot row indices for Generalized MK.
  */
-LYNX_NOINLINE uint32_t extract_syndrome_basis(
+LYNX_NOINLINE uint32_t extract_syndrome_basis_small8(
+    uint8_t* const* syn_rows,
+    uint32_t        m_rows,
+    std::size_t     num_syms,
+    uint32_t        bits,
+    uint32_t        max_dim,
+    uint16_t        out_basis[kMaxBasisDim][kMaxScalarSynRows]) noexcept {
+    uint16_t echelon[kMaxBasisDim][8];
+    uint32_t piv_row[kMaxBasisDim];
+    if (max_dim > kMaxBasisDim) {
+        max_dim = kMaxBasisDim;
+    }
+    if (max_dim > m_rows) {
+        max_dim = m_rows;
+    }
+
+    uint32_t dim = 0u;
+    uint16_t raw[8];
+    uint16_t vec[8];
+
+    for (std::size_t s = 0u; s < num_syms; ++s) {
+        uint16_t any_nz = 0u;
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            const uint16_t v = read_sym(syn_rows[r], s, bits);
+            raw[r] = v;
+            vec[r] = v;
+            any_nz = static_cast<uint16_t>(any_nz | v);
+        }
+        if (any_nz == 0u) {
+            continue;
+        }
+        for (uint32_t i = 0u; i < dim; ++i) {
+            const uint16_t f = vec[piv_row[i]];
+            if (f == 0u) {
+                continue;
+            }
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                if (echelon[i][r] != 0u) {
+                    vec[r] = static_cast<uint16_t>(vec[r] ^ field_mul(f, echelon[i][r], bits));
+                }
+            }
+        }
+        uint32_t pr = m_rows;
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            if (vec[r] != 0u) {
+                pr = r;
+                break;
+            }
+        }
+        if (pr == m_rows) {
+            continue;
+        }
+        const uint16_t inv_p = field_inv(vec[pr], bits);
+        for (uint32_t r = 0u; r < m_rows; ++r) {
+            out_basis[dim][r] = raw[r];
+            echelon[dim][r]   = (vec[r] != 0u) ? field_mul(vec[r], inv_p, bits) : 0u;
+        }
+        piv_row[dim] = pr;
+        ++dim;
+        if (dim == max_dim) {
+            break;
+        }
+    }
+    return dim;
+}
+
+LYNX_NOINLINE uint32_t extract_syndrome_basis_echelon(
     uint8_t* const* syn_rows,
     uint32_t        m_rows,
     std::size_t     num_syms,
     uint32_t        bits,
     uint32_t        max_dim,
     uint16_t        out_basis[kMaxBasisDim][kMaxScalarSynRows],
-    uint16_t        (*caller_echelon)[kMaxScalarSynRows] = nullptr,
-    uint32_t*       caller_piv_row = nullptr) noexcept {
-    uint16_t local_echelon[kMaxBasisDim][kMaxScalarSynRows];
-    uint32_t local_piv_row[kMaxBasisDim];
-    auto* const out_echelon = (caller_echelon != nullptr) ? caller_echelon : local_echelon;
-    uint32_t* const out_piv_row = (caller_piv_row != nullptr) ? caller_piv_row : local_piv_row;
+    uint16_t        out_echelon[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t        out_piv_row[kMaxBasisDim],
+    const uint8_t*  ws_syn_base = nullptr,
+    std::size_t     ws_stride   = 0u) noexcept {
     if (max_dim > kMaxBasisDim) {
         max_dim = kMaxBasisDim;
     }
@@ -291,7 +439,7 @@ LYNX_NOINLINE uint32_t extract_syndrome_basis(
     for (std::size_t s = 0u; s < num_syms; ++s) {
         uint16_t any_nz = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
-            const uint16_t v = read_sym(syn_rows[r], s, bits);
+            const uint16_t v = read_sym((syn_rows != nullptr) ? syn_rows[r] : (ws_syn_base + static_cast<std::size_t>(r) * ws_stride), s, bits);
             raw[r] = v;
             vec[r] = v;
             any_nz = static_cast<uint16_t>(any_nz | v);
@@ -333,6 +481,7 @@ LYNX_NOINLINE uint32_t extract_syndrome_basis(
     }
     return dim;
 }
+
 
 /* Form deterministic Vandermonde combination sum_{t=0}^{dim-1} x^t * basis[t] (x >= 1) */
 void build_vandermonde_probe(
@@ -638,7 +787,19 @@ bool verify_and_solve_support(
     uint32_t        basis_dim                       = 0u,
     const bool*     is_erased                       = nullptr,
     uint32_t        out_nz_err_nodes[8]             = nullptr,
-    uint32_t*       out_nz_err_cnt                  = nullptr) noexcept {
+    uint32_t*       out_nz_err_cnt                  = nullptr,
+    uint8_t*        ws_base                         = nullptr,
+    std::size_t     ws_stride                       = 0u) noexcept {
+    const auto syn_row_at = [&](uint32_t r) noexcept -> uint8_t* {
+        return (syn_rows != nullptr)
+            ? syn_rows[r]
+            : (ws_base + static_cast<std::size_t>(plan->n + r) * ws_stride);
+    };
+    const auto staged_buf_at = [&](uint32_t nd) noexcept -> uint8_t* {
+        return (staged_bufs != nullptr)
+            ? staged_bufs[nd]
+            : (ws_base + static_cast<std::size_t>(nd) * ws_stride);
+    };
     const uint32_t m_rows = plan->l + plan->r;
     const uint32_t bits   = plan->base_field_bits;
     if (m == 0u || m > m_rows || m_rows > kMaxScalarSynRows ||
@@ -648,12 +809,12 @@ bool verify_and_solve_support(
 
     /* Partition cand[0..m-1] into 1 local pivot per active group + ex_cnt = Delta(cand) <= r excess nodes */
     bool seen[kLrcMaxNodes]{};
-    uint32_t grp_act[kMaxScalarGroups];
+    uint8_t grp_act[kMaxScalarGroups];
     for (uint32_t g = 0u; g < plan->l; ++g) {
-        grp_act[g] = UINT32_MAX;
+        grp_act[g] = 0xFFu;
     }
-    uint32_t act_g[kMaxScalarGroups];
-    uint32_t act_piv_node[kMaxScalarGroups];
+    uint8_t  act_g[kMaxScalarGroups];
+    uint16_t act_piv_node[kMaxScalarGroups];
     uint32_t act_cnt = 0u;
 
     uint32_t ex_node[4];
@@ -668,10 +829,10 @@ bool verify_and_solve_support(
         seen[nd] = true;
         const uint32_t g = node_group_of(plan, nd);
         if (g < plan->l) {
-            if (grp_act[g] == UINT32_MAX) {
-                grp_act[g]            = act_cnt;
-                act_g[act_cnt]        = g;
-                act_piv_node[act_cnt] = nd;
+            if (grp_act[g] == 0xFFu) {
+                grp_act[g]            = static_cast<uint8_t>(act_cnt);
+                act_g[act_cnt]        = static_cast<uint8_t>(g);
+                act_piv_node[act_cnt] = static_cast<uint16_t>(nd);
                 ++act_cnt;
             } else {
                 if (ex_cnt >= plan->r) {
@@ -691,11 +852,11 @@ bool verify_and_solve_support(
         }
     }
 
-    uint32_t inact_g[kMaxScalarGroups];
+    uint8_t inact_g[kMaxScalarGroups];
     uint32_t inact_cnt = 0u;
     for (uint32_t g = 0u; g < plan->l; ++g) {
-        if (grp_act[g] == UINT32_MAX) {
-            inact_g[inact_cnt++] = g;
+        if (grp_act[g] == 0xFFu) {
+            inact_g[inact_cnt++] = static_cast<uint8_t>(g);
         }
     }
 
@@ -848,16 +1009,16 @@ bool verify_and_solve_support(
     /* Pass 1: Verify EVERY lane has zero residual across all inactive local rows & all r global rows */
     for (std::size_t s = 0u; s < num_syms; ++s) {
         for (uint32_t ii = 0u; ii < inact_cnt; ++ii) {
-            if (read_sym(syn_rows[inact_g[ii]], s, bits) != 0u) {
+            if (read_sym(syn_row_at(inact_g[ii]), s, bits) != 0u) {
                 return false;
             }
         }
         uint16_t g_rhs[4];
         for (uint32_t j = 0u; j < plan->r; ++j) {
-            g_rhs[j] = read_sym(syn_rows[plan->l + j], s, bits);
+            g_rhs[j] = read_sym(syn_row_at(plan->l + j), s, bits);
         }
         for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-            const uint16_t sv = read_sym(syn_rows[act_g[ai]], s, bits);
+            const uint16_t sv = read_sym(syn_row_at(act_g[ai]), s, bits);
             if (sv == 0u) {
                 continue;
             }
@@ -908,13 +1069,13 @@ bool verify_and_solve_support(
         for (std::size_t s = 0u; s < num_syms; ++s) {
             uint16_t any_nz = 0u;
             for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-                const uint16_t sv = read_sym(syn_rows[act_g[ai]], s, bits);
+                const uint16_t sv = read_sym(syn_row_at(act_g[ai]), s, bits);
                 piv_err[ai] = sv;
                 any_nz = static_cast<uint16_t>(any_nz | sv);
             }
             uint16_t g_rhs[4];
             for (uint32_t j = 0u; j < plan->r; ++j) {
-                const uint16_t gv = read_sym(syn_rows[plan->l + j], s, bits);
+                const uint16_t gv = read_sym(syn_row_at(plan->l + j), s, bits);
                 g_rhs[j] = gv;
                 any_nz = static_cast<uint16_t>(any_nz | gv);
             }
@@ -942,7 +1103,7 @@ bool verify_and_solve_support(
                             acc = static_cast<uint16_t>(acc ^ field_mul(coeff, rv, bits));
                         }
                     }
-                    xor_sym(staged_bufs[ex_node[k]], s, acc, bits);
+                    xor_sym(staged_buf_at(ex_node[k]), s, acc, bits);
                     ex_any[k] = static_cast<uint16_t>(ex_any[k] | acc);
                     if (ex_act_idx[k] != UINT32_MAX) {
                         piv_err[ex_act_idx[k]] = static_cast<uint16_t>(piv_err[ex_act_idx[k]] ^ acc);
@@ -950,7 +1111,7 @@ bool verify_and_solve_support(
                 }
             }
             for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-                xor_sym(staged_bufs[act_piv_node[ai]], s, piv_err[ai], bits);
+                xor_sym(staged_buf_at(act_piv_node[ai]), s, piv_err[ai], bits);
                 piv_any[ai] = static_cast<uint16_t>(piv_any[ai] | piv_err[ai]);
             }
         }
@@ -1176,8 +1337,8 @@ struct ErasureProjector {
     uint32_t num_intact_loc;
     uint32_t num_er_loc;
     uint32_t num_rem_glob;
-    uint32_t intact_loc_rows[kMaxScalarGroups];
-    uint32_t er_loc_rows[kMaxScalarGroups];
+    uint8_t  intact_loc_rows[kMaxScalarGroups];
+    uint8_t  er_loc_rows[kMaxScalarGroups];
     uint16_t loc_elim[kMaxScalarGroups][4];
     uint32_t g_piv_row[4];
     uint32_t rem_glob_rows[4];
@@ -1247,10 +1408,10 @@ bool init_erasure_projector(
 
     for (uint32_t g = 0u; g < plan->l; ++g) {
         if (er_piv_node[g] == UINT32_MAX) {
-            proj->intact_loc_rows[proj->num_intact_loc++] = g;
+            proj->intact_loc_rows[proj->num_intact_loc++] = static_cast<uint8_t>(g);
         } else {
             const uint32_t ei = proj->num_er_loc++;
-            proj->er_loc_rows[ei] = g;
+            proj->er_loc_rows[ei] = static_cast<uint8_t>(g);
             for (uint32_t j = 0u; j < plan->r; ++j) {
                 proj->loc_elim[ei][j] = h_entry(plan, plan->l + j, er_piv_node[g]);
             }
@@ -1349,7 +1510,7 @@ void apply_erasure_projector(
     }
 }
 
-void project_h_col(
+LYNX_NOINLINE void project_h_col(
     const LrcPlan*          plan,
     const ErasureProjector* proj,
     uint32_t                node,
@@ -1372,10 +1533,13 @@ uint32_t extract_projected_syndrome_basis(
     const ErasureProjector* proj,
     std::size_t             num_syms,
     uint32_t                max_dim,
-    uint16_t                out_proj_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint16_t                (*out_proj_basis)[kMaxScalarSynRows],
     uint16_t                out_raw_basis[kMaxBasisDim][kMaxScalarSynRows],
     uint16_t                out_proj_echelon[kMaxBasisDim][kMaxScalarSynRows],
-    uint32_t                out_proj_piv[kMaxBasisDim]) noexcept {
+    uint32_t                out_proj_piv[kMaxBasisDim],
+    uint32_t                max_proj_store_rows = kMaxBasisDim,
+    const uint8_t*          ws_syn_base         = nullptr,
+    std::size_t             ws_stride           = 0u) noexcept {
     const uint32_t m_rows = proj->m_rows;
     const uint32_t m_proj = proj->m_proj;
     const uint32_t bits   = proj->bits;
@@ -1394,7 +1558,10 @@ uint32_t extract_projected_syndrome_basis(
     for (std::size_t s = 0u; s < num_syms; ++s) {
         uint16_t any_nz = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
-            const uint16_t v = read_sym(syn_rows[r], s, bits);
+            const uint8_t* row_p = (syn_rows != nullptr)
+                ? syn_rows[r]
+                : (ws_syn_base + static_cast<std::size_t>(r) * ws_stride);
+            const uint16_t v = read_sym(row_p, s, bits);
             raw[r] = v;
             any_nz = static_cast<uint16_t>(any_nz | v);
         }
@@ -1433,7 +1600,9 @@ uint32_t extract_projected_syndrome_basis(
         }
         const uint16_t inv_p = field_inv(vec_p[pr], bits);
         for (uint32_t r = 0u; r < m_proj; ++r) {
-            out_proj_basis[dim][r]   = raw_p[r];
+            if (dim < max_proj_store_rows) {
+                out_proj_basis[dim][r] = raw_p[r];
+            }
             out_proj_echelon[dim][r] = (vec_p[r] != 0u) ? field_mul(vec_p[r], inv_p, bits) : 0u;
         }
         for (uint32_t r = 0u; r < m_rows; ++r) {
@@ -1754,6 +1923,8 @@ struct ScalarSearchCtx {
     const lynx_rw_t*        caller_shards;
     uint8_t* const*         syn_rows;
     uint8_t* const*         staged_bufs;
+    uint8_t*                ws_base;
+    std::size_t             ws_stride;
     const lynx_ro_t*        staged_ro;
     std::size_t             shard_bytes;
     bool                    saw_digest_failure;
@@ -1768,16 +1939,29 @@ struct ScalarSearchCtx {
     uint32_t                stat_sha_calls;
 };
 
+inline uint8_t* sctx_staged_at(const ScalarSearchCtx* ctx, uint32_t nd) noexcept {
+    return (ctx->staged_bufs != nullptr)
+        ? ctx->staged_bufs[nd]
+        : (ctx->ws_base + static_cast<std::size_t>(nd) * ctx->ws_stride);
+}
+
+inline uint8_t* sctx_syn_at(const ScalarSearchCtx* ctx, uint32_t r) noexcept {
+    return (ctx->syn_rows != nullptr)
+        ? ctx->syn_rows[r]
+        : (ctx->ws_base + static_cast<std::size_t>(ctx->plan->n + r) * ctx->ws_stride);
+}
+
 void revert_staged_nodes(
     const ScalarSearchCtx* ctx,
     const uint32_t*        cand,
     uint32_t               m) noexcept {
     for (uint32_t c = 0u; c < m; ++c) {
         const uint32_t nd = cand[c];
+        uint8_t* dst = sctx_staged_at(ctx, nd);
         if (ctx->is_erased[nd]) {
-            std::memset(ctx->staged_bufs[nd], 0, ctx->shard_bytes);
+            std::memset(dst, 0, ctx->shard_bytes);
         } else {
-            std::memcpy(ctx->staged_bufs[nd], ctx->caller_shards[nd].data, ctx->shard_bytes);
+            std::memcpy(dst, ctx->caller_shards[nd].data, ctx->shard_bytes);
         }
     }
 }
@@ -1841,6 +2025,62 @@ uint32_t effective_max_search_error_weight(const ScalarSearchCtx* ctx) noexcept 
         : mode_max;
 }
 
+LYNX_NOINLINE LynxResult verify_staged_data_digest_stream(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    uint8_t* const*         staged_bufs,
+    uint8_t*                ws_base,
+    std::size_t             ws_stride,
+    uint32_t                k,
+    std::size_t             shard_bytes) noexcept {
+    if (auth == nullptr) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (auth->struct_size != sizeof(lynx_integrity_t)) {
+        return LYNX_ABI_MISMATCH;
+    }
+    if (auth->scheme != LYNX_STRIPE_SHA256) {
+        return LYNX_AUTH_REQUIRED;
+    }
+    if (auth->leaves != nullptr || auth->leaf_count != 0u ||
+        (staged_bufs == nullptr && ws_base == nullptr) || k == 0u || k > LYNX_MAX_NODES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    constexpr uint64_t kStripeDigestHdrBytes =
+        static_cast<uint64_t>(LYNX_STRIPE_DIGEST_DOMAIN_BYTES) +
+        static_cast<uint64_t>(LYNX_HASH_BYTES) + UINT64_C(16);
+    if (static_cast<uint64_t>(shard_bytes) >
+        (integrity::kSha256MaxBytes - kStripeDigestHdrBytes) / static_cast<uint64_t>(k)) {
+        return LYNX_OVERFLOW;
+    }
+    for (uint32_t i = 0u; i < k; ++i) {
+        const uint8_t* p = (staged_bufs != nullptr)
+            ? staged_bufs[i]
+            : (ws_base + static_cast<std::size_t>(i) * ws_stride);
+        if (shard_bytes != 0u && p == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+    }
+    integrity::Sha256Ctx sha{};
+    integrity::stripe_digest_begin(&sha, wire_hash, auth->stripe_id, auth->generation);
+    for (uint32_t i = 0u; i < k; ++i) {
+        const uint8_t* p = (staged_bufs != nullptr)
+            ? staged_bufs[i]
+            : (ws_base + static_cast<std::size_t>(i) * ws_stride);
+        if (shard_bytes > 0u &&
+            !integrity::sha256_update_checked(&sha, p, shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+    }
+    uint8_t digest[LYNX_HASH_BYTES];
+    if (!integrity::sha256_final_checked(&sha, digest)) {
+        return LYNX_OVERFLOW;
+    }
+    return integrity::digest_equal_ct(digest, auth->expected_digest.bytes)
+        ? LYNX_SUCCESS
+        : LYNX_INTEGRITY_FAILURE;
+}
+
 bool try_accept_scalar_candidate(
     ScalarSearchCtx* ctx,
     const uint32_t*  cand,
@@ -1884,7 +2124,8 @@ bool try_accept_scalar_candidate(
     uint32_t actual_w    = 0u;
     if (!verify_and_solve_support(
             plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true,
-            ctx->syn_basis, ctx->basis_dim, ctx->is_erased, nz_nodes, &actual_w)) {
+            ctx->syn_basis, ctx->basis_dim, ctx->is_erased, nz_nodes, &actual_w,
+            ctx->ws_base, ctx->ws_stride)) {
         return false;
     }
     ++ctx->stat_full_solves;
@@ -1899,8 +2140,12 @@ bool try_accept_scalar_candidate(
             return false;
         }
         ++ctx->stat_sha_calls;
-        const LynxResult drc = integrity::verify_stripe_digest(
-            plan->wire_hash, ctx->auth, ctx->staged_ro, plan->k, ctx->shard_bytes);
+        const LynxResult drc = (ctx->staged_ro != nullptr)
+            ? integrity::verify_stripe_digest(
+                  plan->wire_hash, ctx->auth, ctx->staged_ro, plan->k, ctx->shard_bytes)
+            : verify_staged_data_digest_stream(
+                  plan->wire_hash, ctx->auth, ctx->staged_bufs, ctx->ws_base, ctx->ws_stride,
+                  plan->k, ctx->shard_bytes);
         if (drc != LYNX_SUCCESS) {
             ctx->saw_digest_failure = true;
             revert_staged_nodes(ctx, cand, m);
@@ -1946,10 +2191,10 @@ bool try_accept_scalar_candidate(
  *  M1a: 1+2 pool/zero-agg; M1b: 2 intact+1 pool; M1c: 3 intact; M0b: 2 zero-agg+1 pool;
  *  M0a: 3 zero-agg intact) with exact O(1) Delta(E union S) <= r - 1 pruning.
  */
-bool search_mixed_e3_pmds(
+LYNX_NOINLINE bool search_mixed_e3_pmds(
     ScalarSearchCtx*        ctx,
     const ErasureProjector* proj,
-    const uint16_t          proj_basis[kMaxBasisDim][kMaxScalarSynRows],
+    const uint16_t          (*proj_basis)[kMaxScalarSynRows],
     const uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
     uint32_t                proj_dim,
     uint32_t                er_delta,
@@ -1963,8 +2208,11 @@ bool search_mixed_e3_pmds(
     const uint32_t bits   = plan->base_field_bits;
     const uint32_t er_cnt = ctx->erased_count;
     const uint32_t r_lim  = plan->r - 1u;
+    if (plan->n > 64u || m_rows > 24u || m_p > 24u) {
+        return false;
+    }
 
-    bool grp_has_erasure[kMaxScalarGroups];
+    bool grp_has_erasure[24];
     std::memset(grp_has_erasure, 0, static_cast<std::size_t>(plan->l) * sizeof(bool));
     for (uint32_t i = 0u; i < er_cnt; ++i) {
         const uint32_t g = node_group_of(plan, ctx->erased_nodes[i]);
@@ -1974,7 +2222,7 @@ bool search_mixed_e3_pmds(
     }
 
     /* Erased-group & global survivor pool (every node added from pool raises Delta by +1) */
-    uint32_t pool[kLrcMaxNodes];
+    uint32_t pool[64];
     uint32_t pool_cnt = 0u;
     for (uint32_t u = 0u; u < plan->n; ++u) {
         if (ctx->is_erased[u]) {
@@ -1986,14 +2234,14 @@ bool search_mixed_e3_pmds(
         }
     }
 
-    uint32_t cand[kMaxScalarSynRows];
+    uint32_t cand[24];
     for (uint32_t i = 0u; i < er_cnt; ++i) {
         cand[i] = ctx->erased_nodes[i];
     }
 
-    uint16_t col0[kMaxScalarSynRows];
-    uint16_t col1[kMaxScalarSynRows];
-    uint16_t col2[kMaxScalarSynRows];
+    uint16_t col0[24];
+    uint16_t col1[24];
+    uint16_t col2[24];
 
     /* Subcase M0c (outside probe loop): all 3 errors in pool (Delta = er_delta + 3 <= r - 1 => r == 4, er_delta == 0) */
     if (plan->r == 4u && er_delta == 0u && pool_cnt >= 3u) {
@@ -2007,12 +2255,12 @@ bool search_mixed_e3_pmds(
             }
         }
         if (all_intact_zero) {
-            uint16_t b0[kMaxScalarSynRows];
-            uint16_t b1[kMaxScalarSynRows];
-            uint16_t pb0_a0[kMaxScalarSynRows];
-            uint16_t pb0_a1[kMaxScalarSynRows];
-            uint16_t c2_red[kMaxScalarSynRows];
-            uint16_t tmp_v[kMaxScalarSynRows];
+            uint16_t b0[24];
+            uint16_t b1[24];
+            uint16_t pb0_a0[24];
+            uint16_t pb0_a1[24];
+            uint16_t c2_red[24];
+            uint16_t tmp_v[24];
 
             for (uint32_t a = 0u; a < pool_cnt && !ctx->terminal_digest_reject; ++a) {
                 const uint32_t u0 = pool[a];
@@ -2114,17 +2362,17 @@ bool search_mixed_e3_pmds(
     }
 
     const uint32_t num_probes = (proj_dim == 1u) ? 1u : 19u;
-    uint16_t syn_probe[kMaxScalarSynRows];
-    uint16_t proj_s[kMaxScalarSynRows];
-    uint16_t rem_p[kMaxScalarSynRows];
-    uint16_t ch0[kMaxScalarSynRows];
-    uint16_t ch1[kMaxScalarSynRows];
+    uint16_t syn_probe[24];
+    uint16_t proj_s[24];
+    uint16_t rem_p[24];
+    uint16_t ch0[24];
+    uint16_t ch1[24];
 
     for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
         build_vandermonde_probe(syn_basis, proj_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
         apply_erasure_projector(proj, syn_probe, proj_s);
 
-        uint32_t intact_act[kMaxScalarGroups];
+        uint32_t intact_act[24];
         uint32_t intact_cnt = 0u;
         for (uint32_t g = 0u; g < plan->l; ++g) {
             if (!grp_has_erasure[g] && syn_probe[g] != 0u) {
@@ -2395,167 +2643,134 @@ bool search_mixed_e3_pmds(
     return false;
 }
 
-bool find_scalar_error_support(
-    ScalarSearchCtx* ctx,
-    uint32_t         out_err_nodes[8],
-    uint32_t*        out_err_cnt) noexcept {
+LYNX_NOINLINE bool collect_generalized_mk_support(
+    const ScalarSearchCtx*  ctx,
+    const ErasureProjector* proj,
+    const uint16_t          echelon[kMaxBasisDim][kMaxScalarSynRows],
+    const uint32_t          piv_row[kMaxBasisDim],
+    uint32_t                active_dim,
+    uint32_t                out_mk_errs[8],
+    uint32_t*               out_mk_cnt) noexcept {
+    *out_mk_cnt = 0u;
     const LrcPlan* plan   = ctx->plan;
     const uint32_t m_rows = plan->l + plan->r;
-    const uint32_t bits   = plan->base_field_bits;
     const uint32_t er_cnt = ctx->erased_count;
-    const std::size_t num_syms = ctx->shard_bytes / plan->symbol_bytes;
+    const uint32_t m_eff  = (er_cnt == 0u) ? m_rows : proj->m_proj;
+    const uint32_t bits   = plan->base_field_bits;
 
-    /* 0. Pure erasure check (e = 0, s > 0) */
-    if (er_cnt > 0u) {
-        if (try_accept_scalar_candidate(ctx, ctx->erased_nodes, er_cnt, 0u)) {
-            *out_err_cnt = 0u;
-            return true;
-        }
-        if (ctx->terminal_digest_reject) {
-            return false;
-        }
+    if (!(ctx->mode == LYNX_EC_AUTH_PMDS && active_dim >= 1u && active_dim <= 8u &&
+          (ctx->max_errors_cap == 0u || active_dim <= ctx->max_errors_cap) &&
+          (er_cnt + active_dim <= m_rows))) {
+        return false;
     }
 
-    /* Project-first basis extraction when s > 0 so pure-erasure lanes never consume basis slots! */
-    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-    uint16_t proj_basis[kMaxBasisDim][kMaxScalarSynRows];
-    uint32_t basis_dim = 0u;
-    uint32_t proj_dim  = 0u;
-
-    ErasureProjector proj;
-    bool has_proj = false;
-    uint16_t h_proj_cache[64][24];
-    const bool use_proj_cache = (er_cnt > 0u && plan->n <= 64u && m_rows <= 24u);
-
-    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
-    uint32_t piv_row[kMaxBasisDim];
-    if (er_cnt == 0u) {
-        basis_dim = extract_syndrome_basis(
-            ctx->syn_rows, m_rows, num_syms, bits, kMaxBasisDim, syn_basis, echelon, piv_row);
-        if (basis_dim == 0u) {
-            return false;
+    uint32_t mk_cnt = 0u;
+    uint16_t vec[kMaxScalarSynRows];
+    for (uint32_t w = 0u; w < plan->n; ++w) {
+        if (ctx->is_erased[w]) {
+            continue;
         }
-        ctx->syn_basis = syn_basis;
-        ctx->basis_dim = basis_dim;
-    } else {
-        has_proj = init_erasure_projector(plan, ctx->erased_nodes, er_cnt, &proj);
-        if (!has_proj) {
-            return false;
+        if (er_cnt == 0u) {
+            for (uint32_t r = 0u; r < m_eff; ++r) {
+                vec[r] = h_entry(plan, r, w);
+            }
+        } else {
+            project_h_col(plan, proj, w, vec);
         }
-        proj_dim = extract_projected_syndrome_basis(
-            ctx->syn_rows, &proj, num_syms, kMaxBasisDim, proj_basis, syn_basis, echelon, piv_row);
-        if (proj_dim == 0u) {
-            return false;
+        uint16_t col_nz = 0u;
+        for (uint32_t r = 0u; r < m_eff; ++r) {
+            col_nz = static_cast<uint16_t>(col_nz | vec[r]);
         }
-        ctx->syn_basis = syn_basis;
-        ctx->basis_dim = proj_dim;
-        if (use_proj_cache) {
-            for (uint32_t u = 0u; u < plan->n; ++u) {
-                if (!ctx->is_erased[u]) {
-                    project_h_col(plan, &proj, u, h_proj_cache[u]);
+        if (col_nz == 0u) {
+            continue;
+        }
+        for (uint32_t i = 0u; i < active_dim; ++i) {
+            const uint16_t f = vec[piv_row[i]];
+            if (f == 0u) {
+                continue;
+            }
+            for (uint32_t r = 0u; r < m_eff; ++r) {
+                if (echelon[i][r] != 0u) {
+                    vec[r] = static_cast<uint16_t>(vec[r] ^ field_mul(f, echelon[i][r], bits));
                 }
             }
         }
+        uint16_t rem_nz = 0u;
+        for (uint32_t r = 0u; r < m_eff; ++r) {
+            rem_nz = static_cast<uint16_t>(rem_nz | vec[r]);
+        }
+        if (rem_nz == 0u) {
+            if (mk_cnt < 8u) {
+                out_mk_errs[mk_cnt] = w;
+            }
+            ++mk_cnt;
+        }
     }
+    if (mk_cnt == active_dim) {
+        *out_mk_cnt = mk_cnt;
+        return true;
+    }
+    return false;
+}
 
-    const uint32_t active_dim = (er_cnt == 0u) ? basis_dim : proj_dim;
-    const uint32_t m_eff      = (er_cnt == 0u) ? m_rows : proj.m_proj;
-    const uint32_t bdd_max_e =
-        (er_cnt <= plan->distance - 1u) ? ((plan->distance - 1u - er_cnt) / 2u) : 0u;
-    const uint32_t er_delta = (er_cnt > 0u) ? pmds_excess(plan, ctx->erased_nodes, er_cnt) : 0u;
+/* Search e in {1, 2, 3} with er_cnt == 0 using already-populated ctx->syn_basis / ctx->basis_dim (< 650 B stack!). */
+LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
+    ScalarSearchCtx* ctx,
+    bool             already_tried_mk,
+    uint32_t         out_err_nodes[8],
+    uint32_t*        out_err_cnt) noexcept {
+    const LrcPlan* plan      = ctx->plan;
+    const uint32_t m_rows    = plan->l + plan->r;
+    const uint32_t bits      = plan->base_field_bits;
+    const uint32_t basis_dim = ctx->basis_dim;
+    if (basis_dim == 0u || ctx->syn_basis == nullptr) {
+        return false;
+    }
+    const uint32_t bdd_max_e = (plan->distance - 1u) / 2u;
 
     /* 1. Try e = 1 */
     const bool allow_e1 =
-        (1u + er_cnt <= m_rows) &&
+        (1u <= m_rows) &&
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 1u) ||
-         (ctx->mode == LYNX_EC_AUTH_PMDS && (er_delta <= plan->r - 1u || er_cnt == 0u)));
-
-    if (allow_e1 && ((er_cnt == 0u && basis_dim == 1u) || (er_cnt > 0u && proj_dim == 1u))) {
-        uint32_t cand[kMaxScalarSynRows];
-        for (uint32_t i = 0u; i < er_cnt; ++i) {
-            cand[i] = ctx->erased_nodes[i];
-        }
-        uint16_t col_u[kMaxScalarSynRows];
+         (ctx->mode == LYNX_EC_AUTH_PMDS));
+    if (allow_e1 && basis_dim == 1u) {
         for (uint32_t u = 0u; u < plan->n; ++u) {
-            if (ctx->is_erased[u]) {
+            if (!lane_col_matches(plan, ctx->syn_basis[0], u)) {
                 continue;
             }
-            if (er_cnt == 0u) {
-                if (!lane_col_matches(plan, syn_basis[0], u)) {
-                    continue;
-                }
-            } else {
-                const uint16_t* cu = use_proj_cache ? h_proj_cache[u] : col_u;
-                if (!use_proj_cache) {
-                    project_h_col(plan, &proj, u, col_u);
-                }
-                if (!vec_collinear_1(proj_basis[0], cu, proj.m_proj, bits)) {
-                    continue;
-                }
+            const uint32_t cand[1] = {u};
+            if (try_accept_scalar_candidate(ctx, cand, 1u, 1u, out_err_nodes, out_err_cnt)) {
+                return true;
             }
-            cand[er_cnt] = u;
-            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 1u, 1u, out_err_nodes, out_err_cnt)) { return true; }
             if (ctx->terminal_digest_reject) {
                 return false;
             }
         }
     }
 
-    /* 2. Try e = 2 (BDD when 4 + s <= d - 1, OR AUTH_PMDS for any s >= 0 within Delta(I) <= h - 1 or pure-global) */
+    /* 2. Try e = 2 */
     const bool allow_e2 =
         (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
-        (2u + er_cnt <= m_rows) &&
+        (2u <= m_rows) &&
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
-         (ctx->mode == LYNX_EC_AUTH_PMDS && (er_delta <= plan->r - 1u || (er_cnt == 0u && plan->r >= 2u))));
-
-    if (allow_e2 && ((er_cnt == 0u && basis_dim <= 2u) || (er_cnt > 0u && proj_dim <= 2u))) {
-        uint32_t cand[kMaxScalarSynRows];
-        for (uint32_t i = 0u; i < er_cnt; ++i) {
-            cand[i] = ctx->erased_nodes[i];
-        }
-        uint16_t col_u[kMaxScalarSynRows];
-        uint16_t col_v[kMaxScalarSynRows];
+         (ctx->mode == LYNX_EC_AUTH_PMDS));
+    if (allow_e2 && basis_dim <= 2u) {
         for (uint32_t u = 0u; u < plan->n; ++u) {
-            if (ctx->is_erased[u]) {
-                continue;
-            }
-            const uint16_t* cu = nullptr;
-            if (er_cnt > 0u) {
-                cu = use_proj_cache ? h_proj_cache[u] : col_u;
-                if (!use_proj_cache) {
-                    project_h_col(plan, &proj, u, col_u);
-                }
-            }
             for (uint32_t v = u + 1u; v < plan->n; ++v) {
-                if (ctx->is_erased[v]) {
-                    continue;
-                }
                 bool match_all = true;
-                if (er_cnt == 0u) {
-                    for (uint32_t b = 0u; b < basis_dim; ++b) {
-                        if (!lane_pair_matches(plan, syn_basis[b], u, v)) {
-                            match_all = false;
-                            break;
-                        }
-                    }
-                } else {
-                    const uint16_t* cv = use_proj_cache ? h_proj_cache[v] : col_v;
-                    if (!use_proj_cache) {
-                        project_h_col(plan, &proj, v, col_v);
-                    }
-                    for (uint32_t b = 0u; b < proj_dim; ++b) {
-                        if (!vec_in_span_2(proj_basis[b], cu, cv, proj.m_proj, bits)) {
-                            match_all = false;
-                            break;
-                        }
+                for (uint32_t b = 0u; b < basis_dim; ++b) {
+                    if (!lane_pair_matches(plan, ctx->syn_basis[b], u, v)) {
+                        match_all = false;
+                        break;
                     }
                 }
                 if (!match_all) {
                     continue;
                 }
-                cand[er_cnt]      = u;
-                cand[er_cnt + 1u] = v;
-                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 2u, 2u, out_err_nodes, out_err_cnt)) { return true; }
+                const uint32_t cand[2] = {u, v};
+                if (try_accept_scalar_candidate(ctx, cand, 2u, 2u, out_err_nodes, out_err_cnt)) {
+                    return true;
+                }
                 if (ctx->terminal_digest_reject) {
                     return false;
                 }
@@ -2563,93 +2778,85 @@ bool find_scalar_error_support(
         }
     }
 
-    if (ctx->terminal_digest_reject) {
+    if (ctx->terminal_digest_reject || ctx->mode != LYNX_EC_AUTH_PMDS) {
         return false;
     }
 
-    /* 3. Beyond-radius Authenticated PMDS locators (LYNX_EC_AUTH_PMDS ONLY) */
-    if (ctx->mode != LYNX_EC_AUTH_PMDS) {
-        return false;
-    }
-
-    /*
-     * 3.0 Generalized MK full-rank locator (O(n * m_eff * d), zero search!):
-     * On any PMDS code (300/305), if Delta(E union S) <= r - 1 then for every w not in E union S,
-     * Delta(E union S union {w}) <= r => P*H_w not in colspan(P*H_E). Hence when the error matrix
-     * has full row rank d == e, E is uniquely {w not in S : P*H_w in colspan(basis)}!
-     */
-    if (active_dim >= 1u && active_dim <= 8u &&
-        (ctx->max_errors_cap == 0u || active_dim <= ctx->max_errors_cap) &&
-        (er_cnt + active_dim <= m_rows)) {
-        uint32_t mk_errs[8];
-        uint32_t mk_cnt = 0u;
-        uint16_t vec[kMaxScalarSynRows];
-        for (uint32_t w = 0u; w < plan->n; ++w) {
-            if (ctx->is_erased[w]) {
-                continue;
-            }
-            if (er_cnt == 0u) {
-                for (uint32_t r = 0u; r < m_eff; ++r) {
-                    vec[r] = h_entry(plan, r, w);
-                }
-            } else if (use_proj_cache) {
-                std::memcpy(vec, h_proj_cache[w], static_cast<std::size_t>(m_eff) * sizeof(uint16_t));
-            } else {
-                project_h_col(plan, &proj, w, vec);
-            }
-            uint16_t col_nz = 0u;
-            for (uint32_t r = 0u; r < m_eff; ++r) {
-                col_nz = static_cast<uint16_t>(col_nz | vec[r]);
-            }
-            if (col_nz == 0u) {
-                continue;
-            }
-            for (uint32_t i = 0u; i < active_dim; ++i) {
-                const uint16_t f = vec[piv_row[i]];
-                if (f == 0u) {
-                    continue;
-                }
-                for (uint32_t r = 0u; r < m_eff; ++r) {
-                    if (echelon[i][r] != 0u) {
-                        vec[r] = static_cast<uint16_t>(vec[r] ^ field_mul(f, echelon[i][r], bits));
+    /* 3.0 Generalized MK when caller passed pre-extracted basis without echelon (e.g. P308 fallback) */
+    if (!already_tried_mk && m_rows <= 8u && basis_dim >= 1u &&
+        (ctx->max_errors_cap == 0u || basis_dim <= ctx->max_errors_cap) && basis_dim <= m_rows) {
+        uint16_t ech8[kMaxBasisDim][8];
+        uint32_t piv8[kMaxBasisDim];
+        uint32_t edim = 0u;
+        for (uint32_t b = 0u; b < basis_dim; ++b) {
+            uint16_t vec[8];
+            for (uint32_t r = 0u; r < m_rows; ++r) vec[r] = ctx->syn_basis[b][r];
+            for (uint32_t i = 0u; i < edim; ++i) {
+                const uint16_t f = vec[piv8[i]];
+                if (f != 0u) {
+                    for (uint32_t r = 0u; r < m_rows; ++r) {
+                        if (ech8[i][r] != 0u) vec[r] = static_cast<uint16_t>(vec[r] ^ field_mul(f, ech8[i][r], bits));
                     }
                 }
             }
-            uint16_t rem_nz = 0u;
-            for (uint32_t r = 0u; r < m_eff; ++r) {
-                rem_nz = static_cast<uint16_t>(rem_nz | vec[r]);
+            uint32_t pr = m_rows;
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                if (vec[r] != 0u) { pr = r; break; }
             }
-            if (rem_nz == 0u) {
-                if (mk_cnt < 8u) {
-                    mk_errs[mk_cnt] = w;
+            if (pr < m_rows) {
+                const uint16_t inv_p = field_inv(vec[pr], bits);
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    ech8[edim][r] = (vec[r] != 0u) ? field_mul(vec[r], inv_p, bits) : 0u;
                 }
-                ++mk_cnt;
+                piv8[edim++] = pr;
             }
         }
-        if (mk_cnt == active_dim) {
-            uint32_t cand[kMaxScalarSynRows];
-            for (uint32_t i = 0u; i < er_cnt; ++i) {
-                cand[i] = ctx->erased_nodes[i];
+        if (edim == basis_dim) {
+            uint32_t mk_errs[8];
+            uint32_t mk_cnt = 0u;
+            for (uint32_t w = 0u; w < plan->n; ++w) {
+                uint16_t vec[8];
+                uint16_t nz = 0u;
+                for (uint32_t r = 0u; r < m_rows; ++r) {
+                    vec[r] = h_entry(plan, r, w);
+                    nz = static_cast<uint16_t>(nz | vec[r]);
+                }
+                if (nz == 0u) continue;
+                for (uint32_t i = 0u; i < edim; ++i) {
+                    const uint16_t f = vec[piv8[i]];
+                    if (f != 0u) {
+                        for (uint32_t r = 0u; r < m_rows; ++r) {
+                            if (ech8[i][r] != 0u) vec[r] = static_cast<uint16_t>(vec[r] ^ field_mul(f, ech8[i][r], bits));
+                        }
+                    }
+                }
+                uint16_t rem_nz = 0u;
+                for (uint32_t r = 0u; r < m_rows; ++r) rem_nz = static_cast<uint16_t>(rem_nz | vec[r]);
+                if (rem_nz == 0u) {
+                    if (mk_cnt < 8u) mk_errs[mk_cnt] = w;
+                    ++mk_cnt;
+                }
             }
-            for (uint32_t i = 0u; i < mk_cnt; ++i) {
-                cand[er_cnt + i] = mk_errs[i];
-            }
-            if (try_accept_scalar_candidate(ctx, cand, er_cnt + mk_cnt, mk_cnt, out_err_nodes, out_err_cnt)) { return true; }
-            if (ctx->terminal_digest_reject) {
-                return false;
+            if (mk_cnt == basis_dim) {
+                if (try_accept_scalar_candidate(ctx, mk_errs, mk_cnt, mk_cnt, out_err_nodes, out_err_cnt)) {
+                    return true;
+                }
+                if (ctx->terminal_digest_reject) {
+                    return false;
+                }
             }
         }
     }
 
     /* Deterministic Vandermonde probes across basis lanes (guarantees simultaneous non-cancellation!) */
-    const uint32_t num_probes = (active_dim == 1u) ? 1u : ((active_dim <= 4u) ? 19u : 29u);
+    const uint32_t num_probes = (basis_dim == 1u) ? 1u : ((basis_dim <= 4u) ? 19u : 29u);
     uint16_t syn_probe[kMaxScalarSynRows];
 
     /* 3a. Zero-Search Inverse-Frobenius Singleton Locator on 300 32+4+4 (s == 0, e = 1..4) */
-    if (er_cnt == 0u && plan->variant == LRC_VAR_P300_SUMRANK &&
+    if (plan->variant == LRC_VAR_P300_SUMRANK &&
         plan->k == 32u && plan->l == 4u && plan->r == 4u) {
         for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
-            build_vandermonde_probe(syn_basis, basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
+            build_vandermonde_probe(ctx->syn_basis, ctx->basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
             uint32_t inv_nodes[4];
             uint32_t inv_cnt = 0u;
             if (locate_inv_frobenius_300(plan, syn_probe, inv_nodes, &inv_cnt)) {
@@ -2660,10 +2867,10 @@ bool find_scalar_error_support(
 
     /* 3b. Cross-group, same-group & pure-global e = 3 (and 4-global) authenticated PMDS locator (all r in 1..4) */
     if (!ctx->terminal_digest_reject &&
-        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) && (3u + er_cnt <= m_rows)) {
-        if (er_cnt == 0u) {
+        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) && (3u <= m_rows)) {
+        if (true) {
             for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
-                build_vandermonde_probe(syn_basis, basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
+                build_vandermonde_probe(ctx->syn_basis, ctx->basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
 
                 uint32_t active_g[kMaxScalarGroups];
                 uint32_t active_cnt = 0u;
@@ -2965,17 +3172,375 @@ bool find_scalar_error_support(
                     }
                 }
             }
-        } else if (has_proj && proj_dim <= 3u && er_delta <= plan->r - 1u) {
-            if (search_mixed_e3_pmds(
-                    ctx, &proj, proj_basis, syn_basis, proj_dim, er_delta,
-                    use_proj_cache, h_proj_cache, out_err_nodes, out_err_cnt)) {
-                return true;
-            }
         }
     }
 
     return false;
 }
+
+LYNX_NOINLINE bool extract_and_collect_mk_no_erasure(
+    ScalarSearchCtx* ctx,
+    uint16_t         syn_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t*        out_basis_dim,
+    bool*            out_has_mk,
+    uint32_t         out_mk_errs[8],
+    uint32_t*        out_mk_cnt) noexcept {
+    *out_has_mk = false;
+    *out_mk_cnt = 0u;
+    const LrcPlan* plan = ctx->plan;
+    const uint32_t m_rows = plan->l + plan->r;
+    const std::size_t num_syms = ctx->shard_bytes / plan->symbol_bytes;
+    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
+    uint32_t piv_row[kMaxBasisDim];
+    const uint8_t* ws_syn = (ctx->syn_rows == nullptr) ? sctx_syn_at(ctx, 0u) : nullptr;
+    const uint32_t basis_dim = extract_syndrome_basis_echelon(
+        ctx->syn_rows, m_rows, num_syms, plan->base_field_bits,
+        kMaxBasisDim, syn_basis, echelon, piv_row, ws_syn, ctx->ws_stride);
+    *out_basis_dim = basis_dim;
+    if (basis_dim == 0u) {
+        return false;
+    }
+    ctx->syn_basis = syn_basis;
+    ctx->basis_dim = basis_dim;
+    if (ctx->mode == LYNX_EC_AUTH_PMDS) {
+        *out_has_mk = collect_generalized_mk_support(
+            ctx, nullptr, echelon, piv_row, basis_dim, out_mk_errs, out_mk_cnt);
+    }
+    return true;
+}
+
+LYNX_NOINLINE bool find_scalar_error_support_no_erasure(
+    ScalarSearchCtx* ctx,
+    uint32_t         out_err_nodes[8],
+    uint32_t*        out_err_cnt) noexcept {
+    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
+    uint32_t basis_dim = 0u;
+    bool has_mk = false;
+    uint32_t mk_errs[8];
+    uint32_t mk_cnt = 0u;
+    if (!extract_and_collect_mk_no_erasure(ctx, syn_basis, &basis_dim, &has_mk, mk_errs, &mk_cnt)) {
+        return false;
+    }
+    if (has_mk) {
+        if (try_accept_scalar_candidate(ctx, mk_errs, mk_cnt, mk_cnt, out_err_nodes, out_err_cnt)) {
+            return true;
+        }
+        if (ctx->terminal_digest_reject) {
+            return false;
+        }
+    }
+    return find_scalar_no_erasure_from_basis(ctx, true, out_err_nodes, out_err_cnt);
+}
+
+LYNX_NOINLINE bool init_proj_and_collect_mk_erased(
+    ScalarSearchCtx*  ctx,
+    ErasureProjector* proj,
+    uint16_t          proj_basis_3[3][kMaxScalarSynRows],
+    uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t*         out_proj_dim,
+    bool*             out_has_mk,
+    uint32_t          out_mk_errs[8],
+    uint32_t*         out_mk_cnt) noexcept {
+    *out_has_mk = false;
+    *out_mk_cnt = 0u;
+    const LrcPlan* plan = ctx->plan;
+    if (!init_erasure_projector(plan, ctx->erased_nodes, ctx->erased_count, proj)) {
+        return false;
+    }
+    const std::size_t num_syms = ctx->shard_bytes / plan->symbol_bytes;
+    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
+    uint32_t piv_row[kMaxBasisDim];
+    const uint8_t* ws_syn = (ctx->syn_rows == nullptr) ? sctx_syn_at(ctx, 0u) : nullptr;
+    const uint32_t proj_dim = extract_projected_syndrome_basis(
+        ctx->syn_rows, proj, num_syms, kMaxBasisDim, proj_basis_3, syn_basis, echelon, piv_row,
+        3u, ws_syn, ctx->ws_stride);
+    *out_proj_dim = proj_dim;
+    if (proj_dim == 0u) {
+        return false;
+    }
+    ctx->syn_basis = syn_basis;
+    ctx->basis_dim = proj_dim;
+    if (ctx->mode == LYNX_EC_AUTH_PMDS) {
+        *out_has_mk = collect_generalized_mk_support(
+            ctx, proj, echelon, piv_row, proj_dim, out_mk_errs, out_mk_cnt);
+    }
+    return true;
+}
+
+LYNX_NOINLINE bool try_erased_e1_e2_m24(
+    ScalarSearchCtx*        ctx,
+    const ErasureProjector* proj,
+    const uint16_t          (*proj_basis)[kMaxScalarSynRows],
+    uint32_t                proj_dim,
+    uint32_t                er_delta,
+    uint32_t                out_err_nodes[8],
+    uint32_t*               out_err_cnt) noexcept {
+    const LrcPlan* plan   = ctx->plan;
+    const uint32_t m_rows = plan->l + plan->r;
+    const uint32_t bits   = plan->base_field_bits;
+    const uint32_t er_cnt = ctx->erased_count;
+    const uint32_t bdd_max_e =
+        (er_cnt <= plan->distance - 1u) ? ((plan->distance - 1u - er_cnt) / 2u) : 0u;
+
+    uint32_t cand[24];
+    uint16_t col_u[24];
+    uint16_t col_v[24];
+    for (uint32_t i = 0u; i < er_cnt; ++i) cand[i] = ctx->erased_nodes[i];
+
+    const bool allow_e1 =
+        (1u + er_cnt <= m_rows) &&
+        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 1u) ||
+         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
+    if (allow_e1 && proj_dim == 1u) {
+        for (uint32_t u = 0u; u < plan->n; ++u) {
+            if (ctx->is_erased[u]) continue;
+            project_h_col(plan, proj, u, col_u);
+            if (!vec_collinear_1(proj_basis[0], col_u, proj->m_proj, bits)) continue;
+            cand[er_cnt] = u;
+            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 1u, 1u, out_err_nodes, out_err_cnt)) return true;
+            if (ctx->terminal_digest_reject) return false;
+        }
+    }
+
+    const bool allow_e2 =
+        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
+        (2u + er_cnt <= m_rows) &&
+        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
+         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
+    if (allow_e2 && proj_dim <= 2u) {
+        for (uint32_t u = 0u; u < plan->n; ++u) {
+            if (ctx->is_erased[u]) continue;
+            project_h_col(plan, proj, u, col_u);
+            for (uint32_t v = u + 1u; v < plan->n; ++v) {
+                if (ctx->is_erased[v]) continue;
+                project_h_col(plan, proj, v, col_v);
+                bool match_all = true;
+                for (uint32_t b = 0u; b < proj_dim; ++b) {
+                    if (!vec_in_span_2(proj_basis[b], col_u, col_v, proj->m_proj, bits)) {
+                        match_all = false;
+                        break;
+                    }
+                }
+                if (!match_all) continue;
+                cand[er_cnt]      = u;
+                cand[er_cnt + 1u] = v;
+                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 2u, 2u, out_err_nodes, out_err_cnt)) return true;
+                if (ctx->terminal_digest_reject) return false;
+            }
+        }
+    }
+    return false;
+}
+
+LYNX_NOINLINE bool try_erased_e1_e2_uncached(
+    ScalarSearchCtx*        ctx,
+    const ErasureProjector* proj,
+    const uint16_t          (*proj_basis)[kMaxScalarSynRows],
+    uint32_t                proj_dim,
+    uint32_t                er_delta,
+    uint32_t                out_err_nodes[8],
+    uint32_t*               out_err_cnt) noexcept {
+    const LrcPlan* plan   = ctx->plan;
+    const uint32_t m_rows = plan->l + plan->r;
+    const uint32_t bits   = plan->base_field_bits;
+    const uint32_t er_cnt = ctx->erased_count;
+    const uint32_t bdd_max_e =
+        (er_cnt <= plan->distance - 1u) ? ((plan->distance - 1u - er_cnt) / 2u) : 0u;
+
+    uint32_t cand[kMaxScalarSynRows];
+    uint16_t col_u[kMaxScalarSynRows];
+    uint16_t col_v[kMaxScalarSynRows];
+    for (uint32_t i = 0u; i < er_cnt; ++i) cand[i] = ctx->erased_nodes[i];
+
+    const bool allow_e1 =
+        (1u + er_cnt <= m_rows) &&
+        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 1u) ||
+         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
+    if (allow_e1 && proj_dim == 1u) {
+        for (uint32_t u = 0u; u < plan->n; ++u) {
+            if (ctx->is_erased[u]) continue;
+            project_h_col(plan, proj, u, col_u);
+            if (!vec_collinear_1(proj_basis[0], col_u, proj->m_proj, bits)) continue;
+            cand[er_cnt] = u;
+            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 1u, 1u, out_err_nodes, out_err_cnt)) return true;
+            if (ctx->terminal_digest_reject) return false;
+        }
+    }
+
+    const bool allow_e2 =
+        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
+        (2u + er_cnt <= m_rows) &&
+        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
+         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
+    if (allow_e2 && proj_dim <= 2u) {
+        for (uint32_t u = 0u; u < plan->n; ++u) {
+            if (ctx->is_erased[u]) continue;
+            project_h_col(plan, proj, u, col_u);
+            for (uint32_t v = u + 1u; v < plan->n; ++v) {
+                if (ctx->is_erased[v]) continue;
+                project_h_col(plan, proj, v, col_v);
+                bool match_all = true;
+                for (uint32_t b = 0u; b < proj_dim; ++b) {
+                    if (!vec_in_span_2(proj_basis[b], col_u, col_v, proj->m_proj, bits)) {
+                        match_all = false;
+                        break;
+                    }
+                }
+                if (!match_all) continue;
+                cand[er_cnt]      = u;
+                cand[er_cnt + 1u] = v;
+                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 2u, 2u, out_err_nodes, out_err_cnt)) return true;
+                if (ctx->terminal_digest_reject) return false;
+            }
+        }
+    }
+    return false;
+}
+
+LYNX_NOINLINE bool try_accept_erased_mk_wide(
+    ScalarSearchCtx* ctx,
+    const uint32_t   mk_errs[8],
+    uint32_t         mk_cnt,
+    uint32_t         out_err_nodes[8],
+    uint32_t*        out_err_cnt) noexcept {
+    const uint32_t er_cnt = ctx->erased_count;
+    uint32_t cand[kMaxScalarSynRows];
+    for (uint32_t i = 0u; i < er_cnt; ++i) {
+        cand[i] = ctx->erased_nodes[i];
+    }
+    for (uint32_t i = 0u; i < mk_cnt; ++i) {
+        cand[er_cnt + i] = mk_errs[i];
+    }
+    return try_accept_scalar_candidate(ctx, cand, er_cnt + mk_cnt, mk_cnt, out_err_nodes, out_err_cnt);
+}
+
+LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
+    ScalarSearchCtx* ctx,
+    uint32_t         out_err_nodes[8],
+    uint32_t*        out_err_cnt) noexcept {
+    const LrcPlan* plan = ctx->plan;
+    /* 0. Pure erasure check (e = 0, s > 0) */
+    if (try_accept_scalar_candidate(ctx, ctx->erased_nodes, ctx->erased_count, 0u)) {
+        *out_err_cnt = 0u;
+        return true;
+    }
+    if (ctx->terminal_digest_reject) {
+        return false;
+    }
+
+    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
+    uint16_t proj_basis_3[3][kMaxScalarSynRows];
+    ErasureProjector proj;
+    uint32_t proj_dim = 0u;
+    bool has_mk = false;
+    uint32_t mk_errs[8];
+    uint32_t mk_cnt = 0u;
+    if (!init_proj_and_collect_mk_erased(
+            ctx, &proj, proj_basis_3, syn_basis, &proj_dim, &has_mk, mk_errs, &mk_cnt)) {
+        return false;
+    }
+    if (has_mk) {
+        if (try_accept_erased_mk_wide(ctx, mk_errs, mk_cnt, out_err_nodes, out_err_cnt)) {
+            return true;
+        }
+        if (ctx->terminal_digest_reject) {
+            return false;
+        }
+    }
+
+    const uint32_t er_delta = pmds_excess(plan, ctx->erased_nodes, ctx->erased_count);
+    if (try_erased_e1_e2_m24(ctx, &proj, proj_basis_3, proj_dim, er_delta, out_err_nodes, out_err_cnt)) {
+        return true;
+    }
+    if (ctx->terminal_digest_reject || ctx->mode != LYNX_EC_AUTH_PMDS) {
+        return false;
+    }
+
+    const uint32_t m_rows = plan->l + plan->r;
+    if ((ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) &&
+        (3u + ctx->erased_count <= m_rows) && proj_dim <= 3u && er_delta <= plan->r - 1u) {
+        if (search_mixed_e3_pmds(
+                ctx, &proj, proj_basis_3, syn_basis, proj_dim, er_delta,
+                false, nullptr, out_err_nodes, out_err_cnt)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+LYNX_NOINLINE bool init_proj_and_collect_mk_erased_wide(
+    ScalarSearchCtx*  ctx,
+    ErasureProjector* proj,
+    uint16_t          proj_basis_2[2][kMaxScalarSynRows],
+    uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t*         out_proj_dim,
+    bool*             out_has_mk,
+    uint32_t          out_mk_errs[8],
+    uint32_t*         out_mk_cnt) noexcept {
+    *out_has_mk = false;
+    *out_mk_cnt = 0u;
+    const LrcPlan* plan = ctx->plan;
+    if (!init_erasure_projector(plan, ctx->erased_nodes, ctx->erased_count, proj)) {
+        return false;
+    }
+    const uint8_t* ws_syn = (ctx->syn_rows == nullptr) ? sctx_syn_at(ctx, 0u) : nullptr;
+    const std::size_t num_syms = ctx->shard_bytes / plan->symbol_bytes;
+    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
+    uint32_t piv_row[kMaxBasisDim];
+    const uint32_t proj_dim = extract_projected_syndrome_basis(
+        ctx->syn_rows, proj, num_syms, kMaxBasisDim, proj_basis_2, syn_basis, echelon, piv_row,
+        2u, ws_syn, ctx->ws_stride);
+    *out_proj_dim = proj_dim;
+    if (proj_dim == 0u) {
+        return false;
+    }
+    ctx->syn_basis = syn_basis;
+    ctx->basis_dim = proj_dim;
+    if (ctx->mode == LYNX_EC_AUTH_PMDS) {
+        *out_has_mk = collect_generalized_mk_support(
+            ctx, proj, echelon, piv_row, proj_dim, out_mk_errs, out_mk_cnt);
+    }
+    return true;
+}
+
+LYNX_NOINLINE bool find_scalar_error_support_wide_erased(
+    ScalarSearchCtx* ctx,
+    uint32_t         out_err_nodes[8],
+    uint32_t*        out_err_cnt) noexcept {
+    if (try_accept_scalar_candidate(ctx, ctx->erased_nodes, ctx->erased_count, 0u)) {
+        *out_err_cnt = 0u;
+        return true;
+    }
+    if (ctx->terminal_digest_reject) {
+        return false;
+    }
+    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
+    uint16_t proj_basis_2[2][kMaxScalarSynRows];
+    ErasureProjector proj;
+    uint32_t proj_dim = 0u;
+    bool has_mk = false;
+    uint32_t mk_errs[8];
+    uint32_t mk_cnt = 0u;
+    if (!init_proj_and_collect_mk_erased_wide(
+            ctx, &proj, proj_basis_2, syn_basis, &proj_dim, &has_mk, mk_errs, &mk_cnt)) {
+        return false;
+    }
+    if (has_mk) {
+        if (try_accept_erased_mk_wide(ctx, mk_errs, mk_cnt, out_err_nodes, out_err_cnt)) {
+            return true;
+        }
+        if (ctx->terminal_digest_reject) {
+            return false;
+        }
+    }
+    const uint32_t er_delta = pmds_excess(ctx->plan, ctx->erased_nodes, ctx->erased_count);
+    return (ctx->plan->l + ctx->plan->r <= 24u)
+        ? try_erased_e1_e2_m24(
+              ctx, &proj, proj_basis_2, proj_dim, er_delta, out_err_nodes, out_err_cnt)
+        : try_erased_e1_e2_uncached(
+              ctx, &proj, proj_basis_2, proj_dim, er_delta, out_err_nodes, out_err_cnt);
+}
+
 
 /* ========================================================================== */
 /* Profile 309 Physical alpha = 4 GF(2^8) Bounded-Distance Decoder (2e+s<=5)  */
@@ -3459,6 +4024,312 @@ LynxResult validate_ec_buffers_and_overlaps(
 /* Public Mandatory E-15 Security Gate Entry Points                           */
 /* ========================================================================== */
 
+namespace {
+
+LYNX_NOINLINE bool run_p309_syndromes_from_staged(
+    const LrcPlan*     plan,
+    const KernelTable& kref,
+    uint8_t* const*    staged_bufs,
+    std::size_t        shard_bytes,
+    uint8_t* const*    syn_rows) noexcept {
+    const uint8_t* staged_const[22];
+    for (uint32_t i = 0u; i < 22u; ++i) {
+        staged_const[i] = staged_bufs[i];
+    }
+    return compute_p309_syndromes(plan, kref, staged_const, shard_bytes, syn_rows);
+}
+
+LYNX_NOINLINE LynxResult commit_located_n64(
+    const LrcPlan*          plan,
+    const KernelTable&      kref,
+    uint32_t                ec_mode,
+    const lynx_integrity_t* auth,
+    bool                    syndrome_is_zero,
+    uint8_t*                ws,
+    std::size_t             stride,
+    std::size_t             shard_bytes,
+    const lynx_mask_t&      commit_mask,
+    const lynx_rw_t*        caller_shards,
+    uint8_t*                sub_ws,
+    std::size_t             sub_ws_bytes) noexcept {
+    lynx_ro_t staged_ro[64];
+    for (uint32_t i = 0u; i < plan->n; ++i) {
+        staged_ro[i] = {ws + static_cast<std::size_t>(i) * stride, shard_bytes};
+    }
+    LrcVtcParityCtx pctx = {plan, &kref, sub_ws, sub_ws_bytes};
+    const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
+    return integrity::verify_and_commit_stripe(
+        ec_mode, plan->wire_hash, auth, syndrome_is_zero,
+        plan->k, plan->n, shard_bytes,
+        staged_ro, commit_mask, caller_shards,
+        &lrc_vtc_parity_cb, pctx_ro);
+}
+
+LYNX_NOINLINE LynxResult commit_located_wide(
+    const LrcPlan*          plan,
+    const KernelTable&      kref,
+    uint32_t                ec_mode,
+    const lynx_integrity_t* auth,
+    bool                    syndrome_is_zero,
+    uint8_t*                ws,
+    std::size_t             stride,
+    std::size_t             shard_bytes,
+    const lynx_mask_t&      commit_mask,
+    const lynx_rw_t*        caller_shards,
+    uint8_t*                sub_ws,
+    std::size_t             sub_ws_bytes) noexcept {
+    lynx_ro_t staged_ro[kLrcMaxNodes];
+    for (uint32_t i = 0u; i < plan->n; ++i) {
+        staged_ro[i] = {ws + static_cast<std::size_t>(i) * stride, shard_bytes};
+    }
+    LrcVtcParityCtx pctx = {plan, &kref, sub_ws, sub_ws_bytes};
+    const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
+    return integrity::verify_and_commit_stripe(
+        ec_mode, plan->wire_hash, auth, syndrome_is_zero,
+        plan->k, plan->n, shard_bytes,
+        staged_ro, commit_mask, caller_shards,
+        &lrc_vtc_parity_cb, pctx_ro);
+}
+
+LYNX_NOINLINE LynxResult verify_only_located(
+    const LrcPlan*          plan,
+    const KernelTable&      kref,
+    const lynx_integrity_t* auth,
+    uint8_t*                ws,
+    std::size_t             stride,
+    std::size_t             shard_bytes,
+    uint8_t*                sub_ws,
+    std::size_t             sub_ws_bytes) noexcept {
+    {
+        const uint8_t* staged_const[kLrcMaxNodes];
+        for (uint32_t i = 0u; i < plan->n; ++i) {
+            staged_const[i] = ws + static_cast<std::size_t>(i) * stride;
+        }
+        const LynxResult prc = verify_active_checked_ws(
+            plan, &kref, staged_const, shard_bytes, sub_ws, sub_ws_bytes);
+        if (prc != LYNX_SUCCESS) {
+            return prc;
+        }
+    }
+    if (auth != nullptr) {
+        return verify_staged_data_digest_stream(
+            plan->wire_hash, auth, nullptr, ws, stride, plan->k, shard_bytes);
+    }
+    return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE LynxResult validate_ec_erased_inputs(
+    const LrcPlan*   plan,
+    const lynx_ec_t* ec,
+    const uint32_t*  erased_nodes,
+    uint32_t         erased_count,
+    lynx_mask_t*     out_era_mask,
+    uint32_t*        out_er_cnt) noexcept {
+    std::memset(out_era_mask, 0, sizeof(*out_era_mask));
+    uint32_t er_cnt = 0u;
+    bool is_erased[kLrcMaxNodes]{};
+    if (erased_count > 0u) {
+        if (erased_nodes == nullptr || erased_count > plan->n ||
+            !span_valid(erased_nodes, static_cast<std::size_t>(erased_count) * sizeof(uint32_t))) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        for (uint32_t i = 0u; i < erased_count; ++i) {
+            if (erased_nodes[i] >= plan->n || is_erased[erased_nodes[i]]) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+            is_erased[erased_nodes[i]] = true;
+            mask_set_bit(out_era_mask, erased_nodes[i]);
+            ++er_cnt;
+        }
+        if (mask_popcount_total(ec->erased) != 0u) {
+            for (uint32_t nd = 0u; nd < 256u; ++nd) {
+                const bool bit = mask_test_bit(ec->erased, nd);
+                if (nd >= plan->n) {
+                    if (bit) { return LYNX_INVALID_ARGUMENT; }
+                } else if (bit != is_erased[nd]) {
+                    return LYNX_INVALID_ARGUMENT;
+                }
+            }
+        }
+    } else {
+        for (uint32_t nd = 0u; nd < 256u; ++nd) {
+            if (mask_test_bit(ec->erased, nd)) {
+                if (nd >= plan->n) {
+                    return LYNX_INVALID_ARGUMENT;
+                }
+                mask_set_bit(out_era_mask, nd);
+                ++er_cnt;
+            }
+        }
+    }
+    *out_er_cnt = er_cnt;
+    return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE bool stage_and_compute_scalar_syndromes_ws(
+    const LrcPlan*     plan,
+    const KernelTable& kref,
+    const bool*        is_erased,
+    const lynx_rw_t*   caller_shards,
+    std::size_t        shard_bytes,
+    uint8_t*           ws,
+    std::size_t        stride) noexcept {
+    const uint8_t* staged_const[kLrcMaxNodes];
+    for (uint32_t i = 0u; i < plan->n; ++i) {
+        uint8_t* dst = ws + static_cast<std::size_t>(i) * stride;
+        if (is_erased[i]) {
+            std::memset(dst, 0, shard_bytes);
+        } else {
+            std::memcpy(dst, caller_shards[i].data, shard_bytes);
+        }
+        staged_const[i] = dst;
+    }
+    uint8_t* syn_rows[kMaxScalarSynRows];
+    const uint32_t m_rows = plan->l + plan->r;
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        syn_rows[r] = ws + static_cast<std::size_t>(plan->n + r) * stride;
+    }
+    return compute_scalar_syndromes(plan, kref, staged_const, shard_bytes, syn_rows);
+}
+
+template <uint32_t MaxNodesT, bool IsWide>
+LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
+    const LrcPlan*          plan,
+    const KernelTable&      kref,
+    const lynx_ec_t*        ec,
+    const lynx_integrity_t* auth,
+    bool                    is_p309_bdd,
+    const uint32_t*         erased_nodes,
+    uint32_t                erased_count,
+    const lynx_mask_t&      era_mask,
+    const lynx_rw_t*        caller_shards,
+    std::size_t             shard_bytes,
+    uint8_t*                ws,
+    std::size_t             ws_avail,
+    std::size_t             stride,
+    uint32_t                err_nodes[8],
+    uint32_t*               out_err_cnt,
+    bool*                   out_syndrome_is_zero,
+    uint8_t**               out_sub_ws,
+    std::size_t*            out_sub_ws_bytes) noexcept {
+    uint32_t er_list[MaxNodesT];
+    uint32_t er_cnt = 0u;
+    bool is_erased[MaxNodesT]{};
+    if (erased_count > 0u) {
+        for (uint32_t i = 0u; i < erased_count; ++i) {
+            const uint32_t nd = erased_nodes[i];
+            is_erased[nd] = true;
+            er_list[er_cnt++] = nd;
+        }
+    } else {
+        for (uint32_t nd = 0u; nd < plan->n; ++nd) {
+            if (mask_test_bit(era_mask, nd)) {
+                is_erased[nd] = true;
+                er_list[er_cnt++] = nd;
+            }
+        }
+    }
+
+    uint32_t err_cnt = 0u;
+    bool syndrome_is_zero = false;
+    uint8_t* sub_ws = nullptr;
+    std::size_t sub_ws_bytes = 0u;
+
+    if (is_p309_bdd) {
+        uint8_t* staged_bufs[32];
+        for (uint32_t i = 0u; i < plan->n; ++i) {
+            staged_bufs[i] = ws + static_cast<std::size_t>(i) * stride;
+            if (is_erased[i]) {
+                std::memset(staged_bufs[i], 0, shard_bytes);
+            } else {
+                std::memcpy(staged_bufs[i], caller_shards[i].data, shard_bytes);
+            }
+        }
+        const std::size_t p_stride = round_up_64(shard_bytes / 4u);
+        uint8_t* syn_rows[24];
+        uint8_t* syn_base = ws + static_cast<std::size_t>(plan->n) * stride;
+        for (uint32_t r = 0u; r < 24u; ++r) {
+            syn_rows[r] = syn_base + static_cast<std::size_t>(r) * p_stride;
+        }
+        const std::size_t sub_off =
+            static_cast<std::size_t>(plan->n + 2u) * stride + 24u * p_stride;
+        sub_ws       = ws + sub_off;
+        sub_ws_bytes = (ws_avail > sub_off) ? (ws_avail - sub_off) : 0u;
+
+        const bool syn_zero = run_p309_syndromes_from_staged(plan, kref, staged_bufs, shard_bytes, syn_rows);
+        syndrome_is_zero = (syn_zero && er_cnt == 0u);
+        if (!syndrome_is_zero) {
+            if (er_cnt > plan->distance - 1u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            uint32_t max_e = (plan->distance - 1u - er_cnt) / 2u;
+            if (ec->max_errors > 0u && ec->max_errors < max_e) {
+                max_e = ec->max_errors;
+            }
+            if (!find_p309_bdd_support(
+                    plan, max_e, er_list, er_cnt, is_erased,
+                    syn_rows, staged_bufs, shard_bytes, err_nodes, &err_cnt)) {
+                return LYNX_UNCORRECTABLE;
+            }
+            if (ec->max_errors > 0u && err_cnt > ec->max_errors) {
+                return LYNX_UNCORRECTABLE;
+            }
+        }
+    } else {
+        const uint32_t m_rows = plan->l + plan->r;
+        const std::size_t sub_off = static_cast<std::size_t>(plan->n + m_rows + 2u) * stride;
+        sub_ws       = ws + sub_off;
+        sub_ws_bytes = (ws_avail > sub_off) ? (ws_avail - sub_off) : 0u;
+
+        const bool syn_zero = stage_and_compute_scalar_syndromes_ws(
+            plan, kref, is_erased, caller_shards, shard_bytes, ws, stride);
+        syndrome_is_zero = (syn_zero && er_cnt == 0u);
+
+        if (!syndrome_is_zero) {
+            if (ec->mode == LYNX_EC_BOUNDED_DISTANCE && er_cnt > plan->distance - 1u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            ScalarSearchCtx sctx{};
+            sctx.plan                   = plan;
+            sctx.mode                   = static_cast<LynxEcMode>(ec->mode);
+            sctx.max_errors_cap         = ec->max_errors;
+            sctx.auth                   = auth;
+            sctx.erased_nodes           = er_list;
+            sctx.erased_count           = er_cnt;
+            sctx.is_erased              = is_erased;
+            sctx.caller_shards          = caller_shards;
+            sctx.syn_rows               = nullptr;
+            sctx.staged_bufs            = nullptr;
+            sctx.ws_base                = ws;
+            sctx.ws_stride              = stride;
+            sctx.staged_ro              = nullptr;
+            sctx.shard_bytes            = shard_bytes;
+            sctx.saw_digest_failure     = false;
+            sctx.terminal_digest_reject = false;
+
+            const bool ok_find = (er_cnt == 0u)
+                ? find_scalar_error_support_no_erasure(&sctx, err_nodes, &err_cnt)
+                : (IsWide
+                       ? find_scalar_error_support_wide_erased(&sctx, err_nodes, &err_cnt)
+                       : find_scalar_error_support_with_erasures(&sctx, err_nodes, &err_cnt));
+            if (!ok_find) {
+                return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
+            }
+            if (ec->max_errors > 0u && err_cnt > ec->max_errors) {
+                return LYNX_UNCORRECTABLE;
+            }
+        }
+    }
+
+    *out_err_cnt          = err_cnt;
+    *out_syndrome_is_zero = syndrome_is_zero;
+    *out_sub_ws           = sub_ws;
+    *out_sub_ws_bytes     = sub_ws_bytes;
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
 LynxResult lrc_locate_and_correct(
     const LrcPlan*          plan,
     const KernelTable*      kt,
@@ -3540,42 +4411,12 @@ LynxResult lrc_locate_and_correct(
     }
 
     /* Resolve erased node set (from erased_nodes/erased_count or ec->erased) */
-    uint32_t er_list[kLrcMaxNodes];
+    lynx_mask_t era_mask;
     uint32_t er_cnt = 0u;
-    bool is_erased[kLrcMaxNodes];
-    std::memset(is_erased, 0, sizeof(is_erased));
-    if (erased_count > 0u) {
-        if (erased_nodes == nullptr || erased_count > plan->n ||
-            !span_valid(erased_nodes, static_cast<std::size_t>(erased_count) * sizeof(uint32_t))) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        for (uint32_t i = 0u; i < erased_count; ++i) {
-            if (erased_nodes[i] >= plan->n || is_erased[erased_nodes[i]]) {
-                return LYNX_INVALID_ARGUMENT;
-            }
-            is_erased[erased_nodes[i]] = true;
-            er_list[er_cnt++] = erased_nodes[i];
-        }
-        if (mask_popcount_total(ec->erased) != 0u) {
-            for (uint32_t nd = 0u; nd < 256u; ++nd) {
-                const bool bit = mask_test_bit(ec->erased, nd);
-                if (nd >= plan->n) {
-                    if (bit) { return LYNX_INVALID_ARGUMENT; }
-                } else if (bit != is_erased[nd]) {
-                    return LYNX_INVALID_ARGUMENT;
-                }
-            }
-        }
-    } else {
-        for (uint32_t nd = 0u; nd < 256u; ++nd) {
-            if (mask_test_bit(ec->erased, nd)) {
-                if (nd >= plan->n) {
-                    return LYNX_INVALID_ARGUMENT;
-                }
-                is_erased[nd] = true;
-                er_list[er_cnt++] = nd;
-            }
-        }
+    const LynxResult er_rc = validate_ec_erased_inputs(
+        plan, ec, erased_nodes, erased_count, &era_mask, &er_cnt);
+    if (er_rc != LYNX_SUCCESS) {
+        return er_rc;
     }
 
     const KernelTable& kref = resolve_kt(kt);
@@ -3595,19 +4436,6 @@ LynxResult lrc_locate_and_correct(
         return LYNX_WORKSPACE_TOO_SMALL;
     }
     const std::size_t stride = round_up_64(shard_bytes);
-    uint8_t* staged_bufs[kLrcMaxNodes];
-    lynx_ro_t staged_ro[kLrcMaxNodes];
-    const uint8_t* staged_const[kLrcMaxNodes];
-    for (uint32_t i = 0u; i < plan->n; ++i) {
-        staged_bufs[i]  = ws + static_cast<std::size_t>(i) * stride;
-        staged_const[i] = staged_bufs[i];
-        staged_ro[i]    = {staged_bufs[i], shard_bytes};
-        if (is_erased[i]) {
-            std::memset(staged_bufs[i], 0, shard_bytes);
-        } else {
-            std::memcpy(staged_bufs[i], caller_shards[i].data, shard_bytes);
-        }
-    }
 
     uint32_t err_nodes[8];
     uint32_t err_cnt = 0u;
@@ -3615,119 +4443,39 @@ LynxResult lrc_locate_and_correct(
     uint8_t* sub_ws = nullptr;
     std::size_t sub_ws_bytes = 0u;
 
-    if (is_p309_bdd) {
-        const std::size_t p_stride = round_up_64(shard_bytes / 4u);
-        uint8_t* syn_rows[24];
-        uint8_t* syn_base = ws + static_cast<std::size_t>(plan->n) * stride;
-        for (uint32_t r = 0u; r < 24u; ++r) {
-            syn_rows[r] = syn_base + static_cast<std::size_t>(r) * p_stride;
-        }
-        const std::size_t sub_off =
-            static_cast<std::size_t>(plan->n + 2u) * stride + 24u * p_stride;
-        sub_ws       = ws + sub_off;
-        sub_ws_bytes = (ws_avail > sub_off) ? (ws_avail - sub_off) : 0u;
-
-        const bool syn_zero = compute_p309_syndromes(plan, kref, staged_const, shard_bytes, syn_rows);
-        syndrome_is_zero = (syn_zero && er_cnt == 0u);
-        if (!syndrome_is_zero) {
-            if (er_cnt > plan->distance - 1u) {
-                return LYNX_UNCORRECTABLE;
-            }
-            uint32_t max_e = (plan->distance - 1u - er_cnt) / 2u;
-            if (ec->max_errors > 0u && ec->max_errors < max_e) {
-                max_e = ec->max_errors;
-            }
-            if (!find_p309_bdd_support(
-                    plan, max_e, er_list, er_cnt, is_erased,
-                    syn_rows, staged_bufs, shard_bytes, err_nodes, &err_cnt)) {
-                return LYNX_UNCORRECTABLE;
-            }
-            if (ec->max_errors > 0u && err_cnt > ec->max_errors) {
-                return LYNX_UNCORRECTABLE;
-            }
-        }
-    } else {
-        uint8_t* syn_rows[kMaxScalarSynRows];
-        const uint32_t m_rows = plan->l + plan->r;
-        for (uint32_t r = 0u; r < m_rows; ++r) {
-            syn_rows[r] = ws + static_cast<std::size_t>(plan->n + r) * stride;
-        }
-        const std::size_t sub_off = static_cast<std::size_t>(plan->n + m_rows + 2u) * stride;
-        sub_ws       = ws + sub_off;
-        sub_ws_bytes = (ws_avail > sub_off) ? (ws_avail - sub_off) : 0u;
-
-        const bool syn_zero = compute_scalar_syndromes(plan, kref, staged_const, shard_bytes, syn_rows);
-        syndrome_is_zero = (syn_zero && er_cnt == 0u);
-
-        if (!syndrome_is_zero) {
-            if (ec->mode == LYNX_EC_BOUNDED_DISTANCE && er_cnt > plan->distance - 1u) {
-                return LYNX_UNCORRECTABLE;
-            }
-            ScalarSearchCtx sctx{};
-            sctx.plan                   = plan;
-            sctx.mode                   = static_cast<LynxEcMode>(ec->mode);
-            sctx.max_errors_cap         = ec->max_errors;
-            sctx.auth                   = auth;
-            sctx.erased_nodes           = er_list;
-            sctx.erased_count           = er_cnt;
-            sctx.is_erased              = is_erased;
-            sctx.caller_shards          = caller_shards;
-            sctx.syn_rows               = syn_rows;
-            sctx.staged_bufs            = staged_bufs;
-            sctx.staged_ro              = staged_ro;
-            sctx.shard_bytes            = shard_bytes;
-            sctx.saw_digest_failure     = false;
-            sctx.terminal_digest_reject = false;
-
-            if (!find_scalar_error_support(&sctx, err_nodes, &err_cnt)) {
-                return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
-            }
-            if (ec->max_errors > 0u && err_cnt > ec->max_errors) {
-                return LYNX_UNCORRECTABLE;
-            }
-        }
+    const LynxResult sr_rc = (plan->n <= 64u && (plan->l + plan->r) <= 24u)
+        ? locate_stage_and_search_impl<64u, false>(
+              plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, era_mask,
+              caller_shards, shard_bytes, ws, ws_avail, stride,
+              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes)
+        : locate_stage_and_search_impl<kLrcMaxNodes, true>(
+              plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, era_mask,
+              caller_shards, shard_bytes, ws, ws_avail, stride,
+              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes);
+    if (sr_rc != LYNX_SUCCESS) {
+        return sr_rc;
     }
 
-    /* 3. Mandatory Atomic VTC Verification & Commit (EVEN when syndrome_is_zero == true!) */
     lynx_mask_t err_mask;
-    lynx_mask_t era_mask;
-    lynx_mask_t commit_mask;
     std::memset(&err_mask, 0, sizeof(err_mask));
-    std::memset(&era_mask, 0, sizeof(era_mask));
-    std::memset(&commit_mask, 0, sizeof(commit_mask));
+    lynx_mask_t commit_mask = era_mask;
     for (uint32_t i = 0u; i < err_cnt; ++i) {
         mask_set_bit(&err_mask, err_nodes[i]);
         mask_set_bit(&commit_mask, err_nodes[i]);
     }
-    for (uint32_t i = 0u; i < er_cnt; ++i) {
-        mask_set_bit(&era_mask, er_list[i]);
-        mask_set_bit(&commit_mask, er_list[i]);
-    }
 
-    if (apply_correction) {
-        LrcVtcParityCtx pctx = {plan, &kref, sub_ws, sub_ws_bytes};
-        const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
-        const LynxResult vtc_rc = integrity::verify_and_commit_stripe(
-            ec->mode, plan->wire_hash, auth, syndrome_is_zero,
-            plan->k, plan->n, shard_bytes,
-            staged_ro, commit_mask, caller_shards,
-            &lrc_vtc_parity_cb, pctx_ro);
-        if (vtc_rc != LYNX_SUCCESS) {
-            return vtc_rc;
-        }
-    } else {
-        /* Locate-only mode: preserve exact lrc_verify error code + mandatory SHA-256 without mutating caller! */
-        const LynxResult prc = lrc_verify(plan, &kref, staged_const, shard_bytes, sub_ws, sub_ws_bytes);
-        if (prc != LYNX_SUCCESS) {
-            return prc;
-        }
-        if (auth != nullptr) {
-            const LynxResult arc = integrity::verify_stripe_digest(
-                plan->wire_hash, auth, staged_ro, plan->k, shard_bytes);
-            if (arc != LYNX_SUCCESS) {
-                return arc;
-            }
-        }
+    const LynxResult cv_rc = apply_correction
+        ? ((plan->n <= 64u)
+               ? commit_located_n64(
+                     plan, kref, ec->mode, auth, syndrome_is_zero, ws, stride,
+                     shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes)
+               : commit_located_wide(
+                     plan, kref, ec->mode, auth, syndrome_is_zero, ws, stride,
+                     shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes))
+        : verify_only_located(
+              plan, kref, auth, ws, stride, shard_bytes, sub_ws, sub_ws_bytes);
+    if (cv_rc != LYNX_SUCCESS) {
+        return cv_rc;
     }
 
     if (out_report != nullptr) {
@@ -3745,6 +4493,214 @@ LynxResult lrc_locate_and_correct(
     }
     return LYNX_SUCCESS;
 }
+
+namespace {
+
+LYNX_NOINLINE LynxResult p308_run_18probe_loop(
+    const LrcPlan*          plan,
+    const KernelTable&      kref,
+    const lynx_integrity_t* auth,
+    ScalarSearchCtx*        sctx,
+    uint8_t* const*         syn_rows,
+    uint8_t* const*         staged_bufs,
+    std::size_t             shard_bytes,
+    uint8_t*                sub_ws,
+    std::size_t             sub_ws_bytes,
+    uint32_t                err_nodes[8],
+    uint32_t*               out_err_cnt,
+    bool*                   out_located) noexcept {
+    *out_located = false;
+    const uint32_t basis_dim  = sctx->basis_dim;
+    const uint32_t num_probes = (basis_dim == 1u) ? 1u : 19u;
+    uint16_t syn_probe[kMaxScalarSynRows];
+    bool located = false;
+    uint32_t err_cnt = 0u;
+    constexpr std::size_t w3_batch_cap = 16u;
+
+    for (uint32_t pk = 1u; pk <= num_probes && !located && !sctx->terminal_digest_reject; ++pk) {
+        build_vandermonde_probe(sctx->syn_basis, basis_dim, 6u, 8u, static_cast<uint16_t>(pk), syn_probe);
+        P308CandList clist;
+        locate_p308_18probe_collect(plan, syn_probe, &clist);
+
+        uint32_t w3_indices[16];
+        uint32_t w3_cnt = 0u;
+        for (uint32_t ci = 0u; ci < clist.count && !sctx->terminal_digest_reject; ++ci) {
+            if (clist.len[ci] == 3u) {
+                if (w3_cnt < 16u) {
+                    w3_indices[w3_cnt++] = ci;
+                }
+                continue;
+            }
+            if (try_accept_scalar_candidate(sctx, clist.nodes[ci], clist.len[ci], clist.len[ci], err_nodes, &err_cnt)) {
+                located = true;
+                break;
+            }
+        }
+        if (located || sctx->terminal_digest_reject || w3_cnt == 0u) {
+            continue;
+        }
+
+        if (w3_cnt >= 2u && auth != nullptr) {
+            uint32_t valid_ci[16];
+            uint8_t  valid_coeff[16][3][6];
+            uint32_t valid_nz[16][8];
+            uint32_t valid_aw[16];
+            uint32_t valid_cnt = 0u;
+            for (uint32_t wi = 0u; wi < w3_cnt; ++wi) {
+                const uint32_t ci = w3_indices[wi];
+                const uint32_t* cnd = clist.nodes[ci];
+                const uint32_t delta = pmds_excess(plan, cnd, 3u);
+                const bool pure_glob = all_nodes_in_globals(plan, cnd, 3u);
+                if (delta > (plan->r - 1u) && !pure_glob) {
+                    continue;
+                }
+                uint8_t  c_mat[3][6];
+                uint32_t nz[8];
+                uint32_t aw = 0u;
+                if (!solve_p308_w3_linear_basis(plan, cnd, sctx->syn_basis, basis_dim, c_mat, nz, &aw)) {
+                    continue;
+                }
+                valid_ci[valid_cnt] = ci;
+                valid_aw[valid_cnt] = aw;
+                for (uint32_t q = 0u; q < 3u; ++q) {
+                    for (uint32_t r = 0u; r < 6u; ++r) {
+                        valid_coeff[valid_cnt][q][r] = c_mat[q][r];
+                    }
+                }
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    valid_nz[valid_cnt][k] = nz[k];
+                }
+                ++valid_cnt;
+            }
+
+            if (valid_cnt >= 2u) {
+                static constexpr std::size_t kMbWsBytes =
+                    (sizeof(integrity::Sha256StripeMbStream) + 63u) & ~std::size_t(63u);
+                if (sub_ws_bytes < kMbWsBytes + 16u * 64u) {
+                    return LYNX_WORKSPACE_TOO_SMALL;
+                }
+                auto* const mb_ptr =
+                    ::new (static_cast<void*>(sub_ws)) integrity::Sha256StripeMbStream;
+                uint8_t* const strip_base = sub_ws + kMbWsBytes;
+                const std::size_t ws_per_lane = ((sub_ws_bytes - kMbWsBytes) / 16u) & ~std::size_t(63u);
+                const std::size_t strip_stride = (ws_per_lane >= 4096u) ? 4096u : ws_per_lane;
+
+                for (uint32_t base = 0u; base < valid_cnt && !located && !sctx->terminal_digest_reject; ) {
+                    uint32_t batch_vi[16];
+                    std::size_t active_b = 0u;
+
+                    while (base < valid_cnt && active_b < w3_batch_cap) {
+                        const uint32_t vi = base++;
+                        ++sctx->stat_full_solves;
+                        if (canonical_support_already_rejected(sctx, valid_nz[vi], valid_aw[vi])) {
+                            continue;
+                        }
+                        batch_vi[active_b++] = vi;
+                    }
+
+                    if (active_b == 0u) {
+                        continue;
+                    }
+
+                    integrity::Sha256StripeMbStream& mb = *mb_ptr;
+                    const LynxResult irc = integrity::sha256_stripe_mb_init(
+                        &mb, plan->wire_hash, auth->stripe_id, auth->generation,
+                        active_b, 16u, shard_bytes, kref.isa);
+                    if (irc != LYNX_SUCCESS) {
+                        return irc;
+                    }
+
+                    for (uint32_t d = 0u; d < 16u; ++d) {
+                        for (std::size_t off = 0u; off < shard_bytes; off += strip_stride) {
+                            const std::size_t len =
+                                (shard_bytes - off > strip_stride) ? strip_stride : (shard_bytes - off);
+                            const uint8_t* syn_strip[6] = {
+                                syn_rows[0] + off, syn_rows[1] + off, syn_rows[2] + off,
+                                syn_rows[3] + off, syn_rows[4] + off, syn_rows[5] + off,
+                            };
+                            const uint8_t* lane_ptrs[16u]{};
+                            for (std::size_t bi = 0u; bi < active_b; ++bi) {
+                                const uint32_t vi = batch_vi[bi];
+                                const uint32_t* cnd = clist.nodes[valid_ci[vi]];
+                                uint32_t hit_q = 3u;
+                                if (cnd[0] == d) hit_q = 0u;
+                                else if (cnd[1] == d) hit_q = 1u;
+                                else if (cnd[2] == d) hit_q = 2u;
+
+                                if (hit_q == 3u) {
+                                    lane_ptrs[bi] = staged_bufs[d] + off;
+                                } else {
+                                    uint8_t* slot = strip_base + bi * strip_stride;
+                                    std::memcpy(slot, staged_bufs[d] + off, len);
+                                    kref.gf8_lincomb(
+                                        slot, syn_strip, valid_coeff[vi][hit_q], 6u, len, true);
+                                    lane_ptrs[bi] = slot;
+                                }
+                            }
+                            const LynxResult urc =
+                                integrity::sha256_stripe_mb_update(&mb, lane_ptrs, len);
+                            if (urc != LYNX_SUCCESS) {
+                                return urc;
+                            }
+                        }
+                    }
+
+                    lynx_hash_t digests[16];
+                    sctx->stat_sha_calls += static_cast<uint32_t>(active_b);
+                    const LynxResult frc = integrity::sha256_stripe_mb_final(&mb, digests);
+                    if (frc != LYNX_SUCCESS) {
+                        return frc;
+                    }
+
+                    const uint8_t* syn_const[6] = {
+                        syn_rows[0], syn_rows[1], syn_rows[2],
+                        syn_rows[3], syn_rows[4], syn_rows[5],
+                    };
+                    for (std::size_t bi = 0u; bi < active_b; ++bi) {
+                        const uint32_t vi = batch_vi[bi];
+                        const uint32_t* cnd = clist.nodes[valid_ci[vi]];
+                        if (integrity::digest_equal_ct(digests[bi].bytes, auth->expected_digest.bytes)) {
+                            for (uint32_t q = 0u; q < 3u; ++q) {
+                                kref.gf8_lincomb(
+                                    staged_bufs[cnd[q]], syn_const, valid_coeff[vi][q],
+                                    6u, shard_bytes, true);
+                            }
+                            err_cnt = valid_aw[vi];
+                            for (uint32_t k = 0u; k < err_cnt; ++k) {
+                                err_nodes[k] = valid_nz[vi][k];
+                            }
+                            located = true;
+                            break;
+                        }
+                        sctx->saw_digest_failure = true;
+                        if (static_cast<uint64_t>(valid_aw[vi]) + 3ULL < static_cast<uint64_t>(plan->distance)) {
+                            sctx->terminal_digest_reject = true;
+                            break;
+                        }
+                        record_rejected_canonical_support(sctx, valid_nz[vi], valid_aw[vi]);
+                    }
+                }
+                continue;
+            }
+        }
+
+        for (uint32_t wi = 0u; wi < w3_cnt && !sctx->terminal_digest_reject; ++wi) {
+            const uint32_t ci = w3_indices[wi];
+            if (try_accept_scalar_candidate(sctx, clist.nodes[ci], 3u, 3u, err_nodes, &err_cnt)) {
+                located = true;
+                break;
+            }
+        }
+    }
+
+    if (located) {
+        *out_err_cnt = err_cnt;
+        *out_located = true;
+    }
+    return LYNX_SUCCESS;
+}
+
+} // namespace
 
 LynxResult lrc_p308_auth_locate_e3(
     const LrcPlan*          plan,
@@ -3856,199 +4812,23 @@ LynxResult lrc_p308_auth_locate_e3(
         sctx.saw_digest_failure     = false;
         sctx.terminal_digest_reject = false;
 
-        /* Extract Vandermonde basis lanes across ALL byte offsets */
+        /* Extract Vandermonde basis lanes across ALL byte offsets (< 300 B frame via small8!) */
         uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-        const uint32_t basis_dim = extract_syndrome_basis(
+        const uint32_t basis_dim = extract_syndrome_basis_small8(
             syn_rows, 6u, shard_bytes, 8u, 6u, syn_basis);
         sctx.syn_basis = syn_basis;
         sctx.basis_dim = basis_dim;
-        const uint32_t num_probes = (basis_dim == 1u) ? 1u : 19u;
-        uint16_t syn_probe[kMaxScalarSynRows];
 
         bool located = false;
-        constexpr std::size_t w3_batch_cap = 16u;
-
-        /* First run exact 18-probe cross-group e <= 3 locator across Vandermonde probes */
-        for (uint32_t pk = 1u; pk <= num_probes && !located && !sctx.terminal_digest_reject; ++pk) {
-            build_vandermonde_probe(syn_basis, basis_dim, 6u, 8u, static_cast<uint16_t>(pk), syn_probe);
-            P308CandList clist;
-            locate_p308_18probe_collect(plan, syn_probe, &clist);
-
-            /* 1. Test w <= 2 candidates immediately (distance-6 uniqueness gives 1-shot accept or terminal reject). */
-            uint32_t w3_indices[16];
-            uint32_t w3_cnt = 0u;
-            for (uint32_t ci = 0u; ci < clist.count && !sctx.terminal_digest_reject; ++ci) {
-                if (clist.len[ci] == 3u) {
-                    if (w3_cnt < 16u) {
-                        w3_indices[w3_cnt++] = ci;
-                    }
-                    continue;
-                }
-                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], clist.len[ci], clist.len[ci], err_nodes, &err_cnt)) {
-                    located = true;
-                    break;
-                }
-            }
-            if (located || sctx.terminal_digest_reject || w3_cnt == 0u) {
-                continue;
-            }
-
-            /* 2. 16-lane strip-batched SIMD SHA-256 disambiguation (+0 B workspace, 16/16 AVX-512 lanes)! */
-            if (w3_cnt >= 2u && auth != nullptr) {
-                uint32_t valid_ci[16];
-                uint8_t  valid_coeff[16][3][6];
-                uint32_t valid_nz[16][8];
-                uint32_t valid_aw[16];
-                uint32_t valid_cnt = 0u;
-                for (uint32_t wi = 0u; wi < w3_cnt; ++wi) {
-                    const uint32_t ci = w3_indices[wi];
-                    const uint32_t* cnd = clist.nodes[ci];
-                    const uint32_t delta = pmds_excess(plan, cnd, 3u);
-                    const bool pure_glob = all_nodes_in_globals(plan, cnd, 3u);
-                    if (delta > (plan->r - 1u) && !pure_glob) {
-                        continue;
-                    }
-                    uint8_t  c_mat[3][6];
-                    uint32_t nz[8];
-                    uint32_t aw = 0u;
-                    if (!solve_p308_w3_linear_basis(plan, cnd, syn_basis, basis_dim, c_mat, nz, &aw)) {
-                        continue;
-                    }
-                    valid_ci[valid_cnt] = ci;
-                    valid_aw[valid_cnt] = aw;
-                    for (uint32_t q = 0u; q < 3u; ++q) {
-                        for (uint32_t r = 0u; r < 6u; ++r) {
-                            valid_coeff[valid_cnt][q][r] = c_mat[q][r];
-                        }
-                    }
-                    for (uint32_t k = 0u; k < 8u; ++k) {
-                        valid_nz[valid_cnt][k] = nz[k];
-                    }
-                    ++valid_cnt;
-                }
-
-                if (valid_cnt >= 2u) {
-                    static constexpr std::size_t kMbWsBytes =
-                        (sizeof(integrity::Sha256StripeMbStream) + 63u) & ~std::size_t(63u);
-                    if (sub_ws_bytes < kMbWsBytes + 16u * 64u) {
-                        return LYNX_WORKSPACE_TOO_SMALL;
-                    }
-                    auto* const mb_ptr =
-                        ::new (static_cast<void*>(sub_ws)) integrity::Sha256StripeMbStream;
-                    uint8_t* const strip_base = sub_ws + kMbWsBytes;
-                    const std::size_t ws_per_lane = ((sub_ws_bytes - kMbWsBytes) / 16u) & ~std::size_t(63u);
-                    const std::size_t strip_stride = (ws_per_lane >= 4096u) ? 4096u : ws_per_lane;
-
-                    for (uint32_t base = 0u; base < valid_cnt && !located && !sctx.terminal_digest_reject; ) {
-                        uint32_t batch_vi[16];
-                        std::size_t active_b = 0u;
-
-                        while (base < valid_cnt && active_b < w3_batch_cap) {
-                            const uint32_t vi = base++;
-                            ++sctx.stat_full_solves;
-                            if (canonical_support_already_rejected(&sctx, valid_nz[vi], valid_aw[vi])) {
-                                continue;
-                            }
-                            batch_vi[active_b++] = vi;
-                        }
-
-                        if (active_b == 0u) {
-                            continue;
-                        }
-
-                        integrity::Sha256StripeMbStream& mb = *mb_ptr;
-                        const LynxResult irc = integrity::sha256_stripe_mb_init(
-                            &mb, plan->wire_hash, auth->stripe_id, auth->generation,
-                            active_b, 16u, shard_bytes, kref.isa);
-                        if (irc != LYNX_SUCCESS) {
-                            return irc;
-                        }
-
-                        for (uint32_t d = 0u; d < 16u; ++d) {
-                            for (std::size_t off = 0u; off < shard_bytes; off += strip_stride) {
-                                const std::size_t len =
-                                    (shard_bytes - off > strip_stride) ? strip_stride : (shard_bytes - off);
-                                const uint8_t* syn_strip[6] = {
-                                    syn_rows[0] + off, syn_rows[1] + off, syn_rows[2] + off,
-                                    syn_rows[3] + off, syn_rows[4] + off, syn_rows[5] + off,
-                                };
-                                const uint8_t* lane_ptrs[16u]{};
-                                for (std::size_t bi = 0u; bi < active_b; ++bi) {
-                                    const uint32_t vi = batch_vi[bi];
-                                    const uint32_t* cnd = clist.nodes[valid_ci[vi]];
-                                    uint32_t hit_q = 3u;
-                                    if (cnd[0] == d) hit_q = 0u;
-                                    else if (cnd[1] == d) hit_q = 1u;
-                                    else if (cnd[2] == d) hit_q = 2u;
-
-                                    if (hit_q == 3u) {
-                                        lane_ptrs[bi] = staged_bufs[d] + off;
-                                    } else {
-                                        uint8_t* slot = strip_base + bi * strip_stride;
-                                        std::memcpy(slot, staged_bufs[d] + off, len);
-                                        kref.gf8_lincomb(
-                                            slot, syn_strip, valid_coeff[vi][hit_q], 6u, len, true);
-                                        lane_ptrs[bi] = slot;
-                                    }
-                                }
-                                const LynxResult urc =
-                                    integrity::sha256_stripe_mb_update(&mb, lane_ptrs, len);
-                                if (urc != LYNX_SUCCESS) {
-                                    return urc;
-                                }
-                            }
-                        }
-
-                        lynx_hash_t digests[16];
-                        sctx.stat_sha_calls += static_cast<uint32_t>(active_b);
-                        const LynxResult frc = integrity::sha256_stripe_mb_final(&mb, digests);
-                        if (frc != LYNX_SUCCESS) {
-                            return frc;
-                        }
-
-                        const uint8_t* syn_const[6] = {
-                            syn_rows[0], syn_rows[1], syn_rows[2],
-                            syn_rows[3], syn_rows[4], syn_rows[5],
-                        };
-                        for (std::size_t bi = 0u; bi < active_b; ++bi) {
-                            const uint32_t vi = batch_vi[bi];
-                            const uint32_t* cnd = clist.nodes[valid_ci[vi]];
-                            if (integrity::digest_equal_ct(digests[bi].bytes, auth->expected_digest.bytes)) {
-                                for (uint32_t q = 0u; q < 3u; ++q) {
-                                    kref.gf8_lincomb(
-                                        staged_bufs[cnd[q]], syn_const, valid_coeff[vi][q],
-                                        6u, shard_bytes, true);
-                                }
-                                err_cnt = valid_aw[vi];
-                                for (uint32_t k = 0u; k < err_cnt; ++k) {
-                                    err_nodes[k] = valid_nz[vi][k];
-                                }
-                                located = true;
-                                break;
-                            }
-                            sctx.saw_digest_failure = true;
-                            if (static_cast<uint64_t>(valid_aw[vi]) + 3ULL < static_cast<uint64_t>(plan->distance)) {
-                                sctx.terminal_digest_reject = true;
-                                break;
-                            }
-                            record_rejected_canonical_support(&sctx, valid_nz[vi], valid_aw[vi]);
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            for (uint32_t wi = 0u; wi < w3_cnt && !sctx.terminal_digest_reject; ++wi) {
-                const uint32_t ci = w3_indices[wi];
-                if (try_accept_scalar_candidate(&sctx, clist.nodes[ci], 3u, 3u, err_nodes, &err_cnt)) {
-                    located = true;
-                    break;
-                }
-            }
+        const LynxResult pr_rc = p308_run_18probe_loop(
+            plan, kref, auth, &sctx, syn_rows, staged_bufs, shard_bytes,
+            sub_ws, sub_ws_bytes, err_nodes, &err_cnt, &located);
+        if (pr_rc != LYNX_SUCCESS) {
+            return pr_rc;
         }
-        /* Fallback to unified scalar search (handles e <= 2 single-group / globals / zero-agg e = 3) */
+        /* Fallback to < 650 B no-erasure search reusing syn_basis (e <= 2 / globals / zero-agg e = 3) */
         if (!located && !sctx.terminal_digest_reject) {
-            located = find_scalar_error_support(&sctx, err_nodes, &err_cnt);
+            located = find_scalar_no_erasure_from_basis(&sctx, false, err_nodes, &err_cnt);
         }
         if (!located) {
             return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
@@ -4069,12 +4849,12 @@ LynxResult lrc_p308_auth_locate_e3(
             LYNX_EC_AUTH_PMDS, plan->wire_hash, auth, syn_zero,
             plan->k, plan->n, shard_bytes,
             staged_ro, err_mask, caller_shards,
-            &lrc_vtc_parity_cb, pctx_ro);
+            &p308_vtc_parity_cb, pctx_ro);
         if (vtc_rc != LYNX_SUCCESS) {
             return vtc_rc;
         }
     } else {
-        const LynxResult prc = lrc_verify(plan, &kref, staged_const, shard_bytes, sub_ws, sub_ws_bytes);
+        const LynxResult prc = verify_active_checked_ws(plan, &kref, staged_const, shard_bytes, sub_ws, sub_ws_bytes);
         if (prc != LYNX_SUCCESS) {
             return prc;
         }

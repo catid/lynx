@@ -1489,34 +1489,26 @@ LYNX_NOINLINE void avx512_gfni_encode_rc2_loop(
     if constexpr (kAllRows) {
         (void)row_mask;
     }
-    const __m512i vc = avx512_gfni_bcast512(coupling_c);
-    const uint8_t* LYNX_RESTRICT p0 = p[0]; const uint8_t* LYNX_RESTRICT p1 = p[1];
-    const uint8_t* LYNX_RESTRICT p2 = p[2]; const uint8_t* LYNX_RESTRICT p3 = p[3];
-    const uint8_t* LYNX_RESTRICT p4 = p[4]; const uint8_t* LYNX_RESTRICT p5 = p[5];
-    const uint8_t* LYNX_RESTRICT p6 = p[6]; const uint8_t* LYNX_RESTRICT p7 = p[7];
+    const uint8_t* const* pp = p;
     uint8_t* LYNX_RESTRICT b0 = bp[0];      uint8_t* LYNX_RESTRICT b1 = bp[1];
     uint8_t* LYNX_RESTRICT b2 = bp[2];      uint8_t* LYNX_RESTRICT b3 = bp[3];
     std::size_t i = 0u;
     for (; len - i >= 64u; i += 64u) {
         if (len - i >= 576u) {
             const std::size_t pf = i + 512u;
-            _mm_prefetch(reinterpret_cast<const char*>(p0 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p1 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p2 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p3 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p4 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p5 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p6 + pf), _MM_HINT_NTA);
-            _mm_prefetch(reinterpret_cast<const char*>(p7 + pf), _MM_HINT_NTA);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                _mm_prefetch(reinterpret_cast<const char*>(pp[k] + pf), _MM_HINT_NTA);
+            }
         }
-        const __m512i d0  = _mm512_loadu_si512(p0 + i);
-        const __m512i va  = _mm512_loadu_si512(p1 + i);
-        const __m512i v20 = _mm512_loadu_si512(p2 + i);
-        const __m512i v30 = _mm512_loadu_si512(p3 + i);
-        const __m512i vb  = _mm512_loadu_si512(p4 + i);
-        const __m512i d1  = _mm512_loadu_si512(p5 + i);
-        const __m512i v21 = _mm512_loadu_si512(p6 + i);
-        const __m512i v31 = _mm512_loadu_si512(p7 + i);
+        const __m512i d0  = _mm512_loadu_si512(pp[0] + i);
+        const __m512i va  = _mm512_loadu_si512(pp[1] + i);
+        const __m512i v20 = _mm512_loadu_si512(pp[2] + i);
+        const __m512i v30 = _mm512_loadu_si512(pp[3] + i);
+        const __m512i vb  = _mm512_loadu_si512(pp[4] + i);
+        const __m512i d1  = _mm512_loadu_si512(pp[5] + i);
+        const __m512i v21 = _mm512_loadu_si512(pp[6] + i);
+        const __m512i v31 = _mm512_loadu_si512(pp[7] + i);
+        const __m512i vc  = avx512_gfni_bcast512_nolicm(coupling_c);
         const __m512i t   = _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(va, vb), vc, 0);
         const __m512i u10 = _mm512_xor_si512(va, t);
         const __m512i u01 = _mm512_xor_si512(vb, t);
@@ -2063,7 +2055,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512_gfni(
         return;
     }
     const uint32_t step = 4u * s;
-    constexpr std::size_t kSub = 512u;
+    constexpr std::size_t kSub = 128u;
     alignas(64) uint8_t fbuf[16u * kSub];
 
     ClayEncodeGroupQ4Args lg[3]{};
@@ -2118,6 +2110,9 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512_gfni(
                 }
             }
             for (uint32_t gi = 0u; gi < fargs->n_grps; ++gi) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t j = 0u; j < lg[gi].real_cnt; ++j) {
                     if (base_d[gi][j] != nullptr) {
                         lg[gi].data_ptrs[j] = base_d[gi][j] + off;
@@ -2130,6 +2125,9 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512_gfni(
                 clay_encode_group_q4_avx512_gfni(&lg[gi]);
             }
             if (fargs->uncouple != nullptr) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t u = 0u; u < 4u; ++u) {
                     lu.parity_ptrs[u] = base_p[u] + off;
                 }
