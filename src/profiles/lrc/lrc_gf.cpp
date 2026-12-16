@@ -2126,7 +2126,7 @@ void moore64_eval_all8_strip(
         }
     }
 
-    static constexpr std::size_t kMooreSubStrip = 64u; /* 3xZMM (64B-aligned rows, 40 * 192 = 7,680 B < 10 KiB frame) */
+    static constexpr std::size_t kMooreSubStrip = 64u; /* 1xZMM (64B-aligned rows, 40 * 64 = 2,560 B) */
     const bool has_hi = (ncols_q[2] > 0u || ncols_q[3] > 0u);
     alignas(64) uint8_t eo_buf[16][kMooreSubStrip];
     alignas(64) uint8_t s8_ev_buf[8][kMooreSubStrip];

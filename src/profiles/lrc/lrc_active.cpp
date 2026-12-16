@@ -2329,6 +2329,46 @@ LYNX_NOINLINE LynxResult encode_p309_shift4(
     return LYNX_SUCCESS;
 }
 
+LYNX_NOINLINE LynxResult encode_arena_s64_moore(
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    uint8_t*              ws) noexcept {
+    /*
+     * Exact 8-point GF(2^32) Moore-Butterfly encoder for 1009 S64:
+     * 4 x (8 x 16) pure GF(2^8) matvecs + 0 GF(2^32) muls (1.53x faster on AVX512_GFNI,
+     * 2.9x-3.7x faster across AVX512/AVX2_GFNI/AVX2/SSSE3/SCALAR!).
+     * Uses local_parities[0..7]+off as q_tmp8 BEFORE writing local XORs (guaranteed disjoint!),
+     * and only 2 * s_stride of ws (fits inside 2 * stride for ALL shard_bytes >= 4!).
+     */
+    const std::size_t strip_b = 4096u;
+    const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
+    uint8_t* tmp2[2] = {ws, ws + s_str};
+    for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+        const std::size_t rem = shard_bytes - off;
+        const std::size_t len = (rem < strip_b) ? rem : strip_b;
+        Moore64Term terms[64];
+        const uint8_t* in_d[64];
+        for (uint32_t d = 0u; d < 64u; ++d) {
+            in_d[d]  = data_shards[d] + off;
+            terms[d] = {in_d[d], static_cast<uint8_t>(d >> 3u), static_cast<uint8_t>(d & 7u)};
+        }
+        uint8_t* out_p8[8];
+        uint8_t* q_tmp8[8];
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            out_p8[j] = global_parities[j] + off;
+            q_tmp8[j] = local_parities[j] + off;
+        }
+        moore64_eval_all8_strip(kt, false, false, terms, 64u, out_p8, q_tmp8, tmp2, len);
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            kt.xor_multi_region(local_parities[g] + off, in_d + 8u * g, 8u, len, false);
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
 } // namespace
 
 LynxResult encode_active(
@@ -2350,37 +2390,7 @@ LynxResult encode_active(
     }
 
     if (plan->variant == LRC_VAR_ARENA_SCALAR_64_8_8) {
-        /*
-         * Exact 8-point GF(2^32) Moore-Butterfly encoder for 1009 S64:
-         * 4 x (8 x 16) pure GF(2^8) matvecs + 0 GF(2^32) muls (1.53x faster on AVX512_GFNI,
-         * 2.9x-3.7x faster across AVX512/AVX2_GFNI/AVX2/SSSE3/SCALAR!).
-         * Uses local_parities[0..7]+off as q_tmp8 BEFORE writing local XORs (guaranteed disjoint!),
-         * and only 2 * s_stride of ws (fits inside 2 * stride for ALL shard_bytes >= 4!).
-         */
-        const std::size_t strip_b = 4096u;
-        const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
-        uint8_t* tmp2[2] = {ws, ws + s_str};
-        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
-            const std::size_t rem = shard_bytes - off;
-            const std::size_t len = (rem < strip_b) ? rem : strip_b;
-            Moore64Term terms[64];
-            const uint8_t* in_d[64];
-            for (uint32_t d = 0u; d < 64u; ++d) {
-                in_d[d]  = data_shards[d] + off;
-                terms[d] = {in_d[d], static_cast<uint8_t>(d >> 3u), static_cast<uint8_t>(d & 7u)};
-            }
-            uint8_t* out_p8[8];
-            uint8_t* q_tmp8[8];
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                out_p8[j] = global_parities[j] + off;
-                q_tmp8[j] = local_parities[j] + off;
-            }
-            moore64_eval_all8_strip(kt, false, false, terms, 64u, out_p8, q_tmp8, tmp2, len);
-            for (uint32_t g = 0u; g < 8u; ++g) {
-                kt.xor_multi_region(local_parities[g] + off, in_d + 8u * g, 8u, len, false);
-            }
-        }
-        return LYNX_SUCCESS;
+        return encode_arena_s64_moore(kt, data_shards, local_parities, global_parities, shard_bytes, ws);
     }
 
     if (plan->variant == LRC_VAR_P309_H4_SHIFT4) {

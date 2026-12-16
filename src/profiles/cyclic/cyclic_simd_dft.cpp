@@ -2680,29 +2680,22 @@ LynxResult dft_decode_erasures_staged_simd(const DftPlan&                    pla
 // 5. Multi-Row-Packed Spectral GRS Bounded-Distance Decode (2e + s <= R)
 // ============================================================================
 
-LynxResult dft_decode_bdd_staged_simd(const DftPlan&                    plan,
-                                      const lynx_internal::KernelTable& kt,
-                                      const uint8_t* const*             shards,
-                                      const uint32_t*                   erasure_pos,
-                                      uint32_t                          erasure_count,
-                                      size_t                            subpacket_bytes,
-                                      uint8_t* const*                   staged_pool,
-                                      uint32_t*                         out_union_pos,
-                                      uint32_t*                         out_union_count,
-                                      uint32_t*                         out_err_pos,
-                                      uint32_t*                         out_err_count,
-                                      void*                             ws,
-                                      size_t                            ws_bytes) noexcept {
-    const LynxResult sz_r = check_subpacket_bytes(subpacket_bytes, plan.alpha, nullptr);
-    if (sz_r != LYNX_SUCCESS) {
-        return sz_r;
-    }
-    const size_t req = dft_simd_decode_ws_bytes(plan);
-    if (ws == nullptr || ws_bytes < req) {
-        return LYNX_WORKSPACE_TOO_SMALL;
-    }
+namespace {
 
-    const size_t stride = dft_dec_legacy_stride(plan);
+LYNX_NOINLINE LynxResult dft_bdd_discover_errors(
+    const DftPlan&             plan,
+    const lynx_internal::KernelTable& kt,
+    const uint8_t* const*             shards,
+    const uint32_t*                   erasure_pos,
+    uint32_t                          erasure_count,
+    size_t                            subpacket_bytes,
+    void*                             ws,
+    size_t                            ws_bytes,
+    uint32_t                          out_err_pos[kDftMaxGroupSize],
+    uint32_t*                         out_err_count,
+    uint32_t                          out_union_pos[kDftMaxGroupSize],
+    uint32_t*                         out_union_count) noexcept {
+    const size_t stride     = dft_dec_legacy_stride(plan);
     const size_t packed_len = static_cast<size_t>(plan.r) * stride;
     const size_t buf_bytes  = align64(static_cast<size_t>(plan.alpha) * packed_len);
     const size_t pfa_bytes  = align64(20u * packed_len);
@@ -2780,27 +2773,64 @@ LynxResult dft_decode_bdd_staged_simd(const DftPlan&                    plan,
         }
     }
 
-    uint32_t err_pos[kDftMaxGroupSize];
     uint32_t err_count = 0u;
     for (uint32_t j = 0u; j < plan.n; ++j) {
         if (err_seen[j] != 0u) {
             if (err_count >= plan.r) {
                 return LYNX_UNCORRECTABLE;
             }
-            err_pos[err_count++] = j;
+            out_err_pos[err_count++] = j;
         }
     }
     if (2u * err_count + erasure_count > plan.r) {
         return LYNX_UNCORRECTABLE;
     }
 
-    uint32_t union_pos[kDftMaxGroupSize];
     uint32_t union_count = 0u;
     for (uint32_t i = 0u; i < erasure_count; ++i) {
-        union_pos[union_count++] = erasure_pos[i];
+        out_union_pos[union_count++] = erasure_pos[i];
     }
     for (uint32_t i = 0u; i < err_count; ++i) {
-        union_pos[union_count++] = err_pos[i];
+        out_union_pos[union_count++] = out_err_pos[i];
+    }
+    *out_err_count   = err_count;
+    *out_union_count = union_count;
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
+LynxResult dft_decode_bdd_staged_simd(const DftPlan&             plan,
+                                      const lynx_internal::KernelTable& kt,
+                                      const uint8_t* const*             shards,
+                                      const uint32_t*                   erasure_pos,
+                                      uint32_t                          erasure_count,
+                                      size_t                            subpacket_bytes,
+                                      uint8_t* const*                   staged_pool,
+                                      uint32_t*                         out_union_pos,
+                                      uint32_t*                         out_union_count,
+                                      uint32_t*                         out_err_pos,
+                                      uint32_t*                         out_err_count,
+                                      void*                             ws,
+                                      size_t                            ws_bytes) noexcept {
+    const LynxResult sz_r = check_subpacket_bytes(subpacket_bytes, plan.alpha, nullptr);
+    if (sz_r != LYNX_SUCCESS) {
+        return sz_r;
+    }
+    const size_t req = dft_simd_decode_ws_bytes(plan);
+    if (ws == nullptr || ws_bytes < req) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+
+    uint32_t err_pos[kDftMaxGroupSize];
+    uint32_t err_count = 0u;
+    uint32_t union_pos[kDftMaxGroupSize];
+    uint32_t union_count = 0u;
+    const LynxResult disc_r = dft_bdd_discover_errors(
+        plan, kt, shards, erasure_pos, erasure_count, subpacket_bytes,
+        ws, ws_bytes, err_pos, &err_count, union_pos, &union_count);
+    if (disc_r != LYNX_SUCCESS) {
+        return disc_r;
     }
 
     if (union_count == 0u) {

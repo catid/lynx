@@ -33,7 +33,7 @@ Because $`T_c`$ is self-inverse and requires only one field multiply and three X
 
 Let $`q = r`$ be the parity count, $`t = \lceil (k + r) / r \rceil`$ the number of coupled groups, $`N_0 = q t`$ the mother stripe size, and $`K_0 = q(t - 1)`$ the mother data count. When $`q \nmid (k + r)`$ (e.g., `10+4` embeds into `12+4` with $`q = 4, t = 4`$), shortening inserts virtual zero mother data nodes at indices $`k, \dots, K_0 - 1`$, and external parity node $`k + p`$ maps to mother index $`K_0 + p`$.
 
-Each mother node $`i = q g + j`$ ($`0 \le g < t`$, $`0 \le j < q`$) selects a base-$`q`$ digit dimension $`d(g)`$ of the subpacket index $`z \in \{0, \dots, \alpha - 1\}`$:
+Each mother node $`i = q g + j`$ ($`0 \le g \lt t`$, $`0 \le j \lt q`$) selects a base-$`q`$ digit dimension $`d(g)`$ of the subpacket index $`z \in \{0, \dots, \alpha - 1\}`$:
 
 ```math
 z_d = \left\lfloor \frac{z}{q^d} \right\rfloor \bmod q, \qquad z' = z + (j - z_d)\, q^d.
@@ -67,7 +67,7 @@ Although both profiles share the same involutory coupling skeleton (`src/profile
 
 ### Profile 100: Normalized Cauchy Exact-MSR CLAY
 
-Setting $`x_a = K_0 + a`$ ($`0 \le a < r`$) and $`y_j = j`$ ($`0 \le j < K_0`$), the systematic parity-check matrix $`H = [C \mid I_r]`$ uses the normalized Cauchy block
+Setting $`x_a = K_0 + a`$ ($`0 \le a \lt r`$) and $`y_j = j`$ ($`0 \le j \lt K_0`$), the systematic parity-check matrix $`H = [C \mid I_r]`$ uses the normalized Cauchy block
 
 ```math
 C_{a, j} = \frac{x_a (K_0 \oplus y_j)}{K_0 (x_a \oplus y_j)}.

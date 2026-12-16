@@ -16,9 +16,11 @@ GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeated
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.**
    - `*$`x`$*` and `1. *$`x`$ ...*` break into literal `$<code>x</code>$` on GitHub.
    - Bold `**$`x`$**` is safe, and punctuation between `` `$ `` and `*` (e.g. `... $`x`$.*`) is safe. When starting an italicized sentence/item with math, start `*` after the leading expression.
-3. **Display math MUST use fenced ` ```math ` blocks** (never raw `$$ ... $$`).
-   - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Fenced ` ```math ` blocks are completely protected from `cmark-gfm`.
-4. **Strict MathJax v3 TeX hygiene:**
+3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, and **never indent ` ```math ` inside a list item**!).
+   - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Indented ` ```math ` inside list items fails to convert to `<math-renderer>` on GitHub and renders as a raw `<pre lang="math">` code block.
+4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — ALWAYS use `\lt` and `\gt`!**
+   - `cmark-gfm` double-escapes `<`/`>` in backtick inline math to `&amp;lt;`/`&amp;gt;`, which browser DOM `textContent` unescapes once to literal `&lt;`/`&gt;`, causing MathJax `Misplaced &` errors on GitHub.
+5. **Strict MathJax v3 TeX hygiene:**
    - Never use `\[...\]` or `\(...\)` delimiters (unsupported on GitHub).
    - Never put `\textbackslash` inside `\text{...}` or `\texttt{...}` (`\textbackslash is only supported in math mode`; write `\texttt{"LYNX-STRIPE-V1}\backslash\texttt{0"}`).
    - Always escape bitwise AND as `\mathbin{\&}` (never bare `&` outside matrix/alignment environments).
@@ -44,3 +46,21 @@ Do **not** declare a documentation update complete until this command exits `0` 
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
 - **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and `python3 -B tests/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs` (`0` baseline SIMD leaks, `47` C11 ABI exports, `0` hot-path heap/mmap calls). Keep PGO OFF by default (`-fno-lto`).
 - **Forwarded SSH agent for GitHub push:** If the inherited `SSH_AUTH_SOCK` is stale, locate the live agent under `/tmp/ssh-*/agent.*`, validate with `ssh-add -l` and `ssh -o BatchMode=yes -T git@github.com`, and export it only for the push command.
+
+## 3. Spec Fidelity, Performance Non-Regression & Release Gates
+
+### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
+- **Core Invariants:** Distributed storage repair-I/O & local-reconstruction codecs (`Clay/Shared16`, `Wide Cyclic DFT/Flat-T16`, `Sum-Rank/Frobenius/PMDS LRC` Profiles `100..308`) over `0x11D`-aligned fields across 7 SIMD/Scalar TUs, exact caller-sized arenas (`0` hot-path heap/mmap).
+- **Banned Regressions:** Zero `%zmm` or NEON Q-register hot-loop spills across GCC/Clang `-O2`/`-O3`, zero `> 12,288 B` call-chain stack frames (worker OR caller/serial/coalesced paths!), zero silent `LYNX_UNCORRECTABLE` regressions on advertised `(s, e)` PMDS/MK radii.
+- **Primary Floors:** All `29/29` benchmark scenarios (`--require-all-29`) `>=` pinned `results/summary/*.csv` `main` floors (and pinned `cheetah_rs_ec@2fd6eab`); exact `47`-symbol `LYNX_1.0` C11 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
+
+### Mandatory Anti-Regression Rules (No Exceptions)
+1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.
+2. **Fail-Closed Pre-Push Gates (`exit != 0` Blocks Push) + Post-Push SHA Check:**
+   - **Performance Gate (`scripts/verify_perf_gates.py`):** Must exit `0` on idle pinned-core CSVs across the **full** `(K, payload, loss/erasure, 1T & MT, cold & warm)` matrix before any `main`/`master` push (if missing for a touched engine, add it first — never skip). Requires `>= 1.00x` `max(incumbents)` on new-engine primary cells, `<= 5%` noise band strictly vs the pinned `main`/`master` CSV (never cumulative commit-to-commit drift), and no tail/loss cliff (`L99 >= 0.70x L10`).
+   - **Math & Live GitHub HTML Gate:** Require `verify_github_math.py` `exit 0` (`local_errs=0, gfm_errs=0, mathjax_tex_errs=0`) **before** push, then fetch `https://github.com/catid/<repo>/blob/<pushed-sha>/README.md` (and touched math pages) immediately post-push to confirm `0` `<pre lang="math">` blocks and `0` unrendered math tokens (hotfix/revert immediately if non-zero).
+3. **No Zero-Payload Pivots or Extreme-Scale Bleed:** Never replace a working engine or freeze a wire format from `0`-payload symbolic simulations. Win a real-payload shootout at core operating points first, and never let extreme-scale regimes (e.g., `K > 60K` / `1M+`) degrade core-regime algorithms, strip widths (`>= 64 B` on AVX-512), or support caches (`100%` `L99` cached).
+4. **Separation of Powers & Self-Activating Pillar 0 Review:**
+   - **Ratchet-Only Harness:** Engine authors may run — **never loosen floors, delete grid rows, or re-pair `warm` vs `cold` metrics in** — `bench/*` or `scripts/verify_perf_gates.py`; harness/floor edits belong to independent QA/reviewers and require explicit user approval to loosen.
+   - **Pillar 0 First (Even If Omitted From Brief):** Every review (`Astra` / `Carbon` / `#613`) must enforce **Pillar 0 (Spec Anchor Fidelity in Hot-Path Code + Full-Matrix `verify_perf_gates.py` `exit == 0`)** even if the review prompt omitted it. Any unapproved spec drift or red cell is an automatic **`P0 HOLD`**.
+5. **Hard Stop-and-Ask on Tradeoffs (Overrides Any "Push to Finish" Rule):** Secondary goals (RAM caps, wider `K`, new ISAs, stack limits) must **never** regress primary `1T` or `MT` throughput below incumbent or `> 5%` below pinned `main`. If a tradeoff seems unavoidable, **STOP unpushed and ask the user with the exact before/after table** — never rationalize a slowdown as an "honest tradeoff" in docs or push without explicit user sign-off (`User-Approved-Tradeoff: <delta>` in commit message).

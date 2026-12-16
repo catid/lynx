@@ -2917,6 +2917,112 @@ void test_suite10_cycle2_edge_coverage() {
     }
 }
 
+void test_suite11_wide_mixed_e3_pmds() {
+    std::printf("[11] Testing Wide Mixed (s >= 1, e = 3) Low-Rank AUTH_PMDS Recovery (n > 64 & l + r > 24, Q = 16 & Q = 256)...\n");
+    lynx_hash_t wh;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        wh.bytes[i] = static_cast<uint8_t>(0x55u + 3u * i);
+    }
+
+    auto run_wide_mixed_e3_case = [&](uint32_t k, uint32_t l, uint32_t r,
+                                      std::size_t sb, bool zero_data,
+                                      uint32_t erased_nd,
+                                      const uint32_t errs[3],
+                                      uint32_t seed) {
+        LrcPlan plan;
+        CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, k, l, r, &wh, &plan) == LYNX_SUCCESS);
+        StripeBuf clean;
+        clean.init(plan, sb, seed);
+        if (zero_data) {
+            for (uint32_t i = 0u; i < plan.n; ++i) {
+                std::fill(clean.shards[i].begin(), clean.shards[i].end(), 0u);
+            }
+        }
+        const lynx_integrity_t auth = make_stripe_auth(plan, clean, 100u + seed, 1u);
+        std::vector<uint8_t> ws(lrc_workspace_bytes(&plan, LRC_OP_LOCATE_EC, sb), 0u);
+
+        std::vector<std::vector<uint8_t>> work = clean.shards;
+        /* Poison erased shard and inject rank-1 (1-byte identical-offset) errors on errs[0..2] */
+        std::fill(work[erased_nd].begin(), work[erased_nd].end(), 0xEEu);
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            work[errs[e]][0] ^= 0x01u;
+        }
+        std::vector<lynx_rw_t> rw(plan.n);
+        for (uint32_t i = 0u; i < plan.n; ++i) {
+            rw[i] = { (i == erased_nd) ? work[i].data() : work[i].data(), sb };
+        }
+
+        lynx_ec_t ec{};
+        ec.struct_size = sizeof(ec);
+        ec.mode        = LYNX_EC_AUTH_PMDS;
+        ec.max_errors  = 3u;
+
+        lynx_error_report_t rep{};
+        rep.struct_size = sizeof(rep);
+        const LynxResult rc = lrc_locate_and_correct(
+            &plan, nullptr, &ec, &auth, &erased_nd, 1u,
+            rw.data(), sb, &rep, true, ws.data(), ws.size());
+        CHECK(rc == LYNX_SUCCESS);
+        CHECK(rep.errors == 3u && rep.erasures == 1u && rep.authenticated == 1u);
+        const auto has_node = [](const lynx_mask_t& m, uint32_t nd) noexcept -> bool {
+            return (m.words[nd >> 6u] & (UINT64_C(1) << (nd & 63u))) != 0u;
+        };
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            CHECK(has_node(rep.error_nodes, errs[e]));
+        }
+        CHECK(has_node(rep.erased_nodes, erased_nd));
+        for (uint32_t i = 0u; i < plan.n; ++i) {
+            CHECK(work[i] == clean.shards[i]);
+        }
+    };
+
+    /* 1. Astra D2L-P1-01 exact repro: 60+2+5 (n = 67 > 64, GF8), S = 64 B, s={64}, e={60,61,62} (zero & random) */
+    {
+        const uint32_t errs[3] = {60u, 61u, 62u};
+        run_wide_mixed_e3_case(60u, 5u, 2u, 64u, true,  64u, errs, 11001u);
+        run_wide_mixed_e3_case(60u, 5u, 2u, 64u, false, 64u, errs, 11002u);
+    }
+
+    /* 2. Carbon [P1-LX4-D2-EC01] Q = 16 (GF16, r = 4) wide n > 64, l + r <= 24: 56+4+7, 64+4+8, 120+4+10 + M0c */
+    {
+        const uint32_t e_56_data[3] = {1u, 9u, 17u};
+        const uint32_t e_56_loc[3]  = {56u, 57u, 58u};
+        const uint32_t e_56_m0c[3]  = {1u, 63u, 64u}; /* 3 in erased-grp/global pool, er_delta == 0 */
+        run_wide_mixed_e3_case(56u,  7u,  4u, 128u,  false, 0u, e_56_data, 11003u);
+        run_wide_mixed_e3_case(56u,  7u,  4u, 4096u, false, 0u, e_56_loc,  11004u);
+        run_wide_mixed_e3_case(56u,  7u,  4u, 128u,  false, 0u, e_56_m0c,  11005u);
+
+        const uint32_t e_64[3]  = {1u, 9u, 17u};
+        const uint32_t e_120[3] = {1u, 13u, 25u};
+        run_wide_mixed_e3_case(64u,  8u,  4u, 128u, false, 0u, e_64,  11006u);
+        run_wide_mixed_e3_case(120u, 10u, 4u, 128u, false, 0u, e_120, 11007u);
+    }
+
+    /* 3. Carbon [P1-LX4-D2-EC01] Q = 256 (GF8, r = 2) wide n > 64 (64+2+16) & wide l + r > 24 (96+2+24, m_rows = 26) */
+    {
+        const uint32_t e_64_2_16[3] = {1u, 5u, 9u};
+        run_wide_mixed_e3_case(64u, 16u, 2u, 64u, false, 0u, e_64_2_16, 11008u);
+
+        const uint32_t e_96_data[3] = {1u, 5u, 9u};
+        const uint32_t e_96_loc[3]  = {96u, 97u, 98u};
+        run_wide_mixed_e3_case(96u, 24u, 2u, 64u,   false, 0u,   e_96_data, 11009u);
+        run_wide_mixed_e3_case(96u, 24u, 2u, 4096u, false, 119u, e_96_loc,  11010u);
+    }
+
+    /* 4. Max-group Q = 16 (120+4+15, n = 139, r = 4 M3 & M0c) & wider Q = 256 (50+2+25 & 120+2+30, l + r = 27..32 > 24) */
+    {
+        const uint32_t e_112_14_m3[3]  = {1u, 9u, 17u};
+        const uint32_t e_112_14_m0c[3] = {1u, 126u, 127u};
+        run_wide_mixed_e3_case(112u, 14u, 4u, 128u, false, 0u, e_112_14_m3,  11011u);
+        run_wide_mixed_e3_case(112u, 14u, 4u, 128u, false, 0u, e_112_14_m0c, 11012u);
+
+        const uint32_t e_50_25[3]  = {50u, 51u, 52u};
+        const uint32_t e_120_30[3] = {1u, 5u, 9u};
+        run_wide_mixed_e3_case(50u,  25u, 2u, 64u, false, 75u, e_50_25,  11013u);
+        run_wide_mixed_e3_case(120u, 30u, 2u, 64u, false, 0u,  e_120_30, 11014u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2930,6 +3036,7 @@ int main() {
     test_suite8_api_negative();
     test_suite9_cycle1_edge_coverage();
     test_suite10_cycle2_edge_coverage();
-    std::printf("ALL TRACK D (D0 + D1 + D2 + Cycle-1 + Cycle-2) TESTS PASSED (%u assertions verified across all 14 variants)!\n", g_checks);
+    test_suite11_wide_mixed_e3_pmds();
+    std::printf("ALL TRACK D (D0 + D1 + D2 + Cycle-1 + Cycle-2 + Wide-E3) TESTS PASSED (%u assertions verified across all 14 variants)!\n", g_checks);
     return 0;
 }

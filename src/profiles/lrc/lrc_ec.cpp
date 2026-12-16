@@ -775,6 +775,112 @@ bool solve_p308_w3_linear_basis(
     return true;
 }
 
+LYNX_NOINLINE void apply_verified_scalar_support(
+    const LrcPlan*  plan,
+    uint8_t* const* syn_rows,
+    uint8_t* const* staged_bufs,
+    uint8_t*        ws_base,
+    std::size_t     ws_stride,
+    std::size_t     num_syms,
+    uint32_t        bits,
+    const uint8_t*  act_g,
+    const uint16_t* act_piv_node,
+    uint32_t        act_cnt,
+    const uint32_t* ex_node,
+    const uint32_t* ex_act_idx,
+    uint32_t        ex_cnt,
+    const uint32_t* sel_g,
+    const uint16_t* inv_ex,
+    const bool*     is_erased,
+    uint32_t        out_nz_err_nodes[8],
+    uint32_t*       out_nz_err_cnt) noexcept {
+    const auto syn_row_at = [&](uint32_t r) noexcept -> uint8_t* {
+        return (syn_rows != nullptr)
+            ? syn_rows[r]
+            : (ws_base + static_cast<std::size_t>(plan->n + r) * ws_stride);
+    };
+    const auto staged_buf_at = [&](uint32_t nd) noexcept -> uint8_t* {
+        return (staged_bufs != nullptr)
+            ? staged_bufs[nd]
+            : (ws_base + static_cast<std::size_t>(nd) * ws_stride);
+    };
+    uint16_t piv_err[kMaxScalarGroups];
+    uint16_t piv_any[kMaxScalarGroups]{};
+    uint16_t ex_any[4]{};
+    for (std::size_t s = 0u; s < num_syms; ++s) {
+        uint16_t any_nz = 0u;
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            const uint16_t sv = read_sym(syn_row_at(act_g[ai]), s, bits);
+            piv_err[ai] = sv;
+            any_nz = static_cast<uint16_t>(any_nz | sv);
+        }
+        uint16_t g_rhs[4];
+        for (uint32_t j = 0u; j < plan->r; ++j) {
+            const uint16_t gv = read_sym(syn_row_at(plan->l + j), s, bits);
+            g_rhs[j] = gv;
+            any_nz = static_cast<uint16_t>(any_nz | gv);
+        }
+        if (any_nz == 0u) {
+            continue;
+        }
+        if (ex_cnt > 0u) {
+            for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+                const uint16_t sv = piv_err[ai];
+                if (sv == 0u) {
+                    continue;
+                }
+                for (uint32_t j = 0u; j < plan->r; ++j) {
+                    const uint16_t ag = h_entry(plan, plan->l + j, act_piv_node[ai]);
+                    if (ag != 0u) {
+                        g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(ag, sv, bits));
+                    }
+                }
+            }
+            for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                uint16_t acc = 0u;
+                for (uint32_t a = 0u; a < ex_cnt; ++a) {
+                    const uint16_t coeff = inv_ex[k * ex_cnt + a];
+                    const uint16_t rv    = g_rhs[sel_g[a]];
+                    if (coeff != 0u && rv != 0u) {
+                        acc = static_cast<uint16_t>(acc ^ field_mul(coeff, rv, bits));
+                    }
+                }
+                xor_sym(staged_buf_at(ex_node[k]), s, acc, bits);
+                ex_any[k] = static_cast<uint16_t>(ex_any[k] | acc);
+                if (ex_act_idx[k] != UINT32_MAX) {
+                    piv_err[ex_act_idx[k]] = static_cast<uint16_t>(piv_err[ex_act_idx[k]] ^ acc);
+                }
+            }
+        }
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            xor_sym(staged_buf_at(act_piv_node[ai]), s, piv_err[ai], bits);
+            piv_any[ai] = static_cast<uint16_t>(piv_any[ai] | piv_err[ai]);
+        }
+    }
+    if (out_nz_err_cnt != nullptr) {
+        uint32_t nz_cnt = 0u;
+        for (uint32_t k = 0u; k < ex_cnt; ++k) {
+            const uint32_t nd = ex_node[k];
+            if (ex_any[k] != 0u && (is_erased == nullptr || !is_erased[nd])) {
+                if (out_nz_err_nodes != nullptr && nz_cnt < 8u) {
+                    out_nz_err_nodes[nz_cnt] = nd;
+                }
+                ++nz_cnt;
+            }
+        }
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            const uint32_t nd = act_piv_node[ai];
+            if (piv_any[ai] != 0u && (is_erased == nullptr || !is_erased[nd])) {
+                if (out_nz_err_nodes != nullptr && nz_cnt < 8u) {
+                    out_nz_err_nodes[nz_cnt] = nd;
+                }
+                ++nz_cnt;
+            }
+        }
+        *out_nz_err_cnt = nz_cnt;
+    }
+}
+
 bool verify_and_solve_support(
     const LrcPlan*  plan,
     const uint32_t* cand,
@@ -795,11 +901,6 @@ bool verify_and_solve_support(
             ? syn_rows[r]
             : (ws_base + static_cast<std::size_t>(plan->n + r) * ws_stride);
     };
-    const auto staged_buf_at = [&](uint32_t nd) noexcept -> uint8_t* {
-        return (staged_bufs != nullptr)
-            ? staged_bufs[nd]
-            : (ws_base + static_cast<std::size_t>(nd) * ws_stride);
-    };
     const uint32_t m_rows = plan->l + plan->r;
     const uint32_t bits   = plan->base_field_bits;
     if (m == 0u || m > m_rows || m_rows > kMaxScalarSynRows ||
@@ -808,7 +909,7 @@ bool verify_and_solve_support(
     }
 
     /* Partition cand[0..m-1] into 1 local pivot per active group + ex_cnt = Delta(cand) <= r excess nodes */
-    bool seen[kLrcMaxNodes]{};
+    uint64_t seen_bits[4]{};
     uint8_t grp_act[kMaxScalarGroups];
     for (uint32_t g = 0u; g < plan->l; ++g) {
         grp_act[g] = 0xFFu;
@@ -823,10 +924,14 @@ bool verify_and_solve_support(
 
     for (uint32_t c = 0u; c < m; ++c) {
         const uint32_t nd = cand[c];
-        if (nd >= plan->n || seen[nd]) {
+        if (nd >= plan->n) {
             return false;
         }
-        seen[nd] = true;
+        const uint64_t nd_mask = UINT64_C(1) << (nd & 63u);
+        if ((seen_bits[nd >> 6u] & nd_mask) != 0u) {
+            return false;
+        }
+        seen_bits[nd >> 6u] |= nd_mask;
         const uint32_t g = node_group_of(plan, nd);
         if (g < plan->l) {
             if (grp_act[g] == 0xFFu) {
@@ -860,19 +965,16 @@ bool verify_and_solve_support(
         }
     }
 
-    uint16_t act_glob[4][kMaxScalarGroups];
-    for (uint32_t j = 0u; j < plan->r; ++j) {
-        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-            act_glob[j][ai] = h_entry(plan, plan->l + j, act_piv_node[ai]);
-        }
-    }
+    const auto act_glob_at = [&](uint32_t j, uint32_t ai) noexcept -> uint16_t {
+        return h_entry(plan, plan->l + j, act_piv_node[ai]);
+    };
 
     uint16_t a_red[4][4]{};
     for (uint32_t k = 0u; k < ex_cnt; ++k) {
         for (uint32_t j = 0u; j < plan->r; ++j) {
             uint16_t v = h_entry(plan, plan->l + j, ex_node[k]);
             if (ex_act_idx[k] != UINT32_MAX) {
-                v = static_cast<uint16_t>(v ^ act_glob[j][ex_act_idx[k]]);
+                v = static_cast<uint16_t>(v ^ act_glob_at(j, ex_act_idx[k]));
             }
             a_red[j][k] = v;
         }
@@ -966,8 +1068,9 @@ bool verify_and_solve_support(
                     continue;
                 }
                 for (uint32_t j = 0u; j < plan->r; ++j) {
-                    if (act_glob[j][ai] != 0u) {
-                        g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(act_glob[j][ai], sv, bits));
+                    const uint16_t ag = act_glob_at(j, ai);
+                    if (ag != 0u) {
+                        g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(ag, sv, bits));
                     }
                 }
             }
@@ -1023,8 +1126,9 @@ bool verify_and_solve_support(
                 continue;
             }
             for (uint32_t j = 0u; j < plan->r; ++j) {
-                if (act_glob[j][ai] != 0u) {
-                    g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(act_glob[j][ai], sv, bits));
+                const uint16_t ag = act_glob_at(j, ai);
+                if (ag != 0u) {
+                    g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(ag, sv, bits));
                 }
             }
         }
@@ -1063,92 +1167,10 @@ bool verify_and_solve_support(
 
     /* Pass 2: Apply verified error/erasure solution into staged_bufs & track actual nonzero error weight */
     if (apply_to_staged) {
-        uint16_t piv_err[kMaxScalarGroups];
-        uint16_t piv_any[kMaxScalarGroups]{};
-        uint16_t ex_any[4]{};
-        for (std::size_t s = 0u; s < num_syms; ++s) {
-            uint16_t any_nz = 0u;
-            for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-                const uint16_t sv = read_sym(syn_row_at(act_g[ai]), s, bits);
-                piv_err[ai] = sv;
-                any_nz = static_cast<uint16_t>(any_nz | sv);
-            }
-            uint16_t g_rhs[4];
-            for (uint32_t j = 0u; j < plan->r; ++j) {
-                const uint16_t gv = read_sym(syn_row_at(plan->l + j), s, bits);
-                g_rhs[j] = gv;
-                any_nz = static_cast<uint16_t>(any_nz | gv);
-            }
-            if (any_nz == 0u) {
-                continue;
-            }
-            if (ex_cnt > 0u) {
-                for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-                    const uint16_t sv = piv_err[ai];
-                    if (sv == 0u) {
-                        continue;
-                    }
-                    for (uint32_t j = 0u; j < plan->r; ++j) {
-                        if (act_glob[j][ai] != 0u) {
-                            g_rhs[j] = static_cast<uint16_t>(g_rhs[j] ^ field_mul(act_glob[j][ai], sv, bits));
-                        }
-                    }
-                }
-                for (uint32_t k = 0u; k < ex_cnt; ++k) {
-                    uint16_t acc = 0u;
-                    for (uint32_t a = 0u; a < ex_cnt; ++a) {
-                        const uint16_t coeff = inv_ex[k * ex_cnt + a];
-                        const uint16_t rv    = g_rhs[sel_g[a]];
-                        if (coeff != 0u && rv != 0u) {
-                            acc = static_cast<uint16_t>(acc ^ field_mul(coeff, rv, bits));
-                        }
-                    }
-                    xor_sym(staged_buf_at(ex_node[k]), s, acc, bits);
-                    ex_any[k] = static_cast<uint16_t>(ex_any[k] | acc);
-                    if (ex_act_idx[k] != UINT32_MAX) {
-                        piv_err[ex_act_idx[k]] = static_cast<uint16_t>(piv_err[ex_act_idx[k]] ^ acc);
-                    }
-                }
-            }
-            for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-                xor_sym(staged_buf_at(act_piv_node[ai]), s, piv_err[ai], bits);
-                piv_any[ai] = static_cast<uint16_t>(piv_any[ai] | piv_err[ai]);
-            }
-        }
-        if (out_nz_err_cnt != nullptr) {
-            uint32_t nz_cnt = 0u;
-            for (uint32_t k = 0u; k < ex_cnt; ++k) {
-                const uint32_t nd = ex_node[k];
-                if (ex_any[k] != 0u && (is_erased == nullptr || !is_erased[nd])) {
-                    if (out_nz_err_nodes != nullptr && nz_cnt < 8u) {
-                        out_nz_err_nodes[nz_cnt] = nd;
-                    }
-                    ++nz_cnt;
-                }
-            }
-            for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
-                const uint32_t nd = act_piv_node[ai];
-                if (piv_any[ai] != 0u && (is_erased == nullptr || !is_erased[nd])) {
-                    if (out_nz_err_nodes != nullptr && nz_cnt < 8u) {
-                        out_nz_err_nodes[nz_cnt] = nd;
-                    }
-                    ++nz_cnt;
-                }
-            }
-            if (out_nz_err_nodes != nullptr) {
-                const uint32_t sort_len = (nz_cnt <= 8u) ? nz_cnt : 8u;
-                for (uint32_t i = 1u; i < sort_len; ++i) {
-                    const uint32_t key = out_nz_err_nodes[i];
-                    uint32_t j = i;
-                    while (j > 0u && out_nz_err_nodes[j - 1u] > key) {
-                        out_nz_err_nodes[j] = out_nz_err_nodes[j - 1u];
-                        --j;
-                    }
-                    out_nz_err_nodes[j] = key;
-                }
-            }
-            *out_nz_err_cnt = nz_cnt;
-        }
+        apply_verified_scalar_support(
+            plan, syn_rows, staged_bufs, ws_base, ws_stride, num_syms, bits,
+            act_g, act_piv_node, act_cnt, ex_node, ex_act_idx, ex_cnt,
+            sel_g, inv_ex, is_erased, out_nz_err_nodes, out_nz_err_cnt);
     }
     return true;
 }
@@ -1600,7 +1622,7 @@ uint32_t extract_projected_syndrome_basis(
         }
         const uint16_t inv_p = field_inv(vec_p[pr], bits);
         for (uint32_t r = 0u; r < m_proj; ++r) {
-            if (dim < max_proj_store_rows) {
+            if (out_proj_basis != nullptr && dim < max_proj_store_rows) {
                 out_proj_basis[dim][r] = raw_p[r];
             }
             out_proj_echelon[dim][r] = (vec_p[r] != 0u) ? field_mul(vec_p[r], inv_p, bits) : 0u;
@@ -2191,15 +2213,177 @@ bool try_accept_scalar_candidate(
  *  M1a: 1+2 pool/zero-agg; M1b: 2 intact+1 pool; M1c: 3 intact; M0b: 2 zero-agg+1 pool;
  *  M0a: 3 zero-agg intact) with exact O(1) Delta(E union S) <= r - 1 pruning.
  */
-LYNX_NOINLINE bool search_mixed_e3_pmds(
+template <uint32_t MaxM>
+LYNX_NOINLINE bool search_mixed_e3_m0c_impl(
     ScalarSearchCtx*        ctx,
     const ErasureProjector* proj,
-    const uint16_t          (*proj_basis)[kMaxScalarSynRows],
+    const uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t                proj_dim,
+    uint32_t                out_err_nodes[8],
+    uint32_t*               out_err_cnt) noexcept {
+    const LrcPlan* plan   = ctx->plan;
+    const uint32_t m_p    = proj->m_proj;
+    const uint32_t bits   = plan->base_field_bits;
+    const uint32_t er_cnt = ctx->erased_count;
+
+    bool grp_has_erasure[MaxM];
+    std::memset(grp_has_erasure, 0, static_cast<std::size_t>(plan->l) * sizeof(bool));
+    for (uint32_t i = 0u; i < er_cnt; ++i) {
+        const uint32_t g = node_group_of(plan, ctx->erased_nodes[i]);
+        if (g < plan->l) {
+            grp_has_erasure[g] = true;
+        }
+    }
+    for (uint32_t b = 0u; b < proj_dim; ++b) {
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            if (!grp_has_erasure[g] && syn_basis[b][g] != 0u) {
+                return false;
+            }
+        }
+    }
+
+    uint16_t pool[kLrcMaxNodes];
+    uint32_t pool_cnt = 0u;
+    for (uint32_t u = 0u; u < plan->n; ++u) {
+        if (ctx->is_erased[u]) {
+            continue;
+        }
+        const uint32_t g = node_group_of(plan, u);
+        if (g >= plan->l || grp_has_erasure[g]) {
+            pool[pool_cnt++] = static_cast<uint16_t>(u);
+        }
+    }
+    if (pool_cnt < 3u) {
+        return false;
+    }
+
+    uint32_t cand[MaxM];
+    for (uint32_t i = 0u; i < er_cnt; ++i) {
+        cand[i] = ctx->erased_nodes[i];
+    }
+
+    uint16_t b0[MaxM];
+    uint16_t b1[MaxM];
+    uint16_t pb0_a0[MaxM];
+    uint16_t pb0_a1[MaxM];
+    uint16_t c2_red[MaxM];
+    uint16_t tmp_v[MaxM];
+
+    for (uint32_t a = 0u; a < pool_cnt && !ctx->terminal_digest_reject; ++a) {
+        const uint32_t u0 = pool[a];
+        project_h_col(plan, proj, u0, b0);
+        uint32_t p0 = m_p;
+        for (uint32_t r = 0u; r < m_p; ++r) {
+            if (b0[r] != 0u) { p0 = r; break; }
+        }
+        if (p0 == m_p) { continue; }
+        const uint16_t iv0 = field_inv(b0[p0], bits);
+        for (uint32_t r = 0u; r < m_p; ++r) {
+            if (b0[r] != 0u) { b0[r] = field_mul(b0[r], iv0, bits); }
+        }
+        apply_erasure_projector(proj, syn_basis[0], pb0_a0);
+        const uint16_t f0 = pb0_a0[p0];
+        if (f0 != 0u) {
+            for (uint32_t r = 0u; r < m_p; ++r) {
+                if (b0[r] != 0u) {
+                    pb0_a0[r] = static_cast<uint16_t>(pb0_a0[r] ^ field_mul(f0, b0[r], bits));
+                }
+            }
+        }
+        for (uint32_t b = a + 1u; b < pool_cnt; ++b) {
+            const uint32_t u1 = pool[b];
+            project_h_col(plan, proj, u1, b1);
+            const uint16_t fc1 = b1[p0];
+            if (fc1 != 0u) {
+                for (uint32_t r = 0u; r < m_p; ++r) {
+                    if (b0[r] != 0u) {
+                        b1[r] = static_cast<uint16_t>(b1[r] ^ field_mul(fc1, b0[r], bits));
+                    }
+                }
+            }
+            uint32_t p1 = m_p;
+            for (uint32_t r = 0u; r < m_p; ++r) {
+                if (b1[r] != 0u) { p1 = r; break; }
+            }
+            if (p1 == m_p) { continue; }
+            const uint16_t iv1 = field_inv(b1[p1], bits);
+            for (uint32_t r = 0u; r < m_p; ++r) {
+                if (b1[r] != 0u) { b1[r] = field_mul(b1[r], iv1, bits); }
+            }
+            const uint16_t f1 = pb0_a0[p1];
+            for (uint32_t r = 0u; r < m_p; ++r) {
+                pb0_a1[r] = (f1 != 0u && b1[r] != 0u)
+                    ? static_cast<uint16_t>(pb0_a0[r] ^ field_mul(f1, b1[r], bits))
+                    : pb0_a0[r];
+            }
+            for (uint32_t c = b + 1u; c < pool_cnt; ++c) {
+                const uint32_t u2 = pool[c];
+                project_h_col(plan, proj, u2, c2_red);
+                const uint16_t fc2_0 = c2_red[p0];
+                if (fc2_0 != 0u) {
+                    for (uint32_t r = 0u; r < m_p; ++r) {
+                        if (b0[r] != 0u) {
+                            c2_red[r] = static_cast<uint16_t>(c2_red[r] ^ field_mul(fc2_0, b0[r], bits));
+                        }
+                    }
+                }
+                const uint16_t fc2_1 = c2_red[p1];
+                if (fc2_1 != 0u) {
+                    for (uint32_t r = 0u; r < m_p; ++r) {
+                        if (b1[r] != 0u) {
+                            c2_red[r] = static_cast<uint16_t>(c2_red[r] ^ field_mul(fc2_1, b1[r], bits));
+                        }
+                    }
+                }
+                if (!vec_in_span_1_nonzero_col(pb0_a1, c2_red, m_p, bits)) {
+                    continue;
+                }
+                bool all_k = true;
+                for (uint32_t k = 1u; k < proj_dim; ++k) {
+                    apply_erasure_projector(proj, syn_basis[k], tmp_v);
+                    const uint16_t fk0 = tmp_v[p0];
+                    if (fk0 != 0u) {
+                        for (uint32_t r = 0u; r < m_p; ++r) {
+                            if (b0[r] != 0u) {
+                                tmp_v[r] = static_cast<uint16_t>(tmp_v[r] ^ field_mul(fk0, b0[r], bits));
+                            }
+                        }
+                    }
+                    const uint16_t fk1 = tmp_v[p1];
+                    if (fk1 != 0u) {
+                        for (uint32_t r = 0u; r < m_p; ++r) {
+                            if (b1[r] != 0u) {
+                                tmp_v[r] = static_cast<uint16_t>(tmp_v[r] ^ field_mul(fk1, b1[r], bits));
+                            }
+                        }
+                    }
+                    if (!vec_in_span_1_nonzero_col(tmp_v, c2_red, m_p, bits)) {
+                        all_k = false;
+                        break;
+                    }
+                }
+                if (!all_k) {
+                    continue;
+                }
+                cand[er_cnt]      = u0;
+                cand[er_cnt + 1u] = u1;
+                cand[er_cnt + 2u] = u2;
+                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+template <uint32_t MaxM>
+LYNX_NOINLINE bool search_mixed_e3_probes_impl(
+    ScalarSearchCtx*        ctx,
+    const ErasureProjector* proj,
     const uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
     uint32_t                proj_dim,
     uint32_t                er_delta,
-    bool                    use_proj_cache,
-    const uint16_t          h_proj_cache[64][24],
     uint32_t                out_err_nodes[8],
     uint32_t*               out_err_cnt) noexcept {
     const LrcPlan* plan   = ctx->plan;
@@ -2208,11 +2392,8 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
     const uint32_t bits   = plan->base_field_bits;
     const uint32_t er_cnt = ctx->erased_count;
     const uint32_t r_lim  = plan->r - 1u;
-    if (plan->n > 64u || m_rows > 24u || m_p > 24u) {
-        return false;
-    }
 
-    bool grp_has_erasure[24];
+    bool grp_has_erasure[MaxM];
     std::memset(grp_has_erasure, 0, static_cast<std::size_t>(plan->l) * sizeof(bool));
     for (uint32_t i = 0u; i < er_cnt; ++i) {
         const uint32_t g = node_group_of(plan, ctx->erased_nodes[i]);
@@ -2222,7 +2403,7 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
     }
 
     /* Erased-group & global survivor pool (every node added from pool raises Delta by +1) */
-    uint32_t pool[64];
+    uint16_t pool[kLrcMaxNodes];
     uint32_t pool_cnt = 0u;
     for (uint32_t u = 0u; u < plan->n; ++u) {
         if (ctx->is_erased[u]) {
@@ -2230,181 +2411,68 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
         }
         const uint32_t g = node_group_of(plan, u);
         if (g >= plan->l || grp_has_erasure[g]) {
-            pool[pool_cnt++] = u;
+            pool[pool_cnt++] = static_cast<uint16_t>(u);
         }
     }
 
-    uint32_t cand[24];
+    uint32_t cand[MaxM];
     for (uint32_t i = 0u; i < er_cnt; ++i) {
         cand[i] = ctx->erased_nodes[i];
     }
 
-    uint16_t col0[24];
-    uint16_t col1[24];
-    uint16_t col2[24];
-
-    /* Subcase M0c (outside probe loop): all 3 errors in pool (Delta = er_delta + 3 <= r - 1 => r == 4, er_delta == 0) */
-    if (plan->r == 4u && er_delta == 0u && pool_cnt >= 3u) {
-        bool all_intact_zero = true;
-        for (uint32_t b = 0u; b < proj_dim && all_intact_zero; ++b) {
-            for (uint32_t g = 0u; g < plan->l; ++g) {
-                if (!grp_has_erasure[g] && syn_basis[b][g] != 0u) {
-                    all_intact_zero = false;
-                    break;
-                }
-            }
-        }
-        if (all_intact_zero) {
-            uint16_t b0[24];
-            uint16_t b1[24];
-            uint16_t pb0_a0[24];
-            uint16_t pb0_a1[24];
-            uint16_t c2_red[24];
-            uint16_t tmp_v[24];
-
-            for (uint32_t a = 0u; a < pool_cnt && !ctx->terminal_digest_reject; ++a) {
-                const uint32_t u0 = pool[a];
-                const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
-                if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
-                uint32_t p0 = m_p;
-                for (uint32_t r = 0u; r < m_p; ++r) {
-                    if (c0[r] != 0u) { p0 = r; break; }
-                }
-                if (p0 == m_p) { continue; }
-                const uint16_t iv0 = field_inv(c0[p0], bits);
-                for (uint32_t r = 0u; r < m_p; ++r) {
-                    b0[r] = (c0[r] != 0u) ? field_mul(c0[r], iv0, bits) : 0u;
-                }
-                const uint16_t f0 = proj_basis[0][p0];
-                for (uint32_t r = 0u; r < m_p; ++r) {
-                    pb0_a0[r] = (f0 != 0u && b0[r] != 0u)
-                        ? static_cast<uint16_t>(proj_basis[0][r] ^ field_mul(f0, b0[r], bits))
-                        : proj_basis[0][r];
-                }
-                for (uint32_t b = a + 1u; b < pool_cnt; ++b) {
-                    const uint32_t u1 = pool[b];
-                    const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                    if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
-                    const uint16_t fc1 = c1[p0];
-                    for (uint32_t r = 0u; r < m_p; ++r) {
-                        b1[r] = (fc1 != 0u && b0[r] != 0u)
-                            ? static_cast<uint16_t>(c1[r] ^ field_mul(fc1, b0[r], bits))
-                            : c1[r];
-                    }
-                    uint32_t p1 = m_p;
-                    for (uint32_t r = 0u; r < m_p; ++r) {
-                        if (b1[r] != 0u) { p1 = r; break; }
-                    }
-                    if (p1 == m_p) { continue; }
-                    const uint16_t iv1 = field_inv(b1[p1], bits);
-                    for (uint32_t r = 0u; r < m_p; ++r) {
-                        b1[r] = (b1[r] != 0u) ? field_mul(b1[r], iv1, bits) : 0u;
-                    }
-                    const uint16_t f1 = pb0_a0[p1];
-                    for (uint32_t r = 0u; r < m_p; ++r) {
-                        pb0_a1[r] = (f1 != 0u && b1[r] != 0u)
-                            ? static_cast<uint16_t>(pb0_a0[r] ^ field_mul(f1, b1[r], bits))
-                            : pb0_a0[r];
-                    }
-                    for (uint32_t c = b + 1u; c < pool_cnt; ++c) {
-                        const uint32_t u2 = pool[c];
-                        const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
-                        const uint16_t fc2_0 = c2[p0];
-                        for (uint32_t r = 0u; r < m_p; ++r) {
-                            c2_red[r] = (fc2_0 != 0u && b0[r] != 0u)
-                                ? static_cast<uint16_t>(c2[r] ^ field_mul(fc2_0, b0[r], bits))
-                                : c2[r];
-                        }
-                        const uint16_t fc2_1 = c2_red[p1];
-                        if (fc2_1 != 0u) {
-                            for (uint32_t r = 0u; r < m_p; ++r) {
-                                if (b1[r] != 0u) {
-                                    c2_red[r] = static_cast<uint16_t>(c2_red[r] ^ field_mul(fc2_1, b1[r], bits));
-                                }
-                            }
-                        }
-                        if (!vec_in_span_1_nonzero_col(pb0_a1, c2_red, m_p, bits)) {
-                            continue;
-                        }
-                        bool all_k = true;
-                        for (uint32_t k = 1u; k < proj_dim; ++k) {
-                            const uint16_t fk0 = proj_basis[k][p0];
-                            for (uint32_t r = 0u; r < m_p; ++r) {
-                                tmp_v[r] = (fk0 != 0u && b0[r] != 0u)
-                                    ? static_cast<uint16_t>(proj_basis[k][r] ^ field_mul(fk0, b0[r], bits))
-                                    : proj_basis[k][r];
-                            }
-                            const uint16_t fk1 = tmp_v[p1];
-                            if (fk1 != 0u) {
-                                for (uint32_t r = 0u; r < m_p; ++r) {
-                                    if (b1[r] != 0u) {
-                                        tmp_v[r] = static_cast<uint16_t>(tmp_v[r] ^ field_mul(fk1, b1[r], bits));
-                                    }
-                                }
-                            }
-                            if (!vec_in_span_1_nonzero_col(tmp_v, c2_red, m_p, bits)) {
-                                all_k = false;
-                                break;
-                            }
-                        }
-                        if (!all_k) {
-                            continue;
-                        }
-                        cand[er_cnt]      = u0;
-                        cand[er_cnt + 1u] = u1;
-                        cand[er_cnt + 2u] = u2;
-                        if (try_accept_scalar_candidate(ctx, cand, er_cnt + 3u, 3u, out_err_nodes, out_err_cnt)) { return true; }
-                    }
-                }
-            }
-        }
-    }
-
     const uint32_t num_probes = (proj_dim == 1u) ? 1u : 19u;
-    uint16_t syn_probe[24];
-    uint16_t proj_s[24];
-    uint16_t rem_p[24];
-    uint16_t ch0[24];
-    uint16_t ch1[24];
+    uint16_t syn_or_col0[MaxM];
+    uint16_t col1[MaxM];
+    uint16_t col2[MaxM];
+    uint16_t proj_s[MaxM];
+    uint16_t rem_p[MaxM];
+    uint16_t ch0[MaxM];
 
     for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
-        build_vandermonde_probe(syn_basis, proj_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
-        apply_erasure_projector(proj, syn_probe, proj_s);
+        build_vandermonde_probe(syn_basis, proj_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_or_col0);
+        apply_erasure_projector(proj, syn_or_col0, proj_s);
 
-        uint32_t intact_act[24];
+        uint32_t intact_act[3]{};
+        uint16_t intact_amp[3]{};
         uint32_t intact_cnt = 0u;
         for (uint32_t g = 0u; g < plan->l; ++g) {
-            if (!grp_has_erasure[g] && syn_probe[g] != 0u) {
-                intact_act[intact_cnt++] = g;
+            if (!grp_has_erasure[g] && syn_or_col0[g] != 0u) {
+                if (intact_cnt == 3u) {
+                    intact_cnt = 4u;
+                    break;
+                }
+                intact_act[intact_cnt] = g;
+                intact_amp[intact_cnt] = syn_or_col0[g];
+                ++intact_cnt;
             }
         }
+        if (intact_cnt > 3u) {
+            continue;
+        }
+        uint16_t* const col0 = syn_or_col0;
 
         /* M3: 3 distinct active intact groups (1 error per group) */
         if (intact_cnt == 3u) {
             const uint32_t g0 = intact_act[0], g1 = intact_act[1], g2 = intact_act[2];
-            const uint16_t a0 = syn_probe[g0], a1 = syn_probe[g1], a2 = syn_probe[g2];
+            const uint16_t a0 = intact_amp[0], a1 = intact_amp[1], a2 = intact_amp[2];
             const uint32_t n0 = plan->group_sizes[g0] + 1u;
             const uint32_t n1 = plan->group_sizes[g1] + 1u;
             const uint32_t n2 = plan->group_sizes[g2] + 1u;
             for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                 const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
-                const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
-                if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
+                project_h_col(plan, proj, u0, col0);
                 for (uint32_t s1 = 0u; s1 < n1; ++s1) {
                     const uint32_t u1 = group_slot_to_ext(plan, g1, s1);
-                    const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                    if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                    project_h_col(plan, proj, u1, col1);
                     for (uint32_t s2 = 0u; s2 < n2; ++s2) {
                         const uint32_t u2 = group_slot_to_ext(plan, g2, s2);
-                        const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
+                        project_h_col(plan, proj, u2, col2);
                         bool ok = true;
                         for (uint32_t r = 0u; r < m_p; ++r) {
                             const uint16_t pred = static_cast<uint16_t>(
-                                field_mul(c0[r], a0, bits) ^
-                                field_mul(c1[r], a1, bits) ^
-                                field_mul(c2[r], a2, bits));
+                                field_mul(col0[r], a0, bits) ^
+                                field_mul(col1[r], a1, bits) ^
+                                field_mul(col2[r], a2, bits));
                             if (pred != proj_s[r]) {
                                 ok = false;
                                 break;
@@ -2421,28 +2489,25 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
             }
         } else if (intact_cnt == 2u && (er_delta + 1u <= r_lim)) {
             const uint32_t g0 = intact_act[0], g1 = intact_act[1];
-            const uint16_t a0 = syn_probe[g0], a1 = syn_probe[g1];
+            const uint16_t a0 = intact_amp[0], a1 = intact_amp[1];
             const uint32_t n0 = plan->group_sizes[g0] + 1u;
             const uint32_t n1 = plan->group_sizes[g1] + 1u;
 
             /* M2a: 1 in g0 + 1 in g1 + 1 in erased/global pool */
             for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                 const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
-                const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
-                if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
+                project_h_col(plan, proj, u0, col0);
                 for (uint32_t s1 = 0u; s1 < n1; ++s1) {
                     const uint32_t u1 = group_slot_to_ext(plan, g1, s1);
-                    const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                    if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                    project_h_col(plan, proj, u1, col1);
                     for (uint32_t r = 0u; r < m_p; ++r) {
                         rem_p[r] = static_cast<uint16_t>(
-                            proj_s[r] ^ field_mul(c0[r], a0, bits) ^ field_mul(c1[r], a1, bits));
+                            proj_s[r] ^ field_mul(col0[r], a0, bits) ^ field_mul(col1[r], a1, bits));
                     }
                     for (uint32_t pi = 0u; pi < pool_cnt; ++pi) {
                         const uint32_t u2 = pool[pi];
-                        const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
-                        if (vec_collinear_1(rem_p, c2, m_p, bits)) {
+                        project_h_col(plan, proj, u2, col2);
+                        if (vec_collinear_1(rem_p, col2, m_p, bits)) {
                             cand[er_cnt]      = u0;
                             cand[er_cnt + 1u] = u1;
                             cand[er_cnt + 2u] = u2;
@@ -2456,26 +2521,23 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
             for (uint32_t side = 0u; side < 2u && !ctx->terminal_digest_reject; ++side) {
                 const uint32_t sg   = (side == 0u) ? g0 : g1;
                 const uint32_t ot   = (side == 0u) ? g1 : g0;
-                const uint16_t a_sg = syn_probe[sg];
-                const uint16_t a_ot = syn_probe[ot];
+                const uint16_t a_sg = (side == 0u) ? a0 : a1;
+                const uint16_t a_ot = (side == 0u) ? a1 : a0;
                 const uint32_t n_sg = plan->group_sizes[sg] + 1u;
                 const uint32_t n_ot = plan->group_sizes[ot] + 1u;
                 for (uint32_t ss = 0u; ss < n_sg; ++ss) {
                     const uint32_t us = group_slot_to_ext(plan, sg, ss);
-                    const uint16_t* cs = use_proj_cache ? h_proj_cache[us] : col0;
-                    if (!use_proj_cache) { project_h_col(plan, proj, us, col0); }
+                    project_h_col(plan, proj, us, col0);
                     for (uint32_t i1 = 0u; i1 < n_ot; ++i1) {
                         const uint32_t u1 = group_slot_to_ext(plan, ot, i1);
-                        const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                        project_h_col(plan, proj, u1, col1);
                         for (uint32_t i2 = i1 + 1u; i2 < n_ot; ++i2) {
                             const uint32_t u2 = group_slot_to_ext(plan, ot, i2);
-                            const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
+                            project_h_col(plan, proj, u2, col2);
                             for (uint32_t r = 0u; r < m_p; ++r) {
                                 rem_p[r] = static_cast<uint16_t>(
-                                    proj_s[r] ^ field_mul(cs[r], a_sg, bits) ^ field_mul(c2[r], a_ot, bits));
-                                ch0[r] = static_cast<uint16_t>(c1[r] ^ c2[r]);
+                                    proj_s[r] ^ field_mul(col0[r], a_sg, bits) ^ field_mul(col2[r], a_ot, bits));
+                                ch0[r] = static_cast<uint16_t>(col1[r] ^ col2[r]);
                             }
                             if (vec_collinear_1(rem_p, ch0, m_p, bits)) {
                                 cand[er_cnt]      = us;
@@ -2489,27 +2551,24 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
             }
         } else if (intact_cnt == 1u) {
             const uint32_t g0 = intact_act[0];
-            const uint16_t a0 = syn_probe[g0];
+            const uint16_t a0 = intact_amp[0];
             const uint32_t n0 = plan->group_sizes[g0] + 1u;
 
             /* M1a: 1 in g0 + (2 in pool OR 2 zero-agg in another intact group g1 != g0) */
             for (uint32_t s0 = 0u; s0 < n0 && !ctx->terminal_digest_reject; ++s0) {
                 const uint32_t u0 = group_slot_to_ext(plan, g0, s0);
-                const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
-                if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
+                project_h_col(plan, proj, u0, col0);
                 for (uint32_t r = 0u; r < m_p; ++r) {
-                    rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(c0[r], a0, bits));
+                    rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(col0[r], a0, bits));
                 }
                 if (er_delta + 2u <= r_lim) {
                     for (uint32_t a = 0u; a < pool_cnt && !ctx->terminal_digest_reject; ++a) {
                         const uint32_t u1 = pool[a];
-                        const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                        project_h_col(plan, proj, u1, col1);
                         for (uint32_t b = a + 1u; b < pool_cnt; ++b) {
                             const uint32_t u2 = pool[b];
-                            const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
-                            if (vec_in_span_2(rem_p, c1, c2, m_p, bits)) {
+                            project_h_col(plan, proj, u2, col2);
+                            if (vec_in_span_2(rem_p, col1, col2, m_p, bits)) {
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
@@ -2526,14 +2585,12 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
                         const uint32_t n1 = plan->group_sizes[g1] + 1u;
                         for (uint32_t i1 = 0u; i1 < n1; ++i1) {
                             const uint32_t u1 = group_slot_to_ext(plan, g1, i1);
-                            const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                            project_h_col(plan, proj, u1, col1);
                             for (uint32_t i2 = i1 + 1u; i2 < n1; ++i2) {
                                 const uint32_t u2 = group_slot_to_ext(plan, g1, i2);
-                                const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                                if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
+                                project_h_col(plan, proj, u2, col2);
                                 for (uint32_t r = 0u; r < m_p; ++r) {
-                                    ch0[r] = static_cast<uint16_t>(c1[r] ^ c2[r]);
+                                    ch0[r] = static_cast<uint16_t>(col1[r] ^ col2[r]);
                                 }
                                 if (vec_collinear_1(rem_p, ch0, m_p, bits)) {
                                     cand[er_cnt]      = u0;
@@ -2551,21 +2608,18 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
             if (er_delta + 2u <= r_lim) {
                 for (uint32_t i0 = 0u; i0 < n0 && !ctx->terminal_digest_reject; ++i0) {
                     const uint32_t u0 = group_slot_to_ext(plan, g0, i0);
-                    const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
-                    if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
+                    project_h_col(plan, proj, u0, col0);
                     for (uint32_t i1 = i0 + 1u; i1 < n0; ++i1) {
                         const uint32_t u1 = group_slot_to_ext(plan, g0, i1);
-                        const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                        project_h_col(plan, proj, u1, col1);
                         for (uint32_t r = 0u; r < m_p; ++r) {
-                            rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(c1[r], a0, bits));
-                            ch0[r]   = static_cast<uint16_t>(c0[r] ^ c1[r]);
+                            rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(col1[r], a0, bits));
+                            ch0[r]   = static_cast<uint16_t>(col0[r] ^ col1[r]);
                         }
                         for (uint32_t pi = 0u; pi < pool_cnt; ++pi) {
                             const uint32_t u2 = pool[pi];
-                            const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
-                            if (vec_in_span_2(rem_p, ch0, c2, m_p, bits)) {
+                            project_h_col(plan, proj, u2, col2);
+                            if (vec_in_span_2(rem_p, ch0, col2, m_p, bits)) {
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
@@ -2574,14 +2628,14 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
                         }
                         for (uint32_t i2 = i1 + 1u; i2 < n0; ++i2) {
                             const uint32_t u2 = group_slot_to_ext(plan, g0, i2);
-                            const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
+                            project_h_col(plan, proj, u2, col2);
                             for (uint32_t r = 0u; r < m_p; ++r) {
-                                rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(c2[r], a0, bits));
-                                ch0[r]   = static_cast<uint16_t>(c0[r] ^ c2[r]);
-                                ch1[r]   = static_cast<uint16_t>(c1[r] ^ c2[r]);
+                                const uint16_t c2v = col2[r];
+                                rem_p[r] = static_cast<uint16_t>(proj_s[r] ^ field_mul(c2v, a0, bits));
+                                ch0[r]   = static_cast<uint16_t>(col0[r] ^ c2v);
+                                col2[r]  = static_cast<uint16_t>(col1[r] ^ c2v);
                             }
-                            if (vec_in_span_2(rem_p, ch0, ch1, m_p, bits)) {
+                            if (vec_in_span_2(rem_p, ch0, col2, m_p, bits)) {
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
@@ -2600,20 +2654,17 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
                 const uint32_t ng = plan->group_sizes[g] + 1u;
                 for (uint32_t i0 = 0u; i0 < ng && !ctx->terminal_digest_reject; ++i0) {
                     const uint32_t u0 = group_slot_to_ext(plan, g, i0);
-                    const uint16_t* c0 = use_proj_cache ? h_proj_cache[u0] : col0;
-                    if (!use_proj_cache) { project_h_col(plan, proj, u0, col0); }
+                    project_h_col(plan, proj, u0, col0);
                     for (uint32_t i1 = i0 + 1u; i1 < ng; ++i1) {
                         const uint32_t u1 = group_slot_to_ext(plan, g, i1);
-                        const uint16_t* c1 = use_proj_cache ? h_proj_cache[u1] : col1;
-                        if (!use_proj_cache) { project_h_col(plan, proj, u1, col1); }
+                        project_h_col(plan, proj, u1, col1);
                         for (uint32_t r = 0u; r < m_p; ++r) {
-                            ch0[r] = static_cast<uint16_t>(c0[r] ^ c1[r]);
+                            ch0[r] = static_cast<uint16_t>(col0[r] ^ col1[r]);
                         }
                         for (uint32_t pi = 0u; pi < pool_cnt; ++pi) {
                             const uint32_t u2 = pool[pi];
-                            const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
-                            if (vec_in_span_2(proj_s, ch0, c2, m_p, bits)) {
+                            project_h_col(plan, proj, u2, col2);
+                            if (vec_in_span_2(proj_s, ch0, col2, m_p, bits)) {
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
@@ -2622,13 +2673,13 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
                         }
                         for (uint32_t i2 = i1 + 1u; i2 < ng; ++i2) {
                             const uint32_t u2 = group_slot_to_ext(plan, g, i2);
-                            const uint16_t* c2 = use_proj_cache ? h_proj_cache[u2] : col2;
-                            if (!use_proj_cache) { project_h_col(plan, proj, u2, col2); }
+                            project_h_col(plan, proj, u2, col2);
                             for (uint32_t r = 0u; r < m_p; ++r) {
-                                ch0[r] = static_cast<uint16_t>(c0[r] ^ c2[r]);
-                                ch1[r] = static_cast<uint16_t>(c1[r] ^ c2[r]);
+                                const uint16_t c2v = col2[r];
+                                ch0[r]   = static_cast<uint16_t>(col0[r] ^ c2v);
+                                rem_p[r] = static_cast<uint16_t>(col1[r] ^ c2v);
                             }
-                            if (vec_in_span_2(proj_s, ch0, ch1, m_p, bits)) {
+                            if (vec_in_span_2(proj_s, ch0, rem_p, m_p, bits)) {
                                 cand[er_cnt]      = u0;
                                 cand[er_cnt + 1u] = u1;
                                 cand[er_cnt + 2u] = u2;
@@ -2641,6 +2692,41 @@ LYNX_NOINLINE bool search_mixed_e3_pmds(
         }
     }
     return false;
+}
+
+bool search_mixed_e3_pmds(
+    ScalarSearchCtx*        ctx,
+    const ErasureProjector* proj,
+    const uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
+    uint32_t                proj_dim,
+    uint32_t                er_delta,
+    uint32_t                out_err_nodes[8],
+    uint32_t*               out_err_cnt) noexcept {
+    const LrcPlan* plan   = ctx->plan;
+    const uint32_t m_rows = plan->l + plan->r;
+    if (plan->n > kLrcMaxNodes || m_rows > kMaxScalarSynRows || proj->m_proj > kMaxScalarSynRows) {
+        return false;
+    }
+    if (m_rows <= 24u && proj->m_proj <= 24u) {
+        if (plan->r == 4u && er_delta == 0u &&
+            search_mixed_e3_m0c_impl<24u>(ctx, proj, syn_basis, proj_dim, out_err_nodes, out_err_cnt)) {
+            return true;
+        }
+        if (ctx->terminal_digest_reject) {
+            return false;
+        }
+        return search_mixed_e3_probes_impl<24u>(
+            ctx, proj, syn_basis, proj_dim, er_delta, out_err_nodes, out_err_cnt);
+    }
+    if (plan->r == 4u && er_delta == 0u &&
+        search_mixed_e3_m0c_impl<kMaxScalarSynRows>(ctx, proj, syn_basis, proj_dim, out_err_nodes, out_err_cnt)) {
+        return true;
+    }
+    if (ctx->terminal_digest_reject) {
+        return false;
+    }
+    return search_mixed_e3_probes_impl<kMaxScalarSynRows>(
+        ctx, proj, syn_basis, proj_dim, er_delta, out_err_nodes, out_err_cnt);
 }
 
 LYNX_NOINLINE bool collect_generalized_mk_support(
@@ -2713,7 +2799,7 @@ LYNX_NOINLINE bool collect_generalized_mk_support(
     return false;
 }
 
-/* Search e in {1, 2, 3} with er_cnt == 0 using already-populated ctx->syn_basis / ctx->basis_dim (< 650 B stack!). */
+/* Search e in {1, 2, 3} with er_cnt == 0 using already-populated ctx->syn_basis / ctx->basis_dim. */
 LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
     ScalarSearchCtx* ctx,
     bool             already_tried_mk,
@@ -3235,7 +3321,6 @@ LYNX_NOINLINE bool find_scalar_error_support_no_erasure(
 LYNX_NOINLINE bool init_proj_and_collect_mk_erased(
     ScalarSearchCtx*  ctx,
     ErasureProjector* proj,
-    uint16_t          proj_basis_3[3][kMaxScalarSynRows],
     uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
     uint32_t*         out_proj_dim,
     bool*             out_has_mk,
@@ -3252,8 +3337,8 @@ LYNX_NOINLINE bool init_proj_and_collect_mk_erased(
     uint32_t piv_row[kMaxBasisDim];
     const uint8_t* ws_syn = (ctx->syn_rows == nullptr) ? sctx_syn_at(ctx, 0u) : nullptr;
     const uint32_t proj_dim = extract_projected_syndrome_basis(
-        ctx->syn_rows, proj, num_syms, kMaxBasisDim, proj_basis_3, syn_basis, echelon, piv_row,
-        3u, ws_syn, ctx->ws_stride);
+        ctx->syn_rows, proj, num_syms, kMaxBasisDim, nullptr, syn_basis, echelon, piv_row,
+        0u, ws_syn, ctx->ws_stride);
     *out_proj_dim = proj_dim;
     if (proj_dim == 0u) {
         return false;
@@ -3267,14 +3352,17 @@ LYNX_NOINLINE bool init_proj_and_collect_mk_erased(
     return true;
 }
 
-LYNX_NOINLINE bool try_erased_e1_e2_m24(
+template <uint32_t MaxM>
+LYNX_NOINLINE bool try_erased_e1_e2_impl(
     ScalarSearchCtx*        ctx,
     const ErasureProjector* proj,
-    const uint16_t          (*proj_basis)[kMaxScalarSynRows],
     uint32_t                proj_dim,
     uint32_t                er_delta,
     uint32_t                out_err_nodes[8],
     uint32_t*               out_err_cnt) noexcept {
+    if (proj_dim == 0u || proj_dim > 2u) {
+        return false;
+    }
     const LrcPlan* plan   = ctx->plan;
     const uint32_t m_rows = plan->l + plan->r;
     const uint32_t bits   = plan->base_field_bits;
@@ -3282,15 +3370,29 @@ LYNX_NOINLINE bool try_erased_e1_e2_m24(
     const uint32_t bdd_max_e =
         (er_cnt <= plan->distance - 1u) ? ((plan->distance - 1u - er_cnt) / 2u) : 0u;
 
-    uint32_t cand[24];
-    uint16_t col_u[24];
-    uint16_t col_v[24];
-    for (uint32_t i = 0u; i < er_cnt; ++i) cand[i] = ctx->erased_nodes[i];
-
     const bool allow_e1 =
         (1u + er_cnt <= m_rows) &&
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 1u) ||
          (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
+    const bool allow_e2 =
+        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
+        (2u + er_cnt <= m_rows) &&
+        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
+         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
+    if (!allow_e1 && !allow_e2) {
+        return false;
+    }
+
+    uint16_t proj_basis[2][MaxM];
+    for (uint32_t b = 0u; b < proj_dim; ++b) {
+        apply_erasure_projector(proj, ctx->syn_basis[b], proj_basis[b]);
+    }
+
+    uint32_t cand[MaxM];
+    uint16_t col_u[MaxM];
+    uint16_t col_v[MaxM];
+    for (uint32_t i = 0u; i < er_cnt; ++i) cand[i] = ctx->erased_nodes[i];
+
     if (allow_e1 && proj_dim == 1u) {
         for (uint32_t u = 0u; u < plan->n; ++u) {
             if (ctx->is_erased[u]) continue;
@@ -3302,76 +3404,6 @@ LYNX_NOINLINE bool try_erased_e1_e2_m24(
         }
     }
 
-    const bool allow_e2 =
-        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
-        (2u + er_cnt <= m_rows) &&
-        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
-         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
-    if (allow_e2 && proj_dim <= 2u) {
-        for (uint32_t u = 0u; u < plan->n; ++u) {
-            if (ctx->is_erased[u]) continue;
-            project_h_col(plan, proj, u, col_u);
-            for (uint32_t v = u + 1u; v < plan->n; ++v) {
-                if (ctx->is_erased[v]) continue;
-                project_h_col(plan, proj, v, col_v);
-                bool match_all = true;
-                for (uint32_t b = 0u; b < proj_dim; ++b) {
-                    if (!vec_in_span_2(proj_basis[b], col_u, col_v, proj->m_proj, bits)) {
-                        match_all = false;
-                        break;
-                    }
-                }
-                if (!match_all) continue;
-                cand[er_cnt]      = u;
-                cand[er_cnt + 1u] = v;
-                if (try_accept_scalar_candidate(ctx, cand, er_cnt + 2u, 2u, out_err_nodes, out_err_cnt)) return true;
-                if (ctx->terminal_digest_reject) return false;
-            }
-        }
-    }
-    return false;
-}
-
-LYNX_NOINLINE bool try_erased_e1_e2_uncached(
-    ScalarSearchCtx*        ctx,
-    const ErasureProjector* proj,
-    const uint16_t          (*proj_basis)[kMaxScalarSynRows],
-    uint32_t                proj_dim,
-    uint32_t                er_delta,
-    uint32_t                out_err_nodes[8],
-    uint32_t*               out_err_cnt) noexcept {
-    const LrcPlan* plan   = ctx->plan;
-    const uint32_t m_rows = plan->l + plan->r;
-    const uint32_t bits   = plan->base_field_bits;
-    const uint32_t er_cnt = ctx->erased_count;
-    const uint32_t bdd_max_e =
-        (er_cnt <= plan->distance - 1u) ? ((plan->distance - 1u - er_cnt) / 2u) : 0u;
-
-    uint32_t cand[kMaxScalarSynRows];
-    uint16_t col_u[kMaxScalarSynRows];
-    uint16_t col_v[kMaxScalarSynRows];
-    for (uint32_t i = 0u; i < er_cnt; ++i) cand[i] = ctx->erased_nodes[i];
-
-    const bool allow_e1 =
-        (1u + er_cnt <= m_rows) &&
-        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 1u) ||
-         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
-    if (allow_e1 && proj_dim == 1u) {
-        for (uint32_t u = 0u; u < plan->n; ++u) {
-            if (ctx->is_erased[u]) continue;
-            project_h_col(plan, proj, u, col_u);
-            if (!vec_collinear_1(proj_basis[0], col_u, proj->m_proj, bits)) continue;
-            cand[er_cnt] = u;
-            if (try_accept_scalar_candidate(ctx, cand, er_cnt + 1u, 1u, out_err_nodes, out_err_cnt)) return true;
-            if (ctx->terminal_digest_reject) return false;
-        }
-    }
-
-    const bool allow_e2 =
-        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
-        (2u + er_cnt <= m_rows) &&
-        ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
-         (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
     if (allow_e2 && proj_dim <= 2u) {
         for (uint32_t u = 0u; u < plan->n; ++u) {
             if (ctx->is_erased[u]) continue;
@@ -3429,14 +3461,13 @@ LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
     }
 
     uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-    uint16_t proj_basis_3[3][kMaxScalarSynRows];
     ErasureProjector proj;
     uint32_t proj_dim = 0u;
     bool has_mk = false;
     uint32_t mk_errs[8];
     uint32_t mk_cnt = 0u;
     if (!init_proj_and_collect_mk_erased(
-            ctx, &proj, proj_basis_3, syn_basis, &proj_dim, &has_mk, mk_errs, &mk_cnt)) {
+            ctx, &proj, syn_basis, &proj_dim, &has_mk, mk_errs, &mk_cnt)) {
         return false;
     }
     if (has_mk) {
@@ -3448,97 +3479,26 @@ LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
         }
     }
 
+    const uint32_t m_rows   = plan->l + plan->r;
     const uint32_t er_delta = pmds_excess(plan, ctx->erased_nodes, ctx->erased_count);
-    if (try_erased_e1_e2_m24(ctx, &proj, proj_basis_3, proj_dim, er_delta, out_err_nodes, out_err_cnt)) {
+    const bool ok_e12 = (m_rows <= 24u && proj.m_proj <= 24u)
+        ? try_erased_e1_e2_impl<24u>(ctx, &proj, proj_dim, er_delta, out_err_nodes, out_err_cnt)
+        : try_erased_e1_e2_impl<kMaxScalarSynRows>(ctx, &proj, proj_dim, er_delta, out_err_nodes, out_err_cnt);
+    if (ok_e12) {
         return true;
     }
     if (ctx->terminal_digest_reject || ctx->mode != LYNX_EC_AUTH_PMDS) {
         return false;
     }
 
-    const uint32_t m_rows = plan->l + plan->r;
     if ((ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) &&
         (3u + ctx->erased_count <= m_rows) && proj_dim <= 3u && er_delta <= plan->r - 1u) {
         if (search_mixed_e3_pmds(
-                ctx, &proj, proj_basis_3, syn_basis, proj_dim, er_delta,
-                false, nullptr, out_err_nodes, out_err_cnt)) {
+                ctx, &proj, syn_basis, proj_dim, er_delta, out_err_nodes, out_err_cnt)) {
             return true;
         }
     }
     return false;
-}
-
-LYNX_NOINLINE bool init_proj_and_collect_mk_erased_wide(
-    ScalarSearchCtx*  ctx,
-    ErasureProjector* proj,
-    uint16_t          proj_basis_2[2][kMaxScalarSynRows],
-    uint16_t          syn_basis[kMaxBasisDim][kMaxScalarSynRows],
-    uint32_t*         out_proj_dim,
-    bool*             out_has_mk,
-    uint32_t          out_mk_errs[8],
-    uint32_t*         out_mk_cnt) noexcept {
-    *out_has_mk = false;
-    *out_mk_cnt = 0u;
-    const LrcPlan* plan = ctx->plan;
-    if (!init_erasure_projector(plan, ctx->erased_nodes, ctx->erased_count, proj)) {
-        return false;
-    }
-    const uint8_t* ws_syn = (ctx->syn_rows == nullptr) ? sctx_syn_at(ctx, 0u) : nullptr;
-    const std::size_t num_syms = ctx->shard_bytes / plan->symbol_bytes;
-    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
-    uint32_t piv_row[kMaxBasisDim];
-    const uint32_t proj_dim = extract_projected_syndrome_basis(
-        ctx->syn_rows, proj, num_syms, kMaxBasisDim, proj_basis_2, syn_basis, echelon, piv_row,
-        2u, ws_syn, ctx->ws_stride);
-    *out_proj_dim = proj_dim;
-    if (proj_dim == 0u) {
-        return false;
-    }
-    ctx->syn_basis = syn_basis;
-    ctx->basis_dim = proj_dim;
-    if (ctx->mode == LYNX_EC_AUTH_PMDS) {
-        *out_has_mk = collect_generalized_mk_support(
-            ctx, proj, echelon, piv_row, proj_dim, out_mk_errs, out_mk_cnt);
-    }
-    return true;
-}
-
-LYNX_NOINLINE bool find_scalar_error_support_wide_erased(
-    ScalarSearchCtx* ctx,
-    uint32_t         out_err_nodes[8],
-    uint32_t*        out_err_cnt) noexcept {
-    if (try_accept_scalar_candidate(ctx, ctx->erased_nodes, ctx->erased_count, 0u)) {
-        *out_err_cnt = 0u;
-        return true;
-    }
-    if (ctx->terminal_digest_reject) {
-        return false;
-    }
-    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-    uint16_t proj_basis_2[2][kMaxScalarSynRows];
-    ErasureProjector proj;
-    uint32_t proj_dim = 0u;
-    bool has_mk = false;
-    uint32_t mk_errs[8];
-    uint32_t mk_cnt = 0u;
-    if (!init_proj_and_collect_mk_erased_wide(
-            ctx, &proj, proj_basis_2, syn_basis, &proj_dim, &has_mk, mk_errs, &mk_cnt)) {
-        return false;
-    }
-    if (has_mk) {
-        if (try_accept_erased_mk_wide(ctx, mk_errs, mk_cnt, out_err_nodes, out_err_cnt)) {
-            return true;
-        }
-        if (ctx->terminal_digest_reject) {
-            return false;
-        }
-    }
-    const uint32_t er_delta = pmds_excess(ctx->plan, ctx->erased_nodes, ctx->erased_count);
-    return (ctx->plan->l + ctx->plan->r <= 24u)
-        ? try_erased_e1_e2_m24(
-              ctx, &proj, proj_basis_2, proj_dim, er_delta, out_err_nodes, out_err_cnt)
-        : try_erased_e1_e2_uncached(
-              ctx, &proj, proj_basis_2, proj_dim, er_delta, out_err_nodes, out_err_cnt);
 }
 
 
@@ -4212,20 +4172,27 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
     bool*                   out_syndrome_is_zero,
     uint8_t**               out_sub_ws,
     std::size_t*            out_sub_ws_bytes) noexcept {
-    uint32_t er_list[MaxNodesT];
+    constexpr uint32_t kMaxErList = IsWide ? kMaxScalarSynRows : MaxNodesT;
+    uint32_t er_list[kMaxErList];
     uint32_t er_cnt = 0u;
     bool is_erased[MaxNodesT]{};
     if (erased_count > 0u) {
         for (uint32_t i = 0u; i < erased_count; ++i) {
             const uint32_t nd = erased_nodes[i];
             is_erased[nd] = true;
-            er_list[er_cnt++] = nd;
+            if (er_cnt < kMaxErList) {
+                er_list[er_cnt] = nd;
+            }
+            ++er_cnt;
         }
     } else {
         for (uint32_t nd = 0u; nd < plan->n; ++nd) {
             if (mask_test_bit(era_mask, nd)) {
                 is_erased[nd] = true;
-                er_list[er_cnt++] = nd;
+                if (er_cnt < kMaxErList) {
+                    er_list[er_cnt] = nd;
+                }
+                ++er_cnt;
             }
         }
     }
@@ -4286,6 +4253,9 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
         syndrome_is_zero = (syn_zero && er_cnt == 0u);
 
         if (!syndrome_is_zero) {
+            if (er_cnt > m_rows) {
+                return LYNX_UNCORRECTABLE;
+            }
             if (ec->mode == LYNX_EC_BOUNDED_DISTANCE && er_cnt > plan->distance - 1u) {
                 return LYNX_UNCORRECTABLE;
             }
@@ -4309,9 +4279,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
 
             const bool ok_find = (er_cnt == 0u)
                 ? find_scalar_error_support_no_erasure(&sctx, err_nodes, &err_cnt)
-                : (IsWide
-                       ? find_scalar_error_support_wide_erased(&sctx, err_nodes, &err_cnt)
-                       : find_scalar_error_support_with_erasures(&sctx, err_nodes, &err_cnt));
+                : find_scalar_error_support_with_erasures(&sctx, err_nodes, &err_cnt);
             if (!ok_find) {
                 return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
             }
@@ -4812,7 +4780,7 @@ LynxResult lrc_p308_auth_locate_e3(
         sctx.saw_digest_failure     = false;
         sctx.terminal_digest_reject = false;
 
-        /* Extract Vandermonde basis lanes across ALL byte offsets (< 300 B frame via small8!) */
+        /* Extract Vandermonde basis lanes across ALL byte offsets via small8. */
         uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
         const uint32_t basis_dim = extract_syndrome_basis_small8(
             syn_rows, 6u, shard_bytes, 8u, 6u, syn_basis);
@@ -4826,7 +4794,7 @@ LynxResult lrc_p308_auth_locate_e3(
         if (pr_rc != LYNX_SUCCESS) {
             return pr_rc;
         }
-        /* Fallback to < 650 B no-erasure search reusing syn_basis (e <= 2 / globals / zero-agg e = 3) */
+        /* Fallback to no-erasure search reusing syn_basis (e <= 2 / globals / zero-agg e = 3). */
         if (!located && !sctx.terminal_digest_reject) {
             located = find_scalar_no_erasure_from_basis(&sctx, false, err_nodes, &err_cnt);
         }

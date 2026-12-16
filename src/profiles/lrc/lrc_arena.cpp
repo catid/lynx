@@ -1345,35 +1345,19 @@ LynxResult lrc_repair_subpackets(
     return repair_challenger_subpackets(plan, kref, rp, helper_packets, out_recovered, shard_bytes, ws, ws_avail);
 }
 
-LynxResult lrc_decode_erased(
+namespace {
+
+LYNX_NOINLINE LynxResult preflight_lrc_decode_erased_spans(
     const LrcPlan*        plan,
-    const KernelTable*    kt,
     const uint32_t*       erased_nodes,
     uint32_t              erased_count,
     const uint8_t* const* in_shards,
     uint8_t* const*       out_recovered,
     std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
     void*                 workspace,
-    std::size_t           workspace_bytes) noexcept {
-    if (!lrc_plan_valid(plan) || erased_nodes == nullptr ||
-        in_shards == nullptr || out_recovered == nullptr || erased_count == 0u) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
-        return LYNX_INVALID_SIZE;
-    }
-    const std::size_t need_ws = lrc_workspace_bytes(plan, LRC_OP_DECODE, shard_bytes);
-    if (workspace == nullptr || !span_valid(workspace, workspace_bytes)) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (workspace_bytes < need_ws) {
-        return LYNX_WORKSPACE_TOO_SMALL;
-    }
-    if (plan->variant == LRC_VAR_ARENA_FROB16_ORBIT_SORTED && plan->frob16_orbit_table == nullptr) {
-        return LYNX_NOT_INITIALIZED;
-    }
-
-    /* Validate erased_nodes range/uniqueness/recoverability before touching in_shards or outputs */
+    std::size_t           workspace_bytes,
+    bool                  is_erased[kLrcMaxNodes]) noexcept {
     LrcRepairPlan rp;
     const LynxResult pr = lrc_plan_repair(plan, erased_nodes, erased_count, &rp);
     if (pr != LYNX_SUCCESS) {
@@ -1385,25 +1369,24 @@ LynxResult lrc_decode_erased(
     if (!span_valid(in_shards, in_arr_bytes) || !span_valid(out_recovered, out_arr_bytes)) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (spans_overlap(workspace, workspace_bytes, in_shards, in_arr_bytes)) {
+    if (spans_overlap(workspace, workspace_bytes, in_shards, in_arr_bytes) ||
+        (exec != nullptr && spans_overlap(workspace, workspace_bytes, exec, sizeof(*exec)))) {
         return LYNX_OVERLAP;
     }
     for (uint32_t i = 0u; i < erased_count; ++i) {
         if (out_recovered[i] == nullptr || !span_valid(out_recovered[i], shard_bytes)) {
             return LYNX_INVALID_ARGUMENT;
         }
-        if (spans_overlap(out_recovered[i], shard_bytes, in_shards, in_arr_bytes)) {
+        if (spans_overlap(out_recovered[i], shard_bytes, in_shards, in_arr_bytes) ||
+            (exec != nullptr && spans_overlap(out_recovered[i], shard_bytes, exec, sizeof(*exec)))) {
             return LYNX_OVERLAP;
         }
     }
 
-    bool is_erased[kLrcMaxNodes]{};
+    std::memset(is_erased, 0, kLrcMaxNodes * sizeof(bool));
     for (uint32_t i = 0u; i < erased_count; ++i) {
         is_erased[erased_nodes[i]] = true;
     }
-
-    /* Whole-shard contract: EVERY non-erased, non-null in_shards[nd] (even if unrequested by rp.helper_mask)
-     * must be span-valid and strictly disjoint from workspace and all out_recovered[i]! */
     for (uint32_t nd = 0u; nd < plan->n; ++nd) {
         if (is_erased[nd] || in_shards[nd] == nullptr) {
             continue;
@@ -1420,19 +1403,28 @@ LynxResult lrc_decode_erased(
             }
         }
     }
+    return LYNX_SUCCESS;
+}
 
-    if (plan->alpha == 1u) {
-        return lrc_repair_subpackets(
-            plan, kt, erased_nodes, erased_count, in_shards, out_recovered,
-            shard_bytes, workspace, workspace_bytes);
-    }
-
+template <uint32_t MaxSlots>
+LYNX_NOINLINE LynxResult dispatch_lrc_decode_alpha_gt1(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    const bool            is_erased[kLrcMaxNodes],
+    const uint8_t* const* in_shards,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
     const std::size_t pkt_bytes = shard_bytes / plan->alpha;
     const uint32_t total_slots  = plan->n * plan->alpha;
-    if (total_slots > 640u) {
+    if (total_slots > MaxSlots) {
         return LYNX_INTERNAL_ERROR;
     }
-    const uint8_t* helper_pkts[640]{};
+    const uint8_t* helper_pkts[MaxSlots]{};
     for (uint32_t nd = 0u; nd < plan->n; ++nd) {
         if (is_erased[nd] || in_shards[nd] == nullptr) {
             continue;
@@ -1441,14 +1433,18 @@ LynxResult lrc_decode_erased(
             helper_pkts[nd * plan->alpha + ps] = in_shards[nd] + static_cast<std::size_t>(ps) * pkt_bytes;
         }
     }
-    return lrc_repair_subpackets(
-        plan, kt, erased_nodes, erased_count, helper_pkts, out_recovered,
-        shard_bytes, workspace, workspace_bytes);
+    return (exec != nullptr)
+               ? lrc_repair_subpackets_mt(
+                     plan, kt, erased_nodes, erased_count, helper_pkts, out_recovered,
+                     shard_bytes, exec, workspace, workspace_bytes)
+               : lrc_repair_subpackets(
+                     plan, kt, erased_nodes, erased_count, helper_pkts, out_recovered,
+                     shard_bytes, workspace, workspace_bytes);
 }
 
-LynxResult lrc_encode_mt(
+LYNX_NOINLINE LynxResult preflight_lrc_encode_mt_spans(
     const LrcPlan*        plan,
-    const KernelTable*    kt,
+    const KernelTable&    kref,
     const uint8_t* const* data_shards,
     uint8_t* const*       local_parities,
     uint8_t* const*       global_parities,
@@ -1456,34 +1452,6 @@ LynxResult lrc_encode_mt(
     const lynx_exec_t*    exec,
     void*                 workspace,
     std::size_t           workspace_bytes) noexcept {
-    uint32_t workers = 1u;
-    const LynxResult erc = lrc_mt_validate_exec(exec, &workers);
-    if (erc != LYNX_SUCCESS) {
-        return erc;
-    }
-    if (!lrc_plan_valid(plan) || data_shards == nullptr ||
-        local_parities == nullptr || global_parities == nullptr) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
-        return LYNX_INVALID_SIZE;
-    }
-    LrcMtGeometry geom{};
-    if (!lrc_mt_compute_geometry(plan, LRC_OP_ENCODE, shard_bytes, workers, &geom)) {
-        return LYNX_INVALID_SIZE;
-    }
-    if (!geom.use_mt) {
-        return lrc_encode(
-            plan, kt, data_shards, local_parities, global_parities,
-            shard_bytes, workspace, workspace_bytes);
-    }
-    if (workspace == nullptr || !span_valid(workspace, workspace_bytes)) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (workspace_bytes < geom.mt_total_bytes) {
-        return LYNX_WORKSPACE_TOO_SMALL;
-    }
-
     const std::size_t data_arr_bytes = static_cast<std::size_t>(plan->k) * sizeof(const uint8_t*);
     const std::size_t loc_arr_bytes  = static_cast<std::size_t>(plan->l) * sizeof(uint8_t*);
     const std::size_t glob_arr_bytes = static_cast<std::size_t>(plan->r) * sizeof(uint8_t*);
@@ -1492,7 +1460,6 @@ LynxResult lrc_encode_mt(
         !span_valid(global_parities, glob_arr_bytes)) {
         return LYNX_INVALID_ARGUMENT;
     }
-    const KernelTable& kref = resolve_kt(kt);
     if (spans_overlap(workspace, workspace_bytes, plan, sizeof(*plan)) ||
         overlaps_attached_orbit_table(plan, workspace, workspace_bytes) ||
         spans_overlap(workspace, workspace_bytes, &kref, sizeof(kref)) ||
@@ -1545,6 +1512,107 @@ LynxResult lrc_encode_mt(
                 return LYNX_OVERLAP;
             }
         }
+    }
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
+LynxResult lrc_decode_erased(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    const uint8_t* const* in_shards,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    if (!lrc_plan_valid(plan) || erased_nodes == nullptr ||
+        in_shards == nullptr || out_recovered == nullptr || erased_count == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
+        return LYNX_INVALID_SIZE;
+    }
+    const std::size_t need_ws = lrc_workspace_bytes(plan, LRC_OP_DECODE, shard_bytes);
+    if (workspace == nullptr || !span_valid(workspace, workspace_bytes)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (workspace_bytes < need_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (plan->variant == LRC_VAR_ARENA_FROB16_ORBIT_SORTED && plan->frob16_orbit_table == nullptr) {
+        return LYNX_NOT_INITIALIZED;
+    }
+
+    bool is_erased[kLrcMaxNodes];
+    const LynxResult pf_rc = preflight_lrc_decode_erased_spans(
+        plan, erased_nodes, erased_count, in_shards, out_recovered,
+        shard_bytes, nullptr, workspace, workspace_bytes, is_erased);
+    if (pf_rc != LYNX_SUCCESS) {
+        return pf_rc;
+    }
+    if (plan->alpha == 1u) {
+        return lrc_repair_subpackets(
+            plan, kt, erased_nodes, erased_count, in_shards, out_recovered,
+            shard_bytes, workspace, workspace_bytes);
+    }
+    const uint32_t total_slots = plan->n * plan->alpha;
+    if (total_slots <= 160u) {
+        return dispatch_lrc_decode_alpha_gt1<160u>(
+            plan, kt, erased_nodes, erased_count, is_erased, in_shards, out_recovered,
+            shard_bytes, nullptr, workspace, workspace_bytes);
+    }
+    return dispatch_lrc_decode_alpha_gt1<640u>(
+        plan, kt, erased_nodes, erased_count, is_erased, in_shards, out_recovered,
+        shard_bytes, nullptr, workspace, workspace_bytes);
+}
+
+LynxResult lrc_encode_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = lrc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (!lrc_plan_valid(plan) || data_shards == nullptr ||
+        local_parities == nullptr || global_parities == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
+        return LYNX_INVALID_SIZE;
+    }
+    LrcMtGeometry geom{};
+    if (!lrc_mt_compute_geometry(plan, LRC_OP_ENCODE, shard_bytes, workers, &geom)) {
+        return LYNX_INVALID_SIZE;
+    }
+    if (!geom.use_mt) {
+        return lrc_encode(
+            plan, kt, data_shards, local_parities, global_parities,
+            shard_bytes, workspace, workspace_bytes);
+    }
+    if (workspace == nullptr || !span_valid(workspace, workspace_bytes)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (workspace_bytes < geom.mt_total_bytes) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+
+    const KernelTable& kref = resolve_kt(kt);
+    const LynxResult pf_rc = preflight_lrc_encode_mt_spans(
+        plan, kref, data_shards, local_parities, global_parities,
+        shard_bytes, exec, workspace, workspace_bytes);
+    if (pf_rc != LYNX_SUCCESS) {
+        return pf_rc;
     }
 
     std::size_t ws_avail = 0u;
@@ -1804,74 +1872,26 @@ LynxResult lrc_decode_erased_mt(
         return LYNX_NOT_INITIALIZED;
     }
 
-    LrcRepairPlan rp;
-    const LynxResult pr = lrc_plan_repair(plan, erased_nodes, erased_count, &rp);
-    if (pr != LYNX_SUCCESS) {
-        return pr;
+    bool is_erased[kLrcMaxNodes];
+    const LynxResult pf_rc = preflight_lrc_decode_erased_spans(
+        plan, erased_nodes, erased_count, in_shards, out_recovered,
+        shard_bytes, exec, workspace, workspace_bytes, is_erased);
+    if (pf_rc != LYNX_SUCCESS) {
+        return pf_rc;
     }
-
-    const std::size_t in_arr_bytes  = static_cast<std::size_t>(plan->n) * sizeof(const uint8_t*);
-    const std::size_t out_arr_bytes = static_cast<std::size_t>(erased_count) * sizeof(uint8_t*);
-    if (!span_valid(in_shards, in_arr_bytes) || !span_valid(out_recovered, out_arr_bytes)) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (spans_overlap(workspace, workspace_bytes, in_shards, in_arr_bytes) ||
-        spans_overlap(workspace, workspace_bytes, exec, sizeof(*exec))) {
-        return LYNX_OVERLAP;
-    }
-    for (uint32_t i = 0u; i < erased_count; ++i) {
-        if (out_recovered[i] == nullptr || !span_valid(out_recovered[i], shard_bytes)) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (spans_overlap(out_recovered[i], shard_bytes, in_shards, in_arr_bytes) ||
-            spans_overlap(out_recovered[i], shard_bytes, exec, sizeof(*exec))) {
-            return LYNX_OVERLAP;
-        }
-    }
-
-    bool is_erased[kLrcMaxNodes]{};
-    for (uint32_t i = 0u; i < erased_count; ++i) {
-        is_erased[erased_nodes[i]] = true;
-    }
-    for (uint32_t nd = 0u; nd < plan->n; ++nd) {
-        if (is_erased[nd] || in_shards[nd] == nullptr) {
-            continue;
-        }
-        if (!span_valid(in_shards[nd], shard_bytes)) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (spans_overlap(in_shards[nd], shard_bytes, workspace, workspace_bytes)) {
-            return LYNX_OVERLAP;
-        }
-        for (uint32_t i = 0u; i < erased_count; ++i) {
-            if (spans_overlap(out_recovered[i], shard_bytes, in_shards[nd], shard_bytes)) {
-                return LYNX_OVERLAP;
-            }
-        }
-    }
-
     if (plan->alpha == 1u) {
         return lrc_repair_subpackets_mt(
             plan, kt, erased_nodes, erased_count, in_shards, out_recovered,
             shard_bytes, exec, workspace, workspace_bytes);
     }
-
-    const std::size_t pkt_bytes = shard_bytes / plan->alpha;
-    const uint32_t total_slots  = plan->n * plan->alpha;
-    if (total_slots > 640u) {
-        return LYNX_INTERNAL_ERROR;
+    const uint32_t total_slots = plan->n * plan->alpha;
+    if (total_slots <= 160u) {
+        return dispatch_lrc_decode_alpha_gt1<160u>(
+            plan, kt, erased_nodes, erased_count, is_erased, in_shards, out_recovered,
+            shard_bytes, exec, workspace, workspace_bytes);
     }
-    const uint8_t* helper_pkts[640]{};
-    for (uint32_t nd = 0u; nd < plan->n; ++nd) {
-        if (is_erased[nd] || in_shards[nd] == nullptr) {
-            continue;
-        }
-        for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
-            helper_pkts[nd * plan->alpha + ps] = in_shards[nd] + static_cast<std::size_t>(ps) * pkt_bytes;
-        }
-    }
-    return lrc_repair_subpackets_mt(
-        plan, kt, erased_nodes, erased_count, helper_pkts, out_recovered,
+    return dispatch_lrc_decode_alpha_gt1<640u>(
+        plan, kt, erased_nodes, erased_count, is_erased, in_shards, out_recovered,
         shard_bytes, exec, workspace, workspace_bytes);
 }
 

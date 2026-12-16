@@ -39,7 +39,7 @@ When $`\alpha`$ is large (e.g., $`\alpha = 3375`$ in Cyclic DFT `G4`), $`64 \alp
 
 ## 1.2 True `4 KiB` Physical Sector Union & Cut Ratios
 
-Block devices address storage in physical sectors of $`Q = 4096`$ bytes. Any logical byte read interval $`I = [a, b)`$ ($`0 \le a < b \le S_{\mathrm{eff}}`$) issued to a drive expands outward to the aligned sector interval
+Block devices address storage in physical sectors of $`Q = 4096`$ bytes. Any logical byte read interval $`I = [a, b)`$ ($`0 \le a \lt b \le S_{\mathrm{eff}}`$) issued to a drive expands outward to the aligned sector interval
 
 ```math
 A_Q([a, b)) = \left[ Q \left\lfloor \frac{a}{Q} \right\rfloor,\; Q \left\lceil \frac{b}{Q} \right\rceil \right).
@@ -64,7 +64,7 @@ C_{\mathrm{logical}} = \frac{k S_{\mathrm{req}}}{\overline{B}_{\mathrm{logical}}
 
 ### Why Subpacket Size Dominates `4 KiB` Efficiency
 
-When $`L < 4096`$ bytes (for instance, standard `16+4` CLAY has $`\alpha = 4^5 = 1024 \Rightarrow L = 1024`$ bytes at $`S = 1\text{ MiB}`$, four subpackets per sector), a helper reading $`1/4`$ of the subpackets in a scattered order can touch **one subpacket inside every `4 KiB` sector** — forcing $`B_{4\mathrm{K}} \to (n - 1) S`$ (`19 MiB` read on `16+4`, yielding $`C_{\mathrm{physical}} = 16 / 19 \approx 0.84\times`$, strictly worse than scalar Reed–Solomon!). Co-designing subpacket layouts (Ch. 2) or bounding $`\alpha`$ (`Shared16` $`\alpha = 16`$, `Flat T16` $`\alpha = 16`$) keeps $`L \ge 4096`$ bytes or packs sibling planes into shared `4 KiB` sectors.
+When $`L \lt 4096`$ bytes (for instance, standard `16+4` CLAY has $`\alpha = 4^5 = 1024 \Rightarrow L = 1024`$ bytes at $`S = 1\text{ MiB}`$, four subpackets per sector), a helper reading $`1/4`$ of the subpackets in a scattered order can touch **one subpacket inside every `4 KiB` sector** — forcing $`B_{4\mathrm{K}} \to (n - 1) S`$ (`19 MiB` read on `16+4`, yielding $`C_{\mathrm{physical}} = 16 / 19 \approx 0.84\times`$, strictly worse than scalar Reed–Solomon!). Co-designing subpacket layouts (Ch. 2) or bounding $`\alpha`$ (`Shared16` $`\alpha = 16`$, `Flat T16` $`\alpha = 16`$) keeps $`L \ge 4096`$ bytes or packs sibling planes into shared `4 KiB` sectors.
 
 ---
 

@@ -2197,7 +2197,6 @@ LYNX_NOINLINE LynxResult validate_single_repair_exact_ranges(
         }
     }
 
-    bool saw_missing = false;
     for (uint32_t h = 0u; h < g.n_real; ++h) {
         if (h == failed_node) {
             continue;
@@ -2275,13 +2274,11 @@ LYNX_NOINLINE LynxResult validate_single_repair_exact_ranges(
             return LYNX_BAD_SLICE;
         }
         if (missing != 0u) {
-            saw_missing = true;
-        } else if (all_whole_shard && out_whole_shards[h] == nullptr) {
+            return LYNX_NEED_MORE_DATA;
+        }
+        if (all_whole_shard && out_whole_shards[h] == nullptr) {
             all_whole_shard = false;
         }
-    }
-    if (saw_missing) {
-        return LYNX_NEED_MORE_DATA;
     }
     if (out_map_canonical != nullptr) {
         *out_map_canonical = map_canonical;
@@ -4520,202 +4517,17 @@ struct ClayMgRowDesc {
     uint8_t  src_w[36];
 };
 
-LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
-    const ClayEnginePlan*         plan,
-    const uint32_t*               erased_nodes,
-    uint32_t                      num_erased,
-    std::size_t                   subpacket_bytes,
-    const LayoutMaps&             maps,
-    const uint32_t                mother_to_ext[kClayMaxMotherN],
-    const uint8_t                 is_erased_mother[kClayMaxMotherN],
-    uint8_t*                      col_w_storage,
-    std::size_t                   max_cols,
-    ClayMultiGroupFrontierQ4Plan* out_p) noexcept {
-    if (num_erased < 3u || num_erased > 4u || !col_w_storage || max_cols > kMaxMgCols) {
-        return false;
-    }
-    std::memset(out_p, 0, sizeof(*out_p));
-    out_p->base_col_w         = col_w_storage;
-    const ClayGeometry& g     = plan->base.geom;
-    const uint32_t      t     = g.t;
-    const uint32_t      k     = g.k;
-    const uint32_t      k0    = g.k0;
-    const uint32_t      alpha = g.alpha;
-    const uint8_t       c     = g.coupling_c;
-    const uint8_t       c1    = static_cast<uint8_t>(1u ^ c);
-
-    uint32_t erased_grps[4]{};
-    uint32_t ng = 0u;
-    uint8_t  g_to_dim[kClayMaxQ4T];
-    std::memset(g_to_dim, 0xFF, sizeof(g_to_dim));
-    for (uint32_t grp = 0u; grp < t; ++grp) {
-        if ((is_erased_mother[(grp << 2u) | 0u] |
-             is_erased_mother[(grp << 2u) | 1u] |
-             is_erased_mother[(grp << 2u) | 2u] |
-             is_erased_mother[(grp << 2u) | 3u]) != 0u) {
-            if (ng >= 4u) return false;
-            g_to_dim[grp]     = static_cast<uint8_t>(ng);
-            erased_grps[ng++] = grp;
-        } else {
-            out_p->other_strides[out_p->n_other++] = plan->base.dim_stride[grp];
-        }
-    }
-    if (ng < 3u || ng > 4u) {
-        return false;
-    }
-    const uint32_t n_planes = UINT32_C(1) << (2u * ng); /* 64 or 256 */
-    if (alpha < n_planes) {
-        return false;
-    }
-    out_p->n_hyper = alpha >> (2u * ng);
-
-    uint32_t e_strides[4];
-    for (uint32_t di = 0u; di < ng; ++di) {
-        e_strides[di] = plan->base.dim_stride[erased_grps[di]];
-    }
-    auto map_lz = [&](uint32_t sz) noexcept -> uint16_t {
-        uint32_t acc = 0u;
-        for (uint32_t di = 0u; di < ng; ++di) {
-            acc += ((sz >> (2u * di)) & 3u) * e_strides[di];
-        }
-        return static_cast<uint16_t>(acc);
-    };
-
-    /* Canonical parity row set J ({erased parity rows} U {first n_ud surviving parity rows}). */
-    bool     par_er[4] = { false, false, false, false };
-    uint32_t n_ud      = 0u;
-    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
-        if (erased_nodes[ni] >= k) {
-            const uint32_t pr = erased_nodes[ni] - k;
-            if (pr >= 4u) return false;
-            par_er[pr] = true;
-        } else {
-            ++n_ud;
-        }
-    }
-    bool     in_J[4] = { par_er[0], par_er[1], par_er[2], par_er[3] };
-    uint32_t n_sr    = 0u;
-    for (uint32_t pr = 0u; pr < 4u; ++pr) {
-        if (!in_J[pr] && n_sr < n_ud) {
-            in_J[pr] = true;
-            ++n_sr;
-        }
-    }
-    uint32_t j_rows[4]{};
-    uint32_t n_j = 0u;
-    uint32_t active_par_mask = 0u;
-    for (uint32_t pr = 0u; pr < 4u; ++pr) {
-        if (in_J[pr]) {
-            j_rows[n_j++]    = pr;
-            active_par_mask |= (UINT32_C(1) << pr);
-        }
-    }
-    if (n_j != num_erased) {
-        return false;
-    }
-
-    /* Stage-1 group descriptors across ALL t groups (s_top first for 2D MT, folding surviving nodes of partially-erased groups too!). */
-    const uint32_t s_top_mg = alpha >> 2u;
-    uint32_t n_active_grps = 0u;
-    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-        for (uint32_t grp = 0u; grp < t; ++grp) {
-            const bool is_top = (plan->base.dim_stride[grp] == s_top_mg);
-            if ((pass == 0u) != is_top) continue;
-            ClayEncodeGroupQ4Args& ga = out_p->grp_tmpl[n_active_grps];
-            std::memset(&ga, 0, sizeof(ga));
-            uint32_t rc_cnt = 0u;
-            uint32_t v_pos  = 3u;
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint32_t m   = (grp << 2u) | j;
-                const uint32_t ext = mother_to_ext[m];
-                if (ext != UINT32_MAX && !is_erased_mother[m]) {
-                    ga.slot_perm[rc_cnt]                  = static_cast<uint8_t>(j);
-                    out_p->grp_ext[n_active_grps][rc_cnt] = ext;
-                    ga.l2p_ptrs[rc_cnt]                   = maps.node_l2p[ext];
-                    ++rc_cnt;
-                } else {
-                    ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
-                }
-            }
-            if (rc_cnt == 0u) continue;
-            ga.real_cnt = static_cast<uint8_t>(rc_cnt);
-            for (uint32_t pos = 0u; pos < 4u; ++pos) {
-                const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    if (!in_J[r]) {
-                        ga.h_grp[r][pos]    = 0u;
-                        ga.h_grp_c[r][pos]  = 0u;
-                        ga.h_grp_c1[r][pos] = 0u;
-                        continue;
-                    }
-                    const uint8_t h = plan->base.v_raw[r][m];
-                    ga.h_grp[r][pos]    = h;
-                    ga.h_grp_c[r][pos]  = gf_mul(h, c);
-                    ga.h_grp_c1[r][pos] = gf_mul(h, c1);
-                }
-            }
-            ga.subpacket_bytes = subpacket_bytes;
-            ga.alpha           = alpha;
-            ga.dim_stride      = plan->base.dim_stride[grp];
-            ga.coupling_c      = c;
-            ++n_active_grps;
-        }
-    }
-    out_p->n_active_grps = n_active_grps;
-
-    uint8_t rho_scale[4] = { 1u, 1u, 1u, 1u };
-    if (active_par_mask == 0x0Fu) {
-        (void)clay_try_prenorm_groups_q4(out_p->grp_tmpl, n_active_grps, c, c1, rho_scale);
-    }
-
-    /* Precompute per-erased-node mother/group metadata & build CSR adjacency directly (< 8 KiB stack, 0 300 KiB tables!). */
-    uint32_t er_m[4]{};
-    uint32_t er_grp[4]{};
-    uint32_t er_u[4]{};
-    uint32_t er_sh[4]{};
-    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
-        const uint32_t n     = erased_nodes[ni];
-        const uint32_t m_idx = (n < k) ? n : (k0 + (n - k));
-        const uint32_t grp   = m_idx >> 2u;
-        er_m[ni]   = m_idx;
-        er_grp[ni] = grp;
-        er_u[ni]   = m_idx & 3u;
-        er_sh[ni]  = 2u * static_cast<uint32_t>(g_to_dim[grp]);
-    }
-
-    auto eval_inc = [&](uint32_t ze, uint32_t r, ClayMgIncEntry out_ie[16]) noexcept -> uint32_t {
-        uint32_t ic = 0u;
-        for (uint32_t ni = 0u; ni < num_erased; ++ni) {
-            const uint32_t sh = er_sh[ni];
-            const uint32_t u  = er_u[ni];
-            const uint32_t zd = (ze >> sh) & 3u;
-            if (zd != u) {
-                out_ie[ic++] = ClayMgIncEntry{
-                    static_cast<uint8_t>(ni),
-                    static_cast<uint16_t>(ze),
-                    gf_mul(c1, plan->base.v_raw[r][er_m[ni]])
-                };
-            } else {
-                out_ie[ic++] = ClayMgIncEntry{
-                    static_cast<uint8_t>(ni),
-                    static_cast<uint16_t>(ze),
-                    plan->base.v_raw[r][er_m[ni]]
-                };
-                const uint32_t base_z = ze & ~(3u << sh);
-                const uint32_t grp_b  = er_grp[ni] << 2u;
-                for (uint32_t zd_o = 0u; zd_o < 4u; ++zd_o) {
-                    if (zd_o == u) continue;
-                    out_ie[ic++] = ClayMgIncEntry{
-                        static_cast<uint8_t>(ni),
-                        static_cast<uint16_t>(base_z | (zd_o << sh)),
-                        gf_mul(c, plan->base.v_raw[r][grp_b | zd_o])
-                    };
-                }
-            }
-        }
-        return ic;
-    };
-
+LYNX_NOINLINE bool build_mg_scc_and_waves(
+    uint32_t       n_planes,
+    uint32_t       num_erased,
+    const uint32_t er_sh[4],
+    const uint32_t er_u[4],
+    uint16_t       comp_nodes[256],
+    uint16_t       comp_beg[256],
+    uint16_t       comp_len[256],
+    uint8_t        w_lvl[256],
+    uint32_t*      out_n_sccs,
+    uint32_t*      out_max_wl) noexcept {
     uint16_t adj_head[256]{};
     uint16_t adj_cnt[256]{};
     uint16_t adj_to[768]{}; /* exact edge upper bound <= 4 * 3 * (256 / 4) == 768 */
@@ -4759,14 +4571,10 @@ LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
         }
     }
 
-    uint16_t comp_nodes[256]{};
-    uint16_t comp_beg[256]{};
-    uint16_t comp_len[256]{};
     uint16_t comp_of[256]{};
     const uint32_t n_sccs = clay_tarjan_scc_planes(
         n_planes, adj_head, adj_to, adj_cnt, comp_nodes, comp_beg, comp_len, comp_of);
 
-    uint8_t  w_lvl[256]{};
     uint32_t max_wl = 0u;
     for (uint32_t ci = 0u; ci < n_sccs; ++ci) {
         uint8_t lv = 0u;
@@ -4785,8 +4593,74 @@ LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
     if (max_wl + 1u > 8u) {
         return false;
     }
+    *out_n_sccs = n_sccs;
+    *out_max_wl = max_wl;
+    return true;
+}
 
-    /* Stream SCC solves wave-by-wave directly into 4-row sparse tiles (row_batch[4] = 592 B vs 204.8 KiB!). */
+LYNX_NOINLINE bool emit_mg_scc_wave_tiles(
+    const ClayEnginePlan*         plan,
+    uint32_t                      num_erased,
+    uint32_t                      ng,
+    uint8_t                       c,
+    uint8_t                       c1,
+    const uint32_t                e_strides[4],
+    const uint32_t                j_rows[4],
+    uint32_t                      n_j,
+    const uint8_t                 rho_scale[4],
+    const uint32_t                er_m[4],
+    const uint32_t                er_grp[4],
+    const uint32_t                er_u[4],
+    const uint32_t                er_sh[4],
+    const uint16_t                comp_nodes[256],
+    const uint16_t                comp_beg[256],
+    const uint16_t                comp_len[256],
+    const uint8_t                 w_lvl[256],
+    uint32_t                      n_sccs,
+    uint32_t                      max_wl,
+    std::size_t                   max_cols,
+    ClayMultiGroupFrontierQ4Plan* out_p) noexcept {
+    auto map_lz = [&](uint32_t sz) noexcept -> uint16_t {
+        uint32_t acc = 0u;
+        for (uint32_t di = 0u; di < ng; ++di) {
+            acc += ((sz >> (2u * di)) & 3u) * e_strides[di];
+        }
+        return static_cast<uint16_t>(acc);
+    };
+
+    auto eval_inc = [&](uint32_t ze, uint32_t r, ClayMgIncEntry out_ie[16]) noexcept -> uint32_t {
+        uint32_t ic = 0u;
+        for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+            const uint32_t sh = er_sh[ni];
+            const uint32_t u  = er_u[ni];
+            const uint32_t zd = (ze >> sh) & 3u;
+            if (zd != u) {
+                out_ie[ic++] = ClayMgIncEntry{
+                    static_cast<uint8_t>(ni),
+                    static_cast<uint16_t>(ze),
+                    gf_mul(c1, plan->base.v_raw[r][er_m[ni]])
+                };
+            } else {
+                out_ie[ic++] = ClayMgIncEntry{
+                    static_cast<uint8_t>(ni),
+                    static_cast<uint16_t>(ze),
+                    plan->base.v_raw[r][er_m[ni]]
+                };
+                const uint32_t base_z = ze & ~(3u << sh);
+                const uint32_t grp_b  = er_grp[ni] << 2u;
+                for (uint32_t zd_o = 0u; zd_o < 4u; ++zd_o) {
+                    if (zd_o == u) continue;
+                    out_ie[ic++] = ClayMgIncEntry{
+                        static_cast<uint8_t>(ni),
+                        static_cast<uint16_t>(base_z | (zd_o << sh)),
+                        gf_mul(c, plan->base.v_raw[r][grp_b | zd_o])
+                    };
+                }
+            }
+        }
+        return ic;
+    };
+
     out_p->n_waves  = max_wl + 1u;
     std::size_t ti  = 0u;
     std::size_t cur = 0u;
@@ -4936,6 +4810,180 @@ LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
     out_p->tile_count = static_cast<uint16_t>(ti);
     out_p->col_cursor = static_cast<uint16_t>(cur);
     return true;
+}
+
+LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
+    const ClayEnginePlan*         plan,
+    const uint32_t*               erased_nodes,
+    uint32_t                      num_erased,
+    std::size_t                   subpacket_bytes,
+    const LayoutMaps&             maps,
+    const uint32_t                mother_to_ext[kClayMaxMotherN],
+    const uint8_t                 is_erased_mother[kClayMaxMotherN],
+    uint8_t*                      col_w_storage,
+    std::size_t                   max_cols,
+    ClayMultiGroupFrontierQ4Plan* out_p) noexcept {
+    if (num_erased < 3u || num_erased > 4u || !col_w_storage || max_cols > kMaxMgCols) {
+        return false;
+    }
+    std::memset(out_p, 0, sizeof(*out_p));
+    out_p->base_col_w         = col_w_storage;
+    const ClayGeometry& g     = plan->base.geom;
+    const uint32_t      t     = g.t;
+    const uint32_t      k     = g.k;
+    const uint32_t      k0    = g.k0;
+    const uint32_t      alpha = g.alpha;
+    const uint8_t       c     = g.coupling_c;
+    const uint8_t       c1    = static_cast<uint8_t>(1u ^ c);
+
+    uint32_t erased_grps[4]{};
+    uint32_t ng = 0u;
+    uint8_t  g_to_dim[kClayMaxQ4T];
+    std::memset(g_to_dim, 0xFF, sizeof(g_to_dim));
+    for (uint32_t grp = 0u; grp < t; ++grp) {
+        if ((is_erased_mother[(grp << 2u) | 0u] |
+             is_erased_mother[(grp << 2u) | 1u] |
+             is_erased_mother[(grp << 2u) | 2u] |
+             is_erased_mother[(grp << 2u) | 3u]) != 0u) {
+            if (ng >= 4u) return false;
+            g_to_dim[grp]     = static_cast<uint8_t>(ng);
+            erased_grps[ng++] = grp;
+        } else {
+            out_p->other_strides[out_p->n_other++] = plan->base.dim_stride[grp];
+        }
+    }
+    if (ng < 3u || ng > 4u) {
+        return false;
+    }
+    const uint32_t n_planes = UINT32_C(1) << (2u * ng); /* 64 or 256 */
+    if (alpha < n_planes) {
+        return false;
+    }
+    out_p->n_hyper = alpha >> (2u * ng);
+
+    uint32_t e_strides[4];
+    for (uint32_t di = 0u; di < ng; ++di) {
+        e_strides[di] = plan->base.dim_stride[erased_grps[di]];
+    }
+
+
+    /* Canonical parity row set J ({erased parity rows} U {first n_ud surviving parity rows}). */
+    bool     par_er[4] = { false, false, false, false };
+    uint32_t n_ud      = 0u;
+    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+        if (erased_nodes[ni] >= k) {
+            const uint32_t pr = erased_nodes[ni] - k;
+            if (pr >= 4u) return false;
+            par_er[pr] = true;
+        } else {
+            ++n_ud;
+        }
+    }
+    bool     in_J[4] = { par_er[0], par_er[1], par_er[2], par_er[3] };
+    uint32_t n_sr    = 0u;
+    for (uint32_t pr = 0u; pr < 4u; ++pr) {
+        if (!in_J[pr] && n_sr < n_ud) {
+            in_J[pr] = true;
+            ++n_sr;
+        }
+    }
+    uint32_t j_rows[4]{};
+    uint32_t n_j = 0u;
+    uint32_t active_par_mask = 0u;
+    for (uint32_t pr = 0u; pr < 4u; ++pr) {
+        if (in_J[pr]) {
+            j_rows[n_j++]    = pr;
+            active_par_mask |= (UINT32_C(1) << pr);
+        }
+    }
+    if (n_j != num_erased) {
+        return false;
+    }
+
+    /* Stage-1 group descriptors across ALL t groups (s_top first for 2D MT, folding surviving nodes of partially-erased groups too!). */
+    const uint32_t s_top_mg = alpha >> 2u;
+    uint32_t n_active_grps = 0u;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t grp = 0u; grp < t; ++grp) {
+            const bool is_top = (plan->base.dim_stride[grp] == s_top_mg);
+            if ((pass == 0u) != is_top) continue;
+            ClayEncodeGroupQ4Args& ga = out_p->grp_tmpl[n_active_grps];
+            std::memset(&ga, 0, sizeof(ga));
+            uint32_t rc_cnt = 0u;
+            uint32_t v_pos  = 3u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t m   = (grp << 2u) | j;
+                const uint32_t ext = mother_to_ext[m];
+                if (ext != UINT32_MAX && !is_erased_mother[m]) {
+                    ga.slot_perm[rc_cnt]                  = static_cast<uint8_t>(j);
+                    out_p->grp_ext[n_active_grps][rc_cnt] = ext;
+                    ga.l2p_ptrs[rc_cnt]                   = maps.node_l2p[ext];
+                    ++rc_cnt;
+                } else {
+                    ga.slot_perm[v_pos--] = static_cast<uint8_t>(j);
+                }
+            }
+            if (rc_cnt == 0u) continue;
+            ga.real_cnt = static_cast<uint8_t>(rc_cnt);
+            for (uint32_t pos = 0u; pos < 4u; ++pos) {
+                const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    if (!in_J[r]) {
+                        ga.h_grp[r][pos]    = 0u;
+                        ga.h_grp_c[r][pos]  = 0u;
+                        ga.h_grp_c1[r][pos] = 0u;
+                        continue;
+                    }
+                    const uint8_t h = plan->base.v_raw[r][m];
+                    ga.h_grp[r][pos]    = h;
+                    ga.h_grp_c[r][pos]  = gf_mul(h, c);
+                    ga.h_grp_c1[r][pos] = gf_mul(h, c1);
+                }
+            }
+            ga.subpacket_bytes = subpacket_bytes;
+            ga.alpha           = alpha;
+            ga.dim_stride      = plan->base.dim_stride[grp];
+            ga.coupling_c      = c;
+            ++n_active_grps;
+        }
+    }
+    out_p->n_active_grps = n_active_grps;
+
+    uint8_t rho_scale[4] = { 1u, 1u, 1u, 1u };
+    if (active_par_mask == 0x0Fu) {
+        (void)clay_try_prenorm_groups_q4(out_p->grp_tmpl, n_active_grps, c, c1, rho_scale);
+    }
+
+    /* Precompute per-erased-node mother/group metadata & build CSR adjacency directly (< 8 KiB stack, 0 300 KiB tables!). */
+    uint32_t er_m[4]{};
+    uint32_t er_grp[4]{};
+    uint32_t er_u[4]{};
+    uint32_t er_sh[4]{};
+    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+        const uint32_t n     = erased_nodes[ni];
+        const uint32_t m_idx = (n < k) ? n : (k0 + (n - k));
+        const uint32_t grp   = m_idx >> 2u;
+        er_m[ni]   = m_idx;
+        er_grp[ni] = grp;
+        er_u[ni]   = m_idx & 3u;
+        er_sh[ni]  = 2u * static_cast<uint32_t>(g_to_dim[grp]);
+    }
+
+    uint16_t comp_nodes[256];
+    uint16_t comp_beg[256];
+    uint16_t comp_len[256];
+    uint8_t  w_lvl[256]{};
+    uint32_t n_sccs = 0u;
+    uint32_t max_wl = 0u;
+    if (!build_mg_scc_and_waves(
+            n_planes, num_erased, er_sh, er_u,
+            comp_nodes, comp_beg, comp_len, w_lvl, &n_sccs, &max_wl)) {
+        return false;
+    }
+    return emit_mg_scc_wave_tiles(
+        plan, num_erased, ng, c, c1, e_strides, j_rows, n_j, rho_scale,
+        er_m, er_grp, er_u, er_sh, comp_nodes, comp_beg, comp_len, w_lvl,
+        n_sccs, max_wl, max_cols, out_p);
 }
 
 LYNX_NOINLINE void decode_multigroup_frontier_q4_fast(
@@ -8646,7 +8694,9 @@ LynxResult clay_engine_repair_single_shards(
 /* 4. Reconstruct Directly From A2 4 KiB CoalesceOutputs + A3 Leaf VTC        */
 /* ========================================================================== */
 
-LynxResult clay_engine_repair_from_coalesced_mt(
+namespace {
+
+LYNX_NOINLINE LynxResult preflight_clay_coalesced_spans(
     const ClayEnginePlan*                     plan,
     const uint32_t*                           erased_nodes,
     uint32_t                                  num_erased,
@@ -8654,67 +8704,14 @@ LynxResult clay_engine_repair_from_coalesced_mt(
     const lynx_ro_t*                          source_buffers,
     std::size_t                               source_buffer_count,
     uint8_t* const*                           out_recovered,
-    std::size_t                               subpacket_bytes,
+    std::size_t                               shard_bytes,
     const lynx_integrity_t*                   helper_auth,
     const lynx_integrity_t*                   target_auth,
     const lynx_exec_t*                        exec,
     void*                                     workspace,
-    std::size_t                               workspace_bytes) noexcept;
-
-LynxResult clay_engine_repair_from_coalesced(
-    const ClayEnginePlan*                     plan,
-    const uint32_t*                           erased_nodes,
-    uint32_t                                  num_erased,
-    const lynx_internal::io::CoalesceOutputs* io_plan,
-    const lynx_ro_t*                          source_buffers,
-    std::size_t                               source_buffer_count,
-    uint8_t* const*                           out_recovered,
-    std::size_t                               subpacket_bytes,
-    const lynx_integrity_t*                   helper_auth,
-    const lynx_integrity_t*                   target_auth,
-    void*                                     workspace,
-    std::size_t                               workspace_bytes) noexcept {
-    return clay_engine_repair_from_coalesced_mt(
-        plan, erased_nodes, num_erased, io_plan, source_buffers, source_buffer_count,
-        out_recovered, subpacket_bytes, helper_auth, target_auth, nullptr,
-        workspace, workspace_bytes);
-}
-
-LynxResult clay_engine_repair_from_coalesced_mt(
-    const ClayEnginePlan*                     plan,
-    const uint32_t*                           erased_nodes,
-    uint32_t                                  num_erased,
-    const lynx_internal::io::CoalesceOutputs* io_plan,
-    const lynx_ro_t*                          source_buffers,
-    std::size_t                               source_buffer_count,
-    uint8_t* const*                           out_recovered,
-    std::size_t                               subpacket_bytes,
-    const lynx_integrity_t*                   helper_auth,
-    const lynx_integrity_t*                   target_auth,
-    const lynx_exec_t*                        exec,
-    void*                                     workspace,
-    std::size_t                               workspace_bytes) noexcept {
-    uint32_t workers = 1u;
-    const LynxResult exec_rc = clay_mt_validate_exec(exec, &workers);
-    if (exec_rc != LYNX_SUCCESS) {
-        return exec_rc;
-    }
-    if (!engine_plan_is_valid(plan)) {
-        return LYNX_NOT_INITIALIZED;
-    }
-    if (!erased_nodes || !io_plan || !out_recovered || !workspace) {
-        return LYNX_INVALID_ARGUMENT;
-    }
+    std::size_t                               workspace_bytes,
+    uint8_t                                   is_erased[kClayMaxMotherN]) noexcept {
     const ClayGeometry& g = plan->base.geom;
-    if (num_erased == 0u || num_erased > g.r) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    std::size_t shard_bytes = 0u;
-    const LynxResult sz_rc = validate_subpacket_bytes(g, subpacket_bytes, &shard_bytes);
-    if (sz_rc != LYNX_SUCCESS) {
-        return sz_rc;
-    }
-
     if ((io_plan->exact == nullptr && io_plan->exact_cap > 0u) ||
         (io_plan->sources == nullptr && io_plan->sources_cap > 0u) ||
         (io_plan->map == nullptr && io_plan->map_cap > 0u)) {
@@ -8735,7 +8732,6 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         return LYNX_INVALID_ARGUMENT;
     }
 
-    /* Pre-validate optional A3 leaf auth structs BEFORE reading payload buffers. */
     if (helper_auth != nullptr) {
         const LynxResult hrc = precheck_leaf_auth(helper_auth, io_plan->exact_count);
         if (hrc != LYNX_SUCCESS) {
@@ -8754,8 +8750,7 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         return LYNX_OVERFLOW;
     }
 
-    uint8_t is_erased[kClayMaxMotherN];
-    std::memset(is_erased, 0, sizeof(is_erased));
+    std::memset(is_erased, 0, kClayMaxMotherN);
     for (uint32_t i = 0u; i < num_erased; ++i) {
         if (erased_nodes[i] >= g.n_real) {
             return LYNX_INVALID_ARGUMENT;
@@ -8766,11 +8761,7 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         is_erased[erased_nodes[i]] = 1u;
     }
 
-    /* Validate spans & non-overlap for workspace, metadata, outputs, and source buffers. */
-    AddrSpan ws_span{};
-    AddrSpan plan_span{};
-    AddrSpan io_span{};
-    AddrSpan out_arr_span{};
+    AddrSpan ws_span{}, plan_span{}, io_span{}, out_arr_span{};
     if (!make_span(workspace, workspace_bytes, &ws_span) ||
         !make_span(plan, sizeof(ClayEnginePlan), &plan_span) ||
         !make_span(io_plan, sizeof(lynx_internal::io::CoalesceOutputs), &io_span) ||
@@ -8817,7 +8808,6 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         }
     }
 
-    /* Validate exact[] / sources[] / map[] / source_buffers[] / auth->leaves metadata spans. */
     {
         std::size_t ex_bytes = 0u, src_bytes = 0u, mp_bytes = 0u, sb_arr_bytes = 0u;
         AddrSpan ex_sp{}, src_sp{}, mp_sp{}, sb_arr_sp{};
@@ -8902,82 +8892,24 @@ LynxResult clay_engine_repair_from_coalesced_mt(
             }
         }
     }
+    return LYNX_SUCCESS;
+}
 
-    /* Validate exact[] ranges, required coverage, and source/map binding BEFORE touching outputs. */
+LYNX_NOINLINE LynxResult validate_coalesced_map_regions(
+    const ClayGeometry&                       g,
+    uint32_t                                  num_erased,
+    const uint32_t*                           erased_nodes,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    std::size_t                               source_buffer_count,
+    std::size_t                               shard_bytes,
+    const lynx_integrity_t*                   helper_auth,
+    bool*                                     out_map_sorted,
+    bool*                                     out_all_whole_shard,
+    const uint8_t**                           whole_shards) noexcept {
     const std::size_t exact_count = io_plan->exact_count;
     const std::size_t map_count   = io_plan->map_count;
-    const bool        sub_pow2_v  = (subpacket_bytes != 0u) && ((subpacket_bytes & (subpacket_bytes - 1u)) == 0u);
-    const uint64_t    sub_mask_v  = static_cast<uint64_t>(subpacket_bytes - 1u);
-    WorkspaceArena arena = make_arena(workspace, workspace_bytes);
-    LayoutMaps prebuilt_maps{};
-    bool       have_prebuilt_maps = false;
-    bool       map_sorted         = true;
-    bool       map_canonical_done = false;
-    bool       all_whole_shard    = false;
-    const uint8_t* whole_shards[kClayMaxMotherN];
-    if (num_erased == 1u) {
-        /*
-         * Pre-populate only zero-write static .rodata layout maps before
-         * validation so dynamic layouts (HOT_GROUP / HELPER_MINIMAX) never
-         * mutate caller workspace when exact[] or map[] validation fails.
-         */
-        if (layout_map_bytes(g) == 0u) {
-            if (build_layout_maps(g, arena, &prebuilt_maps) == LYNX_SUCCESS) {
-                have_prebuilt_maps = true;
-            }
-        }
-        const bool try_fused_map = (helper_auth == nullptr);
-        const LynxResult ex_rc = validate_single_repair_exact_ranges(
-            plan, erased_nodes[0], io_plan->exact, exact_count, subpacket_bytes,
-            have_prebuilt_maps ? &prebuilt_maps : nullptr,
-            try_fused_map ? io_plan : nullptr,
-            try_fused_map ? source_buffers : nullptr,
-            try_fused_map ? source_buffer_count : 0u,
-            try_fused_map ? &map_canonical_done : nullptr,
-            try_fused_map ? &all_whole_shard : nullptr,
-            try_fused_map ? whole_shards : nullptr);
-        if (ex_rc != LYNX_SUCCESS) {
-            return ex_rc;
-        }
-    } else {
-        for (std::size_t s = 0u; s < exact_count; ++s) {
-            const lynx_range_t& ex = io_plan->exact[s];
-            if (ex.node >= g.n_real || is_erased[ex.node] != 0u ||
-                ex.role != LYNX_STORED || ex.len == 0u) {
-                return LYNX_BAD_SLICE;
-            }
-            if (ex.off > static_cast<uint64_t>(shard_bytes) ||
-                ex.len > static_cast<uint64_t>(shard_bytes) - ex.off) {
-                return LYNX_BAD_SLICE;
-            }
-            if (sub_pow2_v) {
-                if (((ex.off | ex.len) & sub_mask_v) != 0u) {
-                    return LYNX_BAD_SLICE;
-                }
-            } else if ((ex.off % static_cast<uint64_t>(subpacket_bytes)) != 0u ||
-                       (ex.len % static_cast<uint64_t>(subpacket_bytes)) != 0u) {
-                return LYNX_BAD_SLICE;
-            }
-        }
-        uint8_t seen_node[kClayMaxMotherN];
-        std::memset(seen_node, 0, sizeof(seen_node));
-        for (std::size_t s = 0u; s < exact_count; ++s) {
-            const lynx_range_t& ex = io_plan->exact[s];
-            if (ex.off != 0u || ex.len != static_cast<uint64_t>(shard_bytes)) {
-                return LYNX_BAD_SLICE;
-            }
-            if (seen_node[ex.node] != 0u) {
-                return LYNX_BAD_SLICE;
-            }
-            seen_node[ex.node] = 1u;
-        }
-        for (uint32_t h = 0u; h < g.n_real; ++h) {
-            if (is_erased[h] == 0u && seen_node[h] == 0u) {
-                return LYNX_NEED_MORE_DATA;
-            }
-        }
-    }
-    if (!map_canonical_done) {
+    bool map_sorted = true;
     struct RegionAffine {
         uint32_t node;
         uint32_t region;
@@ -8987,9 +8919,10 @@ LynxResult clay_engine_repair_from_coalesced_mt(
     RegionAffine seen_regions[64];
     std::size_t  seen_region_count = 0u;
 
-    all_whole_shard = (num_erased == 1u && helper_auth == nullptr && exact_count == map_count);
+    bool all_whole_shard = (num_erased == 1u && helper_auth == nullptr &&
+                            whole_shards != nullptr && exact_count == map_count);
     if (all_whole_shard) {
-        std::memset(whole_shards, 0, sizeof(whole_shards));
+        std::memset(whole_shards, 0, kClayMaxMotherN * sizeof(const uint8_t*));
     }
     for (std::size_t k = 0u; k < map_count; ++k) {
         const lynx_piece_t& mp = io_plan->map[k];
@@ -9052,11 +8985,6 @@ LynxResult clay_engine_repair_from_coalesced_mt(
                 }
             } else {
                 all_whole_shard = false;
-                /*
-                 * Every piece referencing the same (src.node, src.region) must
-                 * obey a single constant signed affine device-to-logical offset
-                 * translation: dev_pos - log_pos == region.base - region.node_off.
-                 */
                 const bool     dev_ge = (dev_pos >= log_pos);
                 const uint64_t delta  = dev_ge ? (dev_pos - log_pos) : (log_pos - dev_pos);
                 bool matched = false;
@@ -9111,24 +9039,252 @@ LynxResult clay_engine_repair_from_coalesced_mt(
             }
         }
     }
-    } /* if (!map_canonical_done) */
+    *out_map_sorted = map_sorted;
+    if (out_all_whole_shard != nullptr) {
+        *out_all_whole_shard = all_whole_shard;
+    }
+    return LYNX_SUCCESS;
+}
 
-    /* Fast fused single-node canonical sorted path without helper_auth:
-     * skips exact_ro[4864] (78 KiB) + skips 320 KiB subpkts zeroing (1:1 slot coverage
-     * and zero duplicates already verified by validate_single_repair_exact_ranges!).
-     * When every helper is backed 1:1 by one contiguous whole-shard source, bypasses
-     * the 160 KiB subpkts pointer table entirely and passes whole_shards[] directly! */
-    uint8_t* decode_dst[kClayMaxR];
-    LynxResult dec_rc = LYNX_SUCCESS;
+LYNX_NOINLINE LynxResult stitch_clay_coalesced_exact_ro(
+    const ClayEnginePlan*                     plan,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    bool                                      map_sorted,
+    const lynx_integrity_t*                   helper_auth,
+    WorkspaceArena&                           arena,
+    lynx_ro_t**                               out_exact_ro) noexcept {
+    const std::size_t exact_count = io_plan->exact_count;
+    const std::size_t map_count   = io_plan->map_count;
+    lynx_ro_t* exact_ro = arena_alloc_ro_slices(arena, exact_count);
+    if (!exact_ro) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+
+    std::size_t total_matched_pieces = 0u;
+    std::size_t sorted_k = 0u;
+    for (std::size_t s = 0u; s < exact_count; ++s) {
+        const lynx_range_t& ex = io_plan->exact[s];
+        uint64_t    cursor     = 0u;
+        std::size_t slot_cnt   = 0u;
+        std::size_t first_idx  = SIZE_MAX;
+
+        if (map_sorted) {
+            first_idx = sorted_k;
+            while (sorted_k < map_count && io_plan->map[sorted_k].slot == s) {
+                const lynx_piece_t& mp = io_plan->map[sorted_k];
+                if (mp.slot_off != cursor || mp.len > ex.len - cursor) {
+                    return LYNX_BAD_SLICE;
+                }
+                cursor += mp.len;
+                ++slot_cnt;
+                ++sorted_k;
+            }
+            if (cursor != ex.len) {
+                return LYNX_BAD_SLICE;
+            }
+            total_matched_pieces += slot_cnt;
+
+            if (slot_cnt == 1u && io_plan->map[first_idx].buffer != LYNX_ZERO) {
+                const lynx_piece_t& mp = io_plan->map[first_idx];
+                const uint8_t* base = static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
+                exact_ro[s].data  = base + static_cast<std::size_t>(mp.buffer_off);
+                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
+            } else {
+                uint8_t* stitch = arena_alloc_bytes(arena, static_cast<std::size_t>(ex.len));
+                if (!stitch) {
+                    return LYNX_WORKSPACE_TOO_SMALL;
+                }
+                for (std::size_t k = first_idx; k < first_idx + slot_cnt; ++k) {
+                    const lynx_piece_t& mp = io_plan->map[k];
+                    uint8_t* dst = stitch + static_cast<std::size_t>(mp.slot_off);
+                    const std::size_t plen = static_cast<std::size_t>(mp.len);
+                    if (mp.buffer == LYNX_ZERO) {
+                        std::memset(dst, 0, plen);
+                    } else {
+                        const uint8_t* src = static_cast<const uint8_t*>(source_buffers[mp.buffer].data) +
+                                             static_cast<std::size_t>(mp.buffer_off);
+                        std::memcpy(dst, src, plen);
+                    }
+                }
+                exact_ro[s].data  = stitch;
+                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
+            }
+        } else {
+            while (cursor < ex.len) {
+                std::size_t found = SIZE_MAX;
+                for (std::size_t k = 0u; k < map_count; ++k) {
+                    const lynx_piece_t& mp = io_plan->map[k];
+                    if (mp.slot == s && mp.slot_off == cursor) {
+                        if (found != SIZE_MAX) {
+                            return LYNX_BAD_SLICE;
+                        }
+                        found = k;
+                    }
+                }
+                if (found == SIZE_MAX) {
+                    return LYNX_BAD_SLICE;
+                }
+                const lynx_piece_t& mp = io_plan->map[found];
+                if (mp.len > ex.len - cursor) {
+                    return LYNX_BAD_SLICE;
+                }
+                if (slot_cnt == 0u) {
+                    first_idx = found;
+                }
+                cursor += mp.len;
+                ++slot_cnt;
+            }
+            total_matched_pieces += slot_cnt;
+
+            if (slot_cnt == 1u && io_plan->map[first_idx].buffer != LYNX_ZERO) {
+                const lynx_piece_t& mp = io_plan->map[first_idx];
+                const uint8_t* base = static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
+                exact_ro[s].data  = base + static_cast<std::size_t>(mp.buffer_off);
+                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
+            } else {
+                uint8_t* stitch = arena_alloc_bytes(arena, static_cast<std::size_t>(ex.len));
+                if (!stitch) {
+                    return LYNX_WORKSPACE_TOO_SMALL;
+                }
+                for (std::size_t k = 0u; k < map_count; ++k) {
+                    const lynx_piece_t& mp = io_plan->map[k];
+                    if (mp.slot != s) {
+                        continue;
+                    }
+                    uint8_t* dst = stitch + static_cast<std::size_t>(mp.slot_off);
+                    const std::size_t plen = static_cast<std::size_t>(mp.len);
+                    if (mp.buffer == LYNX_ZERO) {
+                        std::memset(dst, 0, plen);
+                    } else {
+                        const uint8_t* src = static_cast<const uint8_t*>(source_buffers[mp.buffer].data) +
+                                             static_cast<std::size_t>(mp.buffer_off);
+                        std::memcpy(dst, src, plen);
+                    }
+                }
+                exact_ro[s].data  = stitch;
+                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
+            }
+        }
+    }
+    if (total_matched_pieces != map_count) {
+        return LYNX_BAD_SLICE;
+    }
+    if (helper_auth != nullptr) {
+        const LynxResult hrc = lynx_internal::integrity::verify_leaf_digests(
+            plan->wire_hash, helper_auth, io_plan->exact, exact_ro, exact_count);
+        if (hrc != LYNX_SUCCESS) {
+            return hrc;
+        }
+    }
+    *out_exact_ro = exact_ro;
+    return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE LynxResult commit_clay_coalesced_targets(
+    const ClayEnginePlan*   plan,
+    const uint32_t*         erased_nodes,
+    uint32_t                num_erased,
+    uint8_t* const*         decode_dst,
+    uint8_t* const*         out_recovered,
+    std::size_t             shard_bytes,
+    const lynx_integrity_t* target_auth) noexcept {
+    uint32_t order[kClayMaxR];
+    for (uint32_t i = 0u; i < num_erased; ++i) {
+        order[i] = i;
+    }
+    for (uint32_t i = 1u; i < num_erased; ++i) {
+        const uint32_t key = order[i];
+        uint32_t j = i;
+        while (j > 0u && erased_nodes[order[j - 1u]] > erased_nodes[key]) {
+            order[j] = order[j - 1u];
+            --j;
+        }
+        order[j] = key;
+    }
+
+    lynx_range_t target_ranges[kClayMaxR];
+    lynx_ro_t    staged_ro[kClayMaxR];
+    lynx_rw_t    caller_rw[kClayMaxR];
+    for (uint32_t i = 0u; i < num_erased; ++i) {
+        const uint32_t idx = order[i];
+        target_ranges[i].node = erased_nodes[idx];
+        target_ranges[i].role = LYNX_STORED;
+        target_ranges[i].off  = 0u;
+        target_ranges[i].len  = static_cast<uint64_t>(shard_bytes);
+        staged_ro[i].data     = decode_dst[idx];
+        staged_ro[i].bytes    = shard_bytes;
+        caller_rw[i].data     = out_recovered[idx];
+        caller_rw[i].bytes    = shard_bytes;
+    }
+    return lynx_internal::integrity::verify_and_commit_leaves(
+        plan->wire_hash, target_auth, target_ranges, staged_ro, caller_rw, num_erased);
+}
+
+LYNX_NOINLINE LynxResult run_clay_coalesced_single_mt(
+    const ClayEnginePlan*                     plan,
+    uint32_t                                  failed_node,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    std::size_t                               source_buffer_count,
+    uint8_t* const*                           out_recovered,
+    std::size_t                               subpacket_bytes,
+    std::size_t                               shard_bytes,
+    const lynx_integrity_t*                   helper_auth,
+    const lynx_integrity_t*                   target_auth,
+    const lynx_exec_t*                        exec,
+    uint32_t                                  workers,
+    WorkspaceArena&                           arena,
+    uint8_t**                                 out_decode_dst0) noexcept {
+    const ClayGeometry& g = plan->base.geom;
+    const std::size_t exact_count = io_plan->exact_count;
+    const std::size_t map_count   = io_plan->map_count;
+    const bool        sub_pow2_v  = (subpacket_bytes != 0u) && ((subpacket_bytes & (subpacket_bytes - 1u)) == 0u);
+
+    LayoutMaps prebuilt_maps{};
+    bool       have_prebuilt_maps = false;
+    bool       map_sorted         = true;
+    bool       map_canonical_done = false;
+    bool       all_whole_shard    = false;
+    const uint8_t* whole_shards[kClayMaxMotherN];
+
+    if (layout_map_bytes(g) == 0u) {
+        if (build_layout_maps(g, arena, &prebuilt_maps) == LYNX_SUCCESS) {
+            have_prebuilt_maps = true;
+        }
+    }
+    const bool try_fused_map = (helper_auth == nullptr);
+    const LynxResult ex_rc = validate_single_repair_exact_ranges(
+        plan, failed_node, io_plan->exact, exact_count, subpacket_bytes,
+        have_prebuilt_maps ? &prebuilt_maps : nullptr,
+        try_fused_map ? io_plan : nullptr,
+        try_fused_map ? source_buffers : nullptr,
+        try_fused_map ? source_buffer_count : 0u,
+        try_fused_map ? &map_canonical_done : nullptr,
+        try_fused_map ? &all_whole_shard : nullptr,
+        try_fused_map ? whole_shards : nullptr);
+    if (ex_rc != LYNX_SUCCESS) {
+        return ex_rc;
+    }
+
+    if (!map_canonical_done) {
+        const LynxResult mrc = validate_coalesced_map_regions(
+            g, 1u, &failed_node, io_plan, source_buffers, source_buffer_count,
+            shard_bytes, helper_auth, &map_sorted, &all_whole_shard, whole_shards);
+        if (mrc != LYNX_SUCCESS) {
+            return mrc;
+        }
+    }
+
+    uint8_t* dst0 = nullptr;
     if (all_whole_shard && map_sorted) {
         if (target_auth != nullptr) {
-            uint8_t* stg = arena_alloc_bytes(arena, shard_bytes);
-            if (!stg) {
+            dst0 = arena_alloc_bytes(arena, shard_bytes);
+            if (!dst0) {
                 return LYNX_WORKSPACE_TOO_SMALL;
             }
-            decode_dst[0] = stg;
         } else {
-            decode_dst[0] = out_recovered[0];
+            dst0 = out_recovered[0];
         }
         void*       sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
@@ -9136,48 +9292,45 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         if (!sub_ws) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
-        dec_rc = (workers > 1u)
-                     ? repair_single_core_mt(
-                           plan, erased_nodes[0], nullptr, whole_shards,
-                           decode_dst[0], subpacket_bytes, exec, sub_ws, sub_ws_bytes, true,
-                           have_prebuilt_maps ? &prebuilt_maps : nullptr)
-                     : repair_single_core(
-                           plan, erased_nodes[0], nullptr, whole_shards,
-                           decode_dst[0], subpacket_bytes, sub_ws, sub_ws_bytes, true,
-                           have_prebuilt_maps ? &prebuilt_maps : nullptr);
-    } else if (num_erased == 1u && helper_auth == nullptr && map_sorted) {
-        /* Read-only partition preflight BEFORE any arena allocation / mutation so
-         * malformed map[] strictly returns LYNX_BAD_SLICE ahead of LYNX_WORKSPACE_TOO_SMALL
-         * and leaves workspace / output completely untouched on error. */
-        {
-            std::size_t chk_k = 0u;
-            for (std::size_t s = 0u; s < exact_count; ++s) {
-                const lynx_range_t& ex = io_plan->exact[s];
-                uint64_t cursor = 0u;
-                while (chk_k < map_count && io_plan->map[chk_k].slot == s) {
-                    const lynx_piece_t& mp = io_plan->map[chk_k];
-                    if (mp.slot_off != cursor || mp.len > ex.len - cursor) {
-                        return LYNX_BAD_SLICE;
-                    }
-                    cursor += mp.len;
-                    ++chk_k;
-                }
-                if (cursor != ex.len) {
+        *out_decode_dst0 = dst0;
+        return (workers > 1u)
+                   ? repair_single_core_mt(
+                         plan, failed_node, nullptr, whole_shards,
+                         dst0, subpacket_bytes, exec, sub_ws, sub_ws_bytes, true,
+                         have_prebuilt_maps ? &prebuilt_maps : nullptr)
+                   : repair_single_core(
+                         plan, failed_node, nullptr, whole_shards,
+                         dst0, subpacket_bytes, sub_ws, sub_ws_bytes, true,
+                         have_prebuilt_maps ? &prebuilt_maps : nullptr);
+    }
+
+    if (helper_auth == nullptr && map_sorted) {
+        std::size_t chk_k = 0u;
+        for (std::size_t s = 0u; s < exact_count; ++s) {
+            const lynx_range_t& ex = io_plan->exact[s];
+            uint64_t cursor = 0u;
+            while (chk_k < map_count && io_plan->map[chk_k].slot == s) {
+                const lynx_piece_t& mp = io_plan->map[chk_k];
+                if (mp.slot_off != cursor || mp.len > ex.len - cursor) {
                     return LYNX_BAD_SLICE;
                 }
+                cursor += mp.len;
+                ++chk_k;
             }
-            if (chk_k != map_count) {
+            if (cursor != ex.len) {
                 return LYNX_BAD_SLICE;
             }
         }
+        if (chk_k != map_count) {
+            return LYNX_BAD_SLICE;
+        }
         if (target_auth != nullptr) {
-            uint8_t* stg = arena_alloc_bytes(arena, shard_bytes);
-            if (!stg) {
+            dst0 = arena_alloc_bytes(arena, shard_bytes);
+            if (!dst0) {
                 return LYNX_WORKSPACE_TOO_SMALL;
             }
-            decode_dst[0] = stg;
         } else {
-            decode_dst[0] = out_recovered[0];
+            dst0 = out_recovered[0];
         }
         const std::size_t total_slots = static_cast<std::size_t>(g.n_real) * static_cast<std::size_t>(g.alpha);
         const uint8_t** subpkts = arena_alloc_u8_ptrs_uninit(arena, total_slots);
@@ -9196,7 +9349,7 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         std::size_t sorted_k = 0u;
         for (std::size_t s = 0u; s < exact_count; ++s) {
             const lynx_range_t& ex = io_plan->exact[s];
-            uint64_t    cursor    = 0u;
+            uint64_t    cursor     = 0u;
             std::size_t slot_cnt_p = 0u;
             const std::size_t first_idx = sorted_k;
             while (sorted_k < map_count && io_plan->map[sorted_k].slot == s) {
@@ -9256,218 +9409,343 @@ LynxResult clay_engine_repair_from_coalesced_mt(
         if (!sub_ws) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
-        dec_rc = (workers > 1u)
-                     ? repair_single_core_mt(
-                           plan, erased_nodes[0], subpkts, nullptr,
-                           decode_dst[0], subpacket_bytes, exec, sub_ws, sub_ws_bytes, true,
-                           have_prebuilt_maps ? &prebuilt_maps : nullptr)
-                     : repair_single_core(
-                           plan, erased_nodes[0], subpkts, nullptr,
-                           decode_dst[0], subpacket_bytes, sub_ws, sub_ws_bytes, true,
-                           have_prebuilt_maps ? &prebuilt_maps : nullptr);
+        *out_decode_dst0 = dst0;
+        return (workers > 1u)
+                   ? repair_single_core_mt(
+                         plan, failed_node, subpkts, nullptr,
+                         dst0, subpacket_bytes, exec, sub_ws, sub_ws_bytes, true,
+                         have_prebuilt_maps ? &prebuilt_maps : nullptr)
+                   : repair_single_core(
+                         plan, failed_node, subpkts, nullptr,
+                         dst0, subpacket_bytes, sub_ws, sub_ws_bytes, true,
+                         have_prebuilt_maps ? &prebuilt_maps : nullptr);
+    }
+
+    lynx_ro_t* exact_ro = nullptr;
+    const LynxResult st_rc = stitch_clay_coalesced_exact_ro(
+        plan, io_plan, source_buffers, map_sorted, helper_auth, arena, &exact_ro);
+    if (st_rc != LYNX_SUCCESS) {
+        return st_rc;
+    }
+    if (target_auth != nullptr) {
+        dst0 = arena_alloc_bytes(arena, shard_bytes);
+        if (!dst0) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
     } else {
-    lynx_ro_t* exact_ro = arena_alloc_ro_slices(arena, exact_count);
-    if (!exact_ro) {
+        dst0 = out_recovered[0];
+    }
+    const std::size_t total_slots = static_cast<std::size_t>(g.n_real) * static_cast<std::size_t>(g.alpha);
+    const uint8_t** subpkts = arena_alloc_u8_ptrs_uninit(arena, total_slots);
+    if (!subpkts) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
-
-    /* Verify exact partition of every exact[s] and build zero-copy or stitched views. */
-    std::size_t total_matched_pieces = 0u;
-    std::size_t sorted_k = 0u;
+    uint32_t sub_sh = 0u;
+    if (sub_pow2_v) {
+        std::size_t tmp = subpacket_bytes;
+        while ((tmp >> 1u) != 0u) {
+            tmp >>= 1u;
+            ++sub_sh;
+        }
+    }
     for (std::size_t s = 0u; s < exact_count; ++s) {
         const lynx_range_t& ex = io_plan->exact[s];
-        uint64_t    cursor     = 0u;
-        std::size_t slot_cnt   = 0u;
-        std::size_t first_idx  = SIZE_MAX;
+        const uint32_t first_slot = sub_pow2_v
+            ? static_cast<uint32_t>(ex.off >> sub_sh)
+            : static_cast<uint32_t>(ex.off / static_cast<uint64_t>(subpacket_bytes));
+        const uint32_t slot_cnt = sub_pow2_v
+            ? static_cast<uint32_t>(ex.len >> sub_sh)
+            : static_cast<uint32_t>(ex.len / static_cast<uint64_t>(subpacket_bytes));
+        const uint8_t* base = static_cast<const uint8_t*>(exact_ro[s].data);
+        const uint8_t** dst_row = subpkts + static_cast<std::size_t>(ex.node) * g.alpha + first_slot;
+        for (uint32_t u = 0u; u < slot_cnt; ++u) {
+            dst_row[u] = base + static_cast<std::size_t>(u) * subpacket_bytes;
+        }
+    }
+    void*       sub_ws = nullptr;
+    std::size_t sub_ws_bytes = 0u;
+    arena_remaining(arena, &sub_ws, &sub_ws_bytes);
+    if (!sub_ws) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    *out_decode_dst0 = dst0;
+    return (workers > 1u)
+               ? repair_single_core_mt(
+                     plan, failed_node, subpkts, nullptr,
+                     dst0, subpacket_bytes, exec, sub_ws, sub_ws_bytes, true,
+                     have_prebuilt_maps ? &prebuilt_maps : nullptr)
+               : repair_single_core(
+                     plan, failed_node, subpkts, nullptr,
+                     dst0, subpacket_bytes, sub_ws, sub_ws_bytes, true,
+                     have_prebuilt_maps ? &prebuilt_maps : nullptr);
+}
 
-        if (map_sorted) {
-            first_idx = sorted_k;
-            while (sorted_k < map_count && io_plan->map[sorted_k].slot == s) {
-                const lynx_piece_t& mp = io_plan->map[sorted_k];
-                if (mp.slot_off != cursor || mp.len > ex.len - cursor) {
-                    return LYNX_BAD_SLICE;
-                }
-                cursor += mp.len;
-                ++slot_cnt;
-                ++sorted_k;
-            }
-            if (cursor != ex.len) {
+LYNX_NOINLINE LynxResult prepare_clay_coalesced_multi_inputs(
+    const ClayEnginePlan*                     plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    const uint8_t                             is_erased[kClayMaxMotherN],
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    std::size_t                               source_buffer_count,
+    uint8_t* const*                           out_recovered,
+    std::size_t                               subpacket_bytes,
+    std::size_t                               shard_bytes,
+    const lynx_integrity_t*                   helper_auth,
+    const lynx_integrity_t*                   target_auth,
+    WorkspaceArena&                           arena,
+    const uint8_t*                            out_in_shards[kClayMaxMotherN],
+    uint8_t*                                  out_decode_dst[kClayMaxR]) noexcept {
+    const ClayGeometry& g = plan->base.geom;
+    const std::size_t exact_count = io_plan->exact_count;
+    const bool        sub_pow2_v  = (subpacket_bytes != 0u) && ((subpacket_bytes & (subpacket_bytes - 1u)) == 0u);
+    const uint64_t    sub_mask_v  = static_cast<uint64_t>(subpacket_bytes - 1u);
+
+    for (std::size_t s = 0u; s < exact_count; ++s) {
+        const lynx_range_t& ex = io_plan->exact[s];
+        if (ex.node >= g.n_real || is_erased[ex.node] != 0u ||
+            ex.role != LYNX_STORED || ex.len == 0u) {
+            return LYNX_BAD_SLICE;
+        }
+        if (ex.off > static_cast<uint64_t>(shard_bytes) ||
+            ex.len > static_cast<uint64_t>(shard_bytes) - ex.off) {
+            return LYNX_BAD_SLICE;
+        }
+        if (sub_pow2_v) {
+            if (((ex.off | ex.len) & sub_mask_v) != 0u) {
                 return LYNX_BAD_SLICE;
             }
-            total_matched_pieces += slot_cnt;
-
-            if (slot_cnt == 1u && io_plan->map[first_idx].buffer != LYNX_ZERO) {
-                const lynx_piece_t& mp = io_plan->map[first_idx];
-                const uint8_t* base = static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
-                exact_ro[s].data  = base + static_cast<std::size_t>(mp.buffer_off);
-                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
-            } else {
-                uint8_t* stitch = arena_alloc_bytes(arena, static_cast<std::size_t>(ex.len));
-                if (!stitch) {
-                    return LYNX_WORKSPACE_TOO_SMALL;
-                }
-                for (std::size_t k = first_idx; k < first_idx + slot_cnt; ++k) {
-                    const lynx_piece_t& mp = io_plan->map[k];
-                    uint8_t* dst = stitch + static_cast<std::size_t>(mp.slot_off);
-                    const std::size_t plen = static_cast<std::size_t>(mp.len);
-                    if (mp.buffer == LYNX_ZERO) {
-                        std::memset(dst, 0, plen);
-                    } else {
-                        const uint8_t* src = static_cast<const uint8_t*>(source_buffers[mp.buffer].data) +
-                                             static_cast<std::size_t>(mp.buffer_off);
-                        std::memcpy(dst, src, plen);
-                    }
-                }
-                exact_ro[s].data  = stitch;
-                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
-            }
-        } else {
-            while (cursor < ex.len) {
-                std::size_t found = SIZE_MAX;
-                for (std::size_t k = 0u; k < map_count; ++k) {
-                    const lynx_piece_t& mp = io_plan->map[k];
-                    if (mp.slot == s && mp.slot_off == cursor) {
-                        if (found != SIZE_MAX) {
-                            return LYNX_BAD_SLICE; /* Duplicate / overlapping piece */
-                        }
-                        found = k;
-                    }
-                }
-                if (found == SIZE_MAX) {
-                    return LYNX_BAD_SLICE; /* Hole in exact[s] coverage */
-                }
-                const lynx_piece_t& mp = io_plan->map[found];
-                if (mp.len > ex.len - cursor) {
-                    return LYNX_BAD_SLICE;
-                }
-                if (slot_cnt == 0u) {
-                    first_idx = found;
-                }
-                cursor += mp.len;
-                ++slot_cnt;
-            }
-            total_matched_pieces += slot_cnt;
-
-            if (slot_cnt == 1u && io_plan->map[first_idx].buffer != LYNX_ZERO) {
-                const lynx_piece_t& mp = io_plan->map[first_idx];
-                const uint8_t* base = static_cast<const uint8_t*>(source_buffers[mp.buffer].data);
-                exact_ro[s].data  = base + static_cast<std::size_t>(mp.buffer_off);
-                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
-            } else {
-                uint8_t* stitch = arena_alloc_bytes(arena, static_cast<std::size_t>(ex.len));
-                if (!stitch) {
-                    return LYNX_WORKSPACE_TOO_SMALL;
-                }
-                for (std::size_t k = 0u; k < map_count; ++k) {
-                    const lynx_piece_t& mp = io_plan->map[k];
-                    if (mp.slot != s) {
-                        continue;
-                    }
-                    uint8_t* dst = stitch + static_cast<std::size_t>(mp.slot_off);
-                    const std::size_t plen = static_cast<std::size_t>(mp.len);
-                    if (mp.buffer == LYNX_ZERO) {
-                        std::memset(dst, 0, plen);
-                    } else {
-                        const uint8_t* src = static_cast<const uint8_t*>(source_buffers[mp.buffer].data) +
-                                             static_cast<std::size_t>(mp.buffer_off);
-                        std::memcpy(dst, src, plen);
-                    }
-                }
-                exact_ro[s].data  = stitch;
-                exact_ro[s].bytes = static_cast<std::size_t>(ex.len);
-            }
+        } else if ((ex.off % static_cast<uint64_t>(subpacket_bytes)) != 0u ||
+                   (ex.len % static_cast<uint64_t>(subpacket_bytes)) != 0u) {
+            return LYNX_BAD_SLICE;
         }
     }
-    if (total_matched_pieces != map_count) {
-        return LYNX_BAD_SLICE; /* Extra overlapping or out-of-range piece in map[] */
+    uint8_t seen_node[kClayMaxMotherN];
+    std::memset(seen_node, 0, sizeof(seen_node));
+    for (std::size_t s = 0u; s < exact_count; ++s) {
+        const lynx_range_t& ex = io_plan->exact[s];
+        if (ex.off != 0u || ex.len != static_cast<uint64_t>(shard_bytes)) {
+            return LYNX_BAD_SLICE;
+        }
+        if (seen_node[ex.node] != 0u) {
+            return LYNX_BAD_SLICE;
+        }
+        seen_node[ex.node] = 1u;
     }
-
-    /* Optional A3 "LYNX-LEAF-V1\0" helper leaf verification BEFORE decode (0 output mutations!). */
-    if (helper_auth != nullptr) {
-        const LynxResult hrc = lynx_internal::integrity::verify_leaf_digests(
-            plan->wire_hash, helper_auth, io_plan->exact, exact_ro, exact_count);
-        if (hrc != LYNX_SUCCESS) {
-            return hrc;
+    for (uint32_t h = 0u; h < g.n_real; ++h) {
+        if (is_erased[h] == 0u && seen_node[h] == 0u) {
+            return LYNX_NEED_MORE_DATA;
         }
     }
 
-    /* Optional staged buffers for A3 target Verify-Then-Commit. */
+    bool map_sorted = true;
+    const LynxResult mrc = validate_coalesced_map_regions(
+        g, num_erased, erased_nodes, io_plan, source_buffers, source_buffer_count,
+        shard_bytes, helper_auth, &map_sorted, nullptr, nullptr);
+    if (mrc != LYNX_SUCCESS) {
+        return mrc;
+    }
+
+    lynx_ro_t* exact_ro = nullptr;
+    const LynxResult st_rc = stitch_clay_coalesced_exact_ro(
+        plan, io_plan, source_buffers, map_sorted, helper_auth, arena, &exact_ro);
+    if (st_rc != LYNX_SUCCESS) {
+        return st_rc;
+    }
+
     for (uint32_t i = 0u; i < num_erased; ++i) {
         if (target_auth != nullptr) {
             uint8_t* stg = arena_alloc_bytes(arena, shard_bytes);
             if (!stg) {
                 return LYNX_WORKSPACE_TOO_SMALL;
             }
-            decode_dst[i] = stg;
+            out_decode_dst[i] = stg;
         } else {
-            decode_dst[i] = out_recovered[i];
+            out_decode_dst[i] = out_recovered[i];
         }
     }
 
-    /* Execute 7-ISA SIMD repair/decode using remaining workspace arena. */
+    for (uint32_t i = 0u; i < kClayMaxMotherN; ++i) {
+        out_in_shards[i] = nullptr;
+    }
+    for (std::size_t s = 0u; s < exact_count; ++s) {
+        const lynx_range_t& ex = io_plan->exact[s];
+        if (ex.off == 0u && ex.len == static_cast<uint64_t>(shard_bytes)) {
+            if (out_in_shards[ex.node] != nullptr) {
+                return LYNX_BAD_SLICE;
+            }
+            out_in_shards[ex.node] = static_cast<const uint8_t*>(exact_ro[s].data);
+        }
+    }
+    for (uint32_t h = 0u; h < g.n_real; ++h) {
+        if (is_erased[h] == 0u && out_in_shards[h] == nullptr) {
+            return LYNX_NEED_MORE_DATA;
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE LynxResult preflight_clay_decode_spans(
+    const ClayEnginePlan* plan,
+    const uint32_t*       erased_nodes,
+    uint32_t              num_erased,
+    const uint8_t* const* in_shards,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes,
+    uint8_t               is_erased_mother[kClayMaxMotherN],
+    uint8_t               erased_slot[kClayMaxMotherN]) noexcept {
+    const ClayGeometry& g = plan->base.geom;
+    AddrSpan er_span{};
+    if (!make_array_span(erased_nodes, static_cast<std::size_t>(num_erased), sizeof(uint32_t), &er_span)) {
+        return LYNX_OVERFLOW;
+    }
+
+    uint8_t is_erased_ext[kClayMaxMotherN];
+    std::memset(is_erased_ext, 0, sizeof(is_erased_ext));
+    std::memset(is_erased_mother, 0, kClayMaxMotherN);
+    std::memset(erased_slot, 0xFF, kClayMaxMotherN);
+
+    for (uint32_t i = 0u; i < num_erased; ++i) {
+        const uint32_t e = erased_nodes[i];
+        if (e >= g.n_real) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (is_erased_ext[e] != 0u) {
+            return LYNX_DUPLICATE;
+        }
+        is_erased_ext[e]     = 1u;
+        const uint32_t em    = clay_external_to_mother(g, e);
+        is_erased_mother[em] = 1u;
+        erased_slot[em]      = static_cast<uint8_t>(i);
+    }
+
+    AddrSpan ws_span{}, plan_span{}, exec_span{}, in_arr_span{}, out_arr_span{};
+    const bool has_exec = (exec != nullptr);
+    if (!make_span(workspace, workspace_bytes, &ws_span) ||
+        !make_span(plan, sizeof(ClayEnginePlan), &plan_span) ||
+        (has_exec && !make_span(exec, sizeof(lynx_exec_t), &exec_span)) ||
+        !make_array_span(in_shards, static_cast<std::size_t>(g.n_real), sizeof(const uint8_t*), &in_arr_span) ||
+        !make_array_span(out_recovered, static_cast<std::size_t>(num_erased), sizeof(uint8_t*), &out_arr_span)) {
+        return LYNX_OVERFLOW;
+    }
+    if (spans_overlap(ws_span, plan_span) ||
+        (has_exec && spans_overlap(ws_span, exec_span)) ||
+        spans_overlap(ws_span, er_span) ||
+        spans_overlap(ws_span, in_arr_span) ||
+        spans_overlap(ws_span, out_arr_span)) {
+        return LYNX_OVERLAP;
+    }
+
+    AddrSpan out_spans[kClayMaxR];
+    for (uint32_t i = 0u; i < num_erased; ++i) {
+        if (!out_recovered[i]) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (!make_span(out_recovered[i], shard_bytes, &out_spans[i])) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(out_spans[i], ws_span) ||
+            spans_overlap(out_spans[i], plan_span) ||
+            (has_exec && spans_overlap(out_spans[i], exec_span)) ||
+            spans_overlap(out_spans[i], er_span) ||
+            spans_overlap(out_spans[i], in_arr_span) ||
+            spans_overlap(out_spans[i], out_arr_span)) {
+            return LYNX_OVERLAP;
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (spans_overlap(out_spans[i], out_spans[j])) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+    for (uint32_t s = 0u; s < g.n_real; ++s) {
+        if (is_erased_ext[s] != 0u) {
+            continue;
+        }
+        if (!in_shards[s]) {
+            return LYNX_NEED_MORE_DATA;
+        }
+        AddrSpan in_sp{};
+        if (!make_span(in_shards[s], shard_bytes, &in_sp)) {
+            return LYNX_OVERFLOW;
+        }
+        if (spans_overlap(in_sp, ws_span)) {
+            return LYNX_OVERLAP;
+        }
+        for (uint32_t i = 0u; i < num_erased; ++i) {
+            if (spans_overlap(in_sp, out_spans[i])) {
+                return LYNX_OVERLAP;
+            }
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
+LynxResult clay_engine_repair_from_coalesced_mt(
+    const ClayEnginePlan*                     plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    std::size_t                               source_buffer_count,
+    uint8_t* const*                           out_recovered,
+    std::size_t                               subpacket_bytes,
+    const lynx_integrity_t*                   helper_auth,
+    const lynx_integrity_t*                   target_auth,
+    const lynx_exec_t*                        exec,
+    void*                                     workspace,
+    std::size_t                               workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult exec_rc = clay_mt_validate_exec(exec, &workers);
+    if (exec_rc != LYNX_SUCCESS) {
+        return exec_rc;
+    }
+    if (!engine_plan_is_valid(plan)) {
+        return LYNX_NOT_INITIALIZED;
+    }
+    if (!erased_nodes || !io_plan || !out_recovered || !workspace) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const ClayGeometry& g = plan->base.geom;
+    if (num_erased == 0u || num_erased > g.r) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    std::size_t shard_bytes = 0u;
+    const LynxResult sz_rc = validate_subpacket_bytes(g, subpacket_bytes, &shard_bytes);
+    if (sz_rc != LYNX_SUCCESS) {
+        return sz_rc;
+    }
+
+    uint8_t is_erased[kClayMaxMotherN];
+    const LynxResult pf_rc = preflight_clay_coalesced_spans(
+        plan, erased_nodes, num_erased, io_plan, source_buffers, source_buffer_count,
+        out_recovered, shard_bytes, helper_auth, target_auth, exec,
+        workspace, workspace_bytes, is_erased);
+    if (pf_rc != LYNX_SUCCESS) {
+        return pf_rc;
+    }
+
+    WorkspaceArena arena = make_arena(workspace, workspace_bytes);
+    uint8_t* decode_dst[kClayMaxR];
+    LynxResult dec_rc = LYNX_SUCCESS;
     if (num_erased == 1u) {
-        const std::size_t total_slots = static_cast<std::size_t>(g.n_real) * static_cast<std::size_t>(g.alpha);
-        const uint8_t** subpkts = arena_alloc_u8_ptrs_uninit(arena, total_slots);
-        if (!subpkts) {
-            return LYNX_WORKSPACE_TOO_SMALL;
-        }
-
-        uint32_t sub_sh = 0u;
-        if (sub_pow2_v) {
-            std::size_t tmp = subpacket_bytes;
-            while ((tmp >> 1u) != 0u) {
-                tmp >>= 1u;
-                ++sub_sh;
-            }
-        }
-        for (std::size_t s = 0u; s < exact_count; ++s) {
-            const lynx_range_t& ex = io_plan->exact[s];
-            const uint32_t first_slot = sub_pow2_v
-                ? static_cast<uint32_t>(ex.off >> sub_sh)
-                : static_cast<uint32_t>(ex.off / static_cast<uint64_t>(subpacket_bytes));
-            const uint32_t slot_cnt = sub_pow2_v
-                ? static_cast<uint32_t>(ex.len >> sub_sh)
-                : static_cast<uint32_t>(ex.len / static_cast<uint64_t>(subpacket_bytes));
-            const uint8_t* base = static_cast<const uint8_t*>(exact_ro[s].data);
-            const uint8_t** dst_row = subpkts + static_cast<std::size_t>(ex.node) * g.alpha + first_slot;
-            for (uint32_t u = 0u; u < slot_cnt; ++u) {
-                dst_row[u] = base + static_cast<std::size_t>(u) * subpacket_bytes;
-            }
-        }
-
-        void*       sub_ws = nullptr;
-        std::size_t sub_ws_bytes = 0u;
-        arena_remaining(arena, &sub_ws, &sub_ws_bytes);
-        if (!sub_ws) {
-            return LYNX_WORKSPACE_TOO_SMALL;
-        }
-        dec_rc = (workers > 1u)
-                     ? repair_single_core_mt(
-                           plan, erased_nodes[0], subpkts, nullptr,
-                           decode_dst[0], subpacket_bytes, exec, sub_ws, sub_ws_bytes, true,
-                           have_prebuilt_maps ? &prebuilt_maps : nullptr)
-                     : repair_single_core(
-                           plan, erased_nodes[0], subpkts, nullptr,
-                           decode_dst[0], subpacket_bytes, sub_ws, sub_ws_bytes, true,
-                           have_prebuilt_maps ? &prebuilt_maps : nullptr);
+        dec_rc = run_clay_coalesced_single_mt(
+            plan, erased_nodes[0], io_plan, source_buffers, source_buffer_count,
+            out_recovered, subpacket_bytes, shard_bytes, helper_auth, target_auth,
+            exec, workers, arena, &decode_dst[0]);
     } else {
         const uint8_t* in_shards[kClayMaxMotherN];
-        for (uint32_t i = 0u; i < kClayMaxMotherN; ++i) {
-            in_shards[i] = nullptr;
-        }
-        for (std::size_t s = 0u; s < exact_count; ++s) {
-            const lynx_range_t& ex = io_plan->exact[s];
-            if (ex.off == 0u && ex.len == static_cast<uint64_t>(shard_bytes)) {
-                if (in_shards[ex.node] != nullptr) {
-                    return LYNX_BAD_SLICE;
-                }
-                in_shards[ex.node] = static_cast<const uint8_t*>(exact_ro[s].data);
-            }
-        }
-        for (uint32_t h = 0u; h < g.n_real; ++h) {
-            if (is_erased[h] == 0u && in_shards[h] == nullptr) {
-                return LYNX_NEED_MORE_DATA;
-            }
+        const LynxResult pr_rc = prepare_clay_coalesced_multi_inputs(
+            plan, erased_nodes, num_erased, is_erased, io_plan, source_buffers,
+            source_buffer_count, out_recovered, subpacket_bytes, shard_bytes,
+            helper_auth, target_auth, arena, in_shards, decode_dst);
+        if (pr_rc != LYNX_SUCCESS) {
+            return pr_rc;
         }
         void*       sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
@@ -9483,47 +9761,34 @@ LynxResult clay_engine_repair_from_coalesced_mt(
                            plan, erased_nodes, num_erased, in_shards,
                            decode_dst, subpacket_bytes, sub_ws, sub_ws_bytes);
     }
-    }
 
     if (dec_rc != LYNX_SUCCESS) {
         return dec_rc;
     }
-
-    /* Optional A3 target Verify-Then-Commit in canonical ascending node order. */
     if (target_auth != nullptr) {
-        uint32_t order[kClayMaxR];
-        for (uint32_t i = 0u; i < num_erased; ++i) {
-            order[i] = i;
-        }
-        for (uint32_t i = 1u; i < num_erased; ++i) {
-            const uint32_t key = order[i];
-            uint32_t j = i;
-            while (j > 0u && erased_nodes[order[j - 1u]] > erased_nodes[key]) {
-                order[j] = order[j - 1u];
-                --j;
-            }
-            order[j] = key;
-        }
-
-        lynx_range_t target_ranges[kClayMaxR];
-        lynx_ro_t    staged_ro[kClayMaxR];
-        lynx_rw_t    caller_rw[kClayMaxR];
-        for (uint32_t i = 0u; i < num_erased; ++i) {
-            const uint32_t idx = order[i];
-            target_ranges[i].node = erased_nodes[idx];
-            target_ranges[i].role = LYNX_STORED;
-            target_ranges[i].off  = 0u;
-            target_ranges[i].len  = static_cast<uint64_t>(shard_bytes);
-            staged_ro[i].data     = decode_dst[idx];
-            staged_ro[i].bytes    = shard_bytes;
-            caller_rw[i].data     = out_recovered[idx];
-            caller_rw[i].bytes    = shard_bytes;
-        }
-        return lynx_internal::integrity::verify_and_commit_leaves(
-            plan->wire_hash, target_auth, target_ranges, staged_ro, caller_rw, num_erased);
+        return commit_clay_coalesced_targets(
+            plan, erased_nodes, num_erased, decode_dst, out_recovered, shard_bytes, target_auth);
     }
-
     return LYNX_SUCCESS;
+}
+
+LynxResult clay_engine_repair_from_coalesced(
+    const ClayEnginePlan*                     plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    std::size_t                               source_buffer_count,
+    uint8_t* const*                           out_recovered,
+    std::size_t                               subpacket_bytes,
+    const lynx_integrity_t*                   helper_auth,
+    const lynx_integrity_t*                   target_auth,
+    void*                                     workspace,
+    std::size_t                               workspace_bytes) noexcept {
+    return clay_engine_repair_from_coalesced_mt(
+        plan, erased_nodes, num_erased, io_plan, source_buffers, source_buffer_count,
+        out_recovered, subpacket_bytes, helper_auth, target_auth, nullptr,
+        workspace, workspace_bytes);
 }
 
 /* ========================================================================== */
@@ -9562,89 +9827,13 @@ LynxResult clay_engine_decode(
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    AddrSpan er_span{};
-    if (!make_array_span(erased_nodes, static_cast<std::size_t>(num_erased), sizeof(uint32_t), &er_span)) {
-        return LYNX_OVERFLOW;
-    }
-
-    uint8_t is_erased_ext[kClayMaxMotherN];
     uint8_t is_erased_mother[kClayMaxMotherN];
     uint8_t erased_slot[kClayMaxMotherN];
-    std::memset(is_erased_ext, 0, sizeof(is_erased_ext));
-    std::memset(is_erased_mother, 0, sizeof(is_erased_mother));
-    std::memset(erased_slot, 0xFF, sizeof(erased_slot));
-
-    for (uint32_t i = 0u; i < num_erased; ++i) {
-        const uint32_t e = erased_nodes[i];
-        if (e >= g.n_real) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (is_erased_ext[e] != 0u) {
-            return LYNX_DUPLICATE;
-        }
-        is_erased_ext[e] = 1u;
-        const uint32_t em = clay_external_to_mother(g, e);
-        is_erased_mother[em] = 1u;
-        erased_slot[em] = static_cast<uint8_t>(i);
-    }
-
-    AddrSpan ws_span{};
-    AddrSpan plan_span{};
-    AddrSpan in_arr_span{};
-    AddrSpan out_arr_span{};
-    if (!make_span(workspace, workspace_bytes, &ws_span) ||
-        !make_span(plan, sizeof(ClayEnginePlan), &plan_span) ||
-        !make_array_span(in_shards, static_cast<std::size_t>(g.n_real), sizeof(const uint8_t*), &in_arr_span) ||
-        !make_array_span(out_recovered, static_cast<std::size_t>(num_erased), sizeof(uint8_t*), &out_arr_span)) {
-        return LYNX_OVERFLOW;
-    }
-    if (spans_overlap(ws_span, plan_span) ||
-        spans_overlap(ws_span, er_span) ||
-        spans_overlap(ws_span, in_arr_span) ||
-        spans_overlap(ws_span, out_arr_span)) {
-        return LYNX_OVERLAP;
-    }
-
-    AddrSpan out_spans[kClayMaxR];
-    for (uint32_t i = 0u; i < num_erased; ++i) {
-        if (!out_recovered[i]) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (!make_span(out_recovered[i], shard_bytes, &out_spans[i])) {
-            return LYNX_OVERFLOW;
-        }
-        if (spans_overlap(out_spans[i], ws_span) ||
-            spans_overlap(out_spans[i], plan_span) ||
-            spans_overlap(out_spans[i], er_span) ||
-            spans_overlap(out_spans[i], in_arr_span) ||
-            spans_overlap(out_spans[i], out_arr_span)) {
-            return LYNX_OVERLAP;
-        }
-        for (uint32_t j = 0u; j < i; ++j) {
-            if (spans_overlap(out_spans[i], out_spans[j])) {
-                return LYNX_OVERLAP;
-            }
-        }
-    }
-    for (uint32_t s = 0u; s < g.n_real; ++s) {
-        if (is_erased_ext[s] != 0u) {
-            continue;
-        }
-        if (!in_shards[s]) {
-            return LYNX_NEED_MORE_DATA;
-        }
-        AddrSpan in_sp{};
-        if (!make_span(in_shards[s], shard_bytes, &in_sp)) {
-            return LYNX_OVERFLOW;
-        }
-        if (spans_overlap(in_sp, ws_span)) {
-            return LYNX_OVERLAP;
-        }
-        for (uint32_t i = 0u; i < num_erased; ++i) {
-            if (spans_overlap(in_sp, out_spans[i])) {
-                return LYNX_OVERLAP;
-            }
-        }
+    rc = preflight_clay_decode_spans(
+        plan, erased_nodes, num_erased, in_shards, out_recovered, shard_bytes,
+        nullptr, workspace, workspace_bytes, is_erased_mother, erased_slot);
+    if (rc != LYNX_SUCCESS) {
+        return rc;
     }
 
     WorkspaceArena arena = make_arena(workspace, workspace_bytes);
@@ -10446,86 +10635,13 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    AddrSpan er_span{};
-    if (!make_array_span(erased_nodes, static_cast<std::size_t>(num_erased), sizeof(uint32_t), &er_span)) {
-        return LYNX_OVERFLOW;
-    }
-    uint8_t is_erased_ext[kClayMaxMotherN];
     uint8_t is_erased_mother[kClayMaxMotherN];
     uint8_t erased_slot[kClayMaxMotherN];
-    std::memset(is_erased_ext, 0, sizeof(is_erased_ext));
-    std::memset(is_erased_mother, 0, sizeof(is_erased_mother));
-    std::memset(erased_slot, 0xFF, sizeof(erased_slot));
-    for (uint32_t i = 0u; i < num_erased; ++i) {
-        const uint32_t e = erased_nodes[i];
-        if (e >= g.n_real) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (is_erased_ext[e] != 0u) {
-            return LYNX_DUPLICATE;
-        }
-        is_erased_ext[e]     = 1u;
-        const uint32_t em    = clay_external_to_mother(g, e);
-        is_erased_mother[em] = 1u;
-        erased_slot[em]      = static_cast<uint8_t>(i);
-    }
-
-    AddrSpan ws_span{}, plan_span{}, exec_span{}, in_arr_span{}, out_arr_span{};
-    if (!make_span(workspace, workspace_bytes, &ws_span) ||
-        !make_span(plan, sizeof(ClayEnginePlan), &plan_span) ||
-        !make_span(exec, sizeof(lynx_exec_t), &exec_span) ||
-        !make_array_span(in_shards, static_cast<std::size_t>(g.n_real), sizeof(const uint8_t*), &in_arr_span) ||
-        !make_array_span(out_recovered, static_cast<std::size_t>(num_erased), sizeof(uint8_t*), &out_arr_span)) {
-        return LYNX_OVERFLOW;
-    }
-    if (spans_overlap(ws_span, plan_span) ||
-        spans_overlap(ws_span, exec_span) ||
-        spans_overlap(ws_span, er_span) ||
-        spans_overlap(ws_span, in_arr_span) ||
-        spans_overlap(ws_span, out_arr_span)) {
-        return LYNX_OVERLAP;
-    }
-    AddrSpan out_spans[kClayMaxR];
-    for (uint32_t i = 0u; i < num_erased; ++i) {
-        if (!out_recovered[i]) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (!make_span(out_recovered[i], shard_bytes, &out_spans[i])) {
-            return LYNX_OVERFLOW;
-        }
-        if (spans_overlap(out_spans[i], ws_span) ||
-            spans_overlap(out_spans[i], plan_span) ||
-            spans_overlap(out_spans[i], exec_span) ||
-            spans_overlap(out_spans[i], er_span) ||
-            spans_overlap(out_spans[i], in_arr_span) ||
-            spans_overlap(out_spans[i], out_arr_span)) {
-            return LYNX_OVERLAP;
-        }
-        for (uint32_t j = 0u; j < i; ++j) {
-            if (spans_overlap(out_spans[i], out_spans[j])) {
-                return LYNX_OVERLAP;
-            }
-        }
-    }
-    for (uint32_t s = 0u; s < g.n_real; ++s) {
-        if (is_erased_ext[s] != 0u) {
-            continue;
-        }
-        if (!in_shards[s]) {
-            return LYNX_NEED_MORE_DATA;
-        }
-        AddrSpan in_sp{};
-        if (!make_span(in_shards[s], shard_bytes, &in_sp)) {
-            return LYNX_OVERFLOW;
-        }
-        if (spans_overlap(in_sp, ws_span)) {
-            return LYNX_OVERLAP;
-        }
-        for (uint32_t i = 0u; i < num_erased; ++i) {
-            if (spans_overlap(in_sp, out_spans[i])) {
-                return LYNX_OVERLAP;
-            }
-        }
+    rc = preflight_clay_decode_spans(
+        plan, erased_nodes, num_erased, in_shards, out_recovered, shard_bytes,
+        exec, workspace, workspace_bytes, is_erased_mother, erased_slot);
+    if (rc != LYNX_SUCCESS) {
+        return rc;
     }
 
     WorkspaceArena arena = make_arena(workspace, workspace_bytes);
