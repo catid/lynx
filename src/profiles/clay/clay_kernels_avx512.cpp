@@ -1031,7 +1031,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
             const uint32_t nf    = fidx + 8u;
             const uint32_t nbase = s_pow2
                 ? (((nf >> s_sh) << (s_sh + 2u)) + (nf & s_mask))
-                : ((nf / s) * step + (nf % s));
+                : ((((s & (s - 1u)) == 0u) ? (((nf & ~(s - 1u)) << 2u) | (nf & (s - 1u))) : ((nf / s) * step + (nf % s))));
             const uint32_t nz[4] = { nbase + sp0, nbase + sp1, nbase + sp2, nbase + sp3 };
             for (uint32_t j = 0u; j < real_cnt; ++j) {
                 for (uint32_t u = 0u; u < 4u; ++u) {
@@ -1041,7 +1041,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
         }
         const uint32_t base = s_pow2
             ? (((fidx >> s_sh) << (s_sh + 2u)) + (fidx & s_mask))
-            : ((fidx / s) * step + (fidx % s));
+            : ((((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s))));
         const uint32_t z_f[4] = { base + sp0, base + sp1, base + sp2, base + sp3 };
         const uint8_t* in_p[4][4]{};
         for (uint32_t j = 0u; j < real_cnt; ++j) {
@@ -1106,7 +1106,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_avx512(
                                   args->row_scale[2] == 1u && args->row_scale[3] == 1u);
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
-        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
         const uint32_t z_f[4] = { base, base + s, base + 2u * s, base + 3u * s };
         const uint32_t bp_z[4] = {
             compact_bp ? ((fidx - fib_beg) * 4u + 0u) : z_f[0],
@@ -1234,7 +1234,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512(
         if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
             return;
         }
-        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
         for (std::size_t off = 0u; off < full_len; off += kSub) {
             const std::size_t slen = (full_len - off < kSub) ? (full_len - off) : kSub;
             if (g0->accumulate != 0u) {
@@ -1440,7 +1440,79 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512(
             continue;
         }
         const uint32_t n_rows = t.n_rows;
-        for (std::size_t i = 0u; i < len; i += 64u) {
+        std::size_t i = 0u;
+        if (n_rows == 4u && t.n_cols <= 64u) {
+            const uint8_t* m_ptrs[64];
+            uint8_t        m_w[64][4];
+            std::size_t    m_cnt = 0u;
+            const uint8_t* s_ptrs[4][64];
+            uint8_t        s_w[4][64];
+            std::size_t    s_cnt[4] = { 0u, 0u, 0u, 0u };
+            for (std::size_t c = 0u; c < t.n_cols; ++c) {
+                const uint8_t* w = t.col_w + c * 4u;
+                const uint32_t nz = static_cast<uint32_t>(w[0] != 0u) +
+                                    static_cast<uint32_t>(w[1] != 0u) +
+                                    static_cast<uint32_t>(w[2] != 0u) +
+                                    static_cast<uint32_t>(w[3] != 0u);
+                if (nz == 0u) continue;
+                if (nz == 1u) {
+                    const uint32_t d = (w[0] != 0u) ? 0u : ((w[1] != 0u) ? 1u : ((w[2] != 0u) ? 2u : 3u));
+                    const std::size_t sk = s_cnt[d]++;
+                    s_ptrs[d][sk] = t.col_ptrs[c];
+                    s_w[d][sk]    = w[d];
+                } else {
+                    m_ptrs[m_cnt] = t.col_ptrs[c];
+                    m_w[m_cnt][0] = w[0]; m_w[m_cnt][1] = w[1];
+                    m_w[m_cnt][2] = w[2]; m_w[m_cnt][3] = w[3];
+                    ++m_cnt;
+                }
+            }
+            for (; len - i >= 64u; i += 64u) {
+                __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+                for (std::size_t c = 0u; c < m_cnt; ++c) {
+                    const __m512i x = _mm512_loadu_si512(m_ptrs[c] + i);
+                    const uint8_t* w = m_w[c];
+                    if ((w[0] | w[1] | w[2] | w[3]) == 1u) {
+                        if (w[0] != 0u) a0 = _mm512_xor_si512(a0, x);
+                        if (w[1] != 0u) a1 = _mm512_xor_si512(a1, x);
+                        if (w[2] != 0u) a2 = _mm512_xor_si512(a2, x);
+                        if (w[3] != 0u) a3 = _mm512_xor_si512(a3, x);
+                        continue;
+                    }
+                    const __m512i xl = _mm512_and_si512(x, mask_0f);
+                    const __m512i xh = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f);
+                    a0 = avx512_muladd_nibs(a0, x, xl, xh, w[0]);
+                    a1 = avx512_muladd_nibs(a1, x, xl, xh, w[1]);
+                    a2 = avx512_muladd_nibs(a2, x, xl, xh, w[2]);
+                    a3 = avx512_muladd_nibs(a3, x, xl, xh, w[3]);
+                }
+                for (std::size_t k = 0u; k < s_cnt[0]; ++k) {
+                    const __m512i x = _mm512_loadu_si512(s_ptrs[0][k] + i);
+                    const uint8_t w = s_w[0][k];
+                    a0 = (w == 1u) ? _mm512_xor_si512(a0, x) : avx512_muladd_nibs(a0, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
+                }
+                for (std::size_t k = 0u; k < s_cnt[1]; ++k) {
+                    const __m512i x = _mm512_loadu_si512(s_ptrs[1][k] + i);
+                    const uint8_t w = s_w[1][k];
+                    a1 = (w == 1u) ? _mm512_xor_si512(a1, x) : avx512_muladd_nibs(a1, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
+                }
+                for (std::size_t k = 0u; k < s_cnt[2]; ++k) {
+                    const __m512i x = _mm512_loadu_si512(s_ptrs[2][k] + i);
+                    const uint8_t w = s_w[2][k];
+                    a2 = (w == 1u) ? _mm512_xor_si512(a2, x) : avx512_muladd_nibs(a2, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
+                }
+                for (std::size_t k = 0u; k < s_cnt[3]; ++k) {
+                    const __m512i x = _mm512_loadu_si512(s_ptrs[3][k] + i);
+                    const uint8_t w = s_w[3][k];
+                    a3 = (w == 1u) ? _mm512_xor_si512(a3, x) : avx512_muladd_nibs(a3, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
+                }
+                _mm512_storeu_si512(t.out_ptrs[0] + i, a0);
+                _mm512_storeu_si512(t.out_ptrs[1] + i, a1);
+                _mm512_storeu_si512(t.out_ptrs[2] + i, a2);
+                _mm512_storeu_si512(t.out_ptrs[3] + i, a3);
+            }
+        }
+        for (; i < len; i += 64u) {
             const std::size_t mb = (len - i >= 64u) ? 64u : (len - i);
             __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
             for (std::size_t c = 0u; c < t.n_cols; ++c) {
@@ -1468,6 +1540,155 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512(
             if (n_rows > 1u) avx512_store_chunk(t.out_ptrs[1], i, mb, a1);
             if (n_rows > 2u) avx512_store_chunk(t.out_ptrs[2], i, mb, a2);
             if (n_rows > 3u) avx512_store_chunk(t.out_ptrs[3], i, mb, a3);
+        }
+    }
+}
+
+
+LYNX_NOINLINE void clay_uncouple_pair_q4_avx512(
+    const ClayUncouplePairQ4Args* args) noexcept {
+    if (!args || args->len == 0u || args->alpha < 4u || args->dim_stride == 0u) return;
+    const std::size_t len   = args->len;
+    const std::size_t sub_b = args->subpacket_bytes;
+    const uint32_t    s     = args->dim_stride;
+    const uint32_t    step  = 4u * s;
+    const uint32_t    n_tot = args->alpha >> 2u;
+    const uint32_t    fb    = args->fiber_begin;
+    const uint32_t    fe    = (args->fiber_end == 0u || args->fiber_end > n_tot) ? n_tot : args->fiber_end;
+    if (fb >= fe) return;
+    const uint32_t e0 = args->e0, e1 = args->e1, s0 = args->s0, s1 = args->s1;
+    const uint8_t  c = args->coupling_c, ic1 = args->inv_c1;
+    const bool     kf = (args->has_kfold != 0u);
+    const bool     s_pow2 = ((s & (s - 1u)) == 0u);
+
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const __m512i lo_ic1  = avx512_load_lo512(ic1),       hi_ic1  = avx512_load_hi512(ic1);
+    const __m512i lo_c    = avx512_load_lo512(c),         hi_c    = avx512_load_hi512(c);
+    const __m512i lo_k00  = avx512_load_lo512(args->k00), hi_k00  = avx512_load_hi512(args->k00);
+    const __m512i lo_k01  = avx512_load_lo512(args->k01), hi_k01  = avx512_load_hi512(args->k01);
+    const __m512i lo_k10  = avx512_load_lo512(args->k10), hi_k10  = avx512_load_hi512(args->k10);
+    const __m512i lo_k11  = avx512_load_lo512(args->k11), hi_k11  = avx512_load_hi512(args->k11);
+
+    for (uint32_t fidx = fb; fidx < fe; ++fidx) {
+        const uint32_t base = s_pow2 ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u)))
+                                     : ((fidx / s) * step + (fidx % s));
+        const uint32_t zf[4] = { base, base + s, base + 2u * s, base + 3u * s };
+        const uint8_t* const x0 = args->b_par + (static_cast<std::size_t>(zf[s0]) * 4u + e0) * len;
+        const uint8_t* const x1 = args->b_par + (static_cast<std::size_t>(zf[s1]) * 4u + e0) * len;
+        const uint8_t* const u0 = args->b_par + (static_cast<std::size_t>(zf[e0]) * 4u + e0) * len;
+        const uint8_t* const v0 = args->b_par + (static_cast<std::size_t>(zf[e1]) * 4u + e0) * len;
+        const uint8_t* const y0 = args->b_par + (static_cast<std::size_t>(zf[s0]) * 4u + e1) * len;
+        const uint8_t* const y1 = args->b_par + (static_cast<std::size_t>(zf[s1]) * 4u + e1) * len;
+        const uint8_t* const v1 = args->b_par + (static_cast<std::size_t>(zf[e0]) * 4u + e1) * len;
+        const uint8_t* const u1 = args->b_par + (static_cast<std::size_t>(zf[e1]) * 4u + e1) * len;
+
+        uint8_t* const d0_s0 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[s0]]) * sub_b;
+        uint8_t* const d0_s1 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[s1]]) * sub_b;
+        uint8_t* const d0_e0 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[e0]]) * sub_b;
+        uint8_t* const d0_e1 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[e1]]) * sub_b;
+        uint8_t* const d1_s0 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[s0]]) * sub_b;
+        uint8_t* const d1_s1 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[s1]]) * sub_b;
+        uint8_t* const d1_e0 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[e0]]) * sub_b;
+        uint8_t* const d1_e1 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[e1]]) * sub_b;
+
+        std::size_t i = 0u;
+        const bool split_4k = (len >= 256u) && ((sub_b & 4095u) == 0u);
+        if (split_4k) {
+            for (std::size_t j = 0u; j + 64u <= len; j += 64u) {
+                _mm512_storeu_si512(d0_s0 + j, avx512_mul_vec512(_mm512_loadu_si512(x0 + j), lo_ic1, hi_ic1, mask_0f));
+                _mm512_storeu_si512(d0_s1 + j, avx512_mul_vec512(_mm512_loadu_si512(x1 + j), lo_ic1, hi_ic1, mask_0f));
+                _mm512_storeu_si512(d1_s0 + j, avx512_mul_vec512(_mm512_loadu_si512(y0 + j), lo_ic1, hi_ic1, mask_0f));
+                _mm512_storeu_si512(d1_s1 + j, avx512_mul_vec512(_mm512_loadu_si512(y1 + j), lo_ic1, hi_ic1, mask_0f));
+            }
+            if (!kf) {
+                for (; i + 64u <= len; i += 64u) {
+                    _mm512_storeu_si512(d0_e0 + i, _mm512_loadu_si512(u0 + i));
+                    _mm512_storeu_si512(d1_e1 + i, _mm512_loadu_si512(u1 + i));
+                    const __m512i b01 = _mm512_loadu_si512(v0 + i);
+                    const __m512i b10 = _mm512_loadu_si512(v1 + i);
+                    const __m512i t   = avx512_mul_vec512(_mm512_xor_si512(b01, b10), lo_c, hi_c, mask_0f);
+                    _mm512_storeu_si512(d0_e1 + i, _mm512_xor_si512(b01, t));
+                    _mm512_storeu_si512(d1_e0 + i, _mm512_xor_si512(b10, t));
+                }
+            } else {
+                for (; i + 64u <= len; i += 64u) {
+                    const __m512i vx0 = _mm512_loadu_si512(x0 + i), vx1 = _mm512_loadu_si512(x1 + i);
+                    const __m512i vy0 = _mm512_loadu_si512(y0 + i), vy1 = _mm512_loadu_si512(y1 + i);
+                    const __m512i x0l = _mm512_and_si512(vx0, mask_0f), x0h = _mm512_and_si512(_mm512_srli_epi16(vx0, 4), mask_0f);
+                    const __m512i x1l = _mm512_and_si512(vx1, mask_0f), x1h = _mm512_and_si512(_mm512_srli_epi16(vx1, 4), mask_0f);
+                    const __m512i y0l = _mm512_and_si512(vy0, mask_0f), y0h = _mm512_and_si512(_mm512_srli_epi16(vy0, 4), mask_0f);
+                    const __m512i y1l = _mm512_and_si512(vy1, mask_0f), y1h = _mm512_and_si512(_mm512_srli_epi16(vy1, 4), mask_0f);
+                    _mm512_storeu_si512(d0_e0 + i, _mm512_ternarylogic_epi32(
+                        _mm512_loadu_si512(u0 + i),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k00, x0l), _mm512_shuffle_epi8(hi_k00, x0h)),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k01, x1l), _mm512_shuffle_epi8(hi_k01, x1h)), 0x96));
+                    _mm512_storeu_si512(d1_e1 + i, _mm512_ternarylogic_epi32(
+                        _mm512_loadu_si512(u1 + i),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k10, y0l), _mm512_shuffle_epi8(hi_k10, y0h)),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k11, y1l), _mm512_shuffle_epi8(hi_k11, y1h)), 0x96));
+                    const __m512i b01 = _mm512_ternarylogic_epi32(
+                        _mm512_loadu_si512(v0 + i),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k00, y0l), _mm512_shuffle_epi8(hi_k00, y0h)),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k01, y1l), _mm512_shuffle_epi8(hi_k01, y1h)), 0x96);
+                    const __m512i b10 = _mm512_ternarylogic_epi32(
+                        _mm512_loadu_si512(v1 + i),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k10, x0l), _mm512_shuffle_epi8(hi_k10, x0h)),
+                        _mm512_xor_si512(_mm512_shuffle_epi8(lo_k11, x1l), _mm512_shuffle_epi8(hi_k11, x1h)), 0x96);
+                    const __m512i t = avx512_mul_vec512(_mm512_xor_si512(b01, b10), lo_c, hi_c, mask_0f);
+                    _mm512_storeu_si512(d0_e1 + i, _mm512_xor_si512(b01, t));
+                    _mm512_storeu_si512(d1_e0 + i, _mm512_xor_si512(b10, t));
+                }
+            }
+        }
+        for (; i < len; i += 64u) {
+            const std::size_t mb = (len - i >= 64u) ? 64u : (len - i);
+            const __m512i vx0 = avx512_load_chunk(x0, i, mb);
+            const __m512i vx1 = avx512_load_chunk(x1, i, mb);
+            const __m512i vy0 = avx512_load_chunk(y0, i, mb);
+            const __m512i vy1 = avx512_load_chunk(y1, i, mb);
+            if (!kf) {
+                avx512_store_chunk(d0_s0, i, mb, avx512_mul_vec512(vx0, lo_ic1, hi_ic1, mask_0f));
+                avx512_store_chunk(d0_s1, i, mb, avx512_mul_vec512(vx1, lo_ic1, hi_ic1, mask_0f));
+                avx512_store_chunk(d1_s0, i, mb, avx512_mul_vec512(vy0, lo_ic1, hi_ic1, mask_0f));
+                avx512_store_chunk(d1_s1, i, mb, avx512_mul_vec512(vy1, lo_ic1, hi_ic1, mask_0f));
+                avx512_store_chunk(d0_e0, i, mb, avx512_load_chunk(u0, i, mb));
+                avx512_store_chunk(d1_e1, i, mb, avx512_load_chunk(u1, i, mb));
+                const __m512i b01 = avx512_load_chunk(v0, i, mb);
+                const __m512i b10 = avx512_load_chunk(v1, i, mb);
+                const __m512i t   = avx512_mul_vec512(_mm512_xor_si512(b01, b10), lo_c, hi_c, mask_0f);
+                avx512_store_chunk(d0_e1, i, mb, _mm512_xor_si512(b01, t));
+                avx512_store_chunk(d1_e0, i, mb, _mm512_xor_si512(b10, t));
+            } else {
+                const __m512i x0l = _mm512_and_si512(vx0, mask_0f), x0h = _mm512_and_si512(_mm512_srli_epi16(vx0, 4), mask_0f);
+                const __m512i x1l = _mm512_and_si512(vx1, mask_0f), x1h = _mm512_and_si512(_mm512_srli_epi16(vx1, 4), mask_0f);
+                const __m512i y0l = _mm512_and_si512(vy0, mask_0f), y0h = _mm512_and_si512(_mm512_srli_epi16(vy0, 4), mask_0f);
+                const __m512i y1l = _mm512_and_si512(vy1, mask_0f), y1h = _mm512_and_si512(_mm512_srli_epi16(vy1, 4), mask_0f);
+                avx512_store_chunk(d0_s0, i, mb, _mm512_xor_si512(_mm512_shuffle_epi8(lo_ic1, x0l), _mm512_shuffle_epi8(hi_ic1, x0h)));
+                avx512_store_chunk(d0_s1, i, mb, _mm512_xor_si512(_mm512_shuffle_epi8(lo_ic1, x1l), _mm512_shuffle_epi8(hi_ic1, x1h)));
+                avx512_store_chunk(d1_s0, i, mb, _mm512_xor_si512(_mm512_shuffle_epi8(lo_ic1, y0l), _mm512_shuffle_epi8(hi_ic1, y0h)));
+                avx512_store_chunk(d1_s1, i, mb, _mm512_xor_si512(_mm512_shuffle_epi8(lo_ic1, y1l), _mm512_shuffle_epi8(hi_ic1, y1h)));
+                const __m512i b00 = _mm512_ternarylogic_epi32(
+                    avx512_load_chunk(u0, i, mb),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k00, x0l), _mm512_shuffle_epi8(hi_k00, x0h)),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k01, x1l), _mm512_shuffle_epi8(hi_k01, x1h)), 0x96);
+                const __m512i b11 = _mm512_ternarylogic_epi32(
+                    avx512_load_chunk(u1, i, mb),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k10, y0l), _mm512_shuffle_epi8(hi_k10, y0h)),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k11, y1l), _mm512_shuffle_epi8(hi_k11, y1h)), 0x96);
+                avx512_store_chunk(d0_e0, i, mb, b00);
+                avx512_store_chunk(d1_e1, i, mb, b11);
+                const __m512i b01 = _mm512_ternarylogic_epi32(
+                    avx512_load_chunk(v0, i, mb),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k00, y0l), _mm512_shuffle_epi8(hi_k00, y0h)),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k01, y1l), _mm512_shuffle_epi8(hi_k01, y1h)), 0x96);
+                const __m512i b10 = _mm512_ternarylogic_epi32(
+                    avx512_load_chunk(v1, i, mb),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k10, x0l), _mm512_shuffle_epi8(hi_k10, x0h)),
+                    _mm512_xor_si512(_mm512_shuffle_epi8(lo_k11, x1l), _mm512_shuffle_epi8(hi_k11, x1h)), 0x96);
+                const __m512i t = avx512_mul_vec512(_mm512_xor_si512(b01, b10), lo_c, hi_c, mask_0f);
+                avx512_store_chunk(d0_e1, i, mb, _mm512_xor_si512(b01, t));
+                avx512_store_chunk(d1_e0, i, mb, _mm512_xor_si512(b10, t));
+            }
         }
     }
 }

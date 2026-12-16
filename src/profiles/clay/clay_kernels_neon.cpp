@@ -481,7 +481,7 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
         {
-            const uint32_t base = (fidx / s) * step + (fidx % s);
+            const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
             const uint32_t z_f[4] = { base + sp[0], base + sp[1], base + sp[2], base + sp[3] };
             const uint8_t* in_p[4][4]{};
             for (uint32_t j = 0u; j < real_cnt; ++j) {
@@ -678,7 +678,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
         {
-            const uint32_t base = (fidx / s) * step + (fidx % s);
+            const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
             const uint32_t z_f[4] = { base, base + s, base + 2u * s, base + 3u * s };
             const uint32_t bp_z[4] = {
                 compact_bp ? ((fidx - fib_beg) * 4u + 0u) : z_f[0],
@@ -779,7 +779,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
         if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
             return;
         }
-        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
         for (std::size_t off = 0u; off < full_len; off += kSub) {
             const std::size_t slen = (full_len - off < kSub) ? (full_len - off) : kSub;
             if (g0->accumulate != 0u) {
@@ -1073,6 +1073,100 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_neon(
                     if (w[r] != 0u) acc[r] = static_cast<uint8_t>(acc[r] ^ neon_gf8_byte(w[r], x));
             }
             for (uint32_t r = 0u; r < n_rows; ++r) t.out_ptrs[r][i] = acc[r];
+        }
+    }
+}
+
+
+LYNX_NOINLINE void clay_uncouple_pair_q4_neon(
+    const ClayUncouplePairQ4Args* args) noexcept {
+    if (!args || args->len == 0u || args->alpha < 4u || args->dim_stride == 0u) return;
+    const std::size_t len   = args->len;
+    const std::size_t sub_b = args->subpacket_bytes;
+    const uint32_t    s     = args->dim_stride;
+    const uint32_t    step  = 4u * s;
+    const uint32_t    n_tot = args->alpha >> 2u;
+    const uint32_t    fb    = args->fiber_begin;
+    const uint32_t    fe    = (args->fiber_end == 0u || args->fiber_end > n_tot) ? n_tot : args->fiber_end;
+    if (fb >= fe) return;
+    const uint32_t e0 = args->e0, e1 = args->e1, s0 = args->s0, s1 = args->s1;
+    const uint8_t  c = args->coupling_c, ic1 = args->inv_c1;
+    const uint8_t  k00 = args->k00, k01 = args->k01, k10 = args->k10, k11 = args->k11;
+    const bool     kf = (args->has_kfold != 0u);
+    const bool     s_pow2 = ((s & (s - 1u)) == 0u);
+
+    const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t lo_ic1  = neon_load_lo(ic1), hi_ic1 = neon_load_hi(ic1);
+    const uint8x16_t lo_c    = neon_load_lo(c),   hi_c   = neon_load_hi(c);
+    const uint8x16_t lo_k00  = neon_load_lo(k00), hi_k00 = neon_load_hi(k00);
+    const uint8x16_t lo_k01  = neon_load_lo(k01), hi_k01 = neon_load_hi(k01);
+    const uint8x16_t lo_k10  = neon_load_lo(k10), hi_k10 = neon_load_hi(k10);
+    const uint8x16_t lo_k11  = neon_load_lo(k11), hi_k11 = neon_load_hi(k11);
+
+    for (uint32_t fidx = fb; fidx < fe; ++fidx) {
+        const uint32_t base = s_pow2 ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u)))
+                                     : ((fidx / s) * step + (fidx % s));
+        const uint32_t zf[4] = { base, base + s, base + 2u * s, base + 3u * s };
+        const uint8_t* const x0 = args->b_par + (static_cast<std::size_t>(zf[s0]) * 4u + e0) * len;
+        const uint8_t* const x1 = args->b_par + (static_cast<std::size_t>(zf[s1]) * 4u + e0) * len;
+        const uint8_t* const u0 = args->b_par + (static_cast<std::size_t>(zf[e0]) * 4u + e0) * len;
+        const uint8_t* const v0 = args->b_par + (static_cast<std::size_t>(zf[e1]) * 4u + e0) * len;
+        const uint8_t* const y0 = args->b_par + (static_cast<std::size_t>(zf[s0]) * 4u + e1) * len;
+        const uint8_t* const y1 = args->b_par + (static_cast<std::size_t>(zf[s1]) * 4u + e1) * len;
+        const uint8_t* const v1 = args->b_par + (static_cast<std::size_t>(zf[e0]) * 4u + e1) * len;
+        const uint8_t* const u1 = args->b_par + (static_cast<std::size_t>(zf[e1]) * 4u + e1) * len;
+
+        uint8_t* const d0_s0 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[s0]]) * sub_b;
+        uint8_t* const d0_s1 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[s1]]) * sub_b;
+        uint8_t* const d0_e0 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[e0]]) * sub_b;
+        uint8_t* const d0_e1 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[e1]]) * sub_b;
+        uint8_t* const d1_s0 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[s0]]) * sub_b;
+        uint8_t* const d1_s1 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[s1]]) * sub_b;
+        uint8_t* const d1_e0 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[e0]]) * sub_b;
+        uint8_t* const d1_e1 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[e1]]) * sub_b;
+
+        std::size_t i = 0u;
+        for (; i + 16u <= len; i += 16u) {
+            const uint8x16_t vx0 = vld1q_u8(x0 + i), vx1 = vld1q_u8(x1 + i);
+            const uint8x16_t vy0 = vld1q_u8(y0 + i), vy1 = vld1q_u8(y1 + i);
+            vst1q_u8(d0_s0 + i, neon_mul_vec(vx0, lo_ic1, hi_ic1, mask_0f));
+            vst1q_u8(d0_s1 + i, neon_mul_vec(vx1, lo_ic1, hi_ic1, mask_0f));
+            vst1q_u8(d1_s0 + i, neon_mul_vec(vy0, lo_ic1, hi_ic1, mask_0f));
+            vst1q_u8(d1_s1 + i, neon_mul_vec(vy1, lo_ic1, hi_ic1, mask_0f));
+            if (!kf) {
+                vst1q_u8(d0_e0 + i, vld1q_u8(u0 + i));
+                vst1q_u8(d1_e1 + i, vld1q_u8(u1 + i));
+                const uint8x16_t b01 = vld1q_u8(v0 + i), b10 = vld1q_u8(v1 + i);
+                const uint8x16_t t   = neon_mul_vec(veorq_u8(b01, b10), lo_c, hi_c, mask_0f);
+                vst1q_u8(d0_e1 + i, veorq_u8(b01, t));
+                vst1q_u8(d1_e0 + i, veorq_u8(b10, t));
+            } else {
+                const uint8x16_t b00 = veorq_u8(vld1q_u8(u0 + i), veorq_u8(neon_mul_vec(vx0, lo_k00, hi_k00, mask_0f), neon_mul_vec(vx1, lo_k01, hi_k01, mask_0f)));
+                const uint8x16_t b11 = veorq_u8(vld1q_u8(u1 + i), veorq_u8(neon_mul_vec(vy0, lo_k10, hi_k10, mask_0f), neon_mul_vec(vy1, lo_k11, hi_k11, mask_0f)));
+                vst1q_u8(d0_e0 + i, b00);
+                vst1q_u8(d1_e1 + i, b11);
+                const uint8x16_t b01 = veorq_u8(vld1q_u8(v0 + i), veorq_u8(neon_mul_vec(vy0, lo_k00, hi_k00, mask_0f), neon_mul_vec(vy1, lo_k01, hi_k01, mask_0f)));
+                const uint8x16_t b10 = veorq_u8(vld1q_u8(v1 + i), veorq_u8(neon_mul_vec(vx0, lo_k10, hi_k10, mask_0f), neon_mul_vec(vx1, lo_k11, hi_k11, mask_0f)));
+                const uint8x16_t t   = neon_mul_vec(veorq_u8(b01, b10), lo_c, hi_c, mask_0f);
+                vst1q_u8(d0_e1 + i, veorq_u8(b01, t));
+                vst1q_u8(d1_e0 + i, veorq_u8(b10, t));
+            }
+        }
+        for (; i < len; ++i) {
+            const uint8_t bx0 = x0[i], bx1 = x1[i], by0 = y0[i], by1 = y1[i];
+            d0_s0[i] = neon_gf8_byte(ic1, bx0);
+            d0_s1[i] = neon_gf8_byte(ic1, bx1);
+            d1_s0[i] = neon_gf8_byte(ic1, by0);
+            d1_s1[i] = neon_gf8_byte(ic1, by1);
+            const uint8_t b00 = kf ? static_cast<uint8_t>(u0[i] ^ neon_gf8_byte(k00, bx0) ^ neon_gf8_byte(k01, bx1)) : u0[i];
+            const uint8_t b11 = kf ? static_cast<uint8_t>(u1[i] ^ neon_gf8_byte(k10, by0) ^ neon_gf8_byte(k11, by1)) : u1[i];
+            const uint8_t b01 = kf ? static_cast<uint8_t>(v0[i] ^ neon_gf8_byte(k00, by0) ^ neon_gf8_byte(k01, by1)) : v0[i];
+            const uint8_t b10 = kf ? static_cast<uint8_t>(v1[i] ^ neon_gf8_byte(k10, bx0) ^ neon_gf8_byte(k11, bx1)) : v1[i];
+            d0_e0[i] = b00;
+            d1_e1[i] = b11;
+            const uint8_t t = neon_gf8_byte(c, static_cast<uint8_t>(b01 ^ b10));
+            d0_e1[i] = static_cast<uint8_t>(b01 ^ t);
+            d1_e0[i] = static_cast<uint8_t>(b10 ^ t);
         }
     }
 }

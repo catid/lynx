@@ -1406,6 +1406,13 @@ LYNX_NOINLINE void neon_dft15_pfa_loop(
 
 } // namespace
 
+LYNX_NOINLINE void t16_cauchy145_neon(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+
 namespace {
 LYNX_NOINLINE void neon_t16_cauchy145_diag_nodx(
     const uint8_t* const data_in[64],

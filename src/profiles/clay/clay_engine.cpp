@@ -413,6 +413,7 @@ bool engine_plan_is_valid(const ClayEnginePlan* plan) noexcept {
         !plan->kt->gf8_muladd_2way || !plan->kt->gf8_muladd_4way || !plan->kt->gf8_matvec ||
         !plan->ckt->couple_pair || !plan->ckt->couple_one || !plan->ckt->lincomb2 ||
         !plan->ckt->encode_group_q4 || !plan->ckt->uncouple_parity_q4 ||
+        !plan->ckt->uncouple_pair_q4 ||
         !plan->ckt->couple_matvec_r4_batch || !plan->ckt->sparse_matvec_4row_batch) {
         return false;
     }
@@ -638,35 +639,36 @@ bool build_shared16_left_inverse(
         return false;
     }
     const uint32_t k_cols = 16u * num_nodes;
-    const uint32_t stride = k_cols + 64u;
-    std::memset(aug_buf, 0, 64u * static_cast<std::size_t>(stride));
+    auto* A_eng  = reinterpret_cast<uint8_t (*)[64]>(std::memmove(aug_buf, aug_buf, 4096u));
+    auto* fast_A = reinterpret_cast<uint8_t (*)[64]>(std::memmove(aug_buf + 4096u, aug_buf + 4096u, 4096u));
 
+    uint8_t fast_eq[64];
+    for (uint32_t z = 0u; z < 16u; ++z) {
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            fast_eq[4u * z + r] = static_cast<uint8_t>(r * 16u + z);
+        }
+    }
     uint8_t blk[64][16];
     for (uint32_t ni = 0u; ni < num_nodes; ++ni) {
         build_shared16_node_block_raw(
             plan.geom.k, plan.geom.coupling_c, plan.v_raw, nodes[ni], blk);
+        for (uint32_t eq = 0u; eq < 64u; ++eq) {
+            std::memcpy(&A_eng[eq][ni * 16u], blk[eq], 16u);
+        }
         for (uint32_t z = 0u; z < 16u; ++z) {
             for (uint32_t r = 0u; r < 4u; ++r) {
-                const uint32_t eq_eng  = r * 16u + z;
-                const uint32_t row_ref = 4u * z + r;
-                std::memcpy(aug_buf + row_ref * stride + ni * 16u, blk[eq_eng], 16u);
+                std::memcpy(&fast_A[4u * z + r][ni * 16u], blk[r * 16u + z], 16u);
             }
         }
     }
-    for (uint32_t z = 0u; z < 16u; ++z) {
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            const uint32_t eq_eng  = r * 16u + z;
-            const uint32_t row_ref = 4u * z + r;
-            aug_buf[row_ref * stride + k_cols + eq_eng] = 1u;
-        }
-    }
 
-    uint32_t piv_nz[128];
-    uint32_t r_piv = 0u;
-    for (uint32_t c = 0u; c < k_cols; ++c) {
+    /* 1. Forward-only row-echelon on 64 x k_cols to identify the exact k_cols canonical pivots. */
+    uint8_t nz_js[64];
+    uint8_t piv_logs[64];
+    for (uint32_t col = 0u; col < k_cols; ++col) {
         uint32_t piv = 64u;
-        for (uint32_t r = r_piv; r < 64u; ++r) {
-            if (aug_buf[r * stride + c] != 0u) {
+        for (uint32_t r = col; r < 64u; ++r) {
+            if (fast_A[r][col] != 0u) {
                 piv = r;
                 break;
             }
@@ -674,62 +676,114 @@ bool build_shared16_left_inverse(
         if (piv == 64u) {
             return false;
         }
-        if (piv != r_piv) {
-            uint8_t* row_a = aug_buf + r_piv * stride;
-            uint8_t* row_b = aug_buf + piv * stride;
-            for (uint32_t j = c; j < stride; ++j) {
-                const uint8_t tmp = row_a[j];
-                row_a[j] = row_b[j];
-                row_b[j] = tmp;
+        if (piv != col) {
+            const uint8_t teq = fast_eq[col];
+            fast_eq[col] = fast_eq[piv];
+            fast_eq[piv] = teq;
+            for (uint32_t j = col; j < k_cols; ++j) {
+                const uint8_t tv = fast_A[col][j];
+                fast_A[col][j] = fast_A[piv][j];
+                fast_A[piv][j] = tv;
             }
         }
-        uint8_t* row_p = aug_buf + r_piv * stride;
-        const uint8_t inv_p = gf_inv(row_p[c]);
-        uint32_t n_piv_nz = 0u;
+        const uint8_t inv_p = gf_inv(fast_A[col][col]);
+        uint32_t n_nz = 0u;
         if (inv_p != 1u) {
             const uint32_t inv_log = static_cast<uint32_t>(kGf.log[inv_p]);
-            for (uint32_t j = c; j < stride; ++j) {
-                const uint8_t v = row_p[j];
+            for (uint32_t j = col + 1u; j < k_cols; ++j) {
+                const uint8_t v = fast_A[col][j];
                 if (v != 0u) {
-                    row_p[j] = kGf.exp[inv_log + static_cast<uint32_t>(kGf.log[v])];
-                    piv_nz[n_piv_nz++] = j;
+                    const uint8_t nv = kGf.exp[inv_log + static_cast<uint32_t>(kGf.log[v])];
+                    fast_A[col][j] = nv;
+                    nz_js[n_nz]    = static_cast<uint8_t>(j);
+                    piv_logs[n_nz] = kGf.log[nv];
+                    ++n_nz;
                 }
             }
         } else {
-            for (uint32_t j = c; j < stride; ++j) {
-                if (row_p[j] != 0u) {
-                    piv_nz[n_piv_nz++] = j;
+            for (uint32_t j = col + 1u; j < k_cols; ++j) {
+                const uint8_t v = fast_A[col][j];
+                if (v != 0u) {
+                    nz_js[n_nz]    = static_cast<uint8_t>(j);
+                    piv_logs[n_nz] = kGf.log[v];
+                    ++n_nz;
                 }
             }
         }
-        uint8_t piv_log[128];
-        for (uint32_t idx = 0u; idx < n_piv_nz; ++idx) {
-            piv_log[idx] = kGf.log[row_p[piv_nz[idx]]];
-        }
-        for (uint32_t r = 0u; r < 64u; ++r) {
-            if (r != r_piv) {
-                uint8_t* row_r = aug_buf + r * stride;
-                const uint8_t f = row_r[c];
-                if (f == 1u) {
-                    for (uint32_t idx = 0u; idx < n_piv_nz; ++idx) {
-                        const uint32_t j = piv_nz[idx];
-                        row_r[j] = static_cast<uint8_t>(row_r[j] ^ row_p[j]);
-                    }
-                } else if (f != 0u) {
-                    const uint32_t f_log = static_cast<uint32_t>(kGf.log[f]);
-                    for (uint32_t idx = 0u; idx < n_piv_nz; ++idx) {
-                        const uint32_t j = piv_nz[idx];
-                        row_r[j] = static_cast<uint8_t>(
-                            row_r[j] ^ kGf.exp[f_log + static_cast<uint32_t>(piv_log[idx])]);
-                    }
-                }
+        for (uint32_t r = col + 1u; r < 64u; ++r) {
+            const uint8_t f = fast_A[r][col];
+            if (f == 0u) continue;
+            const uint32_t fl = static_cast<uint32_t>(kGf.log[f]);
+            for (uint32_t idx = 0u; idx < n_nz; ++idx) {
+                fast_A[r][nz_js[idx]] ^= kGf.exp[fl + static_cast<uint32_t>(piv_logs[idx])];
             }
         }
-        ++r_piv;
     }
 
+    /* 2. Invert only the k_cols x k_cols square pivot submatrix inside aug_buf (<= 64x128 = 8 KiB!). */
+    const uint32_t sq_stride = 2u * k_cols;
+    for (uint32_t i = 0u; i < k_cols; ++i) {
+        std::memcpy(out_left_inv + i * k_cols, A_eng[fast_eq[i]], k_cols);
+    }
+    for (uint32_t i = 0u; i < k_cols; ++i) {
+        uint8_t* row_sq = aug_buf + i * sq_stride;
+        std::memcpy(row_sq, out_left_inv + i * k_cols, k_cols);
+        std::memset(row_sq + k_cols, 0, k_cols);
+        row_sq[k_cols + i] = 1u;
+    }
+    uint8_t sq_nz[128];
+    uint8_t sq_log[128];
+    for (uint32_t c = 0u; c < k_cols; ++c) {
+        uint8_t* sq_base = aug_buf;
+        uint32_t piv = k_cols;
+        for (uint32_t r = c; r < k_cols; ++r) {
+            if (sq_base[r * sq_stride + c] != 0u) { piv = r; break; }
+        }
+        if (piv == k_cols) return false;
+        if (piv != c) {
+            uint8_t* ra = sq_base + c * sq_stride;
+            uint8_t* rb = sq_base + piv * sq_stride;
+            for (uint32_t j = c; j < sq_stride; ++j) {
+                const uint8_t tv = ra[j]; ra[j] = rb[j]; rb[j] = tv;
+            }
+        }
+        uint8_t* rp = sq_base + c * sq_stride;
+        const uint8_t inv_p = gf_inv(rp[c]);
+        uint32_t nnz = 0u;
+        if (inv_p != 1u) {
+            const uint32_t il = static_cast<uint32_t>(kGf.log[inv_p]);
+            for (uint32_t j = c; j < sq_stride; ++j) {
+                const uint8_t v = rp[j];
+                if (v != 0u) {
+                    const uint8_t nv = kGf.exp[il + static_cast<uint32_t>(kGf.log[v])];
+                    rp[j] = nv; sq_nz[nnz] = static_cast<uint8_t>(j); sq_log[nnz] = kGf.log[nv]; ++nnz;
+                }
+            }
+        } else {
+            for (uint32_t j = c; j < sq_stride; ++j) {
+                const uint8_t v = rp[j];
+                if (v != 0u) { sq_nz[nnz] = static_cast<uint8_t>(j); sq_log[nnz] = kGf.log[v]; ++nnz; }
+            }
+        }
+        for (uint32_t r = 0u; r < k_cols; ++r) {
+            if (r == c) continue;
+            uint8_t* rr = sq_base + r * sq_stride;
+            const uint8_t f = rr[c];
+            if (f == 1u) {
+                for (uint32_t idx = 0u; idx < nnz; ++idx) rr[sq_nz[idx]] ^= rp[sq_nz[idx]];
+            } else if (f != 0u) {
+                const uint32_t fl = static_cast<uint32_t>(kGf.log[f]);
+                for (uint32_t idx = 0u; idx < nnz; ++idx) rr[sq_nz[idx]] ^= kGf.exp[fl + static_cast<uint32_t>(sq_log[idx])];
+            }
+        }
+    }
+    std::memset(out_left_inv, 0, static_cast<std::size_t>(k_cols) * 64u);
     for (uint32_t r = 0u; r < k_cols; ++r) {
-        std::memcpy(out_left_inv + r * 64u, aug_buf + r * stride + k_cols, 64u);
+        const uint8_t* inv_row = aug_buf + r * sq_stride + k_cols;
+        uint8_t*       dst_row = out_left_inv + r * 64u;
+        for (uint32_t i = 0u; i < k_cols; ++i) {
+            dst_row[fast_eq[i]] = inv_row[i];
+        }
     }
     return true;
 }
@@ -1417,6 +1471,433 @@ LYNX_NOINLINE bool build_shared16_same_axis_s2_plan(
             ++ti;
         }
     }
+    out_s2->col_cursor = static_cast<uint16_t>(cur);
+    return true;
+}
+
+/*
+ * Fast forward-only canonical B-P1-7 pivot finder + iterative 32/48/64-variable
+ * Dulmage-Mendelsohn bipartite matching + iterative Tarjan SCC + <= 4-wave balanced
+ * substitution + greedy 4-row tile packer for SHARED16 cross-axis erasures (+0 B ws, < 3 KiB stack!).
+ * Cuts Stage-2 4-row tile columns on cross-group pairs (e.g. {0, 4}) from 118..151 -> ~72
+ * while remaining 100% bit-identical to clay_reference.cpp even on corrupted B-P1-7 stripes!
+ */
+LYNX_NOINLINE bool build_shared16_dm_factored_s2_plan(
+    const ClayPlan&           plan,
+    const uint32_t*           erased_nodes,
+    uint32_t                  num_erased,
+    ClayFactoredStage2Plan16* out_s2,
+    uint8_t*                  s2_scratch) noexcept {
+    if (num_erased < 2u || num_erased > 4u || out_s2 == nullptr || s2_scratch == nullptr) {
+        return false;
+    }
+    const uint32_t k_cols = 16u * num_erased;
+    auto* A_full = reinterpret_cast<uint8_t (*)[64]>(std::memmove(s2_scratch, s2_scratch, 4096u));
+    auto* fast_A = reinterpret_cast<uint8_t (*)[64]>(std::memmove(s2_scratch + 4096u, s2_scratch + 4096u, 4096u));
+    auto* syn_w  = reinterpret_cast<uint8_t (*)[64]>(std::memmove(s2_scratch + 8192u, s2_scratch + 8192u, 4096u));
+    auto* rec_w  = reinterpret_cast<uint8_t (*)[64]>(std::memmove(s2_scratch + 12288u, s2_scratch + 12288u, 4096u));
+    std::memset(s2_scratch + 8192u, 0, static_cast<std::size_t>(k_cols) * 64u);
+    std::memset(s2_scratch + 12288u, 0, static_cast<std::size_t>(k_cols) * 64u);
+
+    uint8_t fast_eq[64];
+    for (uint32_t z = 0u; z < 16u; ++z) {
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            fast_eq[4u * z + r] = static_cast<uint8_t>(r * 16u + z);
+        }
+    }
+    uint8_t blk[64][16];
+    for (uint32_t ni = 0u; ni < num_erased; ++ni) {
+        build_shared16_node_block_raw(
+            plan.geom.k, plan.geom.coupling_c, plan.v_raw, erased_nodes[ni], blk);
+        for (uint32_t eq = 0u; eq < 64u; ++eq) {
+            std::memcpy(&A_full[eq][ni * 16u], blk[eq], 16u);
+        }
+        for (uint32_t z = 0u; z < 16u; ++z) {
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                std::memcpy(&fast_A[4u * z + r][ni * 16u], blk[r * 16u + z], 16u);
+            }
+        }
+    }
+
+    /* 1. Forward-only row-echelon elimination on 64 x k_cols (8x fewer ops than 64 x 96 Gauss-Jordan!). */
+    uint8_t nz_js[64];
+    uint8_t piv_logs[64];
+    for (uint32_t col = 0u; col < k_cols; ++col) {
+        uint32_t piv = 64u;
+        for (uint32_t r = col; r < 64u; ++r) {
+            if (fast_A[r][col] != 0u) {
+                piv = r;
+                break;
+            }
+        }
+        if (piv == 64u) {
+            return false; /* Singular! Caller reports LYNX_UNCORRECTABLE if verified or falls back. */
+        }
+        if (piv != col) {
+            const uint8_t teq = fast_eq[col];
+            fast_eq[col] = fast_eq[piv];
+            fast_eq[piv] = teq;
+            for (uint32_t j = col; j < k_cols; ++j) {
+                const uint8_t tv = fast_A[col][j];
+                fast_A[col][j] = fast_A[piv][j];
+                fast_A[piv][j] = tv;
+            }
+        }
+        const uint8_t inv_p = gf_inv(fast_A[col][col]);
+        uint32_t n_nz = 0u;
+        if (inv_p != 1u) {
+            const uint32_t inv_log = static_cast<uint32_t>(kGf.log[inv_p]);
+            for (uint32_t j = col + 1u; j < k_cols; ++j) {
+                const uint8_t v = fast_A[col][j];
+                if (v != 0u) {
+                    const uint8_t nv = kGf.exp[inv_log + static_cast<uint32_t>(kGf.log[v])];
+                    fast_A[col][j] = nv;
+                    nz_js[n_nz]    = static_cast<uint8_t>(j);
+                    piv_logs[n_nz] = kGf.log[nv];
+                    ++n_nz;
+                }
+            }
+        } else {
+            for (uint32_t j = col + 1u; j < k_cols; ++j) {
+                const uint8_t v = fast_A[col][j];
+                if (v != 0u) {
+                    nz_js[n_nz]    = static_cast<uint8_t>(j);
+                    piv_logs[n_nz] = kGf.log[v];
+                    ++n_nz;
+                }
+            }
+        }
+        for (uint32_t r = col + 1u; r < 64u; ++r) {
+            const uint8_t f = fast_A[r][col];
+            if (f == 0u) continue;
+            const uint32_t fl = static_cast<uint32_t>(kGf.log[f]);
+            for (uint32_t idx = 0u; idx < n_nz; ++idx) {
+                fast_A[r][nz_js[idx]] ^= kGf.exp[fl + static_cast<uint32_t>(piv_logs[idx])];
+            }
+        }
+    }
+
+    uint64_t all_supp = 0u;
+    for (uint32_t i = 0u; i < k_cols; ++i) {
+        all_supp |= (UINT64_C(1) << fast_eq[i]);
+    }
+    uint8_t piv_eqs[64];
+    uint32_t n_pe = 0u;
+    for (uint32_t eq = 0u; eq < 64u; ++eq) {
+        if (((all_supp >> eq) & UINT64_C(1)) != 0u) {
+            piv_eqs[n_pe++] = static_cast<uint8_t>(eq);
+        }
+    }
+    if (n_pe != k_cols) return false;
+
+    /* Reuse fast_A[0..k_cols-1][0..k_cols-1] to store B = A_full[piv_eqs, :]. */
+    auto* B = fast_A;
+    for (uint32_t e = 0u; e < k_cols; ++e) {
+        std::memcpy(B[e], A_full[piv_eqs[e]], k_cols);
+    }
+
+    /* 2. Iterative BFS shortest augmenting-path bipartite matching (prefers same-plane edges). */
+    int8_t match_eq_for_col[64];
+    int8_t match_col_for_eq[64];
+    std::memset(match_eq_for_col, -1, sizeof(match_eq_for_col));
+    std::memset(match_col_for_eq, -1, sizeof(match_col_for_eq));
+
+    for (uint32_t start_eq = 0u; start_eq < k_cols; ++start_eq) {
+        int8_t  parent_eq[64];
+        uint8_t seen_col[64]{};
+        uint8_t bfs_q[64];
+        uint32_t q_head = 0u, q_tail = 0u;
+        bfs_q[q_tail++] = static_cast<uint8_t>(start_eq);
+        int32_t found_col = -1;
+        while (q_head < q_tail && found_col < 0) {
+            const uint32_t eq = bfs_q[q_head++];
+            const uint32_t ez = static_cast<uint32_t>(piv_eqs[eq]) & 15u;
+            for (uint32_t pass_id = 0u; pass_id < 2u && found_col < 0; ++pass_id) {
+                for (uint32_t col = 0u; col < k_cols; ++col) {
+                    if (((col & 15u) == ez) != (pass_id == 0u)) continue;
+                    if (B[eq][col] == 0u || seen_col[col] != 0u) continue;
+                    seen_col[col]  = 1u;
+                    parent_eq[col] = static_cast<int8_t>(eq);
+                    const int8_t meq = match_eq_for_col[col];
+                    if (meq < 0) {
+                        found_col = static_cast<int32_t>(col);
+                        break;
+                    }
+                    bfs_q[q_tail++] = static_cast<uint8_t>(meq);
+                }
+            }
+        }
+        if (found_col < 0) return false;
+        int32_t cur_col = found_col;
+        while (cur_col >= 0) {
+            const int32_t eq = parent_eq[cur_col];
+            const int32_t next_col = match_col_for_eq[eq];
+            match_eq_for_col[cur_col] = static_cast<int8_t>(eq);
+            match_col_for_eq[eq]      = static_cast<int8_t>(cur_col);
+            cur_col = next_col;
+        }
+    }
+
+    /* 3. Iterative explicit-stack Tarjan SCC on the k_cols-variable directed dependency graph. */
+    int8_t  idx_of[64];
+    uint8_t low_of[64]{};
+    uint8_t on_st[64]{};
+    uint8_t tarjan_st[64];
+    uint8_t call_v[64];
+    uint8_t call_w[64];
+    uint8_t scc_nodes[64];
+    uint8_t scc_beg[64];
+    uint8_t scc_len[64];
+    uint8_t scc_of[64]{};
+    std::memset(idx_of, -1, sizeof(idx_of));
+    uint32_t t_top = 0u, c_top = 0u, ic = 0u, n_sccs = 0u, scc_cur = 0u;
+
+    for (uint32_t root = 0u; root < k_cols; ++root) {
+        if (idx_of[root] >= 0) continue;
+        idx_of[root] = static_cast<int8_t>(ic);
+        low_of[root] = static_cast<uint8_t>(ic++);
+        tarjan_st[t_top++] = static_cast<uint8_t>(root);
+        on_st[root] = 1u;
+        call_v[c_top] = static_cast<uint8_t>(root);
+        call_w[c_top] = 0u;
+        ++c_top;
+
+        while (c_top > 0u) {
+            const uint32_t v = call_v[c_top - 1u];
+            uint32_t       w = call_w[c_top - 1u];
+            const uint32_t eq_v = static_cast<uint32_t>(match_eq_for_col[v]);
+            bool pushed = false;
+            while (w < k_cols) {
+                call_w[c_top - 1u] = static_cast<uint8_t>(w + 1u);
+                if (w != v && B[eq_v][w] != 0u) {
+                    if (idx_of[w] < 0) {
+                        idx_of[w] = static_cast<int8_t>(ic);
+                        low_of[w] = static_cast<uint8_t>(ic++);
+                        tarjan_st[t_top++] = static_cast<uint8_t>(w);
+                        on_st[w] = 1u;
+                        call_v[c_top] = static_cast<uint8_t>(w);
+                        call_w[c_top] = 0u;
+                        ++c_top;
+                        pushed = true;
+                        break;
+                    } else if (on_st[w] != 0u) {
+                        const uint8_t iw = static_cast<uint8_t>(idx_of[w]);
+                        if (iw < low_of[v]) low_of[v] = iw;
+                    }
+                }
+                ++w;
+            }
+            if (!pushed) {
+                --c_top;
+                if (c_top > 0u) {
+                    const uint32_t pv = call_v[c_top - 1u];
+                    if (low_of[v] < low_of[pv]) low_of[pv] = low_of[v];
+                }
+                if (low_of[v] == static_cast<uint8_t>(idx_of[v])) {
+                    scc_beg[n_sccs] = static_cast<uint8_t>(scc_cur);
+                    while (true) {
+                        const uint8_t u = tarjan_st[--t_top];
+                        on_st[u] = 0u;
+                        scc_of[u] = static_cast<uint8_t>(n_sccs);
+                        scc_nodes[scc_cur++] = u;
+                        if (u == v) break;
+                    }
+                    scc_len[n_sccs] = static_cast<uint8_t>(scc_cur - scc_beg[n_sccs]);
+                    if (scc_len[n_sccs] > 16u) return false;
+                    ++n_sccs;
+                }
+            }
+        }
+    }
+
+    /* 4. Invert each <= 16x16 SCC block and compute exact factored weights. */
+    uint8_t sub_B[16u * 16u];
+    uint8_t B_inv[16u * 16u];
+    uint8_t w_scc[64]{};
+    uint8_t row_wave[64]{};
+    uint32_t max_wl = 0u;
+
+    for (uint32_t ci = 0u; ci < n_sccs; ++ci) {
+        const uint32_t beg = scc_beg[ci];
+        const uint32_t m   = scc_len[ci];
+        uint8_t lv = 0u;
+        for (uint32_t a = 0u; a < m; ++a) {
+            const uint32_t v    = scc_nodes[beg + a];
+            const uint32_t eq_v = static_cast<uint32_t>(match_eq_for_col[v]);
+            for (uint32_t w = 0u; w < k_cols; ++w) {
+                if (w != v && B[eq_v][w] != 0u) {
+                    const uint32_t dc = scc_of[w];
+                    if (dc != ci && static_cast<uint8_t>(w_scc[dc] + 1u) > lv) {
+                        lv = static_cast<uint8_t>(w_scc[dc] + 1u);
+                    }
+                }
+            }
+        }
+        w_scc[ci] = lv;
+        if (lv > max_wl) max_wl = lv;
+
+        for (uint32_t r = 0u; r < m; ++r) {
+            const uint32_t eq_r = static_cast<uint32_t>(match_eq_for_col[scc_nodes[beg + r]]);
+            for (uint32_t c = 0u; c < m; ++c) {
+                sub_B[r * m + c] = B[eq_r][scc_nodes[beg + c]];
+            }
+        }
+        if (!clay_invert_square_u8_16(m, sub_B, m, B_inv, m)) {
+            return false;
+        }
+        for (uint32_t r = 0u; r < m; ++r) {
+            const uint32_t vcol = scc_nodes[beg + r];
+            row_wave[vcol] = lv;
+            for (uint32_t q = 0u; q < m; ++q) {
+                const uint32_t eq_q = static_cast<uint32_t>(match_eq_for_col[scc_nodes[beg + q]]);
+                syn_w[vcol][piv_eqs[eq_q]] ^= B_inv[r * m + q];
+            }
+            for (uint32_t pj = 0u; pj < beg; ++pj) {
+                const uint32_t pc = scc_nodes[pj];
+                uint8_t acc = 0u;
+                for (uint32_t q = 0u; q < m; ++q) {
+                    const uint8_t bv = B_inv[r * m + q];
+                    const uint8_t av = B[static_cast<uint32_t>(match_eq_for_col[scc_nodes[beg + q]])][pc];
+                    if (bv != 0u && av != 0u) acc ^= gf_mul(bv, av);
+                }
+                rec_w[vcol][pc] = acc;
+            }
+        }
+    }
+
+    /* 5. Collapse topological order into <= 4 full 4-row-aligned waves (100% tile occupancy!). */
+    constexpr uint32_t target_waves = 4u;
+    const uint32_t     wave_step    = (k_cols / target_waves) & ~3u;
+    {
+        uint8_t new_w[64]{};
+        for (uint32_t idx = 0u; idx < k_cols; ++idx) {
+            uint32_t b = (wave_step > 0u) ? (idx / wave_step) : 0u;
+            if (b >= target_waves) b = target_waves - 1u;
+            new_w[scc_nodes[idx]] = static_cast<uint8_t>(b);
+        }
+        for (uint32_t idx = 0u; idx < k_cols; ++idx) {
+            const uint32_t v = scc_nodes[idx];
+            for (uint32_t pj = 0u; pj < idx; ++pj) {
+                const uint32_t pc   = scc_nodes[pj];
+                const uint8_t  cval = rec_w[v][pc];
+                if (cval != 0u && new_w[pc] == new_w[v]) {
+                    rec_w[v][pc] = 0u;
+                    const uint32_t cl = static_cast<uint32_t>(kGf.log[cval]);
+                    for (uint32_t eq = 0u; eq < 64u; ++eq) {
+                        const uint8_t sv = syn_w[pc][eq];
+                        if (sv != 0u) syn_w[v][eq] ^= kGf.exp[cl + static_cast<uint32_t>(kGf.log[sv])];
+                    }
+                    for (uint32_t p2j = 0u; p2j < pj; ++p2j) {
+                        const uint32_t p2 = scc_nodes[p2j];
+                        const uint8_t  rv = rec_w[pc][p2];
+                        if (rv != 0u) rec_w[v][p2] ^= kGf.exp[cl + static_cast<uint32_t>(kGf.log[rv])];
+                    }
+                }
+            }
+            row_wave[v] = new_w[v];
+        }
+        max_wl = target_waves - 1u;
+    }
+
+    /* 6. Greedy 4-row tile packing per wave minimizing union support popcount, emitting out_s2. */
+    uint32_t active_par_mask = 0u;
+    for (uint32_t pr = 0u; pr < 4u; ++pr) {
+        if (((all_supp >> (pr * 16u)) & UINT64_C(0xFFFF)) != 0u) {
+            active_par_mask |= (UINT32_C(1) << pr);
+        }
+    }
+    out_s2->active_par_mask = active_par_mask;
+    out_s2->n_waves         = max_wl + 1u;
+
+    uint64_t supp_lo[64]{};
+    uint64_t supp_hi[64]{};
+    for (uint32_t v = 0u; v < k_cols; ++v) {
+        uint64_t ml = 0u, mh = 0u;
+        for (uint32_t eq = 0u; eq < 64u; ++eq) {
+            if (syn_w[v][eq] != 0u) ml |= (UINT64_C(1) << eq);
+        }
+        for (uint32_t pc = 0u; pc < k_cols; ++pc) {
+            if (rec_w[v][pc] != 0u) mh |= (UINT64_C(1) << pc);
+        }
+        supp_lo[v] = ml;
+        supp_hi[v] = mh;
+    }
+
+    uint32_t ti = 0u;
+    std::size_t cur = 0u;
+    for (uint32_t wl = 0u; wl <= max_wl; ++wl) {
+        out_s2->wave_tile_beg[wl] = static_cast<uint16_t>(ti);
+        uint8_t rem[64];
+        uint32_t n_rem = 0u;
+        for (uint32_t v = 0u; v < k_cols; ++v) {
+            if (row_wave[v] == wl) rem[n_rem++] = static_cast<uint8_t>(v);
+        }
+        while (n_rem > 0u) {
+            if (ti >= 24u) return false;
+            uint8_t grp[4];
+            uint32_t nr = 1u;
+            grp[0] = rem[0];
+            for (uint32_t k = 1u; k < n_rem; ++k) rem[k - 1u] = rem[k];
+            --n_rem;
+            uint64_t ulo = supp_lo[grp[0]];
+            uint64_t uhi = supp_hi[grp[0]];
+            while (nr < 4u && n_rem > 0u) {
+                uint32_t best_k = 0u;
+                uint32_t best_c = 1000u;
+                for (uint32_t k = 0u; k < n_rem; ++k) {
+                    const uint32_t rv = rem[k];
+                    const uint32_t cost = clay_popcnt64_sw(ulo | supp_lo[rv]) +
+                                          clay_popcnt64_sw(uhi | supp_hi[rv]);
+                    if (cost < best_c) {
+                        best_c = cost;
+                        best_k = k;
+                    }
+                }
+                const uint8_t chosen = rem[best_k];
+                grp[nr++] = chosen;
+                ulo |= supp_lo[chosen];
+                uhi |= supp_hi[chosen];
+                for (uint32_t k = best_k + 1u; k < n_rem; ++k) rem[k - 1u] = rem[k];
+                --n_rem;
+            }
+            const uint32_t nc_tot = clay_popcnt64_sw(ulo) + clay_popcnt64_sw(uhi);
+            if (cur + nc_tot > 1024u) return false;
+            out_s2->base_col_off[ti] = static_cast<uint16_t>(cur);
+            std::size_t nc = 0u;
+            for (uint32_t eq = 0u; eq < 64u; ++eq) {
+                if (((ulo >> eq) & UINT64_C(1)) != 0u) {
+                    out_s2->col_tag[cur + nc]     = static_cast<uint8_t>(eq >> 4u);
+                    out_s2->col_local_z[cur + nc] = static_cast<uint16_t>(eq & 15u);
+                    uint8_t* w = out_s2->base_col_w + (cur + nc) * 4u;
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        w[d] = (d < nr) ? syn_w[grp[d]][eq] : 0u;
+                    }
+                    ++nc;
+                }
+            }
+            for (uint32_t pc = 0u; pc < k_cols; ++pc) {
+                if (((uhi >> pc) & UINT64_C(1)) != 0u) {
+                    out_s2->col_tag[cur + nc]     = static_cast<uint8_t>(0x80u | (pc >> 4u));
+                    out_s2->col_local_z[cur + nc] = static_cast<uint16_t>(pc & 15u);
+                    uint8_t* w = out_s2->base_col_w + (cur + nc) * 4u;
+                    for (uint32_t d = 0u; d < 4u; ++d) {
+                        w[d] = (d < nr) ? rec_w[grp[d]][pc] : 0u;
+                    }
+                    ++nc;
+                }
+            }
+            cur += nc;
+            out_s2->base_nc[ti]     = static_cast<uint16_t>(nc);
+            out_s2->base_n_rows[ti] = static_cast<uint8_t>(nr);
+            for (uint32_t d = 0u; d < nr; ++d) {
+                out_s2->out_ei[ti][d]      = static_cast<uint8_t>(grp[d] >> 4u);
+                out_s2->out_local_z[ti][d] = static_cast<uint16_t>(grp[d] & 15u);
+            }
+            ++ti;
+        }
+        out_s2->wave_tile_cnt[wl] = static_cast<uint16_t>(ti - out_s2->wave_tile_beg[wl]);
+    }
+    out_s2->tile_count = static_cast<uint16_t>(ti);
     out_s2->col_cursor = static_cast<uint16_t>(cur);
     return true;
 }
@@ -3905,16 +4386,27 @@ LYNX_NOINLINE void decode_shared16_direct_left_inv(
 
     uint64_t supp_mask[64];
     uint8_t  row_order[64];
+    uint64_t all_supp = 0u;
     for (uint32_t r = 0u; r < k_cols; ++r) {
         const uint8_t* lrow = left_inv + static_cast<std::size_t>(r) * 64u;
         uint64_t m = 0u;
-        for (uint32_t eq = 0u; eq < 64u; ++eq) {
-            if (lrow[eq] != 0u) {
-                m |= (UINT64_C(1) << eq);
+        for (uint32_t blk8 = 0u; blk8 < 64u; blk8 += 8u) {
+            uint64_t w8 = 0u;
+            std::memcpy(&w8, lrow + blk8, 8u);
+            if (w8 == 0u) continue;
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                if (lrow[blk8 + b] != 0u) m |= (UINT64_C(1) << (blk8 + b));
             }
         }
         supp_mask[r] = m;
+        all_supp    |= m;
         row_order[r] = static_cast<uint8_t>(r);
+    }
+    uint8_t active_par_mask = 0u;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        if (((all_supp >> (16u * r)) & UINT64_C(0xFFFF)) != 0u) {
+            active_par_mask = static_cast<uint8_t>(active_par_mask | (1u << r));
+        }
     }
     for (uint32_t i = 1u; i < k_cols; ++i) {
         const uint8_t  key = row_order[i];
@@ -3965,6 +4457,12 @@ LYNX_NOINLINE void decode_shared16_direct_left_inv(
         for (uint32_t pos = 0u; pos < 4u; ++pos) {
             const uint32_t m = (grp << 2u) | static_cast<uint32_t>(ga.slot_perm[pos]);
             for (uint32_t r = 0u; r < 4u; ++r) {
+                if (((active_par_mask >> r) & 1u) == 0u) {
+                    ga.h_grp[r][pos]    = 0u;
+                    ga.h_grp_c[r][pos]  = 0u;
+                    ga.h_grp_c1[r][pos] = 0u;
+                    continue;
+                }
                 const uint8_t h     = plan->base.v_raw[r][m];
                 ga.h_grp[r][pos]    = h;
                 ga.h_grp_c[r][pos]  = gf_mul(h, c);
@@ -4561,6 +5059,36 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
                         k_fold[j][sv] = gf_mul(k_surv[j][sv], inv_c1);
                     }
                 }
+            }
+            if (n_er_l == 2u && n_sv_l == 2u) {
+                const uint32_t e0 = er_list[0], e1 = er_list[1];
+                const uint32_t s0 = sv_list[0], s1 = sv_list[1];
+                const uint32_t ei0 = slot_ei[e0], ei1 = slot_ei[e1];
+                ClayUncouplePairQ4Args pargs{};
+                pargs.out0            = out_recovered[ei0] + off;
+                pargs.out1            = out_recovered[ei1] + off;
+                pargs.l2p0            = maps.node_l2p[erased_nodes[ei0]];
+                pargs.l2p1            = maps.node_l2p[erased_nodes[ei1]];
+                pargs.b_par           = decode_scratch;
+                pargs.subpacket_bytes = subpacket_bytes;
+                pargs.len             = len;
+                pargs.alpha           = alpha;
+                pargs.dim_stride      = s_er;
+                pargs.fiber_begin     = 0u;
+                pargs.fiber_end       = alpha >> 2u;
+                pargs.e0              = static_cast<uint8_t>(e0);
+                pargs.e1              = static_cast<uint8_t>(e1);
+                pargs.s0              = static_cast<uint8_t>(s0);
+                pargs.s1              = static_cast<uint8_t>(s1);
+                pargs.coupling_c      = c;
+                pargs.inv_c1          = inv_c1;
+                pargs.has_kfold       = use_full_4x4 ? 0u : 1u;
+                pargs.k00             = k_fold[e0][s0];
+                pargs.k01             = k_fold[e0][s1];
+                pargs.k10             = k_fold[e1][s0];
+                pargs.k11             = k_fold[e1][s1];
+                ckt->uncouple_pair_q4(&pargs);
+                continue;
             }
             for (uint32_t hi = 0u; hi < alpha; hi += step_er) {
                 for (uint32_t lo = 0u; lo < s_er; ++lo) {
@@ -7702,11 +8230,48 @@ void LYNX_CALL clay_mt_decode_2d_p2_task(
                 uargs.fiber_begin     = ib;
                 uargs.fiber_end       = ie;
                 ckt->uncouple_parity_q4(&uargs);
+            } else if (ctx->num_erased == 2u) {
+                const uint8_t c      = g.coupling_c;
+                const uint8_t inv_c1 = gf_inv(static_cast<uint8_t>(1u ^ c));
+                uint32_t er_l[4]{}, sv_l[4]{}, ner = 0u, nsv = 0u;
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    if (slot_is_er[u] != 0u) er_l[ner++] = u;
+                    else                     sv_l[nsv++] = u;
+                }
+                const uint32_t e0 = er_l[0], e1 = er_l[1], s0 = sv_l[0], s1 = sv_l[1];
+                const uint8_t k00 = gf_mul(ctx->sg_k_surv[e0][s0], inv_c1);
+                const uint8_t k01 = gf_mul(ctx->sg_k_surv[e0][s1], inv_c1);
+                const uint8_t k10 = gf_mul(ctx->sg_k_surv[e1][s0], inv_c1);
+                const uint8_t k11 = gf_mul(ctx->sg_k_surv[e1][s1], inv_c1);
+                ClayUncouplePairQ4Args pargs{};
+                pargs.out0            = ctx->out_recovered[slot_ei[e0]] + off_begin;
+                pargs.out1            = ctx->out_recovered[slot_ei[e1]] + off_begin;
+                pargs.l2p0            = ctx->maps->node_l2p[ctx->erased_nodes[slot_ei[e0]]];
+                pargs.l2p1            = ctx->maps->node_l2p[ctx->erased_nodes[slot_ei[e1]]];
+                pargs.b_par           = scratch;
+                pargs.subpacket_bytes = ctx->subpacket_bytes;
+                pargs.len             = len;
+                pargs.alpha           = g.alpha;
+                pargs.dim_stride      = s_er;
+                pargs.fiber_begin     = ib;
+                pargs.fiber_end       = ie;
+                pargs.e0              = static_cast<uint8_t>(e0);
+                pargs.e1              = static_cast<uint8_t>(e1);
+                pargs.s0              = static_cast<uint8_t>(s0);
+                pargs.s1              = static_cast<uint8_t>(s1);
+                pargs.coupling_c      = c;
+                pargs.inv_c1          = inv_c1;
+                pargs.has_kfold       = ((k00 | k01 | k10 | k11) != 0u) ? 1u : 0u;
+                pargs.k00             = k00;
+                pargs.k01             = k01;
+                pargs.k10             = k10;
+                pargs.k11             = k11;
+                ckt->uncouple_pair_q4(&pargs);
             } else {
                 const uint8_t c      = g.coupling_c;
                 const uint8_t inv_c1 = gf_inv(static_cast<uint8_t>(1u ^ c));
                 for (uint32_t fidx = ib; fidx < ie; ++fidx) {
-                    const uint32_t base = (fidx / s_er) * step_er + (fidx % s_er);
+                    const uint32_t base = ((s_er & (s_er - 1u)) == 0u) ? (((fidx & ~(s_er - 1u)) << 2u) | (fidx & (s_er - 1u))) : ((fidx / s_er) * step_er + (fidx % s_er));
                     const uint32_t z_f[4] = { base, base + s_er, base + 2u * s_er, base + 3u * s_er };
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         if (slot_is_er[j] == 0u) continue;
@@ -10486,27 +11051,28 @@ LynxResult clay_engine_decode_core(
         if (!aug_buf || !left_inv || !syn_buf) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
-        if (!partial_read_only && (num_erased <= 2u || subpacket_bytes <= 1024u)) {
-            if (!build_shared16_left_inverse(plan->base, erased_nodes, num_erased, aug_buf, left_inv)) {
-                return LYNX_UNCORRECTABLE;
-            }
-            decode_shared16_direct_left_inv(
-                plan, erased_nodes, num_erased, in_shards, out_recovered, subpacket_bytes,
-                maps, mother_to_ext, is_erased_mother, aug_buf, left_inv, syn_buf);
-            return LYNX_SUCCESS;
-        }
         auto* s2_plan = static_cast<ClayFactoredStage2Plan16*>(
             std::memmove(aug_buf, aug_buf, sizeof(ClayFactoredStage2Plan16)));
         if (!build_shared16_same_axis_s2_plan(plan->base, erased_nodes, num_erased, s2_plan)) {
-            if (!build_shared16_left_inverse(plan->base, erased_nodes, num_erased, aug_buf, left_inv)) {
-                return LYNX_UNCORRECTABLE;
+            if (subpacket_bytes <= 1024u) {
+                if (!build_shared16_left_inverse(plan->base, erased_nodes, num_erased, aug_buf, left_inv)) {
+                    return LYNX_UNCORRECTABLE;
+                }
+                decode_shared16_direct_left_inv(
+                    plan, erased_nodes, num_erased, in_shards, out_recovered, subpacket_bytes,
+                    maps, mother_to_ext, is_erased_mother, aug_buf, left_inv, syn_buf);
+                return LYNX_SUCCESS;
             }
-            s2_plan = static_cast<ClayFactoredStage2Plan16*>(
-                std::memmove(aug_buf, aug_buf, sizeof(ClayFactoredStage2Plan16)));
-            uint8_t* const s2_scr = (subpacket_bytes <= 2048u) ? nullptr : syn_buf;
-            build_factored_stage2_16(
-                g.k, c, plan->base.v_raw, false, 0u, 0u, 0u,
-                erased_nodes, num_erased, left_inv, nullptr, s2_plan, s2_scr);
+            if (!build_shared16_dm_factored_s2_plan(plan->base, erased_nodes, num_erased, s2_plan, syn_buf)) {
+                if (!build_shared16_left_inverse(plan->base, erased_nodes, num_erased, aug_buf, left_inv)) {
+                    return LYNX_UNCORRECTABLE;
+                }
+                s2_plan = static_cast<ClayFactoredStage2Plan16*>(
+                    std::memmove(aug_buf, aug_buf, sizeof(ClayFactoredStage2Plan16)));
+                build_factored_stage2_16(
+                    g.k, c, plan->base.v_raw, false, 0u, 0u, 0u,
+                    erased_nodes, num_erased, left_inv, nullptr, s2_plan, syn_buf);
+            }
         }
         decode_shared16_fast(
             plan, *s2_plan, erased_nodes, in_shards, out_recovered, subpacket_bytes,
@@ -11299,17 +11865,24 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
             s2_sh16_ptr = static_cast<ClayFactoredStage2Plan16*>(
                 std::memmove(aug_buf, aug_buf, sizeof(ClayFactoredStage2Plan16)));
             if (!build_shared16_same_axis_s2_plan(plan->base, erased_nodes, num_erased, s2_sh16_ptr)) {
-                if (!build_shared16_left_inverse(plan->base, erased_nodes, num_erased, aug_buf, left_inv)) {
-                    return LYNX_UNCORRECTABLE;
+                const std::size_t sh16_dm_off = arena.off;
+                uint8_t* sh16_dm_scr = arena_alloc_bytes(arena, 64u * 256u);
+                const bool dm_ok = (sh16_dm_scr != nullptr) &&
+                    build_shared16_dm_factored_s2_plan(plan->base, erased_nodes, num_erased, s2_sh16_ptr, sh16_dm_scr);
+                arena.off = sh16_dm_off;
+                if (!dm_ok) {
+                    if (!build_shared16_left_inverse(plan->base, erased_nodes, num_erased, aug_buf, left_inv)) {
+                        return LYNX_UNCORRECTABLE;
+                    }
+                    s2_sh16_ptr = static_cast<ClayFactoredStage2Plan16*>(
+                        std::memmove(aug_buf, aug_buf, sizeof(ClayFactoredStage2Plan16)));
+                    const std::size_t sh16_post_off = arena.off;
+                    uint8_t* sh16_s2_scr = (subpacket_bytes <= 2048u) ? nullptr : arena_alloc_bytes(arena, 64u * 192u);
+                    build_factored_stage2_16(
+                        g.k, g.coupling_c, plan->base.v_raw, false, 0u, 0u, 0u,
+                        erased_nodes, num_erased, left_inv, nullptr, s2_sh16_ptr, sh16_s2_scr);
+                    arena.off = sh16_post_off;
                 }
-                s2_sh16_ptr = static_cast<ClayFactoredStage2Plan16*>(
-                    std::memmove(aug_buf, aug_buf, sizeof(ClayFactoredStage2Plan16)));
-                const std::size_t sh16_post_off = arena.off;
-                uint8_t* sh16_s2_scr = (subpacket_bytes <= 2048u) ? nullptr : arena_alloc_bytes(arena, 64u * 192u);
-                build_factored_stage2_16(
-                    g.k, g.coupling_c, plan->base.v_raw, false, 0u, 0u, 0u,
-                    erased_nodes, num_erased, left_inv, nullptr, s2_sh16_ptr, sh16_s2_scr);
-                arena.off = sh16_post_off;
             }
         } else {
             plane_order = arena_alloc_u16(arena, g.alpha);

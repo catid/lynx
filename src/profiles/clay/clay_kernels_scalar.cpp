@@ -566,7 +566,7 @@ LYNX_NOINLINE void clay_encode_group_q4_scalar(
     const bool     compact_bp = ((args->reserved0 & 1u) != 0u);
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
         {
-            const uint32_t base = (fidx / s) * step + (fidx % s);
+            const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
             const uint32_t z_f[4] = { base + sp[0], base + sp[1], base + sp[2], base + sp[3] };
             const uint8_t* in_p[4][4]{};
             for (uint32_t j = 0u; j < real_cnt; ++j) {
@@ -650,7 +650,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_scalar(
                                   args->row_scale[2] == 1u && args->row_scale[3] == 1u);
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
-        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
         const uint32_t z_f[4] = { base, base + s, base + 2u * s, base + 3u * s };
         const uint32_t bp_z[4] = {
             compact_bp ? ((fidx - fib_beg) * 4u + 0u) : z_f[0],
@@ -717,7 +717,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_scalar(
         if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
             return;
         }
-        const uint32_t base = (fidx / s) * step + (fidx % s);
+        const uint32_t base = (((s & (s - 1u)) == 0u) ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u))) : ((fidx / s) * step + (fidx % s)));
         for (std::size_t off = 0u; off < full_len; off += kSub) {
             const std::size_t slen = (full_len - off < kSub) ? (full_len - off) : kSub;
             if (g0->accumulate != 0u) {
@@ -891,6 +891,83 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_scalar(
         }
         for (std::size_t c = 0u; c < t.n_cols; ++c) {
             scalar_muladd_rows(dst_r, t.col_ptrs[c], t.col_w + c * 4u, t.n_rows, len);
+        }
+    }
+}
+
+
+LYNX_NOINLINE void clay_uncouple_pair_q4_scalar(
+    const ClayUncouplePairQ4Args* args) noexcept {
+    if (!args || args->len == 0u || args->alpha < 4u || args->dim_stride == 0u) return;
+    const std::size_t len   = args->len;
+    const std::size_t sub_b = args->subpacket_bytes;
+    const uint32_t    s     = args->dim_stride;
+    const uint32_t    step  = 4u * s;
+    const uint32_t    n_tot = args->alpha >> 2u;
+    const uint32_t    fb    = args->fiber_begin;
+    const uint32_t    fe    = (args->fiber_end == 0u || args->fiber_end > n_tot) ? n_tot : args->fiber_end;
+    if (fb >= fe) return;
+    const uint32_t e0 = args->e0, e1 = args->e1, s0 = args->s0, s1 = args->s1;
+    const uint8_t* const r_ic1 = kClayScalarMul.mul[args->inv_c1];
+    const uint8_t* const r_c   = kClayScalarMul.mul[args->coupling_c];
+    const uint8_t* const r_k00 = kClayScalarMul.mul[args->k00];
+    const uint8_t* const r_k01 = kClayScalarMul.mul[args->k01];
+    const uint8_t* const r_k10 = kClayScalarMul.mul[args->k10];
+    const uint8_t* const r_k11 = kClayScalarMul.mul[args->k11];
+    const bool kf = (args->has_kfold != 0u);
+    const bool s_pow2 = ((s & (s - 1u)) == 0u);
+
+    for (uint32_t fidx = fb; fidx < fe; ++fidx) {
+        const uint32_t base = s_pow2 ? (((fidx & ~(s - 1u)) << 2u) | (fidx & (s - 1u)))
+                                     : ((fidx / s) * step + (fidx % s));
+        const uint32_t zf[4] = { base, base + s, base + 2u * s, base + 3u * s };
+        const uint8_t* const x0 = args->b_par + (static_cast<std::size_t>(zf[s0]) * 4u + e0) * len;
+        const uint8_t* const x1 = args->b_par + (static_cast<std::size_t>(zf[s1]) * 4u + e0) * len;
+        const uint8_t* const u0 = args->b_par + (static_cast<std::size_t>(zf[e0]) * 4u + e0) * len;
+        const uint8_t* const v0 = args->b_par + (static_cast<std::size_t>(zf[e1]) * 4u + e0) * len;
+        const uint8_t* const y0 = args->b_par + (static_cast<std::size_t>(zf[s0]) * 4u + e1) * len;
+        const uint8_t* const y1 = args->b_par + (static_cast<std::size_t>(zf[s1]) * 4u + e1) * len;
+        const uint8_t* const v1 = args->b_par + (static_cast<std::size_t>(zf[e0]) * 4u + e1) * len;
+        const uint8_t* const u1 = args->b_par + (static_cast<std::size_t>(zf[e1]) * 4u + e1) * len;
+
+        uint8_t* const d0_s0 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[s0]]) * sub_b;
+        uint8_t* const d0_s1 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[s1]]) * sub_b;
+        uint8_t* const d0_e0 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[e0]]) * sub_b;
+        uint8_t* const d0_e1 = args->out0 + static_cast<std::size_t>(args->l2p0[zf[e1]]) * sub_b;
+        uint8_t* const d1_s0 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[s0]]) * sub_b;
+        uint8_t* const d1_s1 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[s1]]) * sub_b;
+        uint8_t* const d1_e0 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[e0]]) * sub_b;
+        uint8_t* const d1_e1 = args->out1 + static_cast<std::size_t>(args->l2p1[zf[e1]]) * sub_b;
+
+        if (!kf) {
+            for (std::size_t i = 0u; i < len; ++i) {
+                d0_s0[i] = r_ic1[x0[i]];
+                d0_s1[i] = r_ic1[x1[i]];
+                d1_s0[i] = r_ic1[y0[i]];
+                d1_s1[i] = r_ic1[y1[i]];
+                d0_e0[i] = u0[i];
+                d1_e1[i] = u1[i];
+                const uint8_t b01 = v0[i], b10 = v1[i];
+                const uint8_t t = r_c[static_cast<uint8_t>(b01 ^ b10)];
+                d0_e1[i] = static_cast<uint8_t>(b01 ^ t);
+                d1_e0[i] = static_cast<uint8_t>(b10 ^ t);
+            }
+        } else {
+            for (std::size_t i = 0u; i < len; ++i) {
+                const uint8_t bx0 = x0[i], bx1 = x1[i];
+                const uint8_t by0 = y0[i], by1 = y1[i];
+                d0_s0[i] = r_ic1[bx0];
+                d0_s1[i] = r_ic1[bx1];
+                d1_s0[i] = r_ic1[by0];
+                d1_s1[i] = r_ic1[by1];
+                d0_e0[i] = static_cast<uint8_t>(u0[i] ^ r_k00[bx0] ^ r_k01[bx1]);
+                d1_e1[i] = static_cast<uint8_t>(u1[i] ^ r_k10[by0] ^ r_k11[by1]);
+                const uint8_t b01 = static_cast<uint8_t>(v0[i] ^ r_k00[by0] ^ r_k01[by1]);
+                const uint8_t b10 = static_cast<uint8_t>(v1[i] ^ r_k10[bx0] ^ r_k11[bx1]);
+                const uint8_t t = r_c[static_cast<uint8_t>(b01 ^ b10)];
+                d0_e1[i] = static_cast<uint8_t>(b01 ^ t);
+                d1_e0[i] = static_cast<uint8_t>(b10 ^ t);
+            }
         }
     }
 }

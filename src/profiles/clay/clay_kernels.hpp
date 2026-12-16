@@ -205,6 +205,34 @@ using clay_sparse_matvec_4row_batch_fn = void (*)(
     std::size_t               tile_count,
     std::size_t               len) noexcept;
 
+struct ClayUncouplePairQ4Args {
+    uint8_t*        out0;
+    uint8_t*        out1;
+    const uint16_t* l2p0;
+    const uint16_t* l2p1;
+    const uint8_t*  b_par;
+    std::size_t     subpacket_bytes;
+    std::size_t     len;
+    uint32_t        alpha;
+    uint32_t        dim_stride;
+    uint32_t        fiber_begin; /* 0 = start at fiber 0 */
+    uint32_t        fiber_end;   /* 0 = process through alpha / 4 */
+    uint8_t         e0;
+    uint8_t         e1;
+    uint8_t         s0;
+    uint8_t         s1;
+    uint8_t         coupling_c;
+    uint8_t         inv_c1;
+    uint8_t         has_kfold;   /* 0 = full 4x4 (5 muls/fiber), 1 = canonical 2-par (13 muls/fiber) */
+    uint8_t         reserved0;
+    uint8_t         k00;
+    uint8_t         k01;
+    uint8_t         k10;
+    uint8_t         k11;
+};
+
+using clay_uncouple_pair_q4_fn = void (*)(const ClayUncouplePairQ4Args* args) noexcept;
+
 struct ClayKernelTable {
     LynxCpuIsa                       isa;
     clay_couple_pair_fn              couple_pair;
@@ -212,6 +240,7 @@ struct ClayKernelTable {
     clay_lincomb2_fn                 lincomb2;
     clay_encode_group_q4_fn          encode_group_q4;
     clay_uncouple_parity_q4_fn       uncouple_parity_q4;
+    clay_uncouple_pair_q4_fn         uncouple_pair_q4;
     clay_encode_fused_pair_q4_fn     encode_fused_pair_q4;
     clay_couple_matvec_r4_batch_fn   couple_matvec_r4_batch;
     clay_sparse_matvec_4row_batch_fn sparse_matvec_4row_batch;
@@ -238,6 +267,8 @@ const ClayKernelTable* clay_kernel_table_for_isa(LynxCpuIsa isa) noexcept;
         const ClayEncodeGroupQ4Args* args) noexcept;                           \
     void clay_uncouple_parity_q4_##suffix(                                     \
         const ClayUncoupleParityQ4Args* args) noexcept;                        \
+    void clay_uncouple_pair_q4_##suffix(                                       \
+        const ClayUncouplePairQ4Args* args) noexcept;                          \
     void clay_encode_fused_pair_q4_##suffix(                                   \
         const ClayEncodeFusedPairQ4Args* args) noexcept;                       \
     void clay_couple_matvec_r4_batch_##suffix(                                 \

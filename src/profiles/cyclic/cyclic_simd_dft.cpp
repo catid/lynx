@@ -299,10 +299,8 @@ uint8_t* dft_nd_packed_pingpong(uint32_t                          dims,
     uint8_t* cur_in  = bufA;
     uint8_t* cur_out = bufB;
 
-    const bool use_gfni_batch = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI) &&
-                                (packed_len > 2048u);
     auto run_line = [&]() noexcept {
-        if (kt.dft15_pfa != nullptr && !use_gfni_batch) {
+        if (kt.dft15_pfa != nullptr) {
             kt.dft15_pfa(inverse, in_p, out_p, packed_len);
         } else if (pfa_scratch != nullptr) {
             dft15_pfa20_line(kt, inverse, in_p, out_p, packed_len, pfa_scratch);
@@ -859,7 +857,7 @@ LYNX_NOINLINE void dft_repair_foreign_coset2_subpkt(const lynx_internal::KernelT
                                                     const uint8_t* const*             src_p,
                                                     uint8_t* const                    dst_p[kDftM],
                                                     size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kStrip = 128u;
+    static constexpr size_t kStrip = 256u;
     alignas(64) uint8_t zero_s[kStrip] = {};
     alignas(64) uint8_t f0_buf[kDftM * kStrip];
     alignas(64) uint8_t f1_buf[kDftM * kStrip];
@@ -1000,7 +998,7 @@ LYNX_NOINLINE void dft_repair_phase2_run_batched(const DftPlan&                 
                                                  uint32_t                          r_cnt,
                                                  uint8_t*                          target_out,
                                                  size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kTmpBytes = 7680u;
+    static constexpr size_t kTmpBytes = 9600u;
     alignas(64) uint8_t tmp[kTmpBytes];
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* tmp_p[kDftM];
@@ -1091,7 +1089,28 @@ LYNX_NOINLINE LynxResult dft_repair_verify_row15_witness(
         }
     }
     if (wit_cnt == 0u) return LYNX_SUCCESS;
-    static constexpr size_t kWitStrip = 256u;
+    // Group wit_nodes by distinct wit_coeffs (beta_j^15 = mu_{g,q}^15 -> at most 8 cosets!).
+    static constexpr uint32_t kMaxBuckets = 8u;
+    uint8_t  b_coeff[kMaxBuckets]{};
+    uint8_t  b_cnt[kMaxBuckets]{};
+    uint8_t  b_members[kMaxBuckets][kDftMaxTotalNodes]{};
+    uint32_t n_buckets = 0u;
+    bool     can_bucket = true;
+    for (uint32_t ci = 0u; ci < wit_cnt; ++ci) {
+        const uint8_t c = wit_coeffs[ci];
+        uint32_t bi = 0u;
+        while (bi < n_buckets && b_coeff[bi] != c) ++bi;
+        if (bi == n_buckets) {
+            if (n_buckets >= kMaxBuckets) {
+                can_bucket = false;
+                break;
+            }
+            b_coeff[n_buckets++] = c;
+        }
+        b_members[bi][b_cnt[bi]++] = static_cast<uint8_t>(ci);
+    }
+    static constexpr size_t kWitStrip = 512u;
+    alignas(64) uint8_t bucket_sum[kMaxBuckets][kWitStrip];
     alignas(64) uint8_t witness_acc[kWitStrip];
     const uint8_t* wit_base[kDftMaxTotalNodes];
     const uint8_t* wit_ptrs[kDftMaxTotalNodes];
@@ -1116,11 +1135,36 @@ LYNX_NOINLINE LynxResult dft_repair_verify_row15_witness(
                 const uint32_t j = wit_nodes[ci];
                 wit_base[ci] = subpkt_ptr(j, phys_g[plan.node_group[j]]);
             }
-            for (size_t off = 0u; off < subpacket_bytes; off += kWitStrip) {
-                const size_t len = (subpacket_bytes - off < kWitStrip) ? (subpacket_bytes - off) : kWitStrip;
-                for (uint32_t ci = 0u; ci < wit_cnt; ++ci) wit_ptrs[ci] = wit_base[ci] + off;
-                kt.gf8_lincomb(witness_acc, wit_ptrs, wit_coeffs, wit_cnt, len, false);
-                if (!is_all_zero_u8(witness_acc, len)) return LYNX_INTEGRITY_FAILURE;
+            if (can_bucket) {
+                const uint8_t* b_ptrs[kMaxBuckets];
+                for (size_t off = 0u; off < subpacket_bytes; off += kWitStrip) {
+                    const size_t len = (subpacket_bytes - off < kWitStrip) ? (subpacket_bytes - off) : kWitStrip;
+                    for (uint32_t bi = 0u; bi < n_buckets; ++bi) {
+                        const uint32_t mc = b_cnt[bi];
+                        if (mc == 1u) {
+                            b_ptrs[bi] = wit_base[b_members[bi][0]] + off;
+                        } else {
+                            for (uint32_t m = 0u; m < mc; ++m) {
+                                wit_ptrs[m] = wit_base[b_members[bi][m]] + off;
+                            }
+                            if (kt.isa == LYNX_ISA_SCALAR) {
+                                xor_multi_scalar(bucket_sum[bi], wit_ptrs, mc, len, false);
+                            } else {
+                                kt.xor_multi_region(bucket_sum[bi], wit_ptrs, mc, len, false);
+                            }
+                            b_ptrs[bi] = bucket_sum[bi];
+                        }
+                    }
+                    kt.gf8_lincomb(witness_acc, b_ptrs, b_coeff, n_buckets, len, false);
+                    if (!is_all_zero_u8(witness_acc, len)) return LYNX_INTEGRITY_FAILURE;
+                }
+            } else {
+                for (size_t off = 0u; off < subpacket_bytes; off += kWitStrip) {
+                    const size_t len = (subpacket_bytes - off < kWitStrip) ? (subpacket_bytes - off) : kWitStrip;
+                    for (uint32_t ci = 0u; ci < wit_cnt; ++ci) wit_ptrs[ci] = wit_base[ci] + off;
+                    kt.gf8_lincomb(witness_acc, wit_ptrs, wit_coeffs, wit_cnt, len, false);
+                    if (!is_all_zero_u8(witness_acc, len)) return LYNX_INTEGRITY_FAILURE;
+                }
             }
         }
     }
@@ -1415,7 +1459,8 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     // In GRAY_BUCKET, stream sequentially along the 1-2 physical runs (and batch B subpackets
     // per call when subpacket_bytes <= 256 so 202 runs 8x fewer gf8_mul_add_batch calls!).
     const bool use_foreign_coset = (kt.dft15_pfa != nullptr) &&
-                                   (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI);
+                                   ((kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) ||
+                                    subpacket_bytes > 320u);
     DftForeignCosetPlan coset_plans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
         if (g != a_star && g_cnt[g] > 0u && use_foreign_coset) {
@@ -1426,7 +1471,7 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     }
     const bool allow_p2_batch = (helper_subpkts == nullptr &&
                                  plan.layout == static_cast<uint32_t>(LYNX_LAYOUT_GRAY_BUCKET) &&
-                                 subpacket_bytes <= (use_foreign_coset ? size_t{96u} : size_t{256u}));
+                                 subpacket_bytes <= (use_foreign_coset ? size_t{96u} : size_t{320u}));
     auto run_single_foreign_subpkt = [&](uint32_t g, uint32_t cg, uint32_t p_src,
                                          const uint32_t zs[3]) noexcept {
         for (uint32_t ci = 0u; ci < cg; ++ci) {
