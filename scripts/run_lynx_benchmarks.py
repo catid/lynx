@@ -2049,7 +2049,7 @@ def run_self_test(lock_path: str) -> int:
                 "r_total": "4", "r_global": "4", "l_local": "0",
                 "s_requested_bytes": "65536", "s_effective_bytes": "65536", "s_allocated_bytes": "65536",
                 "codec_id": "lynx", "adapter_variant": var, "profile_id": "100", "layout_id": "HELPER_MINIMAX",
-                "wire_hash": "0123456789abcdef", "field_id": "GF256_0x11B", "field_bits": "8", "alpha": "4",
+                "wire_hash": "0123456789abcdef", "field_id": "GF256_0x11D", "field_bits": "8", "alpha": "4",
                 "isa_requested": isa, "isa_actual": isa, "threads": "1", "cache_regime": creg,
                 "seed": "987", "stream_id": "0", "repeat_run": "1", "rep_id": "0",
                 "failure_mask": "0x1", "failure_class": "single", "target_node": "0", "target_group": "0",

@@ -404,7 +404,7 @@ struct Frob16NibbleLut {
     alignas(64) uint16_t tab[16][4][16]; /* 16 shifts * 4 nibbles * 16 * 2 B == 2,048 B (2 KiB) */
 };
 
-consteval uint8_t ce_gf8_mul_11b(uint8_t a, uint8_t b) noexcept {
+consteval uint8_t ce_gf8_mul_11d(uint8_t a, uint8_t b) noexcept {
     uint8_t r = 0u;
     for (uint32_t i = 0u; i < 8u; ++i) {
         if ((b & 1u) != 0u) {
@@ -423,9 +423,9 @@ consteval uint8_t ce_gf8_mul_11b(uint8_t a, uint8_t b) noexcept {
 consteval uint16_t ce_gf16_sq(uint16_t a) noexcept {
     const uint8_t a0 = static_cast<uint8_t>(a & 0xFFu);
     const uint8_t a1 = static_cast<uint8_t>((a >> 8u) & 0xFFu);
-    const uint8_t p0 = ce_gf8_mul_11b(a0, a0);
-    const uint8_t p1 = ce_gf8_mul_11b(a1, a1);
-    const uint8_t lo = static_cast<uint8_t>(p0 ^ ce_gf8_mul_11b(0x20u, p1));
+    const uint8_t p0 = ce_gf8_mul_11d(a0, a0);
+    const uint8_t p1 = ce_gf8_mul_11d(a1, a1);
+    const uint8_t lo = static_cast<uint8_t>(p0 ^ ce_gf8_mul_11d(0x20u, p1));
     const uint8_t hi = p1; /* In char 2 with u^2 + u = 0x20: (a0 + a1*u)^2 = (a0^2 + 0x20*a1^2) + a1^2*u */
     return static_cast<uint16_t>(static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8u));
 }

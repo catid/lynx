@@ -1124,15 +1124,11 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx2_gfni(
                 clay_uncouple_parity_q4_avx2_gfni(&lu);
             } else if (fargs->verify_nonzero != nullptr) {
                 uint64_t nz = 0u;
-                const std::size_t tot = 16u * slen;
-                std::size_t k = 0u;
-                for (; tot - k >= 8u; k += 8u) {
+                const std::size_t tot = (slen <= kSub) ? (16u * slen) : (16u * kSub);
+                for (std::size_t k = 0u; k + 8u <= tot; k += 8u) {
                     uint64_t v = 0u;
                     std::memcpy(&v, fbuf + k, 8u);
                     nz |= v;
-                }
-                for (; k < tot; ++k) {
-                    nz |= fbuf[k];
                 }
                 if (nz != 0u) {
                     *fargs->verify_nonzero = 1u;
@@ -1604,16 +1600,17 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx2_gfni(
                 }
             }
         }
+        const uint32_t nr_tail = (t.n_rows <= 4u) ? t.n_rows : 4u;
         for (; i < len; ++i) {
             uint8_t acc[4] = {0u, 0u, 0u, 0u};
             for (std::size_t c = 0u; c < n_cols; ++c) {
                 const uint8_t x = t.col_ptrs[c][i];
                 const uint8_t* w = t.col_w + c * 4u;
-                for (uint32_t r = 0u; r < t.n_rows; ++r) {
+                for (uint32_t r = 0u; r < nr_tail; ++r) {
                     if (w[r] != 0u) acc[r] = static_cast<uint8_t>(acc[r] ^ avx2_gfni_gf8_byte(w[r], x));
                 }
             }
-            for (uint32_t r = 0u; r < t.n_rows; ++r) {
+            for (uint32_t r = 0u; r < nr_tail; ++r) {
                 t.out_ptrs[r][i] = acc[r];
             }
         }

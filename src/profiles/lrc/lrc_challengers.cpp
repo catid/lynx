@@ -52,7 +52,7 @@ uint16_t* start_u16_array(void* p, std::size_t count) noexcept {
 }
 
 /* ========================================================================== */
-/* Shared Part 1 16+2+4 AES Orbit Helper (for AS_PACK4_LW / AS_PACK4_RF)      */
+/* Shared Part 1 16+2+4 GF(2^8) (0x11D) Orbit Helper (AS_PACK4_LW / RF)       */
 /* ========================================================================== */
 
 void build_part1_orbit_unscaled(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
@@ -6568,6 +6568,45 @@ LynxResult init_challenger_plan(
     }
 }
 
+LYNX_NOINLINE void encode_frob16_conj136_fast(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes) noexcept {
+    uint8_t mat8_uv[4 * 32];
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            mat8_uv[j * 32u + p]       = static_cast<uint8_t>(plan->frob16_c16_pair[j][p] & 0xFFu);
+            mat8_uv[j * 32u + 16u + p] = plan->frob16_c8_b[j][p];
+        }
+    }
+    static constexpr std::size_t kConj136StripB = 128u;
+    alignas(64) uint8_t uv_storage[32][kConj136StripB];
+    uint8_t* uv_rw[32];
+    const uint8_t* uv_ro[32];
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        uv_rw[i] = uv_storage[i];
+        uv_ro[i] = uv_storage[i];
+    }
+    for (std::size_t off = 0u; off < shard_bytes; off += kConj136StripB) {
+        const std::size_t rem = shard_bytes - off;
+        const std::size_t len = (rem < kConj136StripB) ? rem : kConj136StripB;
+        const uint8_t* in32[32];
+        for (uint32_t d = 0u; d < 32u; ++d) {
+            in32[d] = data_shards[d] + off;
+        }
+        kt.frob16_conj136_prep(in32, plan->frob16_pair_x, plan->frob16_pair_y,
+                               local_parities, off, uv_rw, len);
+        uint8_t* out4[4] = {
+            global_parities[0] + off, global_parities[1] + off,
+            global_parities[2] + off, global_parities[3] + off
+        };
+        kt.gf8_matvec(mat8_uv, 4u, 32u, uv_ro, out4, len, false);
+    }
+}
+
 LynxResult encode_challenger(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -6589,41 +6628,7 @@ LynxResult encode_challenger(
             if (plan->frob16_has_conj_pairs != 0u &&
                 kt.frob16_conj136_prep != nullptr &&
                 kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) {
-                /* L8 (Round 2): Exact 136-byte-product fused conjugate-pair + local-parity projection!
-                 * Pre-scales t1 = 0x20 * s1 ONCE per pair (8 byte products across 16 pairs), accumulates
-                 * local_parities[0..3] from the same L1d loads, and evaluates all 4 global parities via
-                 * ONE 4x32 GF(2^8) matvec (128 byte products -> 136 total vs 192 baseline = -29.17%!). */
-                uint8_t mat8_uv[4 * 32];
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    for (uint32_t p = 0u; p < 16u; ++p) {
-                        mat8_uv[j * 32u + p]       = static_cast<uint8_t>(plan->frob16_c16_pair[j][p] & 0xFFu);
-                        mat8_uv[j * 32u + 16u + p] = plan->frob16_c8_b[j][p];
-                    }
-                }
-                static constexpr std::size_t kConj136StripB = 256u;
-                alignas(64) uint8_t uv_storage[32][kConj136StripB];
-                uint8_t* uv_rw[32];
-                const uint8_t* uv_ro[32];
-                for (uint32_t i = 0u; i < 32u; ++i) {
-                    uv_rw[i] = uv_storage[i];
-                    uv_ro[i] = uv_storage[i];
-                }
-                const std::size_t strip_b = kConj136StripB;
-                for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
-                    const std::size_t rem = shard_bytes - off;
-                    const std::size_t len = (rem < strip_b) ? rem : strip_b;
-                    const uint8_t* in32[32];
-                    for (uint32_t d = 0u; d < 32u; ++d) {
-                        in32[d] = data_shards[d] + off;
-                    }
-                    kt.frob16_conj136_prep(in32, plan->frob16_pair_x, plan->frob16_pair_y,
-                                           local_parities, off, uv_rw, len);
-                    uint8_t* out4[4] = {
-                        global_parities[0] + off, global_parities[1] + off,
-                        global_parities[2] + off, global_parities[3] + off
-                    };
-                    kt.gf8_matvec(mat8_uv, 4u, 32u, uv_ro, out4, len, false);
-                }
+                encode_frob16_conj136_fast(plan, kt, data_shards, local_parities, global_parities, shard_bytes);
                 return LYNX_SUCCESS;
             }
             uint16_t mat[4 * 32];

@@ -133,7 +133,7 @@ The two-digit quaternary Gray sequence underlying `Balanced C4/C5` and `Shared-R
 
 ### Exact Signature-Transition Lower Bound for `Helper-Minimax`
 
-Consider a fixed helper node in a $`q = 4`$ stripe ($`k \in \{9, \dots, 16\}`$) and let $`m_g \in \{1, 2, 3, 4\}`$ be the number of active failed-node digit values in each other group $`g`$ (excluding the helper's own group). Each subpacket $`z`$ presents a compressed signature recording which active failure targets select $`z`$. Define the number of distinct active signatures $`N`$ and full-group count $`f`$:
+Consider a fixed helper node $`h`$ in a $`q = 4`$ stripe ($`k \in \{9, \dots, 16\}`$) and let $`m_g \in \{0, 1, 2, 3, 4\}`$ be the number of active failed-node targets in **every** group $`g \in \{0, \dots, t - 1\}`$ (excluding only the helper node $`h`$ itself, since in standard CLAY MSR a helper also supplies $`\alpha / 4`$ planes for its $`m_{g_h} \le 3`$ same-group siblings). Each subpacket $`z`$ presents a compressed signature recording which active failure targets select $`z`$. Define the number of distinct active signatures $`N`$ and full-group count $`f`$:
 
 ```math
 N = \prod_g \min(4, m_g + 1), \qquad f = \lvert \{g : m_g = 4\} \rvert.

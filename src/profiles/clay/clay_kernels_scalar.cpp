@@ -760,15 +760,11 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_scalar(
                 clay_uncouple_parity_q4_scalar(&lu);
             } else if (fargs->verify_nonzero != nullptr) {
                 uint64_t nz = 0u;
-                const std::size_t tot = 16u * slen;
-                std::size_t k = 0u;
-                for (; tot - k >= 8u; k += 8u) {
+                const std::size_t tot = (slen <= kSub) ? (16u * slen) : (16u * kSub);
+                for (std::size_t k = 0u; k + 8u <= tot; k += 8u) {
                     uint64_t v = 0u;
                     std::memcpy(&v, fbuf + k, 8u);
                     nz |= v;
-                }
-                for (; k < tot; ++k) {
-                    nz |= fbuf[k];
                 }
                 if (nz != 0u) {
                     *fargs->verify_nonzero = 1u;

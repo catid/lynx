@@ -370,7 +370,10 @@ std::size_t lrc_workspace_bytes_geom(
             if (ver_need == 0u || dec_need == 0u) {
                 return 0u;
             }
-            const std::size_t sub_need = (ver_need > dec_need) ? ver_need : dec_need;
+            std::size_t sub_need = (ver_need > dec_need) ? ver_need : dec_need;
+            if (geom.variant == LRC_VAR_P308_H4_ORBIT && sub_need < 8192u) {
+                sub_need = 8192u;
+            }
             std::size_t stage_and_syn = 0u;
             if (geom.variant == LRC_VAR_P309_H4_SHIFT4) {
                 std::size_t stage_part = 0u;

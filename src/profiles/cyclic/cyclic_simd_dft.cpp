@@ -358,11 +358,13 @@ uint8_t* dft_nd_packed_pingpong(uint32_t                          dims,
 // Helper: partition a set of active nodes into per-group node lists + packed Vandermonde beta^row matrices.
 // Since sum_g cnt[g] <= kMaxNodes (256), packing all groups sequentially into `mat_pool` cuts
 // stack usage from ~37 KiB down to ~9.3 KiB!
+static constexpr uint32_t kDftMaxTotalNodes = kDftMaxGroups * kDftMaxGroupSize; // 4 * 30 = 120
+
 struct DftGroupPartition {
-    uint8_t        nodes[kDftMaxGroups][kMaxNodes];
+    uint8_t        nodes[kDftMaxGroups][kDftMaxGroupSize];
     uint32_t       cnt[kDftMaxGroups];
     const uint8_t* mat[kDftMaxGroups];
-    uint8_t        mat_pool[kDftMaxGroupSize * kMaxNodes]; // [row * cnt + ci] = beta^row
+    uint8_t        mat_pool[kDftMaxGroupSize * kDftMaxTotalNodes]; // [row * cnt + ci] = beta^row (3,600 B)
 };
 
 void build_group_partition(const DftPlan& plan,
@@ -379,6 +381,9 @@ void build_group_partition(const DftPlan& plan,
             continue;
         }
         const uint32_t gj = plan.node_group[j];
+        if (gj >= kDftMaxGroups || out->cnt[gj] >= kDftMaxGroupSize) {
+            continue;
+        }
         const uint32_t ci = out->cnt[gj]++;
         out->nodes[gj][ci] = static_cast<uint8_t>(j);
     }
@@ -453,7 +458,7 @@ LYNX_NOINLINE void eval_dft_group_coset16(const lynx_internal::KernelTable& kt,
                                           uint8_t* const*                   out_rows,
                                           size_t                            total_len,
                                           bool                              accumulate) noexcept {
-    static constexpr size_t kStrip = 256u;
+    static constexpr size_t kStrip = 128u;
     alignas(64) uint8_t zero_s[kStrip] = {};
     alignas(64) uint8_t f_buf[kDftM * kStrip];
 
@@ -848,7 +853,7 @@ LYNX_NOINLINE void dft_repair_foreign_coset2_subpkt(const lynx_internal::KernelT
                                                     const uint8_t* const*             src_p,
                                                     uint8_t* const                    dst_p[kDftM],
                                                     size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kStrip = 128u;
+    static constexpr size_t kStrip = 64u;
     alignas(64) uint8_t zero_s[kStrip] = {};
     alignas(64) uint8_t f0_buf[kDftM * kStrip];
     alignas(64) uint8_t f1_buf[kDftM * kStrip];
@@ -926,7 +931,7 @@ LYNX_NOINLINE void dft_repair_phase2_run_coset2_batched(const DftPlan&          
                                                         uint32_t                          r_cnt,
                                                         uint8_t*                          target_out,
                                                         size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kStrip = 192u; /* 3xZMM: 31 * 192 = 5,952 B (< 6.5 KiB frame!) */
+    static constexpr size_t kStrip = 96u;  /* 31 * 96 = 2,976 B (< 3.4 KiB frame, B = 96/subpacket_bytes >= 1!) */
     alignas(64) uint8_t zero_s[kStrip] = {};
     alignas(64) uint8_t f_buf[kDftM * kStrip];
     alignas(64) uint8_t tmp_out[kDftM * kStrip];
@@ -1200,24 +1205,24 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     // Row-15 zero-extra-I/O witness check (strictly BEFORE mutating a single byte of target_out!).
     if (verify_row15_witness) {
         const uint8_t bf15 = plan.beta_pow15[target];
-        uint32_t wit_nodes[kMaxNodes];
-        uint8_t wit_coeffs[kMaxNodes];
+        uint32_t wit_nodes[kDftMaxTotalNodes];
+        uint8_t wit_coeffs[kDftMaxTotalNodes];
         uint32_t wit_cnt = 0u;
         for (uint32_t j = 0u; j < plan.n; ++j) {
             if (j == target) {
                 continue;
             }
             const uint8_t c = static_cast<uint8_t>(plan.beta_pow15[j] ^ bf15);
-            if (c != 0u) {
+            if (c != 0u && wit_cnt < kDftMaxTotalNodes) {
                 wit_nodes[wit_cnt] = j;
                 wit_coeffs[wit_cnt] = c;
                 ++wit_cnt;
             }
         }
-        static constexpr size_t kWitStrip = 1024u;
+        static constexpr size_t kWitStrip = 256u;
         alignas(64) uint8_t witness_acc[kWitStrip];
-        const uint8_t* wit_base[kMaxNodes];
-        const uint8_t* wit_ptrs[kMaxNodes];
+        const uint8_t* wit_base[kDftMaxTotalNodes];
+        const uint8_t* wit_ptrs[kDftMaxTotalNodes];
 
         for (uint32_t c2 = 0u; c2 < z2_lim; ++c2) {
             for (uint32_t c1 = 0u; c1 < kDftM; ++c1) {
@@ -1266,9 +1271,9 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
 
     // Partition helpers by group g and precompute packed ratio^row matrices [15][cnt_g] ONCE!
     // Packing all 4 groups sequentially into `g_coef_pool[15 * 256]` keeps stack < 9 KiB!
-    uint8_t  g_nodes[kDftMaxGroups][kMaxNodes];
+    uint8_t  g_nodes[kDftMaxGroups][kDftMaxGroupSize];
     uint32_t g_cnt[kDftMaxGroups] = {0u, 0u, 0u, 0u};
-    uint8_t  g_coef_pool[kDftM * kMaxNodes];
+    uint8_t  g_coef_pool[kDftM * kDftMaxTotalNodes];
     uint8_t* g_coef[kDftMaxGroups] = {g_coef_pool, g_coef_pool, g_coef_pool, g_coef_pool};
     const uint8_t inv_bf = gf8_inv(plan.beta[target]);
     for (uint32_t j = 0u; j < plan.n; ++j) {
@@ -1276,6 +1281,9 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
             continue;
         }
         const uint32_t gj = plan.node_group[j];
+        if (gj >= kDftMaxGroups || g_cnt[gj] >= kDftMaxGroupSize) {
+            continue;
+        }
         const uint32_t ci = g_cnt[gj]++;
         g_nodes[gj][ci] = static_cast<uint8_t>(j);
     }
@@ -1861,7 +1869,7 @@ LYNX_NOINLINE LynxResult dft_verify_compact_fiber(const DftPlan&                
                                                   const DftGroupPartition&          gp,
                                                   const uint8_t* const*             shards,
                                                   size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kFBufBytes = 8192u;
+    static constexpr size_t kFBufBytes = 3840u;
     alignas(64) uint8_t fbuf[kFBufBytes];
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* dst_p[kDftMaxGroupSize];
@@ -1972,9 +1980,9 @@ LYNX_NOINLINE LynxResult dft_verify_compact_wide(const DftPlan&                 
                                                  const DftGroupPartition&          gp,
                                                  const uint8_t* const*             shards,
                                                  size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kSyndBytes = 8192u;
+    static constexpr size_t kSyndBytes = 3840u;
     alignas(64) uint8_t synd[kSyndBytes];
-    const size_t strip = (plan.r <= 16u) ? size_t{512u} : size_t{256u};
+    const size_t strip = (plan.r <= 16u) ? size_t{240u} : size_t{128u};
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* s_ptrs[kDftMaxGroupSize];
     uint32_t row_sh[kDftMaxGroupSize];

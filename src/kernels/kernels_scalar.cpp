@@ -2016,7 +2016,7 @@ LYNX_NOINLINE void e16_xor_mul_gamma_pow_aos_scalar(
             v31[0] = static_cast<uint8_t>(x[13] ^ x[15]);
             v31[1] = x[14];
             v31[2] = x[15];
-            for (std::size_t i = 0u; i < 16u; ++i) {
+            for (std::size_t i = 16u; i-- > 0u;) {
                 uint8_t acc = scalar_gf8_mul_byte(0x07u, x[i]);
                 acc = static_cast<uint8_t>(acc ^ scalar_gf8_mul_byte(0x06u, v31[i]));
                 if (i >= 3u) acc = static_cast<uint8_t>(acc ^ x[i - 3u] ^ v31[i - 3u]);
@@ -2027,7 +2027,7 @@ LYNX_NOINLINE void e16_xor_mul_gamma_pow_aos_scalar(
             const std::size_t s = static_cast<std::size_t>(exp_pow);
             uint8_t v[16] = {};
             for (std::size_t i = 0u; i < s; ++i) v[i] = x[16u - s + i];
-            for (std::size_t i = 0u; i < 16u; ++i) {
+            for (std::size_t i = 16u; i-- > 0u;) {
                 uint8_t zs = scalar_gf8_mul_byte(0x06u, v[i]);
                 if (i >= s)  zs = static_cast<uint8_t>(zs ^ x[i - s]);
                 if (i >= 3u) zs = static_cast<uint8_t>(zs ^ v[i - 3u]);

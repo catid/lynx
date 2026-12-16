@@ -1848,6 +1848,12 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx512(
     alignas(64) uint8_t x_lo[kAvx512Gf16AccStride];
     alignas(64) uint8_t x_hi[kAvx512Gf16AccStride];
     alignas(64) uint8_t x_01[kAvx512Gf16AccStride];
+    uint8_t* xl   = x_lo;
+    uint8_t* xh   = x_hi;
+    uint8_t* x01p = x_01;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(xl), "+r"(xh), "+r"(x01p));
+#endif
 
     for (std::size_t off = 0u; off < n; off += kAvx512Gf16Strip) {
         const std::size_t rem     = n - off;
@@ -1881,20 +1887,20 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx512(
                             const __m512i s1  = _mm512_shuffle_epi8(_mm512_loadu_si512(inp + i + 64u), deint);
                             const __m512i vx0 = _mm512_unpacklo_epi64(s0, s1);
                             const __m512i vx1 = _mm512_unpackhi_epi64(s0, s1);
-                            _mm512_store_si512(x_lo + li, vx0);
-                            _mm512_store_si512(x_hi + li, vx1);
-                            _mm512_store_si512(x_01 + li, _mm512_xor_si512(vx0, vx1));
+                            _mm512_store_si512(xl + li, vx0);
+                            _mm512_store_si512(xh + li, vx1);
+                            _mm512_store_si512(x01p + li, _mm512_xor_si512(vx0, vx1));
                         }
                     } else {
                         for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
                             const __m512i s0  = _mm512_shuffle_epi8(_mm512_loadu_si512(inp + i), deint);
                             const __m512i s1  = _mm512_shuffle_epi8(_mm512_loadu_si512(inp + i + 64u), deint);
-                            _mm512_store_si512(x_lo + li, _mm512_unpacklo_epi64(s0, s1));
-                            _mm512_store_si512(x_hi + li, _mm512_unpackhi_epi64(s0, s1));
+                            _mm512_store_si512(xl + li, _mm512_unpacklo_epi64(s0, s1));
+                            _mm512_store_si512(xh + li, _mm512_unpackhi_epi64(s0, s1));
                         }
                     }
                     for (std::size_t j = 0u; j < rb; ++j) {
-                        if (cf[j] != 0u) avx512_gf16_lane_mac(acc_lo[j], acc_hi[j], x_lo, x_hi, x_01, cf[j], lane_b);
+                        if (cf[j] != 0u) avx512_gf16_lane_mac(acc_lo[j], acc_hi[j], xl, xh, x01p, cf[j], lane_b);
                     }
                 }
                 for (std::size_t j = 0u; j < rb; ++j) {
@@ -1985,8 +1991,13 @@ LYNX_NOINLINE void gf16_lincomb_avx512(
         return;
     }
 
-    alignas(64) uint8_t acc_lo[kAvx512Gf16R1Stride];
-    alignas(64) uint8_t acc_hi[kAvx512Gf16R1Stride];
+    alignas(64) uint8_t acc_lo_buf[kAvx512Gf16R1Stride];
+    alignas(64) uint8_t acc_hi_buf[kAvx512Gf16R1Stride];
+    uint8_t* acc_lo = acc_lo_buf;
+    uint8_t* acc_hi = acc_hi_buf;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(acc_lo), "+r"(acc_hi));
+#endif
 
     for (std::size_t off = 0u; off < n; off += kAvx512Gf16R1Strip) {
         const std::size_t rem     = n - off;

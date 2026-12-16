@@ -3994,11 +3994,17 @@ void LYNX_CALL cyc_mt_subk_repair_task(
     uint8_t* const wbase = ctx->workers_base + static_cast<size_t>(worker) * ctx->geom.worker_stride_bytes;
 
     const size_t total_sub = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha);
-    auto** w_sub_grid = start_u8_ptr_array(wbase, total_sub);
-    auto** w_rows = static_cast<const uint8_t* const**>(
-        memmove(wbase + total_sub * sizeof(const uint8_t*),
-                wbase + total_sub * sizeof(const uint8_t*),
-                static_cast<size_t>(plan.n) * sizeof(const uint8_t* const*)));
+    using T16PlaneRow = const uint8_t*[kT16Alpha];
+    T16PlaneRow* const w_t16_planes = is_t16_profile(plan.profile)
+        ? static_cast<T16PlaneRow*>(memmove(wbase, wbase, static_cast<size_t>(kT16N) * sizeof(T16PlaneRow)))
+        : nullptr;
+    auto** w_sub_grid = is_t16_profile(plan.profile) ? nullptr : start_u8_ptr_array(wbase, total_sub);
+    auto** w_rows = is_t16_profile(plan.profile)
+        ? nullptr
+        : static_cast<const uint8_t* const**>(
+              memmove(wbase + total_sub * sizeof(const uint8_t*),
+                      wbase + total_sub * sizeof(const uint8_t*),
+                      static_cast<size_t>(plan.n) * sizeof(const uint8_t* const*)));
 
     uint8_t* const stage_base = wbase + ctx->geom.ptr_block_bytes;
     void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
@@ -4024,7 +4030,7 @@ void LYNX_CALL cyc_mt_subk_repair_task(
         uint64_t units_read = 0u;
 
         if (is_t16_profile(plan.profile)) {
-            const uint8_t* helper_planes[kT16N][kT16Alpha];
+            T16PlaneRow* const helper_planes = w_t16_planes;
             if (ctx->target_count == 1u) {
                 const uint32_t tgt = ctx->targets_local[0];
                 const uint32_t grp = t16_ext_group(tgt);

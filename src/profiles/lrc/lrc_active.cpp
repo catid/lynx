@@ -39,7 +39,7 @@ void init_identity_pkt_order(uint32_t alpha, LrcPlan* plan) noexcept {
 }
 
 /* Build Part 1 GF(2^8) (0x11D) orbit G_A[9][4], G_B[9][4] (slot 0 = (0,0,0,0), seed (35,180,247,161)). */
-void build_part1_aes_orbit(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
+void build_part1_gf8_orbit(uint8_t ga[9][4], uint8_t gb[9][4]) noexcept {
     std::memset(ga[0], 0, 4u);
     std::memset(gb[0], 0, 4u);
     uint8_t a = 35u, b = 180u, c = 247u, d = 161u;
@@ -1712,9 +1712,9 @@ void eval_13g_80x_plane(
         return;
     }
 
-    /* Exact Profile 308 generator matrix c8[4][16] (kScales13 * AES orbit). */
+    /* Exact Profile 308 generator matrix c8[4][16] (kScales13 * GF(2^8) 0x11D orbit). */
     uint8_t ga[9][4], gb[9][4];
-    build_part1_aes_orbit(ga, gb);
+    build_part1_gf8_orbit(ga, gb);
     static constexpr uint8_t kScales13[4] = {221u, 152u, 1u, 1u};
     uint8_t mat[4 * 16];
     for (uint32_t row = 0u; row < 4u; ++row) {
@@ -1990,7 +1990,7 @@ LynxResult init_active_plan(
                                 LYNX_CAP_LEAVES;
 
         uint8_t ga[9][4], gb[9][4];
-        build_part1_aes_orbit(ga, gb);
+        build_part1_gf8_orbit(ga, gb);
         static constexpr uint8_t kScales13[4] = {221u, 152u, 1u, 1u};
         for (uint32_t i = 0u; i < 8u; ++i) {
             for (uint32_t row = 0u; row < 4u; ++row) {
@@ -2020,7 +2020,7 @@ LynxResult init_active_plan(
                                 LYNX_CAP_BDD | LYNX_CAP_SCRUB | LYNX_CAP_LEAVES;
 
         uint8_t ga[9][4], gb[9][4];
-        build_part1_aes_orbit(ga, gb);
+        build_part1_gf8_orbit(ga, gb);
         static constexpr uint8_t kScales28[4] = {1u, 1u, 220u, 220u};
         for (uint32_t i = 0u; i < 8u; ++i) {
             for (uint32_t row = 0u; row < 4u; ++row) {

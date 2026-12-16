@@ -1564,8 +1564,8 @@ void dft257_split_fwd_batch(const F2Plan&                     plan,
     uint8_t* A_lo = work + 0u * blk256;
     uint8_t* A_hi = work + 1u * blk256;
     uint8_t* s_nat = work + 2u * blk256;
-    alignas(64) uint8_t in0_lo[1024u];
-    alignas(64) uint8_t in0_hi[1024u];
+    alignas(64) uint8_t in0_lo[1024u] = {};
+    alignas(64) uint8_t in0_hi[1024u] = {};
 
     if (B >= 2u && !is_odd_tail) {
         // work has >= 767 * B * len bytes; s_nat starts at 256 * B * len leaving 511 * B * len >= 257 * B * len!

@@ -1992,37 +1992,198 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                                  isa_name(kt.isa), pw, len);
                     return false;
                 }
+                /* B-P2-01: Exact in-place alias (dst == src): dst_new = src ^ (gamma^pw * src). */
+                std::vector<uint8_t> inp = src;
+                std::vector<uint8_t> inp_want = src;
+                kt.e16_xor_mul_gamma_pow_aos(pw, inp.data() + off, inp.data() + off, len);
+                ref_kt.e16_xor_mul_gamma_pow_aos(pw, src.data() + off, inp_want.data() + off, len);
+                if (inp != inp_want || !check_canaries(inp, off, len, "e16_xor_mul_gamma_pow_aos_inplace")) {
+                    std::fprintf(stderr, "FAIL [%s]: e16_xor_mul_gamma_pow_aos in-place alias exp=%u len=%zu\n",
+                                 isa_name(kt.isa), pw, len);
+                    return false;
+                }
             }
         }
 
-        const uint32_t wire_dims[] = {2u, 3u, 6u, 8u, 12u, 15u, 16u};
-        const std::size_t wire_nsts[] = {1u, 4u, 15u, 16u, 17u, 31u, 32u, 33u, 48u, 63u, 64u, 65u, 96u};
+        /* B-P1-01: Full dim=1..16 x tight/non-tight stride x n_st=0 + n_st=1..15..65 sweep
+         * on tight end-aligned unpadded buffers with an independent coupled-recurrence residual
+         * oracle Y_{i,j} ^ gamma * sum_k B_{i,k} Y_{j,k} == R_{i,j} over E_16! */
+        auto ref_gf8_inv = [](uint8_t x) -> uint8_t {
+            if (x == 0u) return 0u;
+            uint8_t r = 1u, b = x, e = 254u;
+            while (e != 0u) {
+                if ((e & 1u) != 0u) r = ref_gf8_mul(r, b);
+                b = ref_gf8_mul(b, b);
+                e = static_cast<uint8_t>(e >> 1u);
+            }
+            return r;
+        };
+        auto build_valid_wire_inv = [&](uint32_t dim, std::vector<uint8_t>& B, std::vector<uint8_t>& inv) -> bool {
+            const uint32_t dim2 = dim * dim;
+            auto sq_mm = [&](const uint8_t* A, const uint8_t* M, uint8_t* C) {
+                std::fill(C, C + dim2, uint8_t(0u));
+                for (uint32_t i = 0u; i < dim; ++i) {
+                    for (uint32_t k = 0u; k < dim; ++k) {
+                        const uint8_t a = A[i * dim + k];
+                        if (a == 0u) continue;
+                        for (uint32_t j = 0u; j < dim; ++j) {
+                            C[i * dim + j] = static_cast<uint8_t>(C[i * dim + j] ^ ref_gf8_mul(a, M[k * dim + j]));
+                        }
+                    }
+                }
+            };
+            for (uint32_t attempt = 0u; attempt < 32u; ++attempt) {
+                if (attempt < 24u) {
+                    fill_rand(B.data(), dim2, rng);
+                } else {
+                    std::fill(B.begin(), B.end(), uint8_t(0u));
+                }
+                uint8_t Bp[9][256] = {};
+                for (uint32_t i = 0u; i < dim; ++i) Bp[0][i * dim + i] = 1u;
+                for (uint32_t p = 1u; p <= 8u; ++p) sq_mm(Bp[p - 1u], B.data(), Bp[p]);
+
+                /* m_sys = I + T^13 + T^14 + 0x07 * T^16 (since gamma^16 + gamma^3 + gamma^2 + 0x07 == 0) */
+                std::vector<uint8_t> sys(static_cast<std::size_t>(dim2) * dim2, 0u);
+                for (uint32_t u = 0u; u < dim; ++u) {
+                    for (uint32_t v = 0u; v < dim; ++v) {
+                        uint8_t* out_row = sys.data() + static_cast<std::size_t>(u * dim + v) * dim2;
+                        out_row[u * dim + v] ^= 1u;
+                        for (uint32_t a = 0u; a < dim; ++a) {
+                            for (uint32_t b = 0u; b < dim; ++b) {
+                                const uint8_t t13 = ref_gf8_mul(Bp[7][u * dim + b], Bp[6][v * dim + a]);
+                                const uint8_t t14 = ref_gf8_mul(Bp[7][u * dim + a], Bp[7][v * dim + b]);
+                                const uint8_t t16 = ref_gf8_mul(0x07u, ref_gf8_mul(Bp[8][u * dim + a], Bp[8][v * dim + b]));
+                                out_row[a * dim + b] = static_cast<uint8_t>(out_row[a * dim + b] ^ t13 ^ t14 ^ t16);
+                            }
+                        }
+                    }
+                }
+                std::fill(inv.begin(), inv.end(), uint8_t(0u));
+                for (uint32_t r = 0u; r < dim2; ++r) inv[static_cast<std::size_t>(r) * dim2 + r] = 1u;
+                bool ok = true;
+                for (uint32_t col = 0u; col < dim2; ++col) {
+                    uint32_t piv = col;
+                    while (piv < dim2 && sys[static_cast<std::size_t>(piv) * dim2 + col] == 0u) ++piv;
+                    if (piv == dim2) { ok = false; break; }
+                    if (piv != col) {
+                        for (uint32_t c = 0u; c < dim2; ++c) {
+                            std::swap(sys[static_cast<std::size_t>(col) * dim2 + c], sys[static_cast<std::size_t>(piv) * dim2 + c]);
+                            std::swap(inv[static_cast<std::size_t>(col) * dim2 + c], inv[static_cast<std::size_t>(piv) * dim2 + c]);
+                        }
+                    }
+                    const uint8_t sc = ref_gf8_inv(sys[static_cast<std::size_t>(col) * dim2 + col]);
+                    for (uint32_t c = col; c < dim2; ++c) sys[static_cast<std::size_t>(col) * dim2 + c] = ref_gf8_mul(sys[static_cast<std::size_t>(col) * dim2 + c], sc);
+                    for (uint32_t c = 0u; c < dim2; ++c)   inv[static_cast<std::size_t>(col) * dim2 + c] = ref_gf8_mul(inv[static_cast<std::size_t>(col) * dim2 + c], sc);
+                    for (uint32_t r = 0u; r < dim2; ++r) {
+                        if (r == col) continue;
+                        const uint8_t f = sys[static_cast<std::size_t>(r) * dim2 + col];
+                        if (f == 0u) continue;
+                        for (uint32_t c = col; c < dim2; ++c) sys[static_cast<std::size_t>(r) * dim2 + c] ^= ref_gf8_mul(f, sys[static_cast<std::size_t>(col) * dim2 + c]);
+                        for (uint32_t c = 0u; c < dim2; ++c)   inv[static_cast<std::size_t>(r) * dim2 + c] ^= ref_gf8_mul(f, inv[static_cast<std::size_t>(col) * dim2 + c]);
+                    }
+                }
+                if (ok) return true;
+            }
+            return false;
+        };
+
+        const std::size_t wire_nsts[] = {
+            1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u,
+            16u, 17u, 31u, 32u, 33u, 48u, 63u, 64u, 65u
+        };
         std::vector<uint8_t> work_got(327680u, 0u), work_want(327680u, 0u);
-        for (const uint32_t dim : wire_dims) {
+        for (uint32_t dim = 1u; dim <= 16u; ++dim) {
             const uint32_t dim2 = dim * dim;
             std::vector<uint8_t> B(dim2), inv(static_cast<std::size_t>(dim2) * dim2);
-            fill_rand(B.data(), B.size(), rng);
-            fill_rand(inv.data(), inv.size(), rng);
-            const std::size_t strides[2] = {static_cast<std::size_t>(dim), 16u};
-            for (const std::size_t m_stride : strides) {
-                if (m_stride < dim) continue;
+            if (!build_valid_wire_inv(dim, B, inv)) {
+                std::fprintf(stderr, "FAIL [%s]: failed to build nonsingular wire inv for dim=%u\n", isa_name(kt.isa), dim);
+                return false;
+            }
+
+            /* Verify n_st == 0 is a strict no-op! */
+            {
+                std::vector<uint8_t> noop_buf(static_cast<std::size_t>(dim2) * 16u, kCanary);
+                const std::vector<uint8_t> noop_snap = noop_buf;
+                kt.t16_wire_reciprocal(dim, B.data(), inv.data(), noop_buf.data(),
+                                       work_got.data(), dim, 0u, 16u);
+                if (noop_buf != noop_snap) {
+                    std::fprintf(stderr, "FAIL [%s]: t16_wire_reciprocal n_st=0 mutated D_aos at dim=%u\n", isa_name(kt.isa), dim);
+                    return false;
+                }
+            }
+
+            std::size_t strides[3] = {dim, (dim < 16u) ? (dim + 1u) : dim, 16u};
+            for (uint32_t si = 0u; si < 3u; ++si) {
+                const std::size_t m_stride = strides[si];
+                bool dup_stride = false;
+                for (uint32_t prev = 0u; prev < si; ++prev) {
+                    if (strides[prev] == m_stride) dup_stride = true;
+                }
+                if (dup_stride) continue;
+
                 for (const std::size_t n_st : wire_nsts) {
-                    if (dim != 6u && dim != 16u && (n_st != 15u && n_st != 17u && n_st != 65u)) {
-                        continue;
-                    }
-                    const std::size_t tile_bytes = (n_st + 2u) * 16u;
-                    const std::size_t daos_bytes = m_stride * m_stride * tile_bytes;
-                    std::vector<uint8_t> d_got(daos_bytes), d_want(daos_bytes);
-                    fill_rand(d_got.data(), daos_bytes, rng);
-                    d_want = d_got;
-                    kt.t16_wire_reciprocal(dim, B.data(), inv.data(), d_got.data(),
+                    const std::size_t tile_bytes = n_st * 16u; /* Tight unpadded tile_bytes! */
+                    const std::size_t unalign_off = (n_st & 1u) ? (kGuard + 1u) : (kGuard + 7u);
+                    const std::size_t active_span = ((static_cast<std::size_t>(dim - 1u) * m_stride + (dim - 1u)) + 1u) * tile_bytes;
+                    const std::size_t alloc_bytes = unalign_off + active_span; /* Tight end: 0 trailing bytes after last cell! */
+                    std::vector<uint8_t> raw_got(alloc_bytes, kCanary), raw_want(alloc_bytes, kCanary);
+                    fill_rand(raw_got.data() + unalign_off, active_span, rng);
+                    raw_want = raw_got;
+                    const std::vector<uint8_t> rhs_snap(raw_got.data() + unalign_off, raw_got.data() + alloc_bytes);
+
+                    kt.t16_wire_reciprocal(dim, B.data(), inv.data(), raw_got.data() + unalign_off,
                                            work_got.data(), m_stride, n_st, tile_bytes);
-                    ref_kt.t16_wire_reciprocal(dim, B.data(), inv.data(), d_want.data(),
+                    ref_kt.t16_wire_reciprocal(dim, B.data(), inv.data(), raw_want.data() + unalign_off,
                                                work_want.data(), m_stride, n_st, tile_bytes);
-                    if (d_got != d_want) {
+                    if (raw_got != raw_want) {
                         std::fprintf(stderr, "FAIL [%s]: t16_wire_reciprocal dim=%u stride=%zu n_st=%zu\n",
                                      isa_name(kt.isa), dim, m_stride, n_st);
                         return false;
+                    }
+                    for (std::size_t g = 0u; g < unalign_off; ++g) {
+                        if (raw_got[g] != kCanary) {
+                            std::fprintf(stderr, "FAIL [%s]: t16_wire_reciprocal leading canary clobbered dim=%u n_st=%zu\n",
+                                         isa_name(kt.isa), dim, n_st);
+                            return false;
+                        }
+                    }
+
+                    const uint8_t* y_base = raw_got.data() + unalign_off;
+                    if (m_stride > dim) {
+                        for (uint32_t i = 0u; i + 1u < dim; ++i) {
+                            for (std::size_t c = dim; c < m_stride; ++c) {
+                                const std::size_t pad_off = (static_cast<std::size_t>(i) * m_stride + c) * tile_bytes;
+                                if (std::memcmp(y_base + pad_off, rhs_snap.data() + pad_off, tile_bytes) != 0) {
+                                    std::fprintf(stderr, "FAIL [%s]: t16_wire_reciprocal clobbered stride gap dim=%u stride=%zu\n",
+                                                 isa_name(kt.isa), dim, m_stride);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    if (m_stride == dim && (n_st == 1u || n_st == 7u || n_st == 15u || n_st == 17u || n_st == 65u)) {
+                        std::vector<uint8_t> lin(tile_bytes), glin(tile_bytes);
+                        for (uint32_t i = 0u; i < dim; ++i) {
+                            for (uint32_t j = 0u; j < dim; ++j) {
+                                std::fill(lin.begin(), lin.end(), uint8_t(0u));
+                                for (uint32_t k = 0u; k < dim; ++k) {
+                                    const uint8_t bik = B[i * dim + k];
+                                    if (bik == 0u) continue;
+                                    const uint8_t* y_jk = y_base + (static_cast<std::size_t>(j) * m_stride + k) * tile_bytes;
+                                    ref_kt.gf8_muladd(lin.data(), y_jk, bik, tile_bytes);
+                                }
+                                ref_kt.e16_mul_gamma_aos(lin.data(), glin.data(), tile_bytes);
+                                const uint8_t* y_ij = y_base + (static_cast<std::size_t>(i) * m_stride + j) * tile_bytes;
+                                const uint8_t* r_ij = rhs_snap.data() + (static_cast<std::size_t>(i) * m_stride + j) * tile_bytes;
+                                for (std::size_t b = 0u; b < tile_bytes; ++b) {
+                                    if (static_cast<uint8_t>(y_ij[b] ^ glin[b]) != r_ij[b]) {
+                                        std::fprintf(stderr, "FAIL [%s]: t16_wire_reciprocal algebraic residual mismatch dim=%u n_st=%zu cell=(%u,%u)\n",
+                                                     isa_name(kt.isa), dim, n_st, i, j);
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

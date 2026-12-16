@@ -1,3 +1,4 @@
+#include <new>
 /*
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
@@ -263,15 +264,19 @@ bool compute_scalar_syndromes(
  * vectors across ALL symbol lanes in a single pass over `0..num_syms-1`,
  * also returning the row-reduced echelon basis and pivot row indices for Generalized MK.
  */
-uint32_t extract_syndrome_basis(
+LYNX_NOINLINE uint32_t extract_syndrome_basis(
     uint8_t* const* syn_rows,
     uint32_t        m_rows,
     std::size_t     num_syms,
     uint32_t        bits,
     uint32_t        max_dim,
     uint16_t        out_basis[kMaxBasisDim][kMaxScalarSynRows],
-    uint16_t        out_echelon[kMaxBasisDim][kMaxScalarSynRows],
-    uint32_t        out_piv_row[kMaxBasisDim]) noexcept {
+    uint16_t        (*caller_echelon)[kMaxScalarSynRows] = nullptr,
+    uint32_t*       caller_piv_row = nullptr) noexcept {
+    uint16_t local_echelon[kMaxBasisDim][kMaxScalarSynRows];
+    uint32_t local_piv_row[kMaxBasisDim];
+    auto* const out_echelon = (caller_echelon != nullptr) ? caller_echelon : local_echelon;
+    uint32_t* const out_piv_row = (caller_piv_row != nullptr) ? caller_piv_row : local_piv_row;
     if (max_dim > kMaxBasisDim) {
         max_dim = kMaxBasisDim;
     }
@@ -2414,8 +2419,6 @@ bool find_scalar_error_support(
     /* Project-first basis extraction when s > 0 so pure-erasure lanes never consume basis slots! */
     uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
     uint16_t proj_basis[kMaxBasisDim][kMaxScalarSynRows];
-    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
-    uint32_t piv_row[kMaxBasisDim];
     uint32_t basis_dim = 0u;
     uint32_t proj_dim  = 0u;
 
@@ -2424,6 +2427,8 @@ bool find_scalar_error_support(
     uint16_t h_proj_cache[64][24];
     const bool use_proj_cache = (er_cnt > 0u && plan->n <= 64u && m_rows <= 24u);
 
+    uint16_t echelon[kMaxBasisDim][kMaxScalarSynRows];
+    uint32_t piv_row[kMaxBasisDim];
     if (er_cnt == 0u) {
         basis_dim = extract_syndrome_basis(
             ctx->syn_rows, m_rows, num_syms, bits, kMaxBasisDim, syn_basis, echelon, piv_row);
@@ -3853,10 +3858,8 @@ LynxResult lrc_p308_auth_locate_e3(
 
         /* Extract Vandermonde basis lanes across ALL byte offsets */
         uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-        uint16_t syn_ech[kMaxBasisDim][kMaxScalarSynRows];
-        uint32_t syn_piv[kMaxBasisDim];
         const uint32_t basis_dim = extract_syndrome_basis(
-            syn_rows, 6u, shard_bytes, 8u, 6u, syn_basis, syn_ech, syn_piv);
+            syn_rows, 6u, shard_bytes, 8u, 6u, syn_basis);
         sctx.syn_basis = syn_basis;
         sctx.basis_dim = basis_dim;
         const uint32_t num_probes = (basis_dim == 1u) ? 1u : 19u;
@@ -3872,11 +3875,11 @@ LynxResult lrc_p308_auth_locate_e3(
             locate_p308_18probe_collect(plan, syn_probe, &clist);
 
             /* 1. Test w <= 2 candidates immediately (distance-6 uniqueness gives 1-shot accept or terminal reject). */
-            uint32_t w3_indices[32];
+            uint32_t w3_indices[16];
             uint32_t w3_cnt = 0u;
             for (uint32_t ci = 0u; ci < clist.count && !sctx.terminal_digest_reject; ++ci) {
                 if (clist.len[ci] == 3u) {
-                    if (w3_cnt < 32u) {
+                    if (w3_cnt < 16u) {
                         w3_indices[w3_cnt++] = ci;
                     }
                     continue;
@@ -3892,10 +3895,10 @@ LynxResult lrc_p308_auth_locate_e3(
 
             /* 2. 16-lane strip-batched SIMD SHA-256 disambiguation (+0 B workspace, 16/16 AVX-512 lanes)! */
             if (w3_cnt >= 2u && auth != nullptr) {
-                uint32_t valid_ci[32];
-                uint8_t  valid_coeff[32][3][6];
-                uint32_t valid_nz[32][8];
-                uint32_t valid_aw[32];
+                uint32_t valid_ci[16];
+                uint8_t  valid_coeff[16][3][6];
+                uint32_t valid_nz[16][8];
+                uint32_t valid_aw[16];
                 uint32_t valid_cnt = 0u;
                 for (uint32_t wi = 0u; wi < w3_cnt; ++wi) {
                     const uint32_t ci = w3_indices[wi];
@@ -3925,13 +3928,16 @@ LynxResult lrc_p308_auth_locate_e3(
                 }
 
                 if (valid_cnt >= 2u) {
-                    alignas(64) uint8_t stack_strips[16u * 256u];
-                    const std::size_t ws_per_lane = (sub_ws_bytes / 16u) & ~std::size_t(63u);
-                    const bool use_ws_strips = (ws_per_lane >= 256u);
-                    const std::size_t strip_stride = use_ws_strips
-                        ? ((ws_per_lane >= 4096u) ? 4096u : ws_per_lane)
-                        : 256u;
-                    uint8_t* const strip_base = use_ws_strips ? sub_ws : stack_strips;
+                    static constexpr std::size_t kMbWsBytes =
+                        (sizeof(integrity::Sha256StripeMbStream) + 63u) & ~std::size_t(63u);
+                    if (sub_ws_bytes < kMbWsBytes + 16u * 64u) {
+                        return LYNX_WORKSPACE_TOO_SMALL;
+                    }
+                    auto* const mb_ptr =
+                        ::new (static_cast<void*>(sub_ws)) integrity::Sha256StripeMbStream;
+                    uint8_t* const strip_base = sub_ws + kMbWsBytes;
+                    const std::size_t ws_per_lane = ((sub_ws_bytes - kMbWsBytes) / 16u) & ~std::size_t(63u);
+                    const std::size_t strip_stride = (ws_per_lane >= 4096u) ? 4096u : ws_per_lane;
 
                     for (uint32_t base = 0u; base < valid_cnt && !located && !sctx.terminal_digest_reject; ) {
                         uint32_t batch_vi[16];
@@ -3950,7 +3956,7 @@ LynxResult lrc_p308_auth_locate_e3(
                             continue;
                         }
 
-                        integrity::Sha256StripeMbStream mb;
+                        integrity::Sha256StripeMbStream& mb = *mb_ptr;
                         const LynxResult irc = integrity::sha256_stripe_mb_init(
                             &mb, plan->wire_hash, auth->stripe_id, auth->generation,
                             active_b, 16u, shard_bytes, kref.isa);

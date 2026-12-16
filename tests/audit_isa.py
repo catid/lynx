@@ -78,8 +78,8 @@ BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+([0-9a-fA-F]+)\s+<")
 ZMM_STACK_MOVE_RE = re.compile(
     r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd])\b"
 )
-RSP_STACK_OPERAND_RE = re.compile(r"\(%rsp\)")
-RBP_STACK_OPERAND_RE = re.compile(r"\(%rbp\)")
+RSP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rsp[^)]*\)")
+RBP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rbp[^)]*\)")
 ARM64_INSN_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2}){3})\s+(\S+)(?:\s+(.*))?$"
 )
@@ -94,14 +94,17 @@ FORBIDDEN_ARM64_MNEM_RE = re.compile(
     r"cfinv|rmif|setf8|setf16|axflag|xaflag|"
     r"udot|sdot|usdot|sudot|ummla|smmla|usmmla|"
     r"bfdot|bfmmla|bfmlal[bt]|bfcvtn?2?|"
-    r"ptrue|pfalse|whilel[teos]|cnt[bhwd]|inc[bhwd]|rdvl|addvl|smstart|smstop|"
+    r"ptrue|pfalse|whilel[teos]|whilewr|whilerw|"
+    r"cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|sqinc[bhwdp]|uqinc[bhwdp]|sqdec[bhwdp]|uqdec[bhwdp]|"
+    r"rdvl|addvl|rdsvl|addsvl|rdspl|addspl|smstart|smstop|ctermeq|ctermne|"
+    r"frint32[xz]|frint64[xz]|wfet|wfit|sb|ld64b|st64b|st64bv0?|cpyfp[a-z]*|cpyp[a-z]*|setgp[a-z]*|"
     r"cas[abhlp]*|swp[abhl]*|ld(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*|"
     r"st(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*"
     r")$"
 )
 ARM64_FP16_ARITH_MNEM_RE = re.compile(
     r"^(?:"
-    r"f(?:add|sub|mul|mla|mls|mulx|nmul|madd|msub|nmadd|nmsub|div|abs|neg|sqrt|abd|"
+    r"f(?:mov|add|sub|mul|mla|mls|mulx|nmul|madd|msub|nmadd|nmsub|div|abs|neg|sqrt|abd|"
     r"max(?:nm)?(?:p|v)?|min(?:nm)?(?:p|v)?|addp|recp[esx]|rsqrt[es]|"
     r"cmp|cmpe|ccmp|ccmpe|csel|cmeq|cmge|cmgt|cmle|cmlt|acge|acgt|"
     r"rint[aimnpxz]|cvt[amnpsz][su])|"
@@ -1498,6 +1501,8 @@ def run_self_test() -> int:
         ("pmull2", "v0.8h, v1.16b, v2.16b"),
         ("fadd", "v0.4s, v1.4s, v2.4s"),
         ("fcvtl", "v0.4s, v1.4h"),
+        ("fmov", "s0, w0"),
+        ("fmov", "d0, x0"),
     ):
         rsn = check_arm64_neon_instruction(ok_m, ok_ops)
         if rsn is not None:
@@ -1520,6 +1525,17 @@ def run_self_test() -> int:
         ("ptrue", "p0.b"),
         ("eor", "z0.d, z1.d, z2.d"),
         ("casal", "w0, w1, [x2]"),
+        ("addsvl", "x0, x1, #0x1"),
+        ("rdsvl", "x0, #0x1"),
+        ("addspl", "x0, x1, #1"),
+        ("rdspl", "x0, #1"),
+        ("fmov", "h0, w0"),
+        ("fmov", "w0, h0"),
+        ("fmov", "v0.8h, #1.0"),
+        ("frint32x", "d0, d1"),
+        ("frint32z", "s0, s1"),
+        ("frint64x", "v0.2d, v1.2d"),
+        ("frint64z", "v0.4s, v1.4s"),
     ):
         if check_arm64_neon_instruction(bad_m, bad_ops) is None:
             failures.append(f"Non-ARMv8.0-A instruction '{bad_m} {bad_ops}' unexpectedly passed")
@@ -1540,6 +1556,63 @@ def run_self_test() -> int:
     sp_hits = scan_avx512_hot_loop_zmm_spills(spill_loop_fixture)
     if len(sp_hits) != 1 or "30: spill" not in sp_hits[0][1]:
         failures.append(f"Expected exact 1 hot-loop %zmm spill hit (0x30), got {sp_hits}")
+
+    indexed_spill_fixture = [
+        (
+            "indexed_spill_kernel",
+            [
+                (0x00, "movq", "movq %rsp,%rbp", "movq %rsp,%rbp", "00: fp"),
+                (0x10, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "10: xor0"),
+                (0x18, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "18: xor1"),
+                (0x20, "vmovdqa64", "vmovdqa64 %zmm5,0x40(%rsp,%rax,1)", "vmovdqa64 %zmm5,0x40(%rsp,%rax,1)", "20: idx_rsp"),
+                (0x28, "vmovdqa64", "vmovdqa64 -0x40(%rbp,%rax,1),%zmm6", "vmovdqa64 -0x40(%rbp,%rax,1),%zmm6", "28: idx_rbp"),
+                (0x30, "jne", "jne 10", "jne 10 <indexed_spill_kernel+0x10>", "30: backedge"),
+            ],
+        )
+    ]
+    idx_hits = scan_avx512_hot_loop_zmm_spills(indexed_spill_fixture)
+    if len(idx_hits) != 2:
+        failures.append(f"Expected 2 indexed %rsp/%rbp hot-loop spill hits, got {idx_hits}")
+
+    if find_arm64_objdump() is not None:
+        import struct
+        with tempfile.TemporaryDirectory() as td_arm:
+            text_bytes = struct.pack("<IIII", 0x04215820, 0x04BF5820, 0x1EE70000, 0x1E68C020)
+            shstrtab = b"\x00.text\x00.shstrtab\x00.symtab\x00.strtab\x00"
+            shstrtab_padded = shstrtab + (b"\x00" * ((8 - (len(shstrtab) % 8)) % 8))
+            strtab = b"\x00bad_post_v80\x00"
+            strtab_padded = strtab + (b"\x00" * ((8 - (len(strtab) % 8)) % 8))
+            sym0 = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
+            sym1 = struct.pack("<IBBHQQ", 1, 0x12, 0, 1, 0, len(text_bytes))
+            symtab = sym0 + sym1
+            off_text = 64
+            off_shstr = off_text + len(text_bytes)
+            off_str = off_shstr + len(shstrtab_padded)
+            off_sym = off_str + len(strtab_padded)
+            off_shdr = off_sym + len(symtab)
+            e_ident = b"\x7fELF\x02\x01\x01\x00" + (b"\x00" * 8)
+            ehdr = e_ident + struct.pack(
+                "<HHIQQQIHHHHHH",
+                1, 183, 1, 0, 0, off_shdr, 0, 64, 0, 0, 64, 5, 2
+            )
+            def shdr(name, stype, flags, addr, offset, size, link, info, align, entsize):
+                return struct.pack("<IIQQQQIIQQ", name, stype, flags, addr, offset, size, link, info, align, entsize)
+            shdrs = (
+                shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                + shdr(1, 1, 6, 0, off_text, len(text_bytes), 0, 0, 4, 0)
+                + shdr(7, 3, 0, 0, off_shstr, len(shstrtab), 0, 0, 1, 0)
+                + shdr(25, 3, 0, 0, off_str, len(strtab), 0, 0, 1, 0)
+                + shdr(17, 2, 0, 0, off_sym, len(symtab), 3, 1, 8, 24)
+            )
+            elf_p = Path(td_arm) / "post_v80_neg.o"
+            elf_p.write_bytes(ehdr + text_bytes + shstrtab_padded + strtab_padded + symtab + shdrs)
+            arm_errs: List[str] = []
+            arm_insns, arm_bad = audit_arm64_object(elf_p, arm_errs, False)
+            if arm_insns != 4 or arm_bad != 4:
+                failures.append(
+                    f"ARM64 encoded ELF negative fixture expected (4 insns, 4 violations), "
+                    f"got ({arm_insns}, {arm_bad}), errs={arm_errs}"
+                )
 
     clean_outer_fixture = [
         (

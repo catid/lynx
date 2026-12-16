@@ -1009,6 +1009,11 @@ LynxResult sha256_stripe_mb_update(
         mb->sticky_err = LYNX_INVALID_ARGUMENT;
         return LYNX_INVALID_ARGUMENT;
     }
+    AddrSpan ptr_arr_span{};
+    if (!make_addr_span(lane_ptrs, mb->count, sizeof(lane_ptrs[0]), &ptr_arr_span)) {
+        mb->sticky_err = LYNX_OVERFLOW;
+        return LYNX_OVERFLOW;
+    }
     for (std::size_t b = 0u; b < mb->count; ++b) {
         if (lane_ptrs[b] == nullptr) {
             mb->sticky_err = LYNX_INVALID_ARGUMENT;
