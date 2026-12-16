@@ -624,20 +624,29 @@ _PP_MASK64: int = (1 << 64) - 1
 _PP_SIGN64: int = 1 << 63
 _PP_INT64_MIN: int = -(1 << 63)
 _PP_INT64_MAX: int = (1 << 63) - 1
-# Typed C++20 [cpp.cond] value: (u64_bits, is_unsigned) representing intmax_t / uintmax_t.
-PPVal = Tuple[int, bool]
+# Typed C++20 [cpp.cond] AST value: (u64_bits_or_None, is_unsigned_or_None) separating static
+# intmax_t/uintmax_t signedness determination from runtime value evaluation (D7-P1-01 & D7-P1-02).
+PPNode = Tuple[Optional[int], Optional[bool]]
 
 
 def _pp_s64(u64: int) -> int:
     return (u64 - (1 << 64)) if (u64 & _PP_SIGN64) else u64
 
 
+def _pp_combine_uns(u1: Optional[bool], u2: Optional[bool]) -> Optional[bool]:
+    if u1 is True or u2 is True:
+        return True
+    if u1 is False and u2 is False:
+        return False
+    return None
+
+
 def _eval_pp_const_expr(expr: str) -> Optional[bool]:
-    """3-valued C++20 `[cpp.cond]` 64-bit `intmax_t`/`uintmax_t` constant-expression evaluator (D6-P1-02)."""
+    """3-valued C++20 `[cpp.cond]` 64-bit `intmax_t`/`uintmax_t` constant-expression evaluator."""
     tokens: List[Tuple[str, object]] = []
     pos = 0
     s = expr.strip()
-    if not s:
+    if not s or "++" in s or "--" in s:
         return None
     while pos < len(s):
         m = _PP_TOKEN_RE.match(s, pos)
@@ -681,101 +690,106 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         idx += 1
         return op_s
 
-    def parse_cond() -> Optional[PPVal]:
-        val = parse_lor()
+    def parse_cond() -> PPNode:
+        cond = parse_lor()
         if peek_op() == "?":
             consume_op("?")
-            t_val = parse_cond()
+            t_node = parse_cond()
             if peek_op() != ":":
                 raise ValueError("missing ':' in ternary")
             consume_op(":")
-            f_val = parse_cond()
-            # In C++ [expr.cond], both branches participate in usual arithmetic conversions (signedness!).
-            if t_val is None or f_val is None:
-                return None
-            res_uns = t_val[1] or f_val[1]
-            if val is None:
-                return (t_val[0], res_uns) if t_val[0] == f_val[0] else None
-            return (t_val[0] if val[0] != 0 else f_val[0], res_uns)
-        return val
+            f_node = parse_cond()
+            # Separate static operand signedness (participates across both branches per C++ [expr.cond])
+            # from short-circuited value selection so unevaluated `1 / 0` never taints the chosen branch (D7-P1-02).
+            res_uns = _pp_combine_uns(t_node[1], f_node[1])
+            if cond[0] is not None:
+                sel_val = t_node[0] if cond[0] != 0 else f_node[0]
+            else:
+                sel_val = t_node[0] if (t_node[0] is not None and t_node[0] == f_node[0]) else None
+            return (sel_val, res_uns)
+        return cond
 
-    def parse_lor() -> Optional[PPVal]:
+    def parse_lor() -> PPNode:
         left = parse_land()
         while peek_op() == "||":
             consume_op("||")
             right = parse_land()
-            if (left is not None and left[0] != 0) or (right is not None and right[0] != 0):
+            # Strict left-to-right C++ short-circuit: only LHS != 0 short-circuits an unknown/unevaluated RHS.
+            if left[0] is not None and left[0] != 0:
                 left = (1, False)
-            elif left is not None and left[0] == 0 and right is not None and right[0] == 0:
-                left = (0, False)
+            elif left[0] == 0 and right[0] is not None:
+                left = (int(right[0] != 0), False)
             else:
-                left = None
+                left = (None, False)
         return left
 
-    def parse_land() -> Optional[PPVal]:
+    def parse_land() -> PPNode:
         left = parse_bor()
         while peek_op() == "&&":
             consume_op("&&")
             right = parse_bor()
-            if (left is not None and left[0] == 0) or (right is not None and right[0] == 0):
+            # Strict left-to-right C++ short-circuit: only LHS == 0 short-circuits an unknown/unevaluated RHS.
+            if left[0] is not None and left[0] == 0:
                 left = (0, False)
-            elif left is not None and right is not None:
-                left = (1, False)
+            elif left[0] is not None and right[0] is not None:
+                left = (int(right[0] != 0), False)
             else:
-                left = None
+                left = (None, False)
         return left
 
-    def parse_bor() -> Optional[PPVal]:
+    def parse_bor() -> PPNode:
         left = parse_bxor()
         while peek_op() == "|":
             consume_op("|")
             right = parse_bxor()
-            left = None if (left is None or right is None) else ((left[0] | right[0]) & _PP_MASK64, left[1] or right[1])
+            c_uns = _pp_combine_uns(left[1], right[1])
+            val = None if (left[0] is None or right[0] is None) else ((left[0] | right[0]) & _PP_MASK64)
+            left = (val, c_uns)
         return left
 
-    def parse_bxor() -> Optional[PPVal]:
+    def parse_bxor() -> PPNode:
         left = parse_band()
         while peek_op() == "^":
             consume_op("^")
             right = parse_band()
-            left = None if (left is None or right is None) else ((left[0] ^ right[0]) & _PP_MASK64, left[1] or right[1])
+            c_uns = _pp_combine_uns(left[1], right[1])
+            val = None if (left[0] is None or right[0] is None) else ((left[0] ^ right[0]) & _PP_MASK64)
+            left = (val, c_uns)
         return left
 
-    def parse_band() -> Optional[PPVal]:
+    def parse_band() -> PPNode:
         left = parse_eq()
         while peek_op() == "&":
             consume_op("&")
             right = parse_eq()
-            left = None if (left is None or right is None) else ((left[0] & right[0]) & _PP_MASK64, left[1] or right[1])
+            c_uns = _pp_combine_uns(left[1], right[1])
+            val = None if (left[0] is None or right[0] is None) else ((left[0] & right[0]) & _PP_MASK64)
+            left = (val, c_uns)
         return left
 
-    def parse_eq() -> Optional[PPVal]:
+    def parse_eq() -> PPNode:
         left = parse_rel()
         while peek_op() in ("==", "!="):
             op_s = consume_op()
             right = parse_rel()
-            if left is None or right is None:
-                left = None
+            c_uns = _pp_combine_uns(left[1], right[1])
+            if left[0] is None or right[0] is None or c_uns is None:
+                left = (None, False)
             else:
-                if left[1] or right[1]:
-                    eq = left[0] == right[0]
-                else:
-                    eq = _pp_s64(left[0]) == _pp_s64(right[0])
+                eq = (left[0] == right[0]) if c_uns else (_pp_s64(left[0]) == _pp_s64(right[0]))
                 left = (int(eq if op_s == "==" else (not eq)), False)
         return left
 
-    def parse_rel() -> Optional[PPVal]:
+    def parse_rel() -> PPNode:
         left = parse_shift()
         while peek_op() in ("<", "<=", ">", ">="):
             op_s = consume_op()
             right = parse_shift()
-            if left is None or right is None:
-                left = None
+            c_uns = _pp_combine_uns(left[1], right[1])
+            if left[0] is None or right[0] is None or c_uns is None:
+                left = (None, False)
             else:
-                if left[1] or right[1]:
-                    a_c, b_c = left[0], right[0]
-                else:
-                    a_c, b_c = _pp_s64(left[0]), _pp_s64(right[0])
+                a_c, b_c = (left[0], right[0]) if c_uns else (_pp_s64(left[0]), _pp_s64(right[0]))
                 if op_s == "<":
                     res_b = a_c < b_c
                 elif op_s == "<=":
@@ -787,101 +801,82 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                 left = (int(res_b), False)
         return left
 
-    def parse_shift() -> Optional[PPVal]:
+    def parse_shift() -> PPNode:
         left = parse_add()
         while peek_op() in ("<<", ">>"):
             op_s = consume_op()
             right = parse_add()
-            if left is None or right is None:
-                left = None
+            l_uns = left[1]
+            if right[0] is None or right[1] is None:
+                left = (None, l_uns)
                 continue
             cnt = right[0] if right[1] else _pp_s64(right[0])
-            if cnt < 0 or cnt >= 64:
-                return None
-            if left[1]:
-                val_u = ((left[0] << cnt) & _PP_MASK64) if op_s == "<<" else (left[0] >> cnt)
-                left = (val_u, True)
+            if cnt < 0 or cnt >= 64 or left[0] is None:
+                left = (None, l_uns)
+                continue
+            if op_s == "<<":
+                # C++20 [expr.shift]: two's-complement modulo-2^64 left shift preserving LHS signedness (D7-P1-01).
+                left = ((left[0] << cnt) & _PP_MASK64, l_uns)
             else:
-                sa = _pp_s64(left[0])
-                if op_s == "<<":
-                    if sa < 0:
-                        return None
-                    shifted = sa << cnt
-                    if shifted > _PP_INT64_MAX:
-                        return None
-                    left = (shifted & _PP_MASK64, False)
+                if l_uns is None:
+                    left = (None, None)
+                elif l_uns:
+                    left = (left[0] >> cnt, True)
                 else:
-                    left = ((sa >> cnt) & _PP_MASK64, False)
+                    left = ((_pp_s64(left[0]) >> cnt) & _PP_MASK64, False)
         return left
 
-    def parse_add() -> Optional[PPVal]:
+    def parse_add() -> PPNode:
         left = parse_mul()
         while peek_op() in ("+", "-"):
             op_s = consume_op()
             right = parse_mul()
-            if left is None or right is None:
-                left = None
-            elif left[1] or right[1]:
-                val_u = ((left[0] + right[0]) if op_s == "+" else (left[0] - right[0])) & _PP_MASK64
-                left = (val_u, True)
+            c_uns = _pp_combine_uns(left[1], right[1])
+            if left[0] is None or right[0] is None:
+                left = (None, c_uns)
             else:
-                sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
-                res_s = (sa + sb) if op_s == "+" else (sa - sb)
-                if res_s < _PP_INT64_MIN or res_s > _PP_INT64_MAX:
-                    return None
-                left = (res_s & _PP_MASK64, False)
+                val_u = ((left[0] + right[0]) if op_s == "+" else (left[0] - right[0])) & _PP_MASK64
+                left = (val_u, c_uns)
         return left
 
-    def parse_mul() -> Optional[PPVal]:
+    def parse_mul() -> PPNode:
         left = parse_unary()
         while peek_op() in ("*", "/", "%"):
             op_s = consume_op()
             right = parse_unary()
-            if left is None or right is None:
-                left = None
-            elif left[1] or right[1]:
-                if op_s == "*":
-                    left = ((left[0] * right[0]) & _PP_MASK64, True)
-                elif right[0] == 0:
-                    return None
-                elif op_s == "/":
-                    left = (left[0] // right[0], True)
-                else:
-                    left = (left[0] % right[0], True)
+            c_uns = _pp_combine_uns(left[1], right[1])
+            if op_s == "*":
+                val = None if (left[0] is None or right[0] is None) else ((left[0] * right[0]) & _PP_MASK64)
+                left = (val, c_uns)
             else:
-                sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
-                if op_s == "*":
-                    prod = sa * sb
-                    if prod < _PP_INT64_MIN or prod > _PP_INT64_MAX:
-                        return None
-                    left = (prod & _PP_MASK64, False)
+                if left[0] is None or right[0] is None or right[0] == 0 or c_uns is None:
+                    left = (None, c_uns)
+                elif c_uns:
+                    val = (left[0] // right[0]) if op_s == "/" else (left[0] % right[0])
+                    left = (val & _PP_MASK64, True)
                 else:
-                    if sb == 0 or (sa == _PP_INT64_MIN and sb == -1):
-                        return None
-                    q = (abs(sa) // abs(sb)) * (-1 if ((sa < 0) ^ (sb < 0)) else 1)
-                    if op_s == "/":
-                        left = (q & _PP_MASK64, False)
+                    sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
+                    if sa == _PP_INT64_MIN and sb == -1:
+                        left = (None, False)
                     else:
-                        left = ((sa - q * sb) & _PP_MASK64, False)
+                        q = (abs(sa) // abs(sb)) * (-1 if ((sa < 0) ^ (sb < 0)) else 1)
+                        res_s = q if op_s == "/" else (sa - q * sb)
+                        left = (res_s & _PP_MASK64, False)
         return left
 
-    def parse_unary() -> Optional[PPVal]:
+    def parse_unary() -> PPNode:
         nonlocal idx
         op_s = peek_op()
         if op_s in ("+", "-", "!", "~"):
             consume_op()
             v = parse_unary()
-            if v is None:
-                return None
             if op_s == "+":
                 return v
             if op_s == "-":
-                if not v[1] and v[0] == _PP_SIGN64:
-                    return None
-                return ((-v[0]) & _PP_MASK64, v[1])
+                return (None if v[0] is None else ((-v[0]) & _PP_MASK64), v[1])
             if op_s == "!":
-                return (int(v[0] == 0), False)
-            return ((~v[0]) & _PP_MASK64, v[1])
+                return (None if v[0] is None else int(v[0] == 0), False)
+            return (None if v[0] is None else ((~v[0]) & _PP_MASK64), v[1])
         if op_s == "(":
             consume_op("(")
             v = parse_cond()
@@ -906,12 +901,12 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                     elif peek_op() == ")":
                         depth -= 1
                     idx += 1
-            return None
+            return (None, None)
         raise ValueError(f"unexpected token {kind}:{val}")
 
     try:
         res = parse_cond()
-        if idx != len(tokens) or res is None:
+        if idx != len(tokens) or res[0] is None:
             return None
         return bool(res[0] != 0)
     except ValueError:
@@ -2246,12 +2241,12 @@ def _build_synthetic_repo_vfs(
     extra_dead_slot: bool = False,
     if0_only_caller: bool = False,
     if1_else_dead_caller: bool = False,
-    if_neg1_lt_1u_dead: bool = False,
-    if_neg1_lt_1u_else_live: bool = False,
+    custom_pp_dead_expr: Optional[str] = None,
+    custom_pp_else_live_expr: Optional[str] = None,
     decl_only_xor: bool = False,
     string_only_xor: bool = False,
-    u8r_only_xor: bool = False,
-    u8r_quote_then_0x11b: bool = False,
+    raw_prefix_only_xor: Optional[str] = None,
+    raw_prefix_quote_then_0x11b: Optional[str] = None,
     inject_0x11b_dot_h: bool = False,
     zero_sha: bool = False,
 ) -> None:
@@ -2288,10 +2283,19 @@ def _build_synthetic_repo_vfs(
 
     if inject_0x11b_dot_h:
         vfs[f"{root}/src/core/legacy_poly.h"] = "enum { kLegacyPoly = 0X11BU };\n"
-    if u8r_quote_then_0x11b:
-        vfs[f"{root}/src/core/raw_prefixed.h"] = 'constexpr auto q = u8R"tag(")tag";\nconstexpr unsigned poly = 0x11B;\n'
+    if raw_prefix_quote_then_0x11b is not None:
+        vfs[f"{root}/src/core/raw_prefixed.h"] = (
+            f'constexpr auto q = {raw_prefix_quote_then_0x11b}"tag(")tag";\n'
+            "constexpr unsigned poly = 0x11B;\n"
+        )
 
-    need_slot = extra_dead_slot or if0_only_caller or if1_else_dead_caller or if_neg1_lt_1u_dead or if_neg1_lt_1u_else_live
+    need_slot = (
+        extra_dead_slot
+        or if0_only_caller
+        or if1_else_dead_caller
+        or custom_pp_dead_expr is not None
+        or custom_pp_else_live_expr is not None
+    )
     dead_line = "    xor_fn dead_unused_slot;\n" if need_slot else ""
     vfs[f"{root}/src/core/lynx_internal.hpp"] = (
         "/* 0x11D <-> 0x11B comment ok */\n"
@@ -2308,8 +2312,8 @@ def _build_synthetic_repo_vfs(
         xor_stmt = "    void xor_dispatch(); (void)kt;\n"
     elif string_only_xor:
         xor_stmt = '    const char* msg = "kt.xor_acc(nullptr, nullptr, 0)"; (void)msg; (void)kt;\n'
-    elif u8r_only_xor:
-        xor_stmt = '    auto msg = u8R"tag(" kt.xor_acc(nullptr, nullptr, 0))tag"; (void)msg; (void)kt;\n'
+    elif raw_prefix_only_xor is not None:
+        xor_stmt = f'    auto msg = {raw_prefix_only_xor}"tag(" kt.xor_acc(nullptr, nullptr, 0))tag"; (void)msg; (void)kt;\n'
     else:
         xor_stmt = '    const char* ok_doc = "migrated away from 0x11B to 0x11D"; (void)ok_doc;\n    kt.xor_acc(nullptr, nullptr, 0);\n'
 
@@ -2318,10 +2322,10 @@ def _build_synthetic_repo_vfs(
         dead_branch = "\n#if 0\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
     elif if1_else_dead_caller:
         dead_branch = "\n#if 1\n    int live_branch = 1; (void)live_branch;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
-    elif if_neg1_lt_1u_dead:
-        dead_branch = "\n#if -1 < 1U\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
-    elif if_neg1_lt_1u_else_live:
-        dead_branch = "\n#if -1 < 1U\n    int dead_u = 0;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+    elif custom_pp_dead_expr is not None:
+        dead_branch = f"\n#if {custom_pp_dead_expr}\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+    elif custom_pp_else_live_expr is not None:
+        dead_branch = f"\n#if {custom_pp_else_live_expr}\n    int dead_u = 0;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
 
     all_refs = " + ".join(list(ACTIVE_13_PROFILES.values()) + list(ARENA_9_CHALLENGERS.values()))
     vfs[f"{root}/src/profiles/lrc/lrc_active.cpp"] = (
@@ -2334,395 +2338,381 @@ def _build_synthetic_repo_vfs(
     )
 
 
+class _SelfTestFailure(Exception):
+    pass
+
+
 def run_self_test() -> int:
-    vfs: VirtualFS = {}
-    base_dir = "/vfs/base"
-    cand_dir = "/vfs/cand"
-    _build_synthetic_results_vfs(vfs, base_dir)
-    for k, v in list(vfs.items()):
-        if k.startswith(base_dir + "/"):
-            vfs[cand_dir + k[len(base_dir):]] = v
+    checks_run = 0
 
-    # 0. Clean full 20,944-OK-cell baseline + incumbent pass across all 10 CSVs.
-    errs, cnt = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs)
-    if errs or cnt != 20944:
-        print(f"SELF-TEST FAIL [0 clean 20944]: errs={errs[:5]}, cnt={cnt}", file=sys.stderr)
-        return 1
+    def _expect(cond: bool, tag: str, detail: object = "") -> None:
+        nonlocal checks_run
+        if not cond:
+            raise _SelfTestFailure(f"SELF-TEST FAIL [{tag}]: {detail}")
+        checks_run += 1
 
-    # 1. D4GK-P0-01a: Header-only baseline CSVs -> must fail closed.
-    vfs_hdr = dict(vfs)
-    for fn in SUMMARY_AXIS_TAIL_COLS:
-        lines = vfs[f"{base_dir}/summary/{fn}"].splitlines(keepends=True)
-        vfs_hdr[f"{base_dir}/summary/{fn}"] = lines[0]
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_hdr)
-    if not errs:
-        print("SELF-TEST FAIL [1a header-only baseline]: did not reject", file=sys.stderr)
-        return 1
+    try:
+        vfs: VirtualFS = {}
+        base_dir = "/vfs/base"
+        cand_dir = "/vfs/cand"
+        _build_synthetic_results_vfs(vfs, base_dir)
+        for k, v in list(vfs.items()):
+            if k.startswith(base_dir + "/"):
+                vfs[cand_dir + k[len(base_dir):]] = v
 
-    # 2. D4GK-P0-01b: Axis 2 empty on both sides -> must fail closed.
-    vfs_ax2_empty = dict(vfs)
-    ax2_hdr = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines(keepends=True)[0]
-    vfs_ax2_empty[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = ax2_hdr
-    vfs_ax2_empty[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = ax2_hdr
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_ax2_empty)
-    if not any("axis2_rebuild_walltime_summary.csv" in e for e in errs):
-        print(f"SELF-TEST FAIL [1b empty Axis 2]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        # 0. Clean full 20,944-OK-cell baseline + incumbent pass across all 10 CSVs.
+        errs, cnt = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs)
+        _expect(not errs and cnt == 20944, "0 clean 20944", (errs[:5], cnt))
 
-    # 3. D4GK-P0-01c: One baseline row removed -> must fail closed.
-    vfs_del_base = dict(vfs)
-    ax2_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines(keepends=True)
-    vfs_del_base[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "".join(ax2_lines[:1] + ax2_lines[2:])
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_base)
-    if not errs:
-        print("SELF-TEST FAIL [1c deleted baseline row]: did not reject", file=sys.stderr)
-        return 1
+        # 1a. Header-only baseline CSVs -> must fail closed.
+        vfs_hdr = dict(vfs)
+        for fn in SUMMARY_AXIS_TAIL_COLS:
+            lines = vfs[f"{base_dir}/summary/{fn}"].splitlines(keepends=True)
+            vfs_hdr[f"{base_dir}/summary/{fn}"] = lines[0]
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_hdr)
+        _expect(bool(errs), "1a header-only baseline", errs)
 
-    # 4. D4GK-P0-01d: Baseline row marked SKIPPED -> must fail closed.
-    vfs_skip_base = dict(vfs)
-    vfs_skip_base[f"{base_dir}/summary/axis4_overwrite_summary.csv"] = vfs[
-        f"{base_dir}/summary/axis4_overwrite_summary.csv"
-    ].replace(",OK,", ",SKIPPED,", 1)
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_skip_base)
-    if not any("SKIPPED" in e for e in errs):
-        print(f"SELF-TEST FAIL [1d SKIPPED baseline]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        # 1b. Axis 2 empty on both sides -> must fail closed.
+        vfs_ax2_empty = dict(vfs)
+        ax2_hdr = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines(keepends=True)[0]
+        vfs_ax2_empty[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = ax2_hdr
+        vfs_ax2_empty[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = ax2_hdr
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_ax2_empty)
+        _expect(any("axis2_rebuild_walltime_summary.csv" in e for e in errs), "1b empty Axis 2", errs)
 
-    # 5. D5-P0-01a: Missing baseline rs_competitors_summary Axis 2 CSV + -50% Cheetah regression -> must fail closed!
-    vfs_no_comp = dict(vfs)
-    del vfs_no_comp[f"{base_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"]
-    vfs_no_comp[f"{cand_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"] = vfs[
-        f"{cand_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"
-    ].replace(",2.6590,", ",1.3295,", 1)
-    errs_nc, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_no_comp)
-    if not any("Missing required summary CSV" in e for e in errs_nc) or not any("missing" in e.lower() for e in errs_nc):
-        print(f"SELF-TEST FAIL [1e D5-P0-01 missing competitor CSV]: did not reject: {errs_nc}", file=sys.stderr)
-        return 1
+        # 1c. One baseline row removed -> must fail closed.
+        vfs_del_base = dict(vfs)
+        ax2_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines(keepends=True)
+        vfs_del_base[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "".join(ax2_lines[:1] + ax2_lines[2:])
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_base)
+        _expect(bool(errs), "1c deleted baseline row", errs)
 
-    # 6. D5-P0-01b: Identical deletion of a single scenario row from BOTH baseline and candidate -> must fail closed!
-    vfs_del_both = dict(vfs)
-    trimmed_ax2 = "".join(ax2_lines[:1] + ax2_lines[2:])
-    vfs_del_both[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
-    vfs_del_both[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
-    errs_db, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_both)
-    if not any("missing 1/20953 pinned scenarios" in e for e in errs_db):
-        print(f"SELF-TEST FAIL [1f D5-P0-01 identical deletion both sides]: did not reject: {errs_db}", file=sys.stderr)
-        return 1
+        # 1d. Baseline row marked SKIPPED -> must fail closed.
+        vfs_skip_base = dict(vfs)
+        vfs_skip_base[f"{base_dir}/summary/axis4_overwrite_summary.csv"] = vfs[
+            f"{base_dir}/summary/axis4_overwrite_summary.csv"
+        ].replace(",OK,", ",SKIPPED,", 1)
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_skip_base)
+        _expect(any("SKIPPED" in e for e in errs), "1d SKIPPED baseline", errs)
 
-    # 7. D4GK-P0-02 & D5-P0-02: Candidate-only new engine at 10 GB/s vs 21 GB/s incumbent (0.476x) -> fail closed,
-    #    unanchored external codec cannot match itself, AND baseline UNSUPPORTED -> candidate OK 10 GB/s -> fail closed!
-    ax2_b_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
-    ax2_c_lines = vfs[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
-    sample_16_4 = [
-        ln for ln in ax2_c_lines[1:]
-        if ",16+4," in ln and ",lynx,lynx_clay100_minimax," in ln and ",MEASURED," in ln and ",repair_single," in ln
-    ][0]
-    slow_new_ln = sample_16_4.replace("lynx_clay100_minimax", "lynx_new_experimental_999").replace(
-        ",25.0000,", ",10.0000,"
-    )
-    vfs_new_slow = dict(vfs)
-    vfs_new_slow[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [slow_new_ln]) + "\n"
-    )
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_new_slow)
-    if not any("max(incumbents)" in e for e in errs):
-        print(f"SELF-TEST FAIL [2a new engine < incumbent]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        # 1e. D5-P0-01a: Missing baseline rs_competitors_summary Axis 2 CSV + -50% Cheetah regression -> fail closed.
+        vfs_no_comp = dict(vfs)
+        del vfs_no_comp[f"{base_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"]
+        vfs_no_comp[f"{cand_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"] = vfs[
+            f"{cand_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"
+        ].replace(",2.6590,", ",1.3295,", 1)
+        errs_nc, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_no_comp)
+        _expect(any("Missing required summary CSV" in e for e in errs_nc), "1e missing competitor CSV", errs_nc)
 
-    vfs_new_unanchored = dict(vfs)
-    unanchored_ext_ln = (
-        sample_16_4.replace(",16+4,16,20,", ",99+9,99,108,")
-        .replace(",lynx,lynx_clay100_minimax,", ",new_ext_codec,new_ext_v1,")
-    )
-    vfs_new_unanchored[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [unanchored_ext_ln]) + "\n"
-    )
-    errs_unanch, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_new_unanchored)
-    if not any("0 baseline incumbent reference rows" in e for e in errs_unanch):
-        print(f"SELF-TEST FAIL [2b unanchored new ext codec self-match]: did not reject: {errs_unanch}", file=sys.stderr)
-        return 1
+        # 1f. D5-P0-01b: Identical deletion of a single scenario row from BOTH baseline & candidate -> fail closed.
+        vfs_del_both = dict(vfs)
+        trimmed_ax2 = "".join(ax2_lines[:1] + ax2_lines[2:])
+        vfs_del_both[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
+        vfs_del_both[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
+        errs_db, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_both)
+        _expect(any("missing 1/20953 pinned scenarios" in e for e in errs_db), "1f identical deletion both sides", errs_db)
 
-    # D5-P0-02: Same 10 GB/s new engine WITH a baseline UNSUPPORTED placeholder row -> must STILL fail closed!
-    vfs_unsup_promo = dict(vfs)
-    unsup_base_ln = slow_new_ln.replace(",OK,", ",UNSUPPORTED,")
-    vfs_unsup_promo[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_b_lines + [unsup_base_ln]) + "\n"
-    )
-    vfs_unsup_promo[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [slow_new_ln]) + "\n"
-    )
-    errs_up, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_unsup_promo)
-    if not any("max(incumbents)" in e for e in errs_up):
-        print(f"SELF-TEST FAIL [2c D5-P0-02 UNSUPPORTED->OK bypass]: did not reject: {errs_up}", file=sys.stderr)
-        return 1
+        # 2a..2f: D4GK-P0-02, D5-P0-02, D6-P0-01, D5-P1-01 incumbent checks.
+        ax2_b_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        ax2_c_lines = vfs[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        sample_16_4 = [
+            ln for ln in ax2_c_lines[1:]
+            if ",16+4," in ln and ",lynx,lynx_clay100_minimax," in ln and ",MEASURED," in ln and ",repair_single," in ln
+        ][0]
+        slow_new_ln = sample_16_4.replace("lynx_clay100_minimax", "lynx_new_experimental_999").replace(
+            ",25.0000,", ",10.0000,"
+        )
+        vfs_new_slow = dict(vfs)
+        vfs_new_slow[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [slow_new_ln]) + "\n"
+        )
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_new_slow)
+        _expect(any("max(incumbents)" in e for e in errs), "2a new engine < incumbent", errs)
 
-    # D6-P0-01: Established external adapter (`cheetah_auto_Regime0DirectGF256`) promoted UNSUPPORTED -> OK
-    # on `heal_auth_ec` at 0.0135 GB/s (< 0.0285 GB/s baseline heal_auth_ec) MUST NOT self-match!
-    col_names_ax2 = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS["axis2_rebuild_walltime_summary.csv"]
-    sample_heal = [ln for ln in ax2_c_lines[1:] if ",heal_auth_ec," in ln and ",MEASURED," in ln][0]
-    parsed_heal = next(csv.reader([sample_heal]))
-    cid_i = col_names_ax2.index("codec_id")
-    av_i = col_names_ax2.index("adapter_variant")
-    st_i = col_names_ax2.index("status")
-    gbs_i = col_names_ax2.index("cpu_goodput_target_gbs_p50")
-    bcfg_i = col_names_ax2.index("baseline_config_id")
+        vfs_new_unanchored = dict(vfs)
+        unanchored_ext_ln = (
+            sample_16_4.replace(",16+4,16,20,", ",99+9,99,108,")
+            .replace(",lynx,lynx_clay100_minimax,", ",new_ext_codec,new_ext_v1,")
+        )
+        vfs_new_unanchored[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [unanchored_ext_ln]) + "\n"
+        )
+        errs_unanch, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_new_unanchored)
+        _expect(any("0 baseline incumbent reference rows" in e for e in errs_unanch), "2b unanchored ext self-match", errs_unanch)
 
-    ext_promo_cand = list(parsed_heal)
-    ext_promo_cand[cid_i] = "cheetah_rs_ec"
-    ext_promo_cand[av_i] = "cheetah_auto_Regime0DirectGF256"
-    ext_promo_cand[gbs_i] = "0.0135"
-    ext_promo_base = list(ext_promo_cand)
-    ext_promo_base[st_i] = "UNSUPPORTED"
-    buf_epb, buf_epc = io.StringIO(), io.StringIO()
-    csv.writer(buf_epb, lineterminator="").writerow(ext_promo_base)
-    csv.writer(buf_epc, lineterminator="").writerow(ext_promo_cand)
-    vfs_d6_p0_01 = dict(vfs)
-    vfs_d6_p0_01[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_b_lines + [buf_epb.getvalue()]) + "\n"
-    )
-    vfs_d6_p0_01[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [buf_epc.getvalue()]) + "\n"
-    )
-    errs_d6_01, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_d6_p0_01)
-    if not any("max(incumbents)=0.0285" in e for e in errs_d6_01):
-        print(f"SELF-TEST FAIL [2f D6-P0-01 external adapter UNSUPPORTED->OK self-match]: {errs_d6_01}", file=sys.stderr)
-        return 1
+        vfs_unsup_promo = dict(vfs)
+        unsup_base_ln = slow_new_ln.replace(",OK,", ",UNSUPPORTED,")
+        vfs_unsup_promo[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_b_lines + [unsup_base_ln]) + "\n"
+        )
+        vfs_unsup_promo[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [slow_new_ln]) + "\n"
+        )
+        errs_up, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_unsup_promo)
+        _expect(any("max(incumbents)" in e for e in errs_up), "2c D5-P0-02 UNSUPPORTED->OK bypass", errs_up)
 
-    # 8. D5-P1-01: Cloning fastest heal_auth_ec (0.0285 GB/s) on (12,2,2) under a new adapter name MUST PASS
-    #    (not cross-matched against 25.0 GB/s repair_single!), while 0.0200 GB/s heal_auth_ec MUST FAIL!
-    heal_clone_ok = list(parsed_heal)
-    heal_clone_ok[av_i] = "lrc_new_heal_adapter_clone"
-    buf_ok = io.StringIO()
-    csv.writer(buf_ok, lineterminator="").writerow(heal_clone_ok)
+        col_names_ax2 = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS["axis2_rebuild_walltime_summary.csv"]
+        sample_heal = [ln for ln in ax2_c_lines[1:] if ",heal_auth_ec," in ln and ",MEASURED," in ln][0]
+        parsed_heal = next(csv.reader([sample_heal]))
+        cid_i = col_names_ax2.index("codec_id")
+        av_i = col_names_ax2.index("adapter_variant")
+        st_i = col_names_ax2.index("status")
+        gbs_i = col_names_ax2.index("cpu_goodput_target_gbs_p50")
+        bcfg_i = col_names_ax2.index("baseline_config_id")
 
-    vfs_heal_ok = dict(vfs)
-    vfs_heal_ok[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [buf_ok.getvalue()]) + "\n"
-    )
-    errs_hok, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_heal_ok)
-    if errs_hok:
-        print(f"SELF-TEST FAIL [2d D5-P1-01 heal_auth_ec false rejection]: {errs_hok}", file=sys.stderr)
-        return 1
+        ext_promo_cand = list(parsed_heal)
+        ext_promo_cand[cid_i] = "cheetah_rs_ec"
+        ext_promo_cand[av_i] = "cheetah_auto_Regime0DirectGF256"
+        ext_promo_cand[gbs_i] = "0.0135"
+        ext_promo_base = list(ext_promo_cand)
+        ext_promo_base[st_i] = "UNSUPPORTED"
+        buf_epb, buf_epc = io.StringIO(), io.StringIO()
+        csv.writer(buf_epb, lineterminator="").writerow(ext_promo_base)
+        csv.writer(buf_epc, lineterminator="").writerow(ext_promo_cand)
+        vfs_d6_p0_01 = dict(vfs)
+        vfs_d6_p0_01[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_b_lines + [buf_epb.getvalue()]) + "\n"
+        )
+        vfs_d6_p0_01[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [buf_epc.getvalue()]) + "\n"
+        )
+        errs_d6_01, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_d6_p0_01)
+        _expect(any("max(incumbents)=0.0285" in e for e in errs_d6_01), "2d D6-P0-01 external promo self-match", errs_d6_01)
 
-    heal_clone_slow = list(heal_clone_ok)
-    heal_clone_slow[gbs_i] = "0.0200"
-    buf_slow = io.StringIO()
-    csv.writer(buf_slow, lineterminator="").writerow(heal_clone_slow)
-    vfs_heal_slow = dict(vfs)
-    vfs_heal_slow[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [buf_slow.getvalue()]) + "\n"
-    )
-    errs_hslow, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_heal_slow)
-    if not any("max(incumbents)=0.0285" in e for e in errs_hslow):
-        print(f"SELF-TEST FAIL [2e D5-P1-01 slow heal_auth_ec]: did not reject: {errs_hslow}", file=sys.stderr)
-        return 1
+        heal_clone_ok = list(parsed_heal)
+        heal_clone_ok[av_i] = "lrc_new_heal_adapter_clone"
+        buf_ok = io.StringIO()
+        csv.writer(buf_ok, lineterminator="").writerow(heal_clone_ok)
+        vfs_heal_ok = dict(vfs)
+        vfs_heal_ok[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [buf_ok.getvalue()]) + "\n"
+        )
+        errs_hok, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_heal_ok)
+        _expect(not errs_hok, "2e D5-P1-01 heal_auth_ec exact match pass", errs_hok)
 
-    # 9. D4GK-P0-03 & D5-P0-03: L10=10.0, L99=6.8 (0.680x) MUST fail closed alone, WITH L1=9.0, AND WITH L100=9.0!
-    base_tmpl = sample_16_4
-    b_l1 = base_tmpl.replace(",single,", ",L1,").replace(",25.0000,", ",9.0000,")
-    b_l10 = base_tmpl.replace(",single,", ",L10,").replace(",25.0000,", ",10.0000,")
-    b_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",7.0000,")
-    b_l100 = base_tmpl.replace(",single,", ",L100,").replace(",25.0000,", ",9.0000,")
-    c_l1 = b_l1
-    c_l10 = b_l10
-    c_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",6.8000,")
-    c_l100 = b_l100
+        heal_clone_slow = list(heal_clone_ok)
+        heal_clone_slow[gbs_i] = "0.0200"
+        buf_slow = io.StringIO()
+        csv.writer(buf_slow, lineterminator="").writerow(heal_clone_slow)
+        vfs_heal_slow = dict(vfs)
+        vfs_heal_slow[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [buf_slow.getvalue()]) + "\n"
+        )
+        errs_hslow, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_heal_slow)
+        _expect(any("max(incumbents)=0.0285" in e for e in errs_hslow), "2f D5-P1-01 slow heal_auth_ec", errs_hslow)
 
-    for case_tag, b_extra, c_extra in (
-        ("L10+L99", [b_l10, b_l99], [c_l10, c_l99]),
-        ("L1+L10+L99", [b_l1, b_l10, b_l99], [c_l1, c_l10, c_l99]),
-        ("L10+L99+L100", [b_l10, b_l99, b_l100], [c_l10, c_l99, c_l100]),
-    ):
-        vfs_cliff = dict(vfs)
-        vfs_cliff[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_b_lines + b_extra) + "\n"
-        vfs_cliff[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_c_lines + c_extra) + "\n"
-        errs_cl, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cliff)
-        if not any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_cl):
-            print(f"SELF-TEST FAIL [3 {case_tag} 0.680 cliff]: did not reject: {errs_cl}", file=sys.stderr)
-            return 1
+        # 3a..3g: D4GK-P0-03, D5-P0-03, D6-P0-02, D7-P2-01 (both SELF->ALT & ALT->SELF + duplicate L99/loss_99 collisions).
+        base_tmpl = sample_16_4
+        b_l1 = base_tmpl.replace(",single,", ",L1,").replace(",25.0000,", ",9.0000,")
+        b_l10 = base_tmpl.replace(",single,", ",L10,").replace(",25.0000,", ",10.0000,")
+        b_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",7.0000,")
+        b_l100 = base_tmpl.replace(",single,", ",L100,").replace(",25.0000,", ",9.0000,")
+        c_l1 = b_l1
+        c_l10 = b_l10
+        c_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",6.8000,")
+        c_l100 = b_l100
 
-    # D6-P0-02: SELF (L10=10, L99=6.8 => 0.680x) followed by ALT (baseline_config_id="ALT", L10=10, L99=9.0 => 0.900x)
-    # MUST still reject SELF's 0.680x cliff regardless of CSV row order, AND duplicate L99/loss_99 collision MUST fail!
-    def _with_bcfg(raw_ln: str, new_bcfg: str, new_gbs: Optional[str] = None) -> str:
-        arr = next(csv.reader([raw_ln]))
-        arr[bcfg_i] = new_bcfg
-        if new_gbs is not None:
-            arr[gbs_i] = new_gbs
-        b_io = io.StringIO()
-        csv.writer(b_io, lineterminator="").writerow(arr)
-        return b_io.getvalue()
+        for case_tag, b_extra, c_extra in (
+            ("3a L10+L99", [b_l10, b_l99], [c_l10, c_l99]),
+            ("3b L1+L10+L99", [b_l1, b_l10, b_l99], [c_l1, c_l10, c_l99]),
+            ("3c L10+L99+L100", [b_l10, b_l99, b_l100], [c_l10, c_l99, c_l100]),
+        ):
+            vfs_cliff = dict(vfs)
+            vfs_cliff[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_b_lines + b_extra) + "\n"
+            vfs_cliff[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_c_lines + c_extra) + "\n"
+            errs_cl, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cliff)
+            _expect(any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_cl), case_tag, errs_cl)
 
-    b_alt_l10 = _with_bcfg(b_l10, "ALT", "10.0000")
-    b_alt_l99 = _with_bcfg(b_l99, "ALT", "9.0000")
-    vfs_d6_02 = dict(vfs)
-    vfs_d6_02[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_b_lines + [b_l10, b_l99, b_alt_l10, b_alt_l99]) + "\n"
-    )
-    vfs_d6_02[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
-        "\n".join(ax2_c_lines + [c_l10, c_l99, b_alt_l10, b_alt_l99]) + "\n"
-    )
-    errs_d6_02, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_d6_02)
-    if not any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_d6_02):
-        print(f"SELF-TEST FAIL [3d D6-P0-02 SELF followed by ALT order]: did not reject: {errs_d6_02}", file=sys.stderr)
-        return 1
+        def _with_bcfg(raw_ln: str, new_bcfg: str, new_gbs: Optional[str] = None) -> str:
+            arr = next(csv.reader([raw_ln]))
+            arr[bcfg_i] = new_bcfg
+            if new_gbs is not None:
+                arr[gbs_i] = new_gbs
+            b_io = io.StringIO()
+            csv.writer(b_io, lineterminator="").writerow(arr)
+            return b_io.getvalue()
 
-    # 10. Synthetic -6% throughput regression -> must fail closed.
-    vfs_reg6 = dict(vfs)
-    vfs_reg6[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"
-    ].replace(",25.0000,", ",23.5000,", 1)
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_reg6)
-    if not any("cpu_goodput_target_gbs_p50 regression -6.00%" in e for e in errs):
-        print(f"SELF-TEST FAIL [4 -6% throughput]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        b_alt_l1 = _with_bcfg(b_l1, "ALT", "9.0000")
+        b_alt_l10 = _with_bcfg(b_l10, "ALT", "10.0000")
+        b_alt_l99 = _with_bcfg(b_l99, "ALT", "9.0000")
+        b_alt_l100 = _with_bcfg(b_l100, "ALT", "9.0000")
+        self_b = [b_l1, b_l10, b_l99, b_l100]
+        self_c = [c_l1, c_l10, c_l99, c_l100]
+        alt_bc = [b_alt_l1, b_alt_l10, b_alt_l99, b_alt_l100]
 
-    # 11. Missing canonical contender -> must fail closed.
-    vfs_miss = dict(vfs)
-    vfs_miss[f"{cand_dir}/summary/axis4_overwrite_summary.csv"] = "\n".join(
-        ln for ln in vfs[f"{cand_dir}/summary/axis4_overwrite_summary.csv"].splitlines()
-        if "lynx_cyc230_flat_t16" not in ln
-    ) + "\n"
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_miss)
-    if not any("canonical contenders" in e for e in errs):
-        print(f"SELF-TEST FAIL [5 missing contender]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        for ord_tag, b_seq, c_seq in (
+            ("3d SELF->ALT", self_b + alt_bc, self_c + alt_bc),
+            ("3e ALT->SELF", alt_bc + self_b, alt_bc + self_c),
+        ):
+            vfs_ord = dict(vfs)
+            vfs_ord[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_b_lines + b_seq) + "\n"
+            vfs_ord[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_c_lines + c_seq) + "\n"
+            errs_ord, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_ord)
+            _expect(any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_ord), ord_tag, errs_ord)
 
-    # 12. 0%-tolerance 4k_cut +0.4% increase -> must fail closed.
-    vfs_cut = dict(vfs)
-    vfs_cut[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis1_io_extents_summary.csv"
-    ].replace(",0.2500,", ",0.2510,", 1)
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cut)
-    if not any("0%-tol I/O/invariant phys_4k_cut_req_ratio_of_means" in e for e in errs):
-        print(f"SELF-TEST FAIL [6 4k_cut 0%-tol]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        # Explicit duplicate-tier collision fixture (`L99` and `loss_99` in both orders — D7-P2-01).
+        b_loss99 = base_tmpl.replace(",single,", ",loss_99,").replace(",25.0000,", ",9.0000,")
+        for dup_tag, b_dup, c_dup in (
+            ("3f dup L99->loss_99", [b_l10, b_l99, b_loss99], [c_l10, c_l99, b_loss99]),
+            ("3g dup loss_99->L99", [b_l10, b_loss99, b_l99], [c_l10, b_loss99, c_l99]),
+        ):
+            vfs_dup = dict(vfs)
+            vfs_dup[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_b_lines + b_dup) + "\n"
+            vfs_dup[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_c_lines + c_dup) + "\n"
+            errs_dup, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_dup)
+            _expect(
+                any("Ambiguous duplicate loss-tier L99 collision" in e for e in errs_dup)
+                and any("0.680x" in e for e in errs_dup),
+                dup_tag,
+                errs_dup,
+            )
 
-    # 13. 0%-tolerance vtc_detect drop -> must fail closed.
-    vfs_vtc = dict(vfs)
-    vfs_vtc[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis7_integrity_summary.csv"
-    ].replace(",1.0000,", ",0.9990,", 1)
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_vtc)
-    if not any("vtc_detect drop" in e for e in errs):
-        print(f"SELF-TEST FAIL [7 vtc_detect]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        # 4..9: Core throughput, missing contender, I/O 0%-tol, VTC 0%-tol, geometry/blank-p50, +25% latency.
+        vfs_reg6 = dict(vfs)
+        vfs_reg6[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"
+        ].replace(",25.0000,", ",23.5000,", 1)
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_reg6)
+        _expect(any("cpu_goodput_target_gbs_p50 regression -6.00%" in e for e in errs), "4 -6% throughput", errs)
 
-    # 14. D4GK-P1-01 & D5-P2-01: Changed k/n/zero payload, blank metric, AND blank p50 with populated min/max (no TypeError!).
-    vfs_bad_geom = dict(vfs)
-    vfs_bad_geom[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis5_encode_memory_summary.csv"
-    ].replace(",10,14,1048576,1048576,", ",9,14,0,0,", 1)
-    errs1, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_bad_geom)
-    vfs_blank_m = dict(vfs)
-    vfs_blank_m[f"{base_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
-        f"{base_dir}/summary/axis5_encode_memory_summary.csv"
-    ].replace(",25.0000,", ",,", 1)
-    vfs_blank_m[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis5_encode_memory_summary.csv"
-    ].replace(",25.0000,", ",,", 1)
-    errs2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_blank_m)
+        vfs_miss = dict(vfs)
+        vfs_miss[f"{cand_dir}/summary/axis4_overwrite_summary.csv"] = "\n".join(
+            ln for ln in vfs[f"{cand_dir}/summary/axis4_overwrite_summary.csv"].splitlines()
+            if "lynx_cyc230_flat_t16" not in ln
+        ) + "\n"
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_miss)
+        _expect(any("canonical contenders" in e for e in errs), "5 missing contender", errs)
 
-    vfs_blank_p50 = dict(vfs)
-    vfs_blank_p50[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis7_integrity_summary.csv"
-    ].replace(",800.0,760.0,800.0,20.0,", ",800.0,760.0,,20.0,", 1)
-    errs_bp50, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_blank_p50)
-    if not errs1 or not errs2 or not any("missing/non-positive p50=''" in e for e in errs_bp50):
-        print(f"SELF-TEST FAIL [8 D4GK-P1-01 / D5-P2-01]: e1={errs1[:2]}, e2={errs2[:2]}, bp50={errs_bp50[:2]}", file=sys.stderr)
-        return 1
+        vfs_cut = dict(vfs)
+        vfs_cut[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis1_io_extents_summary.csv"
+        ].replace(",0.2500,", ",0.2510,", 1)
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cut)
+        _expect(any("0%-tol I/O/invariant phys_4k_cut_req_ratio_of_means" in e for e in errs), "6 4k_cut 0%-tol", errs)
 
-    # 15. D4GK-P1-02: Axis 7 latency 800 ns -> 1000 ns (+25%) -> must fail closed under strict <= 5%.
-    vfs_lat = dict(vfs)
-    vfs_lat[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
-        f"{cand_dir}/summary/axis7_integrity_summary.csv"
-    ].replace(",800.0,760.0,800.0,20.0,820.0,830.0,,850.0,", ",1000.0,760.0,1000.0,20.0,1020.0,1030.0,,1050.0,", 1)
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_lat)
-    if not any("p50 latency regression +25.00%" in e for e in errs):
-        print(f"SELF-TEST FAIL [9 Axis 7 +25% latency]: did not reject: {errs}", file=sys.stderr)
-        return 1
+        vfs_vtc = dict(vfs)
+        vfs_vtc[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis7_integrity_summary.csv"
+        ].replace(",1.0000,", ",0.9990,", 1)
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_vtc)
+        _expect(any("vtc_detect drop" in e for e in errs), "7 vtc_detect", errs)
 
-    # 16. D4GK-P1-03 & D5-P1-02: Clean repo (including "0x11B" inside a string literal!) passes;
-    #     #if 0-only caller, #if 1 ... #else dead caller, declaration-only `void xor_dispatch();`,
-    #     string-literal `"kt.xor_acc("`, 0X11BU in src/*.h, and all-zero SHA all fail closed!
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_ok")
-    if check_source_repo("/vfs/repo_ok", vfs=vfs):
-        print(f"SELF-TEST FAIL [10a clean repo with '0x11B' string]: {check_source_repo('/vfs/repo_ok', vfs=vfs)}", file=sys.stderr)
-        return 1
+        vfs_bad_geom = dict(vfs)
+        vfs_bad_geom[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis5_encode_memory_summary.csv"
+        ].replace(",10,14,1048576,1048576,", ",9,14,0,0,", 1)
+        errs1, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_bad_geom)
+        _expect(bool(errs1), "8a D4GK-P1-01 mutated geometry", errs1)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_if0", if0_only_caller=True)
-    errs_if0 = check_source_repo("/vfs/repo_if0", vfs=vfs)
-    if not any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_if0):
-        print(f"SELF-TEST FAIL [10b #if 0 dead caller]: did not reject: {errs_if0}", file=sys.stderr)
-        return 1
+        vfs_blank_m = dict(vfs)
+        vfs_blank_m[f"{base_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
+            f"{base_dir}/summary/axis5_encode_memory_summary.csv"
+        ].replace(",25.0000,", ",,", 1)
+        vfs_blank_m[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis5_encode_memory_summary.csv"
+        ].replace(",25.0000,", ",,", 1)
+        errs2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_blank_m)
+        _expect(bool(errs2), "8b D4GK-P1-01 blank metric", errs2)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_if1else", if1_else_dead_caller=True)
-    errs_if1e = check_source_repo("/vfs/repo_if1else", vfs=vfs)
-    if not any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_if1e):
-        print(f"SELF-TEST FAIL [10c D5-P1-02 #if 1 #else dead caller]: did not reject: {errs_if1e}", file=sys.stderr)
-        return 1
+        vfs_blank_p50 = dict(vfs)
+        vfs_blank_p50[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis7_integrity_summary.csv"
+        ].replace(",800.0,760.0,800.0,20.0,", ",800.0,760.0,,20.0,", 1)
+        errs_bp50, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_blank_p50)
+        _expect(any("missing/non-positive p50=''" in e for e in errs_bp50), "8c D5-P2-01 blank p50", errs_bp50)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_decl_only", decl_only_xor=True)
-    errs_decl = check_source_repo("/vfs/repo_decl_only", vfs=vfs)
-    if not any("Dead KernelTable slot 'xor_acc'" in e for e in errs_decl):
-        print(f"SELF-TEST FAIL [10d D5-P1-02 decl-only xor_dispatch]: did not reject: {errs_decl}", file=sys.stderr)
-        return 1
+        vfs_lat = dict(vfs)
+        vfs_lat[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis7_integrity_summary.csv"
+        ].replace(",800.0,760.0,800.0,20.0,820.0,830.0,,850.0,", ",1000.0,760.0,1000.0,20.0,1020.0,1030.0,,1050.0,", 1)
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_lat)
+        _expect(any("p50 latency regression +25.00%" in e for e in errs), "9 Axis 7 +25% latency", errs)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_str_only", string_only_xor=True)
-    errs_str = check_source_repo("/vfs/repo_str_only", vfs=vfs)
-    if not any("Dead KernelTable slot 'xor_acc'" in e for e in errs_str):
-        print(f"SELF-TEST FAIL [10e D5-P1-02 string-only kt.xor_acc]: did not reject: {errs_str}", file=sys.stderr)
-        return 1
+        # 10: Source-scanner & C++20 preprocessor self-tests (all 5 raw prefixes R/u8R/LR/uR/UR, signed shifts, ternary short-circuit).
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_ok")
+        _expect(not check_source_repo("/vfs/repo_ok", vfs=vfs), "10a clean repo with '0x11B' string")
 
-    # D6-P1-01: u8R"tag(")tag" followed by 0x11B -> must reject 0x11B; u8R string with sole kt.xor_acc( -> must reject dead slot!
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u8r_11b", u8r_quote_then_0x11b=True)
-    errs_u8r_11b = check_source_repo("/vfs/repo_u8r_11b", vfs=vfs)
-    if not any("raw_prefixed.h: banned legacy GF(2^8) polynomial literal '0x11B'" in e for e in errs_u8r_11b):
-        print(f"SELF-TEST FAIL [10h D6-P1-01 u8R raw string + 0x11B]: did not reject: {errs_u8r_11b}", file=sys.stderr)
-        return 1
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_if0", if0_only_caller=True)
+        errs_if0 = check_source_repo("/vfs/repo_if0", vfs=vfs)
+        _expect(any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_if0), "10b #if 0 dead caller", errs_if0)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u8r_xor", u8r_only_xor=True)
-    errs_u8r_xor = check_source_repo("/vfs/repo_u8r_xor", vfs=vfs)
-    if not any("Dead KernelTable slot 'xor_acc'" in e for e in errs_u8r_xor):
-        print(f"SELF-TEST FAIL [10i D6-P1-01 u8R string-only kt.xor_acc]: did not reject: {errs_u8r_xor}", file=sys.stderr)
-        return 1
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_if1else", if1_else_dead_caller=True)
+        errs_if1e = check_source_repo("/vfs/repo_if1else", vfs=vfs)
+        _expect(any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_if1e), "10c #if 1 #else dead caller", errs_if1e)
 
-    # D6-P1-02: `#if -1 < 1U` is FALSE in C++20 preprocessor (`uintmax_t(-1) < 1U` == false), so caller in `#if`
-    # branch MUST be rejected as dead, while caller in `#else` branch MUST pass!
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u_dead", if_neg1_lt_1u_dead=True)
-    errs_u_dead = check_source_repo("/vfs/repo_u_dead", vfs=vfs)
-    if not any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_u_dead):
-        print(f"SELF-TEST FAIL [10j D6-P1-02 #if -1 < 1U dead branch]: did not reject: {errs_u_dead}", file=sys.stderr)
-        return 1
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_decl_only", decl_only_xor=True)
+        errs_decl = check_source_repo("/vfs/repo_decl_only", vfs=vfs)
+        _expect(any("Dead KernelTable slot 'xor_acc'" in e for e in errs_decl), "10d decl-only xor_dispatch", errs_decl)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_u_else_live", if_neg1_lt_1u_else_live=True)
-    errs_u_live = check_source_repo("/vfs/repo_u_else_live", vfs=vfs)
-    if errs_u_live:
-        print(f"SELF-TEST FAIL [10k D6-P1-02 #if -1 < 1U #else live branch]: unexpected errors: {errs_u_live}", file=sys.stderr)
-        return 1
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_str_only", string_only_xor=True)
+        errs_str = check_source_repo("/vfs/repo_str_only", vfs=vfs)
+        _expect(any("Dead KernelTable slot 'xor_acc'" in e for e in errs_str), "10e string-only kt.xor_acc", errs_str)
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_11bh", inject_0x11b_dot_h=True)
-    errs_11b = check_source_repo("/vfs/repo_11bh", vfs=vfs)
-    if not any("legacy_poly.h: banned legacy GF(2^8) polynomial literal '0X11BU'" in e for e in errs_11b):
-        print(f"SELF-TEST FAIL [10f 0X11BU in src/*.h]: did not reject: {errs_11b}", file=sys.stderr)
-        return 1
+        # Exercise ALL 5 raw-string prefixes (R, u8R, LR, uR, UR) explicitly (D6-P1-01 & D7-P2-01).
+        for pfx in ("R", "u8R", "LR", "uR", "UR"):
+            _build_synthetic_repo_vfs(vfs, f"/vfs/repo_raw11b_{pfx}", raw_prefix_quote_then_0x11b=pfx)
+            e_r11b = check_source_repo(f"/vfs/repo_raw11b_{pfx}", vfs=vfs)
+            _expect(
+                any("raw_prefixed.h: banned legacy GF(2^8) polynomial literal '0x11B'" in e for e in e_r11b),
+                f"10f raw {pfx} + 0x11B",
+                e_r11b,
+            )
 
-    _build_synthetic_repo_vfs(vfs, "/vfs/repo_zsha", zero_sha=True)
-    errs_zsha = check_source_repo("/vfs/repo_zsha", vfs=vfs)
-    if not any("placeholder 40-hex SHA" in e for e in errs_zsha):
-        print(f"SELF-TEST FAIL [10g zero SHA]: did not reject: {errs_zsha}", file=sys.stderr)
-        return 1
+            _build_synthetic_repo_vfs(vfs, f"/vfs/repo_rawxor_{pfx}", raw_prefix_only_xor=pfx)
+            e_rxor = check_source_repo(f"/vfs/repo_rawxor_{pfx}", vfs=vfs)
+            _expect(
+                any("Dead KernelTable slot 'xor_acc'" in e for e in e_rxor),
+                f"10g raw {pfx} sole caller",
+                e_rxor,
+            )
 
-    # 17. Ratchet violation (--max-noise-pct > 5.0 or NaN) -> must fail closed.
-    errs_r1, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=6.0, vfs=vfs)
-    errs_r2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=float("nan"), vfs=vfs)
-    if not any("Ratchet violation" in e for e in errs_r1) or not any("Ratchet violation" in e for e in errs_r2):
-        print("SELF-TEST FAIL [11 ratchet lock]: did not reject", file=sys.stderr)
+        # Exercise C++20 preprocessor false expressions (inactive `#if` rejected, active `#else` accepted)
+        # covering D6-P1-02 (`-1 < 1U`), D7-P1-01 (`(-1LL << 1) > 0`, `(1LL << 63) > 0`), and
+        # D7-P1-02 (`0 ? (1 / 0) : 0`, `1 ? 0 : (1 / 0)`, `(0 ? (1U / 0U) : -1) < 0`)!
+        for pp_tag, false_expr in (
+            ("neg1_lt_1u", "-1 < 1U"),
+            ("neg1_shl1", "(-1LL << 1) > 0"),
+            ("shl_signbit", "(1LL << 63) > 0"),
+            ("tern_div0_f", "0 ? (1 / 0) : 0"),
+            ("tern_div0_t", "1 ? 0 : (1 / 0)"),
+            ("tern_utype_div0", "(0 ? (1U / 0U) : -1) < 0"),
+        ):
+            _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_dead_{pp_tag}", custom_pp_dead_expr=false_expr)
+            e_dead = check_source_repo(f"/vfs/repo_pp_dead_{pp_tag}", vfs=vfs)
+            _expect(
+                any("Dead KernelTable slot 'dead_unused_slot'" in e for e in e_dead),
+                f"10h #if {false_expr} dead",
+                e_dead,
+            )
+
+            _build_synthetic_repo_vfs(vfs, f"/vfs/repo_pp_live_{pp_tag}", custom_pp_else_live_expr=false_expr)
+            e_live = check_source_repo(f"/vfs/repo_pp_live_{pp_tag}", vfs=vfs)
+            _expect(not e_live, f"10i #if {false_expr} #else live", e_live)
+
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_11bh", inject_0x11b_dot_h=True)
+        errs_11b = check_source_repo("/vfs/repo_11bh", vfs=vfs)
+        _expect(any("legacy_poly.h: banned legacy GF(2^8) polynomial literal '0X11BU'" in e for e in errs_11b), "10j 0X11BU in .h", errs_11b)
+
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_zsha", zero_sha=True)
+        errs_zsha = check_source_repo("/vfs/repo_zsha", vfs=vfs)
+        _expect(any("placeholder 40-hex SHA" in e for e in errs_zsha), "10k zero SHA", errs_zsha)
+
+        # 11. Ratchet violation (--max-noise-pct > 5.0 or NaN) -> must fail closed.
+        errs_r1, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=6.0, vfs=vfs)
+        errs_r2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=float("nan"), vfs=vfs)
+        _expect(
+            any("Ratchet violation" in e for e in errs_r1) and any("Ratchet violation" in e for e in errs_r2),
+            "11 ratchet lock",
+            (errs_r1, errs_r2),
+        )
+    except _SelfTestFailure as exc:
+        print(str(exc), file=sys.stderr)
         return 1
 
     print(
-        "SELF-TEST PASS: all 32 in-memory fail-closed checks verified "
-        "(D6-P0-01 no external-promo self-match, D6-P0-02 baseline_config_id loss-group & collision lock, "
-        "D6-P1-01 u8R/LR/uR/UR raw strings, D6-P1-02 C++20 uintmax_t #if -1 < 1U semantics, plus all D4/D5 checks)."
+        f"SELF-TEST PASS: all {checks_run} executed in-memory fail-closed checks verified "
+        "(D7-P1-01 modulo-64 signed<<, D7-P1-02 ternary type/short-circuit, "
+        "D7-P2-01 R/u8R/LR/uR/UR + SELF<->ALT + dup-tier + dynamic count, plus all D4/D5/D6 checks)."
     )
     return 0
 
