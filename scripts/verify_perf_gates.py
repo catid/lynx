@@ -638,11 +638,10 @@ def _pp_s64(u64: int) -> int:
 
 
 def _pp_combine_uns(u1: Optional[bool], u2: Optional[bool]) -> Optional[bool]:
-    if u1 is True or u2 is True:
-        return True
-    if u1 is False and u2 is False:
-        return False
-    return None
+    # Never guess common signedness if either operand has unresolved signedness (D10-P1-01).
+    if u1 is None or u2 is None:
+        return None
+    return bool(u1 or u2)
 
 
 def _eval_pp_const_expr(expr: str) -> Optional[bool]:
@@ -706,7 +705,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             res_uns = _pp_combine_uns(t_node[1], f_node[1])
             safe = cond[3] and t_node[3] and f_node[3]
             if not safe:
-                return (None, res_uns, cond[2] or t_node[2] or f_node[2], False)
+                return (None, None, cond[2] or t_node[2] or f_node[2], False)
             if cond[2]:
                 return (None, res_uns, True, True)
             if cond[0] is not None:
@@ -765,9 +764,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() == "|":
             consume_op("|")
             right = parse_bxor()
-            c_uns = _pp_combine_uns(left[1], right[1])
             err = left[2] or right[2]
             safe = left[3] and right[3]
+            c_uns = _pp_combine_uns(left[1], right[1]) if safe else None
             val = None if (not safe or err or left[0] is None or right[0] is None) else ((left[0] | right[0]) & _PP_MASK64)
             left = (val, c_uns, err, safe)
         return left
@@ -777,9 +776,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() == "^":
             consume_op("^")
             right = parse_band()
-            c_uns = _pp_combine_uns(left[1], right[1])
             err = left[2] or right[2]
             safe = left[3] and right[3]
+            c_uns = _pp_combine_uns(left[1], right[1]) if safe else None
             val = None if (not safe or err or left[0] is None or right[0] is None) else ((left[0] ^ right[0]) & _PP_MASK64)
             left = (val, c_uns, err, safe)
         return left
@@ -789,9 +788,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() == "&":
             consume_op("&")
             right = parse_eq()
-            c_uns = _pp_combine_uns(left[1], right[1])
             err = left[2] or right[2]
             safe = left[3] and right[3]
+            c_uns = _pp_combine_uns(left[1], right[1]) if safe else None
             val = None if (not safe or err or left[0] is None or right[0] is None) else ((left[0] & right[0]) & _PP_MASK64)
             left = (val, c_uns, err, safe)
         return left
@@ -805,7 +804,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             err = left[2] or right[2]
             safe = left[3] and right[3]
             if not safe or err or left[0] is None or right[0] is None or c_uns is None:
-                left = (None, False, err, safe)
+                left = (None, (False if safe else None), err, safe)
             else:
                 eq = (left[0] == right[0]) if c_uns else (_pp_s64(left[0]) == _pp_s64(right[0]))
                 left = (int(eq if op_s == "==" else (not eq)), False, False, True)
@@ -820,7 +819,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
             err = left[2] or right[2]
             safe = left[3] and right[3]
             if not safe or err or left[0] is None or right[0] is None or c_uns is None:
-                left = (None, False, err, safe)
+                left = (None, (False if safe else None), err, safe)
             else:
                 a_c, b_c = (left[0], right[0]) if c_uns else (_pp_s64(left[0]), _pp_s64(right[0]))
                 if op_s == "<":
@@ -839,9 +838,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() in ("<<", ">>"):
             op_s = consume_op()
             right = parse_add()
-            l_uns = left[1]
             err = left[2] or right[2]
             safe = left[3] and right[3]
+            l_uns = left[1] if safe else None
             if err or right[0] is None or right[1] is None:
                 # Unknown shift count could be negative or >= 64 -> mark `has_eval_err = True` (D9-P1-02).
                 left = (None, l_uns, True, safe)
@@ -870,9 +869,9 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() in ("+", "-"):
             op_s = consume_op()
             right = parse_mul()
-            c_uns = _pp_combine_uns(left[1], right[1])
             err = left[2] or right[2]
             safe = left[3] and right[3]
+            c_uns = _pp_combine_uns(left[1], right[1]) if safe else None
             if not safe or err or left[0] is None or right[0] is None:
                 left = (None, c_uns, err, safe)
             else:
@@ -885,23 +884,23 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         while peek_op() in ("*", "/", "%"):
             op_s = consume_op()
             right = parse_unary()
-            c_uns = _pp_combine_uns(left[1], right[1])
             err = left[2] or right[2]
             safe = left[3] and right[3]
+            c_uns = _pp_combine_uns(left[1], right[1]) if safe else None
             if op_s == "*":
                 val = None if (not safe or err or left[0] is None or right[0] is None) else ((left[0] * right[0]) & _PP_MASK64)
                 left = (val, c_uns, err, safe)
             else:
-                if not right[2] and right[0] is not None and right[0] == 0:
-                    # Match GCC libcpp `num_div_op`: when divisor == 0 in an unevaluated arm, GCC returns
-                    # `lhs` before `lhs.unsignedp | rhs.unsignedp`, preserving `left[1]` signedness (D8-P1-02).
-                    left = (None, left[1], True, safe)
-                elif err or right[0] is None:
-                    # Unresolved divisor (e.g. `defined(F) - defined(F)` or `0 * defined(F)`) may be 0 ->
-                    # set `has_eval_err = True` so logical `&& 0` / `|| 1` cannot absorb it (D9-P1-02)!
-                    left = (None, c_uns, True, safe)
-                elif left[0] is None or c_uns is None or not safe:
-                    # Also guard signed `unknown / -1` (could be `INT64_MIN / -1`).
+                if safe and not right[2] and right[0] is not None and right[0] == 0:
+                    # Match GCC libcpp `num_div_op`: when divisor is a resolved 0 in an unevaluated arm,
+                    # GCC returns `lhs` before `lhs.unsignedp | rhs.unsignedp`, preserving `left[1]` (D8-P1-02).
+                    left = (None, left[1], True, True)
+                elif err or not safe or right[0] is None:
+                    # Unresolved divisor (e.g. `1 / (FEATURE ? 0U : 0U)` or `1 / (0U * defined(F))`) could
+                    # evaluate to 0 (`left[1]`) or non-zero (`left[1] | right[1]`) under GCC libcpp ->
+                    # signedness is uncertain (`uns = None`) and `has_eval_err = True` (D9-P1-02 & D10-P1-01)!
+                    left = (None, None, True, safe)
+                elif left[0] is None or c_uns is None:
                     may_ovf = (c_uns is not True) and (_pp_s64(right[0]) == -1)
                     left = (None, c_uns, may_ovf, safe)
                 elif c_uns:
@@ -910,7 +909,7 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
                 else:
                     sa, sb = _pp_s64(left[0]), _pp_s64(right[0])
                     if sa == _PP_INT64_MIN and sb == -1:
-                        left = (None, False, True, safe)
+                        left = (None, False, True, True)
                     else:
                         q = (abs(sa) // abs(sb)) * (-1 if ((sa < 0) ^ (sb < 0)) else 1)
                         res_s = q if op_s == "/" else (sa - q * sb)
@@ -923,21 +922,23 @@ def _eval_pp_const_expr(expr: str) -> Optional[bool]:
         if op_s in ("+", "-", "!", "~"):
             consume_op()
             v = parse_unary()
+            u_out = v[1] if v[3] else None
             if op_s == "+":
-                return v
+                return (v[0] if v[3] else None, u_out, v[2], v[3])
             if op_s == "-":
-                return (None if (not v[3] or v[2] or v[0] is None) else ((-v[0]) & _PP_MASK64), v[1], v[2], v[3])
+                return (None if (not v[3] or v[2] or v[0] is None) else ((-v[0]) & _PP_MASK64), u_out, v[2], v[3])
             if op_s == "!":
-                return (None if (not v[3] or v[2] or v[0] is None) else int(v[0] == 0), False, v[2], v[3])
-            return (None if (not v[3] or v[2] or v[0] is None) else ((~v[0]) & _PP_MASK64), v[1], v[2], v[3])
+                return (None if (not v[3] or v[2] or v[0] is None) else int(v[0] == 0), (False if v[3] else None), v[2], v[3])
+            return (None if (not v[3] or v[2] or v[0] is None) else ((~v[0]) & _PP_MASK64), u_out, v[2], v[3])
         if op_s == "(":
             consume_op("(")
             v = parse_cond()
             if peek_op() != ")":
                 raise ValueError("unclosed '('")
             consume_op(")")
-            # Parentheses seal operator-precedence boundaries (`is_macro_safe = True`) while preserving `has_eval_err`!
-            return (v[0], v[1], v[2], True)
+            # Parentheses seal outer precedence boundaries (`is_macro_safe = True`), while dropping signedness
+            # (`uns = None`) if the inner expression contained an unsealed bare macro (D10-P1-01)!
+            return (v[0] if v[3] else None, (v[1] if v[3] else None), v[2], True)
         if idx >= len(tokens):
             raise ValueError("unexpected EOF")
         kind, val = tokens[idx]
@@ -2823,7 +2824,27 @@ def run_self_test() -> int:
             e_d9_or,
         )
 
-        # D9-P1-01 & D9-P1-02: Unbounded macros and unresolved potential `/0` / `%0` / bad-shift expressions return None!
+        # D10-P1-01: Unresolved unsigned divisor (`1 / (FEATURE ? 0U : 0U)` and `1 % (FEATURE ? 0U : 0U)`)
+        # MUST NOT guess unsigned signedness and strip active `KernelTable` slots!
+        for d10_op, d10_tag in (("/", "div"), ("%", "mod")):
+            r_d10 = f"/vfs/repo_d10_{d10_tag}"
+            _build_synthetic_repo_vfs(vfs, r_d10)
+            vfs[f"{r_d10}/src/core/lynx_internal.hpp"] = (
+                "using xor_fn = void (*)(unsigned char*, const unsigned char*, unsigned long) noexcept;\n"
+                "#define FEATURE 1 || 0\n"
+                "struct KernelTable {\n    unsigned isa;\n    xor_fn xor_acc;\n"
+                f"#if (0 ? (1 {d10_op} (FEATURE ? 0U : 0U)) : -1) < 0\n"
+                "    xor_fn dead_unused_slot;\n#endif\n};\n"
+            )
+            e_d10 = check_source_repo(r_d10, vfs=vfs)
+            _expect(
+                any("Dead KernelTable slot 'dead_unused_slot'" in e for e in e_d10),
+                f"10i4b D10-P1-01 unresolved {d10_op} divisor retains dead slot",
+                e_d10,
+            )
+
+        # D9-P1-01, D9-P1-02 & D10-P1-01: Unbounded macros and unresolved potential `/0` / `%0` / bad-shift /
+        # ambiguous-signedness expressions return None!
         for unk_expr in (
             "(1 / 0) && 0",
             "(1 / 0) || 1",
@@ -2837,6 +2858,11 @@ def run_self_test() -> int:
             "(1 / (0 * defined(FEATURE))) || 1",
             "(1 % (defined(FEATURE) - defined(FEATURE))) && 0",
             "(1 << (64 * defined(FEATURE))) && 0",
+            "(0 ? (1 / (FEATURE ? 0U : 0U)) : -1) < 0",
+            "(0 ? (1 % (FEATURE ? 0U : 0U)) : -1) < 0",
+            "(0 ? (1 / (0U * defined(FEATURE))) : -1) < 0",
+            "(0 ? (1 % (0U * defined(FEATURE))) : -1) < 0",
+            "(0 ? (FEATURE + 1U) : -1) < 0",
         ):
             _expect(
                 _eval_pp_const_expr(unk_expr) is None,
@@ -2865,8 +2891,7 @@ def run_self_test() -> int:
 
     print(
         f"SELF-TEST PASS: all {checks_run} executed in-memory fail-closed checks verified "
-        "(D9-P1-01 macro-boundary-safe absorption, D9-P1-02 unresolved-divisor/shift eval-err guard, "
-        "plus all D4/D5/D6/D7/D8 checks)."
+        "(D10-P1-01 unresolved-divisor/unsealed-macro signedness uncertainty, plus all D4..D9 checks)."
     )
     return 0
 
