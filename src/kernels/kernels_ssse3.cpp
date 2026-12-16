@@ -1846,104 +1846,221 @@ constexpr T16AffTwiddlesSsse3 kT16DataTwSsse3[4] = {
 template <bool kFull, bool kFirstGroup>
 LYNX_NOINLINE void ssse3_t16_inv_group_strip(
     const uint8_t* const*     LYNX_RESTRICT dm,
-    uint8_t                   (* LYNX_RESTRICT acc)[128],
-    uint8_t                   (* LYNX_RESTRICT dx_acc)[128],
+    uint8_t* const*           LYNX_RESTRICT acc,
+    uint8_t* const*           LYNX_RESTRICT dx_acc,
     const T16AffTwiddlesSsse3&              tw,
     std::size_t                             base_off,
     std::size_t                             strip_len,
     std::size_t                             tail_rem) noexcept {
+    alignas(16) uint8_t lo_tmp[8][16];
     const __m128i m0f = _mm_set1_epi8(0x0F);
     #define LYNX_T16_LD(PTR) (((PTR) == nullptr) ? _mm_setzero_si128() : ssse3_t16_ld_tail<kFull>((PTR) + off, tail_rem))
-    #define LYNX_AFF_INV_BF(A, B, C_U8) do { \
+    #define LYNX_T16_LDU_NN(PTR) ssse3_t16_ld_tail<kFull>((PTR) + off, tail_rem)
+    #define LYNX_T16_STU(PTR, V) ssse3_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
+    #define LYNX_AFF_INV_BF_LH(A, B, LO, HI) do { \
         (B) = _mm_xor_si128((A), (B)); \
-        (A) = _mm_xor_si128((A), ssse3_gf8_mul_vec128((B), ssse3_load_lo128(C_U8), ssse3_load_hi128(C_U8), m0f)); \
+        (A) = _mm_xor_si128((A), ssse3_gf8_mul_vec128((B), (LO), (HI), m0f)); \
     } while (0)
+    #define LYNX_AFF_INV_BF(A, B, C_U8) LYNX_AFF_INV_BF_LH(A, B, ssse3_load_lo128(C_U8), ssse3_load_hi128(C_U8))
 
     for (std::size_t s = 0u; s < strip_len; s += 16u) {
         const std::size_t off = base_off + s;
-        __m128i x[16];
-        for (std::size_t u = 0u; u < 16u; ++u) x[u] = LYNX_T16_LD(dm[u]);
-        if (dx_acc != nullptr) {
-            for (std::size_t u = 0u; u < 16u; ++u) {
-                __m128i v = kFirstGroup ? x[u] : _mm_xor_si128(x[u], _mm_load_si128(reinterpret_cast<const __m128i*>(dx_acc[u] + s)));
-                _mm_store_si128(reinterpret_cast<__m128i*>(dx_acc[u] + s), v);
+        {
+            __m128i x0 = LYNX_T16_LD(dm[0]), x1 = LYNX_T16_LD(dm[1]);
+            __m128i x2 = LYNX_T16_LD(dm[2]), x3 = LYNX_T16_LD(dm[3]);
+            __m128i x4 = LYNX_T16_LD(dm[4]), x5 = LYNX_T16_LD(dm[5]);
+            __m128i x6 = LYNX_T16_LD(dm[6]), x7 = LYNX_T16_LD(dm[7]);
+            if (dx_acc != nullptr) {
+                if constexpr (kFirstGroup) {
+                    LYNX_T16_STU(dx_acc[0], x0); LYNX_T16_STU(dx_acc[1], x1);
+                    LYNX_T16_STU(dx_acc[2], x2); LYNX_T16_STU(dx_acc[3], x3);
+                    LYNX_T16_STU(dx_acc[4], x4); LYNX_T16_STU(dx_acc[5], x5);
+                    LYNX_T16_STU(dx_acc[6], x6); LYNX_T16_STU(dx_acc[7], x7);
+                } else {
+                    LYNX_T16_STU(dx_acc[0], _mm_xor_si128(x0, LYNX_T16_LDU_NN(dx_acc[0])));
+                    LYNX_T16_STU(dx_acc[1], _mm_xor_si128(x1, LYNX_T16_LDU_NN(dx_acc[1])));
+                    LYNX_T16_STU(dx_acc[2], _mm_xor_si128(x2, LYNX_T16_LDU_NN(dx_acc[2])));
+                    LYNX_T16_STU(dx_acc[3], _mm_xor_si128(x3, LYNX_T16_LDU_NN(dx_acc[3])));
+                    LYNX_T16_STU(dx_acc[4], _mm_xor_si128(x4, LYNX_T16_LDU_NN(dx_acc[4])));
+                    LYNX_T16_STU(dx_acc[5], _mm_xor_si128(x5, LYNX_T16_LDU_NN(dx_acc[5])));
+                    LYNX_T16_STU(dx_acc[6], _mm_xor_si128(x6, LYNX_T16_LDU_NN(dx_acc[6])));
+                    LYNX_T16_STU(dx_acc[7], _mm_xor_si128(x7, LYNX_T16_LDU_NN(dx_acc[7])));
+                }
             }
+            LYNX_AFF_INV_BF(x0, x1, tw.s0[0]); LYNX_AFF_INV_BF(x2, x3, tw.s0[1]);
+            LYNX_AFF_INV_BF(x4, x5, tw.s0[2]); LYNX_AFF_INV_BF(x6, x7, tw.s0[3]);
+            { const __m128i lo = ssse3_load_lo128(tw.s1[0]), hi = ssse3_load_hi128(tw.s1[0]);
+              LYNX_AFF_INV_BF_LH(x0, x2, lo, hi); LYNX_AFF_INV_BF_LH(x1, x3, lo, hi); }
+            { const __m128i lo = ssse3_load_lo128(tw.s1[1]), hi = ssse3_load_hi128(tw.s1[1]);
+              LYNX_AFF_INV_BF_LH(x4, x6, lo, hi); LYNX_AFF_INV_BF_LH(x5, x7, lo, hi); }
+            { const __m128i lo = ssse3_load_lo128(tw.s2[0]), hi = ssse3_load_hi128(tw.s2[0]);
+              LYNX_AFF_INV_BF_LH(x0, x4, lo, hi); LYNX_AFF_INV_BF_LH(x1, x5, lo, hi);
+              LYNX_AFF_INV_BF_LH(x2, x6, lo, hi); LYNX_AFF_INV_BF_LH(x3, x7, lo, hi); }
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[0]), x0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[1]), x1);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[2]), x2);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[3]), x3);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[4]), x4);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[5]), x5);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[6]), x6);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lo_tmp[7]), x7);
         }
-        LYNX_AFF_INV_BF(x[0],  x[1],  tw.s0[0]); LYNX_AFF_INV_BF(x[2],  x[3],  tw.s0[1]);
-        LYNX_AFF_INV_BF(x[4],  x[5],  tw.s0[2]); LYNX_AFF_INV_BF(x[6],  x[7],  tw.s0[3]);
-        LYNX_AFF_INV_BF(x[8],  x[9],  tw.s0[4]); LYNX_AFF_INV_BF(x[10], x[11], tw.s0[5]);
-        LYNX_AFF_INV_BF(x[12], x[13], tw.s0[6]); LYNX_AFF_INV_BF(x[14], x[15], tw.s0[7]);
-        LYNX_AFF_INV_BF(x[0],  x[2],  tw.s1[0]); LYNX_AFF_INV_BF(x[1],  x[3],  tw.s1[0]);
-        LYNX_AFF_INV_BF(x[4],  x[6],  tw.s1[1]); LYNX_AFF_INV_BF(x[5],  x[7],  tw.s1[1]);
-        LYNX_AFF_INV_BF(x[8],  x[10], tw.s1[2]); LYNX_AFF_INV_BF(x[9],  x[11], tw.s1[2]);
-        LYNX_AFF_INV_BF(x[12], x[14], tw.s1[3]); LYNX_AFF_INV_BF(x[13], x[15], tw.s1[3]);
-        LYNX_AFF_INV_BF(x[0],  x[4],  tw.s2[0]); LYNX_AFF_INV_BF(x[1],  x[5],  tw.s2[0]);
-        LYNX_AFF_INV_BF(x[2],  x[6],  tw.s2[0]); LYNX_AFF_INV_BF(x[3],  x[7],  tw.s2[0]);
-        LYNX_AFF_INV_BF(x[8],  x[12], tw.s2[1]); LYNX_AFF_INV_BF(x[9],  x[13], tw.s2[1]);
-        LYNX_AFF_INV_BF(x[10], x[14], tw.s2[1]); LYNX_AFF_INV_BF(x[11], x[15], tw.s2[1]);
-        LYNX_AFF_INV_BF(x[0],  x[8],  tw.s3);    LYNX_AFF_INV_BF(x[1],  x[9],  tw.s3);
-        LYNX_AFF_INV_BF(x[2],  x[10], tw.s3);    LYNX_AFF_INV_BF(x[3],  x[11], tw.s3);
-        LYNX_AFF_INV_BF(x[4],  x[12], tw.s3);    LYNX_AFF_INV_BF(x[5],  x[13], tw.s3);
-        LYNX_AFF_INV_BF(x[6],  x[14], tw.s3);    LYNX_AFF_INV_BF(x[7],  x[15], tw.s3);
-        for (std::size_t u = 0u; u < 16u; ++u) {
-            __m128i v = kFirstGroup ? x[u] : _mm_xor_si128(x[u], _mm_load_si128(reinterpret_cast<const __m128i*>(acc[u] + s)));
-            _mm_store_si128(reinterpret_cast<__m128i*>(acc[u] + s), v);
+        LYNX_COMPILER_BARRIER();
+        {
+            __m128i y0 = LYNX_T16_LD(dm[8]),  y1 = LYNX_T16_LD(dm[9]);
+            __m128i y2 = LYNX_T16_LD(dm[10]), y3 = LYNX_T16_LD(dm[11]);
+            __m128i y4 = LYNX_T16_LD(dm[12]), y5 = LYNX_T16_LD(dm[13]);
+            __m128i y6 = LYNX_T16_LD(dm[14]), y7 = LYNX_T16_LD(dm[15]);
+            if (dx_acc != nullptr) {
+                if constexpr (kFirstGroup) {
+                    LYNX_T16_STU(dx_acc[8],  y0); LYNX_T16_STU(dx_acc[9],  y1);
+                    LYNX_T16_STU(dx_acc[10], y2); LYNX_T16_STU(dx_acc[11], y3);
+                    LYNX_T16_STU(dx_acc[12], y4); LYNX_T16_STU(dx_acc[13], y5);
+                    LYNX_T16_STU(dx_acc[14], y6); LYNX_T16_STU(dx_acc[15], y7);
+                } else {
+                    LYNX_T16_STU(dx_acc[8],  _mm_xor_si128(y0, LYNX_T16_LDU_NN(dx_acc[8])));
+                    LYNX_T16_STU(dx_acc[9],  _mm_xor_si128(y1, LYNX_T16_LDU_NN(dx_acc[9])));
+                    LYNX_T16_STU(dx_acc[10], _mm_xor_si128(y2, LYNX_T16_LDU_NN(dx_acc[10])));
+                    LYNX_T16_STU(dx_acc[11], _mm_xor_si128(y3, LYNX_T16_LDU_NN(dx_acc[11])));
+                    LYNX_T16_STU(dx_acc[12], _mm_xor_si128(y4, LYNX_T16_LDU_NN(dx_acc[12])));
+                    LYNX_T16_STU(dx_acc[13], _mm_xor_si128(y5, LYNX_T16_LDU_NN(dx_acc[13])));
+                    LYNX_T16_STU(dx_acc[14], _mm_xor_si128(y6, LYNX_T16_LDU_NN(dx_acc[14])));
+                    LYNX_T16_STU(dx_acc[15], _mm_xor_si128(y7, LYNX_T16_LDU_NN(dx_acc[15])));
+                }
+            }
+            LYNX_AFF_INV_BF(y0, y1, tw.s0[4]); LYNX_AFF_INV_BF(y2, y3, tw.s0[5]);
+            LYNX_AFF_INV_BF(y4, y5, tw.s0[6]); LYNX_AFF_INV_BF(y6, y7, tw.s0[7]);
+            { const __m128i lo = ssse3_load_lo128(tw.s1[2]), hi = ssse3_load_hi128(tw.s1[2]);
+              LYNX_AFF_INV_BF_LH(y0, y2, lo, hi); LYNX_AFF_INV_BF_LH(y1, y3, lo, hi); }
+            { const __m128i lo = ssse3_load_lo128(tw.s1[3]), hi = ssse3_load_hi128(tw.s1[3]);
+              LYNX_AFF_INV_BF_LH(y4, y6, lo, hi); LYNX_AFF_INV_BF_LH(y5, y7, lo, hi); }
+            { const __m128i lo = ssse3_load_lo128(tw.s2[1]), hi = ssse3_load_hi128(tw.s2[1]);
+              LYNX_AFF_INV_BF_LH(y0, y4, lo, hi); LYNX_AFF_INV_BF_LH(y1, y5, lo, hi);
+              LYNX_AFF_INV_BF_LH(y2, y6, lo, hi); LYNX_AFF_INV_BF_LH(y3, y7, lo, hi); }
+
+            const __m128i lo3 = ssse3_load_lo128(tw.s3), hi3 = ssse3_load_hi128(tw.s3);
+            #define LYNX_S3_FINISH(J, YJ) do { \
+                __m128i a_ = _mm_load_si128(reinterpret_cast<const __m128i*>(lo_tmp[J])); \
+                LYNX_AFF_INV_BF_LH(a_, YJ, lo3, hi3); \
+                if constexpr (!kFirstGroup) { \
+                    a_ = _mm_xor_si128(a_, LYNX_T16_LDU_NN(acc[J])); \
+                    YJ = _mm_xor_si128(YJ, LYNX_T16_LDU_NN(acc[8u + (J)])); \
+                } \
+                LYNX_T16_STU(acc[J], a_); \
+                LYNX_T16_STU(acc[8u + (J)], YJ); \
+            } while (0)
+            LYNX_S3_FINISH(0u, y0); LYNX_S3_FINISH(1u, y1);
+            LYNX_S3_FINISH(2u, y2); LYNX_S3_FINISH(3u, y3);
+            LYNX_S3_FINISH(4u, y4); LYNX_S3_FINISH(5u, y5);
+            LYNX_S3_FINISH(6u, y6); LYNX_S3_FINISH(7u, y7);
+            #undef LYNX_S3_FINISH
         }
     }
     #undef LYNX_AFF_INV_BF
+    #undef LYNX_AFF_INV_BF_LH
+    #undef LYNX_T16_STU
+    #undef LYNX_T16_LDU_NN
     #undef LYNX_T16_LD
 }
 
 template <bool kFull>
 LYNX_NOINLINE void ssse3_t16_fwd_strip(
-    const uint8_t         (* LYNX_RESTRICT acc)[128],
-    const uint8_t         (* LYNX_RESTRICT dx_acc)[128],
     uint8_t* const*       LYNX_RESTRICT y_out,
-    uint8_t* const*       LYNX_RESTRICT dxor_out,
+    const uint8_t* const* LYNX_RESTRICT dx_acc,
     bool                               xor_diag_into_y,
     std::size_t                        base_off,
     std::size_t                        strip_len,
     std::size_t                        tail_rem) noexcept {
+    alignas(16) uint8_t hi_tmp[8][16];
     const __m128i m0f = _mm_set1_epi8(0x0F);
+    #define LYNX_T16_LDU_NN(PTR) ssse3_t16_ld_tail<kFull>((PTR) + off, tail_rem)
     #define LYNX_T16_STU(PTR, V) ssse3_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
-    #define LYNX_AFF_FWD_BF(A, B, C_U8) do { \
-        (A) = _mm_xor_si128((A), ssse3_gf8_mul_vec128((B), ssse3_load_lo128(C_U8), ssse3_load_hi128(C_U8), m0f)); \
+    #define LYNX_AFF_FWD_BF_LH(A, B, LO, HI) do { \
+        (A) = _mm_xor_si128((A), ssse3_gf8_mul_vec128((B), (LO), (HI), m0f)); \
         (B) = _mm_xor_si128((A), (B)); \
     } while (0)
+    #define LYNX_AFF_FWD_BF(A, B, C_U8) LYNX_AFF_FWD_BF_LH(A, B, ssse3_load_lo128(C_U8), ssse3_load_hi128(C_U8))
     #define LYNX_AFF_FWD_BF0(A, B) do { (B) = _mm_xor_si128((A), (B)); } while (0)
 
     for (std::size_t s = 0u; s < strip_len; s += 16u) {
         const std::size_t off = base_off + s;
-        __m128i x[16];
-        for (std::size_t u = 0u; u < 16u; ++u) x[u] = _mm_load_si128(reinterpret_cast<const __m128i*>(acc[u] + s));
-        LYNX_AFF_FWD_BF0(x[0], x[8]);  LYNX_AFF_FWD_BF0(x[1], x[9]);
-        LYNX_AFF_FWD_BF0(x[2], x[10]); LYNX_AFF_FWD_BF0(x[3], x[11]);
-        LYNX_AFF_FWD_BF0(x[4], x[12]); LYNX_AFF_FWD_BF0(x[5], x[13]);
-        LYNX_AFF_FWD_BF0(x[6], x[14]); LYNX_AFF_FWD_BF0(x[7], x[15]);
-        LYNX_AFF_FWD_BF0(x[0], x[4]);  LYNX_AFF_FWD_BF0(x[1], x[5]);
-        LYNX_AFF_FWD_BF0(x[2], x[6]);  LYNX_AFF_FWD_BF0(x[3], x[7]);
-        LYNX_AFF_FWD_BF(x[8],  x[12], 0x16u); LYNX_AFF_FWD_BF(x[9],  x[13], 0x16u);
-        LYNX_AFF_FWD_BF(x[10], x[14], 0x16u); LYNX_AFF_FWD_BF(x[11], x[15], 0x16u);
-        LYNX_AFF_FWD_BF0(x[0], x[2]);  LYNX_AFF_FWD_BF0(x[1], x[3]);
-        LYNX_AFF_FWD_BF(x[4],  x[6],  0x06u); LYNX_AFF_FWD_BF(x[5],  x[7],  0x06u);
-        LYNX_AFF_FWD_BF(x[8],  x[10], 0x1cu); LYNX_AFF_FWD_BF(x[9],  x[11], 0x1cu);
-        LYNX_AFF_FWD_BF(x[12], x[14], 0x1au); LYNX_AFF_FWD_BF(x[13], x[15], 0x1au);
-        LYNX_AFF_FWD_BF0(x[0], x[1]);
-        LYNX_AFF_FWD_BF(x[2],  x[3],  0x02u); LYNX_AFF_FWD_BF(x[4],  x[5],  0x04u);
-        LYNX_AFF_FWD_BF(x[6],  x[7],  0x06u); LYNX_AFF_FWD_BF(x[8],  x[9],  0x08u);
-        LYNX_AFF_FWD_BF(x[10], x[11], 0x0au); LYNX_AFF_FWD_BF(x[12], x[13], 0x0cu);
-        LYNX_AFF_FWD_BF(x[14], x[15], 0x0eu);
-        if (dxor_out != nullptr) {
-            for (std::size_t u = 0u; u < 16u; ++u) LYNX_T16_STU(dxor_out[u], _mm_load_si128(reinterpret_cast<const __m128i*>(dx_acc[u] + s)));
+        {
+            __m128i x0 = LYNX_T16_LDU_NN(y_out[0]), x1 = LYNX_T16_LDU_NN(y_out[1]);
+            __m128i x2 = LYNX_T16_LDU_NN(y_out[2]), x3 = LYNX_T16_LDU_NN(y_out[3]);
+            __m128i x4 = LYNX_T16_LDU_NN(y_out[4]), x5 = LYNX_T16_LDU_NN(y_out[5]);
+            __m128i x6 = LYNX_T16_LDU_NN(y_out[6]), x7 = LYNX_T16_LDU_NN(y_out[7]);
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[0]), _mm_xor_si128(x0, LYNX_T16_LDU_NN(y_out[8])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[1]), _mm_xor_si128(x1, LYNX_T16_LDU_NN(y_out[9])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[2]), _mm_xor_si128(x2, LYNX_T16_LDU_NN(y_out[10])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[3]), _mm_xor_si128(x3, LYNX_T16_LDU_NN(y_out[11])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[4]), _mm_xor_si128(x4, LYNX_T16_LDU_NN(y_out[12])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[5]), _mm_xor_si128(x5, LYNX_T16_LDU_NN(y_out[13])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[6]), _mm_xor_si128(x6, LYNX_T16_LDU_NN(y_out[14])));
+            _mm_store_si128(reinterpret_cast<__m128i*>(hi_tmp[7]), _mm_xor_si128(x7, LYNX_T16_LDU_NN(y_out[15])));
+
+            LYNX_AFF_FWD_BF0(x0, x4); LYNX_AFF_FWD_BF0(x1, x5);
+            LYNX_AFF_FWD_BF0(x2, x6); LYNX_AFF_FWD_BF0(x3, x7);
+            LYNX_AFF_FWD_BF0(x0, x2); LYNX_AFF_FWD_BF0(x1, x3);
+            { const __m128i lo = ssse3_load_lo128(0x06u), hi = ssse3_load_hi128(0x06u);
+              LYNX_AFF_FWD_BF_LH(x4, x6, lo, hi); LYNX_AFF_FWD_BF_LH(x5, x7, lo, hi); }
+            LYNX_AFF_FWD_BF0(x0, x1);
+            LYNX_AFF_FWD_BF(x2, x3, 0x02u); LYNX_AFF_FWD_BF(x4, x5, 0x04u); LYNX_AFF_FWD_BF(x6, x7, 0x06u);
+            if (xor_diag_into_y) {
+                x0 = _mm_xor_si128(x0, LYNX_T16_LDU_NN(dx_acc[0]));
+                x1 = _mm_xor_si128(x1, LYNX_T16_LDU_NN(dx_acc[1]));
+                x2 = _mm_xor_si128(x2, LYNX_T16_LDU_NN(dx_acc[2]));
+                x3 = _mm_xor_si128(x3, LYNX_T16_LDU_NN(dx_acc[3]));
+                x4 = _mm_xor_si128(x4, LYNX_T16_LDU_NN(dx_acc[4]));
+                x5 = _mm_xor_si128(x5, LYNX_T16_LDU_NN(dx_acc[5]));
+                x6 = _mm_xor_si128(x6, LYNX_T16_LDU_NN(dx_acc[6]));
+                x7 = _mm_xor_si128(x7, LYNX_T16_LDU_NN(dx_acc[7]));
+            }
+            LYNX_T16_STU(y_out[0], x0); LYNX_T16_STU(y_out[1], x1);
+            LYNX_T16_STU(y_out[2], x2); LYNX_T16_STU(y_out[3], x3);
+            LYNX_T16_STU(y_out[4], x4); LYNX_T16_STU(y_out[5], x5);
+            LYNX_T16_STU(y_out[6], x6); LYNX_T16_STU(y_out[7], x7);
         }
-        if (xor_diag_into_y) {
-            for (std::size_t u = 0u; u < 16u; ++u) x[u] = _mm_xor_si128(x[u], _mm_load_si128(reinterpret_cast<const __m128i*>(dx_acc[u] + s)));
+        LYNX_COMPILER_BARRIER();
+        {
+            __m128i x8  = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[0]));
+            __m128i x9  = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[1]));
+            __m128i x10 = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[2]));
+            __m128i x11 = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[3]));
+            __m128i x12 = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[4]));
+            __m128i x13 = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[5]));
+            __m128i x14 = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[6]));
+            __m128i x15 = _mm_load_si128(reinterpret_cast<const __m128i*>(hi_tmp[7]));
+
+            { const __m128i lo = ssse3_load_lo128(0x16u), hi = ssse3_load_hi128(0x16u);
+              LYNX_AFF_FWD_BF_LH(x8, x12, lo, hi); LYNX_AFF_FWD_BF_LH(x9, x13, lo, hi);
+              LYNX_AFF_FWD_BF_LH(x10, x14, lo, hi); LYNX_AFF_FWD_BF_LH(x11, x15, lo, hi); }
+            { const __m128i lo = ssse3_load_lo128(0x1cu), hi = ssse3_load_hi128(0x1cu);
+              LYNX_AFF_FWD_BF_LH(x8, x10, lo, hi); LYNX_AFF_FWD_BF_LH(x9, x11, lo, hi); }
+            { const __m128i lo = ssse3_load_lo128(0x1au), hi = ssse3_load_hi128(0x1au);
+              LYNX_AFF_FWD_BF_LH(x12, x14, lo, hi); LYNX_AFF_FWD_BF_LH(x13, x15, lo, hi); }
+            LYNX_AFF_FWD_BF(x8, x9, 0x08u);   LYNX_AFF_FWD_BF(x10, x11, 0x0au);
+            LYNX_AFF_FWD_BF(x12, x13, 0x0cu); LYNX_AFF_FWD_BF(x14, x15, 0x0eu);
+            if (xor_diag_into_y) {
+                x8  = _mm_xor_si128(x8,  LYNX_T16_LDU_NN(dx_acc[8]));
+                x9  = _mm_xor_si128(x9,  LYNX_T16_LDU_NN(dx_acc[9]));
+                x10 = _mm_xor_si128(x10, LYNX_T16_LDU_NN(dx_acc[10]));
+                x11 = _mm_xor_si128(x11, LYNX_T16_LDU_NN(dx_acc[11]));
+                x12 = _mm_xor_si128(x12, LYNX_T16_LDU_NN(dx_acc[12]));
+                x13 = _mm_xor_si128(x13, LYNX_T16_LDU_NN(dx_acc[13]));
+                x14 = _mm_xor_si128(x14, LYNX_T16_LDU_NN(dx_acc[14]));
+                x15 = _mm_xor_si128(x15, LYNX_T16_LDU_NN(dx_acc[15]));
+            }
+            LYNX_T16_STU(y_out[8],  x8);  LYNX_T16_STU(y_out[9],  x9);
+            LYNX_T16_STU(y_out[10], x10); LYNX_T16_STU(y_out[11], x11);
+            LYNX_T16_STU(y_out[12], x12); LYNX_T16_STU(y_out[13], x13);
+            LYNX_T16_STU(y_out[14], x14); LYNX_T16_STU(y_out[15], x15);
         }
-        for (std::size_t u = 0u; u < 16u; ++u) LYNX_T16_STU(y_out[u], x[u]);
     }
     #undef LYNX_AFF_FWD_BF0
     #undef LYNX_AFF_FWD_BF
+    #undef LYNX_AFF_FWD_BF_LH
     #undef LYNX_T16_STU
+    #undef LYNX_T16_LDU_NN
 }
 
 template <bool kFull, bool kInverse>
@@ -2021,39 +2138,57 @@ LYNX_NOINLINE void ssse3_dft15_pfa_loop(
 
 } // namespace
 
+namespace {
+LYNX_NOINLINE void ssse3_t16_cauchy145_diag_nodx(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    std::size_t          bytes) noexcept {
+    alignas(64) uint8_t dx_local[16][256];
+    uint8_t* dx_p[16];
+    for (std::size_t u = 0u; u < 16u; ++u) dx_p[u] = dx_local[u];
+    const uint8_t* dm_sub[64];
+    uint8_t* y_sub[16];
+    for (std::size_t off = 0u; off < bytes; off += 256u) {
+        const std::size_t chunk = (bytes - off < 256u) ? (bytes - off) : 256u;
+        for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
+        for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
+        t16_cauchy145_ssse3(dm_sub, y_sub, dx_p, true, chunk);
+    }
+}
+} // namespace
+
 LYNX_NOINLINE void t16_cauchy145_ssse3(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept {
-    alignas(64) uint8_t acc_strip[16][128];
-    alignas(64) uint8_t dx_strip[16][128];
-    uint8_t (*dx_ptr)[128] = ((dxor_out != nullptr) || xor_diag_into_y) ? dx_strip : nullptr;
+    if (xor_diag_into_y && dxor_out == nullptr) {
+        ssse3_t16_cauchy145_diag_nodx(data_in, y_out, bytes);
+        return;
+    }
+    const uint8_t* const* dx_ro = dxor_out;
+    static constexpr std::size_t kGroupTile = 2048u;
     std::size_t off = 0u;
-    for (; off + 128u <= bytes; off += 128u) {
-        ssse3_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwSsse3[0], off, 128u, 16u);
-        ssse3_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwSsse3[1], off, 128u, 16u);
-        ssse3_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwSsse3[2], off, 128u, 16u);
-        ssse3_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwSsse3[3], off, 128u, 16u);
-        ssse3_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 128u, 16u);
-    }
-    const std::size_t full_rem = ((bytes - off) / 16u) * 16u;
-    if (full_rem > 0u) {
-        ssse3_t16_inv_group_strip<true, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwSsse3[0], off, full_rem, 16u);
-        ssse3_t16_inv_group_strip<true, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwSsse3[1], off, full_rem, 16u);
-        ssse3_t16_inv_group_strip<true, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwSsse3[2], off, full_rem, 16u);
-        ssse3_t16_inv_group_strip<true, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwSsse3[3], off, full_rem, 16u);
-        ssse3_t16_fwd_strip<true>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, full_rem, 16u);
-        off += full_rem;
-    }
-    if (off < bytes) {
-        const std::size_t rem = bytes - off;
-        ssse3_t16_inv_group_strip<false, true>(data_in + 0u,  acc_strip, dx_ptr, kT16DataTwSsse3[0], off, 16u, rem);
-        ssse3_t16_inv_group_strip<false, false>(data_in + 16u, acc_strip, dx_ptr, kT16DataTwSsse3[1], off, 16u, rem);
-        ssse3_t16_inv_group_strip<false, false>(data_in + 32u, acc_strip, dx_ptr, kT16DataTwSsse3[2], off, 16u, rem);
-        ssse3_t16_inv_group_strip<false, false>(data_in + 48u, acc_strip, dx_ptr, kT16DataTwSsse3[3], off, 16u, rem);
-        ssse3_t16_fwd_strip<false>(acc_strip, dx_ptr, y_out, dxor_out, xor_diag_into_y, off, 16u, rem);
+    for (; off < bytes; off += kGroupTile) {
+        const std::size_t tile_len = (bytes - off < kGroupTile) ? (bytes - off) : kGroupTile;
+        const std::size_t full_len = (tile_len / 16u) * 16u;
+        if (full_len > 0u) {
+            ssse3_t16_inv_group_strip<true, true>(data_in + 0u,  y_out, dxor_out, kT16DataTwSsse3[0], off, full_len, 16u);
+            ssse3_t16_inv_group_strip<true, false>(data_in + 16u, y_out, dxor_out, kT16DataTwSsse3[1], off, full_len, 16u);
+            ssse3_t16_inv_group_strip<true, false>(data_in + 32u, y_out, dxor_out, kT16DataTwSsse3[2], off, full_len, 16u);
+            ssse3_t16_inv_group_strip<true, false>(data_in + 48u, y_out, dxor_out, kT16DataTwSsse3[3], off, full_len, 16u);
+            ssse3_t16_fwd_strip<true>(y_out, dx_ro, xor_diag_into_y, off, full_len, 16u);
+        }
+        if (full_len < tile_len) {
+            const std::size_t rem = tile_len - full_len;
+            const std::size_t toff = off + full_len;
+            ssse3_t16_inv_group_strip<false, true>(data_in + 0u,  y_out, dxor_out, kT16DataTwSsse3[0], toff, 16u, rem);
+            ssse3_t16_inv_group_strip<false, false>(data_in + 16u, y_out, dxor_out, kT16DataTwSsse3[1], toff, 16u, rem);
+            ssse3_t16_inv_group_strip<false, false>(data_in + 32u, y_out, dxor_out, kT16DataTwSsse3[2], toff, 16u, rem);
+            ssse3_t16_inv_group_strip<false, false>(data_in + 48u, y_out, dxor_out, kT16DataTwSsse3[3], toff, 16u, rem);
+            ssse3_t16_fwd_strip<false>(y_out, dx_ro, xor_diag_into_y, toff, 16u, rem);
+        }
     }
 }
 

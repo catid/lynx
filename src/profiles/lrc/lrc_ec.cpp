@@ -300,47 +300,78 @@ bool all_nodes_in_globals(const LrcPlan* plan, const uint32_t* nodes, uint32_t c
 
 /* Compute full physical (l + r) syndrome buffers into syn_rows[0..l+r-1] across `shard_bytes`.
  * Returns true iff every syndrome byte is zero. */
+inline bool is_zero_buf_u64(const uint8_t* p, std::size_t bytes) noexcept {
+    std::size_t b = 0u;
+    for (; b + 8u <= bytes; b += 8u) {
+        uint64_t w = 0u;
+        std::memcpy(&w, p + b, 8u);
+        if (w != 0u) return false;
+    }
+    for (; b < bytes; ++b) {
+        if (p[b] != 0u) return false;
+    }
+    return true;
+}
+
 bool compute_scalar_syndromes(
     const LrcPlan*        plan,
     const KernelTable&    kt,
     const uint8_t* const* shards,
     std::size_t           shard_bytes,
     uint8_t* const*       syn_rows) noexcept {
-    for (uint32_t g = 0u; g < plan->l; ++g) {
-        std::memcpy(syn_rows[g], shards[plan->k + g], shard_bytes);
-        const uint32_t s = plan->group_starts[g];
-        const uint32_t sz = plan->group_sizes[g];
-        for (uint32_t i = 0u; i < sz; ++i) {
-            kt.xor_acc(syn_rows[g], shards[s + i], shard_bytes);
-        }
-    }
+    const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
+    const uint8_t* in_s[kLrcMaxNodes];
+    uint8_t* glob_s[4];
+    bool all_zero = true;
 
     if (plan->base_field_bits == 8u) {
         uint8_t mat[4 * 256];
         for (uint32_t j = 0u; j < plan->r; ++j) {
             std::memcpy(&mat[j * plan->k], plan->c8[j], plan->k);
         }
-        kt.gf8_matvec(mat, plan->r, plan->k, shards, &syn_rows[plan->l], shard_bytes, false);
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t len = (shard_bytes - off < strip_b) ? (shard_bytes - off) : strip_b;
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                const uint32_t s = plan->group_starts[g];
+                const uint32_t sz = plan->group_sizes[g];
+                in_s[0] = shards[plan->k + g] + off;
+                for (uint32_t i = 0u; i < sz; ++i) in_s[1u + i] = shards[s + i] + off;
+                kt.xor_multi_region(syn_rows[g] + off, in_s, static_cast<std::size_t>(sz) + 1u, len, false);
+                if (all_zero && !is_zero_buf_u64(syn_rows[g] + off, len)) all_zero = false;
+            }
+            for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = shards[d] + off;
+            for (uint32_t j = 0u; j < plan->r; ++j) glob_s[j] = syn_rows[plan->l + j] + off;
+            kt.gf8_matvec(mat, plan->r, plan->k, in_s, glob_s, len, false);
+            for (uint32_t j = 0u; j < plan->r; ++j) {
+                kt.xor_acc(glob_s[j], shards[plan->k + plan->l + j] + off, len);
+                if (all_zero && !is_zero_buf_u64(glob_s[j], len)) all_zero = false;
+            }
+        }
     } else {
         uint16_t mat[4 * 256];
         for (uint32_t j = 0u; j < plan->r; ++j) {
             std::memcpy(&mat[j * plan->k], plan->c16[j], static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
         }
-        kt.gf16_matvec(mat, plan->r, plan->k, shards, &syn_rows[plan->l], shard_bytes, false);
-    }
-    for (uint32_t j = 0u; j < plan->r; ++j) {
-        kt.xor_acc(syn_rows[plan->l + j], shards[plan->k + plan->l + j], shard_bytes);
-    }
-
-    const uint32_t m_rows = plan->l + plan->r;
-    uint8_t acc = 0u;
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        const uint8_t* p = syn_rows[r];
-        for (std::size_t b = 0u; b < shard_bytes; ++b) {
-            acc = static_cast<uint8_t>(acc | p[b]);
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t len = (shard_bytes - off < strip_b) ? (shard_bytes - off) : strip_b;
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                const uint32_t s = plan->group_starts[g];
+                const uint32_t sz = plan->group_sizes[g];
+                in_s[0] = shards[plan->k + g] + off;
+                for (uint32_t i = 0u; i < sz; ++i) in_s[1u + i] = shards[s + i] + off;
+                kt.xor_multi_region(syn_rows[g] + off, in_s, static_cast<std::size_t>(sz) + 1u, len, false);
+                if (all_zero && !is_zero_buf_u64(syn_rows[g] + off, len)) all_zero = false;
+            }
+            for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = shards[d] + off;
+            for (uint32_t j = 0u; j < plan->r; ++j) glob_s[j] = syn_rows[plan->l + j] + off;
+            kt.gf16_matvec(mat, plan->r, plan->k, in_s, glob_s, len, false);
+            for (uint32_t j = 0u; j < plan->r; ++j) {
+                kt.xor_acc(glob_s[j], shards[plan->k + plan->l + j] + off, len);
+                if (all_zero && !is_zero_buf_u64(glob_s[j], len)) all_zero = false;
+            }
         }
     }
-    return acc == 0u;
+    return all_zero;
 }
 
 /*
@@ -369,6 +400,18 @@ LYNX_NOINLINE uint32_t extract_syndrome_basis_small8(
     uint16_t vec[8];
 
     for (std::size_t s = 0u; s < num_syms; ++s) {
+        if (bits == 8u && (s & 7u) == 0u && s + 8u <= num_syms) {
+            uint64_t w_or = 0u;
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                uint64_t w = 0u;
+                std::memcpy(&w, syn_rows[r] + s, 8u);
+                w_or |= w;
+            }
+            if (w_or == 0u) {
+                s += 7u;
+                continue;
+            }
+        }
         uint16_t any_nz = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
             const uint16_t v = read_sym(syn_rows[r], s, bits);
@@ -435,11 +478,30 @@ LYNX_NOINLINE uint32_t extract_syndrome_basis_echelon(
     uint32_t dim = 0u;
     uint16_t raw[kMaxScalarSynRows];
     uint16_t vec[kMaxScalarSynRows];
+    const uint8_t* rptrs[kMaxScalarSynRows];
+    for (uint32_t r = 0u; r < m_rows; ++r) {
+        rptrs[r] = (syn_rows != nullptr) ? syn_rows[r] : (ws_syn_base + static_cast<std::size_t>(r) * ws_stride);
+    }
+    const std::size_t sym_b = (bits == 8u) ? 1u : 2u;
+    const std::size_t syms_per_u64 = (bits == 8u) ? 8u : 4u;
 
     for (std::size_t s = 0u; s < num_syms; ++s) {
+        if ((s & (syms_per_u64 - 1u)) == 0u && s + syms_per_u64 <= num_syms) {
+            const std::size_t boff = s * sym_b;
+            uint64_t w_or = 0u;
+            for (uint32_t r = 0u; r < m_rows; ++r) {
+                uint64_t w = 0u;
+                std::memcpy(&w, rptrs[r] + boff, 8u);
+                w_or |= w;
+            }
+            if (w_or == 0u) {
+                s += (syms_per_u64 - 1u);
+                continue;
+            }
+        }
         uint16_t any_nz = 0u;
         for (uint32_t r = 0u; r < m_rows; ++r) {
-            const uint16_t v = read_sym((syn_rows != nullptr) ? syn_rows[r] : (ws_syn_base + static_cast<std::size_t>(r) * ws_stride), s, bits);
+            const uint16_t v = read_sym(rptrs[r], s, bits);
             raw[r] = v;
             vec[r] = v;
             any_nz = static_cast<uint16_t>(any_nz | v);
@@ -893,6 +955,202 @@ LYNX_NOINLINE void apply_verified_scalar_support(
     }
 }
 
+LYNX_NOINLINE bool verify_and_solve_support_simd8(
+    const LrcPlan*     plan,
+    const KernelTable& kt,
+    uint8_t* const*    syn_rows,
+    uint8_t* const*    staged_bufs,
+    uint8_t*           ws_base,
+    std::size_t        ws_stride,
+    std::size_t        shard_bytes,
+    bool               apply_to_staged,
+    const uint8_t*     inact_g,
+    uint32_t           inact_cnt,
+    const uint8_t*     act_g,
+    const uint16_t*    act_piv_node,
+    uint32_t           act_cnt,
+    const uint32_t*    ex_node,
+    const uint32_t*    ex_act_idx,
+    uint32_t           ex_cnt,
+    const uint16_t     a_red[4][4],
+    const uint32_t     sel_g[4],
+    const uint16_t     inv_ex[16],
+    const bool*        is_erased,
+    uint32_t           out_nz_err_nodes[8],
+    uint32_t*          out_nz_err_cnt) noexcept {
+    const auto syn_row_at = [&](uint32_t r) noexcept -> uint8_t* {
+        return (syn_rows != nullptr)
+            ? syn_rows[r]
+            : (ws_base + static_cast<std::size_t>(plan->n + r) * ws_stride);
+    };
+    const auto staged_buf_at = [&](uint32_t nd) noexcept -> uint8_t* {
+        return (staged_bufs != nullptr)
+            ? staged_bufs[nd]
+            : (ws_base + static_cast<std::size_t>(nd) * ws_stride);
+    };
+
+    /* 1. Inactive local syndrome rows must be identically zero */
+    for (uint32_t ii = 0u; ii < inact_cnt; ++ii) {
+        if (!is_zero_buf_u64(syn_row_at(inact_g[ii]), shard_bytes)) {
+            return false;
+        }
+    }
+
+    const uint32_t n_srcs = act_cnt + plan->r;
+    if (n_srcs > kMaxScalarSynRows) {
+        return false;
+    }
+    const uint8_t* syn_srcs_base[kMaxScalarSynRows];
+    for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+        syn_srcs_base[ai] = syn_row_at(act_g[ai]);
+    }
+    for (uint32_t j = 0u; j < plan->r; ++j) {
+        syn_srcs_base[act_cnt + j] = syn_row_at(plan->l + j);
+    }
+
+    uint8_t g_rhs_c[4][kMaxScalarSynRows]{};
+    for (uint32_t j = 0u; j < plan->r; ++j) {
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            g_rhs_c[j][ai] = static_cast<uint8_t>(h_entry(plan, plan->l + j, act_piv_node[ai]));
+        }
+        g_rhs_c[j][act_cnt + j] = 1u;
+    }
+
+    uint8_t ex_c[4][kMaxScalarSynRows]{};
+    for (uint32_t k = 0u; k < ex_cnt; ++k) {
+        for (uint32_t a = 0u; a < ex_cnt; ++a) {
+            const uint8_t cf = static_cast<uint8_t>(inv_ex[k * ex_cnt + a]);
+            if (cf == 0u) continue;
+            const uint32_t sj = sel_g[a];
+            for (uint32_t s = 0u; s < n_srcs; ++s) {
+                if (g_rhs_c[sj][s] != 0u) {
+                    ex_c[k][s] = static_cast<uint8_t>(ex_c[k][s] ^ gf8_mul_s(cf, g_rhs_c[sj][s]));
+                }
+            }
+        }
+    }
+
+    uint8_t res_c[4][kMaxScalarSynRows]{};
+    uint32_t res_cnt = 0u;
+    for (uint32_t j = 0u; j < plan->r; ++j) {
+        bool any_c = false;
+        for (uint32_t s = 0u; s < n_srcs; ++s) {
+            uint8_t v = g_rhs_c[j][s];
+            for (uint32_t k = 0u; k < ex_cnt; ++k) {
+                const uint8_t ar = static_cast<uint8_t>(a_red[j][k]);
+                if (ar != 0u && ex_c[k][s] != 0u) {
+                    v = static_cast<uint8_t>(v ^ gf8_mul_s(ar, ex_c[k][s]));
+                }
+            }
+            res_c[res_cnt][s] = v;
+            if (v != 0u) any_c = true;
+        }
+        if (any_c) {
+            ++res_cnt;
+        }
+    }
+
+    static constexpr std::size_t kStrip = 2048u;
+    alignas(64) uint8_t tmp_buf[kStrip];
+    const uint8_t* strip_ptrs[kMaxScalarSynRows];
+
+    /* 2. Pass 1: Verify zero global residual across all strips BEFORE mutating staged_bufs */
+    if (res_cnt > 0u) {
+        for (std::size_t off = 0u; off < shard_bytes; off += kStrip) {
+            const std::size_t len = (shard_bytes - off < kStrip) ? (shard_bytes - off) : kStrip;
+            for (uint32_t s = 0u; s < n_srcs; ++s) {
+                strip_ptrs[s] = syn_srcs_base[s] + off;
+            }
+            for (uint32_t rc = 0u; rc < res_cnt; ++rc) {
+                kt.gf8_lincomb(tmp_buf, strip_ptrs, res_c[rc], n_srcs, len, false);
+                if (!is_zero_buf_u64(tmp_buf, len)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (!apply_to_staged) {
+        return true;
+    }
+
+    /* 3. Pass 2: Apply verified error/erasure solution via SIMD gf8_lincomb + xor_acc */
+    bool ex_nz[4] = {false, false, false, false};
+    for (uint32_t k = 0u; k < ex_cnt; ++k) {
+        uint8_t* dst_nd = staged_buf_at(ex_node[k]);
+        for (std::size_t off = 0u; off < shard_bytes; off += kStrip) {
+            const std::size_t len = (shard_bytes - off < kStrip) ? (shard_bytes - off) : kStrip;
+            for (uint32_t s = 0u; s < n_srcs; ++s) strip_ptrs[s] = syn_srcs_base[s] + off;
+            kt.gf8_lincomb(tmp_buf, strip_ptrs, ex_c[k], n_srcs, len, false);
+            if (!ex_nz[k] && !is_zero_buf_u64(tmp_buf, len)) ex_nz[k] = true;
+            kt.xor_acc(dst_nd + off, tmp_buf, len);
+        }
+    }
+
+    bool piv_nz[kMaxScalarGroups]{};
+    for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+        uint8_t piv_c[kMaxScalarSynRows]{};
+        piv_c[ai] = 1u;
+        bool has_ex_in_grp = false;
+        for (uint32_t k = 0u; k < ex_cnt; ++k) {
+            if (ex_act_idx[k] == ai) {
+                has_ex_in_grp = true;
+                for (uint32_t s = 0u; s < n_srcs; ++s) {
+                    piv_c[s] = static_cast<uint8_t>(piv_c[s] ^ ex_c[k][s]);
+                }
+            }
+        }
+        uint8_t* dst_nd = staged_buf_at(act_piv_node[ai]);
+        if (!has_ex_in_grp) {
+            const uint8_t* srow = syn_srcs_base[ai];
+            piv_nz[ai] = !is_zero_buf_u64(srow, shard_bytes);
+            if (piv_nz[ai]) {
+                kt.xor_acc(dst_nd, srow, shard_bytes);
+            }
+        } else {
+            for (std::size_t off = 0u; off < shard_bytes; off += kStrip) {
+                const std::size_t len = (shard_bytes - off < kStrip) ? (shard_bytes - off) : kStrip;
+                for (uint32_t s = 0u; s < n_srcs; ++s) strip_ptrs[s] = syn_srcs_base[s] + off;
+                kt.gf8_lincomb(tmp_buf, strip_ptrs, piv_c, n_srcs, len, false);
+                if (!piv_nz[ai] && !is_zero_buf_u64(tmp_buf, len)) piv_nz[ai] = true;
+                kt.xor_acc(dst_nd + off, tmp_buf, len);
+            }
+        }
+    }
+
+    if (out_nz_err_cnt != nullptr) {
+        uint32_t nz_cnt = 0u;
+        for (uint32_t k = 0u; k < ex_cnt; ++k) {
+            const uint32_t nd = ex_node[k];
+            if (ex_nz[k] && (is_erased == nullptr || !is_erased[nd])) {
+                if (out_nz_err_nodes != nullptr && nz_cnt < 8u) out_nz_err_nodes[nz_cnt] = nd;
+                ++nz_cnt;
+            }
+        }
+        for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
+            const uint32_t nd = act_piv_node[ai];
+            if (piv_nz[ai] && (is_erased == nullptr || !is_erased[nd])) {
+                if (out_nz_err_nodes != nullptr && nz_cnt < 8u) out_nz_err_nodes[nz_cnt] = nd;
+                ++nz_cnt;
+            }
+        }
+        if (out_nz_err_nodes != nullptr) {
+            const uint32_t sort_len = (nz_cnt <= 8u) ? nz_cnt : 8u;
+            for (uint32_t i = 1u; i < sort_len; ++i) {
+                const uint32_t key = out_nz_err_nodes[i];
+                uint32_t j = i;
+                while (j > 0u && out_nz_err_nodes[j - 1u] > key) {
+                    out_nz_err_nodes[j] = out_nz_err_nodes[j - 1u];
+                    --j;
+                }
+                out_nz_err_nodes[j] = key;
+            }
+        }
+        *out_nz_err_cnt = nz_cnt;
+    }
+    return true;
+}
+
 bool verify_and_solve_support(
     const LrcPlan*  plan,
     const uint32_t* cand,
@@ -905,9 +1163,10 @@ bool verify_and_solve_support(
     uint32_t        basis_dim                       = 0u,
     const bool*     is_erased                       = nullptr,
     uint32_t        out_nz_err_nodes[8]             = nullptr,
-    uint32_t*       out_nz_err_cnt                  = nullptr,
-    uint8_t*        ws_base                         = nullptr,
-    std::size_t     ws_stride                       = 0u) noexcept {
+    uint32_t*          out_nz_err_cnt               = nullptr,
+    uint8_t*           ws_base                      = nullptr,
+    std::size_t        ws_stride                    = 0u,
+    const KernelTable* kt                           = nullptr) noexcept {
     const auto syn_row_at = [&](uint32_t r) noexcept -> uint8_t* {
         return (syn_rows != nullptr)
             ? syn_rows[r]
@@ -1118,6 +1377,14 @@ bool verify_and_solve_support(
                 }
             }
         }
+    }
+
+    if (bits == 8u && kt != nullptr && shard_bytes > 0u) {
+        return verify_and_solve_support_simd8(
+            plan, *kt, syn_rows, staged_bufs, ws_base, ws_stride, shard_bytes,
+            apply_to_staged, inact_g, inact_cnt, act_g, act_piv_node, act_cnt,
+            ex_node, ex_act_idx, ex_cnt, a_red, sel_g, inv_ex,
+            is_erased, out_nz_err_nodes, out_nz_err_cnt);
     }
 
     const std::size_t num_syms = shard_bytes / plan->symbol_bytes;
@@ -1948,6 +2215,7 @@ struct ScalarSearchCtx {
     static constexpr uint32_t kMaxRejectedSupports = 64u;
 
     const LrcPlan*          plan;
+    const KernelTable*      kt;
     LynxEcMode              mode;
     uint32_t                max_errors_cap; /* 0 = unlimited within mode */
     const lynx_integrity_t* auth;
@@ -2160,7 +2428,7 @@ bool try_accept_scalar_candidate(
     if (!verify_and_solve_support(
             plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true,
             ctx->syn_basis, ctx->basis_dim, ctx->is_erased, nz_nodes, &actual_w,
-            ctx->ws_base, ctx->ws_stride)) {
+            ctx->ws_base, ctx->ws_stride, ctx->kt)) {
         return false;
     }
     ++ctx->stat_full_solves;
@@ -4276,6 +4544,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
             }
             ScalarSearchCtx sctx{};
             sctx.plan                   = plan;
+            sctx.kt                     = &kref;
             sctx.mode                   = static_cast<LynxEcMode>(ec->mode);
             sctx.max_errors_cap         = ec->max_errors;
             sctx.auth                   = auth;
@@ -4791,6 +5060,7 @@ LynxResult lrc_p308_auth_locate_e3(
         std::memset(no_erased, 0, sizeof(no_erased));
         ScalarSearchCtx sctx{};
         sctx.plan                   = plan;
+        sctx.kt                     = &kref;
         sctx.mode                   = LYNX_EC_AUTH_PMDS;
         sctx.max_errors_cap         = 3u;
         sctx.auth                   = auth;

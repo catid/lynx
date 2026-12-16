@@ -230,7 +230,7 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf8_k64(
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : 8192u);
+    const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
     uint8_t mat8[4 * 64];
@@ -278,7 +278,7 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf8_wide(
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
     uint8_t* g_outs[4];
@@ -323,7 +323,7 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf16_k64(
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : 8192u);
+    const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
     uint16_t mat16[4 * 64];
@@ -371,7 +371,7 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf16_wide(
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
     uint8_t* g_outs[4];
@@ -417,7 +417,7 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf32(
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
     const std::size_t ws_cap  = static_cast<std::size_t>(plan->r) * round_up_64(shard_bytes);
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : 8192u);
+    const std::size_t strip_b = 4096u;
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
     uint32_t mat32[8 * 64];
@@ -648,7 +648,9 @@ LYNX_NOINLINE void scalar_stage13_fused_gf8_16(
                         static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
         }
     }
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = (plan->base_field_bits == 16u)
+        ? ((plan->k <= 16u) ? 32768u : 16384u)
+        : ((plan->k <= 16u) ? 4096u : 2048u);
     const uint8_t* ptrs[kLrcMaxNodes];
     uint8_t*       go_s[kLrcMaxGlobalR];
     for (std::size_t off = 0u; off < ctx.shard_bytes; off += strip_b) {
@@ -703,7 +705,7 @@ LYNX_NOINLINE void scalar_stage13_fused_gf32(
         const uint32_t nd = plan->k + plan->l + ctx.glob_erased[ge];
         g_outs[ge] = ctx.out_recovered[ctx.erased_to_out[nd]];
     }
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = 4096u;
     const uint8_t* ptrs[64];
     uint8_t*       go_s[kLrcMaxGlobalR];
     auto call_multi = [&](std::size_t len) LYNX_NOINLINE -> void {
@@ -1039,7 +1041,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
         piv_base[mg] = ctx.out_recovered[ctx.erased_to_out[ctx.grp_piv[ctx.multi_grps[mg]]]];
     }
 
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
     const uint8_t* ptrs[kLrcMaxNodes + kLrcMaxGlobalR];
 
@@ -1183,7 +1185,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                                      (kt.isa != LYNX_ISA_AVX512_GFNI || ctx.shard_bytes <= 8192u));
     const std::size_t strip_b = single_gf16_stream
         ? 1048576u
-        : ((plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u)));
+        : ((plan->k <= 16u) ? 32768u : 16384u);
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
     const uint8_t* ptrs[kLrcMaxNodes + kLrcMaxGlobalR];
 
@@ -1338,7 +1340,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf32(
         piv_base[mg] = ctx.out_recovered[ctx.erased_to_out[ctx.grp_piv[ctx.multi_grps[mg]]]];
     }
 
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
     const uint8_t* ptrs[80];
 
@@ -1870,47 +1872,25 @@ LYNX_NOINLINE LynxResult repair_p309_subpackets(
             }
         }
 
-        /* L10: 4-packet subset-zeta triangularization replaces 16x16 inverse with ONE <= 4x4 inverse! */
         const std::size_t dim = static_cast<std::size_t>(nu) * 4u; /* <= 16 */
-        uint8_t d_diag[16];
-        uint8_t d_work[16];
-        uint8_t d_inv[16];
-        uint8_t b_23[16];
-        uint8_t b_13[16];
-        uint8_t b_01[16];
-        uint8_t b_02[16];
-        uint8_t b_03[16];
-        std::memset(b_23, 0, sizeof(b_23));
-        std::memset(b_13, 0, sizeof(b_13));
-        std::memset(b_01, 0, sizeof(b_01));
-        std::memset(b_02, 0, sizeof(b_02));
-        std::memset(b_03, 0, sizeof(b_03));
-        bool any_g1_unk = false;
+        uint8_t mat[256];
+        uint8_t inv[256];
+        std::memset(mat, 0, dim * dim);
         for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
             const uint32_t j = surv_g[r_g];
-            for (uint32_t u = 0u; u < nu; ++u) {
-                const uint8_t dc = static_cast<uint8_t>(
-                    scalar_coeff_gf8(plan, j, unk_nd[u]) ^
-                    scalar_coeff_gf8(plan, j, unk_piv[u]));
-                d_diag[r_g * nu + u] = dc;
-                if (unk_grp[u] != 0u && j != 0u) {
-                    any_g1_unk = true;
-                    if ((j & 1u) != 0u) {
-                        b_23[r_g * nu + u] = dc;
-                        b_01[r_g * nu + u] = dc;
-                    }
-                    if ((j & 2u) != 0u) {
-                        b_13[r_g * nu + u] = dc;
-                        b_02[r_g * nu + u] = dc;
-                    }
-                    if (j == 3u) {
-                        b_03[r_g * nu + u] = dc;
-                    }
+            for (uint32_t y = 0u; y < 4u; ++y) {
+                const std::size_t eq_row = static_cast<std::size_t>(r_g) * 4u + y;
+                for (uint32_t u = 0u; u < nu; ++u) {
+                    const uint32_t ug = unk_grp[u];
+                    const uint32_t inp_p = (ug == 0u) ? y : (y ^ j);
+                    const std::size_t col = static_cast<std::size_t>(u) * 4u + inp_p;
+                    mat[eq_row * dim + col] = static_cast<uint8_t>(
+                        scalar_coeff_gf8(plan, j, unk_nd[u]) ^
+                        scalar_coeff_gf8(plan, j, unk_piv[u]));
                 }
             }
         }
-        std::memcpy(d_work, d_diag, static_cast<std::size_t>(nu * nu));
-        if (!mat_inv_gf8(d_work, d_inv, nu)) {
+        if (!mat_inv_gf8(mat, inv, dim)) {
             return LYNX_UNCORRECTABLE;
         }
 
@@ -2052,8 +2032,8 @@ LYNX_NOINLINE LynxResult repair_p309_subpackets(
                 }
                 rhs_init = true;
             }
-            uint8_t* zr_ptr[4][4]{};
-            uint8_t* zx_ptr[4][4]{};
+            const uint8_t* rhs_in[16];
+            uint8_t* out_strip[16];
             for (uint32_t r_g = 0u; r_g < nu; ++r_g) {
                 const uint32_t j = surv_g[r_g];
                 for (uint32_t y = 0u; y < 4u; ++y) {
@@ -2064,48 +2044,13 @@ LYNX_NOINLINE LynxResult repair_p309_subpackets(
                     } else {
                         kt.xor_acc(rb, pkt_ptr[18u + j][y] + off, len);
                     }
-                    zr_ptr[y][r_g] = rb;
-                }
-                /* Forward 4-packet subset-zeta over (Z_2)^2: (V0, V0^V1, V0^V2, V0^V1^V2^V3) */
-                kt.xor_acc(zr_ptr[1][r_g], zr_ptr[0][r_g], len);
-                kt.xor_acc(zr_ptr[3][r_g], zr_ptr[2][r_g], len);
-                kt.xor_acc(zr_ptr[2][r_g], zr_ptr[0][r_g], len);
-                kt.xor_acc(zr_ptr[3][r_g], zr_ptr[1][r_g], len);
-            }
-            for (uint32_t u = 0u; u < nu; ++u) {
-                for (uint32_t s = 0u; s < 4u; ++s) {
-                    zx_ptr[s][u] = unk_base[u * 4u + s] + off;
+                    rhs_in[eq_row]    = rb;
+                    out_strip[eq_row] = unk_base[eq_row] + off;
                 }
             }
 
-            /* 3. Stage B (L10): 4 triangular <= 4x4 applications + self-inverse subset-zeta! */
-            const uint8_t* zr3_c[4] = {zr_ptr[3][0], zr_ptr[3][1], zr_ptr[3][2], zr_ptr[3][3]};
-            kt.gf8_matvec(d_inv, nu, nu, zr3_c, zx_ptr[3], len, false);
-            if (any_g1_unk) {
-                const uint8_t* zx3_c[4] = {zx_ptr[3][0], zx_ptr[3][1], zx_ptr[3][2], zx_ptr[3][3]};
-                kt.gf8_matvec(b_23, nu, nu, zx3_c, zr_ptr[2], len, true);
-                kt.gf8_matvec(b_13, nu, nu, zx3_c, zr_ptr[1], len, true);
-                kt.gf8_matvec(b_03, nu, nu, zx3_c, zr_ptr[0], len, true);
-            }
-            const uint8_t* zr2_c[4] = {zr_ptr[2][0], zr_ptr[2][1], zr_ptr[2][2], zr_ptr[2][3]};
-            const uint8_t* zr1_c[4] = {zr_ptr[1][0], zr_ptr[1][1], zr_ptr[1][2], zr_ptr[1][3]};
-            kt.gf8_matvec(d_inv, nu, nu, zr2_c, zx_ptr[2], len, false);
-            kt.gf8_matvec(d_inv, nu, nu, zr1_c, zx_ptr[1], len, false);
-            if (any_g1_unk) {
-                const uint8_t* zx1_c[4] = {zx_ptr[1][0], zx_ptr[1][1], zx_ptr[1][2], zx_ptr[1][3]};
-                const uint8_t* zx2_c[4] = {zx_ptr[2][0], zx_ptr[2][1], zx_ptr[2][2], zx_ptr[2][3]};
-                kt.gf8_matvec(b_01, nu, nu, zx1_c, zr_ptr[0], len, true);
-                kt.gf8_matvec(b_02, nu, nu, zx2_c, zr_ptr[0], len, true);
-            }
-            const uint8_t* zr0_c[4] = {zr_ptr[0][0], zr_ptr[0][1], zr_ptr[0][2], zr_ptr[0][3]};
-            kt.gf8_matvec(d_inv, nu, nu, zr0_c, zx_ptr[0], len, false);
-
-            for (uint32_t u = 0u; u < nu; ++u) {
-                kt.xor_acc(zx_ptr[1][u], zx_ptr[0][u], len);
-                kt.xor_acc(zx_ptr[3][u], zx_ptr[2][u], len);
-                kt.xor_acc(zx_ptr[2][u], zx_ptr[0][u], len);
-                kt.xor_acc(zx_ptr[3][u], zx_ptr[1][u], len);
-            }
+            /* 3. Stage B: Tiny L1D-hot dim x dim inverse matvec! */
+            kt.gf8_matvec(inv, dim, dim, rhs_in, out_strip, len, false);
 
             /* 4. Recover pivots while local sums & unknowns are L1D-hot! */
             for (uint32_t g = 0u; g < 2u; ++g) {
@@ -2226,7 +2171,7 @@ void eval_13g_80x_plane(
             mat[row * 16u + 8u + i] = gf8_mul_s(kScales13[row], gb[i + 1u][row]);
         }
     }
-    const std::size_t strip_b = 32768u;
+    const std::size_t strip_b = 2048u;
     for (std::size_t off = 0u; off < bytes; off += strip_b) {
         const std::size_t rem = bytes - off;
         const std::size_t len = (rem < strip_b) ? rem : strip_b;
@@ -2744,7 +2689,7 @@ LynxResult encode_active(
             }
         }
         if (contiguous_groups && kt.isa == LYNX_ISA_AVX512_GFNI &&
-            ((plan->r <= 2u && plan->k <= 32u) || shard_bytes <= 65536u)) {
+            ((plan->r <= 2u && plan->k <= 32u) || (plan->k == 16u && plan->l == 2u && shard_bytes <= 16384u))) {
             kt.gf8_lrc_fused_encode(
                 mat, plan->r, plan->l, plan->group_sizes,
                 data_shards, local_parities, global_parities, shard_bytes, false);
@@ -3154,6 +3099,196 @@ LynxResult plan_repair_active(
         }
     }
     finalize_repair_plan_stats(plan, grp_ecnt, out_rp);
+    return LYNX_SUCCESS;
+}
+
+LynxResult plan_repair_active_mask(
+    const LrcPlan*  plan,
+    const uint32_t* erased_nodes,
+    uint32_t        erased_count,
+    uint8_t*        out_helper_mask,
+    uint32_t        mask_cap,
+    uint8_t*        out_glob_helper_mask) noexcept {
+    const uint32_t total_slots = plan->n * plan->alpha;
+    if (total_slots > mask_cap) {
+        return LYNX_INTERNAL_ERROR;
+    }
+    uint8_t is_erased[kLrcMaxNodes];
+    const LynxResult parse_rc = parse_erased_nodes(plan, erased_nodes, erased_count, is_erased);
+    if (parse_rc != LYNX_SUCCESS) {
+        return parse_rc;
+    }
+
+    uint32_t grp_ecnt[kLrcMaxGroups];
+    std::memset(grp_ecnt, 0, static_cast<std::size_t>(plan->l) * sizeof(uint32_t));
+    uint32_t glob_ecnt = 0u;
+    uint32_t excess    = 0u;
+    for (uint32_t g = 0u; g < plan->l; ++g) {
+        const uint32_t start = plan->group_starts[g];
+        const uint32_t sz    = plan->group_sizes[g];
+        for (uint32_t i = 0u; i < sz; ++i) {
+            if (is_erased[start + i] != 0u) ++grp_ecnt[g];
+        }
+        if (is_erased[plan->k + g] != 0u) ++grp_ecnt[g];
+        if (grp_ecnt[g] > 1u) excess += (grp_ecnt[g] - 1u);
+    }
+    for (uint32_t j = 0u; j < plan->r; ++j) {
+        if (is_erased[plan->k + plan->l + j] != 0u) ++glob_ecnt;
+    }
+    if (excess + glob_ecnt > plan->r) {
+        return LYNX_UNCORRECTABLE;
+    }
+
+    uint32_t chosen_p301_rows[kLrcMaxGlobalR];
+    uint32_t chosen_p301_cnt = 0u;
+    if (plan->variant == LRC_VAR_P301_CAUCHY && excess > 0u) {
+        uint32_t unk_nodes[kLrcMaxGlobalR];
+        uint32_t unk_pivots[kLrcMaxGlobalR];
+        uint32_t m_unk = 0u;
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            if (grp_ecnt[g] <= 1u) continue;
+            uint32_t piv = UINT32_MAX;
+            const uint32_t start = plan->group_starts[g];
+            const uint32_t sz    = plan->group_sizes[g];
+            for (uint32_t i = 0u; i < sz; ++i) {
+                const uint32_t nd = start + i;
+                if (is_erased[nd] != 0u) {
+                    if (piv == UINT32_MAX) piv = nd;
+                    else { unk_nodes[m_unk] = nd; unk_pivots[m_unk] = piv; ++m_unk; }
+                }
+            }
+            const uint32_t loc_nd = plan->k + g;
+            if (is_erased[loc_nd] != 0u) {
+                if (piv == UINT32_MAX) piv = loc_nd;
+                else { unk_nodes[m_unk] = loc_nd; unk_pivots[m_unk] = piv; ++m_unk; }
+            }
+        }
+        uint32_t surv_rows[kLrcMaxGlobalR];
+        uint32_t surv_cnt = 0u;
+        for (uint32_t j = 0u; j < plan->r; ++j) {
+            if (is_erased[plan->k + plan->l + j] == 0u) surv_rows[surv_cnt++] = j;
+        }
+        bool solvable = false;
+        uint32_t comb[kLrcMaxGlobalR];
+        for (uint32_t i = 0u; i < m_unk; ++i) comb[i] = i;
+        for (;;) {
+            uint8_t mat[64], inv[64];
+            for (uint32_t ri = 0u; ri < m_unk; ++ri) {
+                const uint32_t row = surv_rows[comb[ri]];
+                for (uint32_t ci = 0u; ci < m_unk; ++ci) {
+                    mat[ri * m_unk + ci] = static_cast<uint8_t>(
+                        scalar_coeff_gf8(plan, row, unk_nodes[ci]) ^
+                        scalar_coeff_gf8(plan, row, unk_pivots[ci]));
+                }
+            }
+            if (mat_inv_gf8(mat, inv, m_unk)) {
+                for (uint32_t ri = 0u; ri < m_unk; ++ri) chosen_p301_rows[ri] = surv_rows[comb[ri]];
+                chosen_p301_cnt = m_unk;
+                solvable = true;
+                break;
+            }
+            int pos = static_cast<int>(m_unk) - 1;
+            while (pos >= 0 && comb[pos] == surv_cnt - m_unk + static_cast<uint32_t>(pos)) --pos;
+            if (pos < 0) break;
+            ++comb[pos];
+            for (uint32_t k_i = static_cast<uint32_t>(pos) + 1u; k_i < m_unk; ++k_i) comb[k_i] = comb[k_i - 1u] + 1u;
+        }
+        if (!solvable) return LYNX_UNCORRECTABLE;
+    }
+
+    std::memset(out_helper_mask, 0, total_slots);
+    uint8_t gmask = 0u;
+
+    if (glob_ecnt == 0u && excess == 0u) {
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            if (grp_ecnt[g] != 1u) continue;
+            const uint32_t start = plan->group_starts[g];
+            const uint32_t sz    = plan->group_sizes[g];
+            for (uint32_t i = 0u; i < sz; ++i) {
+                const uint32_t nd = start + i;
+                if (is_erased[nd] == 0u) {
+                    for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[nd * plan->alpha + ps] = 1u;
+                }
+            }
+            const uint32_t loc_nd = plan->k + g;
+            if (is_erased[loc_nd] == 0u) {
+                for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[loc_nd * plan->alpha + ps] = 1u;
+            }
+        }
+        if (out_glob_helper_mask != nullptr) *out_glob_helper_mask = 0u;
+        return LYNX_SUCCESS;
+    }
+
+    if (plan->variant == LRC_VAR_P309_H4_SHIFT4 && erased_count == 2u && glob_ecnt == 0u &&
+        ((grp_ecnt[0] == 2u && grp_ecnt[1] == 0u) || (grp_ecnt[0] == 0u && grp_ecnt[1] == 2u))) {
+        const uint32_t tg = (grp_ecnt[0] == 2u) ? 0u : 1u;
+        const uint32_t og = 1u - tg;
+        const uint32_t mt = (tg == 0u) ? 0u : 3u;
+        const uint32_t mo = 3u ^ mt;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t nd = tg * 8u + i;
+            if (is_erased[nd] == 0u) {
+                for (uint32_t p = 0u; p < 4u; ++p) out_helper_mask[nd * 4u + p] = 1u;
+            }
+        }
+        if (is_erased[16u + tg] == 0u) {
+            for (uint32_t p = 0u; p < 4u; ++p) out_helper_mask[(16u + tg) * 4u + p] = 1u;
+        }
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t y_j = j & (3u ^ mt);
+            out_helper_mask[(18u + j) * 4u + y_j] = 1u;
+            if (y_j == 0u) gmask = static_cast<uint8_t>(gmask | static_cast<uint8_t>(1u << j));
+        }
+        const uint32_t out_p = (0u & (3u ^ mt)) ^ (mo & 0u);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            out_helper_mask[(og * 8u + i) * 4u + out_p] = 1u;
+        }
+        if (out_glob_helper_mask != nullptr) *out_glob_helper_mask = gmask;
+        return LYNX_SUCCESS;
+    }
+
+    for (uint32_t d = 0u; d < plan->k; ++d) {
+        if (is_erased[d] == 0u) {
+            for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[d * plan->alpha + ps] = 1u;
+        }
+    }
+    for (uint32_t g = 0u; g < plan->l; ++g) {
+        if (grp_ecnt[g] > 0u && is_erased[plan->k + g] == 0u) {
+            for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[(plan->k + g) * plan->alpha + ps] = 1u;
+        }
+    }
+    if (excess > 0u) {
+        if (plan->variant == LRC_VAR_P301_CAUCHY) {
+            for (uint32_t ri = 0u; ri < chosen_p301_cnt; ++ri) {
+                const uint32_t j = chosen_p301_rows[ri];
+                const uint32_t nd = plan->k + plan->l + j;
+                for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[nd * plan->alpha + ps] = 1u;
+                if (j < 8u) gmask = static_cast<uint8_t>(gmask | static_cast<uint8_t>(1u << j));
+            }
+        } else if (plan->variant == LRC_VAR_ARENA_SCALAR_64_8_8) {
+            uint32_t added = 0u;
+            for (uint32_t ri = plan->r; ri > 0u && added < excess; --ri) {
+                const uint32_t j  = ri - 1u;
+                const uint32_t nd = plan->k + plan->l + j;
+                if (is_erased[nd] == 0u) {
+                    for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[nd * plan->alpha + ps] = 1u;
+                    if (j < 8u) gmask = static_cast<uint8_t>(gmask | static_cast<uint8_t>(1u << j));
+                    ++added;
+                }
+            }
+        } else {
+            uint32_t added = 0u;
+            for (uint32_t j = 0u; j < plan->r && added < excess; ++j) {
+                const uint32_t nd = plan->k + plan->l + j;
+                if (is_erased[nd] == 0u) {
+                    for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[nd * plan->alpha + ps] = 1u;
+                    if (j < 8u) gmask = static_cast<uint8_t>(gmask | static_cast<uint8_t>(1u << j));
+                    ++added;
+                }
+            }
+        }
+    }
+    if (out_glob_helper_mask != nullptr) *out_glob_helper_mask = gmask;
     return LYNX_SUCCESS;
 }
 

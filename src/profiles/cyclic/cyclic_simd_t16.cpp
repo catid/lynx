@@ -33,7 +33,7 @@ static constexpr size_t kT16LegacyTileStripes = 32u;
 static constexpr size_t kT16LegacyTileBytes   = kT16LegacyTileStripes * kT16SymbolBytes; // 512 B
 static constexpr size_t kT16LegacySoaStride   = 64u;
 
-static constexpr size_t kT16EncStripes        = 128u;  // 2,048 B AoS (1-pass 0-transpose native AoS!)
+[[maybe_unused]] static constexpr size_t kT16EncStripes        = 128u;  // 2,048 B AoS (1-pass 0-transpose native AoS!)
 static constexpr size_t kT16RepStripes        = 256u;  // 4,096 B AoS (4xZMM)
 static constexpr size_t kT16SameGrpStripes    = 256u;  // 4,096 B AoS (Y5 35-cell pruned native AoS!)
 static constexpr size_t kT16VerStackStripes   = 4u;    // 64 B/row = 1xZMM 145-mul 0-transpose AoS stack verify (35 * 64 = 2,240 B total)
@@ -302,25 +302,28 @@ LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& k
                                              uint8_t* const                    dxor_out[16],
                                              bool                              xor_diag_into_y,
                                              size_t                            bytes) noexcept {
-    static constexpr size_t kStrip = 64u;
+    static constexpr size_t kStrip = 256u;
     alignas(64) uint8_t x[16][kStrip];
-    alignas(64) uint8_t acc[16][kStrip];
-    alignas(64) uint8_t dx[16][kStrip];
+    alignas(64) uint8_t dx_local[16][kStrip];
     const bool need_dx = (dxor_out != nullptr) || xor_diag_into_y;
 
-    auto inv_bf = [&](uint32_t a, uint32_t b, uint8_t c, size_t len) noexcept {
-        kt.xor_acc(x[b], x[a], len);
-        kt.gf8_muladd(x[a], x[b], c, len);
+    auto inv_bf = [&](uint8_t* a, uint8_t* b, uint8_t c, size_t len) noexcept {
+        kt.xor_acc(b, a, len);
+        kt.gf8_muladd(a, b, c, len);
     };
-    auto fwd_bf = [&](uint32_t a, uint32_t b, uint8_t c, size_t len) noexcept {
+    auto fwd_bf = [&](uint8_t* a, uint8_t* b, uint8_t c, size_t len) noexcept {
         if (c != 0u) {
-            kt.gf8_muladd(x[a], x[b], c, len);
+            kt.gf8_muladd(a, b, c, len);
         }
-        kt.xor_acc(x[b], x[a], len);
+        kt.xor_acc(b, a, len);
     };
 
     for (size_t off = 0u; off < bytes; off += kStrip) {
         const size_t len = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+        uint8_t* dx_p[16];
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            dx_p[j] = (dxor_out != nullptr) ? (dxor_out[j] + off) : dx_local[j];
+        }
         for (uint32_t m = 0u; m < 4u; ++m) {
             const uint8_t* const* dm = data_in + m * 16u;
             for (uint32_t j = 0u; j < 16u; ++j) {
@@ -330,50 +333,42 @@ LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& k
                     memset(x[j], 0, len);
                 }
                 if (need_dx) {
-                    if (m == 0u) memcpy(dx[j], x[j], len);
-                    else         kt.xor_acc(dx[j], x[j], len);
+                    if (m == 0u) memcpy(dx_p[j], x[j], len);
+                    else         kt.xor_acc(dx_p[j], x[j], len);
                 }
             }
             const T16AffTwFallback& tw = kT16AffTwFb[m];
-            for (uint32_t i = 0u; i < 8u; ++i) inv_bf(2u * i, 2u * i + 1u, tw.s0[i], len);
+            for (uint32_t i = 0u; i < 8u; ++i) inv_bf(x[2u * i], x[2u * i + 1u], tw.s0[i], len);
             for (uint32_t g = 0u; g < 4u; ++g) {
-                inv_bf(4u * g + 0u, 4u * g + 2u, tw.s1[g], len);
-                inv_bf(4u * g + 1u, 4u * g + 3u, tw.s1[g], len);
+                inv_bf(x[4u * g + 0u], x[4u * g + 2u], tw.s1[g], len);
+                inv_bf(x[4u * g + 1u], x[4u * g + 3u], tw.s1[g], len);
             }
             for (uint32_t g = 0u; g < 2u; ++g) {
                 for (uint32_t j = 0u; j < 4u; ++j) {
-                    inv_bf(8u * g + j, 8u * g + j + 4u, tw.s2[g], len);
+                    inv_bf(x[8u * g + j], x[8u * g + j + 4u], tw.s2[g], len);
                 }
             }
-            for (uint32_t j = 0u; j < 8u; ++j) inv_bf(j, j + 8u, tw.s3, len);
+            for (uint32_t j = 0u; j < 8u; ++j) inv_bf(x[j], x[j + 8u], tw.s3, len);
 
             if (m == 0u) {
-                for (uint32_t j = 0u; j < 16u; ++j) memcpy(acc[j], x[j], len);
-            } else if (m < 3u) {
-                for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(acc[j], x[j], len);
+                for (uint32_t j = 0u; j < 16u; ++j) memcpy(y_out[j] + off, x[j], len);
             } else {
-                for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(x[j], acc[j], len);
+                for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(y_out[j] + off, x[j], len);
             }
         }
-        for (uint32_t j = 0u; j < 8u; ++j) fwd_bf(j, j + 8u, 0x00u, len);
-        for (uint32_t j = 0u; j < 4u; ++j) fwd_bf(j, j + 4u, 0x00u, len);
-        for (uint32_t j = 0u; j < 4u; ++j) fwd_bf(8u + j, 12u + j, 0x16u, len);
+        uint8_t* yo[16];
+        for (uint32_t j = 0u; j < 16u; ++j) yo[j] = y_out[j] + off;
+        for (uint32_t j = 0u; j < 8u; ++j) fwd_bf(yo[j], yo[j + 8u], 0x00u, len);
+        for (uint32_t j = 0u; j < 4u; ++j) fwd_bf(yo[j], yo[j + 4u], 0x00u, len);
+        for (uint32_t j = 0u; j < 4u; ++j) fwd_bf(yo[8u + j], yo[12u + j], 0x16u, len);
         static constexpr uint8_t kFwdS1[4] = {0x00u, 0x06u, 0x1cu, 0x1au};
         for (uint32_t g = 0u; g < 4u; ++g) {
-            fwd_bf(4u * g + 0u, 4u * g + 2u, kFwdS1[g], len);
-            fwd_bf(4u * g + 1u, 4u * g + 3u, kFwdS1[g], len);
+            fwd_bf(yo[4u * g + 0u], yo[4u * g + 2u], kFwdS1[g], len);
+            fwd_bf(yo[4u * g + 1u], yo[4u * g + 3u], kFwdS1[g], len);
         }
-        for (uint32_t i = 0u; i < 8u; ++i) fwd_bf(2u * i, 2u * i + 1u, static_cast<uint8_t>(2u * i), len);
-
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            if (dxor_out != nullptr) {
-                memcpy(dxor_out[j] + off, dx[j], len);
-            }
-            if (xor_diag_into_y) {
-                kt.xor_diff(x[j], dx[j], y_out[j] + off, len);
-            } else {
-                memcpy(y_out[j] + off, x[j], len);
-            }
+        for (uint32_t i = 0u; i < 8u; ++i) fwd_bf(yo[2u * i], yo[2u * i + 1u], static_cast<uint8_t>(2u * i), len);
+        if (xor_diag_into_y) {
+            for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(yo[j], dx_p[j], len);
         }
     }
 }
@@ -1146,12 +1141,17 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
     }
     (void)plan;
 
-    // 1-pass 128-stripe (2,048 B AoS) zero-transpose native-AoS streaming layout:
-    //   U_buf[120 * 2 KiB] = 240 KiB + y0_buf[16 * 2 KiB] = 32 KiB + 2 * 2 KiB = 276 KiB <= 387 KiB!
-    static constexpr size_t kTileMaxBytes = kT16EncStripes * kT16SymbolBytes; // 2,048 B
+    // 1-pass 64-stripe (1,024 B AoS) zero-RMW native-AoS streaming layout:
+    //   U_buf[120 * 1 KiB] = 120 KiB + D_buf[120 * 1 KiB] = 120 KiB
+    //   + y0_buf[16 * 1 KiB] = 16 KiB + dx_buf[16 * 1 KiB] = 16 KiB + 2 * 1 KiB = 274 KiB <= 387 KiB!
+    //   Every parity byte in parity_shards[0..15] is written STRICTLY ONCE (0 cold-DRAM parity RMW!).
+    static constexpr size_t kEncTileStripes = 88u;
+    static constexpr size_t kTileMaxBytes   = kEncTileStripes * kT16SymbolBytes; // 1,408 B (22 * 64 B, 385.8 KiB <= 387 KiB)
     uint8_t* ptr = static_cast<uint8_t*>(ws);
     uint8_t* U_buf    = ptr; ptr += align64(120u * kTileMaxBytes);
+    uint8_t* D_buf    = ptr; ptr += align64(120u * kTileMaxBytes);
     uint8_t* y0_buf   = ptr; ptr += align64(16u * kTileMaxBytes);
+    uint8_t* dx_buf   = ptr; ptr += align64(16u * kTileMaxBytes);
     uint8_t* tmp_aos  = ptr; ptr += align64(kTileMaxBytes);
     uint8_t* tmp2_aos = ptr;
 
@@ -1159,54 +1159,55 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
     const uint8_t* data_in[kT16K];
     uint8_t* y0_ptrs[kT16R];
     uint8_t* dx_ptrs[kT16R];
+    for (uint32_t g = 0u; g < kT16R; ++g) {
+        y0_ptrs[g] = y0_buf + static_cast<size_t>(g) * kTileMaxBytes;
+        dx_ptrs[g] = dx_buf + static_cast<size_t>(g) * kTileMaxBytes;
+    }
 
-    for (size_t st = 0u; st < num_stripes; st += kT16EncStripes) {
-        const size_t n_st = (num_stripes - st < kT16EncStripes)
+    for (size_t st = 0u; st < num_stripes; st += kEncTileStripes) {
+        const size_t n_st = (num_stripes - st < kEncTileStripes)
                                 ? (num_stripes - st)
-                                : kT16EncStripes;
+                                : kEncTileStripes;
         const size_t n_bytes  = n_st * kT16SymbolBytes;
         const size_t byte_off = st * kT16SymbolBytes;
-        for (uint32_t g = 0u; g < kT16R; ++g) {
-            y0_ptrs[g] = y0_buf + static_cast<size_t>(g) * kTileMaxBytes;
-        }
 
         for (uint32_t t = 0u; t < kT16Alpha; ++t) {
             const size_t plane_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
             for (uint32_t d = 0u; d < kT16K; ++d) {
                 data_in[d] = data_shards[d] + plane_off;
             }
-            for (uint32_t g = 0u; g < kT16Alpha; ++g) {
-                dx_ptrs[g] = parity_shards[g] + plane_off;
-            }
             t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
 
-            // Diagonal g == t: P_t[t] ^= z^-1 * Y0[t][t]
+            // Diagonal g == t: P_t[t] = dx[t] ^ z^-1 * Y0[t][t] (1 single write, 0 cold-DRAM read!)
             kt.e16_mul_z_inv_aos(y0_ptrs[t], tmp_aos, n_bytes);
-            kt.xor_acc(parity_shards[t] + plane_off, tmp_aos, n_bytes);
+            kt.xor_diff(dx_ptrs[t], tmp_aos, parity_shards[t] + plane_off, n_bytes);
 
-            // Upper g > t: stage Y0[g][t] for later pairing at plane g
+            // Upper g > t: stage Y0[g][t] AND dx[g] in L2-resident workspace for later pairing at plane g
             for (uint32_t g = t + 1u; g < kT16Alpha; ++g) {
-                memcpy(U_buf + static_cast<size_t>(pair_idx16(t, g)) * kTileMaxBytes,
-                       y0_ptrs[g], n_bytes);
+                const size_t pidx = static_cast<size_t>(pair_idx16(t, g)) * kTileMaxBytes;
+                memcpy(U_buf + pidx, y0_ptrs[g], n_bytes);
+                memcpy(D_buf + pidx, dx_ptrs[g], n_bytes);
             }
 
-            // Lower p < t: solve coupled pair (p, t) & (t, p) in 100% native AoS (0 transposes!)
-            //   A = Y0[t][p] (saved at plane p), B = Y0[p][t] = y0_ptrs[p]
-            //   X = z^-2 * (B ^ gamma * A)  -> P_p[t] ^= X
-            //   W = A ^ gamma * X           -> P_t[p] ^= W
+            // Lower p < t: solve coupled pair (p, t) & (t, p) in 100% native AoS (0 transposes, 0 RMW!)
+            //   A = Y0[t][p], D_pt = dx_from_plane_p[t], B = Y0[p][t] = y0_ptrs[p]
+            //   X = z^-2 * (B ^ gamma * A)  -> P_p[t] = dx_ptrs[p] ^ X
+            //   W = A ^ gamma * X           -> P_t[p] = D_pt ^ A ^ (gamma * X)
             for (uint32_t p = 0u; p < t; ++p) {
-                const uint8_t* A = U_buf + static_cast<size_t>(pair_idx16(p, t)) * kTileMaxBytes;
-                const uint8_t* B = y0_ptrs[p];
+                const size_t pidx   = static_cast<size_t>(pair_idx16(p, t)) * kTileMaxBytes;
+                const uint8_t* A    = U_buf + pidx;
+                const uint8_t* D_pt = D_buf + pidx;
+                const uint8_t* B    = y0_ptrs[p];
                 kt.e16_mul_gamma_aos(A, tmp_aos, n_bytes);
                 kt.xor_acc(tmp_aos, B, n_bytes);
                 kt.e16_mul_z_inv_aos(tmp_aos, tmp_aos, n_bytes);
                 kt.e16_mul_z_inv_aos(tmp_aos, tmp_aos, n_bytes);
-                kt.xor_acc(parity_shards[p] + plane_off, tmp_aos, n_bytes);
+                kt.xor_diff(dx_ptrs[p], tmp_aos, parity_shards[p] + plane_off, n_bytes);
 
                 kt.e16_mul_gamma_aos(tmp_aos, tmp2_aos, n_bytes);
-                kt.xor_diff(A, tmp2_aos, tmp_aos, n_bytes);
-                kt.xor_acc(parity_shards[t] + static_cast<size_t>(p) * subpacket_bytes + byte_off,
-                           tmp_aos, n_bytes);
+                const uint8_t* w3[3] = {D_pt, A, tmp2_aos};
+                kt.xor_multi_region(parity_shards[t] + static_cast<size_t>(p) * subpacket_bytes + byte_off,
+                                    w3, 3u, n_bytes, false);
             }
         }
     }

@@ -455,7 +455,7 @@ inline bool avx512_is_xor_conv1(const uint8_t h[4][4]) noexcept {
            (static_cast<uint8_t>(h[0][0] ^ h[0][1] ^ h[0][2] ^ h[0][3]) == 1u);
 }
 
-inline bool avx512_is_col_scaled_xorconv1(
+[[maybe_unused]] inline bool avx512_is_col_scaled_xorconv1(
     const uint8_t h[4][4],
     uint8_t       out_v[4],
     uint8_t       out_d[4]) noexcept {
@@ -1009,15 +1009,6 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
                 xc_p[0] = static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
                 xc_p[1] = static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
                 xc_p[2] = args->h_grp[0][3];
-            } else {
-                uint8_t cs_v[4]{}, cs_d[4]{};
-                if (avx512_is_col_scaled_xorconv1(args->h_grp, cs_v, cs_d)) {
-                    xc_mode = 2;
-                    xc_p[0] = static_cast<uint8_t>(cs_v[1] ^ cs_v[3]);
-                    xc_p[1] = static_cast<uint8_t>(cs_v[2] ^ cs_v[3]);
-                    xc_p[2] = cs_v[3];
-                    xc_p[3] = cs_d[0]; xc_p[4] = cs_d[1]; xc_p[5] = cs_d[2]; xc_p[6] = cs_d[3];
-                }
             }
         }
     }

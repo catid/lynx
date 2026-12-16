@@ -578,7 +578,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_gfni(
     bool xc1_h = false, xc_col_h = false, use_xc_h = false;
     __m256i vB_h = vc256, vC_h = vc256, vD_h = vc256;
     __m256i vd0_h = vc256, vd1_h = vc256, vd2_h = vc256, vd3_h = vc256;
-    if (real_cnt == 4u && len >= 32u && (len & 31u) == 0u) {
+    if (real_cnt == 4u && (len == 32u || len == 64u)) {
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint8_t or_v  = static_cast<uint8_t>(args->h_grp[r][0] | args->h_grp[r][1] | args->h_grp[r][2] | args->h_grp[r][3]);
             const uint8_t and_v = static_cast<uint8_t>(args->h_grp[r][0] & args->h_grp[r][1] & args->h_grp[r][2] & args->h_grp[r][3]);
@@ -687,7 +687,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_gfni(
             continue;
         }
 
-        if (real_cnt == 4u && len >= 32u && (len & 31u) == 0u) {
+        if (real_cnt == 4u && (len == 32u || len == 64u)) {
             const uint32_t row_mask = row_mask_h, unit_mask = unit_mask_h;
             const bool xc_col = xc_col_h, use_xc = use_xc_h;
             const __m256i vB = vB_h, vC = vC_h, vD = vD_h;

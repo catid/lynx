@@ -452,6 +452,14 @@ LynxResult plan_repair_active(
     uint32_t        erased_count,
     LrcRepairPlan*  out_rp) noexcept;
 
+LynxResult plan_repair_active_mask(
+    const LrcPlan*  plan,
+    const uint32_t* erased_nodes,
+    uint32_t        erased_count,
+    uint8_t*        out_helper_mask,
+    uint32_t        mask_cap,
+    uint8_t*        out_glob_helper_mask) noexcept;
+
 LynxResult repair_active_subpackets_compact(
     const LrcPlan*        plan,
     const KernelTable&    kt,

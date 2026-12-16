@@ -863,7 +863,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
     __m256i lo_B_h = zero256, hi_B_h = zero256, lo_C_h = zero256, hi_C_h = zero256, lo_D_h = zero256, hi_D_h = zero256;
     __m256i lo_d0_h = zero256, hi_d0_h = zero256, lo_d1_h = zero256, hi_d1_h = zero256;
     __m256i lo_d2_h = zero256, hi_d2_h = zero256, lo_d3_h = zero256, hi_d3_h = zero256;
-    if (real_cnt == 4u && len >= 32u && (len & 31u) == 0u) {
+    if (real_cnt == 4u && (len == 32u || len == 64u)) {
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint8_t or_v  = static_cast<uint8_t>(args->h_grp[r][0] | args->h_grp[r][1] | args->h_grp[r][2] | args->h_grp[r][3]);
             const uint8_t and_v = static_cast<uint8_t>(args->h_grp[r][0] & args->h_grp[r][1] & args->h_grp[r][2] & args->h_grp[r][3]);
@@ -958,7 +958,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
             avx2_plane_16_rc4(bp_u[3], accum, u30, u31, u32, _mm_loadu_si128(reinterpret_cast<const __m128i*>(in_p[3][3])), lo_h, hi_h, m128);
             continue;
         }
-        if (real_cnt == 4u && len >= 32u && (len & 31u) == 0u) {
+        if (real_cnt == 4u && (len == 32u || len == 64u)) {
             const uint32_t row_mask = row_mask_h, unit_mask = unit_mask_h;
             const bool xc_col = xc_col_h, use_xc = use_xc_h;
             const __m256i lo_B = lo_B_h, hi_B = hi_B_h, lo_C = lo_C_h, hi_C = hi_C_h, lo_D = lo_D_h, hi_D = hi_D_h;

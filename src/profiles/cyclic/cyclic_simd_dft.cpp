@@ -562,9 +562,11 @@ LYNX_NOINLINE void assemble_syndromes_packed_batched(const DftPlan&             
         tmp_p[row] = tmp + static_cast<size_t>(row) * batch_row_stride;
     }
 
+    const bool allow_batched_coset = (kt.dft15_pfa != nullptr) &&
+                                     (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI);
     DftGroupCoset16Plan cplans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
-        if (kt.dft15_pfa != nullptr) {
+        if (allow_batched_coset) {
             build_dft_group_coset16_plan(plan, g, gp.cnt[g], gp.nodes[g], num_rows, &cplans[g]);
         } else {
             cplans[g].valid = false;
@@ -998,7 +1000,7 @@ LYNX_NOINLINE void dft_repair_phase2_run_batched(const DftPlan&                 
                                                  uint32_t                          r_cnt,
                                                  uint8_t*                          target_out,
                                                  size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kTmpBytes = 4096u;
+    static constexpr size_t kTmpBytes = 7680u;
     alignas(64) uint8_t tmp[kTmpBytes];
     const uint8_t* in_p[kDftMaxGroupSize];
     uint8_t* tmp_p[kDftM];
@@ -1039,11 +1041,90 @@ LYNX_NOINLINE void dft_repair_phase2_run_batched(const DftPlan&                 
                     zt[g] = (zs[g] >= row) ? (zs[g] - row) : (zs[g] + kDftM - row);
                 }
                 const uint32_t p_dst = phys_of_log_fast(plan, a_star, pack_coords(plan.dims, zt));
-                kt.xor_acc(target_out + static_cast<size_t>(p_dst) * subpacket_bytes,
-                           tmp_p[row] + boff, subpacket_bytes);
+                uint8_t* dst_sub = target_out + static_cast<size_t>(p_dst) * subpacket_bytes;
+                if (kt.isa == LYNX_ISA_SCALAR || subpacket_bytes <= 64u) {
+                    xor_acc_small(dst_sub, tmp_p[row] + boff, subpacket_bytes);
+                } else {
+                    kt.xor_acc(dst_sub, tmp_p[row] + boff, subpacket_bytes);
+                }
             }
         }
     }
+}
+
+LYNX_NOINLINE LynxResult dft_repair_verify_row15_witness(
+    const DftPlan&                    plan,
+    const lynx_internal::KernelTable& kt,
+    uint32_t                          target,
+    uint32_t                          a_star,
+    uint32_t                          z2_lim,
+    const uint8_t* const* const*      helper_subpkts,
+    const DftHelperSpan*              helper_spans,
+    const uint8_t* const*             shards,
+    size_t                            subpacket_bytes) noexcept {
+    auto span_lookup = [&](uint32_t node, uint32_t phys) noexcept -> const uint8_t* {
+        const DftHelperSpan& sp = helper_spans[node];
+        if (sp.span_count >= 1u && phys >= sp.start_phys[0] && phys - sp.start_phys[0] < sp.count[0]) {
+            return sp.ptr[0] + static_cast<size_t>(phys - sp.start_phys[0]) * subpacket_bytes;
+        }
+        if (sp.span_count >= 2u && phys >= sp.start_phys[1] && phys - sp.start_phys[1] < sp.count[1]) {
+            return sp.ptr[1] + static_cast<size_t>(phys - sp.start_phys[1]) * subpacket_bytes;
+        }
+        return nullptr;
+    };
+    auto subpkt_ptr = [&](uint32_t node, uint32_t phys) noexcept -> const uint8_t* {
+        if (helper_subpkts != nullptr) return helper_subpkts[node][phys];
+        if (helper_spans != nullptr)   return span_lookup(node, phys);
+        return shards[node] + static_cast<size_t>(phys) * subpacket_bytes;
+    };
+    const uint8_t bf15 = plan.beta_pow15[target];
+    uint32_t wit_nodes[kDftMaxTotalNodes];
+    uint8_t wit_coeffs[kDftMaxTotalNodes];
+    uint32_t wit_cnt = 0u;
+    for (uint32_t j = 0u; j < plan.n; ++j) {
+        if (j == target) continue;
+        const uint8_t c = static_cast<uint8_t>(plan.beta_pow15[j] ^ bf15);
+        if (c != 0u && wit_cnt < kDftMaxTotalNodes) {
+            wit_nodes[wit_cnt] = j;
+            wit_coeffs[wit_cnt] = c;
+            ++wit_cnt;
+        }
+    }
+    if (wit_cnt == 0u) return LYNX_SUCCESS;
+    static constexpr size_t kWitStrip = 256u;
+    alignas(64) uint8_t witness_acc[kWitStrip];
+    const uint8_t* wit_base[kDftMaxTotalNodes];
+    const uint8_t* wit_ptrs[kDftMaxTotalNodes];
+    for (uint32_t c2 = 0u; c2 < z2_lim; ++c2) {
+        for (uint32_t c1 = 0u; c1 < kDftM; ++c1) {
+            uint32_t z[3] = {0u, 0u, 0u};
+            if (a_star < plan.dims) {
+                const uint32_t o1 = (a_star == 0u) ? 1u : 0u;
+                const uint32_t o2 = (plan.dims == 2u) ? 2u : ((a_star == 2u) ? 1u : 2u);
+                z[o1] = c1;
+                if (plan.dims == 3u) z[o2] = c2;
+                z[a_star] = 0u;
+            } else {
+                z[0] = c1;
+                if (plan.dims == 2u) z[1] = (kDftM - c1) % kDftM;
+                else { z[1] = c2; z[2] = (2u * kDftM - c1 - c2) % kDftM; }
+            }
+            const uint32_t w = pack_coords(plan.dims, z);
+            uint32_t phys_g[kDftMaxGroups];
+            for (uint32_t g = 0u; g <= plan.dims; ++g) phys_g[g] = phys_of_log_fast(plan, g, w);
+            for (uint32_t ci = 0u; ci < wit_cnt; ++ci) {
+                const uint32_t j = wit_nodes[ci];
+                wit_base[ci] = subpkt_ptr(j, phys_g[plan.node_group[j]]);
+            }
+            for (size_t off = 0u; off < subpacket_bytes; off += kWitStrip) {
+                const size_t len = (subpacket_bytes - off < kWitStrip) ? (subpacket_bytes - off) : kWitStrip;
+                for (uint32_t ci = 0u; ci < wit_cnt; ++ci) wit_ptrs[ci] = wit_base[ci] + off;
+                kt.gf8_lincomb(witness_acc, wit_ptrs, wit_coeffs, wit_cnt, len, false);
+                if (!is_all_zero_u8(witness_acc, len)) return LYNX_INTEGRITY_FAILURE;
+            }
+        }
+    }
+    return LYNX_SUCCESS;
 }
 
 // Helper for single-node repair (shared core for subpacket-table, compact-span, and contiguous-shard APIs).
@@ -1199,68 +1280,10 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
 
     // Row-15 zero-extra-I/O witness check (strictly BEFORE mutating a single byte of target_out!).
     if (verify_row15_witness) {
-        const uint8_t bf15 = plan.beta_pow15[target];
-        uint32_t wit_nodes[kDftMaxTotalNodes];
-        uint8_t wit_coeffs[kDftMaxTotalNodes];
-        uint32_t wit_cnt = 0u;
-        for (uint32_t j = 0u; j < plan.n; ++j) {
-            if (j == target) {
-                continue;
-            }
-            const uint8_t c = static_cast<uint8_t>(plan.beta_pow15[j] ^ bf15);
-            if (c != 0u && wit_cnt < kDftMaxTotalNodes) {
-                wit_nodes[wit_cnt] = j;
-                wit_coeffs[wit_cnt] = c;
-                ++wit_cnt;
-            }
-        }
-        static constexpr size_t kWitStrip = 256u;
-        alignas(64) uint8_t witness_acc[kWitStrip];
-        const uint8_t* wit_base[kDftMaxTotalNodes];
-        const uint8_t* wit_ptrs[kDftMaxTotalNodes];
-
-        for (uint32_t c2 = 0u; c2 < z2_lim; ++c2) {
-            for (uint32_t c1 = 0u; c1 < kDftM; ++c1) {
-                uint32_t z[3] = {0u, 0u, 0u};
-                if (a_star < plan.dims) {
-                    const uint32_t o1 = (a_star == 0u) ? 1u : 0u;
-                    const uint32_t o2 = (plan.dims == 2u) ? 2u : ((a_star == 2u) ? 1u : 2u);
-                    z[o1] = c1;
-                    if (plan.dims == 3u) {
-                        z[o2] = c2;
-                    }
-                    z[a_star] = 0u;
-                } else {
-                    z[0] = c1;
-                    if (plan.dims == 2u) {
-                        z[1] = (kDftM - c1) % kDftM;
-                    } else {
-                        z[1] = c2;
-                        z[2] = (2u * kDftM - c1 - c2) % kDftM;
-                    }
-                }
-                const uint32_t w = pack_coords(plan.dims, z);
-                uint32_t phys_g[kDftMaxGroups];
-                for (uint32_t g = 0u; g <= plan.dims; ++g) {
-                    phys_g[g] = phys_of_log_fast(plan, g, w);
-                }
-                for (uint32_t ci = 0u; ci < wit_cnt; ++ci) {
-                    const uint32_t j = wit_nodes[ci];
-                    wit_base[ci] = subpkt_ptr(j, phys_g[plan.node_group[j]]);
-                }
-                for (size_t off = 0u; off < subpacket_bytes; off += kWitStrip) {
-                    const size_t len = (subpacket_bytes - off < kWitStrip)
-                                           ? (subpacket_bytes - off)
-                                           : kWitStrip;
-                    for (uint32_t ci = 0u; ci < wit_cnt; ++ci) {
-                        wit_ptrs[ci] = wit_base[ci] + off;
-                    }
-                    kt.gf8_lincomb(witness_acc, wit_ptrs, wit_coeffs, wit_cnt, len, false);
-                    if (!is_all_zero_u8(witness_acc, len)) {
-                        return LYNX_INTEGRITY_FAILURE;
-                    }
-                }
-            }
+        const LynxResult wrc = dft_repair_verify_row15_witness(
+            plan, kt, target, a_star, z2_lim, helper_subpkts, helper_spans, shards, subpacket_bytes);
+        if (wrc != LYNX_SUCCESS) {
+            return wrc;
         }
     }
 
@@ -1392,8 +1415,7 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     // In GRAY_BUCKET, stream sequentially along the 1-2 physical runs (and batch B subpackets
     // per call when subpacket_bytes <= 256 so 202 runs 8x fewer gf8_mul_add_batch calls!).
     const bool use_foreign_coset = (kt.dft15_pfa != nullptr) &&
-                                   ((kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) ||
-                                    subpacket_bytes <= 192u);
+                                   (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI);
     DftForeignCosetPlan coset_plans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
         if (g != a_star && g_cnt[g] > 0u && use_foreign_coset) {
@@ -1404,7 +1426,7 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     }
     const bool allow_p2_batch = (helper_subpkts == nullptr &&
                                  plan.layout == static_cast<uint32_t>(LYNX_LAYOUT_GRAY_BUCKET) &&
-                                 subpacket_bytes <= ((kt.dft15_pfa != nullptr) ? size_t{96u} : size_t{64u}));
+                                 subpacket_bytes <= (use_foreign_coset ? size_t{96u} : size_t{256u}));
     auto run_single_foreign_subpkt = [&](uint32_t g, uint32_t cg, uint32_t p_src,
                                          const uint32_t zs[3]) noexcept {
         for (uint32_t ci = 0u; ci < cg; ++ci) {
@@ -1543,14 +1565,40 @@ LYNX_NOINLINE void dft_encode_phase2_batched(const DftPlan&                    p
     uint8_t* tmp_p[kDftMaxGroupSize];
     uint32_t row_shift[kDftMaxGroupSize];
 
+    alignas(64) uint8_t stack_tmp[4096];
+    const bool allow_coset = (kt.dft15_pfa != nullptr &&
+                              kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI);
     const uint32_t same_g = plan.dims;
-    const size_t eff_tmp = (tmp_bytes > 32768u) ? size_t{32768u} : tmp_bytes;
-    const size_t row_cap = eff_tmp / static_cast<size_t>(plan.r);
-    const uint32_t B = static_cast<uint32_t>(row_cap / subpacket_bytes);
-    const size_t batch_row_stride = static_cast<size_t>(B) * subpacket_bytes;
-    for (uint32_t row = 0u; row < plan.r; ++row) {
-        tmp_p[row] = tmp + static_cast<size_t>(row) * batch_row_stride;
-        row_shift[row] = row % kDftM;
+    const bool split_ws_stack = (!allow_coset && tmp_bytes < 8192u && plan.r <= 16u);
+    uint32_t B = 1u;
+    size_t batch_row_stride = subpacket_bytes;
+    if (split_ws_stack) {
+        const uint32_t ws_rows = plan.r / 2u;
+        const uint32_t st_rows = plan.r - ws_rows;
+        const size_t cap_ws = (ws_rows > 0u) ? (tmp_bytes / ws_rows) : sizeof(stack_tmp);
+        const size_t cap_st = (st_rows > 0u) ? (sizeof(stack_tmp) / st_rows) : tmp_bytes;
+        const size_t row_cap = (cap_ws < cap_st) ? cap_ws : cap_st;
+        B = static_cast<uint32_t>(row_cap / subpacket_bytes);
+        if (B == 0u) B = 1u;
+        batch_row_stride = static_cast<size_t>(B) * subpacket_bytes;
+        for (uint32_t row = 0u; row < ws_rows; ++row) {
+            tmp_p[row] = tmp + static_cast<size_t>(row) * batch_row_stride;
+            row_shift[row] = row % kDftM;
+        }
+        for (uint32_t row = ws_rows; row < plan.r; ++row) {
+            tmp_p[row] = stack_tmp + static_cast<size_t>(row - ws_rows) * batch_row_stride;
+            row_shift[row] = row % kDftM;
+        }
+    } else {
+        const size_t eff_tmp = (tmp_bytes > 32768u) ? size_t{32768u} : tmp_bytes;
+        const size_t row_cap = eff_tmp / static_cast<size_t>(plan.r);
+        B = static_cast<uint32_t>(row_cap / subpacket_bytes);
+        if (B == 0u) B = 1u;
+        batch_row_stride = static_cast<size_t>(B) * subpacket_bytes;
+        for (uint32_t row = 0u; row < plan.r; ++row) {
+            tmp_p[row] = tmp + static_cast<size_t>(row) * batch_row_stride;
+            row_shift[row] = row % kDftM;
+        }
     }
 
     for (uint32_t g = 0u; g < plan.dims; ++g) {
@@ -1559,7 +1607,8 @@ LYNX_NOINLINE void dft_encode_phase2_batched(const DftPlan&                    p
             continue;
         }
         DftGroupCoset16Plan cplan{};
-        if (kt.dft15_pfa != nullptr) {
+        if (kt.dft15_pfa != nullptr &&
+            kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) {
             build_dft_group_coset16_plan(plan, g, cg, gp.nodes[g], plan.r, &cplan);
         }
         for (uint32_t p0 = 0u; p0 < plan.alpha; p0 += B) {
@@ -1584,8 +1633,12 @@ LYNX_NOINLINE void dft_encode_phase2_batched(const DftPlan&                    p
                     uint32_t zd[3] = {z[0], z[1], z[2]};
                     zd[g] = (z[g] >= sh) ? (z[g] - sh) : (z[g] + kDftM - sh);
                     const uint32_t p_dst = phys_of_log_fast(plan, same_g, pack_coords(plan.dims, zd));
-                    kt.xor_acc(parity_shards[row] + static_cast<size_t>(p_dst) * subpacket_bytes,
-                               tmp_p[row] + boff, subpacket_bytes);
+                    uint8_t* dst_sub = parity_shards[row] + static_cast<size_t>(p_dst) * subpacket_bytes;
+                    if (kt.isa == LYNX_ISA_SCALAR || subpacket_bytes <= 64u) {
+                        xor_acc_small(dst_sub, tmp_p[row] + boff, subpacket_bytes);
+                    } else {
+                        kt.xor_acc(dst_sub, tmp_p[row] + boff, subpacket_bytes);
+                    }
                 }
             }
         }
@@ -1781,14 +1834,46 @@ inline void build_dft_phase3_coset_plan(const DftPlan& plan, DftPhase3CosetPlan*
     out->valid = true;
 }
 
+LYNX_NOINLINE void dft_encode_phase3_vpinv_dense(const DftPlan&                    plan,
+                                                 const lynx_internal::KernelTable& kt,
+                                                 uint8_t* const*                   parity_shards,
+                                                 size_t                            shard_bytes,
+                                                 uint8_t*                          ws_base) noexcept {
+    alignas(64) uint8_t p3_stk[8u * 512u];
+    const bool split_512 = (plan.r <= 16u);
+    const size_t p3_strip = split_512 ? size_t{512u} : kDftEncStripBytes;
+    uint8_t* s_ptrs[kDftMaxGroupSize];
+    const uint8_t* s_ro[kDftMaxGroupSize];
+    uint8_t* par_p[kDftMaxGroupSize];
+    for (uint32_t row = 0u; row < plan.r; ++row) {
+        if (split_512) {
+            s_ptrs[row] = (row < 8u)
+                              ? (ws_base + static_cast<size_t>(row) * 512u)
+                              : (p3_stk + static_cast<size_t>(row - 8u) * 512u);
+        } else {
+            s_ptrs[row] = ws_base + static_cast<size_t>(row) * p3_strip;
+        }
+        s_ro[row] = s_ptrs[row];
+    }
+    for (size_t boff = 0u; boff < shard_bytes; boff += p3_strip) {
+        const size_t len = (shard_bytes - boff < p3_strip) ? (shard_bytes - boff) : p3_strip;
+        for (uint32_t row = 0u; row < plan.r; ++row) {
+            uint8_t* pr = parity_shards[row] + boff;
+            memcpy(s_ptrs[row], pr, len);
+            par_p[row] = pr;
+        }
+        kt.gf8_mul_add_batch(plan.vp_inv, plan.r, plan.r, s_ro, par_p, len, false);
+    }
+}
+
 LYNX_NOINLINE void dft_encode_phase3_vpinv(const DftPlan&                    plan,
                                            const lynx_internal::KernelTable& kt,
                                            uint8_t* const*                   parity_shards,
                                            size_t                            shard_bytes,
                                            uint8_t*                          ws_base) noexcept {
     const bool use_p3_coset = (kt.dft15_pfa != nullptr) &&
-                              (shard_bytes <= 32768u ||
-                               (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI && kt.isa != LYNX_ISA_AVX512));
+                              (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) &&
+                              (shard_bytes <= 32768u || kt.isa != LYNX_ISA_AVX512);
     if (plan.r == 16u && use_p3_coset) {
         DftPhase3CosetPlan cp{};
         build_dft_phase3_coset_plan(plan, &cp);
@@ -1843,24 +1928,7 @@ LYNX_NOINLINE void dft_encode_phase3_vpinv(const DftPlan&                    pla
         }
     }
 
-    const size_t p3_strip = kDftEncStripBytes;
-    uint8_t* p3_base = ws_base;
-    uint8_t* s_ptrs[kDftMaxGroupSize];
-    const uint8_t* s_ro[kDftMaxGroupSize];
-    uint8_t* par_p[kDftMaxGroupSize];
-    for (uint32_t row = 0u; row < plan.r; ++row) {
-        s_ptrs[row] = p3_base + static_cast<size_t>(row) * p3_strip;
-        s_ro[row]   = s_ptrs[row];
-    }
-    for (size_t boff = 0u; boff < shard_bytes; boff += p3_strip) {
-        const size_t len = (shard_bytes - boff < p3_strip) ? (shard_bytes - boff) : p3_strip;
-        for (uint32_t row = 0u; row < plan.r; ++row) {
-            uint8_t* pr = parity_shards[row] + boff;
-            memcpy(s_ptrs[row], pr, len);
-            par_p[row] = pr;
-        }
-        kt.gf8_mul_add_batch(plan.vp_inv, plan.r, plan.r, s_ro, par_p, len, false);
-    }
+    dft_encode_phase3_vpinv_dense(plan, kt, parity_shards, shard_bytes, ws_base);
 }
 
 // Compact stack verify path A (subpacket_bytes <= 192, e.g. 202 @ 256K): 6/8-row fiber-tiled
@@ -2107,8 +2175,8 @@ LynxResult dft_encode_simd(const DftPlan&                    plan,
     const size_t shard_bytes = static_cast<size_t>(plan.alpha) * subpacket_bytes;
 
     const bool use_enc_coset = (kt.dft15_pfa != nullptr) &&
-                               (shard_bytes <= 32768u ||
-                                (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI && kt.isa != LYNX_ISA_AVX512));
+                               (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) &&
+                               (shard_bytes <= 32768u || kt.isa != LYNX_ISA_AVX512);
     DftGroupCoset16Plan enc_cplans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
         if (use_enc_coset) {
@@ -2137,7 +2205,9 @@ LynxResult dft_encode_simd(const DftPlan&                    plan,
     // Phase 2: Off-group data nodes — sequential physical batching inside caller ws (<= 32 KiB, 0 stack tmp!),
     // else 15-subpacket fiber closure in wide 2 KiB strips with 70-mul 2-coset PFA!
     const size_t min_p2_b = subpacket_bytes * static_cast<size_t>(plan.r) * 2u;
-    if (min_p2_b <= ws_bytes && min_p2_b <= 32768u) {
+    const size_t p2_eff_ws = (!use_enc_coset && ws_bytes < 8192u && plan.r <= 16u) ? (ws_bytes + 4096u) : ws_bytes;
+    const size_t p2_batch_cap = use_enc_coset ? size_t{32768u} : size_t{8192u};
+    if (min_p2_b <= p2_eff_ws && min_p2_b <= p2_batch_cap) {
         dft_encode_phase2_batched(plan, kt, gp, data_shards, parity_shards, subpacket_bytes,
                                   static_cast<uint8_t*>(ws), ws_bytes);
     } else {
