@@ -1,8 +1,8 @@
 # Lynx — Detailed Mathematical Specification & Chapter Index
 
-> **Navigation:** [Overview](README.md) · [Math in 5 Minutes](math.md) · [Benchmarks & 29-Contender Arena](docs/BENCHMARKS.md) · [Verified Summary Tables](docs/benchmark_tables.md) · [Lean 4 Proofs](proofs/transposed_parity_mds/README.md)
+> **Navigation:** [Overview](README.md) · [Math in 5 Minutes](math.md)
 
-This index maps the finite-field constructions, `4 KiB` physical block-device I/O models, subpacket storage permutations, Verify-Then-Commit (VTC) soundness contracts, and Lean 4 formal proofs across all **29 Lynx Arena contenders** into five focused chapters.
+This index maps the finite-field constructions, `4 KiB` physical block-device I/O models, subpacket storage layouts, Verify-Then-Commit (VTC) integrity contracts, and Lean 4 formal proofs for **Lynx's four active profiles (`101`, `230`, `300`, `301`)** across five focused chapters.
 
 ---
 
@@ -10,11 +10,11 @@ This index maps the finite-field constructions, `4 KiB` physical block-device I/
 
 | Chapter | Topics Covered |
 | :--- | :--- |
-| **[Ch. 1 — Distributed Storage Repair I/O](docs/math/01-distributed-storage-repair-io.md)** | Classical MSR cut-set bound vs. `4 KiB` physical sector union $`B_{4\mathrm{K}}`$, 64 B aligned effective shards, helper extent fragmentation $`R`$, three-level NVMe gap-bridging coalescer (`35,000 B`/req default), `G4` numerical verification, and small-write parity fanout $`b_P`$. |
-| **[Ch. 2 — CLAY MSR & Shared16](docs/math/02-clay-msr-and-shared16.md)** | Primitive RS field $`\mathbb{F}_{2^8}`$ (`0x11D`), involutory coupling $`T_c`$, Standard CLAY (`100`, Normalized Cauchy, $`c = \mathtt{0x02}`$, exact MSR $`B_{100}`$), `Shared16` (`101`, Vandermonde, $`c = \mathtt{0x07}`$, full-shard sibling formula $`B_{101}`$), and all 7 physical layouts (`C4`, `C5`, `Sector-Aware`, `Shared-Rotate`, `Helper-Minimax` lower bound). |
-| **[Ch. 3 — Wide-Stripe Cyclic & Transposed-Parity MDS](docs/math/03-wide-cyclic-and-transposed-parity.md)** | Odd-Abelian Grouped Cyclic DFT (`201`/`202`, $`G = (\mathbb{Z}/15\mathbb{Z})^{g-1}`$), Binary Cyclotomic Rings (`211`/`212`/`213`, $`R_p = \mathbb{F}_2[Z]/(\Phi_p(Z))`$), Transposed-Parity MDS `Flat T16` (`230`, `8.6875 S` single / `16.75 S` pair, coupled-recurrence nonsingularity, collision-quotient rank boundary, and Frobenius norm / `Cross` / wire-basis solvers), and the **19-theorem Lean 4 formalization** (`proofs/transposed_parity_mds/`). |
-| **[Ch. 4 — LRC Family: Sum-Rank, Frob16 & Transpose](docs/math/04-lrc-sumrank-frob-and-transpose.md)** | Excess erasure budget $`\Delta(I) \le h`$, `P300` Sum-Rank Moore MR-LRC, `P301` optimal-distance Cauchy, `P305` certified 1-byte $`h = 3`$ PMDS (`179,940` patterns), `P308`/`P309` 1-byte `16+2+4` Orbit & Shift4 (`10S` pair, `71,181` patterns), plus Arena Challengers `AS-Pack4` (`1001`/`1002`), `Frob16` Kummer (`1003`/`1004`, `251,895` orbits), and Transpose LRCs `D32`/`A32`/`D64`/`A64` (`1005`–`1008`). |
-| **[Ch. 5 — VTC Integrity & Primary References](docs/math/05-vtc-integrity-and-references.md)** | Domain-separated SHA-256 preimages (`"LYNX-STRIPE-V1\0"` / `"LYNX-LEAF-V1\0"`), pre-read `LYNX_AUTH_REQUIRED` gate, BDD ($`2e + s \le d - 1`$) vs. `AUTH_PMDS` ($`\Delta(E \cup S) \le h - 1`$) capability bounds, Vandermonde basis-lane probing ($`N_{\mathrm{probes}} \in \{1, 19, 29\}`$), zero-mutation VTC atomicity, and literature references. |
+| **[Ch. 1 — Distributed Storage Repair I/O](docs/math/01-distributed-storage-repair-io.md)** | Classical MSR cut-set bound vs. planned `4 KiB` physical sector union $`B_{4\mathrm{K}}`$, profile shard-size grids (`LYNX_INVALID_SIZE`), zero-overread divisibility ($`4096 \mid L`$), helper extent count $`R`$, three-level NVMe coalescer (default `LYNX_IO_MIN_BYTES`; optional `LYNX_IO_MIN_ESTIMATED_TIME` `35,000 B`/req), and small-write parity fanout $`b_P`$. |
+| **[Ch. 2 — Clay101 Shared16 & Layouts](docs/math/02-clay-shared16-and-layouts.md)** | Primitive RS field $`\mathbb{F}_{2^8}`$ (`0x11D`), involutory pairwise coupling $`T_c`$ ($`c = \mathtt{0x07}`$), `Shared16` (`Profile 101`, $`r = 4, \alpha = 16`$, Vandermonde checks verified across all `10,626` 4-node patterns, sibling-helper formula $`B_{101}`$, all five geometries `2.11×–2.76×`), and active layouts `LINEAR` (`1`) & `SHARED_ROTATE` (`7`, `p2l`/`l2p`). |
+| **[Ch. 3 — Wide-Stripe 64+16 Flat-T16 & Lean 4](docs/math/03-wide-stripe-flat-t16-and-lean4.md)** | Transposed-Parity MDS `Flat-T16` (`Profile 230`, `64+16`, $`E_{16}, \alpha = 16`$, $`B/S = 139/16 = 8.6875`$ single / $`16.75`$ cross-group pair, unit-column-sum $`(x-1)`$ compositum nonsingularity, collision-quotient rank boundary, per-decode `T16ErasureDecodePlan` SIMD solvers), and all **19 Lean 4 theorems** (`proofs/transposed_parity_mds/`). |
+| **[Ch. 4 — LRC300 Sum-Rank & LRC301 Cauchy](docs/math/04-lrc-sumrank-and-cauchy.md)** | Excess erasure budget $`\Delta(I) \le h`$ over augmented groups $`H_g = D_g \cup \{L_g\}`$, `LRC300` Sum-Rank Moore MR-LRC (ordered $`\mathbb{F}_{2^8}`$/$`\mathbb{F}_{2^{16}}`$ domain precedence, MR proof), `LRC301` optimal-distance 1-byte Normalized Cauchy LRC ($`d_{\min} = h + 2`$, admissibility guard, non-MR counterexample), and geometry-dependent trade-offs. |
+| **[Ch. 5 — VTC Integrity, 7-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)** | Domain-separated `SHA-256` preimages (`"LYNX-STRIPE-V1\0"` / `"LYNX-LEAF-V1\0"`), pre-read vs. post-read authentication checks, BDD ($`2e + s \le d_{\min} - 1`$) vs. `LYNX_EC_AUTH_PMDS` on `LRC300`, deterministic Vandermonde probing (`1/19` mixed, `1/19/29` no-erasure), full-stripe VTC vs. `LYNX_REQUIRE_LEAVES` contracts, 7-ISA table, and primary references. |
 
 ---
 
@@ -23,12 +23,12 @@ This index maps the finite-field constructions, `4 KiB` physical block-device I/
 All $`\mathbb{F}_{2^8}`$ arithmetic across Lynx uses the primitive Reed–Solomon polynomial
 
 ```math
-\mathbb{F}_{2^8} \cong \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) \qquad (\text{hex } \mathtt{0x11D},\;\; \text{primitive generator } \mathtt{0x02}),
+\mathbb{F}_{2^8} \cong \mathbb{F}_2[x] / (x^8 + x^4 + x^3 + x^2 + 1) \qquad (\text{hex } \mathtt{0x11D},\;\; \text{primitive generator } \mathtt{0x02}).
 ```
 
-accelerated on x86-64 `GFNI` via planar `vgf2p8affineqb` constant-multiply matrices and conjugation by the self-inverse Pascal ring isomorphism $`T = \mathtt{0xFFAACC88F0A0C080}`$ ($`T^2 = I`$) to/from hardware `0x11B`, so `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARM64 NEON` (`0x1D` deferred `PMULL.P8`), and portable `Scalar` backends produce bit-for-bit identical wire bytes. Larger towers extend $`\mathbb{F}_{2^8}`$ via iterated Artin–Schreier equations ($`\mathbb{F}_{2^{16}}`$ with `0x20`, $`\mathbb{F}_{2^{32}}`$ with `0x2000`, $`\mathbb{F}_{2^{64}}`$ and $`\mathbb{F}_{2^{256}}`$ in Transpose LRCs) or the degree-16 extension $`E_{16} = \mathbb{F}_{2^8}[z]/(z^{16} + z^3 + z + \mathtt{0x06})`$ in `Flat T16`.
+Production x86-64 `GFNI` kernels broadcast direct `0x11D` constant-multiplication matrices into `VGF2P8AFFINEQB` (`kGf8Tables.mul_mat_11d[c]`), non-GFNI x86 SIMD backends (`AVX-512`, `AVX2`, `SSSE3`) use 4-bit split-nibble `VPSHUFB`/`PSHUFB`, and baseline `ARMv8.0-A NEON` uses 4-bit split-nibble `vqtbl1q_u8` + `veorq_u8` — guaranteeing bit-identical wire outputs across all 7 backends. Extension fields build directly atop `0x11D`: `LRC300` uses the Artin–Schreier tower $`\mathbb{F}_{2^{16}} = \mathbb{F}_{2^8}[u]/(u^2 + u + \mathtt{0x20})`$ (generator `0x0104`), and `Flat-T16` uses the degree-16 extension $`E_{16} = \mathbb{F}_{2^8}[z]/(z^{16} + z^3 + z + \mathtt{0x06})`$.
 
-Every persistent stripe is bound by a canonical 64-byte little-endian wire descriptor (`lynx_wire_descriptor_t`, magic `"LYNX"`, `<4s4H5IQ6I>`) hashed via SHA-256 (`W_32`), and all hot-path planning and execution reside in caller-supplied 64-byte-aligned arenas (`hot_path_alloc_max = 0`, `hot_path_mmap_sbrk_max = 0`).
+Every persistent stripe is bound by a canonical 64-byte little-endian wire descriptor (`lynx_wire_descriptor_t`, magic `"LYNX"`, struct format `<4s4H5IQ6I`, final two reserved `uint32_t` words zero) hashed via `SHA-256` ($`W_{32}`$), and all hot-path planning and execution reside in caller-supplied 64-byte-aligned arenas (`hot_path_alloc_max = 0`).
 
 ---
 
@@ -36,33 +36,34 @@ Every persistent stripe is bound by a canonical 64-byte little-endian wire descr
 
 | Symbol | Meaning |
 | :--- | :--- |
-| $`k, r, n`$ | Data shard count, parity count ($`h`$ global + $`\ell`$ local for LRCs), total stripe width $`n = k + r`$ |
+| $`k, r, n`$ | MDS data shards (`cfg.k`), parity shards (`cfg.r`), and total width $`n = k + r`$ |
+| $`k, \ell, h`$ | LRC data shards (`cfg.k`), local XOR parities (`cfg.l`), and global parities (`cfg.r`), $`n = k + \ell + h`$ |
 | $`\alpha, L`$ | Sub-packetization factor (subpackets per shard) and subpacket byte size $`L = S_{\mathrm{eff}} / \alpha`$ |
-| $`S_{\mathrm{req}}, S_{\mathrm{eff}}`$ | Requested shard size and aligned effective shard size $`64\alpha \lceil S_{\mathrm{req}} / (64\alpha) \rceil`$ |
+| $`S_{\mathrm{req}}, S_{\mathrm{eff}}`$ | Requested shard size and caller-aligned effective shard size $`64\alpha \lceil S_{\mathrm{req}} / (64\alpha) \rceil`$ |
 | $`Q, A_Q(I)`$ | Block-device physical sector size ($`Q = 4096`$ B) and outward sector rounding $`[Q\lfloor a/Q \rfloor, Q\lceil b/Q \rceil)`$ |
 | $`B_{\mathrm{logical}}, B_{4\mathrm{K}}`$ | Exact logical helper read bytes vs. unioned `4 KiB` physical device read bytes |
-| $`C_{\mathrm{logical}}, C_{\mathrm{physical}}`$ | Repair cut ratios $`k S_{\mathrm{req}} / \overline{B}_{\mathrm{logical}}`$ and $`k S_{\mathrm{req}} / \overline{B}_{4\mathrm{K}}`$ |
+| $`C_{\mathrm{logical}}, C_{\mathrm{physical}}`$ | Planned repair cut ratios $`k S_{\mathrm{req}} / \overline{B}_{\mathrm{logical}}`$ and $`k S_{\mathrm{req}} / \overline{B}_{4\mathrm{K}}`$ |
 | $`R, b_P`$ | Contiguous helper extent run count; small-write `4 KiB` parity sector fanout |
-| $`\Delta(I)`$ | LRC excess erasure count $`\lvert I \cap P \rvert + \sum_g \max(0, \lvert I \cap G_g \rvert - 1)`$ |
-| $`e, s, d`$ | Unknown corruptions, known erasures, and minimum Hamming distance |
+| $`D_g, H_g, P`$ | LRC data group $`D_g`$, augmented local group $`H_g = D_g \cup \{L_g\}`$, and global parity set $`P`$ |
+| $`\Delta(I)`$ | LRC excess erasure count $`\lvert I \cap P \rvert + \sum_g \max(0, \lvert I \cap H_g \rvert - 1)`$ |
+| $`d_{\mathrm{help}}, d_{\min}, d_f`$ | Helper count ($`k \le d_{\mathrm{help}} \le n - 1`$), minimum Hamming distance, and polynomial degree $`d_f`$ |
+| $`P_{\mathrm{proj}}`$ | Projection matrix ($`I_{16}`$) in the `Flat-T16` equation $`V X + \gamma P_{\mathrm{proj}} (U X)^{\mathsf{T}} = 0`$ |
+| $`e, s`$ | Unknown corrupted node count and known erasure count |
 
 ---
 
-## Profile & 29-Contender Arena Map
+## Four Active Production Profiles
 
-| Family | IDs | Construction & Geometry | Key Metric & Chapter |
+| Profile | ID | Construction & Geometries | Key Properties & Chapter |
 | :--- | :---: | :--- | :--- |
-| **CLAY MSR** | `100` | Coupled-layer MSR (`10+4`, `16+4`, $`\alpha = q^t`$, Normalized Cauchy, $`c = \mathtt{0x02}`$) | Exact MSR $`B_{100}`$; `Helper-Minimax` & `Sector-Aware` ([Ch. 2](docs/math/02-clay-msr-and-shared16.md)) |
-| **Shared16** | `101` | Shared-plane coupled MSR ($`r = 4, \alpha = 16`$, Vandermonde, $`c = \mathtt{0x07}`$) | $`\le 2`$ extents/helper, `2.57x–2.69x` `4K` cut, `152.6 KiB` RAM ([Ch. 2](docs/math/02-clay-msr-and-shared16.md)) |
-| **Cyclic DFT** | `201`, `202` | Odd-Abelian $`G = (\mathbb{Z}/15\mathbb{Z})^{g-1}`$ (`64+16`, $`\alpha = 225 / 3375`$) | `23S` logical at G4, `1–2` extents (`Gray-Bucket`), `7.3 KiB` RAM ([Ch. 3](docs/math/03-wide-cyclic-and-transposed-parity.md)) |
-| **Cyclotomic $`\mathbb{F}_2`$** | `211`–`213` | Binary quotient rings $`R_p = \mathbb{F}_2[Z]/(\Phi_p(Z))`$, $`p \in \{255, 257, 4369\}`$ | Pure-XOR cyclic ring checks, 16/16/256 Frobenius orbits ([Ch. 3](docs/math/03-wide-cyclic-and-transposed-parity.md)) |
-| **Flat T16** | `230` | Transposed-Parity MDS (`64+16`, $`E_{16}, \alpha = 16`$, $`V X + \gamma (U X)^{\mathsf{T}} = 0`$) | `139/16 = 8.6875 S` (**`7.37x`** cut, `1` extent), 19 Lean 4 theorems ([Ch. 3](docs/math/03-wide-cyclic-and-transposed-parity.md)) |
-| **Tier-A LRC** | `300`, `301`, `305`, `308`, `309` | Sum-Rank MR (`300`), Cauchy $`d = h + 2`$ (`301`), 1-byte PMDS (`305`), 1-byte `16+2+4` Orbit/Shift4 (`308`/`309`) | Exact PMDS up to `179,940` / `71,181` patterns; `10S` pair on `309` ([Ch. 4](docs/math/04-lrc-sumrank-frob-and-transpose.md)) |
-| **Arena LRC** | `1001`–`1009` | Unfrozen challengers: `AS-Pack4` LW/RF, `Frob16` Kummer, Transpose `D32`/`A32`/`D64`/`A64`, Scalar `64+8+8` | `251,895` Frob16 orbits; up to **`7.11x`** `4K` cut on `A64` ([Ch. 4](docs/math/04-lrc-sumrank-frob-and-transpose.md)) |
+| **`LYNX_CLAY_SHARED16`** | `101` | Shared-plane coupled MDS ($`r = 4, \alpha = 16`$, Vandermonde, $`c = \mathtt{0x07}`$, `6+4`..`20+4`) | $`\le 2`$ ext/helper (`Shared-Rotate`, single-node, pre-split), **`2.11×–2.76×`** `4 KiB` cut (`2.57×`/`2.69×` on `10+4`/`16+4`), `152.6 KiB` enc plan+WS ([Ch. 2](docs/math/02-clay-shared16-and-layouts.md)) |
+| **`LYNX_PROFILE_TRANSPOSE_FLAT_T16`** | `230` | Transposed-Parity MDS (`64+16`, $`E_{16}, \alpha = 16`$, $`V X + \gamma (U X)^{\mathsf{T}} = 0`$) | $`B/S = 139/16 = 8.6875`$ (**`1024/139 ≈ 7.37×`** cut, `1` ext single-node), 19 Lean 4 theorems ([Ch. 3](docs/math/03-wide-stripe-flat-t16-and-lean4.md)) |
+| **`LYNX_LRC_MR_SUMRANK`** | `300` | Sum-Rank Moore MR-LRC ($`\alpha = 1`$, $`\mathbb{F}_{2^8}`$ & $`\mathbb{F}_{2^{16}}`$, `(12,2,2)`, `(16,2,4)`, `(32,4,4)`) | Unconditional MR erasure recovery ($`\Delta(I) \le h`$), locator-qualified `LYNX_EC_AUTH_PMDS` healing ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
+| **`LYNX_PROFILE_LRC_CAUCHY_OPT`** | `301` | Optimal-distance 1-byte Cauchy LRC ($`\alpha = 1`$, $`\mathbb{F}_{2^8}`$, `(12,2,2)`, `(16,2,4)`) | Exact $`d_{\min} = h + 2`$, faster `(16,2,4)` encode & multi-decode, `BDD` healing ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
 
 ---
 
 ## Formal Proof & Verification Status
 
-- **Lean 4 (`proofs/transposed_parity_mds/`):** 19 zero-`sorry` theorems in Lean `v4.35.0-rc2` + Mathlib under namespace `TransposedParityMds` ([Ch. 3 §3.4](docs/math/03-wide-cyclic-and-transposed-parity.md#34-machine-checked-lean-4-formalization-19-theorems)).
-- **Independent Algebraic Verification:** All field roots and cyclotomic orbits, `E_16` irreducibility, all `10,626` four-node `Shared16` blocks, all `14` `Helper-Minimax` permutations, all `179,940` `P305` and `71,181` `P308`/`P309` maximal erasure patterns, and the `251,895` `Frob16` Burnside orbit count are exhaustively checked alongside the `20,944`-cell benchmark suite.
+- **Lean 4 (`proofs/transposed_parity_mds/`):** 19 public theorems in `Solution.lean` delegating to `prove_<name>` across 6 proof modules (`0` `sorry` and standard axioms `propext`, `Quot.sound`, `Classical.choice` only; `Challenge.lean` intentionally contains 19 statement-only placeholders) in Lean `v4.35.0-rc2` + Mathlib under namespace `TransposedParityMds`. The Lean proofs cover symbolic finite-field MDS/repair properties and existential systematic-Vandermonde $`\mathbb{F}_{2^8}`$ witnesses ([Ch. 3 §3.3](docs/math/03-wide-stripe-flat-t16-and-lean4.md)).
+- **Empirical CTest & ISA/ABI Audits:** Concrete `0x11D` normalized-Cauchy tables, sampled $`E_{16}`$ inverses (`test_cyclic_c0.cpp`), all `10,626` four-node `Clay101 Shared16` erasure patterns, `Flat-T16` single/pair/multi-erasure identities, `LRC300`/`LRC301` recovery checks, and VTC `SHA-256` zero-mutation atomicity are verified by the CTest suite alongside `tests/audit_isa.py` (`47/47 @@LYNX_1.0` ABI exports, `0` x86 `%zmm` register spills in hot loops, `0` `.text` COMDAT leaks, plus optional `--arm64-obj` cross-compiled baseline `ARMv8.0-A` NEON ISA-isolation audit).
