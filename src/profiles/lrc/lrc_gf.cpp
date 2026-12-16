@@ -1957,7 +1957,9 @@ void moore_bfly8_gf32_split_inplace(
     moore_bfly4_gf16_inplace(kt, r8 + 4u, tmp2, bytes);
 }
 
-void moore64_eval_all8_strip(
+namespace {
+
+LYNX_NOINLINE void moore64_eval_all8_substrip64(
     const KernelTable& kt,
     bool               is_a64,
     bool               is_gf256_layout,
@@ -1967,141 +1969,7 @@ void moore64_eval_all8_strip(
     uint8_t*           q_tmp8[8],
     uint8_t*           tmp2[2],
     std::size_t        bytes) noexcept {
-    if (bytes == 0u) {
-        return;
-    }
     const uint8_t (*const ag)[8] = is_a64 ? kMoore64AgA64 : kMoore64AgD64;
-
-    if (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI) {
-        /* Full-strip register-resident GFNI fast path (preserves 4 KiB cold-DRAM prefetch streams + folds A64 c13 into kUj!): */
-        const uint8_t* in_q[4][24];
-        uint8_t mat_q[4][8 * 24];
-        std::size_t cnt_q[4] = {0u, 0u, 0u, 0u};
-        const uint8_t* in_s8[8];
-        uint8_t mat_s8[8 * 8];
-        std::size_t cnt_s8 = 0u;
-        const uint8_t* a64_d0_ptr = nullptr;
-        const uint8_t* a64_g0_p[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-
-        for (std::size_t i = 0u; i < num_terms; ++i) {
-            const uint8_t* const ptr = terms[i].ptr;
-            if (ptr == nullptr) {
-                continue;
-            }
-            const uint32_t g = terms[i].g;
-            const uint32_t s = terms[i].s;
-            if (is_a64 && g == 0u) {
-                if (s < 8u) {
-                    a64_g0_p[s] = ptr;
-                } else {
-                    a64_d0_ptr = ptr;
-                }
-                continue;
-            }
-            if (s < 8u) {
-                const uint32_t q  = s >> 1u;
-                const bool is_odd = (s & 1u) != 0u;
-                const std::size_t col = cnt_q[q]++;
-                in_q[q][col] = ptr;
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    const uint8_t a = ag[g][j];
-                    const uint8_t c12 = ((j & 1u) != 0u) ? 0x13u : 0x12u;
-                    mat_q[q][j * 24u + col] = is_odd ? gf8_mul_s(a, c12) : a;
-                }
-            } else {
-                const std::size_t col = cnt_s8++;
-                in_s8[col] = ptr;
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    /* Absorb c13 into (1 ^ kUj) below so row j=0 stays all-1s (0-mul unit-row shortcut)! */
-                    mat_s8[j * 8u + col] = ag[g][j];
-                }
-            }
-        }
-        for (uint32_t q = 0u; q < 4u; ++q) {
-            const std::size_t n = cnt_q[q];
-            if (n > 0u) {
-                for (uint32_t j = 1u; j < 8u; ++j) {
-                    std::memmove(&mat_q[q][j * n], &mat_q[q][j * 24u], n);
-                }
-            }
-        }
-        if (cnt_s8 > 0u) {
-            for (uint32_t j = 1u; j < 8u; ++j) {
-                std::memmove(&mat_s8[j * cnt_s8], &mat_s8[j * 8u], cnt_s8);
-            }
-        }
-        static const uint16_t kUj[4]  = {0x0100u, 0x018au, 0x0101u, 0x018bu};
-        static const uint16_t kGj8[8] = {0x0000u, 0x8a38u, 0x0101u, 0x8bb3u, 0x0001u, 0x8a39u, 0x0100u, 0x8bb2u};
-
-        bool has_hi = (cnt_q[2] > 0u || cnt_q[3] > 0u);
-        if (cnt_q[2] > 0u) {
-            kt.gf8_matvec(mat_q[2], 8u, cnt_q[2], in_q[2], q_tmp8, bytes, false);
-        }
-        if (cnt_q[3] > 0u) {
-            kt.gf8_matvec(mat_q[3], 8u, cnt_q[3], in_q[3], out_p8, bytes, false);
-            if (cnt_q[2] > 0u) {
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    kt.gf16_muladd(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
-                }
-            } else {
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    kt.gf16_mul(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
-                }
-            }
-        }
-        const bool has_s8 = (cnt_s8 > 0u);
-        if (has_s8) {
-            kt.gf8_matvec(mat_s8, 8u, cnt_s8, in_s8, out_p8, bytes, false);
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint16_t c13 = ((j & 1u) != 0u) ? 0x0012u : 0x0013u;
-                kt.gf16_mul(out_p8[j], out_p8[j], gf16_mul_s(c13, static_cast<uint16_t>(1u ^ kUj[j & 3u])), bytes);
-                if (has_hi) {
-                    kt.xor_acc(q_tmp8[j], out_p8[j], bytes);
-                } else {
-                    std::memcpy(q_tmp8[j], out_p8[j], bytes);
-                }
-            }
-            has_hi = true;
-        }
-        if (cnt_q[0] > 0u) {
-            kt.gf8_matvec(mat_q[0], 8u, cnt_q[0], in_q[0], out_p8, bytes, has_s8);
-        } else if (!has_s8) {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                std::memset(out_p8[j], 0, bytes);
-            }
-        }
-        if (has_hi) {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                moore_mul_vg16_add_split(kt, out_p8[j], q_tmp8[j], kGj8[j], bytes, is_gf256_layout);
-            }
-        }
-        if (cnt_q[1] > 0u) {
-            kt.gf8_matvec(mat_q[1], 8u, cnt_q[1], in_q[1], q_tmp8, bytes, false);
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                kt.gf16_muladd(out_p8[j], q_tmp8[j], kUj[j & 3u], bytes);
-            }
-        }
-        moore_bfly8_gf32_split_inplace(kt, out_p8, tmp2, bytes, is_gf256_layout);
-        if (is_a64) {
-            for (uint32_t p = 0u; p < 8u; ++p) {
-                const uint8_t* xsrcs[2];
-                std::size_t xcnt = 0u;
-                if (a64_g0_p[p] != nullptr) {
-                    xsrcs[xcnt++] = a64_g0_p[p];
-                }
-                if (a64_d0_ptr != nullptr) {
-                    xsrcs[xcnt++] = a64_d0_ptr;
-                }
-                if (xcnt == 1u) {
-                    kt.xor_acc(out_p8[p], xsrcs[0], bytes);
-                } else if (xcnt == 2u) {
-                    kt.xor_multi_region(out_p8[p], xsrcs, 2u, bytes, true);
-                }
-            }
-        }
-        return;
-    }
-
     /* L7 (non-GFNI ISAs): Paired 0x12/0x13 wide evaluator (D64: 464->240, A64: 460->215 GF8 byte products!).
      * E_g = x_even ^ 0x12*x_odd (^ 0x13*s8), O_g = E_g ^ x_odd (^ s8), splitting 8x16 into two 4x8 matvecs! */
     const uint8_t* pair_ev[4][8] = {};
@@ -2369,6 +2237,157 @@ void moore64_eval_all8_strip(
                 kt.xor_multi_region(out_p8[p], xsrcs, 2u, bytes, true);
             }
         }
+    }
+}
+
+} // namespace
+
+void moore64_eval_all8_strip(
+    const KernelTable& kt,
+    bool               is_a64,
+    bool               is_gf256_layout,
+    const Moore64Term* terms,
+    std::size_t        num_terms,
+    uint8_t*           out_p8[8],
+    uint8_t*           q_tmp8[8],
+    uint8_t*           tmp2[2],
+    std::size_t        bytes) noexcept {
+    if (bytes == 0u) {
+        return;
+    }
+    if (bytes <= 512u && kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) {
+        moore64_eval_all8_substrip64(kt, is_a64, is_gf256_layout, terms, num_terms, out_p8, q_tmp8, tmp2, bytes);
+        return;
+    }
+    const uint8_t (*const ag)[8] = is_a64 ? kMoore64AgA64 : kMoore64AgD64;
+    {
+        /* Full-strip register-resident GFNI fast path (preserves 4 KiB cold-DRAM prefetch streams + folds A64 c13 into kUj!): */
+        const uint8_t* in_q[4][24];
+        uint8_t mat_q[4][8 * 24];
+        std::size_t cnt_q[4] = {0u, 0u, 0u, 0u};
+        const uint8_t* in_s8[8];
+        uint8_t mat_s8[8 * 8];
+        std::size_t cnt_s8 = 0u;
+        const uint8_t* a64_d0_ptr = nullptr;
+        const uint8_t* a64_g0_p[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+
+        for (std::size_t i = 0u; i < num_terms; ++i) {
+            const uint8_t* const ptr = terms[i].ptr;
+            if (ptr == nullptr) {
+                continue;
+            }
+            const uint32_t g = terms[i].g;
+            const uint32_t s = terms[i].s;
+            if (is_a64 && g == 0u) {
+                if (s < 8u) {
+                    a64_g0_p[s] = ptr;
+                } else {
+                    a64_d0_ptr = ptr;
+                }
+                continue;
+            }
+            if (s < 8u) {
+                const uint32_t q  = s >> 1u;
+                const bool is_odd = (s & 1u) != 0u;
+                const std::size_t col = cnt_q[q]++;
+                in_q[q][col] = ptr;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint8_t a = ag[g][j];
+                    const uint8_t c12 = ((j & 1u) != 0u) ? 0x13u : 0x12u;
+                    mat_q[q][j * 24u + col] = is_odd ? gf8_mul_s(a, c12) : a;
+                }
+            } else {
+                const std::size_t col = cnt_s8++;
+                in_s8[col] = ptr;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    /* Absorb c13 into (1 ^ kUj) below so row j=0 stays all-1s (0-mul unit-row shortcut)! */
+                    mat_s8[j * 8u + col] = ag[g][j];
+                }
+            }
+        }
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const std::size_t n = cnt_q[q];
+            if (n > 0u) {
+                for (uint32_t j = 1u; j < 8u; ++j) {
+                    std::memmove(&mat_q[q][j * n], &mat_q[q][j * 24u], n);
+                }
+            }
+        }
+        if (cnt_s8 > 0u) {
+            for (uint32_t j = 1u; j < 8u; ++j) {
+                std::memmove(&mat_s8[j * cnt_s8], &mat_s8[j * 8u], cnt_s8);
+            }
+        }
+        static const uint16_t kUj[4]  = {0x0100u, 0x018au, 0x0101u, 0x018bu};
+        static const uint16_t kGj8[8] = {0x0000u, 0x8a38u, 0x0101u, 0x8bb3u, 0x0001u, 0x8a39u, 0x0100u, 0x8bb2u};
+
+        bool has_hi = (cnt_q[2] > 0u || cnt_q[3] > 0u);
+        if (cnt_q[2] > 0u) {
+            kt.gf8_matvec(mat_q[2], 8u, cnt_q[2], in_q[2], q_tmp8, bytes, false);
+        }
+        if (cnt_q[3] > 0u) {
+            kt.gf8_matvec(mat_q[3], 8u, cnt_q[3], in_q[3], out_p8, bytes, false);
+            if (cnt_q[2] > 0u) {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    kt.gf16_muladd(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
+                }
+            } else {
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    kt.gf16_mul(q_tmp8[j], out_p8[j], kUj[j & 3u], bytes);
+                }
+            }
+        }
+        const bool has_s8 = (cnt_s8 > 0u);
+        if (has_s8) {
+            kt.gf8_matvec(mat_s8, 8u, cnt_s8, in_s8, out_p8, bytes, false);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint16_t c13 = ((j & 1u) != 0u) ? 0x0012u : 0x0013u;
+                kt.gf16_mul(out_p8[j], out_p8[j], gf16_mul_s(c13, static_cast<uint16_t>(1u ^ kUj[j & 3u])), bytes);
+                if (has_hi) {
+                    kt.xor_acc(q_tmp8[j], out_p8[j], bytes);
+                } else {
+                    std::memcpy(q_tmp8[j], out_p8[j], bytes);
+                }
+            }
+            has_hi = true;
+        }
+        if (cnt_q[0] > 0u) {
+            kt.gf8_matvec(mat_q[0], 8u, cnt_q[0], in_q[0], out_p8, bytes, has_s8);
+        } else if (!has_s8) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                std::memset(out_p8[j], 0, bytes);
+            }
+        }
+        if (has_hi) {
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                moore_mul_vg16_add_split(kt, out_p8[j], q_tmp8[j], kGj8[j], bytes, is_gf256_layout);
+            }
+        }
+        if (cnt_q[1] > 0u) {
+            kt.gf8_matvec(mat_q[1], 8u, cnt_q[1], in_q[1], q_tmp8, bytes, false);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                kt.gf16_muladd(out_p8[j], q_tmp8[j], kUj[j & 3u], bytes);
+            }
+        }
+        moore_bfly8_gf32_split_inplace(kt, out_p8, tmp2, bytes, is_gf256_layout);
+        if (is_a64) {
+            for (uint32_t p = 0u; p < 8u; ++p) {
+                const uint8_t* xsrcs[2];
+                std::size_t xcnt = 0u;
+                if (a64_g0_p[p] != nullptr) {
+                    xsrcs[xcnt++] = a64_g0_p[p];
+                }
+                if (a64_d0_ptr != nullptr) {
+                    xsrcs[xcnt++] = a64_d0_ptr;
+                }
+                if (xcnt == 1u) {
+                    kt.xor_acc(out_p8[p], xsrcs[0], bytes);
+                } else if (xcnt == 2u) {
+                    kt.xor_multi_region(out_p8[p], xsrcs, 2u, bytes, true);
+                }
+            }
+        }
+        return;
     }
 }
 

@@ -138,20 +138,10 @@ struct LrcPlan {
     uint16_t        as4_W[22][4][64];
     uint8_t         as4_cls[22];      /* Class assignment (0..3 or 4) */
     uint8_t         as4_lt[22];       /* Omitted star coordinate per node (4 for LW; cls/0/2 for RF) */
-    uint8_t         as4_1rep_nh[22];        /* L9: precomputed single-node helper count (<= 64) */
-    uint8_t         as4_1rep_valid[22];     /* 1 iff precomputed single-node matrix is populated */
-    uint8_t         as4_1rep_hpkt[22][64];  /* Helper packet indices (ext_nd * 4 + ps) */
-    uint16_t        as4_1rep_mat[22][4 * 64]; /* Pre-solved 4 x num_h GF(2^16) repair matrix (-220 us!) */
+    uint8_t         as4_pad[4];
 
     /* Caller-owned attached 251,895-orbit table (required for LRC_VAR_ARENA_FROB16_ORBIT_SORTED). */
     const Frob16OrbitTable* frob16_orbit_table;
-
-    /* L8: Pre-validated Frob16 conjugate-pair encoder tables (192 -> 144 GFNI byte muls): */
-    uint8_t         frob16_has_conj_pairs;
-    uint8_t         frob16_pair_x[16];
-    uint8_t         frob16_pair_y[16];
-    uint8_t         frob16_c8_b[4][16];
-    uint16_t        frob16_c16_pair[4][16];
 };
 
 /* Sub-packet repair plan & I/O geometry statistics (None-poisoned contract). */

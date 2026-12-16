@@ -1640,18 +1640,23 @@ def _compare_matched_row(
             )
 
     if axis_fn == "axis1_io_extents_summary.csv":
+        # Lower-is-better (sector_4k_bytes & helper extent counts): 0% tolerance upper bound (cand <= base).
         for c in (
             "p50",
             "mean",
+            "max_helper_extents_p50",
+            "max_helper_extents_max",
+        ):
+            chk_zero_tol_upper(c, required=True)
+        # Higher-is-better (RS_bytes / codec_bytes I/O reduction cut ratios): 0% tolerance lower bound (cand >= base).
+        for c in (
             "phys_4k_cut_req_ratio_of_means",
             "phys_4k_cut_eff_ratio_of_means",
             "phys_4k_cut_worst_target",
             "phys_4k_cut_mean_of_ratios",
             "logical_cut_ratio_of_means",
-            "max_helper_extents_p50",
-            "max_helper_extents_max",
         ):
-            chk_zero_tol_upper(c, required=True)
+            chk_zero_tol_lower(c, required=True)
 
     elif axis_fn == "axis2_rebuild_walltime_summary.csv":
         if base.get("evidence_kind") == "MEASURED":
@@ -1788,12 +1793,14 @@ def _check_new_engine_vs_incumbents(
     incumbent_pool: List[Dict[str, str]],
     baseline_fallback_pool: List[Dict[str, str]],
     red_cells: List[str],
+    *,
+    allow_unanchored_new_op: bool = False,
 ) -> None:
     """Enforce >= 1.00x max(incumbents) on candidate-only new engines/contenders (D4GK-P0-02).
 
-    Strict matching on (geometry, s_requested_bytes, threads, cache_regime, failure_class, evidence_kind)
-    prevents any warm-vs-cold cross-regime re-pairing, and incumbent_pool is strictly restricted to
-    baseline-anchored codecs so a candidate-only engine can never match itself.
+    Strict matching on (geometry, s_requested_bytes, threads, cache_regime, failure_class, evidence_kind,
+    operation, metric_name, model_id) prevents any warm-vs-cold cross-regime re-pairing, and incumbent_pool
+    is strictly restricted to baseline-anchored codecs so a candidate-only engine can never match itself.
     """
     lbl = _format_cell_label(crow, axis_fn)
 
@@ -1828,6 +1835,8 @@ def _check_new_engine_vs_incumbents(
         # (operation, metric_name, model_id) on the same cell (D5-P1-01).
         matches = _exact_cell_filter(baseline_fallback_pool)
     if not matches:
+        if allow_unanchored_new_op:
+            return
         red_cells.append(
             f"{lbl} | New candidate-only engine {crow.get('adapter_variant')!r} has 0 baseline incumbent reference rows "
             f"for ({geom}, s={s_req}, T{threads}, {creg}, {op}, {fcls}, {ev}, {mname}, model={mid!r})"
@@ -1840,13 +1849,24 @@ def _check_new_engine_vs_incumbents(
             v for v in (_parse_float(r, "phys_4k_cut_req_ratio_of_means") for r in matches)
             if v is not None and v > 0.0
         ]
-        if c_cut is None or not inc_cuts:
-            red_cells.append(f"{lbl} | New engine missing Axis 1 4k_cut incumbent comparison")
+        c_p50 = _parse_float(crow, "p50")
+        inc_p50s = [
+            v for v in (_parse_float(r, "p50") for r in matches)
+            if v is not None and v > 0.0
+        ]
+        if c_cut is None or not inc_cuts or c_p50 is None or not inc_p50s:
+            red_cells.append(f"{lbl} | New engine missing Axis 1 4k_cut/p50 incumbent comparison")
             return
-        best_inc = min(inc_cuts)
-        if c_cut > best_inc + FLOAT_EPS:
+        best_inc_cut = max(inc_cuts)
+        if c_cut + FLOAT_EPS < best_inc_cut:
             red_cells.append(
-                f"{lbl} | New engine 4k_cut {c_cut:.4f} > min(incumbents) {best_inc:.4f} (< 1.00x incumbent)"
+                f"{lbl} | New engine 4k_cut {c_cut:.4f} < 1.00x max(incumbents) {best_inc_cut:.4f} "
+                f"({c_cut / best_inc_cut:.3f}x)"
+            )
+        best_inc_p50 = min(inc_p50s)
+        if c_p50 > best_inc_p50 + FLOAT_EPS:
+            red_cells.append(
+                f"{lbl} | New engine Axis 1 p50={c_p50:.1f} > min(incumbents)={best_inc_p50:.1f} (< 1.00x incumbent)"
             )
 
     elif axis_fn == "axis2_rebuild_walltime_summary.csv":
@@ -2189,17 +2209,46 @@ def compare_results_dirs(
                         )
 
             # Check candidate OK rows absent from baseline:
-            #   - If (codec_id, adapter_variant) already existed as OK in baseline -> baseline row was deleted/mutated -> FAIL!
-            #   - Otherwise -> genuinely new candidate-only engine -> enforce >= 1.00x max(incumbents) (D4GK-P0-02)!
+            #   - Existing baseline (codec_id, adapter_variant):
+            #       * If (codec_id, adapter_variant, operation) already existed in baseline on this table OR
+            #         (codec_id, adapter_variant, geometry) was NOT an anchored baseline OK pair on this table ->
+            #         baseline row was deleted or scenario geometry was mutated -> FAIL CLOSED!
+            #       * Otherwise -> additive new benchmark operation on an existing anchored (variant, geometry)
+            #         while 100% of baseline rows remain intact (e.g. BG-LX-11 multi-group Clay erasure diagnostics);
+            #         enforce >= 1.00x max(incumbents) whenever baseline reference rows exist for that operation,
+            #         and allow without unanchored error only when the operation is brand-new to that cell/axis.
+            #   - Brand-new candidate-only (codec_id, adapter_variant) -> unconditionally enforce
+            #     >= 1.00x max(incumbents) and fail closed if unanchored (D4GK-P0-02).
+            b_vops = {
+                (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("operation", ""))
+                for r in b_rows.values()
+            }
+            b_ok_vgeoms = {
+                (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("geometry", ""))
+                for r in b_rows.values()
+                if r.get("status") == "OK"
+            }
             for key, crow in c_rows.items():
                 if crow.get("status") != "OK" or key in b_rows:
                     continue
                 c_pair = (crow.get("codec_id", ""), crow.get("adapter_variant", ""))
+                c_vop = (c_pair[0], c_pair[1], crow.get("operation", ""))
+                c_vgeom = (c_pair[0], c_pair[1], crow.get("geometry", ""))
                 if c_pair in known_baseline_variants:
-                    red_cells.append(
-                        f"{_format_cell_label(crow, axis_fn)} | Unanchored candidate OK cell for existing "
-                        f"variant {c_pair} (baseline row deleted or geometry mutated)"
-                    )
+                    if c_vop in b_vops or c_vgeom not in b_ok_vgeoms:
+                        red_cells.append(
+                            f"{_format_cell_label(crow, axis_fn)} | Unanchored candidate OK cell for existing "
+                            f"variant {c_pair} (baseline row deleted or geometry mutated)"
+                        )
+                    else:
+                        _check_new_engine_vs_incumbents(
+                            crow,
+                            axis_fn,
+                            incumbents_by_axis[axis_fn],
+                            baseline_ok_by_axis[axis_fn],
+                            red_cells,
+                            allow_unanchored_new_op=True,
+                        )
                 else:
                     _check_new_engine_vs_incumbents(
                         crow,
@@ -2207,6 +2256,7 @@ def compare_results_dirs(
                         incumbents_by_axis[axis_fn],
                         baseline_ok_by_axis[axis_fn],
                         red_cells,
+                        allow_unanchored_new_op=False,
                     )
 
         if axis_compared < len(CANONICAL_29_CONTENDERS):
@@ -2263,7 +2313,17 @@ def _build_synthetic_results_vfs(vfs: VirtualFS, root: str) -> None:
                 vals[col_idx["max"]] = "850.0"
 
                 if axis_fn == "axis1_io_extents_summary.csv":
-                    cut = "1.0000" if cid != "lynx" else "0.2500"
+                    if cid == "lynx":
+                        vals[col_idx["mean"]] = "250.0"
+                        vals[col_idx["min"]] = "240.0"
+                        vals[col_idx["p50"]] = "250.0"
+                        vals[col_idx["iqr"]] = "10.0"
+                        vals[col_idx["p90"]] = "260.0"
+                        vals[col_idx["p95"]] = "265.0"
+                        vals[col_idx["max"]] = "270.0"
+                        cut = "3.2000"
+                    else:
+                        cut = "1.0000"
                     vals[col_idx["phys_4k_cut_req_ratio_of_means"]] = cut
                     vals[col_idx["phys_4k_cut_eff_ratio_of_means"]] = cut
                     vals[col_idx["phys_4k_cut_worst_target"]] = cut
@@ -2677,12 +2737,144 @@ def run_self_test() -> int:
         errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_miss)
         _expect(any("canonical contenders" in e for e in errs), "5 missing contender", errs)
 
-        vfs_cut = dict(vfs)
-        vfs_cut[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
+        # 6a..6e: Axis 1 higher-is-better 4k_cut polarity & lower-is-better bytes/extents 0%-tol + incumbent checks.
+        vfs_cut_drop = dict(vfs)
+        vfs_cut_drop[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
             f"{cand_dir}/summary/axis1_io_extents_summary.csv"
-        ].replace(",0.2500,", ",0.2510,", 1)
-        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cut)
-        _expect(any("0%-tol I/O/invariant phys_4k_cut_req_ratio_of_means" in e for e in errs), "6 4k_cut 0%-tol", errs)
+        ].replace(",3.2000,", ",3.1900,", 1)
+        errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cut_drop)
+        _expect(any("0%-tol integrity phys_4k_cut_req_ratio_of_means" in e for e in errs), "6a 4k_cut drop fails", errs)
+
+        vfs_cut_gain = dict(vfs)
+        vfs_cut_gain[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis1_io_extents_summary.csv"
+        ].replace(",3.2000,3.2000,3.2000,3.2000,3.2000,", ",3.3077,3.3077,3.2500,3.3077,3.3077,", 1)
+        errs_cg, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cut_gain)
+        _expect(not errs_cg, "6b 4k_cut improvement passes", errs_cg)
+
+        vfs_ext_inc = dict(vfs)
+        vfs_ext_inc[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis1_io_extents_summary.csv"
+        ].replace(",3.2000,1,1", ",3.2000,2,2", 1)
+        errs_ei, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_ext_inc)
+        _expect(any("0%-tol I/O/invariant max_helper_extents_p50" in e for e in errs_ei), "6c extent increase fails", errs_ei)
+
+        vfs_bytes_inc = dict(vfs)
+        vfs_bytes_inc[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
+            f"{cand_dir}/summary/axis1_io_extents_summary.csv"
+        ].replace(",250.0,240.0,250.0,", ",254.0,240.0,254.0,", 1)
+        errs_bi, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_bytes_inc)
+        _expect(any("0%-tol I/O/invariant p50" in e for e in errs_bi), "6d Axis 1 bytes increase fails", errs_bi)
+
+        ax1_c_lines = vfs[f"{cand_dir}/summary/axis1_io_extents_summary.csv"].splitlines()
+        sample_ax1_16_4 = [
+            ln for ln in ax1_c_lines[1:]
+            if ",16+4," in ln and ",lynx,lynx_clay100_minimax," in ln
+        ][0]
+        bad_ax1_new = sample_ax1_16_4.replace("lynx_clay100_minimax", "lynx_new_bad_cut_999").replace(
+            ",3.2000,3.2000,3.2000,3.2000,3.2000,", ",0.9000,0.9000,0.9000,0.9000,0.9000,"
+        )
+        vfs_ax1_inc = dict(vfs)
+        vfs_ax1_inc[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = "\n".join(ax1_c_lines + [bad_ax1_new]) + "\n"
+        errs_ax1i, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_ax1_inc)
+        _expect(any("New engine 4k_cut 0.9000 < 1.00x max(incumbents)" in e for e in errs_ax1i), "6e Axis 1 new engine < incumbent cut", errs_ax1i)
+
+        # 6f..6j: Additive new benchmark operations on existing variants (BG-LX-11) vs fail-closed mutations.
+        sample_clay101 = [
+            ln for ln in ax2_c_lines[1:]
+            if ",16+4," in ln and ",lynx,lynx_clay101_shared16," in ln and ",MEASURED," in ln and ",repair_single," in ln
+        ][0]
+        op_i = col_names_ax2.index("operation")
+        fcls_i = col_names_ax2.index("failure_class")
+        kat_p_i = col_names_ax2.index("kat_pass_count")
+        geom_i = col_names_ax2.index("geometry")
+        s_req_i = col_names_ax2.index("s_requested_bytes")
+
+        def _make_ax2_row(raw_ln: str, **overrides: str) -> str:
+            arr = next(csv.reader([raw_ln]))
+            for k_col, v_col in overrides.items():
+                arr[col_names_ax2.index(k_col)] = v_col
+            b_io = io.StringIO()
+            csv.writer(b_io, lineterminator="").writerow(arr)
+            return b_io.getvalue()
+
+        _ = (op_i, fcls_i, kat_p_i, geom_i, s_req_i)
+        add_op_ok = _make_ax2_row(sample_clay101, operation="decode_triple_3grp", failure_class="triple")
+        vfs_add_ok = dict(vfs)
+        vfs_add_ok[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [add_op_ok]) + "\n"
+        )
+        errs_aok, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_add_ok)
+        _expect(not errs_aok, "6f additive new op on existing variant passes", errs_aok)
+
+        add_op_bad_kat = _make_ax2_row(
+            sample_clay101, operation="decode_triple_3grp", failure_class="triple", kat_pass_count="6"
+        )
+        vfs_add_kat = dict(vfs)
+        vfs_add_kat[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [add_op_bad_kat]) + "\n"
+        )
+        errs_akat, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_add_kat)
+        _expect(any("KAT fail: pass=6 total=7" in e for e in errs_akat), "6g additive new op KAT fail", errs_akat)
+
+        add_op_bad_geom = _make_ax2_row(
+            sample_clay101,
+            operation="decode_triple_3grp",
+            failure_class="triple",
+            geometry="99+9",
+            k="99",
+            n="108",
+        )
+        vfs_add_bgeom = dict(vfs)
+        vfs_add_bgeom[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [add_op_bad_geom]) + "\n"
+        )
+        errs_abg, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_add_bgeom)
+        _expect(
+            any("Unanchored candidate OK cell for existing variant" in e for e in errs_abg),
+            "6h additive new op on unanchored geometry fails",
+            errs_abg,
+        )
+
+        mut_existing_op = _make_ax2_row(sample_clay101, s_requested_bytes="123456", s_effective_bytes="123456")
+        vfs_mut_eop = dict(vfs)
+        vfs_mut_eop[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [mut_existing_op]) + "\n"
+        )
+        errs_meop, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_mut_eop)
+        _expect(
+            any("Unanchored candidate OK cell for existing variant" in e for e in errs_meop),
+            "6i existing (variant, op) mutated payload fails",
+            errs_meop,
+        )
+
+        inc_base_triple = _make_ax2_row(
+            sample_clay101,
+            codec_id="cheetah_rs_ec",
+            adapter_variant="cheetah_auto_Regime0DirectGF256",
+            operation="decode_triple_3grp",
+            failure_class="triple",
+            cpu_goodput_target_gbs_p50="21.0000",
+        )
+        slow_add_triple = _make_ax2_row(
+            sample_clay101,
+            operation="decode_triple_3grp",
+            failure_class="triple",
+            cpu_goodput_target_gbs_p50="10.0000",
+        )
+        vfs_add_inc = dict(vfs)
+        vfs_add_inc[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_b_lines + [inc_base_triple]) + "\n"
+        )
+        vfs_add_inc[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [inc_base_triple, slow_add_triple]) + "\n"
+        )
+        errs_ainc, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_add_inc)
+        _expect(
+            any("max(incumbents)=21.0000" in e for e in errs_ainc),
+            "6j additive op slower than existing baseline incumbent fails",
+            errs_ainc,
+        )
 
         vfs_vtc = dict(vfs)
         vfs_vtc[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
@@ -2927,7 +3119,7 @@ def run_self_test() -> int:
 
     print(
         f"SELF-TEST PASS: all {checks_run} executed in-memory fail-closed checks verified "
-        "(D11-P1-01/02 Kleene monotone signedness semilattice, D10-P1-01 unsealed/ambiguous-divisor guard, plus all D4..D9 checks)."
+        "(Axis-1 cut-ratio polarity, BG-LX-11 additive-op validation, D11 Kleene signedness semilattice, plus all D4..D10 checks)."
     )
     return 0
 

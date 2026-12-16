@@ -430,15 +430,9 @@ inline void avx512_acc_vec_r4_dense(
 }
 
 inline uint8_t avx512_gf8_byte(uint8_t a, uint8_t b) noexcept {
-    uint8_t p = 0u;
-    for (uint32_t bit = 0u; bit < 8u; ++bit) {
-        if ((b & 1u) != 0u) p ^= a;
-        const bool hi = (a & 0x80u) != 0u;
-        a = static_cast<uint8_t>(a << 1u);
-        if (hi) a ^= 0x1Du;
-        b >>= 1u;
-    }
-    return p;
+    return static_cast<uint8_t>(
+        lynx_internal::kGf8Tables.lo[a][b & 0x0Fu] ^
+        lynx_internal::kGf8Tables.hi[a][b >> 4u]);
 }
 
 inline uint8_t avx512_gf_inv(uint8_t x) noexcept {
@@ -796,23 +790,16 @@ inline void avx512_encode_rc4_loop(
     std::size_t          len,
     uint8_t              c,
     uint32_t             row_mask,
-    const uint8_t        h_grp[4][4]) noexcept {
+    const uint8_t        h_grp[4][4],
+    int                  xc_mode,
+    const uint8_t        xc_p[7]) noexcept {
     if (row_mask == 0x0Fu) {
-        uint8_t xc_p[7]{};
-        if (avx512_is_xor_conv1(h_grp)) {
-            xc_p[0] = static_cast<uint8_t>(h_grp[0][1] ^ h_grp[0][3]);
-            xc_p[1] = static_cast<uint8_t>(h_grp[0][2] ^ h_grp[0][3]);
-            xc_p[2] = h_grp[0][3];
+        if (xc_mode == 1) {
             if (c == 0x02u) avx512_encode_rc4_loop_impl<kAccum, true, true, 1>(in_p, bp, len, c, row_mask, h_grp, xc_p);
             else            avx512_encode_rc4_loop_impl<kAccum, false, true, 1>(in_p, bp, len, c, row_mask, h_grp, xc_p);
             return;
         }
-        uint8_t cs_v[4]{}, cs_d[4]{};
-        if (avx512_is_col_scaled_xorconv1(h_grp, cs_v, cs_d)) {
-            xc_p[0] = static_cast<uint8_t>(cs_v[1] ^ cs_v[3]);
-            xc_p[1] = static_cast<uint8_t>(cs_v[2] ^ cs_v[3]);
-            xc_p[2] = cs_v[3];
-            xc_p[3] = cs_d[0]; xc_p[4] = cs_d[1]; xc_p[5] = cs_d[2]; xc_p[6] = cs_d[3];
+        if (xc_mode == 2) {
             if (c == 0x02u) avx512_encode_rc4_loop_impl<kAccum, true, true, 2>(in_p, bp, len, c, row_mask, h_grp, xc_p);
             else            avx512_encode_rc4_loop_impl<kAccum, false, true, 2>(in_p, bp, len, c, row_mask, h_grp, xc_p);
             return;
@@ -1008,10 +995,29 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
     const uint32_t    sp3      = (has_perm ? static_cast<uint32_t>(args->slot_perm[3]) : 3u) * s;
 
     uint32_t row_mask = 0u;
+    int      xc_mode  = 0;
+    uint8_t  xc_p[7]{};
     if (real_cnt == 4u) {
         for (uint32_t r = 0u; r < 4u; ++r) {
             if ((args->h_grp[r][0] | args->h_grp[r][1] | args->h_grp[r][2] | args->h_grp[r][3]) != 0u) {
                 row_mask |= (1u << r);
+            }
+        }
+        if (row_mask == 0x0Fu) {
+            if (avx512_is_xor_conv1(args->h_grp)) {
+                xc_mode = 1;
+                xc_p[0] = static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
+                xc_p[1] = static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
+                xc_p[2] = args->h_grp[0][3];
+            } else {
+                uint8_t cs_v[4]{}, cs_d[4]{};
+                if (avx512_is_col_scaled_xorconv1(args->h_grp, cs_v, cs_d)) {
+                    xc_mode = 2;
+                    xc_p[0] = static_cast<uint8_t>(cs_v[1] ^ cs_v[3]);
+                    xc_p[1] = static_cast<uint8_t>(cs_v[2] ^ cs_v[3]);
+                    xc_p[2] = cs_v[3];
+                    xc_p[3] = cs_d[0]; xc_p[4] = cs_d[1]; xc_p[5] = cs_d[2]; xc_p[6] = cs_d[3];
+                }
             }
         }
     }
@@ -1067,9 +1073,9 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
 
         if (real_cnt == 4u) {
             if (accum) {
-                avx512_encode_rc4_loop<true>(in_p, bp, len, c, row_mask, args->h_grp);
+                avx512_encode_rc4_loop<true>(in_p, bp, len, c, row_mask, args->h_grp, xc_mode, xc_p);
             } else {
-                avx512_encode_rc4_loop<false>(in_p, bp, len, c, row_mask, args->h_grp);
+                avx512_encode_rc4_loop<false>(in_p, bp, len, c, row_mask, args->h_grp, xc_mode, xc_p);
             }
         } else {
             if (accum) {

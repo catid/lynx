@@ -299,8 +299,10 @@ uint8_t* dft_nd_packed_pingpong(uint32_t                          dims,
     uint8_t* cur_in  = bufA;
     uint8_t* cur_out = bufB;
 
+    const bool use_gfni_batch = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI) &&
+                                (packed_len > 2048u);
     auto run_line = [&]() noexcept {
-        if (kt.dft15_pfa != nullptr) {
+        if (kt.dft15_pfa != nullptr && !use_gfni_batch) {
             kt.dft15_pfa(inverse, in_p, out_p, packed_len);
         } else if (pfa_scratch != nullptr) {
             dft15_pfa20_line(kt, inverse, in_p, out_p, packed_len, pfa_scratch);
@@ -458,7 +460,7 @@ LYNX_NOINLINE void eval_dft_group_coset16(const lynx_internal::KernelTable& kt,
                                           uint8_t* const*                   out_rows,
                                           size_t                            total_len,
                                           bool                              accumulate) noexcept {
-    static constexpr size_t kStrip = 128u;
+    static constexpr size_t kStrip = 256u;
     alignas(64) uint8_t zero_s[kStrip] = {};
     alignas(64) uint8_t f_buf[kDftM * kStrip];
 
@@ -668,9 +670,11 @@ void assemble_syndromes_packed(const DftPlan&                    plan,
     uint8_t* dst_p[kDftMaxGroupSize];
 
     // 1. Group g == plan.dims (shift == 0 for every row!): initialize out_buf directly (acc = false).
+    const bool allow_unbatched_coset = (kt.dft15_pfa != nullptr) &&
+                                       (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI);
     DftGroupCoset16Plan cplans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
-        if (kt.dft15_pfa != nullptr) {
+        if (allow_unbatched_coset) {
             build_dft_group_coset16_plan(plan, g, gp.cnt[g], gp.nodes[g], num_rows, &cplans[g]);
         } else {
             cplans[g].valid = false;
@@ -853,11 +857,10 @@ LYNX_NOINLINE void dft_repair_foreign_coset2_subpkt(const lynx_internal::KernelT
                                                     const uint8_t* const*             src_p,
                                                     uint8_t* const                    dst_p[kDftM],
                                                     size_t                            subpacket_bytes) noexcept {
-    static constexpr size_t kStrip = 64u;
+    static constexpr size_t kStrip = 128u;
     alignas(64) uint8_t zero_s[kStrip] = {};
     alignas(64) uint8_t f0_buf[kDftM * kStrip];
     alignas(64) uint8_t f1_buf[kDftM * kStrip];
-    alignas(64) uint8_t pfa_tmp[20u * kStrip];
 
     uint8_t* f0_p[kDftM];
     uint8_t* f1_p[kDftM];
@@ -875,22 +878,14 @@ LYNX_NOINLINE void dft_repair_foreign_coset2_subpkt(const lynx_internal::KernelT
                 const int16_t ci = cplan.ci_of_slot[0][s];
                 in0[s] = (ci >= 0) ? (src_p[ci] + off) : zero_s;
             }
-            if (kt.dft15_pfa != nullptr) {
-                kt.dft15_pfa(false, in0, f0_p, len);
-            } else {
-                dft15_pfa20_line(kt, false, in0, f0_p, len, pfa_tmp);
-            }
+            kt.dft15_pfa(false, in0, f0_p, len);
         }
         if (cplan.has_coset[1]) {
             for (uint32_t s = 0u; s < kDftM; ++s) {
                 const int16_t ci = cplan.ci_of_slot[1][s];
                 in1[s] = (ci >= 0) ? (src_p[ci] + off) : zero_s;
             }
-            if (kt.dft15_pfa != nullptr) {
-                kt.dft15_pfa(false, in1, f1_p, len);
-            } else {
-                dft15_pfa20_line(kt, false, in1, f1_p, len, pfa_tmp);
-            }
+            kt.dft15_pfa(false, in1, f1_p, len);
         }
 
         if (cplan.has_coset[0] && cplan.has_coset[1]) {
@@ -1396,9 +1391,12 @@ LynxResult dft_repair_single_core(const DftPlan&                    plan,
     // hyperplane `eval_predicate(dims, ws_w, a_star)` is read STRICTLY ONCE!
     // In GRAY_BUCKET, stream sequentially along the 1-2 physical runs (and batch B subpackets
     // per call when subpacket_bytes <= 256 so 202 runs 8x fewer gf8_mul_add_batch calls!).
+    const bool use_foreign_coset = (kt.dft15_pfa != nullptr) &&
+                                   ((kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI) ||
+                                    subpacket_bytes <= 192u);
     DftForeignCosetPlan coset_plans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
-        if (g != a_star && g_cnt[g] > 0u && kt.dft15_pfa != nullptr) {
+        if (g != a_star && g_cnt[g] > 0u && use_foreign_coset) {
             build_dft_foreign_coset_plan(plan, target, g, g_cnt[g], g_nodes[g], &coset_plans[g]);
         } else {
             coset_plans[g].valid = false;
@@ -1788,7 +1786,10 @@ LYNX_NOINLINE void dft_encode_phase3_vpinv(const DftPlan&                    pla
                                            uint8_t* const*                   parity_shards,
                                            size_t                            shard_bytes,
                                            uint8_t*                          ws_base) noexcept {
-    if (plan.r == 16u && kt.dft15_pfa != nullptr) {
+    const bool use_p3_coset = (kt.dft15_pfa != nullptr) &&
+                              (shard_bytes <= 32768u ||
+                               (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI && kt.isa != LYNX_ISA_AVX512));
+    if (plan.r == 16u && use_p3_coset) {
         DftPhase3CosetPlan cp{};
         build_dft_phase3_coset_plan(plan, &cp);
         if (cp.valid) {
@@ -2105,9 +2106,12 @@ LynxResult dft_encode_simd(const DftPlan&                    plan,
     const uint32_t same_cnt = gp.cnt[same_g];
     const size_t shard_bytes = static_cast<size_t>(plan.alpha) * subpacket_bytes;
 
+    const bool use_enc_coset = (kt.dft15_pfa != nullptr) &&
+                               (shard_bytes <= 32768u ||
+                                (kt.isa != LYNX_ISA_AVX512_GFNI && kt.isa != LYNX_ISA_AVX2_GFNI && kt.isa != LYNX_ISA_AVX512));
     DftGroupCoset16Plan enc_cplans[kDftMaxGroups];
     for (uint32_t g = 0u; g <= plan.dims; ++g) {
-        if (kt.dft15_pfa != nullptr) {
+        if (use_enc_coset) {
             build_dft_group_coset16_plan(plan, g, gp.cnt[g], gp.nodes[g], plan.r, &enc_cplans[g]);
         } else {
             enc_cplans[g].valid = false;

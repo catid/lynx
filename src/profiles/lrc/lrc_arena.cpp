@@ -351,13 +351,13 @@ std::size_t lrc_workspace_bytes_geom(
                        geom.variant == LRC_VAR_ARENA_D64_TRANSPOSE ||
                        geom.variant == LRC_VAR_ARENA_A64_TRANSPOSE) {
                 const std::size_t h = geom.r;
-                /* BG-LX-01: Guarantee >= 44 * 4096 B (180,224 B) on D32/A32 and 188 * 4096 B on D64/A64
-                 * so 4 KiB split-planar GF(2^64)/GF(2^256) sectors are NEVER split into 2048 B sub-strips! */
+                /* BG-LX-01: Guarantee >= 104 * 4096 B on D32/A32 and 240 * 4096 B on D64/A64
+                 * so ALL Mode-3 Schur patterns (incl. U=4, mg_cnt>=2 at s=16 KiB) fit full 4 KiB split-planar sectors! */
                 const std::size_t mat_need   = (geom.base_field_bits == 32u)
                     ? (3u * 64u * 64u * sizeof(Gf256Elem))
                     : 0u;
                 const std::size_t mode3_need = (2u * h * h + 4u) * p_stride + mat_need;
-                const std::size_t min_strip  = (geom.base_field_bits == 32u) ? (188u * 4096u) : (44u * 4096u);
+                const std::size_t min_strip  = (geom.base_field_bits == 32u) ? (240u * 4096u) : (104u * 4096u);
                 need = (mode3_need > min_strip) ? mode3_need : min_strip;
             } else {
                 need = static_cast<std::size_t>(geom.l + geom.r + 2u) * stride;

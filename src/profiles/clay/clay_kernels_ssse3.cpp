@@ -295,7 +295,7 @@ LYNX_NOINLINE void clay_lincomb2_ssse3(
 
 namespace {
 
-constexpr std::size_t kSsse3TileBytes = 64u;
+constexpr std::size_t kSsse3TileBytes = 256u;
 
 inline void ssse3_couple_pair_tile(
     uint8_t*       out_a,

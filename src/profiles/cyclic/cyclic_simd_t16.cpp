@@ -1506,14 +1506,15 @@ LYNX_NOINLINE LynxResult t16_repair_single_planes_core(
                 kt.gf8_muladd(rhs_ptrs[p], x_fg_buf, vf, n_bytes);
             }
             uint8_t* dst_p = target_out + static_cast<size_t>(p) * subpacket_bytes + byte_off;
-            kt.e16_mul_gamma_inv_aos(rhs_ptrs[p], dst_p, n_bytes);
-            const uint8_t* p4[4] = {
+            kt.e16_mul_gamma_inv_aos(rhs_ptrs[p], tmp_aos, n_bytes);
+            const uint8_t* p5[5] = {
+                tmp_aos,
                 helper_planes[peer_exts[0]][p] + byte_off,
                 helper_planes[peer_exts[1]][p] + byte_off,
                 helper_planes[peer_exts[2]][p] + byte_off,
                 helper_planes[peer_exts[3]][p] + byte_off
             };
-            kt.xor_multi_region(dst_p, p4, 4u, n_bytes, true);
+            kt.xor_multi_region(dst_p, p5, 5u, n_bytes, false);
         }
     }
 
