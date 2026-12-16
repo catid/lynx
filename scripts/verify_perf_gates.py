@@ -20,15 +20,15 @@ Enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Releas
          - Banned 0x11B / 0X11BU literal in src/*.h & all-zero lockfile SHA rejected (D4GK-P1-03)
          - > 5.0% --max-noise-pct ratchet violation rejected
   2. --check-source <repo_dir>:
-       Mechanically enforces AGENTS.md Section 3 Lynx Repo Spec Anchor:
-         - 0 dead KernelTable / ClayKernelTable slots (>= 1 live non-#if-0 production caller)
+       Mechanically enforces AGENTS.md Section 3 Lynx Repo Spec Anchor (pruned 4-winner core):
+         - 23/23 KernelTable & 9/9 ClayKernelTable slots live (>= 1 non-#if-0 production caller; 0 retired slots)
          - 0 banned case-insensitive 0x11B[uUlL]* literals across all C/C++ headers & sources
-         - All 13 active Tier-A profiles (100..309) & 9 Arena challengers (1001..1009) wired
+         - All 4 orthogonal production profiles (101, 230, 300, 301) wired, retired IDs reserved in lynx.h, 0 archived 1001..1009 challengers in src/
          - bench/competitors.lock pins cheetah_rs_ec to valid non-placeholder 0x11D SHA
          - scripts/verify_github_math.py enforces <pre lang="math"> & single-unescape checks
-         - AGENTS.md contains Repo Spec Anchor (100..309 & 1001..1009) & all 5 Rules
+         - AGENTS.md contains Repo Spec Anchor & all 5 Rules
   3. --baseline-dir <main_results_dir> --candidate-dir <cand_results_dir>:
-       Independently validates full 29/29 Arena contender & incumbent coverage across all 5 axes
+       Independently validates full 8/8 canonical 4-winner contender & 6-competitor coverage across all 5 axes
        on BOTH baseline and candidate, enforces >= 1.00x max(incumbents) on any new candidate-only
        engine, enforces L99 >= 0.70 * L10 tail/loss cliff non-collapse, enforces strict <= 5.0%
        noise band on throughput & latency, and enforces 0% tolerance on 4k_cut, extents,
@@ -185,63 +185,82 @@ SUMMARY_MATCH_KEY_COLS: Tuple[str, ...] = (
     "baseline_config_id",
 )
 
-CANONICAL_29_CONTENDERS: Tuple[Tuple[str, str], ...] = (
-    # Clay (5)
-    ("10+4", "lynx_clay100_minimax"),
+CANONICAL_8_CONTENDERS: Tuple[Tuple[str, str], ...] = (
+    # Clay (2) — Profile 101 (LYNX_CLAY_SHARED16)
     ("10+4", "lynx_clay101_shared16"),
-    ("16+4", "lynx_clay100_minimax"),
-    ("16+4", "lynx_clay100_sector_aware"),
     ("16+4", "lynx_clay101_shared16"),
-    # Cyclic (6)
-    ("64+16", "lynx_cyc201_dft_g3"),
-    ("64+16", "lynx_cyc202_dft_g4"),
-    ("64+16", "lynx_cyc211_f2_255"),
-    ("64+16", "lynx_cyc212_f2_257"),
-    ("64+16", "lynx_cyc213_f2_4369"),
+    # Cyclic / Transposed-Parity MDS (1) — Profile 230 (LYNX_PROFILE_TRANSPOSE_FLAT_T16)
     ("64+16", "lynx_cyc230_flat_t16"),
-    # LRC (18)
+    # LRC (5) — Profiles 300 (LYNX_LRC_MR_SUMRANK) & 301 (LYNX_LRC_CAUCHY_OPT_DIST)
     ("(12,2,2)", "lrc300_mr_sumrank"),
     ("(12,2,2)", "lrc301_cauchy_opt_dist"),
-    ("(16,2,3)", "lrc305_h3_certified"),
     ("(16,2,4)", "lrc300_mr_sumrank"),
     ("(16,2,4)", "lrc301_cauchy_opt_dist"),
-    ("(16,2,4)", "lrc308_h4_orbit_1b"),
-    ("(16,2,4)", "lrc309_h4_shift4_a4"),
-    ("(16,2,4)", "lrc1001_as_pack4_lw"),
-    ("(16,2,4)", "lrc1002_as_pack4_rf"),
     ("(32,4,4)", "lrc300_mr_sumrank"),
-    ("(32,4,4)", "lrc1003_frob16_ondemand"),
-    ("(32,4,4)", "lrc1004_frob16_orbit_5b"),
-    ("(32,4,4)", "lrc1004_frob16_orbit_8b"),
-    ("(32,4,4)", "lrc1005_d32_transpose"),
-    ("(32,4,4)", "lrc1006_a32_transpose"),
-    ("(64,8,8)", "lrc1007_d64_transpose"),
-    ("(64,8,8)", "lrc1008_a64_transpose"),
-    ("(64,8,8)", "lrc1009_scalar_64_8_8"),
 )
+
+REQUIRED_EXTERNAL_COMPETITOR_CODECS: Tuple[str, ...] = (
+    "ceph_clay",
+    "clay_ref",
+    "less_fast26",
+    "isal_rs",
+    "cheetah_rs_ec",
+    "leopard2",
+)
+
+ARCHIVED_ARENA_VARIANTS: Set[str] = {
+    "lynx_clay100_minimax",
+    "lynx_clay100_sector_aware",
+    "lynx_cyc201_dft_g3",
+    "lynx_cyc202_dft_g4",
+    "lynx_cyc211_f2_255",
+    "lynx_cyc212_f2_257",
+    "lynx_cyc213_f2_4369",
+    "lrc305_h3_certified",
+    "lrc308_h4_orbit_1b",
+    "lrc309_h4_shift4_a4",
+    "lrc1001_as_pack4_lw",
+    "lrc1002_as_pack4_rf",
+    "lrc1003_frob16_ondemand",
+    "lrc1004_frob16_orbit_5b",
+    "lrc1004_frob16_orbit_8b",
+    "lrc1005_d32_transpose",
+    "lrc1006_a32_transpose",
+    "lrc1007_d64_transpose",
+    "lrc1008_a64_transpose",
+    "lrc1009_scalar_64_8_8",
+}
 
 LYNX_NON_CONTENDER_VARIANTS: Set[str] = {
     "lynx_c11_xor_diff",
     "lynx_io_planner_model",
 }
 
-ACTIVE_13_PROFILES: Dict[int, str] = {
-    100: "LYNX_PROFILE_CLAY_STANDARD",
+ACTIVE_4_PROFILES: Dict[int, str] = {
     101: "LYNX_CLAY_SHARED16",
+    230: "LYNX_PROFILE_TRANSPOSE_FLAT_T16",
+    300: "LYNX_LRC_MR_SUMRANK",
+    301: "LYNX_LRC_CAUCHY_OPT_DIST",
+}
+
+RESERVED_RETIRED_PROFILES: Dict[int, str] = {
+    100: "LYNX_PROFILE_CLAY_STANDARD",
     201: "LYNX_PROFILE_CYCLIC_DFT_G3",
     202: "LYNX_PROFILE_CYCLIC_DFT_G4",
     211: "LYNX_PROFILE_CYCLIC_F2_255",
     212: "LYNX_PROFILE_CYCLIC_F2_257",
     213: "LYNX_PROFILE_CYCLIC_F2_4369",
-    230: "LYNX_PROFILE_TRANSPOSE_FLAT_T16",
-    300: "LYNX_LRC_MR_SUMRANK",
-    301: "LYNX_LRC_CAUCHY_OPT_DIST",
     305: "LYNX_PROFILE_LRC_1BYTE_H3_CERTIFIED",
     308: "LYNX_PROFILE_LRC_1BYTE_H4_ORBIT",
     309: "LYNX_PROFILE_LRC_1BYTE_H4_SHIFT4",
 }
 
-ARENA_9_CHALLENGERS: Dict[int, str] = {
+ACTIVE_2_LRC_VARIANTS: Dict[int, str] = {
+    300: "LRC_VAR_P300_SUMRANK",
+    301: "LRC_VAR_P301_CAUCHY",
+}
+
+RETIRED_ARENA_9_CHALLENGERS: Dict[int, str] = {
     1001: "LRC_VAR_ARENA_AS_PACK4_LW",
     1002: "LRC_VAR_ARENA_AS_PACK4_RF",
     1003: "LRC_VAR_ARENA_FROB16_ONDEMAND",
@@ -252,6 +271,17 @@ ARENA_9_CHALLENGERS: Dict[int, str] = {
     1008: "LRC_VAR_ARENA_A64_TRANSPOSE",
     1009: "LRC_VAR_ARENA_SCALAR_64_8_8",
 }
+
+RETIRED_KERNEL_TABLE_SLOTS: Set[str] = {
+    "gf16_lincomb",
+    "gf32_split_matvec",
+    "dft15_pfa",
+    "moore64_ag_sub",
+    "frob16_conj136_prep",
+}
+
+EXPECTED_PRUNED_KT_SLOTS: int = 23
+EXPECTED_PRUNED_CLAY_KT_SLOTS: int = 9
 
 STALE_PRE_0X11D_CHEETAH_COMMITS: Set[str] = {
     "6ec66729c2a00769744c80d5d1c86445b14bcdff",  # v1.1.0 (0x11B)
@@ -1142,14 +1172,11 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
             flags=re.S,
         )
         anchor_block = anchor_m.group(0) if anchor_m else ""
-        if "100..309" not in anchor_block:
+        has_pruned_4 = all(tok in anchor_block for tok in ("101", "230", "300", "301"))
+        has_legacy_range = "100..309" in anchor_block
+        if not (has_pruned_4 or has_legacy_range):
             errors.append(
-                "AGENTS.md Repo Spec Anchor must list active Profiles '100..309' "
-                "(found stale range or missing 309)"
-            )
-        if "1001..1009" not in anchor_block:
-            errors.append(
-                "AGENTS.md Repo Spec Anchor must list LRC Arena challengers '1001..1009'"
+                "AGENTS.md Repo Spec Anchor must list active Profiles '101, 230, 300, 301' (or legacy '100..309')"
             )
         if "0x11D" not in anchor_block:
             errors.append("AGENTS.md Repo Spec Anchor must pin primitive polynomial '0x11D'")
@@ -1227,7 +1254,9 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
             errors.append(f"{rel}: banned legacy GF(2^8) polynomial literal {m.group(0)!r} in code")
         active_by_rel[rel] = _strip_inactive_pp_blocks(nc)
 
-    # 5. Verify active profiles 100..309 & Arena challengers 1001..1009 are declared & live-wired.
+    # 5. Verify pruned 4 production winners (101, 230, 300, 301) are declared & live-wired,
+    #    retired public enum IDs remain reserved in lynx.h for LYNX_1.0 ABI compatibility,
+    #    and 0 archived Arena challengers (1001..1009) remain in src/ or include/.
     lynx_h_act = active_by_rel.get("include/lynx/lynx.h", "")
     lrc_arena_hpp_act = active_by_rel.get("src/profiles/lrc/lrc_arena.hpp", "")
     prod_cpp_items = [
@@ -1236,21 +1265,37 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
         if rel.startswith("src/") and rel.endswith((".c", ".cc", ".cpp", ".cxx"))
     ]
 
-    for pid, sym in sorted(ACTIVE_13_PROFILES.items()):
+    for pid, sym in sorted(ACTIVE_4_PROFILES.items()):
         if not re.search(r"\b" + re.escape(sym) + r"\s*=\s*" + str(pid) + r"(?:[uUlL]*)\b", lynx_h_act):
             errors.append(f"include/lynx/lynx.h missing active profile enum {sym} = {pid}")
         wired = any(re.search(r"\b" + re.escape(sym) + r"\b", txt) for _rel, txt in prod_cpp_items)
         if not wired:
             errors.append(f"Active profile {sym} ({pid}) has 0 live production .cpp references in src/")
 
-    for aid, asym in sorted(ARENA_9_CHALLENGERS.items()):
-        if not re.search(r"\b" + re.escape(asym) + r"\s*=\s*" + str(aid) + r"(?:[uUlL]*)\b", lrc_arena_hpp_act):
-            errors.append(f"src/profiles/lrc/lrc_arena.hpp missing Arena challenger {asym} = {aid}")
-        wired = any(re.search(r"\b" + re.escape(asym) + r"\b", txt) for _rel, txt in prod_cpp_items)
-        if not wired:
-            errors.append(f"Arena challenger {asym} ({aid}) has 0 live production .cpp references in src/")
+    for rpid, rsym in sorted(RESERVED_RETIRED_PROFILES.items()):
+        if not re.search(r"\b" + re.escape(rsym) + r"\s*=\s*" + str(rpid) + r"(?:[uUlL]*)\b", lynx_h_act):
+            errors.append(
+                f"include/lynx/lynx.h missing reserved LYNX_1.0 ABI enum {rsym} = {rpid}"
+            )
 
-    # 6. Verify 0 dead KernelTable & ClayKernelTable slots (>= 1 live non-#if-0 production caller).
+    for lvid, lvsym in sorted(ACTIVE_2_LRC_VARIANTS.items()):
+        if not re.search(r"\b" + re.escape(lvsym) + r"\s*=\s*" + str(lvid) + r"(?:[uUlL]*)\b", lrc_arena_hpp_act):
+            errors.append(f"src/profiles/lrc/lrc_arena.hpp missing active LRC variant {lvsym} = {lvid}")
+        wired = any(re.search(r"\b" + re.escape(lvsym) + r"\b", txt) for _rel, txt in prod_cpp_items)
+        if not wired:
+            errors.append(f"Active LRC variant {lvsym} ({lvid}) has 0 live production .cpp references in src/")
+
+    for aid, asym in sorted(RETIRED_ARENA_9_CHALLENGERS.items()):
+        leaked_rels = [
+            rel for rel, txt in active_by_rel.items()
+            if re.search(r"\b" + re.escape(asym) + r"\b", txt)
+        ]
+        if leaked_rels:
+            errors.append(
+                f"Archived Arena challenger {asym} ({aid}) still present on pruned main in: {', '.join(leaked_rels[:4])}"
+            )
+
+    # 6. Verify 0 retired slots, exact 23/23 + 9/9 counts on real repo, and >= 1 live non-#if-0 production caller.
     internal_hpp_act = active_by_rel.get("src/core/lynx_internal.hpp")
     clay_hpp_act = active_by_rel.get("src/profiles/clay/clay_kernels.hpp")
     if not internal_hpp_act:
@@ -1270,6 +1315,20 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
             errors.append("Parsed 0 function-pointer slots from KernelTable")
         if not clay_slots:
             errors.append("Parsed 0 function-pointer slots from ClayKernelTable")
+
+        for rslot in sorted(RETIRED_KERNEL_TABLE_SLOTS):
+            if rslot in kt_slots:
+                errors.append(f"Retired challenger-only KernelTable slot {rslot!r} still declared in lynx_internal.hpp")
+
+        if vfs is None and kt_slots and clay_slots:
+            if len(kt_slots) != EXPECTED_PRUNED_KT_SLOTS:
+                errors.append(
+                    f"KernelTable slot count={len(kt_slots)} != expected {EXPECTED_PRUNED_KT_SLOTS} on pruned 4-winner core"
+                )
+            if len(clay_slots) != EXPECTED_PRUNED_CLAY_KT_SLOTS:
+                errors.append(
+                    f"ClayKernelTable slot count={len(clay_slots)} != expected {EXPECTED_PRUNED_CLAY_KT_SLOTS} on pruned 4-winner core"
+                )
 
         non_kt_prod_files = [
             (rel, txt)
@@ -1942,6 +2001,10 @@ def _check_new_engine_vs_incumbents(
             )
 
 
+def _is_archived_arena_row(row: Dict[str, str]) -> bool:
+    return row.get("codec_id") == "lynx" and row.get("adapter_variant", "") in ARCHIVED_ARENA_VARIANTS
+
+
 def _get_pinned_main_scenarios() -> List[Tuple[str, ...]]:
     global _CACHED_PINNED_MAIN_SCENARIOS
     if _CACHED_PINNED_MAIN_SCENARIOS is not None:
@@ -1952,10 +2015,14 @@ def _get_pinned_main_scenarios() -> List[Tuple[str, ...]]:
     cols_idx: List[List[int]] = obj["c"]
     nrows = len(cols_idx[0])
     ncols = len(vocabs)
-    rows = [
-        tuple(vocabs[j][cols_idx[j][i]] for j in range(ncols))
-        for i in range(nrows)
-    ]
+    cid_col = 3 + SUMMARY_MATCH_KEY_COLS.index("codec_id")
+    av_col = 3 + SUMMARY_MATCH_KEY_COLS.index("adapter_variant")
+    rows = []
+    for i in range(nrows):
+        tup = tuple(vocabs[j][cols_idx[j][i]] for j in range(ncols))
+        if tup[cid_col] == "lynx" and tup[av_col] in ARCHIVED_ARENA_VARIANTS:
+            continue
+        rows.append(tup)
     _CACHED_PINNED_MAIN_SCENARIOS = rows
     return rows
 
@@ -2039,18 +2106,20 @@ def compare_results_dirs(
             base_tables[(sub, axis_fn)] = b_rows
             cand_tables[(sub, axis_fn)] = c_rows
             for r in b_rows.values():
+                if _is_archived_arena_row(r):
+                    continue
                 if r.get("status") == "OK":
                     known_baseline_variants.add((r.get("codec_id", ""), r.get("adapter_variant", "")))
                     baseline_ok_by_axis[axis_fn].append(r)
                     if r.get("codec_id") != "lynx":
                         incumbents_by_axis[axis_fn].append(r)
 
-    # Independently validate baseline scenario completeness against the full 20,953-row pinned main
-    # scenario inventory across all 10 CSVs (catches identical deletion from both matrices & missing
-    # competitor rows even if provenance_manifest.json is absent or re-hashed — D5-P0-01).
+    # Independently validate baseline scenario completeness against the full 6,589-row pinned 4-winner +
+    # 6-external-competitor scenario inventory across all 10 CSVs (D5-P0-01).
+    pinned_scenarios = _get_pinned_main_scenarios()
     missing_pinned: List[str] = []
     demoted_pinned: List[str] = []
-    for item in _get_pinned_main_scenarios():
+    for item in pinned_scenarios:
         p_sub, p_axis_fn, p_status = item[0], item[1], item[2]
         p_key = item[3:]
         brow = base_tables.get((p_sub, p_axis_fn), {}).get(p_key)
@@ -2062,7 +2131,7 @@ def compare_results_dirs(
             )
     if missing_pinned:
         errors.append(
-            f"[baseline] Incomplete baseline scenario matrix — missing {len(missing_pinned)}/20953 pinned "
+            f"[baseline] Incomplete baseline scenario matrix — missing {len(missing_pinned)}/{len(pinned_scenarios)} pinned "
             f"scenarios (e.g. {', '.join(missing_pinned[:5])})"
         )
     if demoted_pinned:
@@ -2070,6 +2139,27 @@ def compare_results_dirs(
             f"[baseline] Pinned baseline OK scenarios demoted ({len(demoted_pinned)}): "
             + ", ".join(demoted_pinned[:5])
         )
+
+    # Require all 6 external OSS competitors (ceph_clay, clay_ref, less_fast26, isal_rs, cheetah_rs_ec, leopard2)
+    # to have OK rows in BOTH baseline and candidate.
+    base_ext_codecs = {
+        r.get("codec_id", "")
+        for tbl in base_tables.values()
+        for r in tbl.values()
+        if r.get("status") == "OK" and r.get("codec_id") != "lynx"
+    }
+    cand_ext_codecs = {
+        r.get("codec_id", "")
+        for tbl in cand_tables.values()
+        for r in tbl.values()
+        if r.get("status") == "OK" and r.get("codec_id") != "lynx"
+    }
+    for side_lbl, present_ext in (("baseline", base_ext_codecs), ("candidate", cand_ext_codecs)):
+        miss_ext = [ec for ec in REQUIRED_EXTERNAL_COMPETITOR_CODECS if ec not in present_ext]
+        if miss_ext:
+            errors.append(
+                f"[{side_lbl}] Missing mandatory external OSS competitor OK rows: {', '.join(miss_ext)}"
+            )
 
     # Admit candidate non-Lynx rows into the incumbent pool ONLY when their exact corresponding
     # baseline scenario `key` in `(sub, axis_fn)` was ALREADY `OK` (never let a promoted
@@ -2095,27 +2185,27 @@ def compare_results_dirs(
         b_sum = base_tables.get(("summary", axis_fn), {})
         c_sum = cand_tables.get(("summary", axis_fn), {})
 
-        # Independently enforce all 29/29 canonical contenders on EVERY axis in BOTH baseline and candidate!
+        # Independently enforce all 8/8 canonical 4-winner contenders on EVERY axis in BOTH baseline and candidate!
         base_axis_contenders = {
             (r.get("geometry", ""), r.get("adapter_variant", ""))
             for r in b_sum.values()
-            if r.get("codec_id") == "lynx" and r.get("status") == "OK"
+            if r.get("codec_id") == "lynx" and r.get("status") == "OK" and not _is_archived_arena_row(r)
         }
         cand_axis_contenders = {
             (r.get("geometry", ""), r.get("adapter_variant", ""))
             for r in c_sum.values()
-            if r.get("codec_id") == "lynx" and r.get("status") == "OK"
+            if r.get("codec_id") == "lynx" and r.get("status") == "OK" and not _is_archived_arena_row(r)
         }
-        miss_base = [c for c in CANONICAL_29_CONTENDERS if c not in base_axis_contenders]
-        miss_cand = [c for c in CANONICAL_29_CONTENDERS if c not in cand_axis_contenders]
+        miss_base = [c for c in CANONICAL_8_CONTENDERS if c not in base_axis_contenders]
+        miss_cand = [c for c in CANONICAL_8_CONTENDERS if c not in cand_axis_contenders]
         if miss_base:
             errors.append(
-                f"[baseline/summary/{axis_fn}] Incomplete baseline matrix — missing {len(miss_base)}/29 "
+                f"[baseline/summary/{axis_fn}] Incomplete baseline matrix — missing {len(miss_base)}/8 "
                 "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_base[:8])
             )
         if miss_cand:
             errors.append(
-                f"[candidate/summary/{axis_fn}] Incomplete candidate matrix — missing {len(miss_cand)}/29 "
+                f"[candidate/summary/{axis_fn}] Incomplete candidate matrix — missing {len(miss_cand)}/8 "
                 "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_cand[:8])
             )
 
@@ -2159,19 +2249,23 @@ def compare_results_dirs(
             c_rows = cand_tables[(sub, axis_fn)]
 
             for brow in b_rows.values():
-                _validate_row_completeness_and_invariants(brow, axis_fn, f"baseline/{sub}", red_cells)
+                if not _is_archived_arena_row(brow):
+                    _validate_row_completeness_and_invariants(brow, axis_fn, f"baseline/{sub}", red_cells)
             for crow in c_rows.values():
-                _validate_row_completeness_and_invariants(crow, axis_fn, f"candidate/{sub}", red_cells)
+                if not (_is_archived_arena_row(crow) and tuple(crow[c] for c in SUMMARY_MATCH_KEY_COLS) in b_rows):
+                    _validate_row_completeness_and_invariants(crow, axis_fn, f"candidate/{sub}", red_cells)
 
             # Enforce cross-loss L99 >= 0.70 * L10 cliff check on candidate OK rows (D4GK-P0-03 & D5-P0-03).
             _check_cross_loss_cliffs(
-                (r for r in c_rows.values() if r.get("status") == "OK"),
+                (r for r in c_rows.values() if r.get("status") == "OK" and not _is_archived_arena_row(r)),
                 axis_fn,
                 red_cells,
             )
 
-            # Every baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion or incumbent bypass.
+            # Every non-archived baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion.
             for key, brow in b_rows.items():
+                if _is_archived_arena_row(brow):
+                    continue
                 bst = brow.get("status", "")
                 crow = c_rows.get(key)
                 if bst == "OK":
@@ -2208,27 +2302,24 @@ def compare_results_dirs(
                             f"{_format_cell_label(brow, axis_fn)} | invalid status UNSUPPORTED -> {crow.get('status')!r}"
                         )
 
-            # Check candidate OK rows absent from baseline:
-            #   - Existing baseline (codec_id, adapter_variant):
-            #       * If (codec_id, adapter_variant, operation) already existed in baseline on this table OR
-            #         (codec_id, adapter_variant, geometry) was NOT an anchored baseline OK pair on this table ->
-            #         baseline row was deleted or scenario geometry was mutated -> FAIL CLOSED!
-            #       * Otherwise -> additive new benchmark operation on an existing anchored (variant, geometry)
-            #         while 100% of baseline rows remain intact (e.g. BG-LX-11 multi-group Clay erasure diagnostics);
-            #         enforce >= 1.00x max(incumbents) whenever baseline reference rows exist for that operation,
-            #         and allow without unanchored error only when the operation is brand-new to that cell/axis.
-            #   - Brand-new candidate-only (codec_id, adapter_variant) -> unconditionally enforce
-            #     >= 1.00x max(incumbents) and fail closed if unanchored (D4GK-P0-02).
             b_vops = {
                 (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("operation", ""))
                 for r in b_rows.values()
+                if not _is_archived_arena_row(r)
             }
             b_ok_vgeoms = {
                 (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("geometry", ""))
                 for r in b_rows.values()
-                if r.get("status") == "OK"
+                if r.get("status") == "OK" and not _is_archived_arena_row(r)
             }
             for key, crow in c_rows.items():
+                if _is_archived_arena_row(crow):
+                    if key not in b_rows:
+                        red_cells.append(
+                            f"{_format_cell_label(crow, axis_fn)} | Archived Arena challenger "
+                            f"{crow.get('adapter_variant')!r} prohibited on pruned main (lives on archive/lynx-29-arena)"
+                        )
+                    continue
                 if crow.get("status") != "OK" or key in b_rows:
                     continue
                 c_pair = (crow.get("codec_id", ""), crow.get("adapter_variant", ""))
@@ -2259,9 +2350,9 @@ def compare_results_dirs(
                         allow_unanchored_new_op=False,
                     )
 
-        if axis_compared < len(CANONICAL_29_CONTENDERS):
+        if axis_compared < len(CANONICAL_8_CONTENDERS):
             errors.append(
-                f"[{axis_fn}] Insufficient matched OK comparisons ({axis_compared} < {len(CANONICAL_29_CONTENDERS)})"
+                f"[{axis_fn}] Insufficient matched OK comparisons ({axis_compared} < {len(CANONICAL_8_CONTENDERS)})"
             )
 
     errors.extend(red_cells)
@@ -2397,13 +2488,15 @@ def _build_synthetic_repo_vfs(
     raw_prefix_quote_then_0x11b: Optional[str] = None,
     inject_0x11b_dot_h: bool = False,
     zero_sha: bool = False,
+    inject_retired_arena: bool = False,
+    inject_retired_slot: bool = False,
 ) -> None:
     root = _norm_p(root).rstrip("/")
     vfs[f"{root}/AGENTS.md"] = (
         "### Repo Spec Anchor\n"
-        "- **Core Invariants:** Profiles `100..309` & Arena `1001..1009` over `0x11D`.\n"
+        "- **Core Invariants:** Profiles `101, 230, 300, 301` over `0x11D`.\n"
         "- **Banned Regressions:** 0 spills.\n"
-        "- **Primary Floors:** 29/29 >= main.\n"
+        "- **Primary Floors:** 8/8 >= main.\n"
         "### Mandatory Anti-Regression Rules\n"
         "1. **Machine-Checked Spec Anchor:** `scripts/verify_perf_gates.py --check-source`\n"
         "2. **Fail-Closed Pre-Push Gates (`exit != 0` Blocks Push):**\n"
@@ -2424,9 +2517,14 @@ def _build_synthetic_repo_vfs(
             "pinned_revisions": [{"label": "main", "commit": sha}],
         }]
     })
-    prof_enums = "\n".join(f"    {sym} = {pid}," for pid, sym in sorted(ACTIVE_13_PROFILES.items()))
+    all_hdr_profiles = dict(ACTIVE_4_PROFILES)
+    all_hdr_profiles.update(RESERVED_RETIRED_PROFILES)
+    prof_enums = "\n".join(f"    {sym} = {pid}," for pid, sym in sorted(all_hdr_profiles.items()))
     vfs[f"{root}/include/lynx/lynx.h"] = f"enum {{\n{prof_enums}\n}};\n"
-    arena_enums = "\n".join(f"    {sym} = {aid}u," for aid, sym in sorted(ARENA_9_CHALLENGERS.items()))
+    lrc_vars = dict(ACTIVE_2_LRC_VARIANTS)
+    if inject_retired_arena:
+        lrc_vars[1009] = "LRC_VAR_ARENA_SCALAR_64_8_8"
+    arena_enums = "\n".join(f"    {sym} = {aid}u," for aid, sym in sorted(lrc_vars.items()))
     vfs[f"{root}/src/profiles/lrc/lrc_arena.hpp"] = f"enum LrcArenaVariant : unsigned {{\n{arena_enums}\n}};\n"
 
     if inject_0x11b_dot_h:
@@ -2447,11 +2545,13 @@ def _build_synthetic_repo_vfs(
         or custom_pp_true_else_dead_expr is not None
     )
     dead_line = "    xor_fn dead_unused_slot;\n" if need_slot else ""
+    ret_line = "    xor_fn gf16_lincomb;\n" if inject_retired_slot else ""
     vfs[f"{root}/src/core/lynx_internal.hpp"] = (
         "/* 0x11D <-> 0x11B comment ok */\n"
         "using xor_fn = void (*)(unsigned char*, const unsigned char*, unsigned long) noexcept;\n"
         "struct KernelTable {\n    unsigned isa;\n    xor_fn xor_acc;\n"
         + dead_line
+        + ret_line
         + "};\n"
     )
     vfs[f"{root}/src/profiles/clay/clay_kernels.hpp"] = (
@@ -2481,11 +2581,13 @@ def _build_synthetic_repo_vfs(
     elif custom_pp_true_else_dead_expr is not None:
         dead_branch = f"\n#if {custom_pp_true_else_dead_expr}\n    int live_t = 1; (void)live_t;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
 
-    all_refs = " + ".join(list(ACTIVE_13_PROFILES.values()) + list(ARENA_9_CHALLENGERS.values()))
+    all_refs = " + ".join(list(ACTIVE_4_PROFILES.values()) + list(ACTIVE_2_LRC_VARIANTS.values()))
+    ret_call = "    kt.gf16_lincomb(nullptr, nullptr, 0);\n" if inject_retired_slot else ""
     vfs[f"{root}/src/profiles/lrc/lrc_active.cpp"] = (
         f"void use_all(KernelTable& kt, ClayKernelTable& ckt) {{\n"
         f"    int x = ({all_refs}); (void)x;\n"
         + xor_stmt
+        + ret_call
         + "    ckt.couple_pair(nullptr);\n"
         + dead_branch
         + "}\n"
@@ -2514,9 +2616,9 @@ def run_self_test() -> int:
             if k.startswith(base_dir + "/"):
                 vfs[cand_dir + k[len(base_dir):]] = v
 
-        # 0. Clean full 20,944-OK-cell baseline + incumbent pass across all 10 CSVs.
+        # 0. Clean full 6,586-OK-cell pruned 4-winner + 6-competitor pass across all 10 CSVs.
         errs, cnt = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs)
-        _expect(not errs and cnt == 20944, "0 clean 20944", (errs[:5], cnt))
+        _expect(not errs and cnt == 6586, "0 clean 6586", (errs[:5], cnt))
 
         # 1a. Header-only baseline CSVs -> must fail closed.
         vfs_hdr = dict(vfs)
@@ -2564,16 +2666,16 @@ def run_self_test() -> int:
         vfs_del_both[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
         vfs_del_both[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
         errs_db, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_both)
-        _expect(any("missing 1/20953 pinned scenarios" in e for e in errs_db), "1f identical deletion both sides", errs_db)
+        _expect(any("missing 1/6589 pinned scenarios" in e for e in errs_db), "1f identical deletion both sides", errs_db)
 
         # 2a..2f: D4GK-P0-02, D5-P0-02, D6-P0-01, D5-P1-01 incumbent checks.
         ax2_b_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
         ax2_c_lines = vfs[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
         sample_16_4 = [
             ln for ln in ax2_c_lines[1:]
-            if ",16+4," in ln and ",lynx,lynx_clay100_minimax," in ln and ",MEASURED," in ln and ",repair_single," in ln
+            if ",16+4," in ln and ",lynx,lynx_clay101_shared16," in ln and ",MEASURED," in ln and ",repair_single," in ln
         ][0]
-        slow_new_ln = sample_16_4.replace("lynx_clay100_minimax", "lynx_new_experimental_999").replace(
+        slow_new_ln = sample_16_4.replace("lynx_clay101_shared16", "lynx_new_experimental_999").replace(
             ",25.0000,", ",10.0000,"
         )
         vfs_new_slow = dict(vfs)
@@ -2586,7 +2688,7 @@ def run_self_test() -> int:
         vfs_new_unanchored = dict(vfs)
         unanchored_ext_ln = (
             sample_16_4.replace(",16+4,16,20,", ",99+9,99,108,")
-            .replace(",lynx,lynx_clay100_minimax,", ",new_ext_codec,new_ext_v1,")
+            .replace(",lynx,lynx_clay101_shared16,", ",new_ext_codec,new_ext_v1,")
         )
         vfs_new_unanchored[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
             "\n".join(ax2_c_lines + [unanchored_ext_ln]) + "\n"
@@ -2735,7 +2837,18 @@ def run_self_test() -> int:
             if "lynx_cyc230_flat_t16" not in ln
         ) + "\n"
         errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_miss)
-        _expect(any("canonical contenders" in e for e in errs), "5 missing contender", errs)
+        _expect(any("canonical contenders" in e for e in errs), "5a missing contender", errs)
+
+        vfs_miss_ext = dict(vfs)
+        for k_p, v_txt in list(vfs_miss_ext.items()):
+            if k_p.startswith(cand_dir + "/"):
+                vfs_miss_ext[k_p] = "\n".join(ln for ln in v_txt.splitlines() if ",less_fast26," not in ln) + "\n"
+        errs_mext, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_miss_ext)
+        _expect(
+            any("Missing mandatory external OSS competitor OK rows: less_fast26" in e for e in errs_mext),
+            "5b missing external OSS competitor fails",
+            errs_mext,
+        )
 
         # 6a..6e: Axis 1 higher-is-better 4k_cut polarity & lower-is-better bytes/extents 0%-tol + incumbent checks.
         vfs_cut_drop = dict(vfs)
@@ -2769,9 +2882,9 @@ def run_self_test() -> int:
         ax1_c_lines = vfs[f"{cand_dir}/summary/axis1_io_extents_summary.csv"].splitlines()
         sample_ax1_16_4 = [
             ln for ln in ax1_c_lines[1:]
-            if ",16+4," in ln and ",lynx,lynx_clay100_minimax," in ln
+            if ",16+4," in ln and ",lynx,lynx_clay101_shared16," in ln
         ][0]
-        bad_ax1_new = sample_ax1_16_4.replace("lynx_clay100_minimax", "lynx_new_bad_cut_999").replace(
+        bad_ax1_new = sample_ax1_16_4.replace("lynx_clay101_shared16", "lynx_new_bad_cut_999").replace(
             ",3.2000,3.2000,3.2000,3.2000,3.2000,", ",0.9000,0.9000,0.9000,0.9000,0.9000,"
         )
         vfs_ax1_inc = dict(vfs)
@@ -3113,13 +3226,41 @@ def run_self_test() -> int:
             "11 ratchet lock",
             (errs_r1, errs_r2),
         )
+        # 12a..12d: Pruned 4-winner core compatibility with 29-arena baseline + block archived challenger leaks.
+        archived_base_row = sample_16_4.replace("lynx_clay101_shared16", "lynx_clay100_minimax")
+        vfs_29_to_4 = dict(vfs)
+        vfs_29_to_4[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_b_lines + [archived_base_row]) + "\n"
+        )
+        errs_29_4, cnt_29_4 = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_29_to_4)
+        _expect(not errs_29_4 and cnt_29_4 == 6586, "12a 29-arena base -> pruned 4-winner cand passes", (errs_29_4, cnt_29_4))
+
+        smuggled_cand_row = sample_16_4.replace("lynx_clay101_shared16", "lrc1009_scalar_64_8_8")
+        vfs_smuggle = dict(vfs)
+        vfs_smuggle[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [smuggled_cand_row]) + "\n"
+        )
+        errs_smug, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_smuggle)
+        _expect(
+            any("Archived Arena challenger 'lrc1009_scalar_64_8_8' prohibited on pruned main" in e for e in errs_smug),
+            "12b smuggled archived challenger in candidate fails",
+            errs_smug,
+        )
+
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_ret_arena", inject_retired_arena=True)
+        errs_ra = check_source_repo("/vfs/repo_ret_arena", vfs=vfs)
+        _expect(any("Archived Arena challenger LRC_VAR_ARENA_SCALAR_64_8_8" in e for e in errs_ra), "12c retired 1009 in src fails", errs_ra)
+
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_ret_slot", inject_retired_slot=True)
+        errs_rs = check_source_repo("/vfs/repo_ret_slot", vfs=vfs)
+        _expect(any("Retired challenger-only KernelTable slot 'gf16_lincomb'" in e for e in errs_rs), "12d retired slot in KT fails", errs_rs)
     except _SelfTestFailure as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
     print(
         f"SELF-TEST PASS: all {checks_run} executed in-memory fail-closed checks verified "
-        "(Axis-1 cut-ratio polarity, BG-LX-11 additive-op validation, D11 Kleene signedness semilattice, plus all D4..D10 checks)."
+        "(Pruned 4-winner core + 6 external OSS incumbents, Axis-1 polarity, BG-LX-11 additive ops, D11 Kleene semilattice)."
     )
     return 0
 
@@ -3159,8 +3300,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(
                 f"CHECK-SOURCE PASS: {args.check_source} "
-                "(0 dead KernelTable/ClayKernelTable slots, 0 banned 0x11B literals, "
-                "Profiles 100..309 & Arena 1001..1009 wired, cheetah_rs_ec@0x11D locked, AGENTS.md & MathJax gates verified)."
+                "(23/23 KernelTable + 9/9 ClayKernelTable live slots, 0 retired slots/challengers, 0 banned 0x11B literals, "
+                "Profiles 101/230/300/301 wired + retired IDs reserved, cheetah_rs_ec@0x11D locked, AGENTS.md & MathJax gates verified)."
             )
 
     if args.baseline_dir or args.candidate_dir:
@@ -3185,7 +3326,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exit_code = 1
         else:
             print(
-                f"PERF-GATE PASS: 29/29 canonical Lynx Arena contenders + incumbents verified across all 5 axes, "
+                f"PERF-GATE PASS: 8/8 canonical Lynx 4-winner contenders + all 6 external OSS incumbents verified across all 5 axes, "
                 f"{n_cells} matched OK summary cells within <= {args.max_noise_pct:.2f}% strict throughput/latency noise "
                 "and 0.00% I/O, KAT, zero-alloc, tail-cliff, and VTC integrity tolerance."
             )
