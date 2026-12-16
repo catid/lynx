@@ -1182,11 +1182,19 @@ void bulk_gf32_matvec(
     uint8_t* const*       outputs,
     std::size_t           bytes,
     bool                  accumulate) noexcept {
-    if (cols <= 80u && rows <= 16u) {
-        bulk_gf32_matvec_le80(kt, matrix, rows, cols, inputs, outputs, bytes, accumulate);
+    if (rows == 0u || bytes == 0u) {
         return;
     }
-    if (rows == 0u || bytes == 0u) {
+    if (cols == 0u) {
+        if (!accumulate) {
+            for (std::size_t r = 0u; r < rows; ++r) {
+                std::memset(outputs[r], 0, bytes);
+            }
+        }
+        return;
+    }
+    if (cols <= 80u && rows <= 16u) {
+        bulk_gf32_matvec_le80(kt, matrix, rows, cols, inputs, outputs, bytes, accumulate);
         return;
     }
     const std::size_t full_b = bytes & ~std::size_t(4095u);

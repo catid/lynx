@@ -1214,7 +1214,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
         }
     }
 
-    /* 11. GF(2^32) field axioms + gf32_lincomb, gf32_mul_add_batch & gf32_split_matvec (packed <-> split equivalence!). */
+    /* 11. GF(2^32) field axioms + ref_packed_gf32_lincomb / ref_packed_gf32_mul_add_batch <-> gf32_split_matvec equivalence! */
     {
         const uint32_t elems[8] = {
             0x00000000u, 0x00000001u, 0x00010000u, 0x00012000u,
@@ -1254,7 +1254,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                     (static_cast<uint32_t>(out_g[i * 4u + 2u]) << 16u) |
                     (static_cast<uint32_t>(out_g[i * 4u + 3u]) << 24u);
                 if (got != ref_gf32_mul(ca, va)) {
-                    std::fprintf(stderr, "FAIL [%s]: gf32_lincomb vs ref_gf32_mul n_el=%zu i=%zu\n", isa_name(kt.isa), n_el, i);
+                    std::fprintf(stderr, "FAIL [%s]: ref_packed_gf32_lincomb vs ref_gf32_mul n_el=%zu i=%zu\n", isa_name(kt.isa), n_el, i);
                     return false;
                 }
             }
@@ -1359,7 +1359,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             }
         }
 
-        /* 11d. Direct mathematical equivalence between gf32_split_matvec and gf32_mul_add_batch! */
+        /* 11d. Direct mathematical equivalence between gf32_split_matvec and ref_packed_gf32_mul_add_batch! */
         {
             const std::size_t rows = 5u, cols = 6u, plane_b = 256u, nblks = 9u;
             const std::size_t total_b = plane_b * 2u * nblks;
@@ -1545,7 +1545,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
 
     /* 13. Cycle-2 regression coverage:
      *   13a. gf32_split_matvec small-plane coalescing (16..128B planes, 1..64 blocks, rows=1..9)
-     *        + direct equivalence vs gf32_mul_add_batch on 16B/32B/64B planes.
+     *        + direct equivalence vs ref_packed_gf32_mul_add_batch on 16B/32B/64B planes.
      *   13b. xor_multi_region 4 KiB strip boundaries & 2..17-way + multi-strip self-alias (cnt==1).
      *   13c. gf8_lincomb mixed {0, 1, >1} split thresholds & multi-strip boundaries (>4 KiB).
      *   13d. gf16_lincomb & gf16_mul_add_batch 4 KiB strip boundaries, mixed coeffs & odd tails. */
@@ -1644,7 +1644,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             }
         }
 
-        /* 13a-ii. Small-plane mathematical equivalence: gf32_split_matvec == gf32_mul_add_batch */
+        /* 13a-ii. Small-plane mathematical equivalence: gf32_split_matvec == ref_packed_gf32_mul_add_batch */
         const std::size_t eq_planes[] = {16u, 32u, 64u};
         for (const std::size_t pb : eq_planes) {
             const std::size_t rows = 5u, cols = 6u, nb = 17u;

@@ -561,6 +561,8 @@ LYNX_NOINLINE bool scalar_solve_reduced_matrix(ScalarDecodeCtx& ctx) noexcept {
             ctx.chosen_rows[i] = ctx.surv_rows[comb_idx[i]];
         }
         if (plan->base_field_bits == 8u) {
+            mat.m8[0]     = 0u;
+            ctx.inv.u8[0] = 0u;
             for (uint32_t r_i = 0u; r_i < m; ++r_i) {
                 const uint32_t row = ctx.chosen_rows[r_i];
                 for (uint32_t c_i = 0u; c_i < m; ++c_i) {
@@ -573,6 +575,8 @@ LYNX_NOINLINE bool scalar_solve_reduced_matrix(ScalarDecodeCtx& ctx) noexcept {
                 return true;
             }
         } else if (plan->base_field_bits == 16u) {
+            mat.m16[0]     = 0u;
+            ctx.inv.u16[0] = 0u;
             for (uint32_t r_i = 0u; r_i < m; ++r_i) {
                 const uint32_t row = ctx.chosen_rows[r_i];
                 for (uint32_t c_i = 0u; c_i < m; ++c_i) {
@@ -585,6 +589,8 @@ LYNX_NOINLINE bool scalar_solve_reduced_matrix(ScalarDecodeCtx& ctx) noexcept {
                 return true;
             }
         } else {
+            mat.m32[0]     = 0u;
+            ctx.inv.u32[0] = 0u;
             for (uint32_t r_i = 0u; r_i < m; ++r_i) {
                 const uint32_t row = ctx.chosen_rows[r_i];
                 for (uint32_t c_i = 0u; c_i < m; ++c_i) {
@@ -631,10 +637,12 @@ LYNX_NOINLINE void scalar_stage13_fused_gf8_16(
         uint16_t m16[4 * 256];
     } gmat;
     if (plan->base_field_bits == 8u) {
+        gmat.m8[0] = 0u;
         for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
             std::memcpy(&gmat.m8[ge * plan->k], plan->c8[ctx.glob_erased[ge]], plan->k);
         }
     } else {
+        gmat.m16[0] = 0u;
         for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
             std::memcpy(&gmat.m16[ge * plan->k], plan->c16[ctx.glob_erased[ge]],
                         static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
@@ -1409,11 +1417,13 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
         uint16_t m16[4 * 256];
     } gmat;
     if (plan->base_field_bits == 8u) {
+        gmat.m8[0] = 0u;
         for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
             std::memcpy(&gmat.m8[ge * plan->k], plan->c8[ctx.glob_erased[ge]], plan->k);
         }
         kt.gf8_matvec(gmat.m8, ctx.glob_ecnt, plan->k, data_ptrs, g_outs, ctx.shard_bytes, false);
     } else {
+        gmat.m16[0] = 0u;
         for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
             std::memcpy(&gmat.m16[ge * plan->k], plan->c16[ctx.glob_erased[ge]],
                         static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
@@ -1469,6 +1479,13 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
     ctx.surv_row_cnt   = 0u;
     ctx.multi_grp_cnt  = 0u;
     ctx.m              = 0u;
+    if (plan->base_field_bits == 8u) {
+        ctx.inv.u8[0] = 0u;
+    } else if (plan->base_field_bits == 16u) {
+        ctx.inv.u16[0] = 0u;
+    } else {
+        ctx.inv.u32[0] = 0u;
+    }
 
     std::memset(ctx.is_erased, 0, plan->n);
     for (uint32_t i = 0u; i < plan->n; ++i) {

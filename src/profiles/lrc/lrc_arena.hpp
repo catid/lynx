@@ -470,6 +470,12 @@ LynxResult lrc_decode_erased_frob16_orbit(
  *   - out_report->rank records the number of solved/active physical nodes (e + s).
  *   - On ANY failure, leaves caller_shards and out_report 100% UNTOUCHED.
  */
+struct LrcLocateStats {
+    uint32_t full_solves;
+    uint32_t sha_calls;
+    uint32_t rejected_cache_hits;
+};
+
 LynxResult lrc_locate_and_correct(
     const LrcPlan*          plan,
     const KernelTable*      kt,
@@ -482,7 +488,8 @@ LynxResult lrc_locate_and_correct(
     lynx_error_report_t*    out_report,
     bool                    apply_correction,
     void*                   workspace,
-    std::size_t             workspace_bytes) noexcept;
+    std::size_t             workspace_bytes,
+    LrcLocateStats*         out_stats = nullptr) noexcept;
 
 /*
  * Research / proposed-extension 18-probe e <= 3 authenticated locator for

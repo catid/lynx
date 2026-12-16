@@ -1971,6 +1971,7 @@ struct ScalarSearchCtx {
     uint32_t                stat_candidates;
     uint32_t                stat_full_solves;
     uint32_t                stat_sha_calls;
+    uint32_t                stat_rejected_cache_hits;
 };
 
 inline uint8_t* sctx_staged_at(const ScalarSearchCtx* ctx, uint32_t nd) noexcept {
@@ -2170,6 +2171,7 @@ bool try_accept_scalar_candidate(
         (ctx->mode == LYNX_EC_AUTH_PMDS || (2u * cand_e + ctx->erased_count > plan->distance - 1u));
     if (need_mid_auth) {
         if (canonical_support_already_rejected(ctx, nz_nodes, actual_w)) {
+            ++ctx->stat_rejected_cache_hits;
             revert_staged_nodes(ctx, cand, m);
             return false;
         }
@@ -4183,7 +4185,8 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
     uint32_t*               out_err_cnt,
     bool*                   out_syndrome_is_zero,
     uint8_t**               out_sub_ws,
-    std::size_t*            out_sub_ws_bytes) noexcept {
+    std::size_t*            out_sub_ws_bytes,
+    LrcLocateStats*         out_stats) noexcept {
     constexpr uint32_t kMaxErList = IsWide ? kMaxScalarSynRows : MaxNodesT;
     uint32_t er_list[kMaxErList];
     uint32_t er_cnt = 0u;
@@ -4292,6 +4295,11 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
             const bool ok_find = (er_cnt == 0u)
                 ? find_scalar_error_support_no_erasure(&sctx, err_nodes, &err_cnt)
                 : find_scalar_error_support_with_erasures(&sctx, err_nodes, &err_cnt);
+            if (out_stats != nullptr) {
+                out_stats->full_solves         = sctx.stat_full_solves;
+                out_stats->sha_calls           = sctx.stat_sha_calls;
+                out_stats->rejected_cache_hits = sctx.stat_rejected_cache_hits;
+            }
             if (!ok_find) {
                 return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
             }
@@ -4322,7 +4330,11 @@ LynxResult lrc_locate_and_correct(
     lynx_error_report_t*    out_report,
     bool                    apply_correction,
     void*                   workspace,
-    std::size_t             workspace_bytes) noexcept {
+    std::size_t             workspace_bytes,
+    LrcLocateStats*         out_stats) noexcept {
+    if (out_stats != nullptr) {
+        *out_stats = {0u, 0u, 0u};
+    }
     /* 1. Validate plan/ec & enforce MANDATORY PRE-READ AUTH GATE BEFORE touching out_report or payload! */
     if (!lrc_plan_valid(plan) || ec == nullptr || !span_valid(ec, sizeof(*ec))) {
         return LYNX_INVALID_ARGUMENT;
@@ -4427,11 +4439,11 @@ LynxResult lrc_locate_and_correct(
         ? locate_stage_and_search_impl<64u, false>(
               plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, era_mask,
               caller_shards, shard_bytes, ws, ws_avail, stride,
-              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes)
+              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats)
         : locate_stage_and_search_impl<kLrcMaxNodes, true>(
               plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, era_mask,
               caller_shards, shard_bytes, ws, ws_avail, stride,
-              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes);
+              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats);
     if (sr_rc != LYNX_SUCCESS) {
         return sr_rc;
     }
@@ -4573,6 +4585,7 @@ LYNX_NOINLINE LynxResult p308_run_18probe_loop(
                         const uint32_t vi = base++;
                         ++sctx->stat_full_solves;
                         if (canonical_support_already_rejected(sctx, valid_nz[vi], valid_aw[vi])) {
+                            ++sctx->stat_rejected_cache_hits;
                             continue;
                         }
                         batch_vi[active_b++] = vi;

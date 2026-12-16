@@ -3049,23 +3049,56 @@ void test_suite11_wide_mixed_e3_pmds() {
         ec.mode        = LYNX_EC_AUTH_PMDS;
         ec.max_errors  = 3u;
 
-        /* Wrong digest exercises canonical sorted rejected-support cache ({0,8,9} & {0,57,8,9} both canonicalize to [8,9]) */
+        /* Wrong digest exercises canonical sorted rejected-support cache ({0,8,9} -> [9,8] -> [8,9], {0,57,8,9} -> [8,9]) */
         lynx_integrity_t bad_auth = auth;
         bad_auth.expected_digest.bytes[0] ^= 0xFFu;
         lynx_error_report_t bad_rep{};
         bad_rep.struct_size = sizeof(bad_rep);
+        LrcLocateStats bad_stats{};
         CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &bad_auth, &erased_nd, 1u,
-                                     rw.data(), 128u, &bad_rep, true, ws.data(), ws.size()) == LYNX_INTEGRITY_FAILURE);
+                                     rw.data(), 128u, &bad_rep, true, ws.data(), ws.size(), &bad_stats) == LYNX_INTEGRITY_FAILURE);
         CHECK(work == snap);
+        CHECK(bad_stats.sha_calls == 1u);
+        CHECK(bad_stats.rejected_cache_hits >= 1u);
+        CHECK(bad_stats.full_solves == bad_stats.sha_calls + bad_stats.rejected_cache_hits);
 
         /* Valid digest recovers exact clean stripe */
         lynx_error_report_t rep{};
         rep.struct_size = sizeof(rep);
+        LrcLocateStats ok_stats{};
         CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &auth, &erased_nd, 1u,
-                                     rw.data(), 128u, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
+                                     rw.data(), 128u, &rep, true, ws.data(), ws.size(), &ok_stats) == LYNX_SUCCESS);
         CHECK(rep.errors == 2u && rep.erasures == 1u && rep.authenticated == 1u);
+        CHECK(ok_stats.sha_calls == 1u && ok_stats.rejected_cache_hits == 0u);
         for (uint32_t i = 0u; i < plan.n; ++i) {
             CHECK(work[i] == clean.shards[i]);
+        }
+    }
+
+    /* 6. D4L-P2-01 witness: bulk_gf32_matvec zero-column handling for rows > 16 (overwrite zeroes, accumulate preserves) */
+    {
+        const KernelTable& kt = active_kernel_table();
+        const std::size_t test_sizes[2] = {4u, 4100u};
+        for (std::size_t sz : test_sizes) {
+            std::vector<std::vector<uint8_t>> bufs(17u, std::vector<uint8_t>(sz, 0xA5u));
+            uint8_t* outs[17];
+            for (std::size_t r = 0u; r < 17u; ++r) {
+                outs[r] = bufs[r].data();
+            }
+            /* accumulate == true with cols == 0 must preserve existing 0xA5 contents */
+            bulk_gf32_matvec(kt, nullptr, 17u, 0u, nullptr, outs, sz, true);
+            for (std::size_t r = 0u; r < 17u; ++r) {
+                for (std::size_t b = 0u; b < sz; ++b) {
+                    CHECK(bufs[r][b] == 0xA5u);
+                }
+            }
+            /* accumulate == false with cols == 0 and rows == 17 > 16 must zero all 17 output rows */
+            bulk_gf32_matvec(kt, nullptr, 17u, 0u, nullptr, outs, sz, false);
+            for (std::size_t r = 0u; r < 17u; ++r) {
+                for (std::size_t b = 0u; b < sz; ++b) {
+                    CHECK(bufs[r][b] == 0x00u);
+                }
+            }
         }
     }
 }
