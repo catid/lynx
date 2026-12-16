@@ -366,6 +366,52 @@ if(LYNX_BUILD_BENCHMARKS)
         target_compile_definitions(bench_adapter_isal PRIVATE LYNX_BENCH_HAS_ISAL=0)
     endif()
 
+    # ------------------------------------------------------------------------
+    # 8. Additive 10+6 Storage Shootout Probe: Lynx LRC300/301 (10,2,4) vs
+    #    Cheetah 10+6 RS vs Full 512-Bit Intel ISA-L 10+6 RS
+    # ------------------------------------------------------------------------
+    if(EXISTS "${_lynx_bench_dir}/adapters/bench_shootout_10plus6.cpp")
+        add_executable(bench_shootout_10plus6 "${_lynx_bench_dir}/adapters/bench_shootout_10plus6.cpp")
+        set_target_properties(bench_shootout_10plus6 PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+            INTERPROCEDURAL_OPTIMIZATION OFF
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bench/adapters"
+        )
+        target_include_directories(bench_shootout_10plus6 PRIVATE
+            "${_lynx_bench_common_dir}"
+            "${_lynx_src_dir}"
+        )
+        target_link_libraries(bench_shootout_10plus6 PRIVATE lynx::lynx Threads::Threads)
+        target_compile_options(bench_shootout_10plus6 PRIVATE ${_lynx_bench_base_cxx_flags} ${_lynx_bench_san_flags})
+        if(_lynx_bench_san_flags)
+            target_link_options(bench_shootout_10plus6 PRIVATE ${_lynx_bench_san_flags})
+        endif()
+        if(TARGET cheetah::cheetah)
+            target_link_libraries(bench_shootout_10plus6 PRIVATE cheetah::cheetah)
+            target_compile_definitions(bench_shootout_10plus6 PRIVATE LYNX_BENCH_HAS_CHEETAH=1)
+        else()
+            target_compile_definitions(bench_shootout_10plus6 PRIVATE LYNX_BENCH_HAS_CHEETAH=0)
+        endif()
+        if(LYNX_ISAL_LIBRARY AND LYNX_ISAL_INCLUDE_DIR)
+            target_compile_definitions(bench_shootout_10plus6 PRIVATE LYNX_BENCH_HAS_ISAL=1)
+            if(EXISTS "${LYNX_ISAL_INCLUDE_DIR}/isa-l/erasure_code.h")
+                target_compile_definitions(bench_shootout_10plus6 PRIVATE LYNX_ISAL_HEADER_SUBDIR=1)
+            else()
+                target_compile_definitions(bench_shootout_10plus6 PRIVATE LYNX_ISAL_HEADER_SUBDIR=0)
+            endif()
+            target_include_directories(bench_shootout_10plus6 PRIVATE "${LYNX_ISAL_INCLUDE_DIR}")
+            target_link_libraries(bench_shootout_10plus6 PRIVATE "${LYNX_ISAL_LIBRARY}")
+            if(UNIX AND NOT APPLE)
+                get_filename_component(_lynx_isal_libdir "${LYNX_ISAL_LIBRARY}" DIRECTORY)
+                set_target_properties(bench_shootout_10plus6 PROPERTIES BUILD_RPATH "${_lynx_isal_libdir}")
+            endif()
+        else()
+            target_compile_definitions(bench_shootout_10plus6 PRIVATE LYNX_BENCH_HAS_ISAL=0)
+        endif()
+    endif()
+
     # Optional CTest registration (fast untimed correctness smoke gates only).
     if(DEFINED LYNX_BUILD_TESTS AND LYNX_BUILD_TESTS)
         add_test(NAME bench_smoke_harness COMMAND lynx_bench_harness --smoke)
