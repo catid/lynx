@@ -38,8 +38,8 @@ Enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Releas
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
-import glob
 import hashlib
 import io
 import json
@@ -47,7 +47,7 @@ import math
 import os
 import re
 import sys
-import tempfile
+import zlib
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ---------------------------------------------------------------------------
@@ -273,6 +273,147 @@ LOSS_TIER_RE = re.compile(
 MAX_ALLOWED_NOISE_PCT: float = 5.0
 LOSS_CLIFF_MIN_RATIO: float = 0.70
 FLOAT_EPS: float = 1e-6
+SYNTHETIC_SELFTEST_RUN_ID: str = "lynx_selftest_synthetic_v1"
+
+PINNED_MAIN_SCENARIOS_B85: str = (
+    'c-rmVYj5L7qTccEGOrR05r`Mv@@{Z;Hd$n{vzR%15Wp}5kK5htY<Ih1yJvTBknbK|M2WiCrfiBLsUQB2W$CGs$ST'
+    '&2#oK>=_xpGM{o>-g`-jE#-RG}2kGGF^>HCLopFdyS|M6Y$UHR@ZxcKhsU$+n8;`VNF^RLI7FOREe|LywW_cUr29'
+    '4+o|e*1R&>D}U=SD!vT-hRH>6De8T{eE-*&->fQeWByU&6n%DcQ=dAH=pnB|JV~_y14!Fc=I9s{$^;ljz9meG}7P'
+    'y`s?5S_P3vZ`S&0Hl$&AdMd@FX{*BYWY3}})FbY!s>*66CCA0B#l7>{gNjyt7oM;k-$)=Tz=9}M2!g&&pHX}{O<G'
+    '6@5Nu79Wc`I+Vywa&Gue4UnTN#z*mEPv^l0C~yc9xgyE-%?$Ub1I-Np*Q~`gwbKYp-11%2_XOWtGcY8|&q*yw&n1'
+    'NiYj$o6B2!<?>d}dU-3WT;AGPFK^|Q%L_-}C)H&wKQEV4d|EA|__+N2<%iX87oS(Z8*P4bvbC7W#$qOWBA1JqY%O'
+    'L|T}<?SSovbKm6&LA^(WuQ)lbRy;iMY7G~!v5j7Fo1vs}&P$L(KOu4wsbwWdp>T-Dk4QRTb&ry{6YZ7XHIQXDHKr'
+    'Lqy1dA`i-W!4mVvP^rC=5kevr50_+DF0Ueon<o;WmcTMD-x5%uEb4NakGz6zJ&a1SwOakB=cw4%Y6B@)wW(|Xql6'
+    '%Y*^-9CDT?}QZ19?Fe<)3nvIsfRQb^)+5GWvQUt8a#Uz@H^Oc{*lOkv~%m42zKZ(-C7C~_|s=OJkRxWL7mm#xoUg'
+    'YQX&DW2M>rYo%=W_k==H~J0<09>GZmzS>shxHp@6)%p4_BX3KYjP<=I-m&{ktfC`|z-MfA#PfWk3Dtk1zk){K>`p'
+    'Z=XIb-rZ!~NA`0o|MnsM*{@f(_lwUDzf~4|_3iO)>*L~=n-6KXHTu)-{mu2`|M+v1=f<8G;o_%%`=5(dglsXtU46'
+    'Rxa((k|ah)u#$EEw}_RG!H{o+%;<UC#1SKqEb{;~M*zW8pL!g6&sJ}=%~Jzg#DzI^(l%z*KS`@3&n(?0O}_FdXl-'
+    'mHJ;{yH3u!o}6Y;_KD*Ka$0#f3DnU?cTp%x$)xt{oQYA)w}!h?&kB=mv^g>WEFD%+wJ3G{M%C@vvtUL@h*-QkM~z'
+    '!9=_f^+^qb`;%cuyUA&tld;HnrYOg<EJY1(ae7{ITXNy_k$D`5W^L;iBNaO#b^ujWa@4h}R-rYVtmI33%$9QplbN'
+    '_hz{`Tfw>CP4(lVy6s-%4|ynGYXt-#;dct7KW=7T008_}ATi`lIjPue@|KhuM1Ee!2a8^{;LFAuUMhH?ID9b$_!N'
+    'mbS<rQ}bOoS^0llN2&ep{o~?8ykSO#nN-bmUEW8FXguC9qr#kSm~mz%@nl|g<I&>%r>n=s<9Y?s;oaA?6o0u%>q='
+    'UUJ}n!VqDdKr#lNWd7Z?AEE^Ra}{uRy8Xj=T6760b>zoM}%Uh@_)%-@H_`|Q`!HOd;vQSln)ujBl6mcM4dvt9mED'
+    '{VloK7IXom3^VyIO*27zQ0?I|H`pn-Y9J}4z(MNnpM2`kiN;PTUy4lHTdE0|Ne98{O}+DCtChXTaLf}rFcIMqt%<'
+    'z{`KE}`00mVvNyl}`eR)DM(r>E<<}p6S}Yg&*Ps9T<HqmhZx+A&_~(ru4~v%cE*-hQyTAIJwN!VD4>xz8ZyxjgfN'
+    'x(OzJ2|AcmJ4InzST;PHR}&D&}8H{*h+??T0UUSlVcPOgF%Xn}^56`@8!OX<psm{NJ<+lwn^#zf0TuaPj-&b!k03'
+    '-rs(`S)_Xfx9_v1{r2u%79$TUq7~a`@%dZ2Q;~iwb`jDyA8*q3G>@0}AYZe(y!p-LHoU!Czt3JaKP}Rtk~Xb*$=V'
+    '8exJq|o_6DRY{Vq@P(tWu7^5N6X_UDZTd^6<J&DHzOwOj_I&40Rcv$nG`T@>fwyEOjd=Kkv8+kLwCRHSt2E^~XC_'
+    'p40bQz2H_SLWwxhb%9)dG0*ieoA-pifmn`Ec@!8e*EPx|B>!j1>gPeAAk7u@4pmpfBw^tKjp#MrplYCG|RH;@-3|'
+    'bkBcO0n7{m<W#rA5ByF2Mq`8;Zk<uJ5(pF;WuGet!B^v>3l%m4QH+!~=S$xb}s^at4tRQ`R$kS2mA?B^`!{WEUWe'
+    'F*o;<Uj2_Q&H*7VGiuG3$}Pek*>dD1zDhY%PBM@uxq3cX^rC@@y}86tqDI000000000000000000000000000000'
+    '0000000000000000000000000000000000000000000006kG-uqhLRW{Zjk_Beaat4FCWD000000000000000000'
+    '000000000000000000000000000000000002kB|@Xb00000FfbAT00000003x@%iv-Z000000000000000000000'
+    '000000000000000000000000000000000000000000000M3nY2YCVj000000H8%KgNyp}m(LNufV@8a{4)Rm0000'
+    '00000000000000000000000000000000000000000000000000001+A`1^@s6fPs+!00000002OHTm~0$6l9v@nr'
+    '2FpT$5lt%9RAmIMtYC<V^GOEBUw9UrZHeU(Yn&`Gu|TPBy<X4n`^E={Du`={RK)OoLf455hD!4Ucvd?<m>Pct?{R'
+    'O?Ncg(R^FcXh-3Wq8-IMN=l7OO-fBm%}ULeibuJ^T+xo=TuH8RuF1abS=Fr6e63^@Bw?wj)Ofk^lj)9TK{8)!T{>'
+    '0@D~fg$Z)=1>;~Yb0P{J9Va3s46j4@~?Ct`YL%+8GYnUU?1_f8?TqKJs-*{ND0A|j%v4&V|I5fMFgS{D%!5z$j8d'
+    'lS()Yf3~!MD&DaL^M#%iHL}(Pug?q6(S-c>as#2A|mRQA|e{7Vj?0U>Xi~Y1C5Dj5Sq{#Xi7wb(2UMNb0QjomJdl'
+    'JqN+k7+EGMAwG|W5juPsO#zeHE$rG9qwW1jjQHM1rBI>k~5p_l(QKO28h&rse)Hp~c6-|kVI;=Sn5z)&UkBEpmtd'
+    'NL^sD>gUq7Ex2A|j$bX_OMCL@9Afk}^)21k+#^%!4ouPQ#-e#XCxNG~Ur<N7EhEcqDkO$CuT4kizaAe0T2<xpN1y'
+    'jhnSpFSxH>*t&Z)RrRFc-BSpkJ^KB^JYtOz+2}yR1BnhKK9J-I#s@N~FnxmA6U?6=t0P+qYba__@j#UfRO5ka(xR'
+    'pV)vQH%P`QV=p4$WNJc{I0kGAOkt=v0*>*CJcin7bMH*51YMa|yIWw@8xAMsMomM^;*pW;%Rb3P^WoDbdiaO!cp$'
+    '`=JD&$>}VgbfijMBEU`fs7ks@&wZw%xW;N!JgT+*Ui73c1F(ZpP9yU)0lcSgKD<c%y1VpCo|q=*UjX2SRQrWuZN|'
+    '35OKdAhwD+3r+R?iP#^Tv#|MwJ`5*$fobS~Qr+aW$)b8Ic&z-c~@x@&tT+QqX$R>3eT$D!-vm=4?^>rorLATALi{'
+    '<gcjiY`0j?%5aG~M&FWyCs%hWmJUx9*|ZX>I0jJ9v7CMgRZ+KnKqA1b|}`0RR9100000003u93;+NC000000Dw-C'
+    '00000Xp}Jk004l-dCfDB0RR910B>QIvwD0{TMscJA|fIpA|fIpA|fIpA|fK97BqT-V?2$!&Aa40bydPk=gOQazt0'
+    'U%mIplf1#kyEcQ|R|N>pcpzx_<|x%0<~p49$5N&9>DLha20F#7-iW{Y4J?A$PmcAl6UA|h&3m%&9jlbP+2XCt4<@'
+    '>tF0EN8jTo-E@`w(bwKjvH<LQW2xgImkB08g=K0>#u#%(9y;a0001Rwg3PC00000000000E5Q0MF0Q*00000008c'
+    'g1^@s6oCBVH0{{R39RCT6uF?Pi004kvQ$8_uvcxeU000000000$7ijaTrfpuy`_!3JFRkOT^3zjs0l51#+=T<KvT'
+    'Xirc)i8j&t^%S#eyAn_mAx1*zW=W``Z9uegx)y&JClc^F)gTbcV~|qMQNCuF1^ivBOa?PuV_15HFdOk(Tj_xa&g-'
+    '>$sI4n?Kv;Cl#6+6V4i9UW2;xi*aqXGx+uBaR2}S@D>sP=n0OF0RR91000000N|XN0RR91000000HBl10RR91G>R'
+    'vu00000$A3Ow3;+NC05~$mQ=`hK6E*dWA^-pY000000NzfWC!2QdZmMs&8sVim{bS{)C*yj;CEyO!a3>D9(z5w8;'
+    '+>K5_A^>0&SSwIcK49%<Jj}E2M53&HvpI+ftjCk!_3inqD2Ba!)0($*38k8{q?pC+m17-ysl%$l~|MfFZ)~`aVY1'
+    'kCb=Kw&UhK8<f;4hJT>n%snG22RKHt|zmBu-x62sYxx4$D@zyWy#t)xOL7iN{@Gx&bY>X9$O@cvlZbtzo7&OK?`h'
+    'ERifBOaP6=1&}0AQXC0PODrfcZwi@k9V{ybN$G3;-O%0szOJ0KhRL!0{jea2&^R2f)0pIUm42wS7PsW5fOejN4(K'
+    '1h8*le2?eYe;0BX0|WL20DD13|F8!F*b@Wn1p_b}0GJB^V2%thUkL!`cgB9X|6PtJ3O~x7@zz=WPwlfmH70rL>VU'
+    'WZPW8Lh_%Eev_q*HQ+g`_g>sKd@$CwvA_Wom2{b`*v9=gtT)@P{m)#fGI*$*1(6;;Z!^4yp5+-4bTb9<etO=zobo'
+    '@%V|nsYC@*N%0eWHo&jOJ8~st$Cetk)<Td_3VGwN=VmA!l}0GTk^T7{CP_nowwwC3&+d5f1J-9Ote4RAMKC!$9!K'
+    'O>rNlbp?$7??Q@+&ojvwG<2lqv$9Np$F{XMmm%+s}C@5>hbT4JtcARih{kM)gt;EX%!=mnId6s)&t|-@}2puo|sE'
+    'k}v&G70<Eq|n{Xh)N69s8H7zqaS=)yUh69dBpK_Qolfuo=4d_ou-urTj{mw=Ko0h3gGC55l5WWj`_7OkNy>S^1t;'
+    'k~no$=D=|l^st#?(Cq2Bi2AFDTG51PI5K`Vo;1GF@9RUg?SQ#80I+WY05CT~L_|d9_KC=`Ga@1)a_$G<ybb_xJ_Z'
+    '0dkAjGZh#bi!a+U%S5fM3az>#jikwixsh{&uXnSCO%HwxINgFRf-MGaX#%gVl=y->2RNK`}npKA&GL>(UEsJKKgw'
+    '&egE+qYLt_U(y?PCGWAEis#cDq#nRI)K?NV9%WAh`J*4DX22<0AVr&p+JA<Y^Kg>MxBv4U!q;bgV1;gnsk6p9D6q'
+    'XO+;PRl)9qwOyA0ROO>-6MtR86oIH7Y@CzqD)i{OX*uPx;wLM?2MlK_ccQd01t{!52@>hzZY|(l?eLZ~_7IQAko!'
+    'qVQ<TxKkRIAFd&)YuP*=;SJYf~qG-jv=~t@%*T)OSAS0MBi7CkS;=9aINTR0rFv7d<FH9d04pYN_6I6tBfRe$BP6'
+    '$G#S^<#xUEWxPCB_ATd89^<^iW1JuK{COOQo+HrMvE1VwlX>=7!O7;%Ys}45*D71nNrP9+cWs>6%Q0IAdf^j~d5)'
+    'G#?uOt_XZAN;J8M7M9aOc?+Go-})3A?goKf4NHg&kHwt1IeGZ@F%%0s;mn%1WKdoG9G@1XnFb)V{r)~2rEJYqXMj'
+    'O(cyx=Q5G>mmkvrt)QQ5vHYX^RIjjgLva}l76m+uAO)lH(9yW@5G(B=H-}Vt!dUmKIQKV-(L#HdCUm_000000000'
+    '000000000000000000000000000Dvbb@2_0mH(8DV0Py;LRKE(KPmJXO008LqSmvqc9033T00000000000Gxupoy'
+    '$<J?<v-MXlJpG^E^}sP$dlFAdwFM00000002(KWpEJ(^I-EY$zL<3%Xj7LwDKv*<4u?G%DD4Yyz-ZduqX_o=%v?q'
+    'TVWW4tI#Bf#>aHh#U(+QzL^AJzQRXzW<fX)qS0Y*qV&7-<!fr^$5E=@zVK?iSspxJz7I!x%<7vk`|c!&qaaSVaT3'
+    'JiARYyA7{n{HaCRe%%Ft+EXqbPj{6e-Fs0BsTij*|vS$QVqS$S5TNqHVd*-)dEjUg!}A|g6pWd{Q~uBhuW&TL6Z4'
+    '>j(edeA0lwa!3h1M~%hQbPLN;YcrUoM4<_oIu72#tCGcV4Pr_KzeZF1mgr6;5b1ar@wG4Qk!7k!M+3O3+y|PeTOc'
+    'L6XMP*>Ac3B*QE2Bc3piO74)EXYk$r`V>*L2TrYD5vahZ0)_3c>N#CvS)_0S>Ti>nk)_0S>Ti>nk)-!6=9T8Kzjm'
+    '*i&+{j!nV`NSZ^xd=0Yu<Hb&jjkWda#w1!!uC#Yl^z8#kQ5T*rdhQVk?JQY~@gkeRi5sXEdkINNH3rXh);`0q@x('
+    '-m{0iPn1seg!CWk1)Wp9uq{Z5I+HQ(K*zkZK}dlmz2Z<cqpm1)ut3!ygAk&#8cJ!SlqfO+QM;**CQF6Iv|%=77)O'
+    'IpJP0L&(0C9U4MO1{6p@yeb~Gma1?@;nYfNiQYfRf^X{Ea(BS~Xg+LgUsGNv`AHKsMDJs%CDcI#{OdSw4X-%T}?-'
+    'HJGR={4R~7zW`gGzp^dF`c-)!Te--cj_ZLv*m4^4tle^TJpu$S>>F;**>T8X4!otWqk=tXIviX*a{t$q0zq3upAq'
+    'dzfkKQ)lm(d&+i;>S#kfA)zd9S+p3it$&SX`+Ow=0ORu#)uiIWp4UJ!xboD-6%KV{uSm*IObsmjU<FOTuJ^ZJshq'
+    'pBJ@D1teeY%wSL-Vl44QpR{W8j8v>}m}gxH)c9H>PRmcSiY5RwkWWuUg+~I1ir5i>9vrY3LfSx;F-B^D?H_Wm=o5'
+    'SY949sW*{b=dfa(!(B~Hqc=6}*k;<BIz{Ptr*s@I?R5^nb*yYe!89nR?UpN?zrOMTaM7z|S?w&VYwH}-fzy%aGnM'
+    'wLl)f_UO_k^5RT{rW@=zZ3CJ(hy=UFz+c}n+nDQ)T*^esMT{FTp%mWT4NFL|hqI?u9k+QS$}d%ocjpGPS-&N4Sze'
+    'Hw#hwX>`~uJdVc;@9R49@|`2*KR%9)H-)Q4;wpL)YK)EO<n%i=A}n%Ud}Pp?bYV3D7toee;>D3Q<sJgvz}fC7u`M'
+    'RH_Zp{&%f@D+=FNt7Uh@0H2paal9cRBsnmV*hwPMt`3tY3?983zOG&urWtVUj5=C3a`d=ATy;^EDe_xn|vl}5SL*'
+    'pmDKHmI=DYc>*wIU@=c~+iDc~+j4XHuSrQ8v_QWn)O16A=-ev05Z*5o5o0^vW~BPOGqg8Y<C1u_vp|9Flt3&g+{<'
+    'f2uzv{i*&`e@gmO{i*&`f2uzv{i*)caT&*Dv@OQH#=T_RtDPs~-jgbBkz}BZTV&EAee4J0fs#O*&;cd`#U6zAS^K'
+    'Pg);?>Wwa?mTXrHyu+UIj_pS3OK>x?(l9peq-4dadTRGZ9NWZojvfifE?^MRr+tIO)Lx~wj%%j$A>7@_iH5bA=UO'
+    'e&MgC@G`Lq%x^IsNHI}GO5fGsd?CC`4n3~r$eOcv|9|Nnog%EDYYJ*hVdYj3_{~UXfg<egHSXG#iXUB9Zg7oK|9j'
+    'Y8q*rn8q;=JTIue{NYa>=c4cpujA@N&jcJW(&qu?k-TE569@)RpcT*h|&kcM2b-ttJW8G%U=QK6_IbPn7Z&KVJ@{'
+    'J#+`Hdr<e_fu$_T<a<d2V6VFO9g|OPG{{ySQw7!hNA(85-{kjmrLf^$Sfs1nzu(=XlGS_fStfY_d)c)OkGHp%1of'
+    'YFjk*Fgfero%L5fpMOwaotxM`f3wu4Zd-ilZD-$dOK9s>f8B;%LY}(WS)H4^9eQ)Ip)Tt!=k6clyQf%wyD59y)e$'
+    'XRjC$<Lf!>~|x)(e|PhI9v=dezlDT~*guH4jA)$2}&J6_tGI^E)Uho_I1_Bw|WI#xEKc&WUS6l+|(w)yCJ%W7v?U'
+    '0dfl)t#pq(mX_+v>cqShRS5Ew7)7h<d6JmCx5gL!`Qxkoc%h+gU_0JxYh9<ODCnnNU56D=2keyT<KdLgz=UKg;?i'
+    'i*ZH)wr+&Hn>22pOL+5-yrDLqyiSwbU>DQ*NuW0JpfHu!dZu4Bvp>D4>uT$;XwSRrwUQJy$GR%5<8C-Pd5o$$CUw'
+    'z-y$KBt5`=>+yXZwEf@|5Omv|WDQ_SfNIzNeS{pKp9BU*~De+4@|8obvrXcfS`6_K|!500000?9MyTTci{zt3=u;'
+    'Kwm&a`Y%BLMMPRW=)Z`xz1jpK(ndjFK-vvuRXGH-Aw=3?K>JUm{Rg!FMB0C7yVN^C8$zTVw#EBZX5=<$C)F=y!}c'
+    'QWq57q4*j}VPY=;<)K8vmIC<)5L_Ok^i`BNy0r@|>2%7^wsdFXO^kPqrb*Za{f_N!qBP*SwzT_Z$}*#ad(YmILA8'
+    '0v-ITU)KIev0zQ$0UDZ?kpGqJ5NN0k^pEQv=2}(pnU)U{iZ$(fOfKd>R&apbp=f$A9sKM?Vk?)ALmE6_Wgy+BVXa'
+    'h`|`C~lFE0RrE6b_TYqv_lkQ);ciL;p`gqlwb#7;UhLIa>{!W*-ruA%RJ%?JB4*jn6Iqmu!dVRy8@yGeK0JEbn=c'
+    'zcaUEh7{edt+7hn~4LKlmGOId|@<-)U+cigS@>jqMK~dw=`b`|VwxUubi=WxEsR%gz4m0pc9SqwaU(PAGDtYq_Cz'
+    'pDOL=Ht#Uh*+yxXc6GD;ZPbOiD(RKprqbKgeOJ!ycTTn3V_cEh)RnJI{m!wkT0V5SZKkVhXFi?7tm(1O40GmOH}j'
+    ';%dR_(>?X1htuati(ozLaN=$T)7Io?auz1KnA65aG&?8Y^j)I@rvS9+yadZo9k>8+cNy6e~V<toq0vvQ?eNw0cz`'
+    'h2dFhC1ujwPl^(xZ>Q$QBBp)rs`!=?fg*FrN5S5>FsZNwYS<^^-+4IS9>d6%BS>7uX!-@V3unh%s4^2D!tNcoY0q'
+    'Xf@Sr2tYr)!UD738`fl4%x};0Gw3FIN>5?w#(oUKSvMh5!+Dz$^F6q*D>*Jd0<J58KI(@p-Wp!D))Ma&9nU}7v?^'
+    '7JIUvbF3#Uc9_hwNh<vY#Oz<b!<J&-PtE<%{wmALPSf`EW?u4q4y6t%LHQAKj07qwcD^@}b*pn4C}|<b!-L`ZtPE'
+    'H|4`{XEe1J*1<YxFXV%KkPq5P>tG%9o7zeFARqLb*1<Yh2jd6*g?x|??dC&*Mk&inxqZv+(H}p`o$=25xBSjA*6q'
+    ';sKlFXyx8u3_L*4Gmv+{gy<=L`M=~vHX=)+iJ_Z*D&w#8^rHRiA!>_Uk@xAi>D`WK~Qdp{@K*ypY8r&jl|&o|DYI'
+    'e+Zsb|LM@$hTwr%DFgwY){k+`7Dk&>cx5HvvnTcI*Ze<eJ*858*<KlqWtMs{`5FMFN2FX7zLYu<!ctd`Z=4;tcI?'
+    'gWEFR`a;x7-4m!uDk4%?5<?johKJ!a&U!ze?PW4QKx@TL>Y9hVTE4|Vyz0%v&^uFbJXLZ-5OUqTBm1pHjxsqP>=='
+    'Aygx~I$3S%cFq>-@$Q=RS^V^I14e)yZ>Cm;PFMrMJK7)!u4v)ko=-UhS=PDWB3Sz2?EpgITV5FyjR6s`N^)aYA3l'
+    '36|C8v6eA_bV-+V>AP)5>5?w#(oSk8rAxY`OFL;U$g<1@X)~oux};0rt&eM}k5k8`>-6bTm(^wIQkT_bWnQ|vzE5'
+    '$;e#J4LntI67O=kxnALN64*k${!pYlcdkPq_VuzWZqZHKIH-_}8S(2wp%y-|17UHQ=MHcU<^5%NJk82uZ?sGIVkk'
+    'NL3uG$ZYWb+8WF3+<+SkPpWC*1<aHH?@=UK|bg=t%G&24#p4q3;7@)x-)-`rYOrxxqZv+(H}p|oypGoxBSjA*6q;'
+    'sKlFXyx8u3_L*4Gmv+{gy<=L`M=~vHX=)+iJ_w4ufw#9T%H6}hN2fI+>&uu+Vv;O0p?fsn5#y)R#Kef7#eZFxH&G'
+    '}<5w+m@MM!p@}SI))hV|$`r$Y*iHQ7_IjpRM!o)>)i>?Q<zh+K_YZ6Xj38@~6l7c^O=c0ssI2000000000000000'
+    '00000000000000000000000000000000000000000000000000000000H8%KgNrcOPZl0;#gBJ>Azr=4PsA(2LbS'
+    '}j?H%tyJn_U6PdxF&J8rylLpe~Ml`HYYQ;+n&Kr^*eoG!=F&xt2qf8&Xxy%kS9@wB(%D4*hqXC4eN4<?Rrf_UN?C'
+    'jiC(;)o-Tv8Xv!al{cvJE@%%M;vjqljec|b3x*WBaXgX->t6^N1V5{T~L?BQJ0~NiPNRJ93L<q7gt<yhZ<MDh%2t'
+    'RZ;K1%K|gwUzY29%TyeY7hRF$W#TD1+-zY|0ar+xrn+51U#1&UuV|_rsDXzHU>Nf!xKZq-?xZR2yqESY9{`dLs=|'
+    '1E2zjKUrJ9PaI?<4&Uq1^U;yDQJi^SPC0%R1%XdK}r0vBvA>#G1;hVbz$XXBD-QqgG~V+h`G@3hT1(^{Lm_wI#<}'
+    'ZWq#ijC?zO>G$fjf9;8SA)mc^RWHsnpRM!o*4b;n_PLZLZOA$IiSnmk`P1Y4ybLbp!G6M|)cEN)Tkm&1PF`S+mKg'
+    '`rAPj>rs%)p}Qo@7@6DCZUFk!-k2@@tvm@r|&gb5SY?=T^+3sIhgsn<e;sB6N62@|Hj7NWlvCQO(x{k0Gw`fFjrg'
+    'bCAM>vx0+Q?G?+4}}R6CQN@VM2NA3Ix9qo5FtYJU&h8lga{ELM2P-UKPyCt5FtYJv-(*fLbNUFtPmkWgb2}p>1Tx'
+    'q5h6s05FtW@2oWMgh!7z{cIP7|f&~i}EVy^U8xI<;NOlPpELgB$!GZ+~K6DIeY$;f<V8Mbr+jGeo!GZ+~7A#n>V8'
+    'Ma~H?VUtE463(YZQd>GruZWu*xO)RlzEeV6CEH!P;}dT1CNv1#8c>ih`AM!GZ;AxCHBo1Pd0dClW09=)og2$^-xa'
+    '0O$=-C=*bxsAP=l{7X{m{X6sDeC8#2_ND#xiBA2mk#&oM@Swl9Y@^w;FVBCsSpM5zk5Nu$Wh!3$SN}Jq_Z-rz-t~'
+    'REH1+rV_HAk_wE22yA0&1CO`ZDE-#l;g)jA)2ZReTNLgGzd-Zb^v$93*ny1cQK_r6Jv_EIN*-nNkD|GhR3>n}!b%'
+    'k5*o^lnRC1{dR?30^vdYmAl&)4yyC&*SlUJRXn7<MDVr-mtx)I<~EH%TXVBJf8Med&}eTw6`4XEsw|3F7cFGj{3;'
+    's@wB&`KDO-~4u@kbs-5I;INC|=B!|P%PHHDP=7KmJ4oBZ@TXQ%Z4u`|xa5(MkQ*gOl?mpxTm&@gHxv%d>^{ZSiw_'
+    'k0ToZxb~TrQVuMw83sa=BbCm&@gHxm+%n%jI&p+-BSejWPlN004l2kpKVy00000Kzm#U7h$lU(Z>JXPou4PI2O^H'
+    'zCBuQtr3sM<MDVr9*@W4@pyyvhU)N?TaNn3<MFh&+FKrvr@iH9Z+SePc8RCla@0p2kEgxm^s#N{a5x-eQSBs$!_i'
+    'J^CpjFBc2YaZF&D()a5(yI4u`|xa5x+ehjYw*3NDw+t+o=IfAWRP<#M^)*Y~6PRW6s?M^{d8xm+%n%kA5q*zS{`<'
+    'O`R}<#M@PE|<&Ya=BbCm&@gHyK@vC000000000000000I4PIG#VFWMwDEuUQ?wNi$0B^wx1%6lz4CZG9*@W4@pwE'
+    'Qk2g$js18rL<*1K59#4C#z2)(E+FOqHmdE31mw3u8M}6e+c-mV|AKP{ghr=-z)lPCa9POlblEdL>C$*Ctb3q&qho'
+    'kT2a5x+ehr{7;ILF+l;BvX#YAdn%CttW+E|<%FeLt#S<#M@wbmat>%jI&p+`jFJm7nZ+ak*SBm&@gHxm+%n%jI&p'
+    'TrRhZN8teg0000000000004lKav5BVgZ;$8Bqy%CRzGbzFD+?|mYJ-!PrQ2N@pwEQkH_Qjcsw3&nBGtwo^s1kA9*'
+    '~U_Evk#<MFh&9PKTS$I~wHlv|Ga$m8*}x12t<?Hmq=V=Stj<Zw9JN$n(u!_iJ^CpqSVI2;Z~-_7B0I2;a#!{Km_x'
+    'lh66a=F!3V)IYFaJgJAm;3sDRKLpQa{K7Y2`-n*<#M@w+Y{S;@{@ewa=BbCm&@gHxm+%n%jI&pT<)pe1dTER0001'
+    'hff1#IUY~hA^zYcq?LyjLew`lp7ajSpSkBvDyH-A>tB>hYFS?e`P5m7^pWA$Gvz|&<o9R+7`jyXZzFOxllpp(CUE'
+    '1e5)%u*nw(IhK?y3HUx=rPe{Cx5CGPp1=3jhEB00000000000000000000000000000000000000000000000000'
+    '00000000000000000000fL6J@{D1!+&%K)d'
+)
+_CACHED_PINNED_MAIN_SCENARIOS: Optional[List[Tuple[str, ...]]] = None
 
 # Virtual FS mapping rel_or_abs_posix_path -> text contents (enables 0-disk --self-test).
 VirtualFS = Dict[str, str]
@@ -350,36 +491,354 @@ def _vfs_list_code_files(repo_dir: str, subdirs: Sequence[str], vfs: Optional[Vi
 # Source-Code & Spec-Anchor Audit (--check-source)
 # ---------------------------------------------------------------------------
 
-def _strip_cpp_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
+def _strip_cpp_comments_and_strings(text: str) -> str:
+    """Single-pass C++20 comment, string-literal, and char-literal stripper.
 
-
-def _is_constant_zero_pp_expr(expr: str) -> bool:
-    s = expr.strip()
-    while s.startswith("(") and s.endswith(")"):
-        depth = 0
-        wrapped = True
-        for idx, ch in enumerate(s):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and idx + 1 < len(s):
-                    wrapped = False
+    - Preserves all newlines so line diagnostics stay exact.
+    - Replaces string ("...", R"delim(...)delim") and character ('...') literal bodies with spaces/empty
+      quotes so neither `"0x11B"` nor `"kt.xor_acc("` can cause false positives or spoof live callers.
+    - Preserves C++14 numeric digit separators (`1'048'576`, `0x01'1B` -> `1048576`, `0x011B`) without
+      confusing them with character literals.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        # Line comment //
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
                     break
-        if wrapped:
-            s = s[1:-1].strip()
-        else:
-            break
-    return s in ("0", "0u", "0U", "0l", "0L", "0ul", "0UL", "0ull", "0ULL", "false")
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        # Raw string literal R"delim(...)delim"
+        if ch == "R" and i + 1 < n and text[i + 1] == '"' and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 2
+            delim_chars: List[str] = []
+            valid_delim = False
+            while j < n and len(delim_chars) <= 16:
+                cj = text[j]
+                if cj == "(":
+                    valid_delim = True
+                    break
+                if cj.isspace() or cj in (")", "\\"):
+                    break
+                delim_chars.append(cj)
+                j += 1
+            if valid_delim:
+                close_seq = ")" + "".join(delim_chars) + '"'
+                k = text.find(close_seq, j + 1)
+                out.append('""')
+                if k == -1:
+                    out.extend("\n" for c in text[j + 1:] if c == "\n")
+                    break
+                out.extend("\n" for c in text[j + 1:k] if c == "\n")
+                i = k + len(close_seq)
+                continue
+        # Ordinary string literal "..."
+        if ch == '"':
+            out.append('""')
+            i += 1
+            while i < n:
+                c2 = text[i]
+                if c2 == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if c2 == "\n":
+                    out.append("\n")
+                elif c2 == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Numeric token with optional C++14 digit separators (e.g. 1'000'000 or 0x01'1B)
+        if ch.isdigit() and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            while i < n:
+                cn = text[i]
+                if cn.isalnum() or cn == "_":
+                    out.append(cn)
+                    i += 1
+                elif cn == "'" and i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
+                    # Drop C++14 digit separator so 0x01'1B normalizes to 0x011B.
+                    i += 1
+                else:
+                    break
+            continue
+        # Character literal '...'
+        if ch == "'":
+            out.append("' '")
+            i += 1
+            while i < n:
+                c2 = text[i]
+                if c2 == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if c2 == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                if c2 == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
-def _strip_if_zero_blocks(text_nc: str) -> str:
-    """Strip dead `#if 0` / `#if false` preprocessor branches (with full nesting support)."""
+_PP_TOKEN_RE = re.compile(
+    r"\s*(?:(\|\||&&|==|!=|<=|>=|<<|>>|[()!~+\-*/%<>|&^?:])|(0[xX][0-9a-fA-F]+[uUlL]*|0[bB][01]+[uUlL]*|[0-9]+[uUlL]*)|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
+def _eval_pp_const_expr(expr: str) -> Optional[bool]:
+    """3-valued C/C++ preprocessor constant-expression evaluator (True / False / None if macro-dependent)."""
+    tokens: List[Tuple[str, object]] = []
+    pos = 0
+    s = expr.strip()
+    if not s:
+        return None
+    while pos < len(s):
+        m = _PP_TOKEN_RE.match(s, pos)
+        if not m:
+            return None
+        pos = m.end()
+        op, num, ident = m.group(1), m.group(2), m.group(3)
+        if op is not None:
+            tokens.append(("OP", op))
+        elif num is not None:
+            raw_num = num.rstrip("uUlL")
+            try:
+                tokens.append(("INT", int(raw_num, 0)))
+            except ValueError:
+                return None
+        elif ident is not None:
+            if ident == "true":
+                tokens.append(("INT", 1))
+            elif ident == "false":
+                tokens.append(("INT", 0))
+            else:
+                tokens.append(("UNK", ident))
+
+    idx = 0
+
+    def peek_op() -> Optional[str]:
+        if idx < len(tokens) and tokens[idx][0] == "OP":
+            return str(tokens[idx][1])
+        return None
+
+    def consume_op(expected: Optional[str] = None) -> str:
+        nonlocal idx
+        op_s = str(tokens[idx][1])
+        if expected is not None and op_s != expected:
+            raise ValueError(f"expected {expected}, got {op_s}")
+        idx += 1
+        return op_s
+
+    def parse_cond() -> Optional[int]:
+        val = parse_lor()
+        if peek_op() == "?":
+            consume_op("?")
+            t_val = parse_cond()
+            if peek_op() != ":":
+                raise ValueError("missing ':' in ternary")
+            consume_op(":")
+            f_val = parse_cond()
+            if val is None:
+                return t_val if (t_val is not None and t_val == f_val) else None
+            return t_val if val != 0 else f_val
+        return val
+
+    def parse_lor() -> Optional[int]:
+        left = parse_land()
+        while peek_op() == "||":
+            consume_op("||")
+            right = parse_land()
+            if (left is not None and left != 0) or (right is not None and right != 0):
+                left = 1
+            elif left == 0 and right == 0:
+                left = 0
+            else:
+                left = None
+        return left
+
+    def parse_land() -> Optional[int]:
+        left = parse_bor()
+        while peek_op() == "&&":
+            consume_op("&&")
+            right = parse_bor()
+            if left == 0 or right == 0:
+                left = 0
+            elif left is not None and right is not None:
+                left = 1
+            else:
+                left = None
+        return left
+
+    def parse_bor() -> Optional[int]:
+        left = parse_bxor()
+        while peek_op() == "|":
+            consume_op("|")
+            right = parse_bxor()
+            left = None if (left is None or right is None) else (left | right)
+        return left
+
+    def parse_bxor() -> Optional[int]:
+        left = parse_band()
+        while peek_op() == "^":
+            consume_op("^")
+            right = parse_band()
+            left = None if (left is None or right is None) else (left ^ right)
+        return left
+
+    def parse_band() -> Optional[int]:
+        left = parse_eq()
+        while peek_op() == "&":
+            consume_op("&")
+            right = parse_eq()
+            left = None if (left is None or right is None) else (left & right)
+        return left
+
+    def parse_eq() -> Optional[int]:
+        left = parse_rel()
+        while peek_op() in ("==", "!="):
+            op_s = consume_op()
+            right = parse_rel()
+            if left is None or right is None:
+                left = None
+            else:
+                left = int((left == right) if op_s == "==" else (left != right))
+        return left
+
+    def parse_rel() -> Optional[int]:
+        left = parse_shift()
+        while peek_op() in ("<", "<=", ">", ">="):
+            op_s = consume_op()
+            right = parse_shift()
+            if left is None or right is None:
+                left = None
+            elif op_s == "<":
+                left = int(left < right)
+            elif op_s == "<=":
+                left = int(left <= right)
+            elif op_s == ">":
+                left = int(left > right)
+            else:
+                left = int(left >= right)
+        return left
+
+    def parse_shift() -> Optional[int]:
+        left = parse_add()
+        while peek_op() in ("<<", ">>"):
+            op_s = consume_op()
+            right = parse_add()
+            if left is None or right is None or right < 0 or right > 63:
+                left = None
+            else:
+                left = (left << right) if op_s == "<<" else (left >> right)
+        return left
+
+    def parse_add() -> Optional[int]:
+        left = parse_mul()
+        while peek_op() in ("+", "-"):
+            op_s = consume_op()
+            right = parse_mul()
+            if left is None or right is None:
+                left = None
+            else:
+                left = (left + right) if op_s == "+" else (left - right)
+        return left
+
+    def parse_mul() -> Optional[int]:
+        left = parse_unary()
+        while peek_op() in ("*", "/", "%"):
+            op_s = consume_op()
+            right = parse_unary()
+            if left is None or right is None:
+                left = None
+            elif op_s == "*":
+                left = left * right
+            elif right == 0:
+                return None
+            elif op_s == "/":
+                left = int(left / right)
+            else:
+                left = left - int(left / right) * right
+        return left
+
+    def parse_unary() -> Optional[int]:
+        nonlocal idx
+        op_s = peek_op()
+        if op_s in ("+", "-", "!", "~"):
+            consume_op()
+            v = parse_unary()
+            if v is None:
+                return None
+            if op_s == "+":
+                return +v
+            if op_s == "-":
+                return -v
+            if op_s == "!":
+                return int(v == 0)
+            return ~v
+        if op_s == "(":
+            consume_op("(")
+            v = parse_cond()
+            if peek_op() != ")":
+                raise ValueError("unclosed '('")
+            consume_op(")")
+            return v
+        if idx >= len(tokens):
+            raise ValueError("unexpected EOF")
+        kind, val = tokens[idx]
+        idx += 1
+        if kind == "INT":
+            return int(val)  # type: ignore[arg-type]
+        if kind == "UNK":
+            # Consume optional macro function arguments, e.g. defined(FOO) or __has_builtin(x).
+            if peek_op() == "(":
+                depth = 1
+                consume_op("(")
+                while idx < len(tokens) and depth > 0:
+                    if peek_op() == "(":
+                        depth += 1
+                    elif peek_op() == ")":
+                        depth -= 1
+                    idx += 1
+            return None
+        raise ValueError(f"unexpected token {kind}:{val}")
+
+    try:
+        res = parse_cond()
+        if idx != len(tokens) or res is None:
+            return None
+        return bool(res != 0)
+    except ValueError:
+        return None
+
+
+def _strip_inactive_pp_blocks(text_nc: str) -> str:
+    """Strip provably dead preprocessor branches (`#if 0`, `#if false`, `#if 1 ... #else DEAD #endif`)."""
     out_lines: List[str] = []
-    # Stack of (parent_active: bool, branch_active: bool, any_branch_taken: bool)
+    # Stack of (parent_active: bool, branch_active: bool, definitely_satisfied: bool)
     stack: List[Tuple[bool, bool, bool]] = []
     pp_re = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 
@@ -401,27 +860,33 @@ def _strip_if_zero_blocks(text_nc: str) -> str:
             if kw in ("if", "ifdef", "ifndef"):
                 if not parent_act:
                     stack.append((False, False, True))
-                elif kw == "if" and _is_constant_zero_pp_expr(rest):
-                    stack.append((True, False, False))
+                elif kw == "if":
+                    ev = _eval_pp_const_expr(rest)
+                    if ev is False:
+                        stack.append((True, False, False))
+                    elif ev is True:
+                        stack.append((True, True, True))
+                    else:
+                        stack.append((True, True, False))
                 else:
-                    stack.append((True, True, True))
+                    stack.append((True, True, False))
             elif kw == "elif" and stack:
-                p_act, _b_act, taken = stack[-1]
-                if not p_act:
-                    stack[-1] = (False, False, True)
-                elif _is_constant_zero_pp_expr(rest):
-                    stack[-1] = (True, False, taken)
+                p_act, _b_act, def_sat = stack[-1]
+                if not p_act or def_sat:
+                    stack[-1] = (p_act, False, True)
                 else:
-                    # Could be active if prior branch wasn't guaranteed; keep live unless `#elif 0`.
-                    stack[-1] = (True, True, True)
+                    ev = _eval_pp_const_expr(rest)
+                    if ev is False:
+                        stack[-1] = (True, False, False)
+                    elif ev is True:
+                        stack[-1] = (True, True, True)
+                    else:
+                        stack[-1] = (True, True, False)
             elif kw == "else" and stack:
-                p_act, b_act, taken = stack[-1]
-                if not p_act:
-                    stack[-1] = (False, False, True)
-                elif not taken:
-                    stack[-1] = (True, True, True)
+                p_act, _b_act, def_sat = stack[-1]
+                if not p_act or def_sat:
+                    stack[-1] = (p_act, False, True)
                 else:
-                    # Unknown runtime condition in earlier `#if`: both branches may compile.
                     stack[-1] = (True, True, True)
             elif kw == "endif" and stack:
                 stack.pop()
@@ -590,12 +1055,13 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
     for fp in code_files:
         rel = fp[len(repo_norm) + 1:]
         raw = _vfs_read_text(fp, vfs)
-        nc = _strip_cpp_comments(raw)
-        # Scan EVEN inside #if 0 for banned 0x11B literals so dormant 0x11B code cannot hide,
-        # AND strip #if 0 before counting active production callers/wiring!
+        nc = _strip_cpp_comments_and_strings(raw)
+        # Scan EVEN inside #if 0 for banned 0x11B code literals (strings/comments stripped so diagnostic
+        # messages containing "0x11B" never false-positive!), AND strip inactive #if/#else blocks before
+        # counting active production callers/wiring!
         for m in BANNED_0X11B_RE.finditer(nc):
             errors.append(f"{rel}: banned legacy GF(2^8) polynomial literal {m.group(0)!r} in code")
-        active_by_rel[rel] = _strip_if_zero_blocks(nc)
+        active_by_rel[rel] = _strip_inactive_pp_blocks(nc)
 
     # 5. Verify active profiles 100..309 & Arena challengers 1001..1009 are declared & live-wired.
     lynx_h_act = active_by_rel.get("include/lynx/lynx.h", "")
@@ -656,16 +1122,13 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
         ]
 
         for slot in kt_slots:
-            disp_fn = "xor_dispatch" if slot == "xor_acc" else f"{slot}_dispatch"
-            slot_pat = re.compile(
-                r"(?:(?:\.|->)\s*" + re.escape(slot) + r"\s*\()"
-                r"|(?:\b" + re.escape(disp_fn) + r"\s*\()"
-            )
+            # Require actual `.slot(` or `->slot(` member invocation (never bare declarations like `void xor_dispatch();` — D5-P1-02).
+            slot_pat = re.compile(r"(?:\.|->)\s*" + re.escape(slot) + r"\s*\(")
             callers = [rel for rel, txt in non_kt_prod_files if slot_pat.search(txt)]
             if not callers:
                 errors.append(
                     f"Dead KernelTable slot {slot!r}: 0 live non-test production callers in src/ "
-                    f"(neither kt.{slot}(...) nor {disp_fn}(...) invoked outside src/kernels/)"
+                    f"(no active `.{slot}(...)` or `->{slot}(...)` invocation outside src/kernels/)"
                 )
 
         for slot in clay_slots:
@@ -760,7 +1223,13 @@ def _validate_row_completeness_and_invariants(
     if p50_v is None or p50_v <= 0.0 or mean_v is None or mean_v <= 0.0:
         red_cells.append(f"{lbl} | missing/non-positive p50={row.get('p50')!r} or mean={row.get('mean')!r}")
         ok = False
-    if min_v is None or max_v is None or min_v <= 0.0 or min_v > p50_v + FLOAT_EPS or p50_v > max_v + FLOAT_EPS:
+    if (
+        min_v is None
+        or max_v is None
+        or min_v <= 0.0
+        or min_v > max_v + FLOAT_EPS
+        or (p50_v is not None and (min_v > p50_v + FLOAT_EPS or p50_v > max_v + FLOAT_EPS))
+    ):
         red_cells.append(f"{lbl} | invalid min/p50/max order ({min_v}, {p50_v}, {max_v})")
         ok = False
 
@@ -1110,35 +1579,37 @@ def _check_cross_loss_cliffs(
     }.get(axis_fn)
 
     for _gkey, tiers in by_group.items():
-        low_pcts = [p for p in tiers if p <= 15]
-        high_pcts = [p for p in tiers if p >= 90]
+        low_pcts = sorted(p for p in tiers if p <= 15)
+        high_pcts = sorted(p for p in tiers if p >= 90)
         if not low_pcts or not high_pcts:
             continue
-        p_lo = min(low_pcts)
-        p_hi = max(high_pcts)
-        r_lo, r_hi = tiers[p_lo], tiers[p_hi]
-        lbl = _format_cell_label(r_hi, axis_fn)
+        # Evaluate EVERY (p_lo, p_hi) pair across low_pcts x high_pcts (explicitly including (10, 99)
+        # whenever L10 and L99 exist so extra L1 or L100 endpoints can never mask an L10->L99 cliff — D5-P0-03).
+        for p_lo in low_pcts:
+            for p_hi in high_pcts:
+                r_lo, r_hi = tiers[p_lo], tiers[p_hi]
+                lbl = _format_cell_label(r_hi, axis_fn)
 
-        if gbs_col is not None:
-            g_lo = _parse_float(r_lo, gbs_col)
-            g_hi = _parse_float(r_hi, gbs_col)
-            if g_lo is not None and g_lo > 0.0 and g_hi is not None:
-                ratio = g_hi / g_lo
-                if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
-                    red_cells.append(
-                        f"{lbl} | L{p_lo}->L{p_hi} tail/loss cliff on {gbs_col}: "
-                        f"L{p_hi}={g_hi:.4f} / L{p_lo}={g_lo:.4f} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
-                    )
-        else:
-            t_lo = _parse_float(r_lo, "p50")
-            t_hi = _parse_float(r_hi, "p50")
-            if t_lo is not None and t_lo > 0.0 and t_hi is not None and t_hi > 0.0:
-                ratio = t_lo / t_hi
-                if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
-                    red_cells.append(
-                        f"{lbl} | L{p_lo}->L{p_hi} latency cliff on p50: "
-                        f"L{p_lo}/L{p_hi} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
-                    )
+                if gbs_col is not None:
+                    g_lo = _parse_float(r_lo, gbs_col)
+                    g_hi = _parse_float(r_hi, gbs_col)
+                    if g_lo is not None and g_lo > 0.0 and g_hi is not None:
+                        ratio = g_hi / g_lo
+                        if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
+                            red_cells.append(
+                                f"{lbl} | L{p_lo}->L{p_hi} tail/loss cliff on {gbs_col}: "
+                                f"L{p_hi}={g_hi:.4f} / L{p_lo}={g_lo:.4f} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
+                            )
+                else:
+                    t_lo = _parse_float(r_lo, "p50")
+                    t_hi = _parse_float(r_hi, "p50")
+                    if t_lo is not None and t_lo > 0.0 and t_hi is not None and t_hi > 0.0:
+                        ratio = t_lo / t_hi
+                        if ratio + FLOAT_EPS < LOSS_CLIFF_MIN_RATIO:
+                            red_cells.append(
+                                f"{lbl} | L{p_lo}->L{p_hi} latency cliff on p50: "
+                                f"L{p_lo}/L{p_hi} = {ratio:.3f}x < {LOSS_CLIFF_MIN_RATIO:.2f}x"
+                            )
 
 
 def _check_new_engine_vs_incumbents(
@@ -1162,6 +1633,9 @@ def _check_new_engine_vs_incumbents(
     creg = crow.get("cache_regime", "")
     fcls = crow.get("failure_class", "")
     ev = crow.get("evidence_kind", "")
+    op = crow.get("operation", "")
+    mname = crow.get("metric_name", "")
+    mid = crow.get("model_id", "")
 
     def _exact_cell_filter(pool: List[Dict[str, str]]) -> List[Dict[str, str]]:
         return [
@@ -1172,17 +1646,21 @@ def _check_new_engine_vs_incumbents(
             and r.get("cache_regime") == creg
             and r.get("failure_class") == fcls
             and r.get("evidence_kind") == ev
+            and r.get("operation") == op
+            and r.get("metric_name") == mname
+            and r.get("model_id") == mid
         ]
 
     matches = _exact_cell_filter(incumbent_pool)
     if not matches:
-        # On Lynx-only LRC geometries or Axes 4/7 where no external library row exists, compare against
-        # all baseline-anchored OK rows on the exact same cell (never allowing unanchored cells to pass).
+        # On Lynx-only LRC geometries, VTC authenticated heal operations (e.g. heal_auth_ec), or Axes 4/7
+        # where no external library row exists, compare against baseline-anchored OK rows matching exact
+        # (operation, metric_name, model_id) on the same cell (D5-P1-01).
         matches = _exact_cell_filter(baseline_fallback_pool)
     if not matches:
         red_cells.append(
             f"{lbl} | New candidate-only engine {crow.get('adapter_variant')!r} has 0 baseline incumbent reference rows "
-            f"for ({geom}, s={s_req}, T{threads}, {creg}, {fcls}, {ev})"
+            f"for ({geom}, s={s_req}, T{threads}, {creg}, {op}, {fcls}, {ev}, {mname}, model={mid!r})"
         )
         return
 
@@ -1274,6 +1752,60 @@ def _check_new_engine_vs_incumbents(
             )
 
 
+def _get_pinned_main_scenarios() -> List[Tuple[str, ...]]:
+    global _CACHED_PINNED_MAIN_SCENARIOS
+    if _CACHED_PINNED_MAIN_SCENARIOS is not None:
+        return _CACHED_PINNED_MAIN_SCENARIOS
+    raw = zlib.decompress(base64.b85decode(PINNED_MAIN_SCENARIOS_B85.replace("\n", "").strip()))
+    obj = json.loads(raw.decode("utf-8"))
+    vocabs: List[List[str]] = obj["v"]
+    cols_idx: List[List[int]] = obj["c"]
+    nrows = len(cols_idx[0])
+    ncols = len(vocabs)
+    rows = [
+        tuple(vocabs[j][cols_idx[j][i]] for j in range(ncols))
+        for i in range(nrows)
+    ]
+    _CACHED_PINNED_MAIN_SCENARIOS = rows
+    return rows
+
+
+def _verify_provenance_manifest(
+    root_norm: str,
+    side_label: str,
+    errors: List[str],
+    vfs: Optional[VirtualFS],
+) -> bool:
+    manifest_p = f"{root_norm}/provenance_manifest.json"
+    if not _vfs_isfile(manifest_p, vfs):
+        return False
+    try:
+        mobj = json.loads(_vfs_read_text(manifest_p, vfs))
+        for ex in mobj.get("executions", []):
+            if isinstance(ex, dict) and ex.get("contaminated") is True:
+                errors.append(
+                    f"[{side_label}] provenance_manifest.json execution {ex.get('binary')!r} contaminated==true"
+                )
+        csv_shas = mobj.get("csv_sha256", {})
+        if isinstance(csv_shas, dict):
+            for rel_csv, exp_sha in sorted(csv_shas.items()):
+                if rel_csv.startswith(("summary/", "rs_competitors_summary/")):
+                    disk_p = f"{root_norm}/{rel_csv}"
+                    if not _vfs_isfile(disk_p, vfs):
+                        errors.append(
+                            f"[{side_label}] Missing CSV {rel_csv} referenced by provenance_manifest.json"
+                        )
+                    else:
+                        act_sha = _vfs_sha256(disk_p, vfs)
+                        if act_sha != exp_sha:
+                            errors.append(
+                                f"[{side_label}] SHA-256 mismatch for {rel_csv} vs provenance_manifest.json"
+                            )
+    except Exception as exc:
+        errors.append(f"[{side_label}] Invalid provenance_manifest.json: {exc}")
+    return True
+
+
 def compare_results_dirs(
     baseline_dir: str,
     candidate_dir: str,
@@ -1292,37 +1824,14 @@ def compare_results_dirs(
     base_norm = _norm_p(baseline_dir).rstrip("/")
     cand_norm = _norm_p(candidate_dir).rstrip("/")
 
-    # Verify candidate provenance_manifest.json contamination & summary CSV SHA-256s when present.
-    cand_manifest = f"{cand_norm}/provenance_manifest.json"
-    if _vfs_isfile(cand_manifest, vfs):
-        try:
-            mobj = json.loads(_vfs_read_text(cand_manifest, vfs))
-            for ex in mobj.get("executions", []):
-                if isinstance(ex, dict) and ex.get("contaminated") is True:
-                    errors.append(
-                        f"[candidate] provenance_manifest.json execution {ex.get('binary')!r} contaminated==true"
-                    )
-            csv_shas = mobj.get("csv_sha256", {})
-            if isinstance(csv_shas, dict):
-                for rel_csv, exp_sha in sorted(csv_shas.items()):
-                    if rel_csv.startswith("summary/"):
-                        disk_p = f"{cand_norm}/{rel_csv}"
-                        if _vfs_isfile(disk_p, vfs):
-                            act_sha = _vfs_sha256(disk_p, vfs)
-                            if act_sha != exp_sha:
-                                errors.append(
-                                    f"[candidate] SHA-256 mismatch for {rel_csv} vs provenance_manifest.json"
-                                )
-        except Exception as exc:
-            errors.append(f"[candidate] Invalid provenance_manifest.json: {exc}")
+    # Verify provenance_manifest.json on BOTH baseline and candidate when present (D5-P0-01).
+    has_base_manifest = _verify_provenance_manifest(base_norm, "baseline", errors, vfs)
+    has_cand_manifest = _verify_provenance_manifest(cand_norm, "candidate", errors, vfs)
+    if has_base_manifest and not has_cand_manifest:
+        errors.append("[candidate] Missing provenance_manifest.json present in baseline")
 
-    has_base_rs_comp = _vfs_isdir(f"{base_norm}/rs_competitors_summary", vfs)
-    has_cand_rs_comp = _vfs_isdir(f"{cand_norm}/rs_competitors_summary", vfs)
-    if has_base_rs_comp and not has_cand_rs_comp:
-        errors.append("[candidate] Missing rs_competitors_summary/ directory present in baseline")
-    subdirs: List[str] = ["summary"]
-    if has_base_rs_comp:
-        subdirs.append("rs_competitors_summary")
+    # Unconditionally require BOTH summary/ and rs_competitors_summary/ 5-axis CSV inventories on BOTH sides (D5-P0-01).
+    subdirs: Tuple[str, ...] = ("summary", "rs_competitors_summary")
 
     # Preload all rows across subdirs & axes so baseline-anchored incumbent pools & variant registries are global.
     base_tables: Dict[Tuple[str, str], Dict[Tuple[str, ...], Dict[str, str]]] = {}
@@ -1330,14 +1839,11 @@ def compare_results_dirs(
     known_baseline_variants: Set[Tuple[str, str]] = set()
     incumbents_by_axis: Dict[str, List[Dict[str, str]]] = {fn: [] for fn in SUMMARY_AXIS_TAIL_COLS}
     baseline_ok_by_axis: Dict[str, List[Dict[str, str]]] = {fn: [] for fn in SUMMARY_AXIS_TAIL_COLS}
-    require_dual_cache = has_base_rs_comp or _vfs_isfile(f"{base_norm}/provenance_manifest.json", vfs)
 
     for sub in subdirs:
         for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
             b_path = f"{base_norm}/{sub}/{axis_fn}"
             c_path = f"{cand_norm}/{sub}/{axis_fn}"
-            if sub != "summary" and not _vfs_isfile(b_path, vfs):
-                continue
             b_rows = _load_summary_csv(b_path, axis_fn, errors, f"baseline/{sub}", vfs=vfs)
             c_rows = _load_summary_csv(c_path, axis_fn, errors, f"candidate/{sub}", vfs=vfs)
             base_tables[(sub, axis_fn)] = b_rows
@@ -1348,6 +1854,32 @@ def compare_results_dirs(
                     baseline_ok_by_axis[axis_fn].append(r)
                     if r.get("codec_id") != "lynx":
                         incumbents_by_axis[axis_fn].append(r)
+
+    # Independently validate baseline scenario completeness against the full 20,953-row pinned main
+    # scenario inventory across all 10 CSVs (catches identical deletion from both matrices & missing
+    # competitor rows even if provenance_manifest.json is absent or re-hashed — D5-P0-01).
+    missing_pinned: List[str] = []
+    demoted_pinned: List[str] = []
+    for item in _get_pinned_main_scenarios():
+        p_sub, p_axis_fn, p_status = item[0], item[1], item[2]
+        p_key = item[3:]
+        brow = base_tables.get((p_sub, p_axis_fn), {}).get(p_key)
+        if brow is None:
+            missing_pinned.append(f"{p_sub}/{p_axis_fn}:{p_key[1]}:{p_key[7]}:{p_key[8]}:{p_key[15]}")
+        elif p_status == "OK" and brow.get("status") != "OK":
+            demoted_pinned.append(
+                f"{p_sub}/{p_axis_fn}:{p_key[1]}:{p_key[7]}:{p_key[8]}:{p_key[15]} (OK -> {brow.get('status')!r})"
+            )
+    if missing_pinned:
+        errors.append(
+            f"[baseline] Incomplete baseline scenario matrix — missing {len(missing_pinned)}/20953 pinned "
+            f"scenarios (e.g. {', '.join(missing_pinned[:5])})"
+        )
+    if demoted_pinned:
+        errors.append(
+            f"[baseline] Pinned baseline OK scenarios demoted ({len(demoted_pinned)}): "
+            + ", ".join(demoted_pinned[:5])
+        )
 
     # Also include candidate rows for established baseline non-Lynx incumbents (never candidate-only engines!).
     for sub in subdirs:
@@ -1389,8 +1921,8 @@ def compare_results_dirs(
                 "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_cand[:8])
             )
 
-        # On full repo results trees, require both cold_dram and warm_cache regimes on Axes 2, 5, and 7.
-        if require_dual_cache and axis_fn in (
+        # Require both cold_dram and warm_cache regimes on Axes 2, 5, and 7 on BOTH sides.
+        if axis_fn in (
             "axis2_rebuild_walltime_summary.csv",
             "axis5_encode_memory_summary.csv",
             "axis7_integrity_summary.csv",
@@ -1403,31 +1935,28 @@ def compare_results_dirs(
                 if needed_creg not in c_cregs:
                     errors.append(f"[candidate/summary/{axis_fn}] Missing mandatory {needed_creg!r} OK rows")
 
-        # Require mandatory non-Lynx incumbent presence on Axes 1, 2, and 5 (D4GK-P0-01).
+        # Require mandatory non-Lynx incumbent presence in BOTH summary/ AND rs_competitors_summary/ on Axes 1, 2, 5.
         if axis_fn in (
             "axis1_io_extents_summary.csv",
             "axis2_rebuild_walltime_summary.csv",
             "axis5_encode_memory_summary.csv",
         ):
-            base_inc_cnt = sum(
-                1 for sub in subdirs
-                for r in base_tables.get((sub, axis_fn), {}).values()
-                if r.get("status") == "OK" and r.get("codec_id") != "lynx"
-            )
-            cand_inc_cnt = sum(
-                1 for sub in subdirs
-                for r in cand_tables.get((sub, axis_fn), {}).values()
-                if r.get("status") == "OK" and r.get("codec_id") != "lynx"
-            )
-            if base_inc_cnt == 0 or cand_inc_cnt == 0:
-                errors.append(
-                    f"[{axis_fn}] Missing mandatory non-Lynx incumbent OK rows "
-                    f"(baseline_incumbents={base_inc_cnt}, candidate_incumbents={cand_inc_cnt})"
+            for req_sub in ("summary", "rs_competitors_summary"):
+                b_inc = sum(
+                    1 for r in base_tables.get((req_sub, axis_fn), {}).values()
+                    if r.get("status") == "OK" and r.get("codec_id") != "lynx"
                 )
+                c_inc = sum(
+                    1 for r in cand_tables.get((req_sub, axis_fn), {}).values()
+                    if r.get("status") == "OK" and r.get("codec_id") != "lynx"
+                )
+                if b_inc == 0 or c_inc == 0:
+                    errors.append(
+                        f"[{req_sub}/{axis_fn}] Missing mandatory non-Lynx incumbent OK rows "
+                        f"(baseline_incumbents={b_inc}, candidate_incumbents={c_inc})"
+                    )
 
         for sub in subdirs:
-            if (sub, axis_fn) not in base_tables:
-                continue
             b_rows = base_tables[(sub, axis_fn)]
             c_rows = cand_tables[(sub, axis_fn)]
 
@@ -1436,14 +1965,14 @@ def compare_results_dirs(
             for crow in c_rows.values():
                 _validate_row_completeness_and_invariants(crow, axis_fn, f"candidate/{sub}", red_cells)
 
-            # Enforce cross-loss L99 >= 0.70 * L10 cliff check on candidate OK rows (D4GK-P0-03).
+            # Enforce cross-loss L99 >= 0.70 * L10 cliff check on candidate OK rows (D4GK-P0-03 & D5-P0-03).
             _check_cross_loss_cliffs(
                 (r for r in c_rows.values() if r.get("status") == "OK"),
                 axis_fn,
                 red_cells,
             )
 
-            # Every baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion.
+            # Every baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion or incumbent bypass.
             for key, brow in b_rows.items():
                 bst = brow.get("status", "")
                 crow = c_rows.get(key)
@@ -1461,13 +1990,28 @@ def compare_results_dirs(
                     _compare_matched_row(brow, crow, axis_fn, max_noise_pct, red_cells)
                     compared_cells += 1
                     axis_compared += 1
-                elif bst == "UNSUPPORTED" and crow is None:
-                    red_cells.append(
-                        f"{_format_cell_label(brow, axis_fn)} | MISSING baseline UNSUPPORTED cell in candidate/{sub}"
-                    )
+                elif bst == "UNSUPPORTED":
+                    if crow is None:
+                        red_cells.append(
+                            f"{_format_cell_label(brow, axis_fn)} | MISSING baseline UNSUPPORTED cell in candidate/{sub}"
+                        )
+                    elif crow.get("status") == "OK":
+                        # D5-P0-02: UNSUPPORTED -> OK promotion has no comparable baseline OK measurement,
+                        # so enforce >= 1.00x max(incumbents) just like a candidate-only new engine!
+                        _check_new_engine_vs_incumbents(
+                            crow,
+                            axis_fn,
+                            incumbents_by_axis[axis_fn],
+                            baseline_ok_by_axis[axis_fn],
+                            red_cells,
+                        )
+                    elif crow.get("status") != "UNSUPPORTED":
+                        red_cells.append(
+                            f"{_format_cell_label(brow, axis_fn)} | invalid status UNSUPPORTED -> {crow.get('status')!r}"
+                        )
 
             # Check candidate OK rows absent from baseline:
-            #   - If (codec_id, adapter_variant) already existed in baseline -> baseline row was deleted/mutated -> FAIL!
+            #   - If (codec_id, adapter_variant) already existed as OK in baseline -> baseline row was deleted/mutated -> FAIL!
             #   - Otherwise -> genuinely new candidate-only engine -> enforce >= 1.00x max(incumbents) (D4GK-P0-02)!
             for key, crow in c_rows.items():
                 if crow.get("status") != "OK" or key in b_rows:
@@ -1500,113 +2044,102 @@ def compare_results_dirs(
 # Built-In 100% In-Memory Fail-Closed Self-Test (--self-test)
 # ---------------------------------------------------------------------------
 
-def _parse_geom_kn(geom: str) -> Tuple[str, str]:
-    nums = [int(x) for x in re.findall(r"\d+", geom)]
-    k = nums[0]
-    n = sum(nums)
-    return str(k), str(n)
-
-
 def _build_synthetic_results_vfs(vfs: VirtualFS, root: str) -> None:
+    """Populate all 10 CSVs (20,953 pinned scenarios) in-memory without touching disk."""
     root = _norm_p(root).rstrip("/")
-    for axis_fn, tail_cols in SUMMARY_AXIS_TAIL_COLS.items():
+    grouped: Dict[Tuple[str, str], List[Tuple[str, Tuple[str, ...]]]] = {
+        (sub, axis_fn): []
+        for sub in ("summary", "rs_competitors_summary")
+        for axis_fn in SUMMARY_AXIS_TAIL_COLS
+    }
+    for item in _get_pinned_main_scenarios():
+        grouped[(item[0], item[1])].append((item[2], item[3:]))
+
+    for (sub, axis_fn), entries in grouped.items():
+        tail_cols = SUMMARY_AXIS_TAIL_COLS[axis_fn]
         cols = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + tail_cols
-        axis_num = SUMMARY_AXIS_NUM[axis_fn]
-        buf = io.StringIO()
-        wr = csv.DictWriter(buf, fieldnames=cols, lineterminator="\n")
-        wr.writeheader()
+        col_idx = {c: i for i, c in enumerate(cols)}
+        key_indices = [col_idx[c] for c in SUMMARY_MATCH_KEY_COLS]
+        lines_out: List[str] = [",".join(cols)]
 
-        entries: List[Tuple[str, str, str, float]] = [
-            ("lynx", geom, variant, 25.0)
-            for geom, variant in CANONICAL_29_CONTENDERS
-        ]
-        if axis_fn in (
-            "axis1_io_extents_summary.csv",
-            "axis2_rebuild_walltime_summary.csv",
-            "axis5_encode_memory_summary.csv",
-        ):
-            entries.append(("isal_rs", "16+4", "isal_cauchy_gf256", 21.0))
+        for st, key in entries:
+            vals = [""] * len(cols)
+            vals[col_idx["schema_version"]] = "1.0.0"
+            vals[col_idx["run_id"]] = SYNTHETIC_SELFTEST_RUN_ID
+            vals[col_idx["status"]] = st
+            for ki, kv in zip(key_indices, key):
+                vals[ki] = kv
 
-        for idx, (cid, geom, variant, gbs_val) in enumerate(entries):
-            k_s, n_s = _parse_geom_kn(geom)
-            row = {c: "" for c in cols}
-            row.update({
-                "schema_version": "1.0.0",
-                "run_id": "synth_run",
-                "cell_id": f"{geom}_s1048576",
-                "axis": axis_num,
-                "geometry": geom,
-                "k": k_s,
-                "n": n_s,
-                "s_requested_bytes": "1048576",
-                "s_effective_bytes": "1048576",
-                "codec_id": cid,
-                "adapter_variant": variant,
-                "profile_id": str(100 + idx),
-                "layout_id": "linear",
-                "isa_requested": "AVX512_GFNI",
-                "isa_actual": "AVX512_GFNI",
-                "threads": "1",
-                "cache_regime": "cold_dram",
-                "operation": "op_" + axis_num,
-                "failure_class": "single",
-                "evidence_kind": "MEASURED",
-                "status": "OK",
-                "n_obs": "7",
-                "n_blocks": "7",
-                "mean": "800.0",
-                "min": "760.0",
-                "p50": "800.0",
-                "iqr": "20.0",
-                "p90": "820.0",
-                "p95": "830.0",
-                "max": "850.0",
-                "baseline_config_id": "SELF",
-            })
-            if axis_fn == "axis1_io_extents_summary.csv":
-                cut = "1.0000" if cid != "lynx" else "0.2500"
-                row["metric_name"] = "sector_4k_bytes"
-                row["phys_4k_cut_req_ratio_of_means"] = cut
-                row["phys_4k_cut_eff_ratio_of_means"] = cut
-                row["phys_4k_cut_worst_target"] = cut
-                row["phys_4k_cut_mean_of_ratios"] = cut
-                row["logical_cut_ratio_of_means"] = cut
-                row["max_helper_extents_p50"] = "1"
-                row["max_helper_extents_max"] = "1"
-            elif axis_fn == "axis2_rebuild_walltime_summary.csv":
-                row["metric_name"] = "total_cpu_ns"
-                row["cpu_goodput_target_gbs_p50"] = f"{gbs_val:.4f}"
-                row["kat_pass_count"] = "7"
-                row["kat_total_count"] = "7"
-            elif axis_fn == "axis4_overwrite_summary.csv":
-                row["metric_name"] = "parity_sectors_bP"
-                row["p50"] = "3.000"
-                row["mean"] = "3.000"
-                row["min"] = "3.000"
-                row["max"] = "3.000"
-                row["parity_sectors_bP_mean"] = "3.0000"
-                row["parity_sectors_bP_max"] = "3.0000"
-                row["amp_total_parity_mean"] = "0.7500"
-                row["amp_touched_parity_mean"] = "1.0000"
-                row["delta_goodput_gbs_p50"] = "12.0000"
-            elif axis_fn == "axis5_encode_memory_summary.csv":
-                row["metric_name"] = "encode_ns"
-                row["encode_goodput_gbs_p50"] = f"{gbs_val:.4f}"
-                if cid == "lynx":
-                    row["hot_path_alloc_max"] = "0"
-                    row["hot_path_mmap_sbrk_max"] = "0"
-                    row["peak_live_bytes"] = "1048576"
-                row["kat_pass_count"] = "7"
-                row["kat_total_count"] = "7"
-            elif axis_fn == "axis7_integrity_summary.csv":
-                row["metric_name"] = "heal_wall_ns"
-                row["detected_frac"] = "1.0000"
-                row["blind_spot_frac_of_read"] = "0.0000"
-                row["phys_overread_unchecked_bytes_mean"] = "0.00"
-                row["within_radius_recovery_rate"] = "1.0000"
-                row["max_rejected_mutated_bytes"] = "0"
-            wr.writerow(row)
-        vfs[f"{root}/summary/{axis_fn}"] = buf.getvalue()
+            if st == "OK":
+                cid = vals[col_idx["codec_id"]]
+                op = vals[col_idx["operation"]]
+                ev = vals[col_idx["evidence_kind"]]
+                vals[col_idx["n_obs"]] = "7"
+                vals[col_idx["n_blocks"]] = "7"
+                vals[col_idx["mean"]] = "800.0"
+                vals[col_idx["min"]] = "760.0"
+                vals[col_idx["p50"]] = "800.0"
+                vals[col_idx["iqr"]] = "20.0"
+                vals[col_idx["p90"]] = "820.0"
+                vals[col_idx["p95"]] = "830.0"
+                vals[col_idx["max"]] = "850.0"
+
+                if axis_fn == "axis1_io_extents_summary.csv":
+                    cut = "1.0000" if cid != "lynx" else "0.2500"
+                    vals[col_idx["phys_4k_cut_req_ratio_of_means"]] = cut
+                    vals[col_idx["phys_4k_cut_eff_ratio_of_means"]] = cut
+                    vals[col_idx["phys_4k_cut_worst_target"]] = cut
+                    vals[col_idx["phys_4k_cut_mean_of_ratios"]] = cut
+                    vals[col_idx["logical_cut_ratio_of_means"]] = cut
+                    vals[col_idx["max_helper_extents_p50"]] = "1"
+                    vals[col_idx["max_helper_extents_max"]] = "1"
+                elif axis_fn == "axis2_rebuild_walltime_summary.csv":
+                    if ev == "MEASURED":
+                        if op == "heal_auth_ec":
+                            gbs_s = "0.0285"
+                        elif cid == "cheetah_rs_ec" and vals[col_idx["geometry"]] == "10+4":
+                            gbs_s = "2.6590"
+                        elif cid != "lynx":
+                            gbs_s = "21.0000"
+                        else:
+                            gbs_s = "25.0000"
+                        vals[col_idx["cpu_goodput_target_gbs_p50"]] = gbs_s
+                        vals[col_idx["kat_pass_count"]] = "7"
+                        vals[col_idx["kat_total_count"]] = "7"
+                    else:
+                        vals[col_idx["nvme_gen4_25g_pipe_ms_p50"]] = "0.800"
+                        vals[col_idx["nvme_gen5_100g_pipe_ms_p50"]] = "0.250"
+                elif axis_fn == "axis4_overwrite_summary.csv":
+                    vals[col_idx["p50"]] = "3.000"
+                    vals[col_idx["mean"]] = "3.000"
+                    vals[col_idx["min"]] = "3.000"
+                    vals[col_idx["max"]] = "3.000"
+                    vals[col_idx["parity_sectors_bP_mean"]] = "3.0000"
+                    vals[col_idx["parity_sectors_bP_max"]] = "3.0000"
+                    vals[col_idx["amp_total_parity_mean"]] = "0.7500"
+                    vals[col_idx["amp_touched_parity_mean"]] = "1.0000"
+                    vals[col_idx["delta_goodput_gbs_p50"]] = "12.0000"
+                elif axis_fn == "axis5_encode_memory_summary.csv":
+                    vals[col_idx["encode_goodput_gbs_p50"]] = "21.0000" if cid != "lynx" else "25.0000"
+                    if cid == "lynx":
+                        vals[col_idx["hot_path_alloc_max"]] = "0"
+                        vals[col_idx["hot_path_mmap_sbrk_max"]] = "0"
+                        vals[col_idx["peak_live_bytes"]] = "1048576"
+                    vals[col_idx["kat_pass_count"]] = "7"
+                    vals[col_idx["kat_total_count"]] = "7"
+                elif axis_fn == "axis7_integrity_summary.csv":
+                    vals[col_idx["detected_frac"]] = "0.0000" if op == "auth_stripe_verify" else "1.0000"
+                    vals[col_idx["blind_spot_frac_of_read"]] = "0.0000"
+                    vals[col_idx["phys_overread_unchecked_bytes_mean"]] = "0.00"
+                    vals[col_idx["within_radius_recovery_rate"]] = "1.0000"
+                    vals[col_idx["max_rejected_mutated_bytes"]] = "0"
+
+            # Quote CSV fields containing commas (e.g. LRC geometries "(12,2,2)").
+            buf = io.StringIO()
+            csv.writer(buf, lineterminator="").writerow(vals)
+            lines_out.append(buf.getvalue())
+
+        vfs[f"{root}/{sub}/{axis_fn}"] = "\n".join(lines_out) + "\n"
 
 
 def _build_synthetic_repo_vfs(
@@ -1615,6 +2148,9 @@ def _build_synthetic_repo_vfs(
     *,
     extra_dead_slot: bool = False,
     if0_only_caller: bool = False,
+    if1_else_dead_caller: bool = False,
+    decl_only_xor: bool = False,
+    string_only_xor: bool = False,
     inject_0x11b_dot_h: bool = False,
     zero_sha: bool = False,
 ) -> None:
@@ -1652,7 +2188,7 @@ def _build_synthetic_repo_vfs(
     if inject_0x11b_dot_h:
         vfs[f"{root}/src/core/legacy_poly.h"] = "enum { kLegacyPoly = 0X11BU };\n"
 
-    need_slot = extra_dead_slot or if0_only_caller
+    need_slot = extra_dead_slot or if0_only_caller or if1_else_dead_caller
     dead_line = "    xor_fn dead_unused_slot;\n" if need_slot else ""
     vfs[f"{root}/src/core/lynx_internal.hpp"] = (
         "/* 0x11D <-> 0x11B comment ok */\n"
@@ -1665,14 +2201,26 @@ def _build_synthetic_repo_vfs(
         "using clay_fn = void (*)(unsigned char*) noexcept;\n"
         "struct ClayKernelTable {\n    unsigned isa;\n    clay_fn couple_pair;\n};\n"
     )
-    if0_call = "\n#if 0\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n" if if0_only_caller else ""
+    if decl_only_xor:
+        xor_stmt = "    void xor_dispatch(); (void)kt;\n"
+    elif string_only_xor:
+        xor_stmt = '    const char* msg = "kt.xor_acc(nullptr, nullptr, 0)"; (void)msg; (void)kt;\n'
+    else:
+        xor_stmt = '    const char* ok_doc = "migrated away from 0x11B to 0x11D"; (void)ok_doc;\n    kt.xor_acc(nullptr, nullptr, 0);\n'
+
+    dead_branch = ""
+    if if0_only_caller:
+        dead_branch = "\n#if 0\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+    elif if1_else_dead_caller:
+        dead_branch = "\n#if 1\n    int live_branch = 1; (void)live_branch;\n#else\n    kt.dead_unused_slot(nullptr, nullptr, 0);\n#endif\n"
+
     all_refs = " + ".join(list(ACTIVE_13_PROFILES.values()) + list(ARENA_9_CHALLENGERS.values()))
     vfs[f"{root}/src/profiles/lrc/lrc_active.cpp"] = (
         f"void use_all(KernelTable& kt, ClayKernelTable& ckt) {{\n"
         f"    int x = ({all_refs}); (void)x;\n"
-        f"    kt.xor_acc(nullptr, nullptr, 0);\n"
-        f"    ckt.couple_pair(nullptr);\n"
-        + if0_call
+        + xor_stmt
+        + "    ckt.couple_pair(nullptr);\n"
+        + dead_branch
         + "}\n"
     )
 
@@ -1682,12 +2230,14 @@ def run_self_test() -> int:
     base_dir = "/vfs/base"
     cand_dir = "/vfs/cand"
     _build_synthetic_results_vfs(vfs, base_dir)
-    _build_synthetic_results_vfs(vfs, cand_dir)
+    for k, v in list(vfs.items()):
+        if k.startswith(base_dir + "/"):
+            vfs[cand_dir + k[len(base_dir):]] = v
 
-    # 0. Clean baseline + incumbent pass (29 * 5 + 3 incumbent rows = 148).
+    # 0. Clean full 20,944-OK-cell baseline + incumbent pass across all 10 CSVs.
     errs, cnt = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs)
-    if errs or cnt != 148:
-        print(f"SELF-TEST FAIL [0 clean]: errs={errs}, cnt={cnt}", file=sys.stderr)
+    if errs or cnt != 20944:
+        print(f"SELF-TEST FAIL [0 clean 20944]: errs={errs[:5]}, cnt={cnt}", file=sys.stderr)
         return 1
 
     # 1. D4GK-P0-01a: Header-only baseline CSVs -> must fail closed.
@@ -1729,14 +2279,39 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [1d SKIPPED baseline]: did not reject: {errs}", file=sys.stderr)
         return 1
 
-    # 5. D4GK-P0-02: Candidate-only new engine at 10 GB/s vs 21 GB/s incumbent (0.476x) -> must fail closed,
-    #    AND candidate-only non-lynx codec on an unanchored cell cannot match itself!
-    vfs_new_slow = dict(vfs)
+    # 5. D5-P0-01a: Missing baseline rs_competitors_summary Axis 2 CSV + -50% Cheetah regression -> must fail closed!
+    vfs_no_comp = dict(vfs)
+    del vfs_no_comp[f"{base_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"]
+    vfs_no_comp[f"{cand_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"] = vfs[
+        f"{cand_dir}/rs_competitors_summary/axis2_rebuild_walltime_summary.csv"
+    ].replace(",2.6590,", ",1.3295,", 1)
+    errs_nc, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_no_comp)
+    if not any("Missing required summary CSV" in e for e in errs_nc) or not any("missing" in e.lower() for e in errs_nc):
+        print(f"SELF-TEST FAIL [1e D5-P0-01 missing competitor CSV]: did not reject: {errs_nc}", file=sys.stderr)
+        return 1
+
+    # 6. D5-P0-01b: Identical deletion of a single scenario row from BOTH baseline and candidate -> must fail closed!
+    vfs_del_both = dict(vfs)
+    trimmed_ax2 = "".join(ax2_lines[:1] + ax2_lines[2:])
+    vfs_del_both[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
+    vfs_del_both[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
+    errs_db, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_both)
+    if not any("missing 1/20953 pinned scenarios" in e for e in errs_db):
+        print(f"SELF-TEST FAIL [1f D5-P0-01 identical deletion both sides]: did not reject: {errs_db}", file=sys.stderr)
+        return 1
+
+    # 7. D4GK-P0-02 & D5-P0-02: Candidate-only new engine at 10 GB/s vs 21 GB/s incumbent (0.476x) -> fail closed,
+    #    unanchored external codec cannot match itself, AND baseline UNSUPPORTED -> candidate OK 10 GB/s -> fail closed!
+    ax2_b_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
     ax2_c_lines = vfs[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
-    sample_16_4 = [ln for ln in ax2_c_lines[1:] if ",16+4," in ln and ",lynx," in ln][0]
+    sample_16_4 = [
+        ln for ln in ax2_c_lines[1:]
+        if ",16+4," in ln and ",lynx,lynx_clay100_minimax," in ln and ",MEASURED," in ln and ",repair_single," in ln
+    ][0]
     slow_new_ln = sample_16_4.replace("lynx_clay100_minimax", "lynx_new_experimental_999").replace(
         ",25.0000,", ",10.0000,"
     )
+    vfs_new_slow = dict(vfs)
     vfs_new_slow[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
         "\n".join(ax2_c_lines + [slow_new_ln]) + "\n"
     )
@@ -1758,23 +2333,81 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [2b unanchored new ext codec self-match]: did not reject: {errs_unanch}", file=sys.stderr)
         return 1
 
-    # 6. D4GK-P0-03: L10 = 10.0, L99 = 7.0 -> 6.8 (L99/L10 = 0.680 < 0.70) -> must fail closed.
-    vfs_cliff = dict(vfs)
-    b_ax2 = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
-    c_ax2 = vfs[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
-    base_tmpl = b_ax2[1]
-    b_l10 = base_tmpl.replace(",single,", ",L10,").replace(",25.0000,", ",10.0000,")
-    b_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",7.0000,")
-    c_l10 = base_tmpl.replace(",single,", ",L10,").replace(",25.0000,", ",10.0000,")
-    c_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",6.8000,")
-    vfs_cliff[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(b_ax2 + [b_l10, b_l99]) + "\n"
-    vfs_cliff[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(c_ax2 + [c_l10, c_l99]) + "\n"
-    errs, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cliff)
-    if not any("tail/loss cliff" in e and "0.680x" in e for e in errs):
-        print(f"SELF-TEST FAIL [3 L10->L99 0.680 cliff]: did not reject: {errs}", file=sys.stderr)
+    # D5-P0-02: Same 10 GB/s new engine WITH a baseline UNSUPPORTED placeholder row -> must STILL fail closed!
+    vfs_unsup_promo = dict(vfs)
+    unsup_base_ln = slow_new_ln.replace(",OK,", ",UNSUPPORTED,")
+    vfs_unsup_promo[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_b_lines + [unsup_base_ln]) + "\n"
+    )
+    vfs_unsup_promo[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_c_lines + [slow_new_ln]) + "\n"
+    )
+    errs_up, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_unsup_promo)
+    if not any("max(incumbents)" in e for e in errs_up):
+        print(f"SELF-TEST FAIL [2c D5-P0-02 UNSUPPORTED->OK bypass]: did not reject: {errs_up}", file=sys.stderr)
         return 1
 
-    # 7. Synthetic -6% throughput regression -> must fail closed.
+    # 8. D5-P1-01: Cloning fastest heal_auth_ec (0.0285 GB/s) on (12,2,2) under a new adapter name MUST PASS
+    #    (not cross-matched against 25.0 GB/s repair_single!), while 0.0200 GB/s heal_auth_ec MUST FAIL!
+    sample_heal = [ln for ln in ax2_c_lines[1:] if ",heal_auth_ec," in ln and ",MEASURED," in ln][0]
+    old_var = sample_heal.split(",")[12]  # adapter_variant after quoted "(12,2,2)" cells
+    parsed_heal = next(csv.reader([sample_heal]))
+    col_names_ax2 = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS["axis2_rebuild_walltime_summary.csv"]
+    av_i = col_names_ax2.index("adapter_variant")
+    gbs_i = col_names_ax2.index("cpu_goodput_target_gbs_p50")
+
+    heal_clone_ok = list(parsed_heal)
+    heal_clone_ok[av_i] = "lrc_new_heal_adapter_clone"
+    buf_ok = io.StringIO()
+    csv.writer(buf_ok, lineterminator="").writerow(heal_clone_ok)
+
+    vfs_heal_ok = dict(vfs)
+    vfs_heal_ok[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_c_lines + [buf_ok.getvalue()]) + "\n"
+    )
+    errs_hok, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_heal_ok)
+    if errs_hok:
+        print(f"SELF-TEST FAIL [2d D5-P1-01 heal_auth_ec false rejection]: {errs_hok}", file=sys.stderr)
+        return 1
+
+    heal_clone_slow = list(heal_clone_ok)
+    heal_clone_slow[gbs_i] = "0.0200"
+    buf_slow = io.StringIO()
+    csv.writer(buf_slow, lineterminator="").writerow(heal_clone_slow)
+    vfs_heal_slow = dict(vfs)
+    vfs_heal_slow[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+        "\n".join(ax2_c_lines + [buf_slow.getvalue()]) + "\n"
+    )
+    errs_hslow, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_heal_slow)
+    if not any("max(incumbents)=0.0285" in e for e in errs_hslow):
+        print(f"SELF-TEST FAIL [2e D5-P1-01 slow heal_auth_ec]: did not reject: {errs_hslow}", file=sys.stderr)
+        return 1
+
+    # 9. D4GK-P0-03 & D5-P0-03: L10=10.0, L99=6.8 (0.680x) MUST fail closed alone, WITH L1=9.0, AND WITH L100=9.0!
+    base_tmpl = sample_16_4
+    b_l1 = base_tmpl.replace(",single,", ",L1,").replace(",25.0000,", ",9.0000,")
+    b_l10 = base_tmpl.replace(",single,", ",L10,").replace(",25.0000,", ",10.0000,")
+    b_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",7.0000,")
+    b_l100 = base_tmpl.replace(",single,", ",L100,").replace(",25.0000,", ",9.0000,")
+    c_l1 = b_l1
+    c_l10 = b_l10
+    c_l99 = base_tmpl.replace(",single,", ",L99,").replace(",25.0000,", ",6.8000,")
+    c_l100 = b_l100
+
+    for case_tag, b_extra, c_extra in (
+        ("L10+L99", [b_l10, b_l99], [c_l10, c_l99]),
+        ("L1+L10+L99", [b_l1, b_l10, b_l99], [c_l1, c_l10, c_l99]),
+        ("L10+L99+L100", [b_l10, b_l99, b_l100], [c_l10, c_l99, c_l100]),
+    ):
+        vfs_cliff = dict(vfs)
+        vfs_cliff[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_b_lines + b_extra) + "\n"
+        vfs_cliff[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_c_lines + c_extra) + "\n"
+        errs_cl, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_cliff)
+        if not any("L10->L99 tail/loss cliff" in e and "0.680x" in e for e in errs_cl):
+            print(f"SELF-TEST FAIL [3 {case_tag} 0.680 cliff]: did not reject: {errs_cl}", file=sys.stderr)
+            return 1
+
+    # 10. Synthetic -6% throughput regression -> must fail closed.
     vfs_reg6 = dict(vfs)
     vfs_reg6[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = vfs[
         f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"
@@ -1784,7 +2417,7 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [4 -6% throughput]: did not reject: {errs}", file=sys.stderr)
         return 1
 
-    # 8. Missing canonical contender -> must fail closed.
+    # 11. Missing canonical contender -> must fail closed.
     vfs_miss = dict(vfs)
     vfs_miss[f"{cand_dir}/summary/axis4_overwrite_summary.csv"] = "\n".join(
         ln for ln in vfs[f"{cand_dir}/summary/axis4_overwrite_summary.csv"].splitlines()
@@ -1795,7 +2428,7 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [5 missing contender]: did not reject: {errs}", file=sys.stderr)
         return 1
 
-    # 9. 0%-tolerance 4k_cut +0.4% increase -> must fail closed.
+    # 12. 0%-tolerance 4k_cut +0.4% increase -> must fail closed.
     vfs_cut = dict(vfs)
     vfs_cut[f"{cand_dir}/summary/axis1_io_extents_summary.csv"] = vfs[
         f"{cand_dir}/summary/axis1_io_extents_summary.csv"
@@ -1805,7 +2438,7 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [6 4k_cut 0%-tol]: did not reject: {errs}", file=sys.stderr)
         return 1
 
-    # 10. 0%-tolerance vtc_detect drop -> must fail closed.
+    # 13. 0%-tolerance vtc_detect drop -> must fail closed.
     vfs_vtc = dict(vfs)
     vfs_vtc[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
         f"{cand_dir}/summary/axis7_integrity_summary.csv"
@@ -1815,7 +2448,7 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [7 vtc_detect]: did not reject: {errs}", file=sys.stderr)
         return 1
 
-    # 11. D4GK-P1-01: Changed k/n/zero payload with unchanged cell_id, n_obs==0, and blank metric -> must fail closed.
+    # 14. D4GK-P1-01 & D5-P2-01: Changed k/n/zero payload, blank metric, AND blank p50 with populated min/max (no TypeError!).
     vfs_bad_geom = dict(vfs)
     vfs_bad_geom[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"] = vfs[
         f"{cand_dir}/summary/axis5_encode_memory_summary.csv"
@@ -1829,11 +2462,17 @@ def run_self_test() -> int:
         f"{cand_dir}/summary/axis5_encode_memory_summary.csv"
     ].replace(",25.0000,", ",,", 1)
     errs2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_blank_m)
-    if not errs1 or not errs2:
-        print(f"SELF-TEST FAIL [8 D4GK-P1-01]: errs1={errs1}, errs2={errs2}", file=sys.stderr)
+
+    vfs_blank_p50 = dict(vfs)
+    vfs_blank_p50[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
+        f"{cand_dir}/summary/axis7_integrity_summary.csv"
+    ].replace(",800.0,760.0,800.0,20.0,", ",800.0,760.0,,20.0,", 1)
+    errs_bp50, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_blank_p50)
+    if not errs1 or not errs2 or not any("missing/non-positive p50=''" in e for e in errs_bp50):
+        print(f"SELF-TEST FAIL [8 D4GK-P1-01 / D5-P2-01]: e1={errs1[:2]}, e2={errs2[:2]}, bp50={errs_bp50[:2]}", file=sys.stderr)
         return 1
 
-    # 12. D4GK-P1-02: Axis 7 latency 800 ns -> 1000 ns (+25%) -> must fail closed under strict <= 5%.
+    # 15. D4GK-P1-02: Axis 7 latency 800 ns -> 1000 ns (+25%) -> must fail closed under strict <= 5%.
     vfs_lat = dict(vfs)
     vfs_lat[f"{cand_dir}/summary/axis7_integrity_summary.csv"] = vfs[
         f"{cand_dir}/summary/axis7_integrity_summary.csv"
@@ -1843,10 +2482,12 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [9 Axis 7 +25% latency]: did not reject: {errs}", file=sys.stderr)
         return 1
 
-    # 13. D4GK-P1-03: Clean repo passes; #if 0-only caller, 0X11BU in src/*.h, and all-zero SHA all fail closed.
+    # 16. D4GK-P1-03 & D5-P1-02: Clean repo (including "0x11B" inside a string literal!) passes;
+    #     #if 0-only caller, #if 1 ... #else dead caller, declaration-only `void xor_dispatch();`,
+    #     string-literal `"kt.xor_acc("`, 0X11BU in src/*.h, and all-zero SHA all fail closed!
     _build_synthetic_repo_vfs(vfs, "/vfs/repo_ok")
     if check_source_repo("/vfs/repo_ok", vfs=vfs):
-        print(f"SELF-TEST FAIL [10a clean repo]: {check_source_repo('/vfs/repo_ok', vfs=vfs)}", file=sys.stderr)
+        print(f"SELF-TEST FAIL [10a clean repo with '0x11B' string]: {check_source_repo('/vfs/repo_ok', vfs=vfs)}", file=sys.stderr)
         return 1
 
     _build_synthetic_repo_vfs(vfs, "/vfs/repo_if0", if0_only_caller=True)
@@ -1855,19 +2496,37 @@ def run_self_test() -> int:
         print(f"SELF-TEST FAIL [10b #if 0 dead caller]: did not reject: {errs_if0}", file=sys.stderr)
         return 1
 
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_if1else", if1_else_dead_caller=True)
+    errs_if1e = check_source_repo("/vfs/repo_if1else", vfs=vfs)
+    if not any("Dead KernelTable slot 'dead_unused_slot'" in e for e in errs_if1e):
+        print(f"SELF-TEST FAIL [10c D5-P1-02 #if 1 #else dead caller]: did not reject: {errs_if1e}", file=sys.stderr)
+        return 1
+
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_decl_only", decl_only_xor=True)
+    errs_decl = check_source_repo("/vfs/repo_decl_only", vfs=vfs)
+    if not any("Dead KernelTable slot 'xor_acc'" in e for e in errs_decl):
+        print(f"SELF-TEST FAIL [10d D5-P1-02 decl-only xor_dispatch]: did not reject: {errs_decl}", file=sys.stderr)
+        return 1
+
+    _build_synthetic_repo_vfs(vfs, "/vfs/repo_str_only", string_only_xor=True)
+    errs_str = check_source_repo("/vfs/repo_str_only", vfs=vfs)
+    if not any("Dead KernelTable slot 'xor_acc'" in e for e in errs_str):
+        print(f"SELF-TEST FAIL [10e D5-P1-02 string-only kt.xor_acc]: did not reject: {errs_str}", file=sys.stderr)
+        return 1
+
     _build_synthetic_repo_vfs(vfs, "/vfs/repo_11bh", inject_0x11b_dot_h=True)
     errs_11b = check_source_repo("/vfs/repo_11bh", vfs=vfs)
     if not any("legacy_poly.h: banned legacy GF(2^8) polynomial literal '0X11BU'" in e for e in errs_11b):
-        print(f"SELF-TEST FAIL [10c 0X11BU in src/*.h]: did not reject: {errs_11b}", file=sys.stderr)
+        print(f"SELF-TEST FAIL [10f 0X11BU in src/*.h]: did not reject: {errs_11b}", file=sys.stderr)
         return 1
 
     _build_synthetic_repo_vfs(vfs, "/vfs/repo_zsha", zero_sha=True)
     errs_zsha = check_source_repo("/vfs/repo_zsha", vfs=vfs)
     if not any("placeholder 40-hex SHA" in e for e in errs_zsha):
-        print(f"SELF-TEST FAIL [10d zero SHA]: did not reject: {errs_zsha}", file=sys.stderr)
+        print(f"SELF-TEST FAIL [10g zero SHA]: did not reject: {errs_zsha}", file=sys.stderr)
         return 1
 
-    # 14. Ratchet violation (--max-noise-pct > 5.0 or NaN) -> must fail closed.
+    # 17. Ratchet violation (--max-noise-pct > 5.0 or NaN) -> must fail closed.
     errs_r1, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=6.0, vfs=vfs)
     errs_r2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=float("nan"), vfs=vfs)
     if not any("Ratchet violation" in e for e in errs_r1) or not any("Ratchet violation" in e for e in errs_r2):
@@ -1875,11 +2534,10 @@ def run_self_test() -> int:
         return 1
 
     print(
-        "SELF-TEST PASS: all 16 in-memory fail-closed checks verified "
-        "(D4GK-P0-01 full-matrix/no-skip/no-delete, D4GK-P0-02 >=1.00x incumbent & no self-match, "
-        "D4GK-P0-03 L10->L99 0.70x cliff, D4GK-P1-01 geometry/completeness, "
-        "D4GK-P1-02 strict <=5% latency, D4GK-P1-03 #if-0/0X11BU-in-.h/zero-SHA, "
-        "-6% goodput, 0%-tol 4k_cut & vtc_detect, >5% ratchet lock)."
+        "SELF-TEST PASS: all 26 in-memory fail-closed checks verified "
+        "(D5-P0-01 10-CSV/20953-pinned-scenarios/no-identical-delete, D5-P0-02 UNSUPPORTED->OK incumbent gate, "
+        "D5-P0-03 L1/L10/L99/L100 cliff pairs, D5-P1-01 exact op/metric/model incumbent match, "
+        "D5-P1-02 string/comment/#if-1-#else/member-call-only, D5-P2-01 blank-p50 guard, plus all D4 checks)."
     )
     return 0
 
