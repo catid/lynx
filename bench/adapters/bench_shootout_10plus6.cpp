@@ -129,8 +129,8 @@ struct LynxRow {
     uint64_t bytes_read;
     double p50_us;
     double cpu_goodput_gbs;       // 10 * S / p50_time (decimal GB/s)
-    double repair_25g_eff_mbs;    // S / (t_cpu + bytes_read / 3.125 GB/s) in MB/s (for repair_1loss_data)
-    double repair_100g_eff_mbs;   // S / (t_cpu + bytes_read / 12.5 GB/s) in MB/s (for repair_1loss_data)
+    double repair_25g_eff_mbs;    // (ecnt * S) / (t_cpu + bytes_read / 3.125 GB/s) in MB/s (1-loss & 2-loss)
+    double repair_100g_eff_mbs;   // (ecnt * S) / (t_cpu + bytes_read / 12.5 GB/s) in MB/s (1-loss & 2-loss)
 };
 
 void record_row(std::vector<LynxRow>& rows, FILE* csv_fp, const LynxRow& r) {
@@ -690,9 +690,11 @@ int main(int argc, char** argv) {
             auto goodput = [S](double us) noexcept -> double {
                 return (static_cast<double>(kK) * static_cast<double>(S)) / (us * 1e3);
             };
-            auto eff_repair_mbs = [S](double cpu_us, uint64_t read_b, double link_gbs) noexcept -> double {
+            auto eff_repair_mbs = [S](double cpu_us, uint64_t read_b, double link_gbs,
+                                      uint32_t repaired_shards = 1U) noexcept -> double {
                 const double io_us = static_cast<double>(read_b) / (link_gbs * 1e3);
-                return static_cast<double>(S) / (cpu_us + io_us);  // B/us == decimal MB/s
+                return (static_cast<double>(repaired_shards) * static_cast<double>(S)) /
+                       (cpu_us + io_us);  // B/us == decimal MB/s
             };
 
             // -----------------------------------------------------------------
@@ -825,13 +827,13 @@ int main(int argc, char** argv) {
                         all_rows, csv_fp,
                         LynxRow{cmode, S, op_name, le.name, 0U, rp_check.helper_nodes,
                                 sectors_4k, bytes_rd, p50, goodput(p50),
-                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 3.125) : 0.0,
-                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 12.5) : 0.0});
+                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 3.125, ecnt) : 0.0,
+                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 12.5, ecnt) : 0.0});
                     return true;
                 };
 
                 if (!measure_lrc_erasure("repair_1loss_data", er_1loss, 1U, true)) return 1;
-                if (!measure_lrc_erasure("repair_2loss", er_2loss, 2U, false)) return 1;
+                if (!measure_lrc_erasure("repair_2loss", er_2loss, 2U, true)) return 1;
                 if (!measure_lrc_erasure("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!measure_lrc_erasure("decode_6loss_split", er_6split, 6U, false)) return 1;
                 if (!measure_lrc_erasure("decode_6loss_cyclic", er_6cyclic, 6U, false)) return 1;
@@ -1083,8 +1085,8 @@ int main(int argc, char** argv) {
                         all_rows, csv_fp,
                         LynxRow{cmode, S, op_name, ce.name, 0U, helpers_cnt,
                                 sectors_4k, bytes_rd, p50, goodput(p50),
-                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 3.125) : 0.0,
-                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 12.5) : 0.0});
+                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 3.125, ecnt) : 0.0,
+                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 12.5, ecnt) : 0.0});
                     lynx_io_plan_destroy(bnd.plan);
                     return true;
                 };
@@ -1092,7 +1094,7 @@ int main(int argc, char** argv) {
                 const bool ok_ops =
                     measure_r6_erasure("repair_1loss_data", er_1loss,     1U, LYNX_SINGLE, true)  &&
                     measure_r6_erasure("repair_1loss_par",  er_1loss_par, 1U, LYNX_SINGLE, true)  &&
-                    measure_r6_erasure("repair_2loss",      er_2loss,     2U, LYNX_PAIR,   false) &&
+                    measure_r6_erasure("repair_2loss",      er_2loss,     2U, LYNX_PAIR,   true)  &&
                     measure_r6_erasure("decode_5loss",      er_5loss,     5U, LYNX_FULL,   false) &&
                     measure_r6_erasure("decode_6loss_split",er_6split,    6U, LYNX_FULL,   false) &&
                     measure_r6_erasure("decode_6loss_cyclic",er_6cyclic,  6U, LYNX_FULL,   false);
@@ -1133,7 +1135,7 @@ int main(int argc, char** argv) {
                 }
 
                 size_t cursor = 0U;
-                auto measure_cheetah = [&](const char* op_name, bool eff_link, auto&& body) {
+                auto measure_cheetah = [&](const char* op_name, uint32_t eff_repaired_shards, auto&& body) {
                     for (uint32_t w = 0U; w < cli.warmup; ++w) body((cursor++) % rot);
                     std::vector<double> samples;
                     samples.reserve(cli.reps);
@@ -1151,11 +1153,11 @@ int main(int argc, char** argv) {
                         all_rows, csv_fp,
                         LynxRow{cmode, S, op_name, cc.label, 0U, kK,
                                 sec_4k, rd_b, p50, goodput(p50),
-                                eff_link ? eff_repair_mbs(p50, rd_b, 3.125) : 0.0,
-                                eff_link ? eff_repair_mbs(p50, rd_b, 12.5) : 0.0});
+                                (eff_repaired_shards > 0U) ? eff_repair_mbs(p50, rd_b, 3.125, eff_repaired_shards) : 0.0,
+                                (eff_repaired_shards > 0U) ? eff_repair_mbs(p50, rd_b, 12.5, eff_repaired_shards) : 0.0});
                 };
 
-                measure_cheetah("encode", false, [&](size_t sl) {
+                measure_cheetah("encode", 0U, [&](size_t sl) {
                     const void* d_in[kK];
                     void* p_out[kRTotal];
                     const uint8_t* base = shard_ring.data() + sl * kN * S;
@@ -1189,12 +1191,12 @@ int main(int argc, char** argv) {
                             return false;
                         }
                     }
-                    measure_cheetah(op_name, eff_link, run_dec);
+                    measure_cheetah(op_name, eff_link ? ecnt : 0U, run_dec);
                     return true;
                 };
 
                 if (!measure_cheetah_dec("repair_1loss_data", er_1loss, 1U, true)) return 1;
-                if (!measure_cheetah_dec("repair_2loss", er_2loss, 2U, false)) return 1;
+                if (!measure_cheetah_dec("repair_2loss", er_2loss, 2U, true)) return 1;
                 if (!measure_cheetah_dec("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!measure_cheetah_dec("decode_6loss_split", er_6split, 6U, false)) return 1;
 
@@ -1246,7 +1248,7 @@ int main(int argc, char** argv) {
                     }
                 };
 
-                auto sweep_isal_op = [&](const char* op_name, bool eff_link, auto&& body) {
+                auto sweep_isal_op = [&](const char* op_name, uint32_t eff_repaired_shards, auto&& body) {
                     const uint64_t rd_b = static_cast<uint64_t>(kK) * S;
                     const uint64_t sec_4k = static_cast<uint64_t>(kK) * (S / 4096U);
                     // Unchunked
@@ -1266,8 +1268,8 @@ int main(int argc, char** argv) {
                             all_rows, csv_fp,
                             LynxRow{cmode, S, op_name, "isal_rs_unchunked_(10+6)", 0U, kK,
                                     sec_4k, rd_b, p50, goodput(p50),
-                                    eff_link ? eff_repair_mbs(p50, rd_b, 3.125) : 0.0,
-                                    eff_link ? eff_repair_mbs(p50, rd_b, 12.5) : 0.0});
+                                    (eff_repaired_shards > 0U) ? eff_repair_mbs(p50, rd_b, 3.125, eff_repaired_shards) : 0.0,
+                                    (eff_repaired_shards > 0U) ? eff_repair_mbs(p50, rd_b, 12.5, eff_repaired_shards) : 0.0});
                     }
                     // L1/L2 chunk sweep
                     double best_p50 = std::numeric_limits<double>::infinity();
@@ -1295,12 +1297,12 @@ int main(int argc, char** argv) {
                             all_rows, csv_fp,
                             LynxRow{cmode, S, op_name, "isal_rs_best_chunked_(10+6)", best_ch, kK,
                                     sec_4k, rd_b, best_p50, goodput(best_p50),
-                                    eff_link ? eff_repair_mbs(best_p50, rd_b, 3.125) : 0.0,
-                                    eff_link ? eff_repair_mbs(best_p50, rd_b, 12.5) : 0.0});
+                                    (eff_repaired_shards > 0U) ? eff_repair_mbs(best_p50, rd_b, 3.125, eff_repaired_shards) : 0.0,
+                                    (eff_repaired_shards > 0U) ? eff_repair_mbs(best_p50, rd_b, 12.5, eff_repaired_shards) : 0.0});
                     }
                 };
 
-                sweep_isal_op("encode", false, [&](size_t sl, size_t ch) {
+                sweep_isal_op("encode", 0U, [&](size_t sl, size_t ch) {
                     unsigned char* d_in[kK];
                     unsigned char* p_out[kRTotal];
                     uint8_t* base = shard_ring.data() + sl * kN * S;
@@ -1319,50 +1321,57 @@ int main(int argc, char** argv) {
                     for (uint32_t nd = 0U; nd < kN && sc < kK; ++nd) {
                         if (is_er[nd] == 0U) surv_idx[sc++] = nd;
                     }
+                    // Precompute ISA-L decode matrix & GFNI tables once per erasure pattern
+                    // (outside the timed loop, matching Clay-r6 pre-planned lynx_plan_repair).
+                    uint8_t bmat[kK * kK], inv[kK * kK], dec_mat[kRTotal * kK];
+                    alignas(64) uint8_t dec_tbls[kK * kRTotal * 32U];
+                    for (uint32_t i = 0U; i < kK; ++i) {
+                        const uint32_t sidx = surv_idx[i];
+                        std::memcpy(&bmat[i * kK], &cauchy_mat[sidx * kK], kK);
+                    }
+                    auto gf_mul_0x11d = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+                        uint8_t p = 0U;
+                        for (int bit = 0; bit < 8; ++bit) {
+                            if ((b & 1U) != 0U) p = static_cast<uint8_t>(p ^ a);
+                            const bool hi = (a & 0x80U) != 0U;
+                            a = static_cast<uint8_t>(a << 1U);
+                            if (hi) a = static_cast<uint8_t>(a ^ 0x1DU);
+                            b = static_cast<uint8_t>(b >> 1U);
+                        }
+                        return p;
+                    };
+                    if (gf_invert_matrix(bmat, inv, static_cast<int>(kK)) != 0) {
+                        std::fprintf(stderr, "ERROR: ISA-L gf_invert_matrix failed for %s!\n", op_name);
+                        return false;
+                    }
+                    for (uint32_t e = 0U; e < ecnt; ++e) {
+                        const uint32_t didx = erased[e];
+                        if (didx < kK) {
+                            std::memcpy(&dec_mat[e * kK], &inv[didx * kK], kK);
+                        } else {
+                            for (uint32_t c = 0U; c < kK; ++c) {
+                                uint8_t acc = 0U;
+                                for (uint32_t q = 0U; q < kK; ++q) {
+                                    acc = static_cast<uint8_t>(
+                                        acc ^ gf_mul_0x11d(cauchy_mat[didx * kK + q], inv[q * kK + c]));
+                                }
+                                dec_mat[e * kK + c] = acc;
+                            }
+                        }
+                    }
+                    ec_init_tables_gfni(static_cast<int>(kK), static_cast<int>(ecnt), dec_mat, dec_tbls);
+
                     auto run_dec = [&](size_t sl, size_t ch) {
-                        uint8_t bmat[kK * kK], inv[kK * kK], dec_mat[kRTotal * kK];
-                        alignas(64) uint8_t dec_tbls[kK * kRTotal * 32U];
                         unsigned char* surv[kK];
+                        unsigned char* outs[kRTotal];
                         uint8_t* base = shard_ring.data() + sl * kN * S;
                         uint8_t* obase = out_ring.data() + sl * kRTotal * S;
                         for (uint32_t i = 0U; i < kK; ++i) {
-                            const uint32_t sidx = surv_idx[i];
-                            std::memcpy(&bmat[i * kK], &cauchy_mat[sidx * kK], kK);
-                            surv[i] = base + static_cast<size_t>(sidx) * S;
+                            surv[i] = base + static_cast<size_t>(surv_idx[i]) * S;
                         }
-                        auto gf_mul_0x11d = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
-                            uint8_t p = 0U;
-                            for (int bit = 0; bit < 8; ++bit) {
-                                if ((b & 1U) != 0U) p = static_cast<uint8_t>(p ^ a);
-                                const bool hi = (a & 0x80U) != 0U;
-                                a = static_cast<uint8_t>(a << 1U);
-                                if (hi) a = static_cast<uint8_t>(a ^ 0x1DU);
-                                b = static_cast<uint8_t>(b >> 1U);
-                            }
-                            return p;
-                        };
-                        if (gf_invert_matrix(bmat, inv, static_cast<int>(kK)) != 0) {
-                            std::memset(obase, 0, static_cast<size_t>(ecnt) * S);
-                            return;
-                        }
-                        unsigned char* outs[kRTotal];
                         for (uint32_t e = 0U; e < ecnt; ++e) {
-                            const uint32_t didx = erased[e];
-                            if (didx < kK) {
-                                std::memcpy(&dec_mat[e * kK], &inv[didx * kK], kK);
-                            } else {
-                                for (uint32_t c = 0U; c < kK; ++c) {
-                                    uint8_t acc = 0U;
-                                    for (uint32_t q = 0U; q < kK; ++q) {
-                                        acc = static_cast<uint8_t>(
-                                            acc ^ gf_mul_0x11d(cauchy_mat[didx * kK + q], inv[q * kK + c]));
-                                    }
-                                    dec_mat[e * kK + c] = acc;
-                                }
-                            }
                             outs[e] = obase + static_cast<size_t>(e) * S;
                         }
-                        ec_init_tables_gfni(static_cast<int>(kK), static_cast<int>(ecnt), dec_mat, dec_tbls);
                         run_isal_pass(static_cast<int>(ecnt), dec_tbls, surv, outs, ch);
                     };
                     std::memset(out_ring.data(), 0x19, static_cast<size_t>(ecnt) * S);
@@ -1373,12 +1382,12 @@ int main(int argc, char** argv) {
                             return false;
                         }
                     }
-                    sweep_isal_op(op_name, eff_link, run_dec);
+                    sweep_isal_op(op_name, eff_link ? ecnt : 0U, run_dec);
                     return true;
                 };
 
                 if (!sweep_isal_dec("repair_1loss_data", er_1loss, 1U, true)) return 1;
-                if (!sweep_isal_dec("repair_2loss", er_2loss, 2U, false)) return 1;
+                if (!sweep_isal_dec("repair_2loss", er_2loss, 2U, true)) return 1;
                 if (!sweep_isal_dec("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!sweep_isal_dec("decode_6loss_split", er_6split, 6U, false)) return 1;
                 if (!sweep_isal_dec("decode_6loss_cyclic", er_6cyclic, 6U, false)) return 1;

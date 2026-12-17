@@ -365,6 +365,40 @@ SHOOTOUT_10PLUS6_CLAY_R6_OPS: Tuple[str, ...] = (
     "decode_6loss_split",
     "decode_6loss_cyclic",
 )
+# Complete 48 x 2 x 4 = 384-row candidate shootout matrix emitted by bench_shootout_10plus6.
+SHOOTOUT_10PLUS6_FULL_CANDIDATE_OPS: Dict[str, Tuple[str, ...]] = {
+    "lynx_lrc300_10_2_4": (
+        "encode", "repair_1loss_data", "repair_2loss",
+        "decode_5loss", "decode_6loss_split", "decode_6loss_cyclic",
+    ),
+    "lynx_lrc301_10_2_4": (
+        "encode", "repair_1loss_data", "repair_2loss",
+        "decode_5loss", "decode_6loss_split", "decode_6loss_cyclic",
+    ),
+    "lynx_shared16_r6_10_6": SHOOTOUT_10PLUS6_CLAY_R6_OPS,
+    "lynx_flat64_r6_10_6": SHOOTOUT_10PLUS6_CLAY_R6_OPS,
+    "cheetah_direct_rs_(10+6)": (
+        "encode", "repair_1loss_data", "repair_2loss",
+        "decode_5loss", "decode_6loss_split",
+    ),
+    "cheetah_auto_rs_(10+6)": (
+        "encode", "repair_1loss_data", "repair_2loss",
+        "decode_5loss", "decode_6loss_split",
+    ),
+    "isal_rs_unchunked_(10+6)": (
+        "encode", "repair_1loss_data", "repair_2loss",
+        "decode_5loss", "decode_6loss_split", "decode_6loss_cyclic",
+    ),
+    "isal_rs_best_chunked_(10+6)": (
+        "encode", "repair_1loss_data", "repair_2loss",
+        "decode_5loss", "decode_6loss_split", "decode_6loss_cyclic",
+    ),
+}
+EXPECTED_SHOOTOUT_10PLUS6_FULL_ROWS: int = (
+    len(SHOOTOUT_10PLUS6_CACHE_MODES)
+    * len(SHOOTOUT_10PLUS6_SIZES)
+    * sum(len(v) for v in SHOOTOUT_10PLUS6_FULL_CANDIDATE_OPS.values())
+)
 SHOOTOUT_10PLUS6_CLAY_R6_MAX_SECTORS: Dict[Tuple[str, str, int], int] = {
     # Profile 105 (SHARED16_R6): symmetric 3.50 S all-node 1-loss & 6.33 S 2-loss
     ("lynx_shared16_r6_10_6", "repair_1loss_data", 32768): 36,
@@ -1245,6 +1279,206 @@ def _parse_struct_fn_slots(header_text_nc: str, struct_name: str) -> List[str]:
     return slots
 
 
+def _extract_cpp_functions(active_src: str) -> List[Tuple[str, bool, str]]:
+    """Extract (fn_name, is_template_bool, brace_body) for C++ function definitions."""
+    fns: List[Tuple[str, bool, str]] = []
+    pat = re.compile(
+        r"(?:(template\s*<[^>{};]+>)\s*)?"
+        r"(?:(?:static|inline|constexpr|extern|LYNX_NOINLINE|__attribute__\s*\(\([^)]*\)\))\s+)*"
+        r"(?:void|[A-Za-z_][A-Za-z0-9_:<>&\*\s]*?)\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    )
+    kw_skip = {"if", "for", "while", "switch", "catch", "sizeof", "alignof", "return"}
+    pos = 0
+    n = len(active_src)
+    while pos < n:
+        m = pat.search(active_src, pos)
+        if not m:
+            break
+        fn_name = m.group(2)
+        if fn_name in kw_skip:
+            pos = m.end()
+            continue
+        i = m.end() - 1
+        depth = 0
+        while i < n:
+            ch = active_src[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        if depth != 0:
+            pos = m.end()
+            continue
+        j = i
+        while j < n:
+            mskip = re.match(
+                r"\s+|noexcept(?:\s*\([^)]*\))?|const\b|volatile\b|override\b|final\b",
+                active_src[j:],
+            )
+            if mskip:
+                j += mskip.end()
+            else:
+                break
+        if j >= n or active_src[j] != "{":
+            pos = m.end()
+            continue
+        bstart = j
+        bdepth = 0
+        k = j
+        while k < n:
+            ch = active_src[k]
+            if ch == "{":
+                bdepth += 1
+            elif ch == "}":
+                bdepth -= 1
+                if bdepth == 0:
+                    k += 1
+                    break
+            k += 1
+        if bdepth != 0:
+            pos = m.end()
+            continue
+        tmpl = m.group(1) or ""
+        is_tbool = bool(re.search(r"\bbool\b", tmpl))
+        fns.append((fn_name, is_tbool, active_src[bstart:k]))
+        pos = k
+    return fns
+
+
+def _has_active_fn_definition(active_src: str, fn_sym: str) -> bool:
+    """Return True iff `void <fn_sym>(...) { ... }` has a non-empty definition body (rejects forward decls)."""
+    sig_re = re.compile(r"\bvoid\s+" + re.escape(fn_sym) + r"\s*\(")
+    n = len(active_src)
+    for m in sig_re.finditer(active_src):
+        i = m.end() - 1
+        depth = 0
+        while i < n:
+            ch = active_src[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        if depth != 0:
+            continue
+        j = i
+        while j < n:
+            mskip = re.match(
+                r"\s+|noexcept(?:\s*\([^)]*\))?|const\b|volatile\b|override\b|final\b",
+                active_src[j:],
+            )
+            if mskip:
+                j += mskip.end()
+            else:
+                break
+        if j >= n or active_src[j] != "{":
+            continue
+        bdepth = 0
+        k = j
+        while k < n:
+            ch = active_src[k]
+            if ch == "{":
+                bdepth += 1
+            elif ch == "}":
+                bdepth -= 1
+                if bdepth == 0:
+                    k += 1
+                    break
+            k += 1
+        if bdepth == 0 and active_src[j + 1 : k - 1].strip():
+            return True
+    return False
+
+
+def _audit_nt_stream_fences(rel: str, active_src: str) -> List[str]:
+    """Verify every streaming path invoking _mm512_stream_si512 executes a trailing _mm_sfence() barrier."""
+    errs: List[str] = []
+    if not re.search(r"\b_mm512_stream_si512\s*\(", active_src):
+        return errs
+    fns = _extract_cpp_functions(active_src)
+    by_name: Dict[str, Tuple[bool, str]] = {name: (is_tb, body) for name, is_tb, body in fns}
+    streams: Set[str] = {
+        name for name, (_is_tb, body) in by_name.items() if re.search(r"\b_mm512_stream_si512\s*\(", body)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, (_is_tb, body) in by_name.items():
+            if name in streams:
+                continue
+            for callee in streams:
+                if re.search(r"\b" + re.escape(callee) + r"\s*(?:<\s*(?!false\b)[^>;]+>\s*)?\(", body):
+                    streams.add(name)
+                    changed = True
+                    break
+
+    def _is_self_fenced(name: str) -> bool:
+        _is_tb, body = by_name[name]
+        sf_matches = list(re.finditer(r"\b_mm_sfence\s*\(", body))
+        if not sf_matches:
+            return False
+        last_sf = sf_matches[-1].start()
+        first_st: Optional[int] = None
+        last_st = -1
+        for m in re.finditer(r"\b_mm512_stream_si512\s*\(", body):
+            first_st = m.end() if first_st is None else min(first_st, m.end())
+            last_st = max(last_st, m.end())
+        for callee in streams:
+            if callee == name:
+                continue
+            for m in re.finditer(r"\b" + re.escape(callee) + r"\s*(?:<\s*(?!false\b)[^>;]+>\s*)?\(", body):
+                first_st = m.end() if first_st is None else min(first_st, m.end())
+                last_st = max(last_st, m.end())
+        if first_st is None or last_st < 0 or last_sf < last_st:
+            return False
+        if re.search(r"\breturn\b", body[first_st:last_sf]):
+            return False
+        return True
+
+    self_fenced: Set[str] = {name for name in streams if _is_self_fenced(name)}
+    non_tmpl_streamers = [name for name, (is_tb, _b) in by_name.items() if (not is_tb) and (name in streams)]
+    if not non_tmpl_streamers:
+        errs.append(f"{rel}: uses _mm512_stream_si512() NT stores with 0 non-template streaming entrypoints found")
+        return errs
+
+    for name in non_tmpl_streamers:
+        _is_tb, body = by_name[name]
+        if re.search(r"\b_mm512_stream_si512\s*\(", body) and name not in self_fenced:
+            errs.append(
+                f"{rel}:{name}: direct _mm512_stream_si512() NT stores missing trailing _mm_sfence() barriers"
+            )
+        for callee in sorted(streams):
+            if callee == name or callee in self_fenced:
+                continue
+            for m in re.finditer(r"\b" + re.escape(callee) + r"\s*(?:<\s*(?!false\b)[^>;]+>\s*)?\(", body):
+                tail = body[m.end():]
+                depth = 0
+                block_tail_end = len(tail)
+                for idx_c, ch in enumerate(tail):
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        if depth == 0:
+                            block_tail_end = idx_c
+                            break
+                        depth -= 1
+                block_tail = tail[:block_tail_end]
+                m_sf = re.search(r"\b_mm_sfence\s*\(", block_tail)
+                if not m_sf or re.search(r"\breturn\b", block_tail[:m_sf.start()]):
+                    errs.append(
+                        f"{rel}:{name}: invokes unfenced streaming helper {callee}() without trailing _mm_sfence() barriers"
+                    )
+    return errs
+
+
 def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[str]:
     """Mechanically enforce AGENTS.md Section 3 Lynx Repo Spec Anchor."""
     errors: List[str] = []
@@ -1541,36 +1775,63 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
                     errors.append(
                         f"src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp missing function binding for ClayR6KernelTable slot {slot!r}"
                     )
-            if vfs is None:
-                for isa_sfx, isa_enum in zip(EXPECTED_CLAY_R6_ISAS, EXPECTED_CLAY_R6_DISPATCH_ISA_ENUMS):
-                    if not re.search(r"LYNX_CLAY_R6_DEFINE_TABLE\s*\(\s*" + re.escape(isa_enum) + r"\s*,\s*" + re.escape(isa_sfx) + r"\s*\)", clay_r6_disp_act):
+            # Verify exact table instantiations AND exact per-case dispatch return mapping for all 7 ISAs.
+            defined_tables: Dict[Tuple[str, str], str] = {}
+            for m_tbl in re.finditer(
+                r"ClayR6KernelTable\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*LYNX_CLAY_R6_DEFINE_TABLE\s*\(\s*(LYNX_ISA_[A-Z0-9_]+)\s*,\s*([a-z0-9_]+)\s*\)",
+                clay_r6_disp_act,
+            ):
+                defined_tables[(m_tbl.group(2), m_tbl.group(3))] = m_tbl.group(1)
+            disp_fns = {n: b for n, _tb, b in _extract_cpp_functions(clay_r6_disp_act)}
+            disp_body = disp_fns.get("clay_r6_kernel_table_for_isa", "")
+            if not disp_body:
+                errors.append(
+                    "src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp missing clay_r6_kernel_table_for_isa() definition"
+                )
+            for isa_sfx, isa_enum in zip(EXPECTED_CLAY_R6_ISAS, EXPECTED_CLAY_R6_DISPATCH_ISA_ENUMS):
+                tbl_var = defined_tables.get((isa_enum, isa_sfx))
+                if tbl_var is None:
+                    errors.append(
+                        f"src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp missing table instantiation for ({isa_enum}, {isa_sfx})"
+                    )
+                elif disp_body:
+                    m_case = re.search(
+                        r"\bcase\s+" + re.escape(isa_enum) + r"\s*:(.*?)(?=\bcase\b|\bdefault\s*:|\})",
+                        disp_body,
+                        flags=re.S,
+                    )
+                    if not m_case:
                         errors.append(
-                            f"src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp missing table instantiation for ({isa_enum}, {isa_sfx})"
+                            f"src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp missing switch branch for {isa_enum}"
                         )
+                    else:
+                        m_ret = re.search(r"\breturn\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*;", m_case.group(1))
+                        if not m_ret or m_ret.group(1) != tbl_var:
+                            got = m_ret.group(1) if m_ret else "<none>"
+                            errors.append(
+                                f"src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp wrong table returned for "
+                                f"{isa_enum}: got &{got}, expected &{tbl_var}"
+                            )
 
-        if vfs is None and clay_r6_slots:
+        if clay_r6_slots:
             for isa_sfx in EXPECTED_CLAY_R6_ISAS:
                 tu_rel = f"src/profiles/clay_r6/clay_r6_kernels_{isa_sfx}.cpp"
                 tu_act = active_by_rel.get(tu_rel)
                 if not tu_act:
-                    errors.append(f"{tu_rel} missing")
+                    if vfs is None:
+                        errors.append(f"{tu_rel} missing")
                     continue
                 for slot in clay_r6_slots:
                     fn_sym = f"clay_r6_{slot}_{isa_sfx}"
-                    if not re.search(r"\bvoid\s+" + re.escape(fn_sym) + r"\s*\(", tu_act):
-                        errors.append(f"{tu_rel} missing active kernel definition {fn_sym}(...)")
+                    if not _has_active_fn_definition(tu_act, fn_sym):
+                        errors.append(
+                            f"{tu_rel} missing active kernel definition body {fn_sym}(...) {{ ... }} (forward decl rejected)"
+                        )
 
         for rel, txt in sorted(active_by_rel.items()):
             if not rel.startswith("src/profiles/clay_r6/clay_r6_kernels_") or not rel.endswith(".cpp"):
                 continue
-            if re.search(r"\b_mm512_stream_si512\s*\(", txt):
-                sfence_cnt = len(re.findall(r"\b_mm_sfence\s*\(", txt))
-                min_sfence = len(clay_r6_slots) if (vfs is None and clay_r6_slots) else 1
-                if sfence_cnt < min_sfence:
-                    errors.append(
-                        f"{rel}: uses _mm512_stream_si512 NT stores with insufficient _mm_sfence() barriers "
-                        f"(found {sfence_cnt}, require >= {min_sfence})"
-                    )
+            errors.extend(_audit_nt_stream_fences(rel, txt))
 
     return errors
 
@@ -2682,14 +2943,54 @@ def _load_shootout_10plus6_csv(
                 f"{lbl} | cpu_goodput_gbs={gbs:.4f} inconsistent with p50_us={p50_us:.3f} (expected {exp_gbs:.4f})"
             )
             continue
+        # Information-theoretic / cut-set physical lower bounds on helpers, bytes_read & 4 KiB sectors.
+        is_lrc_cont = cont in ("lynx_lrc300_10_2_4", "lynx_lrc301_10_2_4")
+        is_r6_cont = cont in SHOOTOUT_10PLUS6_CLAY_R6_CONTENDERS
+        if is_lrc_cont and op == "repair_1loss_data":
+            min_helpers = 5
+            min_logical_b = 5 * s_b
+        elif is_r6_cont and (op == "repair_1loss_data" or (op == "repair_1loss_par" and cont == "lynx_shared16_r6_10_6")):
+            # Dimakis MSR cut-set lower bound for (n=16, k=10, d<=15): d/(d-k+1)*S = 2.5*S
+            min_helpers = 10
+            min_logical_b = (5 * s_b + 1) // 2
+        elif is_r6_cont and op == "repair_2loss":
+            # Cooperative MSR cut-set lower bound for (n=16, k=10, d<=14): 2*d/(d-k+2)*S = (14/3)*S
+            min_helpers = 10
+            min_logical_b = (14 * s_b + 2) // 3
+        else:
+            min_helpers = 10
+            min_logical_b = 10 * s_b
+        min_sec_4k = (min_logical_b + 4095) // 4096
+        if helpers < min_helpers or helpers > 15:
+            errors.append(
+                f"{lbl} | physically invalid helpers_read={helpers} (expected in [{min_helpers}, 15])"
+            )
+            continue
+        if bytes_rd < min_logical_b:
+            errors.append(
+                f"{lbl} | physical read lower-bound violation: bytes_read={bytes_rd} < min_logical={min_logical_b}"
+            )
+            continue
+        if sec_4k < min_sec_4k:
+            errors.append(
+                f"{lbl} | physical 4 KiB sector lower-bound violation: nvme_4k_sectors_read={sec_4k} < min={min_sec_4k}"
+            )
+            continue
         if sec_4k * 4096 < bytes_rd:
             errors.append(
                 f"{lbl} | physical 4 KiB accounting under-report: {sec_4k}*4096 < bytes_read={bytes_rd}"
             )
             continue
-        if op in ("repair_1loss_data", "repair_1loss_par"):
-            exp_eff25 = float(s_b) / (p50_us + float(bytes_rd) / (3.125 * 1e3))
-            exp_eff100 = float(s_b) / (p50_us + float(bytes_rd) / (12.5 * 1e3))
+        max_sector_slack = 2 * helpers * 4095
+        if (sec_4k * 4096 - bytes_rd) > max_sector_slack:
+            errors.append(
+                f"{lbl} | inconsistent 4 KiB sector vs byte accounting: {sec_4k}*4096 - {bytes_rd} > {max_sector_slack}"
+            )
+            continue
+        if op in ("repair_1loss_data", "repair_1loss_par", "repair_2loss"):
+            repaired_shards = 2.0 if op == "repair_2loss" else 1.0
+            exp_eff25 = (repaired_shards * float(s_b)) / (p50_us + float(bytes_rd) / (3.125 * 1e3))
+            exp_eff100 = (repaired_shards * float(s_b)) / (p50_us + float(bytes_rd) / (12.5 * 1e3))
             if eff25 <= 0.0 or abs(eff25 - exp_eff25) / max(exp_eff25, 1e-12) > 0.005:
                 errors.append(
                     f"{lbl} | repair_25g_eff_mbs={eff25:.2f} inconsistent with (p50_us, bytes_read) (expected {exp_eff25:.2f})"
@@ -2748,7 +3049,15 @@ def compare_shootout_10plus6_csv(
     if errors:
         return errors, 0
 
-    # 1. Require full 2 x 4 matrix coverage across all 6 incumbent contenders in candidate (and baseline if provided).
+    # 1. Require exact shootout matrix completeness (full 384-row candidate grid when require_clay_r6=True;
+    #    pinned 192-row incumbent grid on baseline CSVs; reject partial subsets & substituted keys).
+    expected_full_keys: Set[Tuple[str, int, str, str]] = {
+        (cmode, s_b, op, cont)
+        for cmode in SHOOTOUT_10PLUS6_CACHE_MODES
+        for s_b in SHOOTOUT_10PLUS6_SIZES
+        for cont, ops in SHOOTOUT_10PLUS6_FULL_CANDIDATE_OPS.items()
+        for op in ops
+    }
     for cmode in SHOOTOUT_10PLUS6_CACHE_MODES:
         for s_b in SHOOTOUT_10PLUS6_SIZES:
             for cont, req_ops in SHOOTOUT_10PLUS6_INCUMBENT_OPS.items():
@@ -2758,6 +3067,26 @@ def compare_shootout_10plus6_csv(
                         errors.append(f"[shootout_candidate] Missing incumbent cell {cmode}/S={s_b}/{op}/{cont}")
                     if baseline_csv is not None and key not in base_rows:
                         errors.append(f"[shootout_baseline] Missing pinned incumbent cell {cmode}/S={s_b}/{op}/{cont}")
+    for extra_key in sorted(set(cand_rows) - expected_full_keys):
+        cmode, s_b, op, cont = extra_key
+        errors.append(
+            f"[shootout_candidate] Unexpected/substituted shootout cell {cmode}/S={s_b}/{op}/{cont}"
+        )
+    if require_clay_r6:
+        for req_key in sorted(expected_full_keys - set(cand_rows)):
+            cmode, s_b, op, cont = req_key
+            if cont in SHOOTOUT_10PLUS6_CLAY_R6_CONTENDERS:
+                continue  # reported with Clay-r6 context below
+            if op in SHOOTOUT_10PLUS6_INCUMBENT_OPS.get(cont, ()):
+                continue  # already reported as missing incumbent cell above
+            errors.append(
+                f"[shootout_candidate] Incomplete 384-row shootout grid: missing cell {cmode}/S={s_b}/{op}/{cont}"
+            )
+        if len(cand_rows) != EXPECTED_SHOOTOUT_10PLUS6_FULL_ROWS:
+            errors.append(
+                f"[shootout_candidate] Incomplete 384-row shootout grid: got {len(cand_rows)} rows, "
+                f"expected exact {EXPECTED_SHOOTOUT_10PLUS6_FULL_ROWS}"
+            )
 
     # 2. Require full 2 x 4 x 7 = 56 rows for EACH Clay-r6 profile (105 & 106) + exact 0%-tolerance I/O invariants.
     if require_clay_r6:
@@ -3097,6 +3426,9 @@ def _build_synthetic_repo_vfs(
     clay_r6_missing_dispatch_isa: Optional[str] = None,
     clay_r6_missing_dispatch_slot_bind: bool = False,
     clay_r6_missing_sfence: bool = False,
+    clay_r6_wrong_dispatch_table: bool = False,
+    clay_r6_neon_forward_decl: bool = False,
+    clay_r6_hidden_missing_sfence: bool = False,
 ) -> None:
     root = _norm_p(root).rstrip("/")
     vfs[f"{root}/AGENTS.md"] = (
@@ -3216,30 +3548,71 @@ def _build_synthetic_repo_vfs(
         + r6_extra_slot
         + "};\n"
     )
-    disp_isas = [
-        e for e in EXPECTED_CLAY_R6_DISPATCH_ISA_ENUMS if e != clay_r6_missing_dispatch_isa
+    disp_pairs = [
+        (sfx, enum)
+        for sfx, enum in zip(EXPECTED_CLAY_R6_ISAS, EXPECTED_CLAY_R6_DISPATCH_ISA_ENUMS)
+        if enum != clay_r6_missing_dispatch_isa
     ]
     bind_lines = []
     if not clay_r6_missing_dispatch_slot_bind:
         bind_lines.append("    &clay_r6_xorsym_20mul_10to6_##SUFFIX,")
         if r6_need_extra:
             bind_lines.append("    &clay_r6_dead_r6_slot_##SUFFIX,")
+    tbl_defs = [
+        f"constexpr ClayR6KernelTable kClayR6Tbl_{sfx} = LYNX_CLAY_R6_DEFINE_TABLE({enum}, {sfx});"
+        for sfx, enum in disp_pairs
+    ]
+    case_lines = []
+    for sfx, enum in disp_pairs:
+        ret_sfx = "scalar" if (clay_r6_wrong_dispatch_table and enum == "LYNX_ISA_AVX512_GFNI") else sfx
+        case_lines.append(f"        case {enum}: return &kClayR6Tbl_{ret_sfx};")
     vfs[f"{root}/src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp"] = (
         "#define LYNX_CLAY_R6_DEFINE_TABLE(E, SUFFIX) { E, \\\n"
         + " \\\n".join(bind_lines)
         + " }\n"
-        + "\n".join(f"int t_{i} = {e};" for i, e in enumerate(disp_isas))
-        + "\n"
+        + "\n".join(tbl_defs)
+        + "\nconst ClayR6KernelTable* clay_r6_kernel_table_for_isa(LynxCpuIsa isa) noexcept {\n"
+        + "    switch (isa) {\n"
+        + "\n".join(case_lines)
+        + "\n        default: return nullptr;\n    }\n}\n"
     )
     self_call = "    kt->dead_r6_slot(nullptr);\n" if clay_r6_self_only_caller else ""
-    sfence_stmt = "" if clay_r6_missing_sfence else "    _mm_sfence();\n"
-    vfs[f"{root}/src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp"] = (
-        "void clay_r6_xorsym_20mul_10to6_avx512_gfni(ClayR6KernelTable* kt) {\n"
-        "    _mm512_stream_si512(nullptr, v);\n"
-        + sfence_stmt
-        + self_call
-        + "}\n"
-    )
+    if clay_r6_hidden_missing_sfence:
+        vfs[f"{root}/src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp"] = (
+            "template <bool kStream> static inline void gfni_st(void* p) noexcept {\n"
+            "    if constexpr (kStream) { _mm512_stream_si512(p, v); }\n"
+            "}\n"
+            "template <bool kStream> static void helper_a(void* p) noexcept {\n"
+            "    gfni_st<kStream>(p);\n"
+            "    if constexpr (kStream) { _mm_sfence(); _mm_sfence(); }\n"
+            "}\n"
+            "template <bool kStream> static void helper_b(void* p) noexcept {\n"
+            "    gfni_st<kStream>(p);\n"
+            "}\n"
+            "void clay_r6_xorsym_20mul_10to6_avx512_gfni(ClayR6KernelTable* kt) noexcept {\n"
+            "    helper_a<true>(kt);\n"
+            "    helper_b<true>(kt);\n"
+            "}\n"
+        )
+    else:
+        sfence_stmt = "" if clay_r6_missing_sfence else "    _mm_sfence();\n"
+        vfs[f"{root}/src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp"] = (
+            "void clay_r6_xorsym_20mul_10to6_avx512_gfni(ClayR6KernelTable* kt) noexcept {\n"
+            "    _mm512_stream_si512(nullptr, v);\n"
+            + sfence_stmt
+            + self_call
+            + "}\n"
+        )
+    if clay_r6_neon_forward_decl:
+        vfs[f"{root}/src/profiles/clay_r6/clay_r6_kernels_neon.cpp"] = (
+            "void clay_r6_xorsym_20mul_10to6_neon(void*) noexcept;\n"
+        )
+    else:
+        extra_neon = "void clay_r6_dead_r6_slot_neon(void* p) noexcept { (void)p; }\n" if r6_need_extra else ""
+        vfs[f"{root}/src/profiles/clay_r6/clay_r6_kernels_neon.cpp"] = (
+            "void clay_r6_xorsym_20mul_10to6_neon(void* p) noexcept { (void)p; }\n"
+            + extra_neon
+        )
     r6_if0_call = "\n#if 0\n    kt->dead_r6_slot(nullptr);\n#endif\n" if clay_r6_if0_only_caller else ""
     vfs[f"{root}/src/profiles/clay_r6/clay_r6_engine.cpp"] = (
         "void run_clay_r6(ClayR6KernelTable* kt) {\n"
@@ -4009,6 +4382,8 @@ def run_self_test() -> int:
             include_clay_r6: bool = True,
             overrides: Optional[Dict[Tuple[str, int, str, str], Dict[str, object]]] = None,
             drop_key: Optional[Tuple[str, int, str, str]] = None,
+            subset_312: bool = False,
+            extra_row: Optional[Dict[str, object]] = None,
         ) -> str:
             buf = io.StringIO()
             w = csv.DictWriter(buf, fieldnames=SHOOTOUT_10PLUS6_COLS, lineterminator="\n")
@@ -4021,8 +4396,13 @@ def run_self_test() -> int:
                     return
                 bytes_rd = sec4k * 4096
                 p50 = (10.0 * float(s_b)) / (gbs_val * 1e3)
-                eff25 = (float(s_b) / (p50 + float(bytes_rd) / (3.125 * 1e3))) if op in ("repair_1loss_data", "repair_1loss_par") else 0.0
-                eff100 = (float(s_b) / (p50 + float(bytes_rd) / (12.5 * 1e3))) if op in ("repair_1loss_data", "repair_1loss_par") else 0.0
+                if op in ("repair_1loss_data", "repair_1loss_par", "repair_2loss"):
+                    rep_sh = 2.0 if op == "repair_2loss" else 1.0
+                    eff25 = (rep_sh * float(s_b)) / (p50 + float(bytes_rd) / (3.125 * 1e3))
+                    eff100 = (rep_sh * float(s_b)) / (p50 + float(bytes_rd) / (12.5 * 1e3))
+                else:
+                    eff25 = 0.0
+                    eff100 = 0.0
                 rec: Dict[str, object] = {
                     "cache_mode": cmode,
                     "shard_bytes": s_b,
@@ -4046,16 +4426,26 @@ def run_self_test() -> int:
                 for s_b in SHOOTOUT_10PLUS6_SIZES:
                     rs_sec = 10 * (s_b // 4096)
                     lrc_sec = 5 * (s_b // 4096)
-                    for cont, ops in SHOOTOUT_10PLUS6_INCUMBENT_OPS.items():
+                    inc_map = (
+                        SHOOTOUT_10PLUS6_INCUMBENT_OPS
+                        if (not include_clay_r6 or subset_312)
+                        else {c: ops for c, ops in SHOOTOUT_10PLUS6_FULL_CANDIDATE_OPS.items() if c not in SHOOTOUT_10PLUS6_CLAY_R6_CONTENDERS}
+                    )
+                    for cont, ops in inc_map.items():
                         is_lrc = cont.startswith("lynx_lrc")
                         is_isal = cont.startswith("isal_rs")
                         base_gbs = 45.0 if is_isal else (60.0 if is_lrc else 55.0)
                         for op in ops:
                             h = 5 if (is_lrc and op == "repair_1loss_data") else 10
                             sec = lrc_sec if (is_lrc and op == "repair_1loss_data") else rs_sec
-                            g = (120.0 if (op == "repair_1loss_data" and not is_lrc) else (240.0 if op == "repair_1loss_data" else base_gbs)) * cold_scale
+                            if op == "repair_1loss_data":
+                                g = (240.0 if is_lrc else 120.0) * cold_scale
+                            elif op == "repair_2loss":
+                                g = (80.0 if is_isal else 85.0) * cold_scale
+                            else:
+                                g = base_gbs * cold_scale
                             _emit(cmode, s_b, op, cont, h, sec, g, chunk=(8192 if "best_chunked" in cont else 0))
-                        if is_isal:
+                        if is_isal and subset_312 and cmode == "cold":
                             _emit(cmode, s_b, "repair_2loss", cont, 10, rs_sec, 80.0 * cold_scale, chunk=(8192 if "best_chunked" in cont else 0))
                     if include_clay_r6:
                         for cont in SHOOTOUT_10PLUS6_CLAY_R6_CONTENDERS:
@@ -4076,6 +4466,8 @@ def run_self_test() -> int:
                                 else:
                                     g = 22.0 * cold_scale
                                 _emit(cmode, s_b, op, cont, h, sec, g)
+            if extra_row is not None:
+                w.writerow(extra_row)
             return buf.getvalue()
 
         s_base_p = "/vfs/shootout/base_10p6.csv"
@@ -4084,7 +4476,7 @@ def run_self_test() -> int:
         vfs[s_cand_p] = _build_synth_shootout_csv(include_clay_r6=True)
 
         errs_s_ok, cnt_s_ok = compare_shootout_10plus6_csv(s_cand_p, s_base_p, max_noise_pct=5.0, vfs=vfs)
-        _expect(not errs_s_ok and cnt_s_ok == 208, "13m clean 10+6 shootout baseline -> Clay-r6 candidate passes", (errs_s_ok, cnt_s_ok))
+        _expect(not errs_s_ok and cnt_s_ok == 192, "13m clean 10+6 shootout 192-row pinned baseline -> 384-row Clay-r6 candidate passes", (errs_s_ok, cnt_s_ok))
 
         vfs["/vfs/shootout/miss_r6.csv"] = _build_synth_shootout_csv(
             include_clay_r6=True, drop_key=("cold", 65536, "repair_1loss_par", "lynx_shared16_r6_10_6")
@@ -4181,10 +4573,13 @@ def run_self_test() -> int:
         # 13w: Cold 2-loss < 1.00x ISA-L -> FAIL
         r2_slow_gbs = 15.0
         r2_slow_p50 = (10.0 * 65536.0) / (r2_slow_gbs * 1e3)
+        r2_slow_b = 104 * 4096
         vfs["/vfs/shootout/r2_cold_slow.csv"] = _build_synth_shootout_csv(
             include_clay_r6=True,
             overrides={("cold", 65536, "repair_2loss", "lynx_flat64_r6_10_6"): {
                 "p50_us": f"{r2_slow_p50:.3f}", "cpu_goodput_gbs": f"{r2_slow_gbs:.4f}",
+                "repair_25g_eff_mbs": f"{(2.0 * 65536.0) / (r2_slow_p50 + r2_slow_b / 3125.0):.2f}",
+                "repair_100g_eff_mbs": f"{(2.0 * 65536.0) / (r2_slow_p50 + r2_slow_b / 12500.0):.2f}",
             }},
         )
         errs_r2s, _ = compare_shootout_10plus6_csv("/vfs/shootout/r2_cold_slow.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
@@ -4210,6 +4605,79 @@ def run_self_test() -> int:
         )
         errs_delb, _ = compare_shootout_10plus6_csv("/vfs/shootout/del_base.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
         _expect(any("DELETED baseline row missing" in e for e in errs_delb), "13y deleted baseline shootout row fails", errs_delb)
+
+        # 13z1..13z8: P2-R2-1 Tightened Checker Self-Tests (384-row grid, physical read floor, dispatch/def/per-fn sfence)
+        # 13z1: Dispatcher returning wrong ISA table -> FAIL
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_r6_wrong_disp", clay_r6_wrong_dispatch_table=True)
+        errs_wdisp = check_source_repo("/vfs/repo_r6_wrong_disp", vfs=vfs)
+        _expect(any("wrong table returned for LYNX_ISA_AVX512_GFNI" in e for e in errs_wdisp), "13z1 wrong ISA dispatch table fails", errs_wdisp)
+
+        # 13z2: NEON forward declaration substituted for definition -> FAIL
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_r6_neon_fwd", clay_r6_neon_forward_decl=True)
+        errs_nfwd = check_source_repo("/vfs/repo_r6_neon_fwd", vfs=vfs)
+        _expect(any("missing active kernel definition body clay_r6_xorsym_20mul_10to6_neon" in e for e in errs_nfwd), "13z2 NEON forward declaration fails", errs_nfwd)
+
+        # 13z3: Missing _mm_sfence() concealed by duplicate _mm_sfence() in another function -> FAIL
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_r6_hid_sf", clay_r6_hidden_missing_sfence=True)
+        errs_hsf = check_source_repo("/vfs/repo_r6_hid_sf", vfs=vfs)
+        _expect(any("invokes unfenced streaming helper helper_b()" in e for e in errs_hsf), "13z3 duplicate _mm_sfence() cannot mask unfenced streaming helper", errs_hsf)
+
+        # 13z4: Partial 312-row shootout subset (passing all perf thresholds) -> FAIL
+        vfs["/vfs/shootout/subset_312.csv"] = _build_synth_shootout_csv(include_clay_r6=True, subset_312=True)
+        errs_312, _ = compare_shootout_10plus6_csv("/vfs/shootout/subset_312.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
+        _expect(any("Incomplete 384-row shootout grid: got 312 rows, expected exact 384" in e for e in errs_312), "13z4 partial 312-row shootout subset fails", errs_312)
+
+        # 13z5: Substituted / unexpected shootout row key -> FAIL
+        p50_sub = (10.0 * 32768.0) / (50.0 * 1e3)
+        vfs["/vfs/shootout/subst_key.csv"] = _build_synth_shootout_csv(
+            include_clay_r6=True,
+            extra_row={
+                "cache_mode": "warm", "shard_bytes": 32768, "op": "repair_bogus",
+                "contender": "lynx_shared16_r6_10_6", "chunk_bytes": 0, "helpers_read": 10,
+                "nvme_4k_sectors_read": 80, "bytes_read": 327680,
+                "p50_us": f"{p50_sub:.3f}", "cpu_goodput_gbs": "50.0000",
+                "repair_25g_eff_mbs": "0.00", "repair_100g_eff_mbs": "0.00",
+            },
+        )
+        errs_sub, _ = compare_shootout_10plus6_csv("/vfs/shootout/subst_key.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
+        _expect(any("Unexpected/substituted shootout cell warm/S=32768/repair_bogus/lynx_shared16_r6_10_6" in e for e in errs_sub), "13z5 substituted shootout key fails", errs_sub)
+
+        # 13z6: Bogus bytes_read=1 on repair_1loss_data -> FAIL
+        b1_p50 = (10.0 * 32768.0) / (190.0 * 1e3)
+        vfs["/vfs/shootout/bytes_read_1.csv"] = _build_synth_shootout_csv(
+            include_clay_r6=True,
+            overrides={("warm", 32768, "repair_1loss_data", "lynx_shared16_r6_10_6"): {
+                "bytes_read": 1,
+                "repair_25g_eff_mbs": f"{32768.0 / (b1_p50 + 1.0 / 3125.0):.2f}",
+                "repair_100g_eff_mbs": f"{32768.0 / (b1_p50 + 1.0 / 12500.0):.2f}",
+            }},
+        )
+        errs_b1, _ = compare_shootout_10plus6_csv("/vfs/shootout/bytes_read_1.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
+        _expect(any("physical read lower-bound violation: bytes_read=1 < min_logical=81920" in e for e in errs_b1), "13z6 bogus bytes_read=1 fails", errs_b1)
+
+        # 13z7: Missing/zero repair_25g_eff_mbs on repair_2loss -> FAIL
+        vfs["/vfs/shootout/r2_zero_eff.csv"] = _build_synth_shootout_csv(
+            include_clay_r6=True,
+            overrides={("cold", 65536, "repair_2loss", "lynx_shared16_r6_10_6"): {
+                "repair_25g_eff_mbs": "0.00", "repair_100g_eff_mbs": "0.00",
+            }},
+        )
+        errs_r2z, _ = compare_shootout_10plus6_csv("/vfs/shootout/r2_zero_eff.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
+        _expect(any("repair_25g_eff_mbs=0.00 inconsistent" in e for e in errs_r2z), "13z7 zero repair_2loss eff_mbs fails", errs_r2z)
+
+        # 13z8: Valid partial-sector logical byte accounting (3.5*S bytes within 36 4K sectors across 13 helpers) -> PASS
+        part_b = 114688  # exact 3.5 * 32768; 36*4096 - 114688 = 32768 <= 2*13*4095
+        part_p50 = (10.0 * 32768.0) / (190.0 * 1e3)
+        vfs["/vfs/shootout/partial_sec_ok.csv"] = _build_synth_shootout_csv(
+            include_clay_r6=True,
+            overrides={("warm", 32768, "repair_1loss_data", "lynx_shared16_r6_10_6"): {
+                "bytes_read": part_b,
+                "repair_25g_eff_mbs": f"{32768.0 / (part_p50 + part_b / 3125.0):.2f}",
+                "repair_100g_eff_mbs": f"{32768.0 / (part_p50 + part_b / 12500.0):.2f}",
+            }},
+        )
+        errs_psok, _ = compare_shootout_10plus6_csv("/vfs/shootout/partial_sec_ok.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
+        _expect(not errs_psok, "13z8 valid partial-sector logical accounting passes", errs_psok)
     except _SelfTestFailure as exc:
         print(str(exc), file=sys.stderr)
         return 1
