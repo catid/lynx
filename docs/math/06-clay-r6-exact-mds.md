@@ -1,0 +1,175 @@
+# Chapter 6 — Exact-MDS `r = 6` Regenerating Codes (`SHARED16_R6` & `FLAT64_R6`)
+
+> **Navigation:** [Overview](../../README.md) · [Math in 5 Minutes](../../math.md) · [Chapter Index](../../math_details.md) · [← Ch. 5: VTC & References](05-vtc-integrity-and-references.md)
+
+This chapter specifies Lynx's two six-parity ($`r = 6`$) exact-MDS regenerating profiles: **`LYNX_PROFILE_SHARED16_R6` (`Profile 105`, `6+6..18+6`, $`\alpha = 16`$)** for symmetric data and parity single-node repair, and **`LYNX_PROFILE_FLAT64_R6` (`Profile 106`, `6+6..24+6`, heterogeneous $`\alpha = 6 + 4`$)** for peak cold-DRAM throughput and wide `k <= 24` scaling. Both profiles operate over the primitive Reed–Solomon base field $`\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(x^8 + x^4 + x^3 + x^2 + 1)`$ (`0x11D`, generator `0x02`) and share the exact `47`-export `LYNX_1.0` C11 ABI, `A2` NVMe coalescer, `A3` Verify-Then-Commit `SHA-256` integrity, and `7`-ISA zero-spill kernel architecture.
+
+---
+
+## 6.1 Outer Prefix-Shortened Consecutive Vandermonde Code
+
+For $`r = 6`$ parity shards, both profiles build their systematic $`6 \times k`$ base-field generator matrix $`G \in \mathbb{F}_{2^8}^{6 \times k}`$ from a **Consecutive Vandermonde** evaluation domain on non-negative integer field elements $`0, 1, \dots, n_{\mathrm{mother}} - 1 \in \mathbb{F}_{2^8}`$:
+
+```math
+V_D = \bigl[\, c^{r} \,\bigr]_{0 \le r \lt 6,\; 0 \le c \lt k}, \qquad
+V_P = \bigl[\, (p_{\mathrm{start}} + c)^{r} \,\bigr]_{0 \le r \lt 6,\; 0 \le c \lt 6}, \qquad
+G = V_P^{-1} V_D.
+```
+
+Because $`V_P`$ is a $`6 \times 6`$ Vandermonde matrix over distinct points in $`\mathbb{F}_{2^8}`$, $`V_P`$ is unconditionally invertible and $`[\,G \mid I_6\,]`$ is an exact $`(k+6, k)`$ MDS parity-check matrix over $`\mathbb{F}_{2^8}`$:
+
+| Profile | ID | Supported $`k`$ | Parity Anchor $`p_{\mathrm{start}}`$ | Extension Field & Twist Constant | Exhaustive 6-Loss MDS Support |
+| :--- | :---: | :---: | :---: | :--- | :--- |
+| **`SHARED16_R6`** | `105` | `6..18` | $`4 \max(4, \lceil (k+6)/4 \rceil) - 6`$ | $`E_2`$ (`2 B`): $`a_0 = \mathtt{0x20}`$ | All $`\binom{24}{6} = 134{,}596`$ patterns (`18+6`) |
+| **`FLAT64_R6`** | `106` | `6..10` | `10` | $`E_2`$ (`2 B`): $`a_{0,6} = a_{0,4} = \mathtt{0x20}`$ | All $`\binom{16}{6} = 8{,}008`$ patterns (`10+6`) |
+| **`FLAT64_R6`** | `106` | `11..16` | `16` | $`E_2`$ (`2 B`): $`a_{0,6} = \mathtt{0x20},\; a_{0,4} = \mathtt{0x23}`$ | All $`\binom{22}{6} = 74{,}613`$ patterns (`16+6`) |
+| **`FLAT64_R6`** | `106` | `17..24` | `24` | $`E_4`$ (`4 B`): $`c_0 = \mathtt{0x06}`$ | All $`\binom{30}{6} = 593{,}775`$ patterns (`24+6`) |
+
+*Note:* Why Consecutive Vandermonde instead of naive Cauchy $`1 / ((k+p) \oplus j)`$? As locked by Negative Control B in `tests/clay_r6/test_clay_r6.cpp`, combining a naive Cauchy outer matrix with the $`E_2`$ (`0x20`) twist on `16+6` drops below full rank (`< 72`) on the erasure support $`E = \{0, 5, 9, 13, 18, 19\}`$. Prefix-shortened Consecutive Vandermonde eliminates every such cross-plane cancellation while unlocking exact bit-0 XOR symmetry on `10+6`.
+
+---
+
+## 6.2 20-Multiply XOR-Symmetric Consecutive Vandermonde (`10+6`)
+
+On the canonical `10+6` stripe ($`D = \{0..9\}`$, $`P = \{10..15\}`$), a direct $`6 \times 10`$ matrix-vector product over $`\mathbb{F}_{2^8}`$ costs **`60` byte multiplies**. Because consecutive pairs $`(2j, 2j+1)`$ satisfy $`(2j+1) = (2j) \oplus 1 = (2j) + 1`$ in characteristic 2, evaluating the Lagrange basis polynomials at bit-0 mirror pairs $`(p, p \oplus 1)`$ induces an exact **bit-0 involutory symmetry** on every row pair $`(P_{2m}, P_{2m+1})`$ ($`m \in \{0, 1, 2\}`$):
+
+For input bytes $`b_0, \dots, b_9`$, define the five pair sums and right-hand inputs
+
+```math
+y_j = b_{2j+1}, \qquad s_j = b_{2j} \oplus b_{2j+1} \quad (j = 0, \dots, 4),
+```
+
+along with the shared prefix XORs $`Y = y_0 \oplus y_1 \oplus y_2 \oplus y_3`$, $`W = s_0 \oplus s_1 \oplus s_2 \oplus s_3`$, $`y_{04} = y_0 \oplus y_4`$, and $`s_{04} = s_0 \oplus s_4`$. Then each parity pair $`(u_m, v_m) = (P_{2m}, P_{2m+1})`$ evaluates with **7 byte multiplies**:
+
+```math
+\begin{aligned}
+u_0 &= 129\,s_0 \oplus 175\,s_1 \oplus 210\,s_2 \oplus 254\,s_3 \oplus 3\,s_4 \oplus 22\,Y \oplus y_{04} \oplus y_1, &
+v_0 &= u_0 \oplus 22\,W \oplus s_{04} \oplus s_1, \\
+p_{191} &= 191\,s_0, \\
+u_1 &= p_{191} \oplus 98\,s_1 \oplus 6\,s_2 \oplus 223\,s_3 \oplus 5\,s_4 \oplus 104\,Y \oplus y_{04} \oplus y_2, &
+v_1 &= u_1 \oplus 104\,W \oplus s_{04} \oplus s_2, \\
+u_2 &= p_{191} \oplus 76\,s_1 \oplus 85\,s_2 \oplus 160\,s_3 \oplus 7\,s_4 \oplus 126\,Y \oplus y_{04} \oplus y_3, &
+v_2 &= u_2 \oplus 126\,W \oplus s_{04} \oplus s_3.
+\end{aligned}
+```
+
+Because rows `2` and `4` share the exact $`s_0`$ coefficient $`191`$ (`0xBF`), $`p_{191}`$ is computed once and reused across both pairs, cutting all six `10+6` parity shards to exactly **`20` $\mathbb{F}_{2^8}$ multiplies** (`xorsym_20mul_10to6`) — a **`3.0×` multiply reduction** over standard `60`-mul RS. The same bit-0 symmetry extends dynamically at plan time to `21`-mul symmetric 6-loss decode (`xorsym_pair_10in`, `3` pairs × `7` muls) and `14`-mul 1-loss repair (`try_build_xorsym_4x10_rows0123`, `2` pairs × `7` muls).
+
+---
+
+## 6.3 `SHARED16_R6` (`Profile 105`, `6+6..18+6`, $`\alpha = 16`$)
+
+### Quadratic Artin–Schreier Field $`E_2`$ & Half-Multiply Involutory Coupling $`T_z`$
+
+In `Clay101` ($`r = 4`$), pairwise subpacket coupling uses a base-field scalar $`c = \mathtt{0x07} \in \mathbb{F}_{2^8}`$. Lifting directly to $`r = 6`$ with a base-field scalar fails MDS: as verified by Negative Control A in `tests/clay_r6/test_clay_r6.cpp`, coupling `10+6` `Shared16` with $`c = \mathtt{0x07}`$ collapses to rank **`95 < 96`** on the erasure pattern $`\{0, 2, 4, 7, 11, 13\}`$.
+
+`SHARED16_R6` eliminates every base-field cancellation by lifting payload symbols to the quadratic Artin–Schreier extension field
+
+```math
+E_2 = \mathbb{F}_{2^8}[z] / (z^2 + z + a_0), \qquad a_0 = \mathtt{0x20} \in \mathbb{F}_{2^8}.
+```
+
+Every `128 B` payload strip is laid out as `[64B lo][64B hi]`, representing `64` parallel $`E_2`$ elements $`A = a_l + z a_h`$. Multiplication by the generator $`z`$ uses $`z^2 = z \oplus a_0`$:
+
+```math
+z \cdot (d_l + z d_h) = (a_0 d_h) + z (d_l \oplus d_h),
+```
+
+which costs **only `1` $\mathbb{F}_{2^8}$ multiply per `2` payload bytes (`0.5` muls/byte)** — hence **Half-Multiply coupling**. Defining the $`2 \times 2`$ pairwise coupling transform $`T_z`$ on paired subpackets $`(A, B) \in E_2^2`$ via $`\Delta = A \oplus B`$:
+
+```math
+T_z(A, B) = \bigl(\, A \oplus z(A \oplus B),\;\; B \oplus z(A \oplus B) \,\bigr)
+= \begin{pmatrix} 1 \oplus z & z \\ z & 1 \oplus z \end{pmatrix}
+\begin{pmatrix} A \\ B \end{pmatrix}.
+```
+
+**Proposition 6.1 (Exact Involution & Mixed-Peel Inversion).** Over any characteristic-2 field $`E_2`$, $`T_z^2 = I`$:
+
+```math
+(1 \oplus z)^2 \oplus z^2 = (1 \oplus z^2) \oplus z^2 = 1, \qquad
+z(1 \oplus z) \oplus (1 \oplus z)z = 0.
+```
+
+Moreover, given one uncoupled data coordinate $`D`$ and the coupled parity coordinate $`B' = z D \oplus (1 \oplus z) P`$, setting $`U = B' \oplus D = (1 \oplus z)(D \oplus P)`$ and using $`(1 \oplus z)^{-1} = a_0^{-1} z`$ (since $`z(1 \oplus z) = z \oplus z^2 = a_0`$) recovers the uncoupled parity $`P`$ and coupled data $`A'`$ with **one scalar multiply by $`a_0^{-1}`$** (`shared16_peel_mixed_tz`):
+
+```math
+P = D \oplus a_0^{-1} z\, U, \qquad A' = U \oplus P.
+```
+
+Because $`z \notin \mathbb{F}_{2^8}`$ while all outer Vandermonde entries lie in $`\mathbb{F}_{2^8}`$, every coupled $`6`$-erasure system decomposes into Tarjan strongly connected components over $`E_2`$ that remain nonsingular across all $`\binom{16}{6} = 8{,}008`$ patterns on `10+6` (verified on real payloads in `test_clay_r6.cpp`) and all $`\binom{24}{6} = 134{,}596`$ patterns up to `18+6`.
+
+### All-Node Symmetric Repair, `Shared-Rotate` Layouts & Centralized 2-Loss Repair
+
+Mother nodes $`m \in [0, 4t - 1]`$ ($`t = \max(4, \lceil (k+6)/4 \rceil) \le 6`$) partition into $`t`$ groups of `4` nodes ($`g = \lfloor m / 4 \rfloor`$, $`v = m \bmod 4`$) folded onto the two quaternary plane digits $`z = x + 4y \in \{0..15\}`$ ($`x, y \in \{0..3\}`$). Every real node (both data and parity!) pairs across the parity of its group index $`g \bmod 2`$:
+
+- **Single-Node Repair (Data *and* Parity Symmetric):** Rebuilding any failed node $`f`$ (data *or* parity!) reads full shards from sibling helpers on its shared axis and only $`1/4`$ of the planes (`4` of `16`) from foreign-axis helpers, giving exact read volume **`3.50 S`** on `10+6` (**`896` vs `2,560` `4 KiB` sectors at `S = 1 MiB`**, **`-65.0%`** I/O, `2.86×` cut).
+- **`Shared-Rotate` Physical Plane Maps (`Layout-64K+` & `Layout-32K`):**
+  - For $`L_{16} = S / 16 \ge 4096\text{ B}`$ ($`S \ge 64\text{ KiB}`$), `kUw64` rotates the `16` logical planes per node via $`(x, y) = (u \oplus v, w \oplus v)`$ (even $`g`$) or $`(w \oplus v, u \oplus v)`$ (odd $`g`$) so every single-node repair reads **`<= 2` contiguous extents per helper** with `0` sector overread (`56 / 224 / 896` sectors at `64K / 256K / 1M`).
+  - For $`S = 32\text{ KiB}`$ ($`L_{16} = 2\text{ KiB}`$, two planes per `4 KiB` sector), `kAw32` packs cross-axis repair pairs into adjacent `2 KiB` halves of the same `4 KiB` sector, eliminating cross-axis overread (`36` sectors vs `80` RS, **`-55.0%`** even at `32 KiB`).
+- **Centralized Two-Node Partial-Read Repair:** Solving any two failed nodes reads only the union of the planes required to close their coupled cycles, cutting `10+6` dual-loss reads from `10.0 S` (`2,560` sectors) to **`6.00 S`** (**`1,536` sectors**, **`-40.0%`**).
+
+---
+
+## 6.4 `FLAT64_R6` (`Profile 106`, `6+6..24+6`, Heterogeneous $`\alpha = 6 + 4`$)
+
+### Zero-Tail Frobenius Shard Decomposition ($`S = 6 L_6 + 4 L_4`$)
+
+`FLAT64_R6` partitions each shard of $`S`$ bytes ($`S \ge 4096`$, $`512 \mid S`$) with **zero padding tail** into two independent linear-layout components: a `6`-plane **`Flat6`** component of plane size $`L_6`$ and a `4`-plane **`Flat4`** component of plane size $`L_4`$:
+
+```math
+S = 6 L_6 + 4 L_4.
+```
+
+Specifically (`clay_r6_split_flat64_sizes`):
+1. Whenever $`S \ge 17{,}920`$ and $`1536 \mid (S - 16384)`$ (covering `64 KiB`, `256 KiB`, `1 MiB`, and standard power-of-two shards), Lynx fixes $`L_4 = 4096\text{ B}`$ (`1` exact `4 KiB` sector) and $`L_6 = (S - 16384) / 6`$ — giving $`L_6 = 8\text{ KiB}, 40\text{ KiB}, 172\text{ KiB}`$ (`2`, `10`, and `42` exact `4 KiB` sectors) at `64 KiB`, `256 KiB`, and `1 MiB`!
+2. At $`S = 32\text{ KiB}`$, $`L_4 = 2048\text{ B}`$ and $`L_6 = 4096\text{ B}`$.
+3. For general $`512 \mid S`$ (`m = S / 512 >= 8`), the Frobenius split $`b \equiv 2m \pmod 3`$ ($`b \in \{1, 2, 3\}`$), $`a = (m - 2b)/3`$ guarantees $`L_6 = 256 a`$, $`L_4 = 256 b`$, $`6 L_6 + 4 L_4 = S`$.
+
+### Transposed Parity Twists over $`E_2`$ (`k <= 16`) & Quartic $`E_4`$ (`17 <= k <= 24`)
+
+In a component of $`\alpha \in \{6, 4\}`$ planes, data node $`j \in [0, k-1]`$ belongs to group $`g(j) = j \bmod \alpha`$. First, the outer systematic Vandermonde matrix $`G`$ generates uncoupled layer-1 parities $`L^{(1)}_{p, t} = \bigoplus_{j=0}^{k-1} G_{p,j} X_{j, t}`$ independently on each plane $`t \in [0, \alpha - 1]`$ (using `20`-mul `xorsym_20mul_10to6` when $`k = 10`$). Then, for each parity shard $`p \lt \alpha`$, the off-diagonal data plane $`t`$ receives an additive **transposed extension-field twist** from the group-$`p`$ data nodes residing on plane $`p`$:
+
+```math
+P_{p, t} =
+\begin{cases}
+L^{(1)}_{p, t} \oplus \theta \displaystyle\bigoplus_{\substack{0 \le j \lt k \\ j \bmod \alpha = p}} X_{j, p} & \text{if } p \lt \alpha \text{ and } t \neq p, \\[10pt]
+L^{(1)}_{p, t} & \text{otherwise},
+\end{cases}
+```
+
+where the twist generator $`\theta`$ is:
+- **$`k \in [6, 16]`$ (`2 B` strips, `flat_e2_twist_add`):** $`\theta = z \in E_2 = \mathbb{F}_{2^8}[z]/(z^2 + z + a_0)`$ with $`(a_{0,6}, a_{0,4}) = (\mathtt{0x20}, \mathtt{0x20})`$ for $`k \le 10`$ and $`(\mathtt{0x20}, \mathtt{0x23})`$ for $`11 \le k \le 16`$, costing `0.5` muls/byte (`1` multiply per `128 B` strip pair).
+- **$`k \in [17, 24]`$ (`4 B` strips, `flat_e4_twist_add`):** $`\theta = u \in E_4 = \mathbb{F}_{2^8}[u]/(u^4 + u^3 + u^2 + \mathtt{0x06})`$ stored in `256 B` `[4 × 64B]` strips:
+
+```math
+u \cdot (x_0 + u x_1 + u^2 x_2 + u^3 x_3) = (c_0 x_3) + u\, x_0 + u^2 (x_1 \oplus x_3) + u^3 (x_2 \oplus x_3) \qquad (c_0 = \mathtt{0x06}),
+```
+
+costing **only `1` $\mathbb{F}_{2^8}$ multiply per `4` payload bytes (`0.25` muls/byte!)** and achieving exact MDS across all **$`\binom{30}{6} = 593{,}775`$** six-node erasures up to `24+6`!
+
+### Why Heterogeneous `6 + 4` Excels on Data 1-Loss & 2-Loss Repair
+
+- **Data Single-Disk Repair:** Rebuilding data node $`f`$ with group $`g = f \bmod \alpha`$ reads full shards only from its same-group data peers ($`\lceil k / \alpha \rceil - 1`$ shards) plus **plane $`g`$ only (`1` contiguous extent!)** from every other surviving data shard and parity $`p = g`$. Because $`L_4 = 4\text{ KiB}`$ is only `1.56%` of a `1 MiB` shard, `Flat6` dominates the byte volume, driving `4 KiB` repair sectors down by **`-66.4%`** on `10+6` (`859` vs `2,560` sectors), **`-67.5%`** on `16+6` (`1,330` vs `4,096`), **`-69.2%`** on `18+6` (`1,419` vs `4,608`), and **`-69.2%`** on `24+6` (`1,890` vs `6,144`)!
+- **Dual-Disk Repair:** Reading two planes per helper (`2/6` of `Flat6` + `2/4` of `Flat4`) cuts `4 KiB` sectors by **`-39.7%`** on `10+6` (`1,544` vs `2,560`), **`-41.4%`** on `16+6` (`2,400` vs `4,096`), **`-44.1%`** on `18+6` (`2,576` vs `4,608`), and **`-44.1%`** on `24+6` (`3,432` vs `6,144`), while keeping every helper read to `1–2` contiguous extents.
+- **Parity Single-Disk Tradeoff:** Because `FLAT64_R6` couples data nodes onto parity planes without coupling parities back onto data, rebuilding a single failed *parity* shard reads all $`k`$ data shards (`2,560` sectors on `10+6`). Deployments requiring symmetric sub-shard repair for *both* data and parity disks select `SHARED16_R6` (`105`).
+
+---
+
+## 6.5 Karatsuba `e2_lincomb_128` & Zero-Spill 7-ISA Execution
+
+Multi-erasure solvers over $`E_2`$ repeatedly evaluate $`r \times c`$ matrix-vector products ($`1 \le r \le 4`$) on `128 B` `[64B lo][64B hi]` strips. Every $`E_2`$-linear multiplication by $`\alpha = u + z v \in E_2`$ acts on $`(x_l, x_h) \in \mathbb{F}_{2^8}^2`$ via the $`2 \times 2`$ matrix
+
+```math
+M(\alpha) = \begin{pmatrix} m_{00} & m_{01} \\ m_{10} & m_{11} \end{pmatrix}
+= \begin{pmatrix} u & a_0 v \\ v & u \oplus v \end{pmatrix},
+\qquad \text{which satisfies } m_{10} = m_{00} \oplus m_{11}.
+```
+
+Exploiting $`m_{10} = m_{00} \oplus m_{11}`$, `ClayR6E2Coeff` stores only the three bytes $`(c_0, c_1, c_2) = (m_{00}, m_{01}, m_{11})`$ and computes each matrix-vector term using **3 $\mathbb{F}_{2^8}$ multiplies** instead of 4:
+
+```math
+p = c_0 x_l, \qquad t = c_1 x_h, \qquad q = c_2 (x_l \oplus x_h), \qquad
+r_l \mathrel{\oplus}= p \oplus t, \qquad r_h \mathrel{\oplus}= p \oplus q.
+```
+
+Indeed, $`r_l = u x_l \oplus a_0 v x_h`$ and $`r_h = u x_l \oplus (u \oplus v)(x_l \oplus x_h) = v x_l \oplus (u \oplus v) x_h`$. Special-casing `kind == 2` ($`v = 0`$, `2` muls), `kind == 1` (identity, `0` muls), and `kind == 0` (skip) lets `e2_lincomb_128` hold up to `4` output rows (`8` `ZMM` accumulators on AVX-512) completely in registers across all `7` ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, baseline `ARMv8.0-A NEON`, `Scalar`) with **`0` `%zmm` spills**, **`0` ARM64 `Q`-register spills**, stack frames `<= 1,680 B`, and cache-size-gated non-temporal stores (`stripe_bytes * workers > 16 MiB` with per-function `_mm_sfence()`).

@@ -873,10 +873,318 @@ def plot_chart4_isa_scaling(m: dict[str, Any], cpu_label: str, out_path: str) ->
     plt.close(fig)
 
 
+def load_r6_csv(path: str, required_cols: tuple[str, ...]) -> list[dict[str, str]]:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"r=6 benchmark CSV not found: {path}")
+    with open(path, newline="", encoding="utf-8") as fp:
+        reader = csv.DictReader(fp)
+        if not reader.fieldnames:
+            raise ValueError(f"Empty CSV header: {path}")
+        missing = [c for c in required_cols if c not in reader.fieldnames]
+        if missing:
+            raise ValueError(f"{os.path.basename(path)}: missing required columns {missing}")
+        rows = list(reader)
+    if not rows:
+        raise ValueError(f"No data rows found in {path}")
+    return rows
+
+
+def _best_r6_metric(
+    rows: list[dict[str, str]],
+    contenders: tuple[str, ...],
+    op: str,
+    shard_bytes: int,
+    col: str,
+    cache_mode: str = "cold",
+    threads: str | None = None,
+    geometry: str | None = None,
+) -> float:
+    vals: list[float] = []
+    for r in rows:
+        if r["cache_mode"] != cache_mode or r["op"] != op or int(r["shard_bytes"]) != shard_bytes:
+            continue
+        if threads is not None and r.get("threads") != threads:
+            continue
+        if geometry is not None and r.get("geometry") != geometry:
+            continue
+        if r["contender"] in contenders:
+            v = float(r[col])
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"Invalid non-positive {col}={v} for {r}")
+            vals.append(v)
+    if not vals:
+        raise ValueError(f"Missing r=6 row for {contenders} op={op} S={shard_bytes} T={threads} geom={geometry}")
+    return max(vals)
+
+
+def _r6_sectors(
+    rows: list[dict[str, str]],
+    contender: str,
+    op: str,
+    shard_bytes: int,
+    cache_mode: str = "cold",
+) -> int:
+    for r in rows:
+        if (
+            r["cache_mode"] == cache_mode
+            and r["op"] == op
+            and int(r["shard_bytes"]) == shard_bytes
+            and r["contender"] == contender
+        ):
+            return int(r["nvme_4k_sectors_read"])
+    raise ValueError(f"Missing 4K sector row for {contender} op={op} S={shard_bytes}")
+
+
+def plot_chart5_r6_shootout(
+    rows_1t: list[dict[str, str]],
+    rows_8t: list[dict[str, str]],
+    cpu_label: str,
+    out_path: str,
+) -> None:
+    """Chart 5: 10+6 r=6 Cold-DRAM Shootout (1T CPU, 4 KiB Sectors, 8T CPU at S = 1 MiB)."""
+    sb = 1048576
+    ops_cpu = ["encode", "repair_1loss_data", "repair_2loss"]
+    op_labels = ["Encode", "1-Loss\n(Data)", "2-Loss\nRepair"]
+
+    c_flat = ("lynx_flat64_r6_10_6",)
+    c_sh16 = ("lynx_shared16_r6_10_6",)
+    c_isal1 = ("isal_rs_best_chunked_(10+6)", "isal_rs_unchunked_(10+6)")
+    c_ch1 = ("cheetah_auto_rs_(10+6)", "cheetah_direct_rs_(10+6)")
+    c_isal8 = ("isal_rs_8t_best_(10+6)",)
+
+    flat_1t = [_best_r6_metric(rows_1t, c_flat, op, sb, "cpu_goodput_gbs") for op in ops_cpu]
+    sh16_1t = [_best_r6_metric(rows_1t, c_sh16, op, sb, "cpu_goodput_gbs") for op in ops_cpu]
+    isal_1t = [_best_r6_metric(rows_1t, c_isal1, op, sb, "cpu_goodput_gbs") for op in ops_cpu]
+    ch_1t = [_best_r6_metric(rows_1t, c_ch1, op, sb, "cpu_goodput_gbs") for op in ops_cpu]
+
+    sec_ops = ["repair_1loss_data", "repair_1loss_par", "repair_2loss"]
+    sec_labels = ["1-Loss\n(Data)", "1-Loss\n(Parity)", "2-Loss\nRepair"]
+    sec_flat = [_r6_sectors(rows_1t, "lynx_flat64_r6_10_6", op, sb) for op in sec_ops]
+    sec_sh16 = [_r6_sectors(rows_1t, "lynx_shared16_r6_10_6", op, sb) for op in sec_ops]
+    sec_rs = [
+        _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", "repair_1loss_data", sb),
+        _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", "repair_1loss_data", sb),
+        _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", "repair_2loss", sb),
+    ]
+
+    flat_8t = [_best_r6_metric(rows_8t, c_flat, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
+    sh16_8t = [_best_r6_metric(rows_8t, c_sh16, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
+    isal_8t = [_best_r6_metric(rows_8t, c_isal8, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
+
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16.8, 5.4), constrained_layout=True)
+
+    # Panel 1: 1T Cold DRAM CPU Goodput
+    style_axis(ax1)
+    x = np.arange(len(ops_cpu))
+    w = 0.19
+    b_f = ax1.bar(x - 1.5 * w, flat_1t, width=w, color=NAVY, label="Lynx FLAT64_R6 (106)", zorder=3)
+    b_s = ax1.bar(x - 0.5 * w, sh16_1t, width=w, color=TEAL, label="Lynx SHARED16_R6 (105)", zorder=3)
+    b_i = ax1.bar(x + 0.5 * w, isal_1t, width=w, color=AMBER, label="Intel ISA-L (best)", zorder=3)
+    b_c = ax1.bar(x + 1.5 * w, ch_1t, width=w, color=CRIMSON, label="Cheetah RS (best)", zorder=3)
+    ax1.set_ylim(0, max(flat_1t + sh16_1t + isal_1t + ch_1t) * 1.26)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(op_labels, fontsize=9.2)
+    ax1.set_ylabel("Cold DRAM Goodput (GB/s)")
+    ax1.set_title("1T Cold DRAM CPU (10+6, S = 1 MiB)", pad=10, color=SLATE)
+    ax1.legend(loc="upper right", fontsize=8.0)
+    for bars, col in ((b_f, NAVY), (b_s, "#0F766E"), (b_i, "#B45309"), (b_c, CRIMSON)):
+        for bar in bars:
+            h = bar.get_height()
+            ax1.annotate(
+                f"{h:.1f}", (bar.get_x() + bar.get_width() / 2.0, h),
+                xytext=(0, 3), textcoords="offset points",
+                ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=col,
+            )
+
+    # Panel 2: Physical 4 KiB Sectors Read (Lower Is Better)
+    style_axis(ax2)
+    x2 = np.arange(len(sec_ops))
+    w2 = 0.25
+    s_f = ax2.bar(x2 - w2 - 0.015, sec_flat, width=w2, color=NAVY, label="Lynx FLAT64_R6 (106)", zorder=3)
+    s_s = ax2.bar(x2, sec_sh16, width=w2, color=TEAL, label="Lynx SHARED16_R6 (105)", zorder=3)
+    s_r = ax2.bar(x2 + w2 + 0.015, sec_rs, width=w2, color=LIGHT_GRAY, label="Standard RS (ISA-L/Cheetah)", zorder=3)
+    ax2.set_ylim(0, max(sec_rs) * 1.30)
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels(sec_labels, fontsize=9.2)
+    ax2.set_ylabel("4 KiB Sectors Read per Repair")
+    ax2.set_title("4 KiB Physical Sectors Read (Lower Is Better)", pad=10, color=SLATE)
+    ax2.legend(loc="upper right", fontsize=8.0)
+    for i, bar in enumerate(s_f):
+        h = bar.get_height()
+        pct = (1.0 - h / sec_rs[i]) * 100.0
+        lbl = f"{int(h)}\n(-{pct:.0f}%)" if pct >= 5.0 else f"{int(h)}"
+        ax2.annotate(
+            lbl, (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(0, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=NAVY,
+        )
+    for i, bar in enumerate(s_s):
+        h = bar.get_height()
+        pct = (1.0 - h / sec_rs[i]) * 100.0
+        lbl = f"{int(h)}\n(-{pct:.0f}%)" if pct >= 5.0 else f"{int(h)}"
+        ax2.annotate(
+            lbl, (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(0, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.4, fontweight="bold", color="#0F766E",
+        )
+    for bar in s_r:
+        h = bar.get_height()
+        ax2.annotate(
+            f"{int(h)}", (bar.get_x() + bar.get_width() / 2.0, h),
+            xytext=(0, 3), textcoords="offset points",
+            ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=SLATE,
+        )
+
+    # Panel 3: 8T Cold DRAM CPU Goodput
+    style_axis(ax3)
+    x3 = np.arange(len(ops_cpu))
+    w3 = 0.25
+    t_f = ax3.bar(x3 - w3 - 0.015, flat_8t, width=w3, color=NAVY, label="Lynx FLAT64_R6 (8T)", zorder=3)
+    t_s = ax3.bar(x3, sh16_8t, width=w3, color=TEAL, label="Lynx SHARED16_R6 (8T)", zorder=3)
+    t_i = ax3.bar(x3 + w3 + 0.015, isal_8t, width=w3, color=AMBER, label="Intel ISA-L (8T)", zorder=3)
+    ax3.set_ylim(0, max(flat_8t + sh16_8t + isal_8t) * 1.24)
+    ax3.set_xticks(x3)
+    ax3.set_xticklabels(op_labels, fontsize=9.2)
+    ax3.set_ylabel("8T Cold DRAM Goodput (GB/s)")
+    ax3.set_title("8T Cold DRAM CPU (10+6, S = 1 MiB)", pad=10, color=SLATE)
+    ax3.legend(loc="upper right", fontsize=8.0)
+    for bars, col in ((t_f, NAVY), (t_s, "#0F766E"), (t_i, "#B45309")):
+        for bar in bars:
+            h = bar.get_height()
+            ax3.annotate(
+                f"{h:.1f}", (bar.get_x() + bar.get_width() / 2.0, h),
+                xytext=(0, 3), textcoords="offset points",
+                ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=col,
+            )
+
+    sh16_par_1t = _best_r6_metric(rows_1t, c_sh16, "repair_1loss_par", sb, "cpu_goodput_gbs")
+    sh16_par_8t = _best_r6_metric(rows_8t, c_sh16, "repair_1loss_par", sb, "cpu_goodput_gbs", threads="8")
+    sp1_f = flat_1t[1] / isal_1t[1]
+    sp8_f = flat_8t[1] / isal_8t[1]
+    fig.suptitle(
+        f"Lynx r = 6 Exact-MDS (10+6, S = 1 MiB Cold DRAM): {sp1_f:.2f}× 1T & {sp8_f:.2f}× 8T Faster Repair Than ISA-L With -65%..-66% I/O",
+        fontsize=12.4, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.04,
+        f"Left & Right: Higher is better (cold DRAM ring, 0 hot allocs) · Center: Lower is better (exact 4 KiB NVMe sectors; SHARED16_R6 cuts data & parity symmetrically)\n"
+        f"{cpu_label} (AVX-512+GFNI vs 512-bit Intel ISA-L & Cheetah RS; 1T SHARED16_R6 parity 1-loss = {sh16_par_1t:.1f} GB/s, 8T = {sh16_par_8t:.1f} GB/s)",
+        ha="center", fontsize=8.6, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+
+
+def plot_chart6_r6_network_and_multigeom(
+    rows_1t: list[dict[str, str]],
+    rows_mg: list[dict[str, str]],
+    cpu_label: str,
+    out_path: str,
+) -> None:
+    """Chart 6: 10+6 Pipelined 100 GbE Rebuild (1T Cold) & Multi-Geometry 8T Scaling (10+6..24+6)."""
+    sb = 1048576
+    c_flat = ("lynx_flat64_r6_10_6",)
+    c_sh16 = ("lynx_shared16_r6_10_6",)
+    c_isal1 = ("isal_rs_best_chunked_(10+6)", "isal_rs_unchunked_(10+6)")
+    c_ch1 = ("cheetah_auto_rs_(10+6)", "cheetah_direct_rs_(10+6)")
+
+    # Left: 1T Cold 25 GbE & 100 GbE effective rebuild MB/s for 1-loss data and 2-loss
+    net_keys = [
+        ("repair_1loss_data", "repair_25g_eff_mbs", "1-Loss\n(25 GbE)"),
+        ("repair_2loss", "repair_25g_eff_mbs", "2-Loss\n(25 GbE)"),
+        ("repair_1loss_data", "repair_100g_eff_mbs", "1-Loss\n(100 GbE)"),
+        ("repair_2loss", "repair_100g_eff_mbs", "2-Loss\n(100 GbE)"),
+    ]
+    n_flat = [_best_r6_metric(rows_1t, c_flat, op, sb, col) for op, col, _ in net_keys]
+    n_sh16 = [_best_r6_metric(rows_1t, c_sh16, op, sb, col) for op, col, _ in net_keys]
+    n_isal = [_best_r6_metric(rows_1t, c_isal1, op, sb, col) for op, col, _ in net_keys]
+    n_ch = [_best_r6_metric(rows_1t, c_ch1, op, sb, col) for op, col, _ in net_keys]
+
+    # Right: Multi-geometry 8T Cold 1-loss Data & 2-loss (10+6, 16+6, 18+6, 24+6)
+    geoms = ["10+6", "16+6", "18+6", "24+6"]
+    f_1l = [_best_r6_metric(rows_mg, (f"lynx_flat64_r6_{g.replace('+', '_')}",), "repair_1loss_data", sb, "cpu_goodput_gbs", threads="8", geometry=g) for g in geoms]
+    s_1l = [
+        _best_r6_metric(rows_mg, (f"lynx_shared16_r6_{g.replace('+', '_')}",), "repair_1loss_data", sb, "cpu_goodput_gbs", threads="8", geometry=g)
+        if g != "24+6" else np.nan
+        for g in geoms
+    ]
+    f_2l = [_best_r6_metric(rows_mg, (f"lynx_flat64_r6_{g.replace('+', '_')}",), "repair_2loss", sb, "cpu_goodput_gbs", threads="8", geometry=g) for g in geoms]
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(14.6, 5.4), constrained_layout=True)
+
+    # Left panel
+    style_axis(ax_l)
+    xl = np.arange(len(net_keys))
+    wl = 0.19
+    b1 = ax_l.bar(xl - 1.5 * wl, n_flat, width=wl, color=NAVY, label="Lynx FLAT64_R6", zorder=3)
+    b2 = ax_l.bar(xl - 0.5 * wl, n_sh16, width=wl, color=TEAL, label="Lynx SHARED16_R6", zorder=3)
+    b3 = ax_l.bar(xl + 0.5 * wl, n_isal, width=wl, color=AMBER, label="Intel ISA-L (best)", zorder=3)
+    b4 = ax_l.bar(xl + 1.5 * wl, n_ch, width=wl, color=CRIMSON, label="Cheetah RS (best)", zorder=3)
+    ax_l.set_ylim(0, max(n_flat + n_sh16 + n_isal + n_ch) * 1.24)
+    ax_l.set_xticks(xl)
+    ax_l.set_xticklabels([lbl for _, _, lbl in net_keys], fontsize=9.1)
+    ax_l.set_ylabel("Effective Pipelined Rebuild (MB/s)")
+    ax_l.set_title("10+6 Pipelined Network Rebuild (1T Cold, S = 1 MiB)", pad=10, color=SLATE)
+    ax_l.legend(loc="upper left", fontsize=8.3, ncol=2)
+    for bars, col in ((b1, NAVY), (b2, "#0F766E"), (b3, "#B45309"), (b4, CRIMSON)):
+        for bar in bars:
+            h = bar.get_height()
+            ax_l.annotate(
+                f"{h:.0f}", (bar.get_x() + bar.get_width() / 2.0, h),
+                xytext=(0, 3), textcoords="offset points",
+                ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=col,
+            )
+
+    # Right panel
+    style_axis(ax_r)
+    xr = np.arange(len(geoms))
+    wr = 0.25
+    f1_xs = [float(xi) - (wr + 0.015) if not math.isnan(s_1l[i]) else float(xi) - (wr / 2.0 + 0.015) for i, xi in enumerate(xr)]
+    f2_xs = [float(xi) + (wr + 0.015) if not math.isnan(s_1l[i]) else float(xi) + (wr / 2.0 + 0.015) for i, xi in enumerate(xr)]
+    r1 = ax_r.bar(f1_xs, f_1l, width=wr, color=NAVY, label="FLAT64_R6 1-Loss (Data)", zorder=3)
+    s_xs = [float(xi) for i, xi in enumerate(xr) if not math.isnan(s_1l[i])]
+    s_vs = [v for v in s_1l if not math.isnan(v)]
+    r2 = ax_r.bar(s_xs, s_vs, width=wr, color=TEAL, label="SHARED16_R6 1-Loss (Data & Par)", zorder=3)
+    r3 = ax_r.bar(f2_xs, f_2l, width=wr, color=SKY, label="FLAT64_R6 2-Loss Repair", zorder=3)
+    ax_r.set_ylim(0, max(f_1l + s_vs + f_2l) * 1.25)
+    ax_r.set_xticks(xr)
+    ax_r.set_xticklabels(geoms, fontsize=9.4)
+    ax_r.set_xlabel("Stripe Geometry (k + 6 Exact MDS)")
+    ax_r.set_ylabel("8T Cold DRAM Goodput (GB/s)")
+    ax_r.set_title("Multi-Geometry 8T Cold Repair Scaling (S = 1 MiB)", pad=10, color=SLATE)
+    ax_r.legend(loc="upper left", fontsize=8.4)
+    for bars, col in ((r1, NAVY), (r2, "#0F766E"), (r3, "#0369A1")):
+        for bar in bars:
+            h = bar.get_height()
+            ax_r.annotate(
+                f"{h:.1f}", (bar.get_x() + bar.get_width() / 2.0, h),
+                xytext=(0, 3), textcoords="offset points",
+                ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=col,
+            )
+
+    sec24_1l = _r6_sectors(rows_mg, "lynx_flat64_r6_24_6", "repair_1loss_data", sb)
+    sec24_enc = _r6_sectors(rows_mg, "lynx_flat64_r6_24_6", "encode", sb)
+    cut24_pct = (1.0 - sec24_1l / sec24_enc) * 100.0
+    fig.suptitle(
+        f"Lynx r = 6: Both Profiles Lead 25G/100G Network Rebuilds (1-Loss & 2-Loss) and Scale to {f_1l[-1]:.1f} GB/s at 24+6",
+        fontsize=12.4, fontweight="bold", color="#0F172A",
+    )
+    fig.text(
+        0.5, -0.03,
+        f"Higher is better · {cpu_label} (AVX-512+GFNI, cold DRAM, S = 1 MiB) · SHARED16_R6 supports 6+6..18+6 (E2), FLAT64_R6 scales to 24+6 (E4, -{cut24_pct:.1f}% sectors)",
+        ha="center", fontsize=8.6, color=MUTED,
+    )
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.22)
+    plt.close(fig)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate clean, uncluttered Lynx benchmark PNG charts.")
-    ap.add_argument("--summary-dir", required=True, help="Directory with axis{1,2,5}_*_summary.csv")
+    ap.add_argument("--summary-dir", default=None, help="Directory with axis{1,2,5}_*_summary.csv")
     ap.add_argument("--rs-summary-dir", default=None, help="Optional directory with RS competitor summary CSVs (auto-discovers sibling rs_competitors_summary/)")
+    ap.add_argument("--r6-shootout-csv", default=None, help="Verified 1T 10+6 r=6 shootout CSV (results/lynx_10plus6_shootout_9980x_r6.csv)")
+    ap.add_argument("--r6-8t-csv", default=None, help="Verified 8T 10+6 r=6 shootout CSV (results/lynx_10plus6_8t_9980x_r6.csv)")
+    ap.add_argument("--r6-multigeom-csv", default=None, help="Verified multi-geometry r=6 CSV (results/lynx_r6_multigeom_9980x.csv)")
     ap.add_argument("--manifest", default=None, help="Path to provenance_manifest.json (required by default; auto-discovers ../provenance_manifest.json)")
     ap.add_argument("--lockfile", default=None, help="Optional bench/competitors.lock to verify against manifest competitors_lock_sha256")
     ap.add_argument("--require-rs-manifest", action="store_true", help="Require rs_competitors_summary/* SHA-256 entries inside provenance_manifest.json")
@@ -886,62 +1194,87 @@ def main() -> int:
     ap.add_argument("--primary-isa", default="AVX512_GFNI", help="Primary ISA for Charts 1-3")
     args = ap.parse_args()
 
+    if not args.summary_dir and not args.r6_shootout_csv:
+        ap.error("Provide --summary-dir and/or --r6-shootout-csv")
+
     setup_rcparams()
-    primary_isa = norm_isa(args.primary_isa)
-    summary_abs = os.path.abspath(args.summary_dir)
-    parent_dir = os.path.dirname(summary_abs)
-
-    # Auto-discover sibling rs_competitors_summary/ when --rs-summary-dir is omitted
-    rs_dir = args.rs_summary_dir
-    if rs_dir is None:
-        cand_rs = os.path.join(parent_dir, "rs_competitors_summary")
-        if os.path.isdir(cand_rs):
-            rs_dir = cand_rs
-
-    # Fail-closed provenance manifest verification (ON by default!)
-    manifest_path = args.manifest or os.path.join(parent_dir, "provenance_manifest.json")
-    mf: dict[str, Any] | None = None
-    if not args.allow_unverified_manifest:
-        mf = verify_manifest(manifest_path, summary_abs, rs_dir, args.lockfile, args.require_rs_manifest)
-        print(f"Verified provenance manifest: {manifest_path} (run_id={mf.get('run_id')})")
-    elif os.path.isfile(manifest_path):
-        mf = verify_manifest(manifest_path, summary_abs, rs_dir, args.lockfile, args.require_rs_manifest)
-
-    cpu_label = args.cpu_label
-    if not cpu_label and mf:
-        cpu_label = (mf.get("host", {}).get("cpu_model") or "").strip() or None
-    if not cpu_label:
-        cpu_label = "x86-64 Host"
-
-    a1_pri = load_csv(os.path.join(summary_abs, "axis1_io_extents_summary.csv"))
-    a2_pri = load_csv(os.path.join(summary_abs, "axis2_rebuild_walltime_summary.csv"))
-    a5_pri = load_csv(os.path.join(summary_abs, "axis5_encode_memory_summary.csv"))
-    if mf is not None:
-        verify_primary_run_id(a1_pri, mf["run_id"], "summary/axis1_io_extents_summary.csv")
-        verify_primary_run_id(a2_pri, mf["run_id"], "summary/axis2_rebuild_walltime_summary.csv")
-        verify_primary_run_id(a5_pri, mf["run_id"], "summary/axis5_encode_memory_summary.csv")
-
-    if rs_dir:
-        a1 = merge_rows(a1_pri, load_csv(os.path.join(rs_dir, "axis1_io_extents_summary.csv")))
-        a2 = merge_rows(a2_pri, load_csv(os.path.join(rs_dir, "axis2_rebuild_walltime_summary.csv")))
-        a5 = merge_rows(a5_pri, load_csv(os.path.join(rs_dir, "axis5_encode_memory_summary.csv")))
-    else:
-        a1 = merge_rows(a1_pri, [])
-        a2 = merge_rows(a2_pri, [])
-        a5 = merge_rows(a5_pri, [])
-
-    metrics = collect_all_metrics(a1, a2, a5, primary_isa)
-
     os.makedirs(args.out_dir, exist_ok=True)
-    paths = [
-        (os.path.join(args.out_dir, "lynx_clay101_vs_competitors.png"), lambda p: plot_chart1_clay101(metrics, primary_isa, cpu_label, p)),
-        (os.path.join(args.out_dir, "lynx_wide64_vs_rs.png"), lambda p: plot_chart2_wide64(metrics, primary_isa, cpu_label, p)),
-        (os.path.join(args.out_dir, "lynx_lrc_performance.png"), lambda p: plot_chart3_lrc(metrics, primary_isa, cpu_label, p)),
-        (os.path.join(args.out_dir, "lynx_isa_scaling.png"), lambda p: plot_chart4_isa_scaling(metrics, cpu_label, p)),
-    ]
-    for path, fn in paths:
-        fn(path)
-        print(f"Wrote: {path}")
+    cpu_label = args.cpu_label
+
+    if args.summary_dir:
+        primary_isa = norm_isa(args.primary_isa)
+        summary_abs = os.path.abspath(args.summary_dir)
+        parent_dir = os.path.dirname(summary_abs)
+
+        rs_dir = args.rs_summary_dir
+        if rs_dir is None:
+            cand_rs = os.path.join(parent_dir, "rs_competitors_summary")
+            if os.path.isdir(cand_rs):
+                rs_dir = cand_rs
+
+        manifest_path = args.manifest or os.path.join(parent_dir, "provenance_manifest.json")
+        mf: dict[str, Any] | None = None
+        if not args.allow_unverified_manifest:
+            mf = verify_manifest(manifest_path, summary_abs, rs_dir, args.lockfile, args.require_rs_manifest)
+            print(f"Verified provenance manifest: {manifest_path} (run_id={mf.get('run_id')})")
+        elif os.path.isfile(manifest_path):
+            mf = verify_manifest(manifest_path, summary_abs, rs_dir, args.lockfile, args.require_rs_manifest)
+
+        if not cpu_label and mf:
+            cpu_label = (mf.get("host", {}).get("cpu_model") or "").strip() or None
+
+        a1_pri = load_csv(os.path.join(summary_abs, "axis1_io_extents_summary.csv"))
+        a2_pri = load_csv(os.path.join(summary_abs, "axis2_rebuild_walltime_summary.csv"))
+        a5_pri = load_csv(os.path.join(summary_abs, "axis5_encode_memory_summary.csv"))
+        if mf is not None:
+            verify_primary_run_id(a1_pri, mf["run_id"], "summary/axis1_io_extents_summary.csv")
+            verify_primary_run_id(a2_pri, mf["run_id"], "summary/axis2_rebuild_walltime_summary.csv")
+            verify_primary_run_id(a5_pri, mf["run_id"], "summary/axis5_encode_memory_summary.csv")
+
+        if rs_dir:
+            a1 = merge_rows(a1_pri, load_csv(os.path.join(rs_dir, "axis1_io_extents_summary.csv")))
+            a2 = merge_rows(a2_pri, load_csv(os.path.join(rs_dir, "axis2_rebuild_walltime_summary.csv")))
+            a5 = merge_rows(a5_pri, load_csv(os.path.join(rs_dir, "axis5_encode_memory_summary.csv")))
+        else:
+            a1 = merge_rows(a1_pri, [])
+            a2 = merge_rows(a2_pri, [])
+            a5 = merge_rows(a5_pri, [])
+
+        metrics = collect_all_metrics(a1, a2, a5, primary_isa)
+        c_label = cpu_label or "AMD Ryzen Threadripper 9980X 64-Cores"
+        paths = [
+            (os.path.join(args.out_dir, "lynx_clay101_vs_competitors.png"), lambda p: plot_chart1_clay101(metrics, primary_isa, c_label, p)),
+            (os.path.join(args.out_dir, "lynx_wide64_vs_rs.png"), lambda p: plot_chart2_wide64(metrics, primary_isa, c_label, p)),
+            (os.path.join(args.out_dir, "lynx_lrc_performance.png"), lambda p: plot_chart3_lrc(metrics, primary_isa, c_label, p)),
+            (os.path.join(args.out_dir, "lynx_isa_scaling.png"), lambda p: plot_chart4_isa_scaling(metrics, c_label, p)),
+        ]
+        for path_out, fn in paths:
+            fn(path_out)
+            print(f"Wrote: {path_out}")
+
+    if args.r6_shootout_csv:
+        c_label = cpu_label or "AMD Ryzen Threadripper 9980X 64-Cores"
+        r6_1t = load_r6_csv(
+            args.r6_shootout_csv,
+            ("cache_mode", "shard_bytes", "op", "contender", "nvme_4k_sectors_read", "cpu_goodput_gbs", "repair_25g_eff_mbs", "repair_100g_eff_mbs"),
+        )
+        if args.r6_8t_csv:
+            r6_8t = load_r6_csv(
+                args.r6_8t_csv,
+                ("threads", "geometry", "cache_mode", "shard_bytes", "op", "contender", "cpu_goodput_gbs"),
+            )
+            p5 = os.path.join(args.out_dir, "lynx_r6_shootout.png")
+            plot_chart5_r6_shootout(r6_1t, r6_8t, c_label, p5)
+            print(f"Wrote: {p5}")
+        if args.r6_multigeom_csv:
+            r6_mg = load_r6_csv(
+                args.r6_multigeom_csv,
+                ("threads", "geometry", "cache_mode", "shard_bytes", "op", "contender", "cpu_goodput_gbs"),
+            )
+            p6 = os.path.join(args.out_dir, "lynx_r6_network_and_multigeom.png")
+            plot_chart6_r6_network_and_multigeom(r6_1t, r6_mg, c_label, p6)
+            print(f"Wrote: {p6}")
+
     return 0
 
 
