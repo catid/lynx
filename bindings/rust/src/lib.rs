@@ -1300,8 +1300,10 @@ impl Plan {
             });
         }
         let info = schedule.io_info()?;
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(info.sources.len());
-        for src in &info.sources {
+        let mut padded_tail: Vec<Vec<u8>> = Vec::new();
+        let mut refs: Vec<Result<&[u8]>> = Vec::with_capacity(info.sources.len());
+        let mut pad_indices: Vec<(usize, usize)> = Vec::new();
+        for (idx, src) in info.sources.iter().enumerate() {
             let shard = all_shards
                 .get(src.node as usize)
                 .ok_or(Error {
@@ -1317,10 +1319,35 @@ impl Plan {
             let end = off.checked_add(len).ok_or(Error {
                 code: sys::LYNX_OVERFLOW,
             })?;
-            let slice = shard.get(off..end).ok_or(Error {
-                code: sys::LYNX_BAD_SLICE,
-            })?;
-            slices.push(slice);
+            if off > shard.len() {
+                return Err(Error {
+                    code: sys::LYNX_BAD_SLICE,
+                });
+            }
+            if end <= shard.len() {
+                refs.push(Ok(&shard[off..end]));
+            } else {
+                let mut buf = vec![0u8; len];
+                let avail = shard.len() - off;
+                buf[..avail].copy_from_slice(&shard[off..]);
+                let p_idx = padded_tail.len();
+                padded_tail.push(buf);
+                refs.push(Err(Error { code: 0 }));
+                pad_indices.push((idx, p_idx));
+            }
+        }
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(info.sources.len());
+        let mut pad_cur = 0usize;
+        for (idx, item) in refs.into_iter().enumerate() {
+            match item {
+                Ok(sl) => slices.push(sl),
+                Err(_) => {
+                    let (eidx, p_idx) = pad_indices[pad_cur];
+                    debug_assert_eq!(eidx, idx);
+                    pad_cur += 1;
+                    slices.push(padded_tail[p_idx].as_slice());
+                }
+            }
         }
         self.repair_from_slices(schedule, &slices, outputs, ws)
     }
@@ -1660,13 +1687,20 @@ mod tests {
             .unwrap_or_else(|e| panic!("{name}: plan_repair single: {e}"));
         let io1 = sched1.io_info().unwrap();
         if expect_sub_k_io {
+            let full_rs = (k as u64) * (s as u64);
+            let phys_cap = if s >= 16384 || cfg.l > 0 {
+                full_rs
+            } else {
+                let ceil_4k = ((s as u64) + 4095) & !4095;
+                ((n as u64) - 1) * ceil_4k + 1
+            };
             assert!(
-                io1.logical_bytes < (k as u64) * (s as u64)
-                    && io1.physical_bytes < (k as u64) * (s as u64),
-                "{name}: expected sub-K repair I/O, got logical={} physical={} vs K*S={}",
+                io1.logical_bytes < full_rs && io1.physical_bytes < phys_cap,
+                "{name}: expected sub-K repair I/O, got logical={} physical={} vs K*S={} (cap={})",
                 io1.logical_bytes,
                 io1.physical_bytes,
-                (k as u64) * (s as u64)
+                full_rs,
+                phys_cap
             );
         }
 
@@ -1686,7 +1720,12 @@ mod tests {
             let off = src.off as usize;
             let len = src.len as usize;
             let buf_off = flat_src.len() as u64;
-            flat_src.extend_from_slice(&shards[src.node as usize][off..off + len]);
+            let sh = &shards[src.node as usize];
+            let end = (off + len).min(sh.len());
+            flat_src.extend_from_slice(&sh[off..end]);
+            if end < off + len {
+                flat_src.resize(flat_src.len() + (off + len - end), 0u8);
+            }
             in_pcs.push(sys::lynx_piece_t {
                 slot: slot_idx as u32,
                 buffer: 0,
@@ -1811,6 +1850,30 @@ mod tests {
             true,
             Some(2),
         );
+    }
+
+    #[test]
+    fn non_4k_shard_bytes_r6() {
+        for &sb in &[2048u64, 6144] {
+            run_winner_roundtrip(
+                "Shared16-r6 non-4K",
+                Config::shared16_r6(10, sb),
+                0,
+                &[1, 10],
+                true,
+                None,
+            );
+        }
+        for &sb in &[4608u64, 5120, 6144, 33280, 65024, 66048] {
+            run_winner_roundtrip(
+                "Flat64-r6 non-4K",
+                Config::flat64_r6(10, sb),
+                1,
+                &[0, 5],
+                true,
+                None,
+            );
+        }
     }
 
     #[test]

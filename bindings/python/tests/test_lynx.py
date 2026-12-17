@@ -40,8 +40,9 @@ class TestLynxBindings(unittest.TestCase):
                     plan.close()
                 io = sched.io_info()
                 full_rs = cfg.k * cfg.shard_bytes
+                phys_cap = full_rs if (cfg.shard_bytes >= 16384 or cfg.l > 0) else ((cfg.k + cfg.r - 1) * ((cfg.shard_bytes + 4095) & ~4095) + 1)
                 self.assertLess(io.logical_bytes, full_rs, f"{name}: logical I/O not sub-K")
-                self.assertLess(io.physical_bytes, full_rs, f"{name}: physical I/O not sub-K")
+                self.assertLess(io.physical_bytes, phys_cap, f"{name}: physical I/O not sub-K")
 
                 rec = plan.repair_shards(sched, shards, ws=ws)
                 self.assertEqual(rec[0], shards[single_lost], f"{name}: repair_shards mismatch")
@@ -91,6 +92,12 @@ class TestLynxBindings(unittest.TestCase):
 
     def test_winner_shared16_r6_10_6(self) -> None:
         self._run_winner("Shared16-r6 10+6", lynx.Config.shared16_r6(10, 65536), 12, (3, 6, 7, 10, 12, 13), 2)
+
+    def test_non_4k_shard_bytes_r6(self) -> None:
+        for sb in (2048, 6144):
+            self._run_winner(f"Shared16-r6 {sb}B", lynx.Config.shared16_r6(10, sb), 0, (1, 10), None)
+        for sb in (4608, 5120, 6144, 33280, 65024, 66048):
+            self._run_winner(f"Flat64-r6 {sb}B", lynx.Config.flat64_r6(10, sb), 1, (0, 5), None)
 
     def test_winner_flat64_r6_10_6(self) -> None:
         self._run_winner("Flat64-r6 10+6", lynx.Config.flat64_r6(10, 32768), 3, (0, 1, 2, 5, 6, 7), 4)

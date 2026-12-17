@@ -343,6 +343,34 @@ LYNX_NOINLINE void clay_r6_e2_lincomb_128_neon(
     }
 }
 
+LYNX_NOINLINE void clay_r6_e2_inv_z_peel_neon(
+    const uint8_t* rhs,
+    const uint8_t* diag0,
+    const uint8_t* diag1,
+    uint8_t*       dst,
+    uint8_t        g0,
+    uint8_t        g1,
+    uint8_t        inv_a0,
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t tlo = vld1q_u8(lynx_internal::kGf8Tables.lo[inv_a0]);
+    const uint8x16_t thi = vld1q_u8(lynx_internal::kGf8Tables.hi[inv_a0]);
+    for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
+        for (std::size_t k = 0u; k < 64u; k += 16u) {
+            uint8x16_t rl = veorq_u8(vld1q_u8(rhs + blk + k),       neon_mul128(vld1q_u8(diag0 + blk + k),       g0, m0f));
+            uint8x16_t rh = veorq_u8(vld1q_u8(rhs + blk + 64u + k), neon_mul128(vld1q_u8(diag0 + blk + 64u + k), g0, m0f));
+            if (diag1 != nullptr) {
+                rl = veorq_u8(rl, neon_mul128(vld1q_u8(diag1 + blk + k),       g1, m0f));
+                rh = veorq_u8(rh, neon_mul128(vld1q_u8(diag1 + blk + 64u + k), g1, m0f));
+            }
+            const uint8x16_t t = neon_mul128_tbl(rl, tlo, thi, m0f);
+            vst1q_u8(dst + blk + k,       veorq_u8(t, rh));
+            vst1q_u8(dst + blk + 64u + k, t);
+        }
+    }
+}
+
 LYNX_NOINLINE void clay_r6_e4_inv_u_peel_neon(
     const uint8_t* rhs,
     const uint8_t* diag_f,
@@ -373,7 +401,8 @@ LYNX_NOINLINE void clay_r6_shared16_couple_tz_neon(
     uint8_t*       da,
     uint8_t*       db,
     uint8_t        a0,
-    std::size_t    bytes) noexcept {
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
     const uint8x16_t tlo = vld1q_u8(lynx_internal::kGf8Tables.lo[a0]);
     const uint8x16_t thi = vld1q_u8(lynx_internal::kGf8Tables.hi[a0]);
@@ -389,8 +418,10 @@ LYNX_NOINLINE void clay_r6_shared16_couple_tz_neon(
             const uint8x16_t th = veorq_u8(dl, dh);
             vst1q_u8(da + blk + k,       veorq_u8(al, tl));
             vst1q_u8(da + blk + 64u + k, veorq_u8(ah, th));
-            vst1q_u8(db + blk + k,       veorq_u8(bl, tl));
-            vst1q_u8(db + blk + 64u + k, veorq_u8(bh, th));
+            if (db != nullptr) {
+                vst1q_u8(db + blk + k,       veorq_u8(bl, tl));
+                vst1q_u8(db + blk + 64u + k, veorq_u8(bh, th));
+            }
         }
     }
 }
@@ -423,6 +454,39 @@ LYNX_NOINLINE void clay_r6_shared16_peel_mixed_tz_neon(
                 vst1q_u8(b_dat_out + blk + 64u + k, veorq_u8(uh, aph));
             }
         }
+    }
+}
+
+LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_neon(
+    const uint8_t* c_known,
+    const uint8_t* u_peer,
+    uint8_t*       dst,
+    uint8_t        inv_a0,
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const uint8x16_t tlo = vld1q_u8(lynx_internal::kGf8Tables.lo[inv_a0]);
+    const uint8x16_t thi = vld1q_u8(lynx_internal::kGf8Tables.hi[inv_a0]);
+    for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
+        for (std::size_t k = 0u; k < 64u; k += 16u) {
+            const uint8x16_t pl = (u_peer != nullptr) ? vld1q_u8(u_peer + blk + k)       : vdupq_n_u8(0u);
+            const uint8x16_t ph = (u_peer != nullptr) ? vld1q_u8(u_peer + blk + 64u + k) : vdupq_n_u8(0u);
+            const uint8x16_t dl = veorq_u8(vld1q_u8(c_known + blk + k),       pl);
+            const uint8x16_t dh = veorq_u8(vld1q_u8(c_known + blk + 64u + k), ph);
+            const uint8x16_t t  = neon_mul128_tbl(dl, tlo, thi, m0f);
+            vst1q_u8(dst + blk + k,       veorq_u8(pl, veorq_u8(t, dh)));
+            vst1q_u8(dst + blk + 64u + k, veorq_u8(ph, t));
+        }
+    }
+}
+
+LYNX_NOINLINE void clay_r6_copy_stream_neon(
+    uint8_t*       dst,
+    const uint8_t* src,
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
+    if (bytes > 0u && dst != src) {
+        std::memcpy(dst, src, bytes);
     }
 }
 

@@ -838,7 +838,21 @@ LynxResult describe_config_or_wire(
     tmp.distance        = spec.distance;
     tmp.isa             = resolved_isa;
     tmp.caps            = spec.caps;
-    tmp.subpacket_bytes = (shard_bytes > 0u) ? (shard_bytes / spec.alpha) : 0u;
+    if (shard_bytes == 0u) {
+        tmp.subpacket_bytes = 0u;
+    } else if (spec.profile == LYNX_PROFILE_FLAT64_R6) {
+        uint64_t l6 = 0u, l4 = 0u;
+        lynx_clay_r6::clay_r6_split_flat64_sizes(shard_bytes, &l6, &l4);
+        uint64_t ga = l6, gb = l4;
+        while (gb != 0u) {
+            const uint64_t t = ga % gb;
+            ga = gb;
+            gb = t;
+        }
+        tmp.subpacket_bytes = ga;
+    } else {
+        tmp.subpacket_bytes = shard_bytes / spec.alpha;
+    }
     tmp.min_shard_bytes = spec.min_shard_bytes;
     tmp.shard_multiple  = spec.shard_multiple;
     tmp.plan_bytes      = spec.plan_bytes;

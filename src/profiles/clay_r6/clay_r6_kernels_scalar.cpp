@@ -128,11 +128,9 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_scalar(
     if (rows_active == 0u || bytes == 0u) {
         return;
     }
-    if (!accumulate) {
-        std::memset(dst0, 0, bytes);
-        if (rows_active >= 2u) std::memset(dst1, 0, bytes);
-        if (rows_active >= 3u) std::memset(dst2, 0, bytes);
-    }
+    bool init0 = accumulate;
+    bool init1 = accumulate;
+    bool init2 = accumulate;
     for (std::size_t c = 0u; c < cols; ++c) {
         const uint8_t* sp = srcs[c];
         const uint8_t k0 = c0[c];
@@ -141,25 +139,28 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_scalar(
         if ((k0 | k1 | k2) == 0u) {
             continue;
         }
-        if (rows_active == 1u) {
-            for (std::size_t i = 0u; i < bytes; ++i) {
-                dst0[i] = static_cast<uint8_t>(dst0[i] ^ sc_mul(k0, sp[i]));
+        for (std::size_t i = 0u; i < bytes; ++i) {
+            const uint8_t x = sp[i];
+            if (k0 != 0u) {
+                const uint8_t p0 = sc_mul(k0, x);
+                dst0[i] = init0 ? static_cast<uint8_t>(dst0[i] ^ p0) : p0;
             }
-        } else if (rows_active == 2u) {
-            for (std::size_t i = 0u; i < bytes; ++i) {
-                const uint8_t x = sp[i];
-                dst0[i] = static_cast<uint8_t>(dst0[i] ^ sc_mul(k0, x));
-                dst1[i] = static_cast<uint8_t>(dst1[i] ^ sc_mul(k1, x));
+            if (rows_active >= 2u && k1 != 0u) {
+                const uint8_t p1 = sc_mul(k1, x);
+                dst1[i] = init1 ? static_cast<uint8_t>(dst1[i] ^ p1) : p1;
             }
-        } else {
-            for (std::size_t i = 0u; i < bytes; ++i) {
-                const uint8_t x = sp[i];
-                dst0[i] = static_cast<uint8_t>(dst0[i] ^ sc_mul(k0, x));
-                dst1[i] = static_cast<uint8_t>(dst1[i] ^ sc_mul(k1, x));
-                dst2[i] = static_cast<uint8_t>(dst2[i] ^ sc_mul(k2, x));
+            if (rows_active >= 3u && k2 != 0u) {
+                const uint8_t p2 = sc_mul(k2, x);
+                dst2[i] = init2 ? static_cast<uint8_t>(dst2[i] ^ p2) : p2;
             }
         }
+        if (k0 != 0u) init0 = true;
+        if (rows_active >= 2u && k1 != 0u) init1 = true;
+        if (rows_active >= 3u && k2 != 0u) init2 = true;
     }
+    if (!init0) std::memset(dst0, 0, bytes);
+    if (rows_active >= 2u && !init1) std::memset(dst1, 0, bytes);
+    if (rows_active >= 3u && !init2) std::memset(dst2, 0, bytes);
 }
 
 LYNX_NOINLINE void clay_r6_flat_e2_twist_add_scalar(
@@ -245,6 +246,31 @@ LYNX_NOINLINE void clay_r6_e2_lincomb_128_scalar(
     }
 }
 
+LYNX_NOINLINE void clay_r6_e2_inv_z_peel_scalar(
+    const uint8_t* rhs,
+    const uint8_t* diag0,
+    const uint8_t* diag1,
+    uint8_t*       dst,
+    uint8_t        g0,
+    uint8_t        g1,
+    uint8_t        inv_a0,
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
+    for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
+        for (std::size_t k = 0u; k < 64u; ++k) {
+            uint8_t rl = static_cast<uint8_t>(rhs[blk + k]       ^ sc_mul(g0, diag0[blk + k]));
+            uint8_t rh = static_cast<uint8_t>(rhs[blk + 64u + k] ^ sc_mul(g0, diag0[blk + 64u + k]));
+            if (diag1 != nullptr) {
+                rl = static_cast<uint8_t>(rl ^ sc_mul(g1, diag1[blk + k]));
+                rh = static_cast<uint8_t>(rh ^ sc_mul(g1, diag1[blk + 64u + k]));
+            }
+            const uint8_t t = sc_mul(inv_a0, rl);
+            dst[blk + k]       = static_cast<uint8_t>(t ^ rh);
+            dst[blk + 64u + k] = t;
+        }
+    }
+}
+
 LYNX_NOINLINE void clay_r6_e4_inv_u_peel_scalar(
     const uint8_t* rhs,
     const uint8_t* diag_f,
@@ -274,7 +300,8 @@ LYNX_NOINLINE void clay_r6_shared16_couple_tz_scalar(
     uint8_t*       da,
     uint8_t*       db,
     uint8_t        a0,
-    std::size_t    bytes) noexcept {
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
     for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
         for (std::size_t k = 0u; k < 64u; ++k) {
             const uint8_t al = sa[blk + k],       ah = sa[blk + 64u + k];
@@ -285,8 +312,10 @@ LYNX_NOINLINE void clay_r6_shared16_couple_tz_scalar(
             const uint8_t th = static_cast<uint8_t>(dl ^ dh);
             da[blk + k]       = static_cast<uint8_t>(al ^ tl);
             da[blk + 64u + k] = static_cast<uint8_t>(ah ^ th);
-            db[blk + k]       = static_cast<uint8_t>(bl ^ tl);
-            db[blk + 64u + k] = static_cast<uint8_t>(bh ^ th);
+            if (db != nullptr) {
+                db[blk + k]       = static_cast<uint8_t>(bl ^ tl);
+                db[blk + 64u + k] = static_cast<uint8_t>(bh ^ th);
+            }
         }
     }
 }
@@ -316,6 +345,36 @@ LYNX_NOINLINE void clay_r6_shared16_peel_mixed_tz_scalar(
                 b_dat_out[blk + 64u + k] = static_cast<uint8_t>(uh ^ aph);
             }
         }
+    }
+}
+
+LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_scalar(
+    const uint8_t* c_known,
+    const uint8_t* u_peer,
+    uint8_t*       dst,
+    uint8_t        inv_a0,
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
+    for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
+        for (std::size_t k = 0u; k < 64u; ++k) {
+            const uint8_t pl = (u_peer != nullptr) ? u_peer[blk + k]       : 0u;
+            const uint8_t ph = (u_peer != nullptr) ? u_peer[blk + 64u + k] : 0u;
+            const uint8_t dl = static_cast<uint8_t>(c_known[blk + k]       ^ pl);
+            const uint8_t dh = static_cast<uint8_t>(c_known[blk + 64u + k] ^ ph);
+            const uint8_t t  = sc_mul(inv_a0, dl);
+            dst[blk + k]       = static_cast<uint8_t>(pl ^ t ^ dh);
+            dst[blk + 64u + k] = static_cast<uint8_t>(ph ^ t);
+        }
+    }
+}
+
+LYNX_NOINLINE void clay_r6_copy_stream_scalar(
+    uint8_t*       dst,
+    const uint8_t* src,
+    std::size_t    bytes,
+    bool           /*stream_out*/) noexcept {
+    if (bytes > 0u && dst != src) {
+        std::memcpy(dst, src, bytes);
     }
 }
 

@@ -2358,6 +2358,161 @@ bool stack128k_all_families_body(void*) noexcept {
         if (lrc_decode_erased_mt(p300.get(), kt, er3, 3u, dec_in, outs, S, &exd, wsd.ptr, wsd.bytes) != LYNX_SUCCESS) return false;
         if (std::memcmp(r0.ptr, sh[0].ptr, S) != 0 || std::memcmp(r1.ptr, sh[1].ptr, S) != 0 || std::memcmp(r2.ptr, sh[16].ptr, S) != 0) return false;
     }
+
+    /* 5. P0-4 / P0-CARBON-01: Clay-r6 Exact-MDS Profiles 105 (SHARED16_R6) & 106 (FLAT64_R6) on 128 KiB caller + 128 KiB workers! */
+    const LynxProfile r6_profs[2] = {LYNX_PROFILE_SHARED16_R6, LYNX_PROFILE_FLAT64_R6};
+    for (uint32_t pidx = 0u; pidx < 2u; ++pidx) {
+        lynx_config_t cfg = init_abi<lynx_config_t>();
+        cfg.family      = LYNX_CODE_CLAY;
+        cfg.profile     = r6_profs[pidx];
+        cfg.layout      = (r6_profs[pidx] == LYNX_PROFILE_SHARED16_R6) ? LYNX_SHARED_ROTATE : LYNX_LAYOUT_LINEAR;
+        cfg.k           = 10u;
+        cfg.r           = 6u;
+        cfg.l           = 0u;
+        cfg.shard_bytes = 32768u;
+        constexpr std::size_t S = 32768u;
+
+        lynx_info_t info = init_abi<lynx_info_t>();
+        if (lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) != LYNX_SUCCESS) return false;
+        AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        if (lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &plan) != LYNX_SUCCESS || plan == nullptr) {
+            return false;
+        }
+
+        std::vector<AlignedBuf> sh(16u);
+        lynx_ro_t d_ro[10]{};
+        lynx_ro_t all_ro[16]{};
+        lynx_rw_t p_rw[6]{};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (!sh[i].alloc(S)) { lynx_plan_destroy(plan); return false; }
+            fill_prng(sh[i].ptr, S, 0x105106ULL + pidx * 31u + i);
+            all_ro[i] = {sh[i].ptr, S};
+            if (i < 10u) d_ro[i] = {sh[i].ptr, S};
+            else         p_rw[i - 10u] = {sh[i].ptr, S};
+        }
+
+        /* 4T encode + 4T verify on 128 KiB pthreads */
+        lynx_need_t ne = init_abi<lynx_need_t>();
+        if (lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 4u, 16u, &ne) != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan); return false;
+        }
+        AlignedBuf wse(ne.workspace_bytes);
+        lynx_in_t ein = init_abi<lynx_in_t>(); ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro; ein.count = 10u;
+        lynx_out_t eout = init_abi<lynx_out_t>(); eout.buffers = p_rw; eout.count = 6u;
+        lynx_exec_t ex = init_abi<lynx_exec_t>();
+        ex.workspace = {wse.ptr, wse.bytes};
+        ex.workers = 4u;
+        ex.parallel_for = &parallel_for_128k_pthreads;
+        if (lynx_encode(plan, &ein, &eout, &ex) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+
+        lynx_need_t nv = init_abi<lynx_need_t>();
+        if (lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 4u, 16u, &nv) != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan); return false;
+        }
+        AlignedBuf wsv(nv.workspace_bytes);
+        lynx_in_t vin = init_abi<lynx_in_t>(); vin.space = LYNX_EXACT_SLOTS; vin.buffers = all_ro; vin.count = 16u;
+        ex.workspace = {wsv.ptr, wsv.bytes};
+        if (lynx_verify(plan, &vin, &ex) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+
+        /* 4T 1-loss, 2-loss (fast & fallback), and 6-loss repair on 128 KiB pthreads */
+        lynx_need_t nw = init_abi<lynx_need_t>();
+        if (lynx_requirements(plan, LYNX_OP_REPAIR, nullptr, nullptr, 4u, 16u, &nw) != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan); return false;
+        }
+        AlignedBuf wsr(nw.workspace_bytes);
+
+        const uint32_t c0[1] = {0u};
+        const uint32_t c1[2] = {0u, 1u};
+        const uint32_t c2[2] = {0u, 8u};
+        const uint32_t c3[6] = {3u, 6u, 7u, 10u, 12u, 13u};
+        const uint32_t* cases[4] = {c0, c1, c2, c3};
+        const uint32_t  cnts[4]  = {1u, 2u, 2u, 6u};
+        const LynxRepairMode methods[4] = {LYNX_SINGLE, LYNX_PAIR, LYNX_PAIR, LYNX_FULL};
+
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            lynx_repair_request_t req = init_abi<lynx_repair_request_t>();
+            req.method    = methods[ci];
+            req.objective = LYNX_MIN_BYTES;
+            req.trust     = LYNX_TRUST_INPUTS;
+            for (uint32_t j = 0u; j < cnts[ci]; ++j) {
+                const uint32_t nd = cases[ci][j];
+                req.unavailable.words[0] |= (UINT64_C(1) << nd);
+                req.wanted.words[0]      |= (UINT64_C(1) << nd);
+            }
+            lynx_build_t bnd = init_abi<lynx_build_t>();
+            bnd.mode = LYNX_BOUND;
+            if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+            AlignedBuf stm(bnd.storage_bytes), scm(bnd.scratch_bytes);
+            bnd.mode = LYNX_BUILD;
+            bnd.storage = {stm.ptr, stm.bytes};
+            bnd.scratch = {scm.ptr, scm.bytes};
+            if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+
+            lynx_io_info_t ioi = init_abi<lynx_io_info_t>();
+            if (lynx_io_plan_info(bnd.plan, &ioi) != LYNX_SUCCESS) {
+                lynx_io_plan_destroy(bnd.plan); lynx_plan_destroy(plan); return false;
+            }
+            std::vector<lynx_ro_t> sro(ioi.source_count);
+            for (std::size_t s = 0u; s < ioi.source_count; ++s) {
+                sro[s] = {sh[ioi.sources[s].node].ptr + ioi.sources[s].off,
+                          static_cast<std::size_t>(ioi.sources[s].len)};
+            }
+            std::vector<AlignedBuf> outb(cnts[ci]);
+            lynx_rw_t outrw[6]{};
+            for (uint32_t j = 0u; j < cnts[ci]; ++j) {
+                if (!outb[j].alloc(S)) { lynx_io_plan_destroy(bnd.plan); lynx_plan_destroy(plan); return false; }
+                outrw[j] = {outb[j].ptr, S};
+            }
+            lynx_in_t rin = init_abi<lynx_in_t>();
+            rin.space = LYNX_SOURCE_SLOTS; rin.buffers = sro.data(); rin.count = sro.size();
+            rin.binding = &ioi.binding_hash;
+            lynx_out_t rout = init_abi<lynx_out_t>();
+            rout.buffers = outrw; rout.count = cnts[ci];
+            ex.workspace = {wsr.ptr, wsr.bytes};
+            const LynxResult rrc = lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex);
+            lynx_io_plan_destroy(bnd.plan);
+            if (rrc != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+            for (uint32_t j = 0u; j < cnts[ci]; ++j) {
+                if (std::memcmp(outb[j].ptr, sh[cases[ci][j]].ptr, S) != 0) {
+                    lynx_plan_destroy(plan); return false;
+                }
+            }
+        }
+
+        /* BDD silent corruption + erasure healing on 128 KiB caller stack */
+        lynx_ec_t ec = init_abi<lynx_ec_t>();
+        ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+        ec.erased.words[0] = (UINT64_C(1) << 0) | (UINT64_C(1) << 11);
+        lynx_need_t nc = init_abi<lynx_need_t>();
+        if (lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, 16u, &nc) != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan); return false;
+        }
+        AlignedBuf wsc(nc.workspace_bytes);
+        std::vector<AlignedBuf> cwork(16u);
+        lynx_rw_t crw[16]{};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (!cwork[i].alloc(S)) { lynx_plan_destroy(plan); return false; }
+            std::memcpy(cwork[i].ptr, sh[i].ptr, S);
+            crw[i] = {cwork[i].ptr, S};
+        }
+        std::memset(cwork[0].ptr, 0xEE, S);
+        std::memset(cwork[11].ptr, 0xEE, S);
+        cwork[5].ptr[137] ^= 0x5Au;
+        lynx_out_t cnodes = init_abi<lynx_out_t>(); cnodes.buffers = crw; cnodes.count = 16u;
+        lynx_error_report_t crep = init_abi<lynx_error_report_t>();
+        lynx_exec_t cex = init_abi<lynx_exec_t>();
+        cex.workers = 1u; cex.workspace = {wsc.ptr, wsc.bytes};
+        if (lynx_correct(plan, &ec, &cnodes, &crep, &cex) != LYNX_SUCCESS || crep.errors != 1u || crep.erasures != 2u) {
+            lynx_plan_destroy(plan); return false;
+        }
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (std::memcmp(cwork[i].ptr, sh[i].ptr, S) != 0) {
+                lynx_plan_destroy(plan); return false;
+            }
+        }
+        lynx_plan_destroy(plan);
+    }
     return true;
 }
 #endif

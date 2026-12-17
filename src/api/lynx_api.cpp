@@ -113,6 +113,8 @@ struct alignas(64) lynx_io_plan {
     uint32_t       repair_erased[LYNX_MAX_NODES];
     uint32_t       wanted_nodes[LYNX_MAX_NODES];
     std::size_t    total_storage_bytes;
+    const void*    engine_prepared;
+    std::size_t    engine_prepared_bytes;
     lynx_io_info_t info;
 };
 
@@ -389,6 +391,7 @@ bool calc_io_plan_storage_bytes(
     std::size_t  source_count,
     std::size_t  map_count,
     std::size_t  output_count,
+    std::size_t  extra_engine_bytes,
     std::size_t* out_bytes) noexcept;
 
 bool schedule_is_valid(const lynx_io_plan_t* sched) noexcept {
@@ -400,14 +403,15 @@ bool schedule_is_valid(const lynx_io_plan_t* sched) noexcept {
         sched->shard_bytes == 0u || sched->shard_bytes > static_cast<uint64_t>(SIZE_MAX) ||
         sched->repair_erased_count == 0u || sched->repair_erased_count > sched->n ||
         sched->wanted_count == 0u || sched->wanted_count > sched->repair_erased_count ||
-        sched->info.output_count != static_cast<std::size_t>(sched->wanted_count)) {
+        sched->info.output_count != static_cast<std::size_t>(sched->wanted_count) ||
+        (sched->engine_prepared_bytes > 0u && sched->engine_prepared == nullptr)) {
         return false;
     }
     std::size_t need_bytes = 0u;
     if (!calc_io_plan_storage_bytes(
             sched->info.region_count, sched->info.exact_count,
             sched->info.source_count, sched->info.map_count,
-            sched->info.output_count, &need_bytes) ||
+            sched->info.output_count, sched->engine_prepared_bytes, &need_bytes) ||
         need_bytes > sched->total_storage_bytes) {
         return false;
     }
@@ -1599,6 +1603,7 @@ bool calc_io_plan_storage_bytes(
     std::size_t  source_count,
     std::size_t  map_count,
     std::size_t  output_count,
+    std::size_t  extra_engine_bytes,
     std::size_t* out_bytes) noexcept {
     std::size_t hdr_a = 0u;
     std::size_t reg_raw = 0u, reg_a = 0u;
@@ -1606,6 +1611,7 @@ bool calc_io_plan_storage_bytes(
     std::size_t src_raw = 0u, src_a = 0u;
     std::size_t map_raw = 0u, map_a = 0u;
     std::size_t out_raw = 0u, out_a = 0u;
+    std::size_t eng_a = 0u;
     if (!checked_align64_sz(sizeof(lynx_io_plan_t), &hdr_a) ||
         !checked_mul_sz(region_count, sizeof(lynx_region_t), &reg_raw) ||
         !checked_align64_sz(reg_raw, &reg_a) ||
@@ -1616,7 +1622,8 @@ bool calc_io_plan_storage_bytes(
         !checked_mul_sz(map_count, sizeof(lynx_piece_t), &map_raw) ||
         !checked_align64_sz(map_raw, &map_a) ||
         !checked_mul_sz(output_count, sizeof(lynx_range_t), &out_raw) ||
-        !checked_align64_sz(out_raw, &out_a)) {
+        !checked_align64_sz(out_raw, &out_a) ||
+        !checked_align64_sz(extra_engine_bytes, &eng_a)) {
         return false;
     }
     std::size_t total = hdr_a;
@@ -1624,7 +1631,8 @@ bool calc_io_plan_storage_bytes(
         !checked_add_sz(total, ex_a, &total) ||
         !checked_add_sz(total, src_a, &total) ||
         !checked_add_sz(total, map_a, &total) ||
-        !checked_add_sz(total, out_a, &total)) {
+        !checked_add_sz(total, out_a, &total) ||
+        !checked_add_sz(total, eng_a, &total)) {
         return false;
     }
     *out_bytes = total;
@@ -1908,7 +1916,47 @@ LynxResult materialize_io_plan(
         dst_outputs[i].len  = plan->shard_bytes;
     }
 
-    sched->magic               = kLynxIoPlanMagic;
+    void* dst_eng_prep = nullptr;
+    std::size_t dst_eng_prep_bytes = 0u;
+    if (lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile))) {
+        dst_eng_prep_bytes = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
+            &as_clay_r6_plan(plan)->engine, repair_erased_count);
+        if (dst_eng_prep_bytes == 0u) {
+            return LYNX_OVERFLOW;
+        }
+        dst_eng_prep = bump_alloc_zero(st_arena, dst_eng_prep_bytes);
+        if (dst_eng_prep == nullptr) {
+            return LYNX_STORAGE_TOO_SMALL;
+        }
+        lynx_internal::io::CoalesceOutputs dst_co{};
+        dst_co.exact        = dst_exact;
+        dst_co.exact_cap    = co.exact_count;
+        dst_co.exact_count  = co.exact_count;
+        dst_co.sources      = dst_sources;
+        dst_co.sources_cap  = co.source_count;
+        dst_co.source_count = co.source_count;
+        dst_co.map          = dst_map;
+        dst_co.map_cap      = co.map_count;
+        dst_co.map_count    = co.map_count;
+        dst_co.stats        = co.stats;
+        /* `co` arrays have already been copied into `st_arena`; `build->scratch` is 100% free! */
+        const LynxResult prc = lynx_clay_r6::clay_r6_engine_prepare_io_plan(
+            &as_clay_r6_plan(plan)->engine,
+            repair_erased,
+            repair_erased_count,
+            &dst_co,
+            build->scratch.data,
+            build->scratch.bytes,
+            dst_eng_prep,
+            dst_eng_prep_bytes);
+        if (prc != LYNX_SUCCESS) {
+            return prc;
+        }
+    }
+
+    sched->magic                 = kLynxIoPlanMagic;
+    sched->engine_prepared       = dst_eng_prep;
+    sched->engine_prepared_bytes = dst_eng_prep_bytes;
     sched->family              = plan->family;
     sched->profile             = plan->profile;
     sched->n                   = plan->n;
@@ -2243,6 +2291,8 @@ LynxResult execute_repair_core(
             &co_view,
             in_ro,
             expected_in_slots,
+            (in->space == LYNX_SOURCE_SLOTS),
+            schedule->engine_prepared,
             decode_dst,
             engine_target_auth,
             exec,
@@ -4223,12 +4273,31 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
         max_raw_ranges = static_cast<std::size_t>(plan->n) * static_cast<std::size_t>(plan->alpha);
     }
 
+    /* P0-5: Clamp default sector alignment on non-4K shard_bytes for clay_r6 when limits == nullptr */
+    lynx_io_limits_t r6_def_limits{};
+    const lynx_io_limits_t* eff_limits = limits;
+    const bool is_r6 = lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile));
+    if (is_r6 && limits == nullptr && (plan->shard_bytes & UINT64_C(4095)) != 0u) {
+        r6_def_limits.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
+        r6_def_limits.policy       = LYNX_IO_MIN_BYTES;
+        r6_def_limits.sector_bytes = static_cast<uint32_t>(
+            plan->shard_bytes & (~plan->shard_bytes + UINT64_C(1)));
+        eff_limits = &r6_def_limits;
+    }
+
     std::size_t max_exact = 0u, max_sources = 0u, max_map = 0u;
-    rc = compute_coalesce_bounds(plan, max_raw_ranges, limits, &max_exact, &max_sources, &max_map);
+    rc = compute_coalesce_bounds(plan, max_raw_ranges, eff_limits, &max_exact, &max_sources, &max_map);
     if (rc != LYNX_SUCCESS) return rc;
 
+    std::size_t extra_eng_b = 0u;
+    if (is_r6) {
+        extra_eng_b = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
+            &as_clay_r6_plan(plan)->engine, unavail_cnt);
+        if (extra_eng_b == 0u) return LYNX_OVERFLOW;
+    }
+
     std::size_t bound_storage = 0u;
-    if (!calc_io_plan_storage_bytes(reg_cnt, max_exact, max_sources, max_map, wanted_cnt, &bound_storage)) {
+    if (!calc_io_plan_storage_bytes(reg_cnt, max_exact, max_sources, max_map, wanted_cnt, extra_eng_b, &bound_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -4240,10 +4309,12 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
 
     std::size_t eng_plan_ws = 0u;
     const uint32_t coal_flags = request->flags & (LYNX_WHOLE_HELPERS | LYNX_EQUAL_PACKED);
-    if (lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile))) {
+    if (is_r6) {
         const std::size_t r6_ws = lynx_clay_r6::clay_r6_engine_plan_repair_workspace_bytes(
-            &as_clay_r6_plan(plan)->engine, limits, max_sources);
-        if (r6_ws == 0u) return LYNX_OVERFLOW;
+            &as_clay_r6_plan(plan)->engine, eff_limits, max_sources);
+        const std::size_t prep_ws = lynx_clay_r6::clay_r6_engine_prepare_io_plan_scratch_bytes(
+            &as_clay_r6_plan(plan)->engine, unavail_cnt);
+        if (r6_ws == 0u || prep_ws == 0u) return LYNX_OVERFLOW;
         std::size_t raw_b = 0u, full_ws = 0u;
         if (!checked_mul_sz(max_exact, sizeof(lynx_range_t), &raw_b) ||
             !checked_align64_sz(raw_b, &raw_b) ||
@@ -4251,6 +4322,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
             return LYNX_OVERFLOW;
         }
         eng_plan_ws = (r6_ws > full_ws) ? r6_ws : full_ws;
+        if (prep_ws > eng_plan_ws) eng_plan_ws = prep_ws;
     } else if (plan->family == LYNX_CODE_CLAY) {
         const std::size_t clay_ws = lynx_clay::clay_engine_plan_repair_workspace_bytes(
             &as_clay_plan(plan)->engine, limits, max_sources);
@@ -4383,7 +4455,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
         rreq.method        = request->method;
         rreq.reserved0     = 0u;
         rreq.slow_mask     = request->slow;
-        rreq.limits        = limits;
+        rreq.limits        = eff_limits;
         rc = lynx_clay_r6::clay_r6_engine_plan_repair(
             &as_clay_r6_plan(plan)->engine, &rreq, sub_sc, sub_sc_bytes, &co, &resolved_method);
     } else if (plan->family == LYNX_CODE_CLAY) {
@@ -4596,7 +4668,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
 
     std::size_t exact_storage = 0u;
     if (!calc_io_plan_storage_bytes(
-            reg_cnt, co.exact_count, co.source_count, co.map_count, wanted_cnt, &exact_storage)) {
+            reg_cnt, co.exact_count, co.source_count, co.map_count, wanted_cnt, extra_eng_b, &exact_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -4652,14 +4724,35 @@ LYNX_API LynxResult LYNX_CALL lynx_rebind_io(
         return LYNX_OVERLAP;
     }
 
+    lynx_io_limits_t r6_def_limits{};
+    const lynx_io_limits_t* eff_limits = limits;
+    const bool is_r6 = lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile));
+    if (is_r6 && limits == nullptr && (plan->shard_bytes & UINT64_C(4095)) != 0u) {
+        r6_def_limits.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
+        r6_def_limits.policy       = LYNX_IO_MIN_BYTES;
+        r6_def_limits.sector_bytes = static_cast<uint32_t>(
+            plan->shard_bytes & (~plan->shard_bytes + UINT64_C(1)));
+        eff_limits = &r6_def_limits;
+    }
+
     std::size_t max_exact = 0u, max_sources = 0u, max_map = 0u;
     rc = compute_coalesce_bounds(
-        plan, schedule->info.exact_count, limits, &max_exact, &max_sources, &max_map);
+        plan, schedule->info.exact_count, eff_limits, &max_exact, &max_sources, &max_map);
     if (rc != LYNX_SUCCESS) return rc;
+
+    std::size_t extra_eng_b = 0u;
+    std::size_t r6_prep_ws  = 0u;
+    if (is_r6) {
+        extra_eng_b = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
+            &as_clay_r6_plan(plan)->engine, schedule->repair_erased_count);
+        r6_prep_ws  = lynx_clay_r6::clay_r6_engine_prepare_io_plan_scratch_bytes(
+            &as_clay_r6_plan(plan)->engine, schedule->repair_erased_count);
+        if (extra_eng_b == 0u || r6_prep_ws == 0u) return LYNX_OVERFLOW;
+    }
 
     std::size_t bound_storage = 0u;
     if (!calc_io_plan_storage_bytes(
-            reg_cnt, max_exact, max_sources, max_map, schedule->wanted_count, &bound_storage)) {
+            reg_cnt, max_exact, max_sources, max_map, schedule->wanted_count, extra_eng_b, &bound_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -4682,6 +4775,9 @@ LYNX_API LynxResult LYNX_CALL lynx_rebind_io(
         !checked_add_sz(bound_scratch, 512u, &bound_scratch) ||
         !checked_align64_sz(bound_scratch, &bound_scratch)) {
         return LYNX_OVERFLOW;
+    }
+    if (r6_prep_ws > bound_scratch) {
+        bound_scratch = r6_prep_ws;
     }
 
     if (build->mode == LYNX_BOUND) {
@@ -4746,7 +4842,7 @@ LYNX_API LynxResult LYNX_CALL lynx_rebind_io(
     lynx_internal::io::CoalesceRequest creq{};
     creq.ranges        = schedule->info.exact;
     creq.range_count   = schedule->info.exact_count;
-    creq.limits        = limits;
+    creq.limits        = eff_limits;
     creq.shard_bytes   = plan->shard_bytes;
     creq.request_flags = rebind_flags;
 
@@ -4758,7 +4854,7 @@ LYNX_API LynxResult LYNX_CALL lynx_rebind_io(
     std::size_t exact_storage = 0u;
     if (!calc_io_plan_storage_bytes(
             reg_cnt, co.exact_count, co.source_count, co.map_count,
-            schedule->wanted_count, &exact_storage)) {
+            schedule->wanted_count, extra_eng_b, &exact_storage)) {
         return LYNX_OVERFLOW;
     }
 

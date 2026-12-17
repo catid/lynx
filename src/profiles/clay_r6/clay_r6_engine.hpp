@@ -65,8 +65,8 @@ struct ClayR6EnginePlan {
     const ClayR6KernelTable* kt;
     uint8_t                  G[6][24];
     uint8_t                  V_sys[6][30];
-    uint8_t                  l2p[24][16];
-    uint8_t                  p2l[24][16];
+    uint8_t                  l2p[kClayR6MaxN][16];
+    uint8_t                  p2l[kClayR6MaxN][16];
 };
 
 static_assert(sizeof(ClayR6EnginePlan) <= 4096u,
@@ -125,6 +125,24 @@ std::size_t clay_r6_engine_coalesced_repair_workspace_bytes(
     bool                    with_target_auth,
     uint32_t                workers) noexcept;
 
+std::size_t clay_r6_engine_prepared_io_plan_bytes(
+    const ClayR6EnginePlan* plan,
+    uint32_t                num_erased) noexcept;
+
+std::size_t clay_r6_engine_prepare_io_plan_scratch_bytes(
+    const ClayR6EnginePlan* plan,
+    uint32_t                num_erased) noexcept;
+
+LynxResult clay_r6_engine_prepare_io_plan(
+    const ClayR6EnginePlan*                   plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    const lynx_internal::io::CoalesceOutputs* coalesced,
+    void*                                     scratch,
+    std::size_t                               scratch_bytes,
+    void*                                     out_prepared,
+    std::size_t                               out_prepared_bytes) noexcept;
+
 LynxResult clay_r6_engine_encode_mt(
     const ClayR6EnginePlan* plan,
     const uint8_t* const*   data_shards,
@@ -148,6 +166,8 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
     const lynx_internal::io::CoalesceOutputs* coalesced,
     const lynx_ro_t*                          source_buffers,
     std::size_t                               source_buffer_count,
+    bool                                      in_is_source_slots,
+    const void*                               prepared_io_plan,
     uint8_t* const*                           target_outputs,
     const lynx_integrity_t*                   target_auth,
     const lynx_exec_t*                        exec,

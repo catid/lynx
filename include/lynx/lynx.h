@@ -834,7 +834,7 @@ typedef struct lynx_info_t {
     uint32_t               distance;
     LynxCpuIsa             isa;
     uint64_t               caps;
-    uint64_t               subpacket_bytes;
+    uint64_t               subpacket_bytes; /* S / alpha for uniform profiles; gcd(L6, L4) subpacket quantum for heterogeneous FLAT64_R6 */
     uint64_t               min_shard_bytes; /* Algebraic floor; bound shards satisfy S >= min_shard_bytes AND S % shard_multiple == 0 */
     uint64_t               shard_multiple;  /* Required divisibility grid (first bindable S = ceil(min/mult) * mult) */
     uint64_t               plan_bytes;

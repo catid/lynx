@@ -681,10 +681,21 @@ class Plan:
             raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_SIZE)
 
         io = sched.io_info()
-        in_keep = [
-            (ctypes.c_uint8 * src.length).from_buffer_copy(all_shards[src.node][src.off : src.off + src.length])
-            for src in io.sources
-        ]
+        in_keep = []
+        for src in io.sources:
+            if src.node >= len(all_shards):
+                raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_ARGUMENT)
+            sh = all_shards[src.node]
+            if src.off < 0 or src.off > len(sh):
+                raise LynxError("Plan.repair_shards", _ffi.LYNX_BAD_SLICE)
+            end = src.off + src.length
+            if end <= len(sh):
+                chunk = sh[src.off:end]
+            else:
+                chunk = bytearray(src.length)
+                avail = len(sh) - src.off
+                chunk[:avail] = sh[src.off:]
+            in_keep.append((ctypes.c_uint8 * src.length).from_buffer_copy(chunk))
         in_arr = (_ffi.LynxRo * len(in_keep))()
         for i, buf in enumerate(in_keep):
             in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
@@ -726,13 +737,26 @@ class Plan:
     ) -> list[bytearray]:
         ptr = self._require_open()
         sptr = sched._require_open()
+        if len(all_shards) != self.n:
+            raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_SIZE)
         io = sched.io_info()
 
         src_blob = bytearray()
         in_pcs = (_ffi.LynxPiece * len(io.sources))()
         for i, src in enumerate(io.sources):
+            if src.node >= len(all_shards):
+                raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_ARGUMENT)
+            sh = all_shards[src.node]
+            if src.off < 0 or src.off > len(sh):
+                raise LynxError("Plan.repair_flat", _ffi.LYNX_BAD_SLICE)
             off = len(src_blob)
-            src_blob.extend(all_shards[src.node][src.off : src.off + src.length])
+            end = src.off + src.length
+            if end <= len(sh):
+                src_blob.extend(sh[src.off:end])
+            else:
+                avail = len(sh) - src.off
+                src_blob.extend(sh[src.off:])
+                src_blob.extend(b"\x00" * (src.length - avail))
             in_pcs[i] = _ffi.LynxPiece(i, 0, 0, off, src.length)
 
         total_out = sum(o.length for o in io.outputs)

@@ -21,7 +21,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <atomic>
 
 namespace lynx_clay_r6 {
 
@@ -79,7 +78,6 @@ void* arena_alloc_zero(Arena& a, std::size_t bytes) noexcept {
     if (p == nullptr) return nullptr;
     if (bytes > 0u) {
         std::memset(p, 0, bytes);
-        return std::memmove(p, p, bytes);
     }
     return static_cast<void*>(p);
 }
@@ -665,7 +663,9 @@ void flat64_apply_twist_and_store(
     for (uint32_t p = 0u; p < 6u; ++p) {
         uint8_t* dp = parity_shards[p] + p_dst_off;
         if (p >= alpha_comp) {
-            std::memcpy(dp, l1_p[p], blk);
+            if (l1_p[p] != dp) {
+                kt->copy_stream(dp, l1_p[p], blk, stream_out);
+            }
             continue;
         }
         const uint8_t* grp_ptrs[6]{};
@@ -675,7 +675,7 @@ void flat64_apply_twist_and_store(
             grp_ptrs[cnt++] = data_shards[j] + d_plane_off;
         }
         if (cnt == 0u) {
-            std::memcpy(dp, l1_p[p], blk);
+            kt->copy_stream(dp, l1_p[p], blk, stream_out);
         } else if (plan->symbol_bytes == 2u) {
             /* cnt in 1..4 for k <= 16 */
             kt->flat_e2_twist_add(
@@ -712,6 +712,13 @@ void flat64_encode_comp_range(
         const std::size_t blk = (b1 - b_off < kFlatEncTileBytes) ? (b1 - b_off) : kFlatEncTileBytes;
         for (uint32_t t = 0u; t < alpha_comp; ++t) {
             const std::size_t d_off = base_off + static_cast<std::size_t>(t) * L_a + b_off;
+            if (!stream_out && alpha_comp == 4u) {
+                l1_ptrs[4] = parity_shards[4] + d_off;
+                l1_ptrs[5] = parity_shards[5] + d_off;
+            } else {
+                l1_ptrs[4] = ws->l1_p[4];
+                l1_ptrs[5] = ws->l1_p[5];
+            }
             const uint8_t* d_in[24];
             for (uint32_t j = 0u; j < plan->k; ++j) {
                 d_in[j] = data_shards[j] + d_off;
@@ -804,7 +811,10 @@ struct FlatDec6WorkerWs {
     alignas(64) uint8_t W_tmp[6][kFlatDecTileBytes];      /*  6 KiB */
     alignas(64) uint8_t C_deint[144][kFlatDecTileBytes / 2u]; /* 72 KiB */
     alignas(64) uint8_t Y_deint[144][kFlatDecTileBytes / 2u]; /* 72 KiB */
-}; /* Total = 187 KiB per worker in caller workspace, 0 stack bytes! */
+    const uint8_t*      cin_ptrs[144];
+    uint8_t*            yout_ptrs[144];
+    const uint8_t*      fb_surv_ptrs[24 * 10];
+}; /* Total = ~263 KiB per worker in caller workspace, 0 large stack arrays! */
 
 bool build_flat64_dec6_plan(
     const ClayR6EnginePlan* plan,
@@ -1023,9 +1033,26 @@ void flat64_decode6_comp_range(
                 for (uint32_t t = 0u; t < a; ++t) {
                     const uint8_t* sp = surv_plane_ptrs[f * plan->alpha + p_slot_base + t] + b_off;
                     uint8_t* dp = ws->p_adj[p_adj_idx][t];
-                    std::memcpy(dp, sp, blk);
-                    flat64_xor_surv_twist_into(
-                        plan, pl, surv_plane_ptrs, p_slot_base, a, a0, p, t, b_off, blk, dp);
+                    const uint8_t* grp_srcs[6]{};
+                    uint32_t cnt = 0u;
+                    for (uint32_t j = t; j < pl.k; j += a) {
+                        if (!pl.is_e[j]) {
+                            const uint32_t fl = static_cast<uint32_t>(pl.f_loc[j]);
+                            grp_srcs[cnt++] = surv_plane_ptrs[fl * plan->alpha + p_slot_base + p] + b_off;
+                        }
+                    }
+                    if (cnt == 0u) {
+                        std::memcpy(dp, sp, blk);
+                    } else if (plan->symbol_bytes == 2u) {
+                        kt->flat_e2_twist_add(
+                            grp_srcs[0], (cnt >= 2u) ? grp_srcs[1] : nullptr, (cnt >= 3u) ? grp_srcs[2] : nullptr,
+                            sp, dp, a0, blk, false);
+                        if (cnt >= 4u) {
+                            kt->flat_e2_twist_add(grp_srcs[3], nullptr, nullptr, nullptr, dp, a0, blk, false);
+                        }
+                    } else {
+                        kt->flat_e4_twist_add(grp_srcs, cnt, sp, dp, a0, blk, false);
+                    }
                 }
                 ++p_adj_idx;
             }
@@ -1059,8 +1086,8 @@ void flat64_decode6_comp_range(
                             plan, pl, surv_plane_ptrs, p_slot_base, a, a0,
                             pl.E[e] - k, t, b_off, blk, s_src);
                     }
-                    std::memcpy(out_shards[e] + base_off + static_cast<std::size_t>(t) * L_a + b_off,
-                                s_src, blk);
+                    kt->copy_stream(out_shards[e] + base_off + static_cast<std::size_t>(t) * L_a + b_off,
+                                    s_src, blk, stream_out);
                 }
             }
             continue;
@@ -1120,13 +1147,11 @@ void flat64_decode6_comp_range(
         }
 
         /* Step C3: Solve Y_deint = L_inv * C_deint via 7-ISA 0-spill matvec_3rows! */
-        const uint8_t* cin_ptrs[144];
-        uint8_t* yout_ptrs[144];
         for (uint32_t d = 0u; d < cp.dim_bytes; ++d) {
-            cin_ptrs[d]  = ws->C_deint[d];
-            yout_ptrs[d] = ws->Y_deint[d];
+            ws->cin_ptrs[d]  = ws->C_deint[d];
+            ws->yout_ptrs[d] = ws->Y_deint[d];
         }
-        run_matvec(kt, cp.dim_bytes, cp.dim_bytes, cp.L_inv, cin_ptrs, yout_ptrs, coord_blk, false, false);
+        run_matvec(kt, cp.dim_bytes, cp.dim_bytes, cp.L_inv, ws->cin_ptrs, ws->yout_ptrs, coord_blk, false, false);
 
         /* Re-interleave solved Y_deint back into Y_full[gi][t] for t in G_E: */
         for (uint32_t gi = 0u; gi < gE; ++gi) {
@@ -1156,23 +1181,35 @@ void flat64_decode6_comp_range(
             if (ti < 0) {
                 for (uint32_t e = 0u; e < 6u; ++e) {
                     if (out_shards[e] == nullptr) continue;
-                    std::memcpy(out_shards[e] + base_off + static_cast<std::size_t>(t) * L_a + b_off,
-                                ws->S_buf[e][t], blk);
+                    kt->copy_stream(out_shards[e] + base_off + static_cast<std::size_t>(t) * L_a + b_off,
+                                    ws->S_buf[e][t], blk, stream_out);
                 }
             } else {
                 const uint8_t* yin[6];
                 for (uint32_t p = 0u; p < a; ++p) yin[p] = ws->Y_full[ti][p];
+                uint8_t  Q_act[6 * 6];
+                uint8_t* w_act[6];
+                uint32_t act_e[6];
+                uint32_t ac = 0u;
                 for (uint32_t e = 0u; e < 6u; ++e) {
                     if (out_shards[e] == nullptr) continue;
-                    uint8_t* w1[1] = {ws->W_tmp[0]};
-                    run_matvec(kt, 1u, a, &cp.Q_E[e][0], yin, w1, blk, false, false);
-                    uint8_t* dst = out_shards[e] + base_off + static_cast<std::size_t>(t) * L_a + b_off;
-                    if (deg == 2u) {
-                        kt->flat_e2_twist_add(ws->W_tmp[0], nullptr, nullptr,
-                                              ws->S_buf[e][t], dst, a0, blk, stream_out);
-                    } else {
-                        const uint8_t* ws1[1] = {ws->W_tmp[0]};
-                        kt->flat_e4_twist_add(ws1, 1u, ws->S_buf[e][t], dst, a0, blk, stream_out);
+                    for (uint32_t p = 0u; p < a; ++p) Q_act[ac * a + p] = cp.Q_E[e][p];
+                    w_act[ac] = ws->W_tmp[ac];
+                    act_e[ac] = e;
+                    ++ac;
+                }
+                if (ac > 0u) {
+                    run_matvec(kt, ac, a, Q_act, yin, w_act, blk, false, false);
+                    for (uint32_t ai = 0u; ai < ac; ++ai) {
+                        const uint32_t e = act_e[ai];
+                        uint8_t* dst = out_shards[e] + base_off + static_cast<std::size_t>(t) * L_a + b_off;
+                        if (deg == 2u) {
+                            kt->flat_e2_twist_add(ws->W_tmp[ai], nullptr, nullptr,
+                                                  ws->S_buf[e][t], dst, a0, blk, stream_out);
+                        } else {
+                            const uint8_t* ws1[1] = {ws->W_tmp[ai]};
+                            kt->flat_e4_twist_add(ws1, 1u, ws->S_buf[e][t], dst, a0, blk, stream_out);
+                        }
                     }
                 }
             }
@@ -1189,6 +1226,8 @@ struct FlatRep1Plan {
 };
 
 struct FlatRep1WorkerWs {
+    alignas(64) uint8_t zero_tile[kFlatEncTileBytes];
+    alignas(64) uint8_t tmp_xs[6][kFlatEncTileBytes];
     alignas(64) uint8_t rhs[6][kFlatEncTileBytes];
     alignas(64) uint8_t diag_f[kFlatEncTileBytes];
     alignas(64) uint8_t deint_in[4][512];
@@ -1250,7 +1289,7 @@ void flat64_repair1_comp_range(
     const ClayR6EnginePlan* plan,
     const FlatRep1Plan&     rp,
     uint32_t                ci,
-    const uint8_t* const*   node_plane_ptrs, /* [n * 10] (non-requested slots == nullptr!) */
+    const uint8_t* const*   node_plane_ptrs,
     uint8_t*                dst_shard,
     std::size_t             base_off,
     std::size_t             L_a,
@@ -1271,50 +1310,70 @@ void flat64_repair1_comp_range(
     for (std::size_t b_off = b0; b_off < b1; b_off += kFlatEncTileBytes) {
         const std::size_t blk = (b1 - b_off < kFlatEncTileBytes) ? (b1 - b_off) : kFlatEncTileBytes;
 
-        /* Step 1: Initialize rhs[0..a-1] from parities k..k+a-1 on slice plane gf, subtract sibling twists! */
         for (uint32_t p = 0u; p < a; ++p) {
             const uint8_t* pp = node_plane_ptrs[(plan->k + p) * plan->alpha + p_slot_base + gf] + b_off;
-            std::memcpy(ws->rhs[p], pp, blk);
             const uint8_t* sib_srcs[6]{};
             uint32_t sc = 0u;
             for (uint32_t j = gf; j < plan->k; j += a) {
                 if (j == f) continue;
                 sib_srcs[sc++] = node_plane_ptrs[j * plan->alpha + p_slot_base + p] + b_off;
             }
-            if (sc > 0u) {
-                if (deg == 2u) {
-                    kt->flat_e2_twist_add(
-                        sib_srcs[0],
-                        (sc >= 2u) ? sib_srcs[1] : nullptr,
-                        (sc >= 3u) ? sib_srcs[2] : nullptr,
-                        nullptr, ws->rhs[p], a0, blk, false);
-                    if (sc >= 4u) {
-                        kt->flat_e2_twist_add(sib_srcs[3], nullptr, nullptr, nullptr, ws->rhs[p], a0, blk, false);
-                    }
-                } else {
-                    kt->flat_e4_twist_add(sib_srcs, sc, nullptr, ws->rhs[p], a0, blk, false);
+            if (sc == 0u) {
+                std::memcpy(ws->rhs[p], pp, blk);
+            } else if (deg == 2u) {
+                kt->flat_e2_twist_add(
+                    sib_srcs[0],
+                    (sc >= 2u) ? sib_srcs[1] : nullptr,
+                    (sc >= 3u) ? sib_srcs[2] : nullptr,
+                    pp, ws->rhs[p], a0, blk, false);
+                if (sc >= 4u) {
+                    kt->flat_e2_twist_add(sib_srcs[3], nullptr, nullptr, nullptr, ws->rhs[p], a0, blk, false);
                 }
+            } else {
+                kt->flat_e4_twist_add(sib_srcs, sc, pp, ws->rhs[p], a0, blk, false);
             }
         }
 
-        /* Step 2: Subtract (k - 1) surviving data shards on slice plane gf! */
-        const uint8_t* surv_in[24];
-        uint32_t sc = 0u;
-        for (uint32_t j = 0u; j < plan->k; ++j) {
-            if (j == f) continue;
-            surv_in[sc++] = node_plane_ptrs[j * plan->alpha + p_slot_base + gf] + b_off;
+        if (plan->k == 10u) {
+            const uint8_t* d10[10];
+            for (uint32_t j = 0u; j < 10u; ++j) {
+                d10[j] = (j == f)
+                             ? ws->zero_tile
+                             : (node_plane_ptrs[j * plan->alpha + p_slot_base + gf] + b_off);
+            }
+            uint8_t* xs_out[6] = {
+                ws->tmp_xs[0], ws->tmp_xs[1], ws->tmp_xs[2],
+                ws->tmp_xs[3], ws->tmp_xs[4], ws->tmp_xs[5]
+            };
+            kt->xorsym_20mul_10to6(d10, xs_out, blk, false);
+            for (uint32_t p = 0u; p < a; ++p) {
+                lynx_internal::xor_dispatch(ws->rhs[p], ws->tmp_xs[p], blk);
+            }
+        } else {
+            const uint8_t* surv_in[24];
+            uint32_t sc = 0u;
+            for (uint32_t j = 0u; j < plan->k; ++j) {
+                if (j == f) continue;
+                surv_in[sc++] = node_plane_ptrs[j * plan->alpha + p_slot_base + gf] + b_off;
+            }
+            uint8_t* rhs_ptrs[6] = {ws->rhs[0], ws->rhs[1], ws->rhs[2], ws->rhs[3], ws->rhs[4], ws->rhs[5]};
+            run_matvec(kt, a, km1, rp.g_surv[ci], surv_in, rhs_ptrs, blk, true, false);
         }
-        uint8_t* rhs_ptrs[6] = {ws->rhs[0], ws->rhs[1], ws->rhs[2], ws->rhs[3], ws->rhs[4], ws->rhs[5]};
-        run_matvec(kt, a, km1, rp.g_surv[ci], surv_in, rhs_ptrs, blk, true, false);
 
-        /* Step 3: Solve diagonal plane gf into ws->diag_f AND dst_gf! */
         uint8_t* dst_gf = dst_shard + base_off + static_cast<std::size_t>(gf) * L_a + b_off;
+        const uint8_t* diag_ptr = ws->diag_f;
         if (deg == 2u) {
+            uint8_t* diag_dst = stream_out ? ws->diag_f : dst_gf;
             kt->e2_lincomb_128(
-                ws->rhs[gf], nullptr, ws->diag_f,
+                ws->rhs[gf], nullptr, diag_dst,
                 rp.diag_inv[ci][0], rp.diag_inv[ci][1],
                 rp.diag_inv[ci][2], rp.diag_inv[ci][3],
                 blk, false);
+            if (stream_out) {
+                kt->copy_stream(dst_gf, ws->diag_f, blk, true);
+            } else {
+                diag_ptr = dst_gf;
+            }
         } else {
             const std::size_t coord_blk = blk / 4u;
             const std::size_t n_sb = coord_blk / 64u;
@@ -1331,22 +1390,15 @@ void flat64_repair1_comp_range(
                     std::memcpy(ws->diag_f + sb * 256u + b * 64u, ws->deint_out[b] + sb * 64u, 64u);
                 }
             }
+            kt->copy_stream(dst_gf, ws->diag_f, blk, stream_out);
         }
-        std::memcpy(dst_gf, ws->diag_f, blk);
 
-        /* Step 4: Off-diagonal planes p != gf via 1-mul z^{-1} (E_2) or 1-mul u^{-1} (E_4)! */
         for (uint32_t p = 0u; p < a; ++p) {
             if (p == gf) continue;
             uint8_t* dp = dst_shard + base_off + static_cast<std::size_t>(p) * L_a + b_off;
             const uint8_t g_pf = rp.g_f[ci][p];
             if (deg == 2u) {
-                /* rem = rhs[p] ^ g_pf * diag_f; z^{-1} * (rem_l, rem_h) = (ia0 * rem_l ^ rem_h, ia0 * rem_l) */
-                const uint8_t* d1[1] = {ws->diag_f};
-                uint8_t* r1[1] = {ws->rhs[p]};
-                if (g_pf != 0u) {
-                    run_matvec(kt, 1u, 1u, &g_pf, d1, r1, blk, true, false);
-                }
-                kt->e2_lincomb_128(ws->rhs[p], nullptr, dp, ia0, 1u, ia0, 0u, blk, stream_out);
+                kt->e2_inv_z_peel(ws->rhs[p], diag_ptr, nullptr, dp, g_pf, 0u, ia0, blk, stream_out);
             } else {
                 kt->e4_inv_u_peel(ws->rhs[p], ws->diag_f, dp, g_pf, ia0, blk, stream_out);
             }
@@ -1442,7 +1494,7 @@ void LYNX_CALL flat64_rep1_parity_comp_range(
                     grp_ptrs[cnt++] = node_plane_ptrs[j * plan->alpha + p_slot_base + p_idx] + b_off;
                 }
                 if (cnt == 0u) {
-                    std::memcpy(dp, ws->diag_f, blk);
+                    kt->copy_stream(dp, ws->diag_f, blk, stream_out);
                 } else if (plan->symbol_bytes == 2u) {
                     kt->flat_e2_twist_add(
                         grp_ptrs[0],
@@ -1517,13 +1569,14 @@ struct FlatRep2Plan {
     bool             need_dec6_fb;
 };
 
-struct FlatRep2WorkerWs {
+struct FlatRep2FastWs {
+    alignas(64) uint8_t zero_tile[kFlatDecTileBytes];
+    alignas(64) uint8_t tmp_xs[6][kFlatDecTileBytes];
     alignas(64) uint8_t rhs1[6][kFlatDecTileBytes];
     alignas(64) uint8_t rhs2[6][kFlatDecTileBytes];
     alignas(64) uint8_t u_sol[4][kFlatDecTileBytes];
     alignas(64) uint8_t deint_in[16][kFlatDecTileBytes / 2u];
     alignas(64) uint8_t deint_out[16][kFlatDecTileBytes / 2u];
-    FlatDec6WorkerWs    fb_ws;
 };
 
 bool build_flat64_rep2_plan(
@@ -1634,29 +1687,29 @@ void flat64_repair2_comp_range(
     const ClayR6EnginePlan* plan,
     const FlatRep2Plan&     rp,
     uint32_t                ci,
-    const uint8_t* const*   node_plane_ptrs, /* [n * 10] */
+    const uint8_t* const*   node_plane_ptrs,
     uint8_t*                dst1,
     uint8_t*                dst2,
     std::size_t             base_off,
     std::size_t             L_a,
     std::size_t             b0,
     std::size_t             b1,
-    FlatRep2WorkerWs*       ws,
+    FlatRep2FastWs*         ws,
+    FlatDec6WorkerWs*       fb_ws,
     bool                    stream_out) noexcept {
     const FlatRep2CompPlan& cp = rp.comp[ci];
     if (!cp.fast_2plane) {
-        const uint8_t* surv_ptrs[24 * 10]{};
         for (uint32_t f = 0u; f < plan->k; ++f) {
             const uint32_t nd = rp.dec6_fb.FE[f];
             for (uint32_t p = 0u; p < plan->alpha; ++p) {
-                surv_ptrs[f * plan->alpha + p] = node_plane_ptrs[nd * plan->alpha + p];
+                fb_ws->fb_surv_ptrs[f * plan->alpha + p] = node_plane_ptrs[nd * plan->alpha + p];
             }
         }
         uint8_t* out6[6]{};
         out6[cp.fb_out1] = dst1;
         out6[cp.fb_out2] = dst2;
         flat64_decode6_comp_range(
-            plan, rp.dec6_fb, ci, surv_ptrs, out6, base_off, L_a, b0, b1, &ws->fb_ws, stream_out);
+            plan, rp.dec6_fb, ci, fb_ws->fb_surv_ptrs, out6, base_off, L_a, b0, b1, fb_ws, stream_out);
         return;
     }
 
@@ -1677,50 +1730,66 @@ void flat64_repair2_comp_range(
         const std::size_t n_sb = coord_blk / 64u;
         const std::size_t sb_bytes = deg * 64u;
 
-        /* Step 1: rhs1[0..a-1] on plane g1, rhs2[0..a-1] on plane g2, subtract surviving sibling twists! */
         for (uint32_t p = 0u; p < a; ++p) {
-            std::memcpy(ws->rhs1[p], node_plane_ptrs[(plan->k + p) * plan->alpha + p_slot_base + g1] + b_off, blk);
-            std::memcpy(ws->rhs2[p], node_plane_ptrs[(plan->k + p) * plan->alpha + p_slot_base + g2] + b_off, blk);
-
             for (uint32_t which = 0u; which < 2u; ++which) {
                 const uint32_t gf = (which == 0u) ? g1 : g2;
                 const uint32_t fn = (which == 0u) ? rp.f1 : rp.f2;
                 uint8_t* rdst = (which == 0u) ? ws->rhs1[p] : ws->rhs2[p];
+                const uint8_t* pp = node_plane_ptrs[(plan->k + p) * plan->alpha + p_slot_base + gf] + b_off;
                 const uint8_t* sibs[6]{};
                 uint32_t sc = 0u;
                 for (uint32_t j = gf; j < plan->k; j += a) {
                     if (j == fn) continue;
                     sibs[sc++] = node_plane_ptrs[j * plan->alpha + p_slot_base + p] + b_off;
                 }
-                if (sc > 0u) {
-                    if (deg == 2u) {
-                        kt->flat_e2_twist_add(
-                            sibs[0], (sc >= 2u) ? sibs[1] : nullptr, (sc >= 3u) ? sibs[2] : nullptr,
-                            nullptr, rdst, a0, blk, false);
-                        if (sc >= 4u) {
-                            kt->flat_e2_twist_add(sibs[3], nullptr, nullptr, nullptr, rdst, a0, blk, false);
-                        }
-                    } else {
-                        kt->flat_e4_twist_add(sibs, sc, nullptr, rdst, a0, blk, false);
+                if (sc == 0u) {
+                    std::memcpy(rdst, pp, blk);
+                } else if (deg == 2u) {
+                    kt->flat_e2_twist_add(
+                        sibs[0], (sc >= 2u) ? sibs[1] : nullptr, (sc >= 3u) ? sibs[2] : nullptr,
+                        pp, rdst, a0, blk, false);
+                    if (sc >= 4u) {
+                        kt->flat_e2_twist_add(sibs[3], nullptr, nullptr, nullptr, rdst, a0, blk, false);
                     }
+                } else {
+                    kt->flat_e4_twist_add(sibs, sc, pp, rdst, a0, blk, false);
                 }
             }
         }
 
-        /* Step 2: Subtract (k - 2) surviving untwisted data shards on planes g1 and g2! */
-        const uint8_t* s1_in[24];
-        const uint8_t* s2_in[24];
-        for (uint32_t s = 0u; s < km2; ++s) {
-            const uint32_t j = cp.surv_nodes[s];
-            s1_in[s] = node_plane_ptrs[j * plan->alpha + p_slot_base + g1] + b_off;
-            s2_in[s] = node_plane_ptrs[j * plan->alpha + p_slot_base + g2] + b_off;
+        if (plan->k == 10u) {
+            uint8_t* xs_out[6] = {
+                ws->tmp_xs[0], ws->tmp_xs[1], ws->tmp_xs[2],
+                ws->tmp_xs[3], ws->tmp_xs[4], ws->tmp_xs[5]
+            };
+            for (uint32_t which = 0u; which < 2u; ++which) {
+                const uint32_t gf = (which == 0u) ? g1 : g2;
+                const uint8_t* d10[10];
+                for (uint32_t j = 0u; j < 10u; ++j) {
+                    d10[j] = (j == rp.f1 || j == rp.f2)
+                                 ? ws->zero_tile
+                                 : (node_plane_ptrs[j * plan->alpha + p_slot_base + gf] + b_off);
+                }
+                kt->xorsym_20mul_10to6(d10, xs_out, blk, false);
+                for (uint32_t p = 0u; p < a; ++p) {
+                    uint8_t* rdst = (which == 0u) ? ws->rhs1[p] : ws->rhs2[p];
+                    lynx_internal::xor_dispatch(rdst, ws->tmp_xs[p], blk);
+                }
+            }
+        } else {
+            const uint8_t* s1_in[24];
+            const uint8_t* s2_in[24];
+            for (uint32_t s = 0u; s < km2; ++s) {
+                const uint32_t j = cp.surv_nodes[s];
+                s1_in[s] = node_plane_ptrs[j * plan->alpha + p_slot_base + g1] + b_off;
+                s2_in[s] = node_plane_ptrs[j * plan->alpha + p_slot_base + g2] + b_off;
+            }
+            uint8_t* r1_ptrs[6] = {ws->rhs1[0], ws->rhs1[1], ws->rhs1[2], ws->rhs1[3], ws->rhs1[4], ws->rhs1[5]};
+            uint8_t* r2_ptrs[6] = {ws->rhs2[0], ws->rhs2[1], ws->rhs2[2], ws->rhs2[3], ws->rhs2[4], ws->rhs2[5]};
+            run_matvec(kt, a, km2, cp.G_surv, s1_in, r1_ptrs, blk, true, false);
+            run_matvec(kt, a, km2, cp.G_surv, s2_in, r2_ptrs, blk, true, false);
         }
-        uint8_t* r1_ptrs[6] = {ws->rhs1[0], ws->rhs1[1], ws->rhs1[2], ws->rhs1[3], ws->rhs1[4], ws->rhs1[5]};
-        uint8_t* r2_ptrs[6] = {ws->rhs2[0], ws->rhs2[1], ws->rhs2[2], ws->rhs2[3], ws->rhs2[4], ws->rhs2[5]};
-        run_matvec(kt, a, km2, cp.G_surv, s1_in, r1_ptrs, blk, true, false);
-        run_matvec(kt, a, km2, cp.G_surv, s2_in, r2_ptrs, blk, true, false);
 
-        /* Step 3: De-interleave [rhs1[g1], rhs1[g2], rhs2[g1], rhs2[g2]] and solve U = [Xf1_g1, Xf2_g1, Xf1_g2, Xf2_g2]! */
         const uint8_t* eq_srcs[4] = {ws->rhs1[g1], ws->rhs1[g2], ws->rhs2[g1], ws->rhs2[g2]};
         for (uint32_t eq = 0u; eq < 4u; ++eq) {
             for (std::size_t sb = 0u; sb < n_sb; ++sb) {
@@ -1746,41 +1815,40 @@ void flat64_repair2_comp_range(
             }
         }
         if (dst1 != nullptr) {
-            std::memcpy(dst1 + base_off + static_cast<std::size_t>(g1) * L_a + b_off, ws->u_sol[0], blk);
-            std::memcpy(dst1 + base_off + static_cast<std::size_t>(g2) * L_a + b_off, ws->u_sol[2], blk);
+            kt->copy_stream(dst1 + base_off + static_cast<std::size_t>(g1) * L_a + b_off, ws->u_sol[0], blk, stream_out);
+            kt->copy_stream(dst1 + base_off + static_cast<std::size_t>(g2) * L_a + b_off, ws->u_sol[2], blk, stream_out);
         }
         if (dst2 != nullptr) {
-            std::memcpy(dst2 + base_off + static_cast<std::size_t>(g1) * L_a + b_off, ws->u_sol[1], blk);
-            std::memcpy(dst2 + base_off + static_cast<std::size_t>(g2) * L_a + b_off, ws->u_sol[3], blk);
+            kt->copy_stream(dst2 + base_off + static_cast<std::size_t>(g1) * L_a + b_off, ws->u_sol[1], blk, stream_out);
+            kt->copy_stream(dst2 + base_off + static_cast<std::size_t>(g2) * L_a + b_off, ws->u_sol[3], blk, stream_out);
         }
 
-        /* Step 4: Peel remaining (a - 2) off-diagonal planes p != g1, g2 for dst1 and dst2! */
         for (uint32_t p = 0u; p < a; ++p) {
             if (p == g1 || p == g2) continue;
             const uint8_t c_p_f1 = plan->G[p][rp.f1];
             const uint8_t c_p_f2 = plan->G[p][rp.f2];
             if (dst1 != nullptr) {
                 uint8_t* dp1 = dst1 + base_off + static_cast<std::size_t>(p) * L_a + b_off;
-                const uint8_t cs[2] = {c_p_f1, c_p_f2};
-                const uint8_t* us[2] = {ws->u_sol[0], ws->u_sol[1]};
-                uint8_t* r1[1] = {ws->rhs1[p]};
-                run_matvec(kt, 1u, 2u, cs, us, r1, blk, true, false);
                 if (deg == 2u) {
-                    kt->e2_lincomb_128(ws->rhs1[p], nullptr, dp1, ia0, 1u, ia0, 0u, blk, stream_out);
+                    kt->e2_inv_z_peel(ws->rhs1[p], ws->u_sol[0], ws->u_sol[1], dp1, c_p_f1, c_p_f2, ia0, blk, stream_out);
                 } else {
-                    kt->e4_inv_u_peel(ws->rhs1[p], ws->u_sol[0], dp1, 0u, ia0, blk, stream_out);
+                    const uint8_t cs[1] = {c_p_f2};
+                    const uint8_t* us[1] = {ws->u_sol[1]};
+                    uint8_t* r1[1] = {ws->rhs1[p]};
+                    run_matvec(kt, 1u, 1u, cs, us, r1, blk, true, false);
+                    kt->e4_inv_u_peel(ws->rhs1[p], ws->u_sol[0], dp1, c_p_f1, ia0, blk, stream_out);
                 }
             }
             if (dst2 != nullptr) {
                 uint8_t* dp2 = dst2 + base_off + static_cast<std::size_t>(p) * L_a + b_off;
-                const uint8_t cs[2] = {c_p_f1, c_p_f2};
-                const uint8_t* us[2] = {ws->u_sol[2], ws->u_sol[3]};
-                uint8_t* r2[1] = {ws->rhs2[p]};
-                run_matvec(kt, 1u, 2u, cs, us, r2, blk, true, false);
                 if (deg == 2u) {
-                    kt->e2_lincomb_128(ws->rhs2[p], nullptr, dp2, ia0, 1u, ia0, 0u, blk, stream_out);
+                    kt->e2_inv_z_peel(ws->rhs2[p], ws->u_sol[2], ws->u_sol[3], dp2, c_p_f1, c_p_f2, ia0, blk, stream_out);
                 } else {
-                    kt->e4_inv_u_peel(ws->rhs2[p], ws->u_sol[2], dp2, 0u, ia0, blk, stream_out);
+                    const uint8_t cs[1] = {c_p_f1};
+                    const uint8_t* us[1] = {ws->u_sol[2]};
+                    uint8_t* r2[1] = {ws->rhs2[p]};
+                    run_matvec(kt, 1u, 1u, cs, us, r2, blk, true, false);
+                    kt->e4_inv_u_peel(ws->rhs2[p], ws->u_sol[3], dp2, c_p_f2, ia0, blk, stream_out);
                 }
             }
         }
@@ -1793,7 +1861,8 @@ struct FlatRep2TaskCtx {
     const uint8_t* const*   node_plane_ptrs;
     uint8_t*                dst1;
     uint8_t*                dst2;
-    FlatRep2WorkerWs*       workers_ws;
+    FlatRep2FastWs*         workers_ws;
+    FlatDec6WorkerWs*       fb_workers_ws;
     std::size_t             L6;
     std::size_t             L4;
     std::size_t             super_unit;
@@ -1807,20 +1876,21 @@ void LYNX_CALL flat64_rep2_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<FlatRep2TaskCtx*>(arg);
-    FlatRep2WorkerWs* ws = &ctx->workers_ws[worker];
+    FlatRep2FastWs* ws = &ctx->workers_ws[worker];
+    FlatDec6WorkerWs* fb_ws = (ctx->fb_workers_ws != nullptr) ? &ctx->fb_workers_ws[worker] : nullptr;
     const std::size_t su = ctx->super_unit;
     if (begin < ctx->n6) {
         const std::size_t e6 = (end < ctx->n6) ? end : ctx->n6;
         flat64_repair2_comp_range(
             ctx->plan, *ctx->rep_plan, 0u, ctx->node_plane_ptrs, ctx->dst1, ctx->dst2,
-            0u, ctx->L6, begin * su, e6 * su, ws, ctx->stream_out);
+            0u, ctx->L6, begin * su, e6 * su, ws, fb_ws, ctx->stream_out);
     }
     if (end > ctx->n6) {
         const std::size_t s4 = (begin > ctx->n6) ? (begin - ctx->n6) : 0u;
         const std::size_t e4 = end - ctx->n6;
         flat64_repair2_comp_range(
             ctx->plan, *ctx->rep_plan, 1u, ctx->node_plane_ptrs, ctx->dst1, ctx->dst2,
-            6u * ctx->L6, ctx->L4, s4 * su, e4 * su, ws, ctx->stream_out);
+            6u * ctx->L6, ctx->L4, s4 * su, e4 * su, ws, fb_ws, ctx->stream_out);
     }
 }
 
@@ -1832,11 +1902,179 @@ constexpr std::size_t kSharedEncTileBytes = 256u;  /* 2 x 128 B E_2 blocks, L1D-
 constexpr std::size_t kSharedRepTileBytes = 1024u; /* 8 x 128 B E_2 blocks, L1D-hot */
 constexpr std::size_t kSharedDecTileBytes = 512u;  /* 4 x 128 B E_2 blocks, L1D-hot */
 
+struct SharedEnc10WorkerWs {
+    alignas(64) uint8_t ws_B[4][16][kSharedEncTileBytes];   /* 16.0 KiB */
+    alignas(64) uint8_t ws_D[4][16][kSharedEncTileBytes];   /* 16.0 KiB */
+    alignas(64) uint8_t ws_rowA[4][4][kSharedEncTileBytes]; /*  4.0 KiB */
+    alignas(64) uint8_t ws_rowC[6][kSharedEncTileBytes];    /*  1.5 KiB */
+    alignas(64) uint8_t b10_w1[kSharedEncTileBytes];
+    alignas(64) uint8_t b11_w1[kSharedEncTileBytes];
+    alignas(64) uint8_t b10_z3[kSharedEncTileBytes];
+    alignas(64) uint8_t b11_z2[kSharedEncTileBytes];
+    alignas(64) uint8_t p_diag_tmp[kSharedEncTileBytes];
+    const uint8_t*      viewB[4][16];
+}; /* Total = 39.25 KiB <= 48 KiB Zen 5 L1D, 0 stack buffers! */
+
 struct SharedEncWorkerWs {
     alignas(64) uint8_t zero_tile[kSharedEncTileBytes];
     alignas(64) uint8_t C_dat[18][16][kSharedEncTileBytes];
     alignas(64) uint8_t C_par[6][16][kSharedEncTileBytes];
+    const uint8_t*      C_view[18][16];
 };
+
+void shared16_encode_10to6_range(
+    const ClayR6EnginePlan* plan,
+    const uint8_t* const*   data_shards,
+    uint8_t* const*         parity_shards,
+    std::size_t             w0,
+    std::size_t             w1,
+    SharedEnc10WorkerWs*    ws,
+    bool                    stream_out) noexcept {
+    const ClayR6KernelTable* kt = plan->kt;
+    const std::size_t L16 = static_cast<std::size_t>(plan->L16);
+    const uint8_t a0  = plan->a0_6;
+    const uint8_t ia0 = plan->inv_a0_6;
+
+    auto d_plane = [&](uint32_t j, uint32_t z, std::size_t off) noexcept -> const uint8_t* {
+        return data_shards[j] + static_cast<std::size_t>(plan->l2p[j][z]) * L16 + off;
+    };
+    auto p_plane = [&](uint32_t r, uint32_t z, std::size_t off) noexcept -> uint8_t* {
+        return parity_shards[r] + static_cast<std::size_t>(plan->l2p[10u + r][z]) * L16 + off;
+    };
+
+    for (std::size_t t_off = w0; t_off < w1; t_off += kSharedEncTileBytes) {
+        const std::size_t blk = (w1 - t_off < kSharedEncTileBytes) ? (w1 - t_off) : kSharedEncTileBytes;
+
+        for (uint32_t x = 0u; x < 4u; ++x) {
+            for (uint32_t a = 0u; a < 4u; ++a) {
+                ws->viewB[a][x + 4u * a] = d_plane(4u + a, x + 4u * a, t_off);
+                for (uint32_t b = a + 1u; b < 4u; ++b) {
+                    const uint32_t za = x + 4u * b;
+                    const uint32_t zb = x + 4u * a;
+                    kt->shared16_couple_tz(
+                        d_plane(4u + a, za, t_off), d_plane(4u + b, zb, t_off),
+                        ws->ws_B[a][za], ws->ws_B[b][zb], a0, blk, false);
+                    ws->viewB[a][za] = ws->ws_B[a][za];
+                    ws->viewB[b][zb] = ws->ws_B[b][zb];
+                }
+            }
+        }
+
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            const uint8_t* viewA[4][4];
+            for (uint32_t a = 0u; a < 4u; ++a) {
+                viewA[a][a] = d_plane(a, a + 4u * y, t_off);
+                for (uint32_t b = a + 1u; b < 4u; ++b) {
+                    kt->shared16_couple_tz(
+                        d_plane(a, b + 4u * y, t_off), d_plane(b, a + 4u * y, t_off),
+                        ws->ws_rowA[a][b], ws->ws_rowA[b][a], a0, blk, false);
+                    viewA[a][b] = ws->ws_rowA[a][b];
+                    viewA[b][a] = ws->ws_rowA[b][a];
+                }
+            }
+
+            kt->shared16_couple_tz(
+                d_plane(8u, 1u + 4u * y, t_off), d_plane(9u, 0u + 4u * y, t_off),
+                ws->ws_rowC[0], ws->ws_rowC[1], a0, blk, false);
+            const uint8_t* viewC8[4] = {
+                d_plane(8u, 0u + 4u * y, t_off), ws->ws_rowC[0], ws->ws_rowC[2], ws->ws_rowC[3]
+            };
+            const uint8_t* viewC9[4] = {
+                ws->ws_rowC[1], d_plane(9u, 1u + 4u * y, t_off), ws->ws_rowC[4], ws->ws_rowC[5]
+            };
+
+            for (uint32_t x = 0u; x < 2u; ++x) {
+                const uint32_t z = x + 4u * y;
+                const uint8_t* Bin[10] = {
+                    viewA[0][x], viewA[1][x], viewA[2][x], viewA[3][x],
+                    ws->viewB[0][z], ws->viewB[1][z], ws->viewB[2][z], ws->viewB[3][z],
+                    viewC8[x], viewC9[x]
+                };
+                uint8_t* Bout[6] = {
+                    ws->b10_w1, ws->b11_w1,
+                    (!stream_out && y == 0u) ? p_plane(2u, z, t_off) : ws->ws_D[0][z],
+                    (!stream_out && y == 1u) ? p_plane(3u, z, t_off) : ws->ws_D[1][z],
+                    (!stream_out && y == 2u) ? p_plane(4u, z, t_off) : ws->ws_D[2][z],
+                    (!stream_out && y == 3u) ? p_plane(5u, z, t_off) : ws->ws_D[3][z]
+                };
+                kt->xorsym_20mul_10to6(Bin, Bout, blk, false);
+                if (stream_out) {
+                    kt->copy_stream(p_plane(2u + y, z, t_off), ws->ws_D[y][z], blk, true);
+                }
+                kt->shared16_peel_mixed_tz(
+                    d_plane(8u + x, 2u + 4u * y, t_off), ws->b10_w1,
+                    p_plane(0u, z, t_off), (x == 0u) ? ws->ws_rowC[2] : ws->ws_rowC[4],
+                    ia0, blk, stream_out);
+                kt->shared16_peel_mixed_tz(
+                    d_plane(8u + x, 3u + 4u * y, t_off), ws->b11_w1,
+                    p_plane(1u, z, t_off), (x == 0u) ? ws->ws_rowC[3] : ws->ws_rowC[5],
+                    ia0, blk, stream_out);
+            }
+
+            for (uint32_t x = 2u; x < 4u; ++x) {
+                const uint32_t z = x + 4u * y;
+                const uint8_t* Bin[10] = {
+                    viewA[0][x], viewA[1][x], viewA[2][x], viewA[3][x],
+                    ws->viewB[0][z], ws->viewB[1][z], ws->viewB[2][z], ws->viewB[3][z],
+                    viewC8[x], viewC9[x]
+                };
+                uint8_t* b10_out = (x == 2u) ? (stream_out ? ws->p_diag_tmp : p_plane(0u, z, t_off)) : ws->b10_z3;
+                uint8_t* b11_out = (x == 3u) ? (stream_out ? ws->p_diag_tmp : p_plane(1u, z, t_off)) : ws->b11_z2;
+                uint8_t* Bout[6] = {
+                    b10_out, b11_out,
+                    (!stream_out && y == 0u) ? p_plane(2u, z, t_off) : ws->ws_D[0][z],
+                    (!stream_out && y == 1u) ? p_plane(3u, z, t_off) : ws->ws_D[1][z],
+                    (!stream_out && y == 2u) ? p_plane(4u, z, t_off) : ws->ws_D[2][z],
+                    (!stream_out && y == 3u) ? p_plane(5u, z, t_off) : ws->ws_D[3][z]
+                };
+                kt->xorsym_20mul_10to6(Bin, Bout, blk, false);
+                if (stream_out) {
+                    kt->copy_stream(p_plane(x - 2u, z, t_off), ws->p_diag_tmp, blk, true);
+                    kt->copy_stream(p_plane(2u + y, z, t_off), ws->ws_D[y][z], blk, true);
+                }
+            }
+
+            kt->shared16_couple_tz(
+                ws->b10_z3, ws->b11_z2,
+                p_plane(0u, 3u + 4u * y, t_off), p_plane(1u, 2u + 4u * y, t_off),
+                a0, blk, stream_out);
+        }
+
+        for (uint32_t x = 0u; x < 4u; ++x) {
+            for (uint32_t a = 0u; a < 4u; ++a) {
+                for (uint32_t b = a + 1u; b < 4u; ++b) {
+                    const uint32_t za = x + 4u * b;
+                    const uint32_t zb = x + 4u * a;
+                    kt->shared16_couple_tz(
+                        ws->ws_D[a][za], ws->ws_D[b][zb],
+                        p_plane(2u + a, za, t_off), p_plane(2u + b, zb, t_off),
+                        a0, blk, stream_out);
+                }
+            }
+        }
+    }
+}
+
+struct SharedEnc10TaskCtx {
+    const ClayR6EnginePlan* plan;
+    const uint8_t* const*   data_shards;
+    uint8_t* const*         parity_shards;
+    SharedEnc10WorkerWs*    workers_ws;
+    std::size_t             super_unit;
+    bool                    stream_out;
+};
+
+void LYNX_CALL shared16_encode_10_task(
+    void*       arg,
+    uint32_t    worker,
+    std::size_t begin,
+    std::size_t end) noexcept {
+    auto* ctx = static_cast<SharedEnc10TaskCtx*>(arg);
+    const std::size_t su = ctx->super_unit;
+    shared16_encode_10to6_range(
+        ctx->plan, ctx->data_shards, ctx->parity_shards,
+        begin * su, end * su, &ctx->workers_ws[worker], ctx->stream_out);
+}
 
 void shared16_encode_range(
     const ClayR6EnginePlan* plan,
@@ -1848,8 +2086,8 @@ void shared16_encode_range(
     bool                    stream_out) noexcept {
     const ClayR6KernelTable* kt = plan->kt;
     const std::size_t L16 = static_cast<std::size_t>(plan->L16);
-    const uint32_t k0     = plan->k0_mother; /* N_m - 6 in {10, 14, 18} */
-    const uint32_t t_grps = plan->t_groups;  /* N_m / 4 in {4, 5, 6} */
+    const uint32_t k0     = plan->k0_mother;
+    const uint32_t t_grps = plan->t_groups;
     const uint32_t g_mix  = t_grps - 2u;
     const uint32_t g_par  = t_grps - 1u;
     const uint8_t  a0     = plan->a0_6;
@@ -1870,7 +2108,6 @@ void shared16_encode_range(
 
     for (std::size_t t_off = w0; t_off < w1; t_off += kSharedEncTileBytes) {
         const std::size_t blk = (w1 - t_off < kSharedEncTileBytes) ? (w1 - t_off) : kSharedEncTileBytes;
-        const uint8_t* C_view[18][16]{};
 
         auto u_src = [&](uint32_t m, uint32_t z) noexcept -> const uint8_t* {
             if (m < plan->k) {
@@ -1882,61 +2119,66 @@ void shared16_encode_range(
             return parity_shards[r] + static_cast<std::size_t>(plan->l2p[k0 + r][z]) * L16 + t_off;
         };
 
-        /* Step 1: Couple pure data/virtual groups 0 .. t_grps - 3 */
         for (uint32_t g = 0u; g < g_mix; ++g) {
             const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
             for (uint32_t z = 0u; z < 16u; ++z) {
                 const uint32_t d = (z / st) & 3u;
-                C_view[4u * g + d][z] = u_src(4u * g + d, z);
+                ws->C_view[4u * g + d][z] = u_src(4u * g + d, z);
                 for (uint32_t j = d + 1u; j < 4u; ++j) {
                     const uint32_t n1 = 4u * g + j, z1 = z;
                     const uint32_t n2 = 4u * g + d, z2 = z + (j - d) * st;
                     if (n1 >= plan->k && n2 >= plan->k) {
-                        C_view[n1][z1] = ws->zero_tile;
-                        C_view[n2][z2] = ws->zero_tile;
+                        ws->C_view[n1][z1] = ws->zero_tile;
+                        ws->C_view[n2][z2] = ws->zero_tile;
                     } else {
                         kt->shared16_couple_tz(
                             u_src(n1, z1), u_src(n2, z2),
-                            ws->C_dat[n1][z1], ws->C_dat[n2][z2], a0, blk);
-                        C_view[n1][z1] = ws->C_dat[n1][z1];
-                        C_view[n2][z2] = ws->C_dat[n2][z2];
+                            ws->C_dat[n1][z1], ws->C_dat[n2][z2], a0, blk, false);
+                        ws->C_view[n1][z1] = ws->C_dat[n1][z1];
+                        ws->C_view[n2][z2] = ws->C_dat[n2][z2];
                     }
                 }
             }
         }
 
-        /* Mixed group g_mix: slots m0, m1 on digits u in {0, 1} */
         const uint32_t m0 = 4u * g_mix;
         const uint32_t m1 = m0 + 1u;
         for (uint32_t f = 0u; f < 4u; ++f) {
             const uint32_t z0 = z_mix(f, 0u);
             const uint32_t z1 = z_mix(f, 1u);
-            C_view[m0][z0] = u_src(m0, z0);
-            C_view[m1][z1] = u_src(m1, z1);
+            ws->C_view[m0][z0] = u_src(m0, z0);
+            ws->C_view[m1][z1] = u_src(m1, z1);
             if (m0 >= plan->k && m1 >= plan->k) {
-                C_view[m0][z1] = ws->zero_tile;
-                C_view[m1][z0] = ws->zero_tile;
+                ws->C_view[m0][z1] = ws->zero_tile;
+                ws->C_view[m1][z0] = ws->zero_tile;
             } else {
                 kt->shared16_couple_tz(
                     u_src(m0, z1), u_src(m1, z0),
-                    ws->C_dat[m0][z1], ws->C_dat[m1][z0], a0, blk);
-                C_view[m0][z1] = ws->C_dat[m0][z1];
-                C_view[m1][z0] = ws->C_dat[m1][z0];
+                    ws->C_dat[m0][z1], ws->C_dat[m1][z0], a0, blk, false);
+                ws->C_view[m0][z1] = ws->C_dat[m0][z1];
+                ws->C_view[m1][z0] = ws->C_dat[m1][z0];
             }
         }
 
-        /* Step 2: Wave 1 MDS on 8 planes u in {0, 1}, then 4 mixed peels per fiber f */
+        const uint32_t st_par = ((g_par & 1u) != 0u) ? 4u : 1u;
+
         for (uint32_t f = 0u; f < 4u; ++f) {
             for (uint32_t u = 0u; u < 2u; ++u) {
                 const uint32_t z = z_mix(f, u);
+                const uint32_t d_par = (z / st_par) & 3u;
                 const uint8_t* in_p[18];
-                for (uint32_t c = 0u; c < k0; ++c) in_p[c] = C_view[c][z];
+                for (uint32_t c = 0u; c < k0; ++c) in_p[c] = ws->C_view[c][z];
                 uint8_t* out_p[6];
-                for (uint32_t r = 0u; r < 6u; ++r) out_p[r] = ws->C_par[r][z];
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    out_p[r] = (!stream_out && r == 2u + d_par) ? p_dst(r, z) : ws->C_par[r][z];
+                }
                 if (k0 == 10u) {
                     kt->xorsym_20mul_10to6(in_p, out_p, blk, false);
                 } else {
                     run_matvec(kt, 6u, k0, G_m, in_p, out_p, blk, false, false);
+                }
+                if (stream_out) {
+                    kt->copy_stream(p_dst(2u + d_par, z), ws->C_par[2u + d_par][z], blk, true);
                 }
             }
             for (uint32_t u = 0u; u < 2u; ++u) {
@@ -1950,45 +2192,48 @@ void shared16_encode_range(
                         d_kn, ws->C_par[r_par][z_u],
                         p_dst(r_par, z_u), ws->C_dat[m_dat][z_w],
                         ia0, blk, stream_out);
-                    C_view[m_dat][z_w] = ws->C_dat[m_dat][z_w];
+                    ws->C_view[m_dat][z_w] = ws->C_dat[m_dat][z_w];
                 }
             }
         }
 
-        /* Step 3: Wave 2 MDS on 8 planes u in {2, 3} + uncouple {par0, par1} */
         for (uint32_t f = 0u; f < 4u; ++f) {
             for (uint32_t u = 2u; u < 4u; ++u) {
                 const uint32_t z = z_mix(f, u);
+                const uint32_t d_par = (z / st_par) & 3u;
                 const uint8_t* in_p[18];
-                for (uint32_t c = 0u; c < k0; ++c) in_p[c] = C_view[c][z];
+                for (uint32_t c = 0u; c < k0; ++c) in_p[c] = ws->C_view[c][z];
                 uint8_t* out_p[6];
-                for (uint32_t r = 0u; r < 6u; ++r) out_p[r] = ws->C_par[r][z];
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    out_p[r] = (!stream_out && ((r == 0u && u == 2u) || (r == 1u && u == 3u) || (r == 2u + d_par)))
+                                   ? p_dst(r, z)
+                                   : ws->C_par[r][z];
+                }
                 if (k0 == 10u) {
                     kt->xorsym_20mul_10to6(in_p, out_p, blk, false);
                 } else {
                     run_matvec(kt, 6u, k0, G_m, in_p, out_p, blk, false, false);
                 }
+                if (stream_out) {
+                    kt->copy_stream(p_dst(u - 2u, z), ws->C_par[u - 2u][z], blk, true);
+                    kt->copy_stream(p_dst(2u + d_par, z), ws->C_par[2u + d_par][z], blk, true);
+                }
             }
             const uint32_t z2 = z_mix(f, 2u);
             const uint32_t z3 = z_mix(f, 3u);
-            std::memcpy(p_dst(0u, z2), ws->C_par[0][z2], blk);
-            std::memcpy(p_dst(1u, z3), ws->C_par[1][z3], blk);
             kt->shared16_couple_tz(
                 ws->C_par[0][z3], ws->C_par[1][z2],
-                p_dst(0u, z3), p_dst(1u, z2), a0, blk);
+                p_dst(0u, z3), p_dst(1u, z2), a0, blk, stream_out);
         }
 
-        /* Step 4: Uncouple pure parity group g_par = {par2, par3, par4, par5} */
-        const uint32_t st_par = ((g_par & 1u) != 0u) ? 4u : 1u;
         for (uint32_t z = 0u; z < 16u; ++z) {
             const uint32_t d = (z / st_par) & 3u;
-            std::memcpy(p_dst(2u + d, z), ws->C_par[2u + d][z], blk);
             for (uint32_t j = d + 1u; j < 4u; ++j) {
                 const uint32_t z1 = z;
                 const uint32_t z2 = z + (j - d) * st_par;
                 kt->shared16_couple_tz(
                     ws->C_par[2u + j][z1], ws->C_par[2u + d][z2],
-                    p_dst(2u + j, z1), p_dst(2u + d, z2), a0, blk);
+                    p_dst(2u + j, z1), p_dst(2u + d, z2), a0, blk, stream_out);
             }
         }
     }
@@ -2179,7 +2424,7 @@ void shared16_repair1_logical_mask(
 void shared16_repair1_range(
     const ClayR6EnginePlan* plan,
     const SharedRep1Plan&   rp,
-    const uint8_t* const*   node_phys_ptrs, /* [n * 16] indexed by ext_node * 16 + phys_slot (nullptr if unread!) */
+    const uint8_t* const*   node_phys_ptrs,
     uint8_t*                dst_shard,
     std::size_t             w0,
     std::size_t             w1,
@@ -2193,7 +2438,6 @@ void shared16_repair1_range(
 
     std::memset(ws->zero_tile, 0, sizeof(ws->zero_tile));
 
-    /* Map the 4 slice planes q = 0..3 -> z_slice[q]: */
     uint32_t z_slice[4];
     int32_t  z_to_q[16];
     for (uint32_t z = 0u; z < 16u; ++z) z_to_q[z] = -1;
@@ -2218,14 +2462,12 @@ void shared16_repair1_range(
             return node_phys_ptrs[static_cast<uint32_t>(ext) * 16u + pslot] + t_off;
         };
 
-        /* Step 1: Assemble C_view[0..k0-1][q] across all surviving groups g != gf! */
         for (uint32_t g = 0u; g < plan->t_groups; ++g) {
             if (g == rp.gf) continue;
             const uint32_t dg = g & 1u;
             const uint32_t st = (dg != 0u) ? 4u : 1u;
 
             if (dg != rp.df) {
-                /* Opposite-axis group: all 4 slice planes form ONE self-contained fiber! */
                 for (uint32_t q = 0u; q < 4u; ++q) {
                     const uint32_t z = z_slice[q];
                     const uint32_t d = (z / st) & 3u;
@@ -2240,13 +2482,12 @@ void shared16_repair1_range(
                         const int32_t c2 = fe_idx[n2];
                         kt->shared16_couple_tz(
                             m_raw(n1, z1), m_raw(n2, z2),
-                            ws->C_kn[c1][q1], ws->C_kn[c2][q2], a0, blk);
+                            ws->C_kn[c1][q1], ws->C_kn[c2][q2], a0, blk, false);
                         C_view[c1][q1] = ws->C_kn[c1][q1];
                         C_view[c2][q2] = ws->C_kn[c2][q2];
                     }
                 }
             } else {
-                /* Same-axis group (gp omits 2 siblings so fe_idx < 0; other same-axis groups keep all 4): */
                 const uint32_t m_hub = 4u * g + rp.uf;
                 const int32_t  c_hub = fe_idx[m_hub];
                 for (uint32_t q = 0u; q < 4u; ++q) {
@@ -2256,24 +2497,28 @@ void shared16_repair1_range(
                         if (u == rp.uf) continue;
                         const uint32_t m_sib = 4u * g + u;
                         const int32_t  c_sib = fe_idx[m_sib];
-                        if (c_sib < 0) continue; /* Omitted sibling — ZERO touches to unread memory! */
-                        const uint32_t z_hub_partner = static_cast<uint32_t>(static_cast<int32_t>(z) + (static_cast<int32_t>(u) - static_cast<int32_t>(rp.uf)) * static_cast<int32_t>(st));
-                        uint8_t* dummy_b = ws->C_fg[0]; /* discarded second output */
+                        if (c_sib < 0) continue;
+                        const uint32_t z_hub_partner = static_cast<uint32_t>(
+                            static_cast<int32_t>(z) +
+                            (static_cast<int32_t>(u) - static_cast<int32_t>(rp.uf)) * static_cast<int32_t>(st));
                         kt->shared16_couple_tz(
                             m_raw(m_sib, z), m_raw(m_hub, z_hub_partner),
-                            ws->C_kn[c_sib][q], dummy_b, a0, blk);
+                            ws->C_kn[c_sib][q], nullptr, a0, blk, false);
                         C_view[c_sib][q] = ws->C_kn[c_sib][q];
                     }
                 }
             }
         }
 
-        /* Step 2: Recover C_fg[0..3] on each slice plane q = 0..3 & peel into dst_shard! */
         for (uint32_t q = 0u; q < 4u; ++q) {
             const uint32_t z = z_slice[q];
             const uint8_t* in_p[18];
             for (uint32_t c = 0u; c < k0; ++c) in_p[c] = C_view[c][q];
+            uint8_t* d_diag = dst_shard + static_cast<std::size_t>(plan->l2p[rp.mf][z]) * L16 + t_off;
             uint8_t* out_fg[4] = {ws->C_fg[0], ws->C_fg[1], ws->C_fg[2], ws->C_fg[3]};
+            if (!stream_out) {
+                out_fg[rp.uf] = d_diag;
+            }
 
             if (k0 == 10u && rp.xs4.valid) {
                 for (uint32_t pair_i = 0u; pair_i < 2u; ++pair_i) {
@@ -2287,23 +2532,19 @@ void shared16_repair1_range(
                 run_matvec(kt, 4u, k0, rp.M4, in_p, out_fg, blk, false, false);
             }
 
-            /* Uncoupled diagonal u == uf: */
-            uint8_t* d_diag = dst_shard + static_cast<std::size_t>(plan->l2p[rp.mf][z]) * L16 + t_off;
-            std::memcpy(d_diag, ws->C_fg[rp.uf], blk);
+            if (stream_out) {
+                kt->copy_stream(d_diag, ws->C_fg[rp.uf], blk, true);
+            }
 
-            /* 3 off-diagonal planes via 1-mul z^{-1} peel: */
             for (uint32_t u = 0u; u < 4u; ++u) {
                 if (u == rp.uf) continue;
                 const uint32_t m_peer = 4u * rp.gf + u;
-                const uint32_t z_tgt  = static_cast<uint32_t>(static_cast<int32_t>(z) + (static_cast<int32_t>(u) - static_cast<int32_t>(rp.uf)) * static_cast<int32_t>(rp.st_f));
+                const uint32_t z_tgt  = static_cast<uint32_t>(
+                    static_cast<int32_t>(z) +
+                    (static_cast<int32_t>(u) - static_cast<int32_t>(rp.uf)) * static_cast<int32_t>(rp.st_f));
                 uint8_t* d_tgt = dst_shard + static_cast<std::size_t>(plan->l2p[rp.mf][z_tgt]) * L16 + t_off;
-                if (rp.m_to_ext[m_peer] >= 0) {
-                    const uint8_t* u_peer = m_raw(m_peer, z);
-                    lynx_internal::xor_dispatch(ws->C_fg[u], u_peer, blk);
-                    kt->e2_lincomb_128(ws->C_fg[u], u_peer, d_tgt, ia0, 1u, ia0, 0u, blk, stream_out);
-                } else {
-                    kt->e2_lincomb_128(ws->C_fg[u], nullptr, d_tgt, ia0, 1u, ia0, 0u, blk, stream_out);
-                }
+                const uint8_t* u_peer = (rp.m_to_ext[m_peer] >= 0) ? m_raw(m_peer, z) : nullptr;
+                kt->shared16_peel_offdiag_tz(ws->C_fg[u], u_peer, d_tgt, ia0, blk, stream_out);
             }
         }
     }
@@ -2381,6 +2622,24 @@ struct SharedDec6WorkerWs {
     alignas(64) uint8_t rhs_scc[kMaxMixedCoords][kSharedDecTileBytes / 2u];
     alignas(64) uint8_t x_inter[kSharedDecTileBytes];
     alignas(64) uint8_t tmp_inter[kSharedDecTileBytes];
+    const uint8_t*      BF_view[18][16];
+    bool                has_dBF[18][16];
+    uint8_t*            r_ptrs[kMaxMixedCoords];
+    const uint8_t*      in_p[kMaxMixedCoords];
+    uint8_t*            x_out[kMaxMixedCoords];
+    const uint8_t*      r_c[kMaxMixedCoords];
+};
+
+struct SharedDec6BuildScratch {
+    uint8_t adj[kMaxMixedPairs][kMaxMixedPairs];
+    uint8_t adj_cnt[kMaxMixedPairs];
+    int32_t disc[kMaxMixedPairs];
+    int32_t low[kMaxMixedPairs];
+    bool    on_stk[kMaxMixedPairs];
+    uint8_t stk[kMaxMixedPairs];
+    uint8_t call_u[kMaxMixedPairs];
+    uint8_t call_ei[kMaxMixedPairs];
+    uint8_t solved_list[kMaxMixedPairs];
 };
 
 bool build_shared16_dec6_plan(
@@ -2388,6 +2647,7 @@ bool build_shared16_dec6_plan(
     const uint32_t          E_mother[6],
     SharedDec6Plan*         pl,
     Arena&                  arena) noexcept {
+    const std::size_t saved_arena_off = arena.off;
     const uint32_t n_m = plan->n_mother;
     const uint32_t k0  = plan->k0_mother;
     build_mother_to_ext_map(plan, pl->m_to_ext);
@@ -2439,7 +2699,6 @@ bool build_shared16_dec6_plan(
         (void)try_build_xorsym_6x10(pl->E, pl->FE, R_10, &pl->xorsym);
     }
 
-    /* Enumerate mixed pairs (M <= 72): */
     pl->num_mps = 0u;
     for (uint32_t g = 0u; g < plan->t_groups; ++g) {
         const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
@@ -2470,81 +2729,77 @@ bool build_shared16_dec6_plan(
     pl->num_sccs = 0u;
     if (M == 0u) return true;
 
-    /* Build 72-bit adjacency masks: edge m -> l iff z_e[m] == z_f[l] && R_E[e_loc[m], f_loc[l]] != 0 */
-    uint8_t adj[kMaxMixedPairs][kMaxMixedPairs]{};
-    uint8_t adj_cnt[kMaxMixedPairs]{};
+    auto* bsc = reinterpret_cast<SharedDec6BuildScratch*>(
+        arena_alloc(arena, sizeof(SharedDec6BuildScratch)));
+    uint8_t* mat_tmp = arena_alloc(arena, kMaxMixedCoords * kMaxMixedCoords);
+    uint8_t* aug_tmp = arena_alloc(arena, kMaxMixedCoords * 2u * kMaxMixedCoords);
+    if (bsc == nullptr || mat_tmp == nullptr || aug_tmp == nullptr) {
+        arena.off = saved_arena_off;
+        return false;
+    }
+
     for (uint32_t m = 0u; m < M; ++m) {
+        bsc->adj_cnt[m] = 0u;
+        bsc->disc[m]    = -1;
+        bsc->low[m]     = -1;
+        bsc->on_stk[m]  = false;
         for (uint32_t l = 0u; l < M; ++l) {
             if (pl->mps[m].z_e == pl->mps[l].z_f &&
                 pl->R_E[static_cast<uint32_t>(pl->mps[m].e_loc) * k0 + pl->mps[l].f_loc] != 0u) {
-                adj[m][adj_cnt[m]++] = static_cast<uint8_t>(l);
+                bsc->adj[m][bsc->adj_cnt[m]++] = static_cast<uint8_t>(l);
             }
         }
     }
 
-    /* Iterative Tarjan SCC (0 recursion, sinks popped FIRST = exact dependency-first solve order!): */
-    int32_t  disc[kMaxMixedPairs];
-    int32_t  low[kMaxMixedPairs];
-    bool     on_stk[kMaxMixedPairs]{};
-    uint8_t  stk[kMaxMixedPairs];
-    uint32_t stk_top = 0u;
-    int32_t  timer = 0;
-
-    uint8_t  call_u[kMaxMixedPairs];
-    uint8_t  call_ei[kMaxMixedPairs];
-    uint32_t call_top = 0u;
-
+    uint32_t stk_top    = 0u;
+    int32_t  timer      = 0;
+    uint32_t call_top   = 0u;
     uint16_t var_cursor = 0u;
-    for (uint32_t i = 0u; i < M; ++i) {
-        disc[i] = -1;
-        low[i]  = -1;
-    }
 
     for (uint32_t root = 0u; root < M; ++root) {
-        if (disc[root] >= 0) continue;
-        disc[root]  = timer;
-        low[root]   = timer++;
-        stk[stk_top++] = static_cast<uint8_t>(root);
-        on_stk[root]   = true;
-        call_u[0]      = static_cast<uint8_t>(root);
-        call_ei[0]     = 0u;
-        call_top       = 1u;
+        if (bsc->disc[root] >= 0) continue;
+        bsc->disc[root]      = timer;
+        bsc->low[root]       = timer++;
+        bsc->stk[stk_top++]  = static_cast<uint8_t>(root);
+        bsc->on_stk[root]    = true;
+        bsc->call_u[0]       = static_cast<uint8_t>(root);
+        bsc->call_ei[0]      = 0u;
+        call_top             = 1u;
 
         while (call_top > 0u) {
-            const uint32_t u  = call_u[call_top - 1u];
-            const uint32_t ei = call_ei[call_top - 1u];
-            if (ei < adj_cnt[u]) {
-                call_ei[call_top - 1u] = static_cast<uint8_t>(ei + 1u);
-                const uint32_t v = adj[u][ei];
-                if (disc[v] < 0) {
-                    disc[v] = timer;
-                    low[v]  = timer++;
-                    stk[stk_top++] = static_cast<uint8_t>(v);
-                    on_stk[v]      = true;
-                    call_u[call_top]  = static_cast<uint8_t>(v);
-                    call_ei[call_top] = 0u;
+            const uint32_t u  = bsc->call_u[call_top - 1u];
+            const uint32_t ei = bsc->call_ei[call_top - 1u];
+            if (ei < bsc->adj_cnt[u]) {
+                bsc->call_ei[call_top - 1u] = static_cast<uint8_t>(ei + 1u);
+                const uint32_t v = bsc->adj[u][ei];
+                if (bsc->disc[v] < 0) {
+                    bsc->disc[v]         = timer;
+                    bsc->low[v]          = timer++;
+                    bsc->stk[stk_top++]  = static_cast<uint8_t>(v);
+                    bsc->on_stk[v]       = true;
+                    bsc->call_u[call_top]  = static_cast<uint8_t>(v);
+                    bsc->call_ei[call_top] = 0u;
                     ++call_top;
-                } else if (on_stk[v] && disc[v] < low[u]) {
-                    low[u] = disc[v];
+                } else if (bsc->on_stk[v] && bsc->disc[v] < bsc->low[u]) {
+                    bsc->low[u] = bsc->disc[v];
                 }
             } else {
                 --call_top;
                 if (call_top > 0u) {
-                    const uint32_t p = call_u[call_top - 1u];
-                    if (low[u] < low[p]) low[p] = low[u];
+                    const uint32_t p = bsc->call_u[call_top - 1u];
+                    if (bsc->low[u] < bsc->low[p]) bsc->low[p] = bsc->low[u];
                 }
-                if (low[u] == disc[u]) {
+                if (bsc->low[u] == bsc->disc[u]) {
                     SharedSccBlock& sb = pl->sccs[pl->num_sccs++];
                     sb.var_beg = var_cursor;
                     uint16_t cnt = 0u;
                     for (;;) {
-                        const uint8_t w = stk[--stk_top];
-                        on_stk[w] = false;
+                        const uint8_t w = bsc->stk[--stk_top];
+                        bsc->on_stk[w] = false;
                         pl->scc_vars[var_cursor + cnt] = w;
                         ++cnt;
                         if (w == u) break;
                     }
-                    /* Sort variables ascending inside SCC for deterministic memory access: */
                     for (uint16_t a = 0u; a < cnt; ++a) {
                         for (uint16_t b = a + 1u; b < cnt; ++b) {
                             if (pl->scc_vars[var_cursor + b] < pl->scc_vars[var_cursor + a]) {
@@ -2561,10 +2816,6 @@ bool build_shared16_dec6_plan(
         }
     }
 
-    uint8_t* mat_tmp = arena_alloc(arena, kMaxMixedCoords * kMaxMixedCoords);
-    uint8_t* aug_tmp = arena_alloc(arena, kMaxMixedCoords * 2u * kMaxMixedCoords);
-    if (mat_tmp == nullptr || aug_tmp == nullptr) return false;
-
     const uint8_t ia0 = plan->inv_a0_6;
     auto add_rho_blk = [&](uint8_t* dst, uint32_t stride, uint32_t r0, uint32_t c0, uint8_t rc) noexcept {
         if (rc == 0u) return;
@@ -2575,7 +2826,6 @@ bool build_shared16_dec6_plan(
         dst[(r0 + 1u) * stride + (c0 + 1u)] ^= static_cast<uint8_t>(rc ^ ra);
     };
 
-    uint8_t  solved_list[kMaxMixedPairs];
     uint32_t solved_cnt = 0u;
     uint16_t in_cursor  = 0u;
     uint32_t inv_off    = 0u;
@@ -2585,29 +2835,32 @@ bool build_shared16_dec6_plan(
         SharedSccBlock& sb = pl->sccs[si];
         const uint32_t S_sz = sb.var_cnt;
         const uint32_t BD   = 2u * S_sz;
-        std::memset(mat_tmp, 0, BD * BD);
-        for (uint32_t bi = 0u; bi < BD; ++bi) mat_tmp[bi * BD + bi] = 1u;
-        for (uint32_t i = 0u; i < S_sz; ++i) {
-            const uint32_t m = pl->scc_vars[sb.var_beg + i];
-            for (uint32_t j = 0u; j < S_sz; ++j) {
-                const uint32_t l = pl->scc_vars[sb.var_beg + j];
-                if (pl->mps[m].z_e == pl->mps[l].z_f) {
-                    const uint8_t rc = pl->R_E[static_cast<uint32_t>(pl->mps[m].e_loc) * k0 + pl->mps[l].f_loc];
-                    add_rho_blk(mat_tmp, BD, 2u * i, 2u * j, rc);
+        sb.inv_off = inv_off;
+        if (S_sz > 1u) {
+            std::memset(mat_tmp, 0, BD * BD);
+            for (uint32_t bi = 0u; bi < BD; ++bi) mat_tmp[bi * BD + bi] = 1u;
+            for (uint32_t i = 0u; i < S_sz; ++i) {
+                const uint32_t m = pl->scc_vars[sb.var_beg + i];
+                for (uint32_t j = 0u; j < S_sz; ++j) {
+                    const uint32_t l = pl->scc_vars[sb.var_beg + j];
+                    if (pl->mps[m].z_e == pl->mps[l].z_f) {
+                        const uint8_t rc = pl->R_E[static_cast<uint32_t>(pl->mps[m].e_loc) * k0 + pl->mps[l].f_loc];
+                        add_rho_blk(mat_tmp, BD, 2u * i, 2u * j, rc);
+                    }
                 }
             }
+            if (inv_off + BD * BD > sizeof(pl->inv_pool) ||
+                !invert_matrix_arena(BD, mat_tmp, pl->inv_pool + inv_off, aug_tmp)) {
+                arena.off = saved_arena_off;
+                return false;
+            }
+            inv_off += BD * BD;
         }
-        if (inv_off + BD * BD > sizeof(pl->inv_pool)) return false;
-        sb.inv_off = inv_off;
-        if (!invert_matrix_arena(BD, mat_tmp, pl->inv_pool + inv_off, aug_tmp)) {
-            return false;
-        }
-        inv_off += BD * BD;
 
         sb.in_beg = in_cursor;
         uint16_t ic = 0u;
         for (uint32_t p = 0u; p < solved_cnt; ++p) {
-            const uint32_t l = solved_list[p];
+            const uint32_t l = bsc->solved_list[p];
             bool touches = false;
             for (uint32_t i = 0u; i < S_sz; ++i) {
                 const uint32_t m = pl->scc_vars[sb.var_beg + i];
@@ -2627,7 +2880,10 @@ bool build_shared16_dec6_plan(
 
         if (ic > 0u) {
             const uint32_t ID = 2u * static_cast<uint32_t>(ic);
-            if (in_mat_off + BD * ID > sizeof(pl->in_mat_pool)) return false;
+            if (in_mat_off + BD * ID > sizeof(pl->in_mat_pool)) {
+                arena.off = saved_arena_off;
+                return false;
+            }
             sb.in_mat_off = in_mat_off;
             uint8_t* imat = pl->in_mat_pool + in_mat_off;
             std::memset(imat, 0, BD * ID);
@@ -2647,17 +2903,18 @@ bool build_shared16_dec6_plan(
         }
 
         for (uint32_t i = 0u; i < S_sz; ++i) {
-            solved_list[solved_cnt++] = pl->scc_vars[sb.var_beg + i];
+            bsc->solved_list[solved_cnt++] = pl->scc_vars[sb.var_beg + i];
         }
     }
+    arena.off = saved_arena_off;
     return true;
 }
 
 void shared16_decode6_range(
     const ClayR6EnginePlan* plan,
     const SharedDec6Plan&   pl,
-    const uint8_t* const*   node_phys_ptrs, /* [n * 16] indexed by ext_node * 16 + phys_slot */
-    uint8_t* const          out_shards[6],  /* nullable for unwanted augmented erasures */
+    const uint8_t* const*   node_phys_ptrs,
+    uint8_t* const          out_shards[6],
     std::size_t             w0,
     std::size_t             w1,
     SharedDec6WorkerWs*     ws,
@@ -2667,7 +2924,6 @@ void shared16_decode6_range(
     const uint32_t k0     = plan->k0_mother;
     const uint8_t  a0     = plan->a0_6;
     const uint8_t  ia0    = plan->inv_a0_6;
-    const uint8_t  ia0_x1 = static_cast<uint8_t>(1u ^ ia0);
 
     std::memset(ws->zero_tile, 0, sizeof(ws->zero_tile));
 
@@ -2675,18 +2931,16 @@ void shared16_decode6_range(
         const std::size_t blk = (w1 - t_off < kSharedDecTileBytes) ? (w1 - t_off) : kSharedDecTileBytes;
         const std::size_t coord_len = blk / 2u;
         const std::size_t n_sb = coord_len / 64u;
-        const uint8_t* BF_view[18][16]{};
-        bool has_dBF[18][16]{};
+        std::memset(ws->has_dBF, 0, sizeof(ws->has_dBF));
 
-        auto s_ptr = [&](uint32_t fl, uint32_t z) noexcept -> const uint8_t* {
-            const uint32_t m = pl.FE[fl];
+        auto s_ptr = [&](uint32_t floc, uint32_t z) noexcept -> const uint8_t* {
+            const uint32_t m = pl.FE[floc];
             const int32_t ext = pl.m_to_ext[m];
             if (ext < 0) return ws->zero_tile;
             const uint32_t pslot = plan->l2p[m][z];
             return node_phys_ptrs[static_cast<uint32_t>(ext) * 16u + pslot] + t_off;
         };
 
-        /* Step 1: Healthy-healthy pairs, diagonals, and mixed survivors (1+z)^{-1} * a */
         for (uint32_t g = 0u; g < plan->t_groups; ++g) {
             const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
             for (uint32_t z = 0u; z < 16u; ++z) {
@@ -2694,7 +2948,7 @@ void shared16_decode6_range(
                 const uint32_t nd = 4u * g + d;
                 if (!pl.is_e[nd]) {
                     const uint32_t fl = static_cast<uint32_t>(pl.f_loc[nd]);
-                    BF_view[fl][z] = s_ptr(fl, z);
+                    ws->BF_view[fl][z] = s_ptr(fl, z);
                 }
                 for (uint32_t j = d + 1u; j < 4u; ++j) {
                     const uint32_t n1 = 4u * g + j, z1 = z;
@@ -2703,50 +2957,47 @@ void shared16_decode6_range(
                         const uint32_t f1 = static_cast<uint32_t>(pl.f_loc[n1]);
                         const uint32_t f2 = static_cast<uint32_t>(pl.f_loc[n2]);
                         if (pl.m_to_ext[n1] < 0 && pl.m_to_ext[n2] < 0) {
-                            BF_view[f1][z1] = ws->zero_tile;
-                            BF_view[f2][z2] = ws->zero_tile;
+                            ws->BF_view[f1][z1] = ws->zero_tile;
+                            ws->BF_view[f2][z2] = ws->zero_tile;
                         } else {
                             kt->shared16_couple_tz(
                                 s_ptr(f1, z1), s_ptr(f2, z2),
-                                ws->BF[f1][z1], ws->BF[f2][z2], a0, blk);
-                            BF_view[f1][z1] = ws->BF[f1][z1];
-                            BF_view[f2][z2] = ws->BF[f2][z2];
+                                ws->BF[f1][z1], ws->BF[f2][z2], a0, blk, false);
+                            ws->BF_view[f1][z1] = ws->BF[f1][z1];
+                            ws->BF_view[f2][z2] = ws->BF[f2][z2];
                         }
                     } else if (pl.is_e[n1] != pl.is_e[n2]) {
                         const uint32_t fn = pl.is_e[n1] ? n2 : n1;
                         const uint32_t zf = pl.is_e[n1] ? z2 : z1;
                         const uint32_t fl = static_cast<uint32_t>(pl.f_loc[fn]);
                         if (pl.m_to_ext[fn] < 0) {
-                            BF_view[fl][zf] = ws->zero_tile;
+                            ws->BF_view[fl][zf] = ws->zero_tile;
                         } else {
                             kt->e2_lincomb_128(s_ptr(fl, zf), nullptr, ws->BF[fl][zf],
                                                0u, 1u, ia0, ia0, blk, false);
-                            BF_view[fl][zf] = ws->BF[fl][zf];
+                            ws->BF_view[fl][zf] = ws->BF[fl][zf];
                         }
                     }
                 }
             }
         }
 
-        /* Step 2: Baseline BE[e][z] = R_E * BF_view[:, z] */
         for (uint32_t z = 0u; z < 16u; ++z) {
-            const uint8_t* raw_in[18];
-            for (uint32_t f = 0u; f < k0; ++f) raw_in[f] = BF_view[f][z];
-            uint8_t* raw_out[6];
-            for (uint32_t e = 0u; e < 6u; ++e) raw_out[e] = ws->BE[e][z];
+            const uint8_t* bin[18];
+            for (uint32_t f = 0u; f < k0; ++f) bin[f] = ws->BF_view[f][z];
+            uint8_t* bout[6];
+            for (uint32_t e = 0u; e < 6u; ++e) bout[e] = ws->BE[e][z];
             if (k0 == 10u && pl.xorsym.valid) {
-                eval_xorsym_6x10(kt, pl.xorsym, raw_in, raw_out, blk, false, false);
+                eval_xorsym_6x10(kt, pl.xorsym, bin, bout, blk, false, false);
             } else {
-                run_matvec(kt, 6u, k0, pl.R_E, raw_in, raw_out, blk, false, false);
+                run_matvec(kt, 6u, k0, pl.R_E, bin, bout, blk, false, false);
             }
         }
 
-        /* Step 3: Solve Tarjan SCC blocks in dependency-first topological order */
         for (uint32_t si = 0u; si < pl.num_sccs; ++si) {
             const SharedSccBlock& sb = pl.sccs[si];
             const uint32_t S_sz = sb.var_cnt;
             const uint32_t BD   = 2u * S_sz;
-            uint8_t* r_ptrs[kMaxMixedCoords];
             for (uint32_t i = 0u; i < S_sz; ++i) {
                 const uint32_t m = pl.scc_vars[sb.var_beg + i];
                 const uint8_t* be_src = ws->BE[pl.mps[m].e_loc][pl.mps[m].z_e];
@@ -2756,38 +3007,34 @@ void shared16_decode6_range(
                     std::memcpy(rlo + k * 64u, be_src + k * 128u,       64u);
                     std::memcpy(rhi + k * 64u, be_src + k * 128u + 64u, 64u);
                 }
-                r_ptrs[2u * i]      = rlo;
-                r_ptrs[2u * i + 1u] = rhi;
+                ws->r_ptrs[2u * i]      = rlo;
+                ws->r_ptrs[2u * i + 1u] = rhi;
             }
             if (sb.in_cnt > 0u) {
                 const uint32_t ID = 2u * static_cast<uint32_t>(sb.in_cnt);
-                const uint8_t* in_p[kMaxMixedCoords];
                 for (uint32_t j = 0u; j < sb.in_cnt; ++j) {
                     const uint32_t lv = pl.scc_in_vars[sb.in_beg + j];
-                    in_p[2u * j]      = ws->X_deint[2u * lv];
-                    in_p[2u * j + 1u] = ws->X_deint[2u * lv + 1u];
+                    ws->in_p[2u * j]      = ws->X_deint[2u * lv];
+                    ws->in_p[2u * j + 1u] = ws->X_deint[2u * lv + 1u];
                 }
                 run_matvec(kt, BD, ID, pl.in_mat_pool + sb.in_mat_off,
-                           in_p, r_ptrs, coord_len, true, false);
+                           ws->in_p, ws->r_ptrs, coord_len, true, false);
             }
-            uint8_t* x_out[kMaxMixedCoords];
             for (uint32_t i = 0u; i < S_sz; ++i) {
                 const uint32_t m = pl.scc_vars[sb.var_beg + i];
-                x_out[2u * i]      = ws->X_deint[2u * m];
-                x_out[2u * i + 1u] = ws->X_deint[2u * m + 1u];
+                ws->x_out[2u * i]      = ws->X_deint[2u * m];
+                ws->x_out[2u * i + 1u] = ws->X_deint[2u * m + 1u];
             }
             if (S_sz == 1u) {
-                std::memcpy(x_out[0], r_ptrs[0], coord_len);
-                std::memcpy(x_out[1], r_ptrs[1], coord_len);
+                std::memcpy(ws->x_out[0], ws->r_ptrs[0], coord_len);
+                std::memcpy(ws->x_out[1], ws->r_ptrs[1], coord_len);
             } else {
-                const uint8_t* r_c[kMaxMixedCoords];
-                for (uint32_t b = 0u; b < BD; ++b) r_c[b] = r_ptrs[b];
+                for (uint32_t b = 0u; b < BD; ++b) ws->r_c[b] = ws->r_ptrs[b];
                 run_matvec(kt, BD, BD, pl.inv_pool + sb.inv_off,
-                           r_c, x_out, coord_len, false, false);
+                           ws->r_c, ws->x_out, coord_len, false, false);
             }
         }
 
-        /* Step 4: Emit mixed erased outputs & accumulate dBF (reusing dead ws->BF)! */
         for (uint32_t m = 0u; m < pl.num_mps; ++m) {
             const SharedMixedPair& mp = pl.mps[m];
             const uint8_t* xlo = ws->X_deint[2u * m];
@@ -2798,27 +3045,28 @@ void shared16_decode6_range(
             }
 
             uint8_t* dbf = ws->BF[mp.f_loc][mp.z_f];
-            has_dBF[mp.f_loc][mp.z_f] = true;
-            kt->e2_lincomb_128(ws->x_inter, nullptr, dbf, 1u, 1u, ia0, ia0_x1, blk, false);
-
+            ws->has_dBF[mp.f_loc][mp.z_f] = true;
+            const uint8_t* s_kn = (pl.m_to_ext[mp.f_node] >= 0) ? s_ptr(mp.f_loc, mp.z_f) : nullptr;
             uint8_t* out_e = out_shards[mp.e_loc];
-            if (out_e != nullptr) {
+
+            if (out_e != nullptr && s_kn == nullptr) {
                 uint8_t* de = out_e + static_cast<std::size_t>(plan->l2p[mp.e_node][mp.z_e]) * L16 + t_off;
-                std::memcpy(ws->tmp_inter, ws->x_inter, blk);
-                if (pl.m_to_ext[mp.f_node] >= 0) {
-                    lynx_internal::xor_dispatch(ws->tmp_inter, s_ptr(mp.f_loc, mp.z_f), blk);
+                kt->shared16_peel_mixed_tz(nullptr, ws->x_inter, de, dbf, ia0, blk, stream_out);
+            } else {
+                kt->shared16_peel_mixed_tz(nullptr, ws->x_inter, ws->tmp_inter, dbf, ia0, blk, false);
+                if (out_e != nullptr) {
+                    uint8_t* de = out_e + static_cast<std::size_t>(plan->l2p[mp.e_node][mp.z_e]) * L16 + t_off;
+                    kt->shared16_peel_mixed_tz(s_kn, ws->x_inter, de, nullptr, ia0, blk, stream_out);
                 }
-                kt->e2_lincomb_128(ws->tmp_inter, ws->x_inter, de, 1u, 1u, ia0, ia0_x1, blk, stream_out);
             }
         }
 
-        /* Batch-apply dBF[:, z] into BE[:, z] via matvec_3rows: */
         for (uint32_t z = 0u; z < 16u; ++z) {
             const uint8_t* din[18];
             uint32_t act_f[18];
             uint32_t ac = 0u;
             for (uint32_t f = 0u; f < k0; ++f) {
-                if (has_dBF[f][z]) {
+                if (ws->has_dBF[f][z]) {
                     din[ac]   = ws->BF[f][z];
                     act_f[ac] = f;
                     ++ac;
@@ -2837,7 +3085,6 @@ void shared16_decode6_range(
             }
         }
 
-        /* Step 5: Emit erased diagonals & uncouple erased-erased pairs! */
         for (uint32_t g = 0u; g < plan->t_groups; ++g) {
             const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
             for (uint32_t z = 0u; z < 16u; ++z) {
@@ -2847,7 +3094,7 @@ void shared16_decode6_range(
                     const uint32_t el = static_cast<uint32_t>(pl.e_loc[nd]);
                     if (out_shards[el] != nullptr) {
                         uint8_t* dst = out_shards[el] + static_cast<std::size_t>(plan->l2p[nd][z]) * L16 + t_off;
-                        std::memcpy(dst, ws->BE[el][z], blk);
+                        kt->copy_stream(dst, ws->BE[el][z], blk, stream_out);
                     }
                 }
                 for (uint32_t j = d + 1u; j < 4u; ++j) {
@@ -2857,13 +3104,17 @@ void shared16_decode6_range(
                         const uint32_t e1 = static_cast<uint32_t>(pl.e_loc[n1]);
                         const uint32_t e2 = static_cast<uint32_t>(pl.e_loc[n2]);
                         if (out_shards[e1] == nullptr && out_shards[e2] == nullptr) continue;
-                        uint8_t* d1 = (out_shards[e1] != nullptr)
-                                          ? (out_shards[e1] + static_cast<std::size_t>(plan->l2p[n1][z1]) * L16 + t_off)
-                                          : ws->x_inter;
-                        uint8_t* d2 = (out_shards[e2] != nullptr)
-                                          ? (out_shards[e2] + static_cast<std::size_t>(plan->l2p[n2][z2]) * L16 + t_off)
-                                          : ws->tmp_inter;
-                        kt->shared16_couple_tz(ws->BE[e1][z1], ws->BE[e2][z2], d1, d2, a0, blk);
+                        if (out_shards[e1] != nullptr && out_shards[e2] == nullptr) {
+                            uint8_t* d1 = out_shards[e1] + static_cast<std::size_t>(plan->l2p[n1][z1]) * L16 + t_off;
+                            kt->shared16_couple_tz(ws->BE[e1][z1], ws->BE[e2][z2], d1, nullptr, a0, blk, stream_out);
+                        } else if (out_shards[e1] == nullptr && out_shards[e2] != nullptr) {
+                            uint8_t* d2 = out_shards[e2] + static_cast<std::size_t>(plan->l2p[n2][z2]) * L16 + t_off;
+                            kt->shared16_couple_tz(ws->BE[e2][z2], ws->BE[e1][z1], d2, nullptr, a0, blk, stream_out);
+                        } else {
+                            uint8_t* d1 = out_shards[e1] + static_cast<std::size_t>(plan->l2p[n1][z1]) * L16 + t_off;
+                            uint8_t* d2 = out_shards[e2] + static_cast<std::size_t>(plan->l2p[n2][z2]) * L16 + t_off;
+                            kt->shared16_couple_tz(ws->BE[e1][z1], ws->BE[e2][z2], d1, d2, a0, blk, stream_out);
+                        }
                     }
                 }
             }
@@ -2931,11 +3182,19 @@ struct SharedRep2Plan {
     uint32_t            fb_out2;
 };
 
-struct SharedRep2WorkerWs {
+struct SharedRep2FastWs {
     alignas(64) uint8_t rd_deint[kMaxRep2ReadCoords][kSharedDecTileBytes / 2u];
     alignas(64) uint8_t tg_deint[64][kSharedDecTileBytes / 2u];
     alignas(64) uint8_t tg_inter[kSharedDecTileBytes];
-    SharedDec6WorkerWs  fb_ws;
+    const uint8_t*      rd_ptrs[kMaxRep2ReadCoords];
+    const uint8_t*      in_sub[kMaxRep2ReadCoords];
+};
+
+struct SharedRep2BuildLocals {
+    int32_t col_of[24][16];
+    uint8_t req_m[24][16];
+    uint8_t is_pair_free[24][16];
+    uint8_t V_sys_m[6][24];
 };
 
 bool build_shared16_rep2_plan(
@@ -2959,7 +3218,10 @@ bool build_shared16_rep2_plan(
     const uint32_t g2 = rp->mf2 / 4u, j2 = rp->mf2 & 3u, ax2 = g2 & 1u;
 
     if (!force_full && !(ax1 == ax2 && g1 != g2 && j1 == j2)) {
-        uint8_t req_m[24][16]{};
+        const std::size_t saved_off = arena.off;
+        auto* loc = static_cast<SharedRep2BuildLocals*>(arena_alloc_zero(arena, sizeof(SharedRep2BuildLocals)));
+        if (loc == nullptr) return false;
+        auto& req_m = loc->req_m;
         uint32_t K1[3]{}, K2[3]{};
         uint32_t len1 = 0u, len2 = 0u;
         if (ax1 == ax2) {
@@ -3015,7 +3277,7 @@ bool build_shared16_rep2_plan(
          * Since V_sys_m is MDS (any 6 columns invertible), any plane z with >= 6
          * pair-free symbols absorbs all 6 parity equations and can be dropped!
          */
-        uint8_t is_pair_free[24][16]{};
+        auto& is_pair_free = loc->is_pair_free;
         uint32_t free_per_z[16]{};
         for (uint32_t m = 0u; m < plan->n_mother; ++m) {
             if (m == rp->mf1 || m == rp->mf2 || m_to_ext[m] < 0) continue;
@@ -3055,7 +3317,7 @@ bool build_shared16_rep2_plan(
 
         uint32_t un_cnt = 0u;
         uint32_t rd_cnt = 0u;
-        int32_t  col_of[24][16];
+        auto&    col_of = loc->col_of;
         for (uint32_t m = 0u; m < 24u; ++m) {
             for (uint32_t z = 0u; z < 16u; ++z) col_of[m][z] = -1;
         }
@@ -3079,7 +3341,7 @@ bool build_shared16_rep2_plan(
             if (mh == rp->mf1 || mh == rp->mf2 || m_to_ext[mh] < 0) continue;
             for (uint32_t z = 0u; z < 16u; ++z) {
                 if (req_m[mh][z] != 0u) {
-                    if (rd_cnt >= kMaxRep2ReadPlanes) return false;
+                    if (rd_cnt >= kMaxRep2ReadPlanes) { arena.off = saved_off; return false; }
                     col_of[mh][z] = static_cast<int32_t>(N_un + N_tg + 2u * rd_cnt);
                     rp->read_planes[rd_cnt].ext_h = static_cast<uint8_t>(m_to_ext[mh]);
                     rp->read_planes[rd_cnt].mh    = static_cast<uint8_t>(mh);
@@ -3093,11 +3355,10 @@ bool build_shared16_rep2_plan(
         const uint32_t N_stride = (N_tot + 63u) & ~63u;
         const uint32_t R_eq     = 12u * num_kept_z;
 
-        const std::size_t saved_off = arena.off;
         auto* H = static_cast<uint8_t*>(arena_alloc_zero(arena, static_cast<std::size_t>(R_eq) * N_stride + 64u));
-        if (H == nullptr) return false;
+        if (H == nullptr) { arena.off = saved_off; return false; }
 
-        uint8_t V_sys_m[6][24]{};
+        auto& V_sys_m = loc->V_sys_m;
         for (uint32_t r = 0u; r < 6u; ++r) {
             for (uint32_t c = 0u; c < plan->k0_mother; ++c) V_sys_m[r][c] = plan->G[r][c];
             V_sys_m[r][plan->k0_mother + r] = 1u;
@@ -3148,43 +3409,34 @@ bool build_shared16_rep2_plan(
             }
         }
 
-        const ClayR6KernelTable* kt = plan->kt;
         auto elim_pivot = [&](uint32_t pr, uint32_t r_from, uint32_t col) noexcept {
-            const uint32_t c_a64 = col & ~63u;
-            const std::size_t rem_b = N_stride - c_a64;
-            const uint8_t ip = gf_inv(H[pr * N_stride + col]);
+            uint8_t* piv_row_p = H + pr * N_stride;
+            const uint8_t ip = gf_inv(piv_row_p[col]);
             if (ip != 1u) {
-                const uint8_t* sp[1] = {H + pr * N_stride + c_a64};
-                kt->matvec_3rows(sp, 1u, H + pr * N_stride + c_a64, nullptr, nullptr,
-                                 1u, &ip, nullptr, nullptr, rem_b, false, false);
+                const uint8_t* tlo = lynx_internal::kGf8Tables.lo[ip];
+                const uint8_t* thi = lynx_internal::kGf8Tables.hi[ip];
+                for (uint32_t c = col; c < N_tot; ++c) {
+                    const uint8_t x = piv_row_p[c];
+                    piv_row_p[c] = static_cast<uint8_t>(tlo[x & 0x0Fu] ^ thi[x >> 4u]);
+                }
             }
-            const uint8_t* piv_ptr[1] = {H + pr * N_stride + c_a64};
-            uint8_t* dsts[3];
-            uint8_t  fs[3];
-            uint32_t batch = 0u;
             for (uint32_t r = r_from; r < R_eq; ++r) {
                 if (r == pr) continue;
                 const uint8_t f = H[r * N_stride + col];
                 if (f == 0u) continue;
-                dsts[batch] = H + r * N_stride + c_a64;
-                fs[batch]   = f;
-                ++batch;
-                if (batch == 3u) {
-                    kt->matvec_3rows(piv_ptr, 1u, dsts[0], dsts[1], dsts[2],
-                                     3u, &fs[0], &fs[1], &fs[2], rem_b, true, false);
-                    batch = 0u;
+                uint8_t* dst_r = H + r * N_stride;
+                if (f == 1u) {
+                    for (uint32_t c = col; c < N_tot; ++c) {
+                        dst_r[c] = static_cast<uint8_t>(dst_r[c] ^ piv_row_p[c]);
+                    }
+                } else {
+                    const uint8_t* tlo = lynx_internal::kGf8Tables.lo[f];
+                    const uint8_t* thi = lynx_internal::kGf8Tables.hi[f];
+                    for (uint32_t c = col; c < N_tot; ++c) {
+                        const uint8_t x = piv_row_p[c];
+                        dst_r[c] = static_cast<uint8_t>(dst_r[c] ^ tlo[x & 0x0Fu] ^ thi[x >> 4u]);
+                    }
                 }
-            }
-            if (batch > 0u) {
-                kt->matvec_3rows(piv_ptr, 1u,
-                                 dsts[0],
-                                 (batch >= 2u) ? dsts[1] : nullptr,
-                                 nullptr,
-                                 batch,
-                                 &fs[0],
-                                 (batch >= 2u) ? &fs[1] : nullptr,
-                                 nullptr,
-                                 rem_b, true, false);
             }
         };
 
@@ -3316,18 +3568,19 @@ bool build_shared16_rep2_plan(
 void shared16_repair2_range(
     const ClayR6EnginePlan* plan,
     const SharedRep2Plan&   rp,
-    const uint8_t* const*   node_phys_ptrs, /* [n * 16] */
+    const uint8_t* const*   node_phys_ptrs,
     uint8_t*                dst1,
     uint8_t*                dst2,
     std::size_t             w0,
     std::size_t             w1,
-    SharedRep2WorkerWs*     ws,
+    SharedRep2FastWs*       ws,
+    SharedDec6WorkerWs*     fb_ws,
     bool                    stream_out) noexcept {
     if (!rp.fast_partial) {
         uint8_t* out6[6]{};
         out6[rp.fb_out1] = dst1;
         out6[rp.fb_out2] = dst2;
-        shared16_decode6_range(plan, rp.dec6_fb, node_phys_ptrs, out6, w0, w1, &ws->fb_ws, stream_out);
+        shared16_decode6_range(plan, rp.dec6_fb, node_phys_ptrs, out6, w0, w1, fb_ws, stream_out);
         return;
     }
 
@@ -3340,8 +3593,6 @@ void shared16_repair2_range(
         const std::size_t coord_len = blk / 2u;
         const std::size_t n_sb = coord_len / 64u;
 
-        /* De-interleave K_rd requested 128 B E_2 planes into 2*K_rd 64 B coordinate strips: */
-        const uint8_t* rd_ptrs[kMaxRep2ReadCoords];
         for (uint32_t i = 0u; i < K_rd; ++i) {
             const uint32_t ext_h = rp.read_planes[i].ext_h;
             const uint32_t mh    = rp.read_planes[i].mh;
@@ -3354,11 +3605,10 @@ void shared16_repair2_range(
                 std::memcpy(dlo + k * 64u, sp + k * 128u,       64u);
                 std::memcpy(dhi + k * 64u, sp + k * 128u + 64u, 64u);
             }
-            rd_ptrs[2u * i]      = dlo;
-            rd_ptrs[2u * i + 1u] = dhi;
+            ws->rd_ptrs[2u * i]      = dlo;
+            ws->rd_ptrs[2u * i + 1u] = dhi;
         }
 
-        /* Evaluate all 22 Row3Groups via 7-ISA 0-spill matvec_3rows: */
         for (uint32_t gi = 0u; gi < rp.num_groups; ++gi) {
             const SharedRep2Row3Grp& grp = rp.groups[gi];
             const uint32_t ac = grp.act_cnt;
@@ -3368,9 +3618,8 @@ void shared16_repair2_range(
                 }
                 continue;
             }
-            const uint8_t* in_sub[kMaxRep2ReadCoords];
             for (uint32_t k = 0u; k < ac; ++k) {
-                in_sub[k] = rd_ptrs[rp.act_pool[grp.act_off + k]];
+                ws->in_sub[k] = ws->rd_ptrs[rp.act_pool[grp.act_off + k]];
             }
             uint8_t* out_sub[3] = {
                 ws->tg_deint[grp.r0],
@@ -3378,10 +3627,9 @@ void shared16_repair2_range(
                 (grp.nrows >= 3u) ? ws->tg_deint[grp.r0 + 2u] : nullptr
             };
             run_matvec(kt, grp.nrows, ac, rp.mat_pool + grp.mat_off,
-                       in_sub, out_sub, coord_len, false, false);
+                       ws->in_sub, out_sub, coord_len, false, false);
         }
 
-        /* Re-interleave 32 byte strips -> 16 planes for dst1 and dst2! */
         for (uint32_t which = 0u; which < 2u; ++which) {
             uint8_t* dst = (which == 0u) ? dst1 : dst2;
             if (dst == nullptr) continue;
@@ -3391,14 +3639,21 @@ void shared16_repair2_range(
                 uint8_t* dp = dst + static_cast<std::size_t>(plan->l2p[mf][z]) * L16 + t_off;
                 const uint8_t* slo = ws->tg_deint[base + 2u * z];
                 const uint8_t* shi = ws->tg_deint[base + 2u * z + 1u];
-                for (std::size_t k = 0u; k < n_sb; ++k) {
-                    std::memcpy(dp + k * 128u,       slo + k * 64u, 64u);
-                    std::memcpy(dp + k * 128u + 64u, shi + k * 64u, 64u);
+                if (stream_out) {
+                    for (std::size_t k = 0u; k < n_sb; ++k) {
+                        std::memcpy(ws->tg_inter + k * 128u,       slo + k * 64u, 64u);
+                        std::memcpy(ws->tg_inter + k * 128u + 64u, shi + k * 64u, 64u);
+                    }
+                    kt->copy_stream(dp, ws->tg_inter, blk, true);
+                } else {
+                    for (std::size_t k = 0u; k < n_sb; ++k) {
+                        std::memcpy(dp + k * 128u,       slo + k * 64u, 64u);
+                        std::memcpy(dp + k * 128u + 64u, shi + k * 64u, 64u);
+                    }
                 }
             }
         }
     }
-    (void)stream_out;
 }
 
 struct SharedRep2TaskCtx {
@@ -3407,7 +3662,8 @@ struct SharedRep2TaskCtx {
     const uint8_t* const*   node_phys_ptrs;
     uint8_t*                dst1;
     uint8_t*                dst2;
-    SharedRep2WorkerWs*     workers_ws;
+    SharedRep2FastWs*       workers_ws;
+    SharedDec6WorkerWs*     fb_workers_ws;
     std::size_t             super_unit;
     bool                    stream_out;
 };
@@ -3419,10 +3675,46 @@ void LYNX_CALL shared16_rep2_task(
     std::size_t end) noexcept {
     auto* ctx = static_cast<SharedRep2TaskCtx*>(arg);
     const std::size_t su = ctx->super_unit;
+    SharedRep2FastWs* ws = (ctx->workers_ws != nullptr) ? &ctx->workers_ws[worker] : nullptr;
+    SharedDec6WorkerWs* fb_ws = (ctx->fb_workers_ws != nullptr) ? &ctx->fb_workers_ws[worker] : nullptr;
     shared16_repair2_range(
         ctx->plan, *ctx->rep_plan, ctx->node_phys_ptrs, ctx->dst1, ctx->dst2,
-        begin * su, end * su, &ctx->workers_ws[worker], ctx->stream_out);
+        begin * su, end * su, ws, fb_ws, ctx->stream_out);
 }
+
+constexpr uint32_t kClayR6PreparedMagic = 0x43523649u; /* "CR6I" */
+
+enum ClayR6DispatchKind : uint32_t {
+    CLAY_R6_DISP_NONE        = 0u,
+    CLAY_R6_DISP_SHARED_REP1 = 1u,
+    CLAY_R6_DISP_SHARED_REP2 = 2u,
+    CLAY_R6_DISP_SHARED_DEC6 = 3u,
+    CLAY_R6_DISP_FLAT_REP1   = 4u,
+    CLAY_R6_DISP_FLAT_REP2   = 5u,
+    CLAY_R6_DISP_FLAT_DEC6   = 6u
+};
+
+struct ClayR6BoundSlot {
+    uint16_t dst_slot;
+    uint16_t exact_slot;
+    uint16_t source_buf;
+    uint8_t  single_source_ok;
+    uint8_t  node;
+    uint64_t req_off;
+    uint64_t req_len;
+    uint64_t exact_rel_off;
+    uint64_t source_buf_off;
+};
+
+struct alignas(64) ClayR6PreparedHeader {
+    uint32_t           magic;
+    ClayR6DispatchKind kind;
+    uint32_t           num_erased;
+    uint32_t           num_bound_slots;
+    uint32_t           erased_nodes[6];
+    int32_t            dec6_caller_idx[6];
+    ClayR6BoundSlot    bound_slots[kClayR6MaxN * 16u];
+};
 
 } // namespace
 
@@ -3675,7 +3967,7 @@ LynxResult clay_r6_engine_init(
             }
             for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
         }
-        for (uint32_t nd = 0u; nd < p.n && nd < 24u; ++nd) {
+        for (uint32_t nd = 0u; nd < p.n; ++nd) {
             for (uint32_t z = 0u; z < 10u; ++z) {
                 p.l2p[nd][z] = static_cast<uint8_t>(z);
                 p.p2l[nd][z] = static_cast<uint8_t>(z);
@@ -3701,13 +3993,48 @@ std::size_t clay_r6_engine_plan_repair_workspace_bytes(
         max_raw, res_cnt, reg_cnt, max_split_sources);
     if (a2_ws == SIZE_MAX) return 0u;
 
-    /* Temporary plan structs + 192 x 768 H Gaussian scratch + raw ranges + A2 scratch: */
     const std::size_t rep_plan_b = sizeof(SharedRep2Plan) + sizeof(FlatRep2Plan) +
-                                   (192u * 768u) + (144u * 432u) +
-                                   max_raw * sizeof(lynx_range_t) + 4096u;
+                                   sizeof(SharedDec6BuildScratch) +
+                                   (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u) +
+                                   max_raw * sizeof(lynx_range_t) + 8192u;
     std::size_t total = 0u;
     if (!add_sz(a2_ws, rep_plan_b, &total) || !align64_sz(total, &total)) return 0u;
     return total;
+}
+
+std::size_t clay_r6_engine_prepared_io_plan_bytes(
+    const ClayR6EnginePlan* plan,
+    uint32_t                num_erased) noexcept {
+    if (!plan_valid(plan) || num_erased == 0u || num_erased > 6u) return 0u;
+    const bool is_shared = (plan->profile == LYNX_PROFILE_SHARED16_R6);
+    std::size_t payload = is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan);
+    if (num_erased == 1u) {
+        const std::size_t r1 = is_shared ? sizeof(SharedRep1Plan) : sizeof(FlatRep1Plan);
+        if (r1 > payload) payload = r1;
+    } else if (num_erased == 2u) {
+        const std::size_t r2 = is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan);
+        if (r2 > payload) payload = r2;
+    }
+    std::size_t hdr_a = 0u, pay_a = 0u, tot = 0u;
+    if (!align64_sz(sizeof(ClayR6PreparedHeader), &hdr_a) ||
+        !align64_sz(payload, &pay_a) ||
+        !add_sz(hdr_a, pay_a, &tot) ||
+        !add_sz(tot, 128u, &tot) ||
+        !align64_sz(tot, &tot)) {
+        return 0u;
+    }
+    return tot;
+}
+
+std::size_t clay_r6_engine_prepare_io_plan_scratch_bytes(
+    const ClayR6EnginePlan* plan,
+    uint32_t                num_erased) noexcept {
+    if (!plan_valid(plan) || num_erased == 0u || num_erased > 6u) return 0u;
+    const std::size_t b = sizeof(SharedRep2Plan) + sizeof(FlatRep2Plan) +
+                          sizeof(SharedDec6BuildScratch) +
+                          (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u) + 8192u;
+    std::size_t out = 0u;
+    return align64_sz(b, &out) ? out : 0u;
 }
 
 std::size_t clay_r6_engine_workspace_bytes(
@@ -3722,13 +4049,15 @@ std::size_t clay_r6_engine_workspace_bytes(
     if (!align64_sz(sb, &sb_a64)) return 0u;
 
     const bool is_shared = (plan->profile == LYNX_PROFILE_SHARED16_R6);
-    std::size_t plan_b   = 4096u;
+    std::size_t plan_b   = 8192u;
     std::size_t per_w    = 0u;
-    std::size_t extra    = 8192u;
+    std::size_t extra    = 16384u;
 
     switch (op) {
         case CLAY_R6_OP_ENCODE:
-            per_w = is_shared ? sizeof(SharedEncWorkerWs) : sizeof(FlatEncWorkerWs);
+            per_w = is_shared
+                        ? ((plan->k == 10u) ? sizeof(SharedEnc10WorkerWs) : sizeof(SharedEncWorkerWs))
+                        : sizeof(FlatEncWorkerWs);
             break;
         case CLAY_R6_OP_PLAN_REPAIR:
             return clay_r6_engine_plan_repair_workspace_bytes(plan, nullptr, 0u);
@@ -3736,32 +4065,42 @@ std::size_t clay_r6_engine_workspace_bytes(
             plan_b = is_shared ? sizeof(SharedRep1Plan) : sizeof(FlatRep1Plan);
             per_w  = is_shared ? sizeof(SharedRep1WorkerWs) : sizeof(FlatRep1WorkerWs);
             break;
-        case CLAY_R6_OP_REPAIR_PAIR:
-            plan_b = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) + (192u * 768u) + (144u * 432u);
-            per_w  = is_shared ? sizeof(SharedRep2WorkerWs) : sizeof(FlatRep2WorkerWs);
+        case CLAY_R6_OP_REPAIR_PAIR: {
+            plan_b = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) +
+                     sizeof(SharedDec6BuildScratch) + (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u);
+            const std::size_t fast_w = is_shared ? sizeof(SharedRep2FastWs) : sizeof(FlatRep2FastWs);
+            const std::size_t fb_w   = is_shared ? sizeof(SharedDec6WorkerWs) : (sizeof(FlatRep2FastWs) + sizeof(FlatDec6WorkerWs));
+            per_w = (fast_w > fb_w) ? fast_w : fb_w;
             break;
+        }
         case CLAY_R6_OP_DECODE: {
-            const std::size_t dec_plan = (is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan)) + (144u * 432u);
-            const std::size_t rep2_plan = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) + (192u * 768u) + (144u * 432u);
-            plan_b = (num_erased == 2u && rep2_plan > dec_plan) ? rep2_plan : dec_plan;
-            const std::size_t dec_w = is_shared ? sizeof(SharedDec6WorkerWs) : sizeof(FlatDec6WorkerWs);
-            const std::size_t rep2_w = is_shared ? sizeof(SharedRep2WorkerWs) : sizeof(FlatRep2WorkerWs);
-            per_w = (num_erased == 2u && rep2_w > dec_w) ? rep2_w : dec_w;
+            const std::size_t dec_plan  = (is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan)) +
+                                          sizeof(SharedDec6BuildScratch) + (144u * 432u);
+            const std::size_t rep2_plan = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) +
+                                          sizeof(SharedDec6BuildScratch) + (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u);
+            plan_b = (num_erased >= 2u && rep2_plan > dec_plan) ? rep2_plan : dec_plan;
+            const std::size_t dec_w  = is_shared ? sizeof(SharedDec6WorkerWs) : sizeof(FlatDec6WorkerWs);
+            const std::size_t rep2_w = is_shared ? sizeof(SharedRep2FastWs) : (sizeof(FlatRep2FastWs) + sizeof(FlatDec6WorkerWs));
+            per_w = (num_erased >= 2u && rep2_w > dec_w) ? rep2_w : dec_w;
             break;
         }
         case CLAY_R6_OP_VERIFY:
-            per_w = is_shared ? sizeof(SharedEncWorkerWs) : sizeof(FlatEncWorkerWs);
-            if (!mul_sz(6u, sb_a64, &extra)) return 0u;
-            if (!add_sz(extra, 8192u, &extra)) return 0u;
-            break;
-        case CLAY_R6_OP_CORRECT_BDD: {
-            plan_b = (is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan)) +
-                     (is_shared ? sizeof(SharedEncWorkerWs) : sizeof(FlatEncWorkerWs)) +
-                     (144u * 432u);
-            per_w  = is_shared ? sizeof(SharedDec6WorkerWs) : sizeof(FlatDec6WorkerWs);
-            workers = 1u; /* BDD runs deterministically on 1 worker */
+            per_w = is_shared
+                        ? ((plan->k == 10u) ? sizeof(SharedEnc10WorkerWs) : sizeof(SharedEncWorkerWs))
+                        : sizeof(FlatEncWorkerWs);
             if (!mul_sz(6u, sb_a64, &extra)) return 0u;
             if (!add_sz(extra, 16384u, &extra)) return 0u;
+            break;
+        case CLAY_R6_OP_CORRECT_BDD: {
+            const std::size_t enc_w = is_shared
+                                          ? ((plan->k == 10u) ? sizeof(SharedEnc10WorkerWs) : sizeof(SharedEncWorkerWs))
+                                          : sizeof(FlatEncWorkerWs);
+            plan_b = (is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan)) +
+                     enc_w + sizeof(SharedDec6BuildScratch) + (144u * 432u);
+            per_w  = is_shared ? sizeof(SharedDec6WorkerWs) : sizeof(FlatDec6WorkerWs);
+            workers = 1u;
+            if (!mul_sz(6u, sb_a64, &extra)) return 0u;
+            if (!add_sz(extra, 24576u, &extra)) return 0u;
             break;
         }
         default:
@@ -3791,17 +4130,16 @@ std::size_t clay_r6_engine_coalesced_repair_workspace_bytes(
     std::size_t sb_a64 = 0u;
     if (!align64_sz(sb, &sb_a64)) return 0u;
 
-    /* Cover max of (SINGLE/PAIR, FULL DECODE) so dynamic exact-slice dispatch always fits! */
+    const std::size_t ws_s1  = clay_r6_engine_workspace_bytes(plan, CLAY_R6_OP_REPAIR_SINGLE, 1u, workers);
     const std::size_t ws_dec = clay_r6_engine_workspace_bytes(plan, CLAY_R6_OP_DECODE, num_erased, workers);
-    const std::size_t ws_sp  = (num_erased == 1u)
-                                   ? clay_r6_engine_workspace_bytes(plan, CLAY_R6_OP_REPAIR_SINGLE, 1u, workers)
-                                   : ((num_erased == 2u)
-                                          ? clay_r6_engine_workspace_bytes(plan, CLAY_R6_OP_REPAIR_PAIR, 2u, workers)
-                                          : ws_dec);
-    if (ws_dec == 0u || ws_sp == 0u) return 0u;
-    std::size_t base = (ws_dec > ws_sp) ? ws_dec : ws_sp;
+    if (ws_s1 == 0u || ws_dec == 0u) return 0u;
+    std::size_t base = (ws_dec > ws_s1) ? ws_dec : ws_s1;
+    if (num_erased >= 2u) {
+        const std::size_t ws_p2 = clay_r6_engine_workspace_bytes(plan, CLAY_R6_OP_REPAIR_PAIR, 2u, workers);
+        if (ws_p2 == 0u) return 0u;
+        if (ws_p2 > base) base = ws_p2;
+    }
 
-    /* Multi-piece input stitch headroom (up to k shards) + optional VTC target staging: */
     std::size_t stitch_b = 0u, stage_b = 0u;
     if (!mul_sz(static_cast<std::size_t>(plan->k) + 2u, sb_a64, &stitch_b)) return 0u;
     if (with_target_auth && !mul_sz(static_cast<std::size_t>(num_erased), sb_a64, &stage_b)) return 0u;
@@ -3809,20 +4147,23 @@ std::size_t clay_r6_engine_coalesced_repair_workspace_bytes(
     std::size_t tot = 0u;
     if (!add_sz(base, stitch_b, &tot) ||
         !add_sz(tot, stage_b, &tot) ||
-        !add_sz(tot, 8192u, &tot) ||
+        !add_sz(tot, 16384u, &tot) ||
         !align64_sz(tot, &tot)) {
         return 0u;
     }
     return tot;
 }
 
-LynxResult clay_r6_engine_encode_mt(
+namespace {
+
+LynxResult clay_r6_encode_internal(
     const ClayR6EnginePlan* plan,
     const uint8_t* const*   data_shards,
     uint8_t* const*         parity_shards,
     const lynx_exec_t*      exec,
     void*                   workspace,
-    std::size_t             workspace_bytes) noexcept {
+    std::size_t             workspace_bytes,
+    bool                    allow_stream) noexcept {
     if (!plan_valid(plan)) return LYNX_NOT_INITIALIZED;
     uint32_t workers = 1u;
     const LynxResult erc = validate_exec_workers(exec, &workers);
@@ -3839,7 +4180,7 @@ LynxResult clay_r6_engine_encode_mt(
 
     Arena arena = make_arena(workspace, workspace_bytes);
     const std::size_t stripe_b = static_cast<std::size_t>(plan->n) * static_cast<std::size_t>(plan->shard_bytes);
-    const bool stream_out = should_stream_out(stripe_b, workers);
+    const bool stream_out = allow_stream && should_stream_out(stripe_b, workers);
 
     if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
         const std::size_t su = 128u;
@@ -3847,8 +4188,21 @@ LynxResult clay_r6_engine_encode_mt(
         const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_units)
                                    ? workers
                                    : static_cast<uint32_t>(n_units);
-        auto* ws = static_cast<SharedEncWorkerWs*>(
-            arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedEncWorkerWs)));
+        if (plan->k == 10u) {
+            auto* ws = reinterpret_cast<SharedEnc10WorkerWs*>(
+                arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedEnc10WorkerWs)));
+            if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+            if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                shared16_encode_10to6_range(
+                    plan, data_shards, parity_shards, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+            } else {
+                SharedEnc10TaskCtx ctx{plan, data_shards, parity_shards, ws, su, stream_out};
+                exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_encode_10_task, &ctx);
+            }
+            return LYNX_SUCCESS;
+        }
+        auto* ws = reinterpret_cast<SharedEncWorkerWs*>(
+            arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedEncWorkerWs)));
         if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
@@ -3860,8 +4214,7 @@ LynxResult clay_r6_engine_encode_mt(
         return LYNX_SUCCESS;
     }
 
-    /* LYNX_PROFILE_FLAT64_R6: */
-    const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u; /* 128 B or 256 B */
+    const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
     const std::size_t L6 = static_cast<std::size_t>(plan->L6);
     const std::size_t L4 = static_cast<std::size_t>(plan->L4);
     const std::size_t n6 = L6 / su;
@@ -3870,8 +4223,8 @@ LynxResult clay_r6_engine_encode_mt(
     const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_tot)
                                ? workers
                                : static_cast<uint32_t>(n_tot);
-    auto* ws = static_cast<FlatEncWorkerWs*>(
-        arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatEncWorkerWs)));
+    auto* ws = reinterpret_cast<FlatEncWorkerWs*>(
+        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatEncWorkerWs)));
     if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
     if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
@@ -3882,6 +4235,82 @@ LynxResult clay_r6_engine_encode_mt(
         exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_encode_task, &ctx);
     }
     return LYNX_SUCCESS;
+}
+
+void slot_off_len(
+    const ClayR6EnginePlan* plan,
+    uint32_t                ps,
+    uint64_t*               out_off,
+    uint64_t*               out_len) noexcept {
+    if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
+        *out_off = static_cast<uint64_t>(ps) * plan->L16;
+        *out_len = plan->L16;
+    } else if (ps < 6u) {
+        *out_off = static_cast<uint64_t>(ps) * plan->L6;
+        *out_len = plan->L6;
+    } else {
+        *out_off = 6u * plan->L6 + static_cast<uint64_t>(ps - 6u) * plan->L4;
+        *out_len = plan->L4;
+    }
+}
+
+bool try_bind_slot_meta(
+    const lynx_internal::io::CoalesceOutputs* co,
+    uint32_t                                  node,
+    uint32_t                                  dst_slot,
+    uint64_t                                  req_off,
+    uint64_t                                  req_len,
+    ClayR6BoundSlot*                          out_bs) noexcept {
+    std::size_t found_slot = SIZE_MAX;
+    for (std::size_t s = 0u; s < co->exact_count; ++s) {
+        const lynx_range_t& ex = co->exact[s];
+        if (ex.node == node && req_off >= ex.off && req_off + req_len <= ex.off + ex.len) {
+            found_slot = s;
+            break;
+        }
+    }
+    if (found_slot == SIZE_MAX || found_slot > 0xFFFFu) return false;
+    const uint64_t rel_start = req_off - co->exact[found_slot].off;
+    const uint64_t rel_end   = rel_start + req_len;
+
+    out_bs->dst_slot         = static_cast<uint16_t>(dst_slot);
+    out_bs->exact_slot       = static_cast<uint16_t>(found_slot);
+    out_bs->source_buf       = 0u;
+    out_bs->single_source_ok = 0u;
+    out_bs->node             = static_cast<uint8_t>(node);
+    out_bs->req_off          = req_off;
+    out_bs->req_len          = req_len;
+    out_bs->exact_rel_off    = rel_start;
+    out_bs->source_buf_off   = 0u;
+
+    for (std::size_t m = 0u; m < co->map_count; ++m) {
+        const lynx_piece_t& mp = co->map[m];
+        if (mp.slot != found_slot) continue;
+        if (rel_start >= mp.slot_off && rel_end <= mp.slot_off + mp.len) {
+            if (mp.buffer != LYNX_ZERO && mp.buffer < co->source_count && mp.buffer <= 0xFFFFu) {
+                const uint64_t boff = mp.buffer_off + (rel_start - mp.slot_off);
+                if (boff + req_len <= co->sources[mp.buffer].len) {
+                    out_bs->source_buf       = static_cast<uint16_t>(mp.buffer);
+                    out_bs->source_buf_off   = boff;
+                    out_bs->single_source_ok = 1u;
+                }
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+LynxResult clay_r6_engine_encode_mt(
+    const ClayR6EnginePlan* plan,
+    const uint8_t* const*   data_shards,
+    uint8_t* const*         parity_shards,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    std::size_t             workspace_bytes) noexcept {
+    return clay_r6_encode_internal(plan, data_shards, parity_shards, exec, workspace, workspace_bytes, true);
 }
 
 LynxResult clay_r6_engine_plan_repair(
@@ -3920,7 +4349,7 @@ LynxResult clay_r6_engine_plan_repair(
 
     Arena arena = make_arena(scratch, scratch_bytes);
     const std::size_t max_raw = clay_r6_max_raw_ranges(plan);
-    auto* raw_rng = static_cast<lynx_range_t*>(
+    auto* raw_rng = reinterpret_cast<lynx_range_t*>(
         arena_alloc_zero(arena, max_raw * sizeof(lynx_range_t)));
     if (raw_rng == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
@@ -3943,7 +4372,6 @@ LynxResult clay_r6_engine_plan_repair(
         }
     };
 
-    /* Helper: choose k surviving external nodes preferring non-slow nodes first: */
     auto emit_full_k_helpers = [&]() noexcept {
         uint32_t chosen = 0u;
         for (uint32_t pass = 0u; pass < 2u && chosen < plan->k; ++pass) {
@@ -3956,15 +4384,16 @@ LynxResult clay_r6_engine_plan_repair(
                 }
             }
         }
-        resolved = LYNX_FULL;
     };
 
     if (!force_full && req->num_erased == 1u) {
         const uint32_t f = erased_sorted[0];
         if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
-            auto* rp = static_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
+            auto* rp = reinterpret_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
             if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-            if (!build_shared16_rep1_plan(plan, f, req->slow_mask, rp)) return LYNX_INTERNAL_ERROR;
+            if (!build_shared16_rep1_plan(plan, f, req->slow_mask, rp)) {
+                return LYNX_INTERNAL_ERROR;
+            }
             for (uint32_t h = 0u; h < plan->n; ++h) {
                 if (h == f) continue;
                 uint8_t lmask[16];
@@ -3979,13 +4408,32 @@ LynxResult clay_r6_engine_plan_repair(
             }
             resolved = LYNX_SINGLE;
         } else {
-            /* FLAT64_R6 1-loss: */
             if (f >= plan->k) {
-                /* Parity 1-loss reads the k systematic data shards (or non-slow k survivors if data is slow): */
+                bool data_has_slow = false;
                 for (uint32_t j = 0u; j < plan->k; ++j) {
-                    push_range(j, 0u, plan->shard_bytes);
+                    if (mask_bit_is_set(req->slow_mask, j)) {
+                        data_has_slow = true;
+                        break;
+                    }
                 }
-                resolved = LYNX_SINGLE;
+                bool clean_parity_exists = false;
+                if (data_has_slow) {
+                    for (uint32_t h = plan->k; h < plan->n; ++h) {
+                        if (h != f && !mask_bit_is_set(req->slow_mask, h)) {
+                            clean_parity_exists = true;
+                            break;
+                        }
+                    }
+                }
+                if (data_has_slow && clean_parity_exists) {
+                    emit_full_k_helpers();
+                    resolved = LYNX_FULL;
+                } else {
+                    for (uint32_t j = 0u; j < plan->k; ++j) {
+                        push_range(j, 0u, plan->shard_bytes);
+                    }
+                    resolved = LYNX_SINGLE;
+                }
             } else {
                 const uint32_t g6 = f % 6u;
                 const uint32_t g4 = f % 4u;
@@ -4014,7 +4462,7 @@ LynxResult clay_r6_engine_plan_repair(
         const uint32_t f2 = erased_sorted[1];
         if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
             const std::size_t saved = arena.off;
-            auto* rp = static_cast<SharedRep2Plan*>(arena_alloc_zero(arena, sizeof(SharedRep2Plan)));
+            auto* rp = reinterpret_cast<SharedRep2Plan*>(arena_alloc_zero(arena, sizeof(SharedRep2Plan)));
             if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
             if (!build_shared16_rep2_plan(plan, f1, f2, false, rp, arena)) {
                 return LYNX_WORKSPACE_TOO_SMALL;
@@ -4032,9 +4480,8 @@ LynxResult clay_r6_engine_plan_repair(
             resolved = rp->fast_partial ? LYNX_PAIR : LYNX_FULL;
             arena.off = saved;
         } else {
-            /* FLAT64_R6 2-loss: */
             const std::size_t saved = arena.off;
-            auto* rp = static_cast<FlatRep2Plan*>(arena_alloc_zero(arena, sizeof(FlatRep2Plan)));
+            auto* rp = reinterpret_cast<FlatRep2Plan*>(arena_alloc_zero(arena, sizeof(FlatRep2Plan)));
             if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
             if (!build_flat64_rep2_plan(plan, f1, f2, rp, arena)) {
                 return LYNX_WORKSPACE_TOO_SMALL;
@@ -4079,10 +4526,20 @@ LynxResult clay_r6_engine_plan_repair(
     arena_remaining(arena, &a2_sc, &a2_sc_bytes);
     if (a2_sc == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
+    lynx_io_limits_t default_non4k_limits{};
+    const lynx_io_limits_t* eff_limits = req->limits;
+    if (eff_limits == nullptr && (plan->shard_bytes & UINT64_C(4095)) != 0u) {
+        default_non4k_limits.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
+        default_non4k_limits.policy       = LYNX_IO_MIN_BYTES;
+        default_non4k_limits.sector_bytes = static_cast<uint32_t>(
+            plan->shard_bytes & (~plan->shard_bytes + UINT64_C(1)));
+        eff_limits = &default_non4k_limits;
+    }
+
     lynx_internal::io::CoalesceRequest creq{};
     creq.ranges        = raw_rng;
     creq.range_count   = raw_cnt;
-    creq.limits        = req->limits;
+    creq.limits        = eff_limits;
     creq.shard_bytes   = plan->shard_bytes;
     creq.request_flags = req->request_flags;
     const LynxResult crc = lynx_internal::io::coalesce_io_ranges(&creq, a2_sc, a2_sc_bytes, out_coalesced);
@@ -4094,6 +4551,356 @@ LynxResult clay_r6_engine_plan_repair(
     return LYNX_SUCCESS;
 }
 
+LynxResult clay_r6_engine_prepare_io_plan(
+    const ClayR6EnginePlan*                   plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    const lynx_internal::io::CoalesceOutputs* coalesced,
+    void*                                     scratch,
+    std::size_t                               scratch_bytes,
+    void*                                     out_prepared,
+    std::size_t                               out_prepared_bytes) noexcept {
+    if (!plan_valid(plan)) return LYNX_NOT_INITIALIZED;
+    if (erased_nodes == nullptr || coalesced == nullptr || scratch == nullptr || out_prepared == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (num_erased == 0u || num_erased > 6u) return LYNX_INVALID_ARGUMENT;
+
+    const std::size_t need_out = clay_r6_engine_prepared_io_plan_bytes(plan, num_erased);
+    if (need_out == 0u || out_prepared_bytes < need_out) return LYNX_STORAGE_TOO_SMALL;
+
+    Arena out_arena = make_arena(out_prepared, out_prepared_bytes);
+    auto* hdr = reinterpret_cast<ClayR6PreparedHeader*>(
+        arena_alloc_zero(out_arena, sizeof(ClayR6PreparedHeader)));
+    if (hdr == nullptr) return LYNX_STORAGE_TOO_SMALL;
+
+    Arena sc_arena = make_arena(scratch, scratch_bytes);
+
+    bool is_erased[kClayR6MaxN]{};
+    int32_t caller_idx_of[kClayR6MaxN];
+    for (uint32_t i = 0u; i < kClayR6MaxN; ++i) caller_idx_of[i] = -1;
+    for (uint32_t i = 0u; i < num_erased; ++i) {
+        const uint32_t nd = erased_nodes[i];
+        if (nd >= plan->n || is_erased[nd]) return LYNX_INVALID_ARGUMENT;
+        is_erased[nd] = true;
+        caller_idx_of[nd] = static_cast<int32_t>(i);
+        hdr->erased_nodes[i] = nd;
+    }
+    hdr->num_erased = num_erased;
+
+    /* P0-4: Allocate temporary all_meta array in sc_arena (0 large stack arrays!) */
+    auto* all_meta = reinterpret_cast<ClayR6BoundSlot*>(
+        arena_alloc_zero(sc_arena, static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(ClayR6BoundSlot)));
+    if (all_meta == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+
+    uint8_t slot_present[kClayR6MaxN * 16u]{};
+    for (uint32_t h = 0u; h < plan->n; ++h) {
+        if (is_erased[h]) continue;
+        for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
+            uint64_t off = 0u, len = 0u;
+            slot_off_len(plan, ps, &off, &len);
+            const uint32_t idx = h * plan->alpha + ps;
+            if (try_bind_slot_meta(coalesced, h, idx, off, len, &all_meta[idx])) {
+                slot_present[idx] = 1u;
+            }
+        }
+    }
+
+    uint8_t slot_needed[kClayR6MaxN * 16u]{};
+    auto has_full = [&](uint32_t h) noexcept -> bool {
+        if (is_erased[h]) return false;
+        for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
+            if (slot_present[h * plan->alpha + ps] == 0u) return false;
+        }
+        return true;
+    };
+
+    std::size_t hdr_a64 = 0u;
+    (void)align64_sz(sizeof(ClayR6PreparedHeader), &hdr_a64);
+
+    if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
+        bool ok = false;
+        if (num_erased == 1u) {
+            const uint32_t f  = erased_nodes[0];
+            const uint32_t mf = clay_r6_external_to_mother(plan, f);
+            const uint32_t gf = mf / 4u, df = gf & 1u;
+            auto* rp = reinterpret_cast<SharedRep1Plan*>(
+                arena_alloc_zero(out_arena, sizeof(SharedRep1Plan)));
+            if (rp == nullptr) return LYNX_STORAGE_TOO_SMALL;
+
+            int32_t m2e[24];
+            build_mother_to_ext_map(plan, m2e);
+            for (uint32_t cand_gp = df; cand_gp < plan->t_groups; cand_gp += 2u) {
+                if (cand_gp == gf) continue;
+                lynx_mask_t force_gp_mask{};
+                for (uint32_t u = 0u; u < 4u; ++u) {
+                    const int32_t eh = m2e[4u * cand_gp + u];
+                    if (eh >= 0) {
+                        force_gp_mask.words[static_cast<uint32_t>(eh) >> 6u] |=
+                            (UINT64_C(1) << (static_cast<uint32_t>(eh) & 63u));
+                    }
+                }
+                if (!build_shared16_rep1_plan(plan, f, force_gp_mask, rp)) continue;
+                bool avail = true;
+                for (uint32_t h = 0u; h < plan->n && avail; ++h) {
+                    if (h == f) continue;
+                    uint8_t lmask[16];
+                    shared16_repair1_logical_mask(plan, *rp, h, lmask);
+                    const uint32_t mh = clay_r6_external_to_mother(plan, h);
+                    for (uint32_t z = 0u; z < 16u; ++z) {
+                        if (lmask[z] != 0u && slot_present[h * 16u + plan->l2p[mh][z]] == 0u) {
+                            avail = false;
+                            break;
+                        }
+                    }
+                }
+                if (avail) {
+                    for (uint32_t h = 0u; h < plan->n; ++h) {
+                        if (h == f) continue;
+                        uint8_t lmask[16];
+                        shared16_repair1_logical_mask(plan, *rp, h, lmask);
+                        const uint32_t mh = clay_r6_external_to_mother(plan, h);
+                        for (uint32_t z = 0u; z < 16u; ++z) {
+                            if (lmask[z] != 0u) slot_needed[h * 16u + plan->l2p[mh][z]] = 1u;
+                        }
+                    }
+                    hdr->kind = CLAY_R6_DISP_SHARED_REP1;
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) out_arena.off = hdr_a64;
+        } else if (num_erased == 2u) {
+            auto* rp = reinterpret_cast<SharedRep2Plan*>(
+                arena_alloc_zero(out_arena, sizeof(SharedRep2Plan)));
+            if (rp == nullptr) return LYNX_STORAGE_TOO_SMALL;
+            if (build_shared16_rep2_plan(plan, erased_nodes[0], erased_nodes[1], false, rp, sc_arena) &&
+                rp->fast_partial) {
+                bool avail = true;
+                for (uint32_t i = 0u; i < rp->num_read_planes; ++i) {
+                    const uint32_t eh = rp->read_planes[i].ext_h;
+                    const uint32_t mh = rp->read_planes[i].mh;
+                    const uint32_t z  = rp->read_planes[i].z;
+                    if (slot_present[eh * 16u + plan->l2p[mh][z]] == 0u) {
+                        avail = false;
+                        break;
+                    }
+                }
+                if (avail) {
+                    for (uint32_t i = 0u; i < rp->num_read_planes; ++i) {
+                        const uint32_t eh = rp->read_planes[i].ext_h;
+                        const uint32_t mh = rp->read_planes[i].mh;
+                        const uint32_t z  = rp->read_planes[i].z;
+                        slot_needed[eh * 16u + plan->l2p[mh][z]] = 1u;
+                    }
+                    hdr->kind = CLAY_R6_DISP_SHARED_REP2;
+                    ok = true;
+                }
+            }
+            if (!ok) out_arena.off = hdr_a64;
+        }
+        if (!ok) {
+            bool chosen_surv[kClayR6MaxN]{};
+            uint32_t sf_cnt = 0u;
+            for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
+                if (has_full(h)) {
+                    chosen_surv[h] = true;
+                    ++sf_cnt;
+                }
+            }
+            if (sf_cnt == plan->k) {
+                uint32_t E_m[6];
+                uint32_t ec = 0u;
+                for (uint32_t h = 0u; h < plan->n; ++h) {
+                    if (!chosen_surv[h]) {
+                        E_m[ec] = clay_r6_external_to_mother(plan, h);
+                        hdr->dec6_caller_idx[ec] = caller_idx_of[h];
+                        ++ec;
+                    } else {
+                        for (uint32_t ps = 0u; ps < 16u; ++ps) slot_needed[h * 16u + ps] = 1u;
+                    }
+                }
+                auto* pl = reinterpret_cast<SharedDec6Plan*>(
+                    arena_alloc_zero(out_arena, sizeof(SharedDec6Plan)));
+                if (pl == nullptr) return LYNX_STORAGE_TOO_SMALL;
+                if (ec == 6u && build_shared16_dec6_plan(plan, E_m, pl, sc_arena)) {
+                    hdr->kind = CLAY_R6_DISP_SHARED_DEC6;
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) {
+            hdr->magic = 0u;
+            return LYNX_SUCCESS;
+        }
+    } else {
+        bool ok = false;
+        if (num_erased == 1u) {
+            const uint32_t f = erased_nodes[0];
+            bool avail = true;
+            if (f >= plan->k) {
+                for (uint32_t j = 0u; j < plan->k && avail; ++j) {
+                    if (!has_full(j)) avail = false;
+                }
+            } else {
+                const uint32_t g6 = f % 6u;
+                const uint32_t g4 = f % 4u;
+                for (uint32_t h = 0u; h < plan->n && avail; ++h) {
+                    if (h == f) continue;
+                    if (h < plan->k) {
+                        if ((h % 6u) == g6) {
+                            for (uint32_t p = 0u; p < 6u; ++p) if (!slot_present[h * 10u + p]) avail = false;
+                        } else if (!slot_present[h * 10u + g6]) avail = false;
+                        if ((h % 4u) == g4) {
+                            for (uint32_t p = 0u; p < 4u; ++p) if (!slot_present[h * 10u + 6u + p]) avail = false;
+                        } else if (!slot_present[h * 10u + 6u + g4]) avail = false;
+                    } else {
+                        const uint32_t p = h - plan->k;
+                        if (!slot_present[h * 10u + g6]) avail = false;
+                        if (p < 4u && !slot_present[h * 10u + 6u + g4]) avail = false;
+                    }
+                }
+            }
+            if (avail) {
+                auto* rp = reinterpret_cast<FlatRep1Plan*>(
+                    arena_alloc_zero(out_arena, sizeof(FlatRep1Plan)));
+                if (rp == nullptr) return LYNX_STORAGE_TOO_SMALL;
+                if (build_flat64_rep1_plan(plan, f, rp)) {
+                    if (f >= plan->k) {
+                        for (uint32_t j = 0u; j < plan->k; ++j) {
+                            for (uint32_t p = 0u; p < 10u; ++p) slot_needed[j * 10u + p] = 1u;
+                        }
+                    } else {
+                        const uint32_t g6 = f % 6u, g4 = f % 4u;
+                        for (uint32_t h = 0u; h < plan->n; ++h) {
+                            if (h == f) continue;
+                            if (h < plan->k) {
+                                if ((h % 6u) == g6) { for (uint32_t p = 0u; p < 6u; ++p) slot_needed[h * 10u + p] = 1u; }
+                                else slot_needed[h * 10u + g6] = 1u;
+                                if ((h % 4u) == g4) { for (uint32_t p = 0u; p < 4u; ++p) slot_needed[h * 10u + 6u + p] = 1u; }
+                                else slot_needed[h * 10u + 6u + g4] = 1u;
+                            } else {
+                                slot_needed[h * 10u + g6] = 1u;
+                                if ((h - plan->k) < 4u) slot_needed[h * 10u + 6u + g4] = 1u;
+                            }
+                        }
+                    }
+                    hdr->kind = CLAY_R6_DISP_FLAT_REP1;
+                    ok = true;
+                }
+            }
+            if (!ok) out_arena.off = hdr_a64;
+        } else if (num_erased == 2u) {
+            auto* rp = reinterpret_cast<FlatRep2Plan*>(
+                arena_alloc_zero(out_arena, sizeof(FlatRep2Plan)));
+            if (rp == nullptr) return LYNX_STORAGE_TOO_SMALL;
+            if (build_flat64_rep2_plan(plan, erased_nodes[0], erased_nodes[1], rp, sc_arena) &&
+                (rp->comp[0].fast_2plane || rp->comp[1].fast_2plane)) {
+                bool avail = true;
+                for (uint32_t ci = 0u; ci < 2u && avail; ++ci) {
+                    const FlatRep2CompPlan& cp = rp->comp[ci];
+                    const uint32_t p_base = (ci == 0u) ? 0u : 6u;
+                    const uint32_t a      = cp.alpha;
+                    if (cp.fast_2plane) {
+                        for (uint32_t h = 0u; h < plan->n && avail; ++h) {
+                            if (h == rp->f1 || h == rp->f2) continue;
+                            if (h < plan->k) {
+                                if ((h % a) == cp.g1 || (h % a) == cp.g2) {
+                                    for (uint32_t p = 0u; p < a; ++p) if (!slot_present[h * 10u + p_base + p]) avail = false;
+                                } else if (!slot_present[h * 10u + p_base + cp.g1] || !slot_present[h * 10u + p_base + cp.g2]) {
+                                    avail = false;
+                                }
+                            } else if ((h - plan->k) < a) {
+                                if (!slot_present[h * 10u + p_base + cp.g1] || !slot_present[h * 10u + p_base + cp.g2]) avail = false;
+                            }
+                        }
+                    } else {
+                        for (uint32_t f = 0u; f < plan->k && avail; ++f) {
+                            const uint32_t h = rp->dec6_fb.FE[f];
+                            for (uint32_t p = 0u; p < a; ++p) if (!slot_present[h * 10u + p_base + p]) avail = false;
+                        }
+                    }
+                }
+                if (avail) {
+                    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+                        const FlatRep2CompPlan& cp = rp->comp[ci];
+                        const uint32_t p_base = (ci == 0u) ? 0u : 6u;
+                        const uint32_t a      = cp.alpha;
+                        if (cp.fast_2plane) {
+                            for (uint32_t h = 0u; h < plan->n; ++h) {
+                                if (h == rp->f1 || h == rp->f2) continue;
+                                if (h < plan->k) {
+                                    if ((h % a) == cp.g1 || (h % a) == cp.g2) {
+                                        for (uint32_t p = 0u; p < a; ++p) slot_needed[h * 10u + p_base + p] = 1u;
+                                    } else {
+                                        slot_needed[h * 10u + p_base + cp.g1] = 1u;
+                                        slot_needed[h * 10u + p_base + cp.g2] = 1u;
+                                    }
+                                } else if ((h - plan->k) < a) {
+                                    slot_needed[h * 10u + p_base + cp.g1] = 1u;
+                                    slot_needed[h * 10u + p_base + cp.g2] = 1u;
+                                }
+                            }
+                        } else {
+                            for (uint32_t f = 0u; f < plan->k; ++f) {
+                                const uint32_t h = rp->dec6_fb.FE[f];
+                                for (uint32_t p = 0u; p < a; ++p) slot_needed[h * 10u + p_base + p] = 1u;
+                            }
+                        }
+                    }
+                    hdr->kind = CLAY_R6_DISP_FLAT_REP2;
+                    ok = true;
+                }
+            }
+            if (!ok) out_arena.off = hdr_a64;
+        }
+        if (!ok) {
+            bool chosen_surv[kClayR6MaxN]{};
+            uint32_t sf_cnt = 0u;
+            for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
+                if (has_full(h)) {
+                    chosen_surv[h] = true;
+                    ++sf_cnt;
+                }
+            }
+            if (sf_cnt == plan->k) {
+                uint32_t E6[6];
+                uint32_t ec = 0u;
+                for (uint32_t h = 0u; h < plan->n; ++h) {
+                    if (!chosen_surv[h]) {
+                        E6[ec] = h;
+                        hdr->dec6_caller_idx[ec] = caller_idx_of[h];
+                        ++ec;
+                    } else {
+                        for (uint32_t ps = 0u; ps < 10u; ++ps) slot_needed[h * 10u + ps] = 1u;
+                    }
+                }
+                auto* pl = reinterpret_cast<FlatDec6Plan*>(
+                    arena_alloc_zero(out_arena, sizeof(FlatDec6Plan)));
+                if (pl == nullptr) return LYNX_STORAGE_TOO_SMALL;
+                if (ec == 6u && build_flat64_dec6_plan(plan, E6, pl, sc_arena)) {
+                    hdr->kind = CLAY_R6_DISP_FLAT_DEC6;
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) {
+            hdr->magic = 0u;
+            return LYNX_SUCCESS;
+        }
+    }
+
+    uint32_t bc = 0u;
+    for (uint32_t idx = 0u; idx < plan->n * plan->alpha; ++idx) {
+        if (slot_needed[idx] != 0u) {
+            hdr->bound_slots[bc++] = all_meta[idx];
+        }
+    }
+    hdr->num_bound_slots = bc;
+    hdr->magic           = kClayR6PreparedMagic;
+    return LYNX_SUCCESS;
+}
+
 LynxResult clay_r6_engine_repair_from_coalesced_mt(
     const ClayR6EnginePlan*                   plan,
     const uint32_t*                           erased_nodes,
@@ -4101,6 +4908,8 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
     const lynx_internal::io::CoalesceOutputs* coalesced,
     const lynx_ro_t*                          source_buffers,
     std::size_t                               source_buffer_count,
+    bool                                      in_is_source_slots,
+    const void*                               prepared_io_plan,
     uint8_t* const*                           target_outputs,
     const lynx_integrity_t*                   target_auth,
     const lynx_exec_t*                        exec,
@@ -4133,7 +4942,6 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
 
     Arena arena = make_arena(workspace, workspace_bytes);
 
-    /* Optional VTC target staging when target_auth != nullptr: */
     uint8_t* decode_dst[6]{};
     for (uint32_t i = 0u; i < num_erased; ++i) {
         if (target_auth != nullptr) {
@@ -4145,237 +4953,126 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
         }
     }
 
-    /* Probe & resolve all available physical slots from coalesced->exact into [n * alpha] table! */
-    const uint8_t* slot_ptrs[kClayR6MaxN * 16u]{};
-    auto range_in_exact = [&](uint32_t node, uint64_t off, uint64_t len) noexcept -> bool {
-        for (std::size_t s = 0u; s < coalesced->exact_count; ++s) {
-            const lynx_range_t& ex = coalesced->exact[s];
-            if (ex.node == node && off >= ex.off && off + len <= ex.off + ex.len) {
-                return true;
-            }
-        }
-        return false;
-    };
+    auto* slot_ptrs = reinterpret_cast<const uint8_t**>(
+        arena_alloc_zero(arena, static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(const uint8_t*)));
+    if (slot_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
-    for (uint32_t h = 0u; h < plan->n; ++h) {
-        if (is_erased[h]) continue;
-        for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
-            uint64_t off = 0u, len = 0u;
-            if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
-                off = static_cast<uint64_t>(ps) * plan->L16;
-                len = plan->L16;
-            } else {
-                if (ps < 6u) {
-                    off = static_cast<uint64_t>(ps) * plan->L6;
-                    len = plan->L6;
-                } else {
-                    off = 6u * plan->L6 + static_cast<uint64_t>(ps - 6u) * plan->L4;
-                    len = plan->L4;
-                }
-            }
-            if (range_in_exact(h, off, len)) {
-                const uint8_t* p = nullptr;
-                const LynxResult rrc = resolve_coalesced_range_ptr(
-                    coalesced, source_buffers, source_buffer_count,
-                    h, off, static_cast<std::size_t>(len), arena, &p);
-                if (rrc != LYNX_SUCCESS) return rrc;
-                slot_ptrs[h * plan->alpha + ps] = p;
+    const std::size_t stripe_b = static_cast<std::size_t>(num_erased) * sb;
+    const bool stream_out = (target_auth == nullptr) && should_stream_out(stripe_b, workers);
+    LynxResult run_rc = LYNX_BAD_SLICE;
+
+    const auto* prep = static_cast<const ClayR6PreparedHeader*>(prepared_io_plan);
+    bool use_prep = (prep != nullptr && prep->magic == kClayR6PreparedMagic &&
+                     prep->kind != CLAY_R6_DISP_NONE && prep->num_erased == num_erased);
+    if (use_prep) {
+        for (uint32_t i = 0u; i < num_erased; ++i) {
+            if (prep->erased_nodes[i] != erased_nodes[i]) {
+                use_prep = false;
+                break;
             }
         }
     }
 
-    auto has_full_node = [&](uint32_t h) noexcept -> bool {
-        if (is_erased[h]) return false;
-        for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
-            if (slot_ptrs[h * plan->alpha + ps] == nullptr) return false;
-        }
-        return true;
-    };
-
-    const std::size_t stripe_b = static_cast<std::size_t>(num_erased) * sb;
-    const bool stream_out = should_stream_out(stripe_b, workers);
-    LynxResult run_rc = LYNX_BAD_SLICE;
-
-    if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
-        const std::size_t su = 128u;
-        const std::size_t n_units = static_cast<std::size_t>(plan->L16) / su;
-        const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_units)
-                                   ? workers
-                                   : static_cast<uint32_t>(n_units);
-        bool dispatched = false;
-
-        if (num_erased == 1u) {
-            const uint32_t f  = erased_nodes[0];
-            const uint32_t mf = clay_r6_external_to_mother(plan, f);
-            const uint32_t gf = mf / 4u, df = gf & 1u;
-            auto* rp = static_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
-            if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-
-            /* Find which same-axis partner group gp matches the supplied partial slices: */
-            for (uint32_t cand_gp = df; cand_gp < plan->t_groups; cand_gp += 2u) {
-                if (cand_gp == gf) continue;
-                lynx_mask_t force_gp_mask{};
-                /* Mark non-cand_gp groups clean and cand_gp siblings slow so selector picks cand_gp: */
-                int32_t m2e[24];
-                build_mother_to_ext_map(plan, m2e);
-                for (uint32_t u = 0u; u < 4u; ++u) {
-                    const int32_t eh = m2e[4u * cand_gp + u];
-                    if (eh >= 0) {
-                        force_gp_mask.words[static_cast<uint32_t>(eh) >> 6u] |=
-                            (UINT64_C(1) << (static_cast<uint32_t>(eh) & 63u));
-                    }
+    if (use_prep) {
+        for (uint32_t i = 0u; i < prep->num_bound_slots; ++i) {
+            const ClayR6BoundSlot& bs = prep->bound_slots[i];
+            const std::size_t len = static_cast<std::size_t>(bs.req_len);
+            if (in_is_source_slots && bs.single_source_ok != 0u) {
+                if (bs.source_buf >= source_buffer_count ||
+                    source_buffers[bs.source_buf].data == nullptr ||
+                    bs.source_buf_off + len > source_buffers[bs.source_buf].bytes) {
+                    return LYNX_BAD_SLICE;
                 }
-                if (!build_shared16_rep1_plan(plan, f, force_gp_mask, rp)) continue;
-                bool all_avail = true;
-                for (uint32_t h = 0u; h < plan->n && all_avail; ++h) {
-                    if (h == f) continue;
-                    uint8_t lmask[16];
-                    shared16_repair1_logical_mask(plan, *rp, h, lmask);
-                    const uint32_t mh = clay_r6_external_to_mother(plan, h);
-                    for (uint32_t z = 0u; z < 16u; ++z) {
-                        if (lmask[z] != 0u && slot_ptrs[h * 16u + plan->l2p[mh][z]] == nullptr) {
-                            all_avail = false;
-                            break;
-                        }
-                    }
+                slot_ptrs[bs.dst_slot] =
+                    static_cast<const uint8_t*>(source_buffers[bs.source_buf].data) + bs.source_buf_off;
+            } else if (!in_is_source_slots) {
+                if (bs.exact_slot >= source_buffer_count ||
+                    source_buffers[bs.exact_slot].data == nullptr ||
+                    bs.exact_rel_off + len > source_buffers[bs.exact_slot].bytes) {
+                    return LYNX_BAD_SLICE;
                 }
-                if (all_avail) {
-                    auto* ws = static_cast<SharedRep1WorkerWs*>(
-                        arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep1WorkerWs)));
-                    if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                    if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                        shared16_repair1_range(plan, *rp, slot_ptrs, decode_dst[0], 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
-                    } else {
-                        SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, stream_out};
-                        exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep1_task, &ctx);
-                    }
-                    dispatched = true;
-                    run_rc = LYNX_SUCCESS;
-                    break;
-                }
-            }
-        } else if (num_erased == 2u) {
-            const std::size_t saved = arena.off;
-            auto* rp = static_cast<SharedRep2Plan*>(arena_alloc_zero(arena, sizeof(SharedRep2Plan)));
-            if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-            if (build_shared16_rep2_plan(plan, erased_nodes[0], erased_nodes[1], false, rp, arena) &&
-                rp->fast_partial) {
-                bool all_avail = true;
-                for (uint32_t i = 0u; i < rp->num_read_planes; ++i) {
-                    const uint32_t eh = rp->read_planes[i].ext_h;
-                    const uint32_t mh = rp->read_planes[i].mh;
-                    const uint32_t z  = rp->read_planes[i].z;
-                    if (slot_ptrs[eh * 16u + plan->l2p[mh][z]] == nullptr) {
-                        all_avail = false;
-                        break;
-                    }
-                }
-                if (all_avail) {
-                    auto* ws = static_cast<SharedRep2WorkerWs*>(
-                        arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep2WorkerWs)));
-                    if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                    uint8_t* dst1 = decode_dst[caller_idx_of[rp->ext_f1]];
-                    uint8_t* dst2 = decode_dst[caller_idx_of[rp->ext_f2]];
-                    if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                        shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
-                    } else {
-                        SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, stream_out};
-                        exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
-                    }
-                    dispatched = true;
-                    run_rc = LYNX_SUCCESS;
-                }
-            }
-            if (!dispatched) arena.off = saved;
-        }
-
-        if (!dispatched) {
-            /* Full k-survivor MDS decode using k available full surviving nodes: */
-            uint32_t sf_cnt = 0u;
-            bool chosen_surv[kClayR6MaxN]{};
-            for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
-                if (has_full_node(h)) {
-                    ++sf_cnt;
-                    chosen_surv[h] = true;
-                }
-            }
-            if (sf_cnt < plan->k) return LYNX_BAD_SLICE;
-
-            /* Remaining 6 real nodes (not in chosen_surv) form E_mother[6]: */
-            uint32_t E_m[6];
-            uint8_t* out6[6]{};
-            uint32_t ec = 0u;
-            for (uint32_t h = 0u; h < plan->n; ++h) {
-                if (!chosen_surv[h]) {
-                    if (ec >= 6u) return LYNX_INTERNAL_ERROR;
-                    E_m[ec] = clay_r6_external_to_mother(plan, h);
-                    out6[ec] = (caller_idx_of[h] >= 0) ? decode_dst[caller_idx_of[h]] : nullptr;
-                    ++ec;
-                }
-            }
-            if (ec != 6u) return LYNX_INTERNAL_ERROR;
-
-            auto* pl = static_cast<SharedDec6Plan*>(arena_alloc_zero(arena, sizeof(SharedDec6Plan)));
-            if (pl == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-            if (!build_shared16_dec6_plan(plan, E_m, pl, arena)) return LYNX_WORKSPACE_TOO_SMALL;
-
-            auto* ws = static_cast<SharedDec6WorkerWs*>(
-                arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedDec6WorkerWs)));
-            if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-
-            if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                shared16_decode6_range(plan, *pl, slot_ptrs, out6, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                slot_ptrs[bs.dst_slot] =
+                    static_cast<const uint8_t*>(source_buffers[bs.exact_slot].data) + bs.exact_rel_off;
             } else {
-                SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, stream_out};
-                exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_decode6_task, &ctx);
+                const uint8_t* p = nullptr;
+                const LynxResult rrc = resolve_coalesced_range_ptr(
+                    coalesced, source_buffers, source_buffer_count,
+                    bs.node, bs.req_off, len, arena, &p);
+                if (rrc != LYNX_SUCCESS) return rrc;
+                slot_ptrs[bs.dst_slot] = p;
             }
-            run_rc = LYNX_SUCCESS;
         }
-    } else {
-        /* LYNX_PROFILE_FLAT64_R6: */
-        const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
-        const std::size_t L6 = static_cast<std::size_t>(plan->L6);
-        const std::size_t L4 = static_cast<std::size_t>(plan->L4);
-        const std::size_t n6 = L6 / su;
-        const std::size_t n4 = L4 / su;
-        const std::size_t n_tot = n6 + n4;
-        const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_tot)
-                                   ? workers
-                                   : static_cast<uint32_t>(n_tot);
-        bool dispatched = false;
 
-        if (num_erased == 1u) {
-            const uint32_t f = erased_nodes[0];
-            bool rep1_avail = true;
-            if (f >= plan->k) {
-                for (uint32_t j = 0u; j < plan->k; ++j) {
-                    if (!has_full_node(j)) { rep1_avail = false; break; }
+        std::size_t pay_off = 0u;
+        (void)align64_sz(sizeof(ClayR6PreparedHeader), &pay_off);
+        const uint8_t* pay_base = reinterpret_cast<const uint8_t*>(prep) + pay_off;
+
+        if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
+            const std::size_t su = 128u;
+            const std::size_t n_units = static_cast<std::size_t>(plan->L16) / su;
+            const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_units)
+                                       ? workers
+                                       : static_cast<uint32_t>(n_units);
+            if (prep->kind == CLAY_R6_DISP_SHARED_REP1) {
+                const auto* rp = reinterpret_cast<const SharedRep1Plan*>(pay_base);
+                auto* ws = reinterpret_cast<SharedRep1WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep1WorkerWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    shared16_repair1_range(plan, *rp, slot_ptrs, decode_dst[0], 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                } else {
+                    SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep1_task, &ctx);
                 }
-            } else {
-                const uint32_t g6 = f % 6u, g4 = f % 4u;
-                for (uint32_t h = 0u; h < plan->n && rep1_avail; ++h) {
-                    if (h == f) continue;
-                    if (h < plan->k) {
-                        if ((h % 6u) == g6) {
-                            for (uint32_t p = 0u; p < 6u; ++p) if (!slot_ptrs[h * 10u + p]) rep1_avail = false;
-                        } else if (!slot_ptrs[h * 10u + g6]) rep1_avail = false;
-                        if ((h % 4u) == g4) {
-                            for (uint32_t p = 6u; p < 10u; ++p) if (!slot_ptrs[h * 10u + p]) rep1_avail = false;
-                        } else if (!slot_ptrs[h * 10u + 6u + g4]) rep1_avail = false;
-                    } else {
-                        const uint32_t p = h - plan->k;
-                        if (!slot_ptrs[h * 10u + g6]) rep1_avail = false;
-                        if (p < 4u && !slot_ptrs[h * 10u + 6u + g4]) rep1_avail = false;
-                    }
+                run_rc = LYNX_SUCCESS;
+            } else if (prep->kind == CLAY_R6_DISP_SHARED_REP2) {
+                const auto* rp = reinterpret_cast<const SharedRep2Plan*>(pay_base);
+                auto* ws = reinterpret_cast<SharedRep2FastWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep2FastWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                uint8_t* dst1 = decode_dst[caller_idx_of[rp->ext_f1]];
+                uint8_t* dst2 = decode_dst[caller_idx_of[rp->ext_f2]];
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], nullptr, stream_out);
+                } else {
+                    SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, nullptr, su, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
                 }
+                run_rc = LYNX_SUCCESS;
+            } else if (prep->kind == CLAY_R6_DISP_SHARED_DEC6) {
+                const auto* pl = reinterpret_cast<const SharedDec6Plan*>(pay_base);
+                auto* ws = reinterpret_cast<SharedDec6WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedDec6WorkerWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                uint8_t* out6[6]{};
+                for (uint32_t e = 0u; e < 6u; ++e) {
+                    out6[e] = (prep->dec6_caller_idx[e] >= 0) ? decode_dst[prep->dec6_caller_idx[e]] : nullptr;
+                }
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    shared16_decode6_range(plan, *pl, slot_ptrs, out6, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                } else {
+                    SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_decode6_task, &ctx);
+                }
+                run_rc = LYNX_SUCCESS;
             }
-            if (rep1_avail) {
-                auto* rp = static_cast<FlatRep1Plan*>(arena_alloc_zero(arena, sizeof(FlatRep1Plan)));
-                auto* ws = static_cast<FlatRep1WorkerWs*>(
-                    arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep1WorkerWs)));
-                if (rp == nullptr || ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                if (!build_flat64_rep1_plan(plan, f, rp)) return LYNX_INTERNAL_ERROR;
-
+        } else {
+            const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
+            const std::size_t L6 = static_cast<std::size_t>(plan->L6);
+            const std::size_t L4 = static_cast<std::size_t>(plan->L4);
+            const std::size_t n6 = L6 / su;
+            const std::size_t n4 = L4 / su;
+            const std::size_t n_tot = n6 + n4;
+            const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_tot)
+                                       ? workers
+                                       : static_cast<uint32_t>(n_tot);
+            if (prep->kind == CLAY_R6_DISP_FLAT_REP1) {
+                const auto* rp = reinterpret_cast<const FlatRep1Plan*>(pay_base);
+                auto* ws = reinterpret_cast<FlatRep1WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep1WorkerWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                for (uint32_t w = 0u; w < eff_w; ++w) std::memset(ws[w].zero_tile, 0, sizeof(ws[w].zero_tile));
+                const uint32_t f = rp->f;
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     if (f < plan->k) {
                         flat64_repair1_comp_range(plan, *rp, 0u, slot_ptrs, decode_dst[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
@@ -4388,107 +5085,387 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                     FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, L6, L4, su, n6, stream_out};
                     exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep1_task, &ctx);
                 }
-                dispatched = true;
+                run_rc = LYNX_SUCCESS;
+            } else if (prep->kind == CLAY_R6_DISP_FLAT_REP2) {
+                const auto* rp = reinterpret_cast<const FlatRep2Plan*>(pay_base);
+                auto* ws = reinterpret_cast<FlatRep2FastWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep2FastWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                for (uint32_t w = 0u; w < eff_w; ++w) std::memset(ws[w].zero_tile, 0, sizeof(ws[w].zero_tile));
+                FlatDec6WorkerWs* fb_ws = nullptr;
+                if (!rp->comp[0].fast_2plane || !rp->comp[1].fast_2plane) {
+                    fb_ws = reinterpret_cast<FlatDec6WorkerWs*>(
+                        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
+                    if (fb_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                }
+                uint8_t* dst1 = decode_dst[caller_idx_of[rp->f1]];
+                uint8_t* dst2 = decode_dst[caller_idx_of[rp->f2]];
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    flat64_repair2_comp_range(plan, *rp, 0u, slot_ptrs, dst1, dst2, 0u,      L6, 0u, L6, &ws[0], fb_ws, stream_out);
+                    flat64_repair2_comp_range(plan, *rp, 1u, slot_ptrs, dst1, dst2, 6u * L6, L4, 0u, L4, &ws[0], fb_ws, stream_out);
+                } else {
+                    FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep2_task, &ctx);
+                }
+                run_rc = LYNX_SUCCESS;
+            } else if (prep->kind == CLAY_R6_DISP_FLAT_DEC6) {
+                const auto* pl = reinterpret_cast<const FlatDec6Plan*>(pay_base);
+                auto* surv_ptrs = reinterpret_cast<const uint8_t**>(
+                    arena_alloc(arena, 240u * sizeof(const uint8_t*)));
+                auto* ws = reinterpret_cast<FlatDec6WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
+                if (surv_ptrs == nullptr || ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                for (uint32_t f = 0u; f < plan->k; ++f) {
+                    const uint32_t h = pl->FE[f];
+                    for (uint32_t p = 0u; p < 10u; ++p) surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
+                }
+                uint8_t* out6[6]{};
+                for (uint32_t e = 0u; e < 6u; ++e) {
+                    out6[e] = (prep->dec6_caller_idx[e] >= 0) ? decode_dst[prep->dec6_caller_idx[e]] : nullptr;
+                }
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, out6, 0u,      L6, 0u, L6, &ws[0], stream_out);
+                    flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, out6, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                } else {
+                    FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
+                }
                 run_rc = LYNX_SUCCESS;
             }
-        } else if (num_erased == 2u) {
-            const std::size_t saved = arena.off;
-            auto* rp = static_cast<FlatRep2Plan*>(arena_alloc_zero(arena, sizeof(FlatRep2Plan)));
-            if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-            if (build_flat64_rep2_plan(plan, erased_nodes[0], erased_nodes[1], rp, arena) &&
-                (rp->comp[0].fast_2plane || rp->comp[1].fast_2plane)) {
-                bool rep2_avail = true;
-                for (uint32_t ci = 0u; ci < 2u && rep2_avail; ++ci) {
-                    const FlatRep2CompPlan& cp = rp->comp[ci];
-                    const uint32_t p_base = (ci == 0u) ? 0u : 6u;
-                    const uint32_t a      = cp.alpha;
-                    if (cp.fast_2plane) {
-                        for (uint32_t h = 0u; h < plan->n && rep2_avail; ++h) {
-                            if (h == rp->f1 || h == rp->f2) continue;
-                            if (h < plan->k) {
-                                if ((h % a) == cp.g1 || (h % a) == cp.g2) {
-                                    for (uint32_t p = 0u; p < a; ++p) if (!slot_ptrs[h * 10u + p_base + p]) rep2_avail = false;
-                                } else {
-                                    if (!slot_ptrs[h * 10u + p_base + cp.g1] || !slot_ptrs[h * 10u + p_base + cp.g2]) rep2_avail = false;
-                                }
-                            } else if ((h - plan->k) < a) {
-                                if (!slot_ptrs[h * 10u + p_base + cp.g1] || !slot_ptrs[h * 10u + p_base + cp.g2]) rep2_avail = false;
+        }
+    } else {
+        auto range_in_exact = [&](uint32_t node, uint64_t off, uint64_t len) noexcept -> bool {
+            for (std::size_t s = 0u; s < coalesced->exact_count; ++s) {
+                const lynx_range_t& ex = coalesced->exact[s];
+                if (ex.node == node && off >= ex.off && off + len <= ex.off + ex.len) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (uint32_t h = 0u; h < plan->n; ++h) {
+            if (is_erased[h]) continue;
+            for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
+                uint64_t off = 0u, len = 0u;
+                slot_off_len(plan, ps, &off, &len);
+                if (range_in_exact(h, off, len)) {
+                    const uint8_t* p = nullptr;
+                    const LynxResult rrc = resolve_coalesced_range_ptr(
+                        coalesced, source_buffers, source_buffer_count,
+                        h, off, static_cast<std::size_t>(len), arena, &p);
+                    if (rrc != LYNX_SUCCESS) return rrc;
+                    slot_ptrs[h * plan->alpha + ps] = p;
+                }
+            }
+        }
+
+        auto has_full_node = [&](uint32_t h) noexcept -> bool {
+            if (is_erased[h]) return false;
+            for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
+                if (slot_ptrs[h * plan->alpha + ps] == nullptr) return false;
+            }
+            return true;
+        };
+
+        if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
+            const std::size_t su = 128u;
+            const std::size_t n_units = static_cast<std::size_t>(plan->L16) / su;
+            const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_units)
+                                       ? workers
+                                       : static_cast<uint32_t>(n_units);
+            bool dispatched = false;
+
+            if (num_erased == 1u) {
+                const uint32_t f  = erased_nodes[0];
+                const uint32_t mf = clay_r6_external_to_mother(plan, f);
+                const uint32_t gf = mf / 4u, df = gf & 1u;
+                auto* rp = reinterpret_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
+                if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+
+                int32_t m2e[24];
+                build_mother_to_ext_map(plan, m2e);
+                for (uint32_t cand_gp = df; cand_gp < plan->t_groups; cand_gp += 2u) {
+                    if (cand_gp == gf) continue;
+                    lynx_mask_t force_gp_mask{};
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        const int32_t eh = m2e[4u * cand_gp + u];
+                        if (eh >= 0) {
+                            force_gp_mask.words[static_cast<uint32_t>(eh) >> 6u] |=
+                                (UINT64_C(1) << (static_cast<uint32_t>(eh) & 63u));
+                        }
+                    }
+                    if (!build_shared16_rep1_plan(plan, f, force_gp_mask, rp)) continue;
+                    bool all_avail = true;
+                    for (uint32_t h = 0u; h < plan->n && all_avail; ++h) {
+                        if (h == f) continue;
+                        uint8_t lmask[16];
+                        shared16_repair1_logical_mask(plan, *rp, h, lmask);
+                        const uint32_t mh = clay_r6_external_to_mother(plan, h);
+                        for (uint32_t z = 0u; z < 16u; ++z) {
+                            if (lmask[z] != 0u && slot_ptrs[h * 16u + plan->l2p[mh][z]] == nullptr) {
+                                all_avail = false;
+                                break;
                             }
                         }
-                    } else {
-                        for (uint32_t f = 0u; f < plan->k && rep2_avail; ++f) {
-                            const uint32_t h = rp->dec6_fb.FE[f];
-                            for (uint32_t p = 0u; p < a; ++p) if (!slot_ptrs[h * 10u + p_base + p]) rep2_avail = false;
+                    }
+                    if (all_avail) {
+                        auto* ws = reinterpret_cast<SharedRep1WorkerWs*>(
+                            arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep1WorkerWs)));
+                        if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                        if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                            shared16_repair1_range(plan, *rp, slot_ptrs, decode_dst[0], 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                        } else {
+                            SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, stream_out};
+                            exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep1_task, &ctx);
+                        }
+                        dispatched = true;
+                        run_rc = LYNX_SUCCESS;
+                        break;
+                    }
+                }
+            } else if (num_erased == 2u) {
+                const std::size_t saved = arena.off;
+                auto* rp = reinterpret_cast<SharedRep2Plan*>(arena_alloc_zero(arena, sizeof(SharedRep2Plan)));
+                if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (build_shared16_rep2_plan(plan, erased_nodes[0], erased_nodes[1], false, rp, arena) &&
+                    rp->fast_partial) {
+                    bool all_avail = true;
+                    for (uint32_t i = 0u; i < rp->num_read_planes; ++i) {
+                        const uint32_t eh = rp->read_planes[i].ext_h;
+                        const uint32_t mh = rp->read_planes[i].mh;
+                        const uint32_t z  = rp->read_planes[i].z;
+                        if (slot_ptrs[eh * 16u + plan->l2p[mh][z]] == nullptr) {
+                            all_avail = false;
+                            break;
+                        }
+                    }
+                    if (all_avail) {
+                        auto* ws = reinterpret_cast<SharedRep2FastWs*>(
+                            arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep2FastWs)));
+                        if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                        uint8_t* dst1 = decode_dst[caller_idx_of[rp->ext_f1]];
+                        uint8_t* dst2 = decode_dst[caller_idx_of[rp->ext_f2]];
+                        if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                            shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], nullptr, stream_out);
+                        } else {
+                            SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, nullptr, su, stream_out};
+                            exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
+                        }
+                        dispatched = true;
+                        run_rc = LYNX_SUCCESS;
+                    }
+                }
+                if (!dispatched) arena.off = saved;
+            }
+
+            if (!dispatched) {
+                uint32_t sf_cnt = 0u;
+                bool chosen_surv[kClayR6MaxN]{};
+                for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
+                    if (has_full_node(h)) {
+                        ++sf_cnt;
+                        chosen_surv[h] = true;
+                    }
+                }
+                if (sf_cnt < plan->k) return LYNX_BAD_SLICE;
+
+                uint32_t E_m[6];
+                uint8_t* out6[6]{};
+                uint32_t ec = 0u;
+                for (uint32_t h = 0u; h < plan->n; ++h) {
+                    if (!chosen_surv[h]) {
+                        if (ec >= 6u) return LYNX_INTERNAL_ERROR;
+                        E_m[ec]  = clay_r6_external_to_mother(plan, h);
+                        out6[ec] = (caller_idx_of[h] >= 0) ? decode_dst[caller_idx_of[h]] : nullptr;
+                        ++ec;
+                    }
+                }
+                if (ec != 6u) return LYNX_INTERNAL_ERROR;
+
+                auto* pl = reinterpret_cast<SharedDec6Plan*>(arena_alloc_zero(arena, sizeof(SharedDec6Plan)));
+                if (pl == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (!build_shared16_dec6_plan(plan, E_m, pl, arena)) return LYNX_WORKSPACE_TOO_SMALL;
+
+                auto* ws = reinterpret_cast<SharedDec6WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedDec6WorkerWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    shared16_decode6_range(plan, *pl, slot_ptrs, out6, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                } else {
+                    SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_decode6_task, &ctx);
+                }
+                run_rc = LYNX_SUCCESS;
+            }
+        } else {
+            const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
+            const std::size_t L6 = static_cast<std::size_t>(plan->L6);
+            const std::size_t L4 = static_cast<std::size_t>(plan->L4);
+            const std::size_t n6 = L6 / su;
+            const std::size_t n4 = L4 / su;
+            const std::size_t n_tot = n6 + n4;
+            const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_tot)
+                                       ? workers
+                                       : static_cast<uint32_t>(n_tot);
+            bool dispatched = false;
+
+            if (num_erased == 1u) {
+                const uint32_t f = erased_nodes[0];
+                bool rep1_avail = true;
+                if (f >= plan->k) {
+                    for (uint32_t j = 0u; j < plan->k && rep1_avail; ++j) {
+                        if (!has_full_node(j)) rep1_avail = false;
+                    }
+                } else {
+                    const uint32_t g6 = f % 6u;
+                    const uint32_t g4 = f % 4u;
+                    for (uint32_t h = 0u; h < plan->n && rep1_avail; ++h) {
+                        if (h == f) continue;
+                        if (h < plan->k) {
+                            if ((h % 6u) == g6) {
+                                for (uint32_t p = 0u; p < 6u; ++p) if (!slot_ptrs[h * 10u + p]) rep1_avail = false;
+                            } else if (!slot_ptrs[h * 10u + g6]) rep1_avail = false;
+                            if ((h % 4u) == g4) {
+                                for (uint32_t p = 0u; p < 4u; ++p) if (!slot_ptrs[h * 10u + 6u + p]) rep1_avail = false;
+                            } else if (!slot_ptrs[h * 10u + 6u + g4]) rep1_avail = false;
+                        } else {
+                            const uint32_t p = h - plan->k;
+                            if (!slot_ptrs[h * 10u + g6]) rep1_avail = false;
+                            if (p < 4u && !slot_ptrs[h * 10u + 6u + g4]) rep1_avail = false;
                         }
                     }
                 }
-                if (rep2_avail) {
-                    auto* ws = static_cast<FlatRep2WorkerWs*>(
-                        arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep2WorkerWs)));
-                    if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                    uint8_t* dst1 = decode_dst[caller_idx_of[rp->f1]];
-                    uint8_t* dst2 = decode_dst[caller_idx_of[rp->f2]];
+                if (rep1_avail) {
+                    auto* rp = reinterpret_cast<FlatRep1Plan*>(arena_alloc_zero(arena, sizeof(FlatRep1Plan)));
+                    auto* ws = reinterpret_cast<FlatRep1WorkerWs*>(
+                        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep1WorkerWs)));
+                    if (rp == nullptr || ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                    if (!build_flat64_rep1_plan(plan, f, rp)) return LYNX_INTERNAL_ERROR;
+                    for (uint32_t w = 0u; w < eff_w; ++w) std::memset(ws[w].zero_tile, 0, sizeof(ws[w].zero_tile));
+
                     if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                        flat64_repair2_comp_range(plan, *rp, 0u, slot_ptrs, dst1, dst2, 0u,      L6, 0u, L6, &ws[0], stream_out);
-                        flat64_repair2_comp_range(plan, *rp, 1u, slot_ptrs, dst1, dst2, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                        if (f < plan->k) {
+                            flat64_repair1_comp_range(plan, *rp, 0u, slot_ptrs, decode_dst[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
+                            flat64_repair1_comp_range(plan, *rp, 1u, slot_ptrs, decode_dst[0], 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                        } else {
+                            flat64_rep1_parity_comp_range(plan, f - plan->k, 0u, slot_ptrs, decode_dst[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
+                            flat64_rep1_parity_comp_range(plan, f - plan->k, 1u, slot_ptrs, decode_dst[0], 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                        }
                     } else {
-                        FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, L6, L4, su, n6, stream_out};
-                        exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep2_task, &ctx);
+                        FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, L6, L4, su, n6, stream_out};
+                        exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep1_task, &ctx);
                     }
                     dispatched = true;
                     run_rc = LYNX_SUCCESS;
                 }
-            }
-            if (!dispatched) arena.off = saved;
-        }
-
-        if (!dispatched) {
-            bool chosen_surv[kClayR6MaxN]{};
-            uint32_t sf_cnt = 0u;
-            for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
-                if (has_full_node(h)) {
-                    chosen_surv[h] = true;
-                    ++sf_cnt;
+            } else if (num_erased == 2u) {
+                const std::size_t saved = arena.off;
+                auto* rp = reinterpret_cast<FlatRep2Plan*>(arena_alloc_zero(arena, sizeof(FlatRep2Plan)));
+                if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (build_flat64_rep2_plan(plan, erased_nodes[0], erased_nodes[1], rp, arena) &&
+                    (rp->comp[0].fast_2plane || rp->comp[1].fast_2plane)) {
+                    bool rep2_avail = true;
+                    for (uint32_t ci = 0u; ci < 2u && rep2_avail; ++ci) {
+                        const FlatRep2CompPlan& cp = rp->comp[ci];
+                        const uint32_t p_base = (ci == 0u) ? 0u : 6u;
+                        const uint32_t a      = cp.alpha;
+                        if (cp.fast_2plane) {
+                            for (uint32_t h = 0u; h < plan->n && rep2_avail; ++h) {
+                                if (h == rp->f1 || h == rp->f2) continue;
+                                if (h < plan->k) {
+                                    if ((h % a) == cp.g1 || (h % a) == cp.g2) {
+                                        for (uint32_t p = 0u; p < a; ++p) if (!slot_ptrs[h * 10u + p_base + p]) rep2_avail = false;
+                                    } else if (!slot_ptrs[h * 10u + p_base + cp.g1] || !slot_ptrs[h * 10u + p_base + cp.g2]) {
+                                        rep2_avail = false;
+                                    }
+                                } else if ((h - plan->k) < a) {
+                                    if (!slot_ptrs[h * 10u + p_base + cp.g1] || !slot_ptrs[h * 10u + p_base + cp.g2]) rep2_avail = false;
+                                }
+                            }
+                        } else {
+                            for (uint32_t f = 0u; f < plan->k && rep2_avail; ++f) {
+                                const uint32_t h = rp->dec6_fb.FE[f];
+                                for (uint32_t p = 0u; p < a; ++p) if (!slot_ptrs[h * 10u + p_base + p]) rep2_avail = false;
+                            }
+                        }
+                    }
+                    if (rep2_avail) {
+                        auto* ws = reinterpret_cast<FlatRep2FastWs*>(
+                            arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep2FastWs)));
+                        if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                        for (uint32_t w = 0u; w < eff_w; ++w) std::memset(ws[w].zero_tile, 0, sizeof(ws[w].zero_tile));
+                        FlatDec6WorkerWs* fb_ws = nullptr;
+                        if (!rp->comp[0].fast_2plane || !rp->comp[1].fast_2plane) {
+                            fb_ws = reinterpret_cast<FlatDec6WorkerWs*>(
+                                arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
+                            if (fb_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                        }
+                        uint8_t* dst1 = decode_dst[caller_idx_of[rp->f1]];
+                        uint8_t* dst2 = decode_dst[caller_idx_of[rp->f2]];
+                        if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                            flat64_repair2_comp_range(plan, *rp, 0u, slot_ptrs, dst1, dst2, 0u,      L6, 0u, L6, &ws[0], fb_ws, stream_out);
+                            flat64_repair2_comp_range(plan, *rp, 1u, slot_ptrs, dst1, dst2, 6u * L6, L4, 0u, L4, &ws[0], fb_ws, stream_out);
+                        } else {
+                            FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, stream_out};
+                            exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep2_task, &ctx);
+                        }
+                        dispatched = true;
+                        run_rc = LYNX_SUCCESS;
+                    }
                 }
+                if (!dispatched) arena.off = saved;
             }
-            if (sf_cnt < plan->k) return LYNX_BAD_SLICE;
 
-            uint32_t E6[6];
-            uint8_t* out6[6]{};
-            uint32_t ec = 0u;
-            for (uint32_t h = 0u; h < plan->n; ++h) {
-                if (!chosen_surv[h]) {
-                    if (ec >= 6u) return LYNX_INTERNAL_ERROR;
-                    E6[ec]   = h;
-                    out6[ec] = (caller_idx_of[h] >= 0) ? decode_dst[caller_idx_of[h]] : nullptr;
-                    ++ec;
+            if (!dispatched) {
+                bool chosen_surv[kClayR6MaxN]{};
+                uint32_t sf_cnt = 0u;
+                for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
+                    if (has_full_node(h)) {
+                        chosen_surv[h] = true;
+                        ++sf_cnt;
+                    }
                 }
-            }
-            if (ec != 6u) return LYNX_INTERNAL_ERROR;
+                if (sf_cnt < plan->k) return LYNX_BAD_SLICE;
 
-            auto* pl = static_cast<FlatDec6Plan*>(arena_alloc_zero(arena, sizeof(FlatDec6Plan)));
-            if (pl == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-            if (!build_flat64_dec6_plan(plan, E6, pl, arena)) return LYNX_WORKSPACE_TOO_SMALL;
-
-            const uint8_t* surv_ptrs[24 * 10]{};
-            for (uint32_t f = 0u; f < plan->k; ++f) {
-                const uint32_t h = pl->FE[f];
-                for (uint32_t p = 0u; p < 10u; ++p) {
-                    surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
+                uint32_t E6[6];
+                uint8_t* out6[6]{};
+                uint32_t ec = 0u;
+                for (uint32_t h = 0u; h < plan->n; ++h) {
+                    if (!chosen_surv[h]) {
+                        if (ec >= 6u) return LYNX_INTERNAL_ERROR;
+                        E6[ec]   = h;
+                        out6[ec] = (caller_idx_of[h] >= 0) ? decode_dst[caller_idx_of[h]] : nullptr;
+                        ++ec;
+                    }
                 }
-            }
-            auto* ws = static_cast<FlatDec6WorkerWs*>(
-                arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
-            if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (ec != 6u) return LYNX_INTERNAL_ERROR;
 
-            if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, out6, 0u,      L6, 0u, L6, &ws[0], stream_out);
-                flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, out6, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
-            } else {
-                FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, stream_out};
-                exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
+                auto* pl = reinterpret_cast<FlatDec6Plan*>(arena_alloc_zero(arena, sizeof(FlatDec6Plan)));
+                auto* surv_ptrs = reinterpret_cast<const uint8_t**>(arena_alloc(arena, 240u * sizeof(const uint8_t*)));
+                if (pl == nullptr || surv_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (!build_flat64_dec6_plan(plan, E6, pl, arena)) return LYNX_WORKSPACE_TOO_SMALL;
+
+                for (uint32_t f = 0u; f < plan->k; ++f) {
+                    const uint32_t h = pl->FE[f];
+                    for (uint32_t p = 0u; p < 10u; ++p) {
+                        surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
+                    }
+                }
+                auto* ws = reinterpret_cast<FlatDec6WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
+                if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+
+                if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                    flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, out6, 0u,      L6, 0u, L6, &ws[0], stream_out);
+                    flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, out6, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                } else {
+                    FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, stream_out};
+                    exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
+                }
+                run_rc = LYNX_SUCCESS;
             }
-            run_rc = LYNX_SUCCESS;
         }
     }
 
@@ -4526,15 +5503,18 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
     return LYNX_SUCCESS;
 }
 
-LynxResult clay_r6_engine_decode_mt(
+namespace {
+
+LynxResult clay_r6_decode_internal(
     const ClayR6EnginePlan* plan,
     const uint32_t*         erased_nodes,
     uint32_t                num_erased,
-    const uint8_t* const*   surviving_shards, /* [n] indexed by ext_node; nullptr at erased */
-    uint8_t* const*         reconstructed_out,/* [num_erased] */
+    const uint8_t* const*   surviving_shards,
+    uint8_t* const*         reconstructed_out,
     const lynx_exec_t*      exec,
     void*                   workspace,
-    std::size_t             workspace_bytes) noexcept {
+    std::size_t             workspace_bytes,
+    bool                    allow_stream) noexcept {
     if (!plan_valid(plan)) return LYNX_NOT_INITIALIZED;
     uint32_t workers = 1u;
     const LynxResult erc = validate_exec_workers(exec, &workers);
@@ -4566,7 +5546,11 @@ LynxResult clay_r6_engine_decode_mt(
     }
     if (sf_cnt < plan->k) return LYNX_NEED_MORE_DATA;
 
-    const uint8_t* slot_ptrs[kClayR6MaxN * 16u]{};
+    Arena arena = make_arena(workspace, workspace_bytes);
+    auto* slot_ptrs = reinterpret_cast<const uint8_t**>(
+        arena_alloc_zero(arena, static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(const uint8_t*)));
+    if (slot_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+
     for (uint32_t h = 0u; h < plan->n; ++h) {
         if (!chosen_surv[h]) continue;
         const uint8_t* base = surviving_shards[h];
@@ -4582,22 +5566,27 @@ LynxResult clay_r6_engine_decode_mt(
         }
     }
 
-    Arena arena = make_arena(workspace, workspace_bytes);
     const std::size_t stripe_b = static_cast<std::size_t>(num_erased) * static_cast<std::size_t>(plan->shard_bytes);
-    const bool stream_out = should_stream_out(stripe_b, workers);
+    const bool stream_out = allow_stream && should_stream_out(stripe_b, workers);
+
+    uint32_t E6[6];
+    uint8_t* out6[6]{};
+    uint32_t ec = 0u;
+    for (uint32_t h = 0u; h < plan->n; ++h) {
+        if (!chosen_surv[h]) {
+            if (ec >= 6u) return LYNX_INTERNAL_ERROR;
+            E6[ec]   = h;
+            out6[ec] = (caller_idx_of[h] >= 0) ? reconstructed_out[caller_idx_of[h]] : nullptr;
+            ++ec;
+        }
+    }
+    if (ec != 6u) return LYNX_INTERNAL_ERROR;
 
     if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
         uint32_t E_m[6];
-        uint8_t* out6[6]{};
-        uint32_t ec = 0u;
-        for (uint32_t h = 0u; h < plan->n; ++h) {
-            if (!chosen_surv[h]) {
-                E_m[ec]  = clay_r6_external_to_mother(plan, h);
-                out6[ec] = (caller_idx_of[h] >= 0) ? reconstructed_out[caller_idx_of[h]] : nullptr;
-                ++ec;
-            }
-        }
-        auto* pl = static_cast<SharedDec6Plan*>(arena_alloc_zero(arena, sizeof(SharedDec6Plan)));
+        for (uint32_t e = 0u; e < 6u; ++e) E_m[e] = clay_r6_external_to_mother(plan, E6[e]);
+
+        auto* pl = reinterpret_cast<SharedDec6Plan*>(arena_alloc_zero(arena, sizeof(SharedDec6Plan)));
         if (pl == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
         if (!build_shared16_dec6_plan(plan, E_m, pl, arena)) return LYNX_WORKSPACE_TOO_SMALL;
 
@@ -4606,8 +5595,8 @@ LynxResult clay_r6_engine_decode_mt(
         const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_units)
                                    ? workers
                                    : static_cast<uint32_t>(n_units);
-        auto* ws = static_cast<SharedDec6WorkerWs*>(
-            arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedDec6WorkerWs)));
+        auto* ws = reinterpret_cast<SharedDec6WorkerWs*>(
+            arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedDec6WorkerWs)));
         if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
@@ -4619,22 +5608,11 @@ LynxResult clay_r6_engine_decode_mt(
         return LYNX_SUCCESS;
     }
 
-    /* LYNX_PROFILE_FLAT64_R6: */
-    uint32_t E6[6];
-    uint8_t* out6[6]{};
-    uint32_t ec = 0u;
-    for (uint32_t h = 0u; h < plan->n; ++h) {
-        if (!chosen_surv[h]) {
-            E6[ec]   = h;
-            out6[ec] = (caller_idx_of[h] >= 0) ? reconstructed_out[caller_idx_of[h]] : nullptr;
-            ++ec;
-        }
-    }
-    auto* pl = static_cast<FlatDec6Plan*>(arena_alloc_zero(arena, sizeof(FlatDec6Plan)));
-    if (pl == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+    auto* pl = reinterpret_cast<FlatDec6Plan*>(arena_alloc_zero(arena, sizeof(FlatDec6Plan)));
+    auto* surv_ptrs = reinterpret_cast<const uint8_t**>(arena_alloc(arena, 240u * sizeof(const uint8_t*)));
+    if (pl == nullptr || surv_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
     if (!build_flat64_dec6_plan(plan, E6, pl, arena)) return LYNX_WORKSPACE_TOO_SMALL;
 
-    const uint8_t* surv_ptrs[24 * 10]{};
     for (uint32_t f = 0u; f < plan->k; ++f) {
         const uint32_t h = pl->FE[f];
         for (uint32_t p = 0u; p < 10u; ++p) surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
@@ -4648,8 +5626,8 @@ LynxResult clay_r6_engine_decode_mt(
     const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_tot)
                                ? workers
                                : static_cast<uint32_t>(n_tot);
-    auto* ws = static_cast<FlatDec6WorkerWs*>(
-        arena_alloc_zero(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
+    auto* ws = reinterpret_cast<FlatDec6WorkerWs*>(
+        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
     if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
     if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
@@ -4660,6 +5638,22 @@ LynxResult clay_r6_engine_decode_mt(
         exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
     }
     return LYNX_SUCCESS;
+}
+
+} // namespace
+
+LynxResult clay_r6_engine_decode_mt(
+    const ClayR6EnginePlan* plan,
+    const uint32_t*         erased_nodes,
+    uint32_t                num_erased,
+    const uint8_t* const*   surviving_shards,
+    uint8_t* const*         reconstructed_out,
+    const lynx_exec_t*      exec,
+    void*                   workspace,
+    std::size_t             workspace_bytes) noexcept {
+    return clay_r6_decode_internal(
+        plan, erased_nodes, num_erased, surviving_shards, reconstructed_out,
+        exec, workspace, workspace_bytes, true);
 }
 
 LynxResult clay_r6_engine_verify_stripe_mt(
@@ -4698,8 +5692,8 @@ LynxResult clay_r6_engine_verify_stripe_mt(
     arena_remaining(arena, &sub_ws, &sub_ws_b);
     if (sub_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
-    const LynxResult enc_rc = clay_r6_engine_encode_mt(
-        plan, all_shards, par_chk, exec, sub_ws, sub_ws_b);
+    const LynxResult enc_rc = clay_r6_encode_internal(
+        plan, all_shards, par_chk, exec, sub_ws, sub_ws_b, false);
     if (enc_rc != LYNX_SUCCESS) return enc_rc;
 
     for (uint32_t r = 0u; r < 6u; ++r) {
@@ -4792,9 +5786,6 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         if (num_wit < 8u) witnesses[num_wit++] = w;
     };
 
-    const std::size_t base_arena_off = arena.off;
-
-    /* Fast s == 0 check: re-encode parities into staged[0..5] and scan for first dirty byte! */
     if (num_erased == 0u) {
         void* enc_ws = nullptr;
         std::size_t enc_ws_b = 0u;
@@ -4802,7 +5793,7 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         if (enc_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
         const uint8_t* ro_data[kClayR6MaxK];
         for (uint32_t j = 0u; j < plan->k; ++j) ro_data[j] = shards[j];
-        const LynxResult enc_rc = clay_r6_engine_encode_mt(plan, ro_data, staged, nullptr, enc_ws, enc_ws_b);
+        const LynxResult enc_rc = clay_r6_encode_internal(plan, ro_data, staged, nullptr, enc_ws, enc_ws_b, false);
         if (enc_rc != LYNX_SUCCESS) return enc_rc;
 
         bool found_diff = false;
@@ -4821,7 +5812,6 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
             return LYNX_SUCCESS;
         }
     } else if (num_erased == 6u) {
-        /* Pure 6-erasure recovery (max_e == 0, 0 check nodes left): */
         void* dec_ws = nullptr;
         std::size_t dec_ws_b = 0u;
         arena_remaining(arena, &dec_ws, &dec_ws_b);
@@ -4830,8 +5820,8 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         for (uint32_t h = 0u; h < plan->n; ++h) {
             surv_in[h] = is_erased[h] ? nullptr : shards[h];
         }
-        const LynxResult drc = clay_r6_engine_decode_mt(
-            plan, erased_nodes, 6u, surv_in, staged, nullptr, dec_ws, dec_ws_b);
+        const LynxResult drc = clay_r6_decode_internal(
+            plan, erased_nodes, 6u, surv_in, staged, nullptr, dec_ws, dec_ws_b, false);
         if (drc != LYNX_SUCCESS) return drc;
         for (uint32_t i = 0u; i < 6u; ++i) {
             std::memcpy(shards[erased_nodes[i]], staged[i], sb);
@@ -4842,8 +5832,28 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         push_witness(WitnessLoc{0u, 0u});
     }
 
-    /* Prebuild slot_ptrs[n * alpha] across all shards: */
-    const uint8_t* slot_ptrs[kClayR6MaxN * 16u]{};
+    auto* slot_ptrs = reinterpret_cast<const uint8_t**>(
+        arena_alloc_zero(arena, static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(const uint8_t*)));
+    auto* surv_ptrs = reinterpret_cast<const uint8_t**>(
+        arena_alloc(arena, 240u * sizeof(const uint8_t*)));
+    if (slot_ptrs == nullptr || surv_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+
+    SharedDec6Plan*     s_pl = nullptr;
+    SharedDec6WorkerWs* s_ws = nullptr;
+    FlatDec6Plan*       f_pl = nullptr;
+    FlatDec6WorkerWs*   f_ws = nullptr;
+    if (is_shared) {
+        s_pl = reinterpret_cast<SharedDec6Plan*>(arena_alloc(arena, sizeof(SharedDec6Plan)));
+        s_ws = reinterpret_cast<SharedDec6WorkerWs*>(arena_alloc(arena, sizeof(SharedDec6WorkerWs)));
+        if (s_pl == nullptr || s_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+    } else {
+        f_pl = reinterpret_cast<FlatDec6Plan*>(arena_alloc(arena, sizeof(FlatDec6Plan)));
+        f_ws = reinterpret_cast<FlatDec6WorkerWs*>(arena_alloc(arena, sizeof(FlatDec6WorkerWs)));
+        if (f_pl == nullptr || f_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+    }
+
+    const std::size_t loop_arena_off = arena.off;
+
     for (uint32_t h = 0u; h < plan->n; ++h) {
         if (is_shared) {
             for (uint32_t ps = 0u; ps < 16u; ++ps) {
@@ -4861,7 +5871,6 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         if (!is_erased[h]) surv_list[n_surv++] = h;
     }
 
-    /* Enumerate candidate error weights e_sz in [(s==0 ? 1 : 0) .. max_e] (max_e <= 3): */
     for (uint32_t e_sz = (num_erased == 0u ? 1u : 0u); e_sz <= max_e; ++e_sz) {
         const uint32_t c0_end = (e_sz >= 1u) ? n_surv : 1u;
         for (uint32_t i0 = 0u; i0 < c0_end; ++i0) {
@@ -4871,7 +5880,7 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                 const uint32_t c2_beg = (e_sz == 3u) ? (i1 + 1u) : 0u;
                 const uint32_t c2_end = (e_sz == 3u) ? n_surv    : 1u;
                 for (uint32_t i2 = c2_beg; i2 < c2_end; ++i2) {
-                    arena.off = base_arena_off;
+                    arena.off = loop_arena_off;
 
                     bool in_u[kClayR6MaxN]{};
                     for (uint32_t ei = 0u; ei < num_erased; ++ei) in_u[erased_nodes[ei]] = true;
@@ -4880,7 +5889,6 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                     if (e_sz >= 2u) { err_cand[1] = surv_list[i1]; in_u[err_cand[1]] = true; }
                     if (e_sz == 3u) { err_cand[2] = surv_list[i2]; in_u[err_cand[2]] = true; }
 
-                    /* Pick first k untouched nodes as decoder basis F; remaining (6 - u >= 1) form check set W! */
                     bool in_basis[kClayR6MaxN]{};
                     uint32_t basis_cnt = 0u;
                     for (uint32_t h = 0u; h < plan->n && basis_cnt < plan->k; ++h) {
@@ -4899,26 +5907,22 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                         if (!in_basis[h]) {
                             E6_ext[ec]     = h;
                             E6_m[ec]       = clay_r6_external_to_mother(plan, h);
-                            e_is_check[ec] = !in_u[h]; /* true iff h is in W (must match shards[h]!) */
+                            e_is_check[ec] = !in_u[h];
                             ++ec;
                         }
                     }
                     if (ec != 6u) continue;
 
                     if (is_shared) {
-                        auto* pl = static_cast<SharedDec6Plan*>(arena_alloc_zero(arena, sizeof(SharedDec6Plan)));
-                        auto* ws = static_cast<SharedDec6WorkerWs*>(arena_alloc_zero(arena, sizeof(SharedDec6WorkerWs)));
-                        if (pl == nullptr || ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                        if (!build_shared16_dec6_plan(plan, E6_m, pl, arena)) continue;
+                        if (!build_shared16_dec6_plan(plan, E6_m, s_pl, arena)) continue;
 
                         uint8_t* wit_out[6]{};
                         for (uint32_t e = 0u; e < 6u; ++e) wit_out[e] = e_is_check[e] ? staged[e] : nullptr;
 
-                        /* Phase 1: Witness superblock filter */
                         bool wit_ok = true;
                         for (uint32_t wi = 0u; wi < num_wit && wit_ok; ++wi) {
                             const std::size_t boff = witnesses[wi].b_off;
-                            shared16_decode6_range(plan, *pl, slot_ptrs, wit_out, boff, boff + su, ws, false);
+                            shared16_decode6_range(plan, *s_pl, slot_ptrs, wit_out, boff, boff + su, s_ws, false);
                             for (uint32_t e = 0u; e < 6u && wit_ok; ++e) {
                                 if (!e_is_check[e]) continue;
                                 const uint32_t h = E6_ext[e];
@@ -4933,23 +5937,17 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                         }
                         if (!wit_ok) continue;
 
-                        /* Phase 2: Full-shard decode & verify ALL check nodes before mutating caller shards! */
-                        shared16_decode6_range(plan, *pl, slot_ptrs, staged, 0u, L16, ws, false);
+                        shared16_decode6_range(plan, *s_pl, slot_ptrs, staged, 0u, L16, s_ws, false);
                     } else {
-                        auto* pl = static_cast<FlatDec6Plan*>(arena_alloc_zero(arena, sizeof(FlatDec6Plan)));
-                        auto* ws = static_cast<FlatDec6WorkerWs*>(arena_alloc_zero(arena, sizeof(FlatDec6WorkerWs)));
-                        if (pl == nullptr || ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                        if (!build_flat64_dec6_plan(plan, E6_ext, pl, arena)) continue;
+                        if (!build_flat64_dec6_plan(plan, E6_ext, f_pl, arena)) continue;
 
-                        const uint8_t* surv_ptrs[24 * 10]{};
                         for (uint32_t f = 0u; f < plan->k; ++f) {
-                            const uint32_t h = pl->FE[f];
+                            const uint32_t h = f_pl->FE[f];
                             for (uint32_t p = 0u; p < 10u; ++p) surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
                         }
                         uint8_t* wit_out[6]{};
                         for (uint32_t e = 0u; e < 6u; ++e) wit_out[e] = e_is_check[e] ? staged[e] : nullptr;
 
-                        /* Phase 1: Witness superblock filter */
                         bool wit_ok = true;
                         for (uint32_t wi = 0u; wi < num_wit && wit_ok; ++wi) {
                             const uint32_t    ci   = witnesses[wi].ci;
@@ -4957,7 +5955,7 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                             const std::size_t base = (ci == 0u) ? 0u : (6u * L6);
                             const std::size_t La   = (ci == 0u) ? L6 : L4;
                             const uint32_t    a    = (ci == 0u) ? 6u : 4u;
-                            flat64_decode6_comp_range(plan, *pl, ci, surv_ptrs, wit_out, base, La, boff, boff + su, ws, false);
+                            flat64_decode6_comp_range(plan, *f_pl, ci, surv_ptrs, wit_out, base, La, boff, boff + su, f_ws, false);
                             for (uint32_t e = 0u; e < 6u && wit_ok; ++e) {
                                 if (!e_is_check[e]) continue;
                                 const uint32_t h = E6_ext[e];
@@ -4972,12 +5970,10 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                         }
                         if (!wit_ok) continue;
 
-                        /* Phase 2: Full-shard decode across BOTH Flat6 and Flat4! */
-                        flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, staged, 0u,      L6, 0u, L6, ws, false);
-                        flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, staged, 6u * L6, L4, 0u, L4, ws, false);
+                        flat64_decode6_comp_range(plan, *f_pl, 0u, surv_ptrs, staged, 0u,      L6, 0u, L6, f_ws, false);
+                        flat64_decode6_comp_range(plan, *f_pl, 1u, surv_ptrs, staged, 6u * L6, L4, 0u, L4, f_ws, false);
                     }
 
-                    /* Compare all check nodes W across full [0, sb) BEFORE committing! */
                     bool full_ok = true;
                     for (uint32_t e = 0u; e < 6u && full_ok; ++e) {
                         if (!e_is_check[e]) continue;
@@ -4992,7 +5988,6 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
                     }
                     if (!full_ok) continue;
 
-                    /* Unique bounded-distance codeword verified! Determine exact error nodes & commit atomically! */
                     uint32_t actual_errs[3]{};
                     uint32_t actual_cnt = 0u;
                     for (uint32_t e = 0u; e < 6u; ++e) {

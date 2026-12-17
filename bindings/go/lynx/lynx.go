@@ -1545,10 +1545,16 @@ func (p *Plan) RepairShards(sched *RepairSchedule, allShards, outputs [][]byte, 
 		}
 		shard := allShards[src.Node]
 		end := src.Off + src.Len
-		if end < src.Off || end > uint64(len(shard)) {
+		if end < src.Off || src.Off > uint64(len(shard)) {
 			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_BAD_SLICE}
 		}
-		slices[i] = shard[src.Off:end]
+		if end <= uint64(len(shard)) {
+			slices[i] = shard[src.Off:end]
+		} else {
+			pad := make([]byte, src.Len)
+			copy(pad, shard[src.Off:])
+			slices[i] = pad
+		}
 	}
 	return p.RepairFromSlices(sched, slices, outputs, ws)
 }

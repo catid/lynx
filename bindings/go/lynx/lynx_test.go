@@ -95,9 +95,14 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 		t.Fatalf("%s: IoInfo: %v", name, err)
 	}
 	fullRS := uint64(k) * uint64(s)
-	if ioInfo.LogicalBytes >= fullRS || ioInfo.PhysicalBytes >= fullRS {
-		t.Fatalf("%s: expected sub-K repair I/O, got logical=%d physical=%d vs K*S=%d",
-			name, ioInfo.LogicalBytes, ioInfo.PhysicalBytes, fullRS)
+	physCap := fullRS
+	if s < 16384 && cfg.L == 0 {
+		ceil4K := (uint64(s) + 4095) & ^uint64(4095)
+		physCap = uint64(n-1)*ceil4K + 1
+	}
+	if ioInfo.LogicalBytes >= fullRS || ioInfo.PhysicalBytes >= physCap {
+		t.Fatalf("%s: expected sub-K repair I/O, got logical=%d physical=%d vs K*S=%d (cap=%d)",
+			name, ioInfo.LogicalBytes, ioInfo.PhysicalBytes, fullRS, physCap)
 	}
 
 	outSingle := [][]byte{bytes.Repeat([]byte{0xCC}, s)}
@@ -113,7 +118,15 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 	inPcs := make([]lynx.Piece, len(ioInfo.Sources))
 	for i, src := range ioInfo.Sources {
 		bufOff := uint64(len(flatSrc))
-		flatSrc = append(flatSrc, shards[src.Node][src.Off:src.Off+src.Len]...)
+		sh := shards[src.Node]
+		end := src.Off + src.Len
+		if end <= uint64(len(sh)) {
+			flatSrc = append(flatSrc, sh[src.Off:end]...)
+		} else {
+			pad := make([]byte, src.Len)
+			copy(pad, sh[src.Off:])
+			flatSrc = append(flatSrc, pad...)
+		}
 		inPcs[i] = lynx.Piece{Slot: uint32(i), Buffer: 0, SlotOff: 0, BufferOff: bufOff, Len: src.Len}
 	}
 	flatDst := bytes.Repeat([]byte{0x55}, s)
@@ -214,6 +227,15 @@ func TestWinnerClay101Shared16(t *testing.T) {
 
 func TestWinnerShared16R6(t *testing.T) {
 	runWinnerSuite(t, "Shared16-r6 10+6", lynx.Shared16R6Config(10, 65536), 12, []uint32{3, 6, 7, 10, 12, 13}, 2)
+}
+
+func TestNon4KShardBytesR6(t *testing.T) {
+	for _, sb := range []uint64{2048, 6144} {
+		runWinnerSuite(t, "Shared16-r6 non-4K", lynx.Shared16R6Config(10, sb), 0, []uint32{1, 10}, -1)
+	}
+	for _, sb := range []uint64{4608, 5120, 6144, 33280, 65024, 66048} {
+		runWinnerSuite(t, "Flat64-r6 non-4K", lynx.Flat64R6Config(10, sb), 1, []uint32{0, 5}, -1)
+	}
 }
 
 func TestWinnerFlat64R6(t *testing.T) {

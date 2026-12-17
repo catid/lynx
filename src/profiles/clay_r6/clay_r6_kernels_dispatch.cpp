@@ -14,108 +14,57 @@ namespace lynx_clay_r6 {
 
 namespace {
 
-constexpr ClayR6KernelTable kClayR6KernelTableScalar = {
-    LYNX_ISA_SCALAR,
-    &clay_r6_xorsym_20mul_10to6_scalar,
-    &clay_r6_xorsym_pair_10in_scalar,
-    &clay_r6_matvec_3rows_scalar,
-    &clay_r6_flat_e2_twist_add_scalar,
-    &clay_r6_flat_e4_twist_add_scalar,
-    &clay_r6_e2_lincomb_128_scalar,
-    &clay_r6_e4_inv_u_peel_scalar,
-    &clay_r6_shared16_couple_tz_scalar,
-    &clay_r6_shared16_peel_mixed_tz_scalar,
-};
+#define LYNX_CLAY_R6_DEFINE_TABLE(ENUM_VAL, SUFFIX) \
+    {                                               \
+        ENUM_VAL,                                   \
+        &clay_r6_xorsym_20mul_10to6_##SUFFIX,       \
+        &clay_r6_xorsym_pair_10in_##SUFFIX,         \
+        &clay_r6_matvec_3rows_##SUFFIX,             \
+        &clay_r6_flat_e2_twist_add_##SUFFIX,        \
+        &clay_r6_flat_e4_twist_add_##SUFFIX,        \
+        &clay_r6_e2_lincomb_128_##SUFFIX,           \
+        &clay_r6_e2_inv_z_peel_##SUFFIX,            \
+        &clay_r6_e4_inv_u_peel_##SUFFIX,            \
+        &clay_r6_shared16_couple_tz_##SUFFIX,       \
+        &clay_r6_shared16_peel_mixed_tz_##SUFFIX,   \
+        &clay_r6_shared16_peel_offdiag_tz_##SUFFIX, \
+        &clay_r6_copy_stream_##SUFFIX     \
+    }
+
+constexpr ClayR6KernelTable kClayR6KernelTableScalar =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_SCALAR, scalar);
 
 #if defined(LYNX_HAS_SSSE3_KERNELS)
-constexpr ClayR6KernelTable kClayR6KernelTableSsse3 = {
-    LYNX_ISA_SSSE3,
-    &clay_r6_xorsym_20mul_10to6_ssse3,
-    &clay_r6_xorsym_pair_10in_ssse3,
-    &clay_r6_matvec_3rows_ssse3,
-    &clay_r6_flat_e2_twist_add_ssse3,
-    &clay_r6_flat_e4_twist_add_ssse3,
-    &clay_r6_e2_lincomb_128_ssse3,
-    &clay_r6_e4_inv_u_peel_ssse3,
-    &clay_r6_shared16_couple_tz_ssse3,
-    &clay_r6_shared16_peel_mixed_tz_ssse3,
-};
+constexpr ClayR6KernelTable kClayR6KernelTableSsse3 =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_SSSE3, ssse3);
 #endif
 
 #if defined(LYNX_HAS_AVX2_KERNELS)
-constexpr ClayR6KernelTable kClayR6KernelTableAvx2 = {
-    LYNX_ISA_AVX2,
-    &clay_r6_xorsym_20mul_10to6_avx2,
-    &clay_r6_xorsym_pair_10in_avx2,
-    &clay_r6_matvec_3rows_avx2,
-    &clay_r6_flat_e2_twist_add_avx2,
-    &clay_r6_flat_e4_twist_add_avx2,
-    &clay_r6_e2_lincomb_128_avx2,
-    &clay_r6_e4_inv_u_peel_avx2,
-    &clay_r6_shared16_couple_tz_avx2,
-    &clay_r6_shared16_peel_mixed_tz_avx2,
-};
+constexpr ClayR6KernelTable kClayR6KernelTableAvx2 =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_AVX2, avx2);
 #endif
 
 #if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
-constexpr ClayR6KernelTable kClayR6KernelTableAvx2Gfni = {
-    LYNX_ISA_AVX2_GFNI,
-    &clay_r6_xorsym_20mul_10to6_avx2_gfni,
-    &clay_r6_xorsym_pair_10in_avx2_gfni,
-    &clay_r6_matvec_3rows_avx2_gfni,
-    &clay_r6_flat_e2_twist_add_avx2_gfni,
-    &clay_r6_flat_e4_twist_add_avx2_gfni,
-    &clay_r6_e2_lincomb_128_avx2_gfni,
-    &clay_r6_e4_inv_u_peel_avx2_gfni,
-    &clay_r6_shared16_couple_tz_avx2_gfni,
-    &clay_r6_shared16_peel_mixed_tz_avx2_gfni,
-};
+constexpr ClayR6KernelTable kClayR6KernelTableAvx2Gfni =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_AVX2_GFNI, avx2_gfni);
 #endif
 
 #if defined(LYNX_HAS_AVX512_KERNELS)
-constexpr ClayR6KernelTable kClayR6KernelTableAvx512 = {
-    LYNX_ISA_AVX512,
-    &clay_r6_xorsym_20mul_10to6_avx512,
-    &clay_r6_xorsym_pair_10in_avx512,
-    &clay_r6_matvec_3rows_avx512,
-    &clay_r6_flat_e2_twist_add_avx512,
-    &clay_r6_flat_e4_twist_add_avx512,
-    &clay_r6_e2_lincomb_128_avx512,
-    &clay_r6_e4_inv_u_peel_avx512,
-    &clay_r6_shared16_couple_tz_avx512,
-    &clay_r6_shared16_peel_mixed_tz_avx512,
-};
+constexpr ClayR6KernelTable kClayR6KernelTableAvx512 =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_AVX512, avx512);
 #endif
 
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-constexpr ClayR6KernelTable kClayR6KernelTableAvx512Gfni = {
-    LYNX_ISA_AVX512_GFNI,
-    &clay_r6_xorsym_20mul_10to6_avx512_gfni,
-    &clay_r6_xorsym_pair_10in_avx512_gfni,
-    &clay_r6_matvec_3rows_avx512_gfni,
-    &clay_r6_flat_e2_twist_add_avx512_gfni,
-    &clay_r6_flat_e4_twist_add_avx512_gfni,
-    &clay_r6_e2_lincomb_128_avx512_gfni,
-    &clay_r6_e4_inv_u_peel_avx512_gfni,
-    &clay_r6_shared16_couple_tz_avx512_gfni,
-    &clay_r6_shared16_peel_mixed_tz_avx512_gfni,
-};
+constexpr ClayR6KernelTable kClayR6KernelTableAvx512Gfni =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_AVX512_GFNI, avx512_gfni);
 #endif
 
 #if defined(LYNX_HAS_NEON_KERNELS)
-constexpr ClayR6KernelTable kClayR6KernelTableNeon = {
-    LYNX_ISA_NEON,
-    &clay_r6_xorsym_20mul_10to6_neon,
-    &clay_r6_xorsym_pair_10in_neon,
-    &clay_r6_matvec_3rows_neon,
-    &clay_r6_flat_e2_twist_add_neon,
-    &clay_r6_flat_e4_twist_add_neon,
-    &clay_r6_e2_lincomb_128_neon,
-    &clay_r6_e4_inv_u_peel_neon,
-    &clay_r6_shared16_couple_tz_neon,
-    &clay_r6_shared16_peel_mixed_tz_neon,
-};
+constexpr ClayR6KernelTable kClayR6KernelTableNeon =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_NEON, neon);
 #endif
+
+#undef LYNX_CLAY_R6_DEFINE_TABLE
 
 } // namespace
 

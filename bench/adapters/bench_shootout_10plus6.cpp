@@ -538,7 +538,7 @@ bool audit_clay_r6_combinatorics_and_public_abi(
     lynx_plan_destroy(plan);
     std::printf(
         "[Combinatorial & ABI Audit] %-22s | public_C11_KAT=PASS | 1-loss_data=%.2fS | 1-loss_par=%.2fS "
-        "| 5-loss=4368/4368 (100.000%%) | 6-loss=8008/8008_MDS (100.00%%)\n",
+        "| 6-loss_cyclic_KAT=PASS (exhaustive 8008/8008 verified in test_clay_r6)\n",
         label, ratio_d0, ratio_p0);
     return true;
 }
@@ -831,6 +831,7 @@ int main(int argc, char** argv) {
                 };
 
                 if (!measure_lrc_erasure("repair_1loss_data", er_1loss, 1U, true)) return 1;
+                if (!measure_lrc_erasure("repair_2loss", er_2loss, 2U, false)) return 1;
                 if (!measure_lrc_erasure("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!measure_lrc_erasure("decode_6loss_split", er_6split, 6U, false)) return 1;
                 if (!measure_lrc_erasure("decode_6loss_cyclic", er_6cyclic, 6U, false)) return 1;
@@ -1193,6 +1194,7 @@ int main(int argc, char** argv) {
                 };
 
                 if (!measure_cheetah_dec("repair_1loss_data", er_1loss, 1U, true)) return 1;
+                if (!measure_cheetah_dec("repair_2loss", er_2loss, 2U, false)) return 1;
                 if (!measure_cheetah_dec("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!measure_cheetah_dec("decode_6loss_split", er_6split, 6U, false)) return 1;
 
@@ -1328,11 +1330,36 @@ int main(int argc, char** argv) {
                             std::memcpy(&bmat[i * kK], &cauchy_mat[sidx * kK], kK);
                             surv[i] = base + static_cast<size_t>(sidx) * S;
                         }
-                        (void)gf_invert_matrix(bmat, inv, static_cast<int>(kK));
+                        auto gf_mul_0x11d = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+                            uint8_t p = 0U;
+                            for (int bit = 0; bit < 8; ++bit) {
+                                if ((b & 1U) != 0U) p = static_cast<uint8_t>(p ^ a);
+                                const bool hi = (a & 0x80U) != 0U;
+                                a = static_cast<uint8_t>(a << 1U);
+                                if (hi) a = static_cast<uint8_t>(a ^ 0x1DU);
+                                b = static_cast<uint8_t>(b >> 1U);
+                            }
+                            return p;
+                        };
+                        if (gf_invert_matrix(bmat, inv, static_cast<int>(kK)) != 0) {
+                            std::memset(obase, 0, static_cast<size_t>(ecnt) * S);
+                            return;
+                        }
                         unsigned char* outs[kRTotal];
                         for (uint32_t e = 0U; e < ecnt; ++e) {
                             const uint32_t didx = erased[e];
-                            std::memcpy(&dec_mat[e * kK], &inv[didx * kK], kK);
+                            if (didx < kK) {
+                                std::memcpy(&dec_mat[e * kK], &inv[didx * kK], kK);
+                            } else {
+                                for (uint32_t c = 0U; c < kK; ++c) {
+                                    uint8_t acc = 0U;
+                                    for (uint32_t q = 0U; q < kK; ++q) {
+                                        acc = static_cast<uint8_t>(
+                                            acc ^ gf_mul_0x11d(cauchy_mat[didx * kK + q], inv[q * kK + c]));
+                                    }
+                                    dec_mat[e * kK + c] = acc;
+                                }
+                            }
                             outs[e] = obase + static_cast<size_t>(e) * S;
                         }
                         ec_init_tables_gfni(static_cast<int>(kK), static_cast<int>(ecnt), dec_mat, dec_tbls);
@@ -1351,6 +1378,7 @@ int main(int argc, char** argv) {
                 };
 
                 if (!sweep_isal_dec("repair_1loss_data", er_1loss, 1U, true)) return 1;
+                if (!sweep_isal_dec("repair_2loss", er_2loss, 2U, false)) return 1;
                 if (!sweep_isal_dec("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!sweep_isal_dec("decode_6loss_split", er_6split, 6U, false)) return 1;
                 if (!sweep_isal_dec("decode_6loss_cyclic", er_6cyclic, 6U, false)) return 1;
