@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="Lynx logo" width="96" height="96" align="right">
+
 # Lynx — Storage-Native Erasure Coding with Low Repair I/O
 
 > [!WARNING]
