@@ -97,11 +97,19 @@ FORBIDDEN_ARM64_MNEM_RE = re.compile(
     r"ptrue|pfalse|whilel[teos]|whilewr|whilerw|"
     r"cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|sqinc[bhwdp]|uqinc[bhwdp]|sqdec[bhwdp]|uqdec[bhwdp]|"
     r"rdvl|addvl|rdsvl|addsvl|rdspl|addspl|smstart|smstop|ctermeq|ctermne|"
-    r"frint32[xz]|frint64[xz]|wfet|wfit|sb|ld64b|st64b|st64bv0?|cpyfp[a-z]*|cpyp[a-z]*|setgp[a-z]*|"
+    r"frint32[xz]|frint64[xz]|wfet|wfit|sb|ld64b|st64b|st64bv0?|"
+    r"cpyf?[pme][a-z]*|setg?[pme][a-z]*|"
+    r"reta[ab]|bra[ab]z?|blra[ab]z?|ereta[ab]|ldra[ab]|"
+    r"paci(?:a|b|za|zb)|pacd(?:a|b|za|zb)|pacga|"
+    r"auti(?:a|b|za|zb)|autd(?:a|b|za|zb)|xpac(?:i|d|lri)|"
+    r"irg|gmi|subps?|addg|subg|stz?2?g|stgp|ldg|ldgm|stz?gm|"
     r"cas[abhlp]*|swp[abhl]*|ld(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*|"
     r"st(?:add|clr|eor|set|smax|smin|umax|umin)[abhl]*"
     r")$"
 )
+ARM64_CSSC_GPR_MNEM_RE = re.compile(r"^(?:smax|smin|umax|umin|abs|cnt|ctz)$")
+ARM64_GPR_OPERAND_RE = re.compile(r"\b[wx](?:[0-9]|[12][0-9]|30|zr)\b")
+ARM64_RNG_SYSREG_RE = re.compile(r"\brndrr?s?\b")
 ARM64_FP16_ARITH_MNEM_RE = re.compile(
     r"^(?:"
     r"f(?:mov|add|sub|mul|mla|mls|mulx|nmul|madd|msub|nmadd|nmsub|div|abs|neg|sqrt|abd|"
@@ -850,6 +858,12 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
             return f"forbidden FEAT_PMULL 64-bit polynomial multiply in portable NEON TU ('{mnem} {operands}')"
     if ARM64_FP16_ARITH_MNEM_RE.match(base_m) and ARM64_FP16_OPERAND_RE.search(ops):
         return f"forbidden ARMv8.2-A FEAT_FP16 arithmetic instruction in portable NEON TU ('{mnem} {operands}')"
+    if m.startswith("bc."):
+        return f"forbidden ARMv8.8-A FEAT_HBC branch in portable NEON TU ('{mnem} {operands}')"
+    if ARM64_CSSC_GPR_MNEM_RE.match(base_m) and ARM64_GPR_OPERAND_RE.search(ops):
+        return f"forbidden ARMv8.9-A FEAT_CSSC scalar GPR instruction in portable NEON TU ('{mnem} {operands}')"
+    if base_m in ("mrs", "msr") and ARM64_RNG_SYSREG_RE.search(ops):
+        return f"forbidden ARMv8.5-A FEAT_RNG system register access in portable NEON TU ('{mnem} {operands}')"
     if FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
         return f"forbidden SVE/SME register operand in portable NEON TU ('{mnem} {operands}')"
     return None
@@ -1503,6 +1517,10 @@ def run_self_test() -> int:
         ("fcvtl", "v0.4s, v1.4h"),
         ("fmov", "s0, w0"),
         ("fmov", "d0, x0"),
+        ("cnt", "v0.16b, v1.16b"),
+        ("umax", "v0.16b, v1.16b, v2.16b"),
+        ("smin", "v0.16b, v1.16b, v2.16b"),
+        ("abs", "v0.16b, v1.16b"),
     ):
         rsn = check_arm64_neon_instruction(ok_m, ok_ops)
         if rsn is not None:
@@ -1536,6 +1554,26 @@ def run_self_test() -> int:
         ("frint32z", "s0, s1"),
         ("frint64x", "v0.2d, v1.2d"),
         ("frint64z", "v0.4s, v1.4s"),
+        ("retaa", ""),
+        ("braa", "x0, x1"),
+        ("pacia", "x0, x1"),
+        ("pacga", "x0, x1, x2"),
+        ("autia", "x0, x1"),
+        ("xpaci", "x0"),
+        ("irg", "x0, x1"),
+        ("stg", "x0, [x1]"),
+        ("ldg", "x0, [x1]"),
+        ("setp", "[x0]!, x1!, x2"),
+        ("setm", "[x0]!, x1!, x2"),
+        ("sete", "[x0]!, x1!, x2"),
+        ("umax", "w0, w1, w2"),
+        ("smin", "x0, x1, x2"),
+        ("cnt", "x0, x1"),
+        ("ctz", "x0, x1"),
+        ("abs", "w0, w1"),
+        ("bc.eq", "0x40"),
+        ("mrs", "x0, rndr"),
+        ("mrs", "x0, rndrrs"),
     ):
         if check_arm64_neon_instruction(bad_m, bad_ops) is None:
             failures.append(f"Non-ARMv8.0-A instruction '{bad_m} {bad_ops}' unexpectedly passed")

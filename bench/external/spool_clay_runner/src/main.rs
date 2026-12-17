@@ -105,13 +105,68 @@ fn fill_payload(buf: &mut [u8], stream_tag: u64) {
     }
 }
 
-fn fnv1a_hex16(buf: &[u8]) -> String {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in buf {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01B3);
+fn sha256_hex16(buf: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |state: &mut [u32; 8], blk: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([blk[4 * i], blk[4 * i + 1], blk[4 * i + 2], blk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a); state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c); state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e); state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g); state[7] = state[7].wrapping_add(hh);
+    };
+    let mut i = 0usize;
+    while i + 64 <= buf.len() {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(&buf[i..i + 64]);
+        compress(&mut h, &blk);
+        i += 64;
     }
-    format!("{:016x}", h)
+    let rem = &buf[i..];
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_blocks = if rem.len() < 56 { 1usize } else { 2usize };
+    let bit_len = (buf.len() as u64) * 8u64;
+    tail[total_blocks * 64 - 8..total_blocks * 64].copy_from_slice(&bit_len.to_be_bytes());
+    for b_idx in 0..total_blocks {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(&tail[b_idx * 64..(b_idx + 1) * 64]);
+        compress(&mut h, &blk);
+    }
+    format!("{:08x}{:08x}", h[0], h[1])
 }
 
 fn detect_isa_actual() -> &'static str {
@@ -175,7 +230,7 @@ fn format_common_key(
     let tn = target_node.map(|v| v.to_string()).unwrap_or_default();
     let tg = target_group.map(|v| v.to_string()).unwrap_or_default();
     format!(
-        "{},{},{},blk_0,{},{},{},{},{},{},{},,{},{},{},ceph_clay,{},{},spool_clay,,GF256_TAPE,8,{},AUTO,{},1,{},987,1,0,0,{},{},{},{},MEASURED,,,,,OK,",
+        "{},{},{},blk_0,{},{},{},{},{},{},{},,{},{},{},spool_clay_rs,{},{},spool_clay,,GF256_TAPE,8,{},AUTO,{},1,{},987,1,0,0,{},{},{},{},MEASURED,,,,,OK,",
         SCHEMA_VERSION,
         run_id,
         cell_id,
@@ -207,6 +262,7 @@ fn median_ns(samples: &mut [u64]) -> u64 {
 }
 
 fn main() {
+    assert_eq!(sha256_hex16(b"abc"), "ba7816bf8f01cfea", "SHA-256 self-test failed");
     let args: Vec<String> = env::args().collect();
     let mut smoke = false;
     let mut run_id = String::from("spool_clay_simd");
@@ -344,7 +400,7 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                 enc_samples.push(t0.elapsed().as_nanos() as u64);
             }
             let enc_ns = median_ns(&mut enc_samples);
-            let kat_hex = fnv1a_hex16(&chunks[sp.k]);
+            let kat_hex = sha256_hex16(&chunks[sp.k]);
             let cell_id = format!("{}_s{}", sp.label, s_req);
 
             if let Some(bw) = w5.as_mut() {
@@ -467,39 +523,45 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                 let do_verify = (!smoke && target == 0) || (target % clay.q == 0);
                 if do_verify {
                     let r_reps = if !smoke && target == 0 { 5 } else { 1 };
-                    let mut gathered: Vec<Vec<u8>> = vec![Vec::new(); clay.n];
-
-                    let t_g0 = Instant::now();
+                    let sl_usz = sub_len as usize;
+                    let mut gathered: Vec<Vec<u8>> = (0..clay.n).map(|_| Vec::new()).collect();
                     for (h_node, subs) in &plan {
-                        let mut buf = Vec::with_capacity(subs.len() * (sub_len as usize));
-                        for &s_idx in subs {
-                            let off = s_idx * (sub_len as usize);
-                            buf.extend_from_slice(&chunks[*h_node][off..off + (sub_len as usize)]);
-                        }
-                        gathered[*h_node] = buf;
+                        gathered[*h_node].resize(subs.len() * sl_usz, 0u8);
                     }
-                    let gather_ns = t_g0.elapsed().as_nanos() as u64;
-
-                    let helper_opts: Vec<Option<&[u8]>> = (0..clay.n)
-                        .map(|idx| {
-                            if gathered[idx].is_empty() {
-                                None
-                            } else {
-                                Some(gathered[idx].as_slice())
+                    let do_gather = |dst_vecs: &mut [Vec<u8>]| {
+                        for (h_node, subs) in &plan {
+                            let dst = &mut dst_vecs[*h_node];
+                            let src_chunk = &chunks[*h_node];
+                            for (i, &s_idx) in subs.iter().enumerate() {
+                                let off = s_idx * sl_usz;
+                                dst[i * sl_usz..(i + 1) * sl_usz]
+                                    .copy_from_slice(&src_chunk[off..off + sl_usz]);
                             }
-                        })
-                        .collect();
+                        }
+                    };
 
                     if !smoke && target == 0 {
+                        do_gather(&mut gathered);
+                        let helper_opts: Vec<Option<&[u8]>> = (0..clay.n)
+                            .map(|idx| if gathered[idx].is_empty() { None } else { Some(gathered[idx].as_slice()) })
+                            .collect();
                         let warm_rec = clay
                             .repair(target, &plan, &helper_opts, chunk_bytes)
                             .expect("repair warmup");
                         assert_eq!(warm_rec, chunks[target]);
                     }
 
+                    let mut gather_samples = Vec::with_capacity(r_reps);
                     let mut exec_samples = Vec::with_capacity(r_reps);
                     let mut last_rec = Vec::new();
                     for _ in 0..r_reps {
+                        let t_g0 = Instant::now();
+                        do_gather(&mut gathered);
+                        gather_samples.push(t_g0.elapsed().as_nanos() as u64);
+
+                        let helper_opts: Vec<Option<&[u8]>> = (0..clay.n)
+                            .map(|idx| if gathered[idx].is_empty() { None } else { Some(gathered[idx].as_slice()) })
+                            .collect();
                         let t_r0 = Instant::now();
                         last_rec = clay
                             .repair(target, &plan, &helper_opts, chunk_bytes)
@@ -510,7 +572,7 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                     verified_repairs += 1;
 
                     if target == 0 {
-                        rep0_gather_ns = gather_ns;
+                        rep0_gather_ns = median_ns(&mut gather_samples);
                         rep0_exec_ns = median_ns(&mut exec_samples);
                         let tot_ns = rep0_gather_ns + rep0_exec_ns;
                         if let Some(bw) = w2.as_mut() {

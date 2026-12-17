@@ -11,8 +11,8 @@ find_package(Threads REQUIRED)
 
 set(LYNX_BUILD_BENCHMARKS ON CACHE BOOL "Build Lynx dual-metric benchmark harness and competitor adapters" FORCE)
 
-if(NOT LYNX_ISAL_ROOT AND EXISTS "/home/catid/wave3/isal_install/include")
-    set(LYNX_ISAL_ROOT "/home/catid/wave3/isal_install" CACHE PATH
+if(NOT LYNX_ISAL_ROOT AND DEFINED ENV{LYNX_ISAL_ROOT} AND NOT "$ENV{LYNX_ISAL_ROOT}" STREQUAL "")
+    set(LYNX_ISAL_ROOT "$ENV{LYNX_ISAL_ROOT}" CACHE PATH
         "Prefix path to Intel ISA-L installation for 512-bit SIMD baselines" FORCE)
 endif()
 

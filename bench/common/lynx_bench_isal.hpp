@@ -31,7 +31,7 @@
 namespace lynx_bench {
 
 // ============================================================================
-// Unique F_2-linear field isomorphism phi: GF(2^8)(0x11B) -> GF(2^8)(0x11D)
+// Canonical (1 of 8) F_2-linear field isomorphism phi: GF(2^8)(0x11B) -> GF(2^8)(0x11D)
 // mapping generator alpha (root of X^8 + X^4 + X^3 + X + 1 = 0) to canonical
 // smallest root r0 = 0x03 in GF(2^8)(0x11D). Preserves addition (XOR),
 // multiplication, multiplicative inverses, and all matrix determinants/ranks.
@@ -132,7 +132,6 @@ public:
             candidates.push_back(std::string(env_root) + "/lib64/libisal.so");
             candidates.push_back(std::string(env_root) + "/lib/libisal.so.2");
         }
-        candidates.emplace_back("/home/catid/wave3/isal_install/lib/libisal.so");
         candidates.emplace_back("libisal.so.2");
         candidates.emplace_back("libisal.so");
 
@@ -190,6 +189,8 @@ public:
     IsalEcEngine& operator=(const IsalEcEngine&) = delete;
 
     bool available() const noexcept { return available_; }
+    bool allow_scalar() const noexcept { return allow_scalar_; }
+    void set_allow_scalar(bool allow) const noexcept { allow_scalar_ = allow; }
     bool has_avx512_gfni() const noexcept { return has_avx512_gfni_; }
     const char* linkage_mode() const noexcept { return linkage_mode_; }
     const Gf256Field& gf11d() const noexcept { return gf11d_; }
@@ -254,7 +255,14 @@ public:
             return;
         }
 
-        // Scalar 0x11D fallback (only reached if libisal is absent or tiny len < 32 on non-GFNI CPUs).
+        if (!available_ && !allow_scalar_) {
+            std::fprintf(
+                stderr,
+                "[IsalEcEngine] FATAL: Intel ISA-L is unavailable; refusing silent scalar fallback "
+                "(link ISA-L via -DLYNX_ISAL_ROOT=<prefix> / LYNX_ISAL_SO=<path>, or pass --allow-scalar).\n");
+            std::abort();
+        }
+        // Scalar 0x11D fallback (only reached with explicit --allow-scalar or len < 32 on non-GFNI CPUs).
         for (uint32_t r = 0U; r < rows_out; ++r) {
             std::memset(dsts[r], 0, len);
             for (uint32_t c = 0U; c < k_in; ++c) {
@@ -309,7 +317,15 @@ public:
         }
     }
 
-    bool verify_self_test() const {
+    bool verify_self_test(bool allow_scalar = false) const {
+        allow_scalar_ = allow_scalar;
+        if (!available_ && !allow_scalar) {
+            std::fprintf(
+                stderr,
+                "[IsalEcEngine] FATAL: Intel ISA-L library not found! Refusing silent SCALAR_REF fallback "
+                "(configure -DLYNX_ISAL_ROOT=<prefix>, set LYNX_ISAL_ROOT / LYNX_ISAL_SO, or pass --allow-scalar).\n");
+            return false;
+        }
         constexpr uint32_t kIn = 10U;
         constexpr uint32_t rOut = 4U;
         std::vector<uint8_t> mat(static_cast<size_t>(kIn) * rOut, 0U);
@@ -358,6 +374,7 @@ private:
     void* dl_handle_ = nullptr;
 #endif
     bool available_ = false;
+    mutable bool allow_scalar_ = false;
     bool sym_has_avx512_gfni_ = false;
     bool has_avx512_gfni_ = false;
     const char* linkage_mode_ = "scalar_fallback";

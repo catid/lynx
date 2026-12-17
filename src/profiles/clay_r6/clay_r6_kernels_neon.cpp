@@ -241,10 +241,14 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_neon(
         uint8_t r1 = (accumulate && rows_active >= 2u) ? dst1[i] : 0u;
         uint8_t r2 = (accumulate && rows_active >= 3u) ? dst2[i] : 0u;
         for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
             const uint8_t x = srcs[c][i];
-            if (c0[c] != 0u) r0 = static_cast<uint8_t>(r0 ^ neon_mul_b(c0[c], x));
-            if (rows_active >= 2u && c1[c] != 0u) r1 = static_cast<uint8_t>(r1 ^ neon_mul_b(c1[c], x));
-            if (rows_active >= 3u && c2[c] != 0u) r2 = static_cast<uint8_t>(r2 ^ neon_mul_b(c2[c], x));
+            if (k0 != 0u) r0 = static_cast<uint8_t>(r0 ^ neon_mul_b(k0, x));
+            if (k1 != 0u) r1 = static_cast<uint8_t>(r1 ^ neon_mul_b(k1, x));
+            if (k2 != 0u) r2 = static_cast<uint8_t>(r2 ^ neon_mul_b(k2, x));
         }
         dst0[i] = r0;
         if (rows_active >= 2u) dst1[i] = r1;

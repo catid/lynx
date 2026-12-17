@@ -336,6 +336,7 @@ struct OfficialLessRunner {
 
 struct CliArgs {
     bool smoke = false;
+    bool allow_scalar = false;
     std::string run_id = "smoke_less_official";
     std::string out_axis1;
     std::string out_axis2;
@@ -348,6 +349,8 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         const std::string a = argv[i];
         if (a == "--smoke") {
             cli.smoke = true;
+        } else if (a == "--allow-scalar") {
+            cli.allow_scalar = true;
         } else if (a == "--run-id" && i + 1 < argc) {
             cli.run_id = argv[++i];
         } else if (a == "--out-axis1" && i + 1 < argc) {
@@ -362,7 +365,7 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
                 return false;
             }
         } else if (a == "--help" || a == "-h") {
-            std::printf("Usage: %s [--smoke] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
+            std::printf("Usage: %s [--smoke] [--allow-scalar] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
             std::exit(0);
         } else {
@@ -386,7 +389,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[bench_adapter_less_official] Failed to pin thread to CPU %d\n", cpu);
         return 2;
     }
-    if (!global_isal_engine().verify_self_test()) {
+    if (!global_isal_engine().verify_self_test(cli.allow_scalar)) {
         return 2;
     }
 
@@ -509,11 +512,13 @@ int main(int argc, char** argv) {
             }
 #endif
 
-            for (const auto& [variant_name, e_ns] :
-                 std::array<std::pair<const char*, uint64_t>, 2U>{{
-                     {"less_upstream", up_enc_ns},
-                     {"less_plan_cached", cached_enc_ns}
-                 }}) {
+            std::vector<std::pair<const char*, uint64_t>> enc_variants = {
+                {"less_upstream", up_enc_ns},
+            };
+#if defined(LYNX_LESS_PATCH4_PUBLIC)
+            enc_variants.emplace_back("less_plan_cached", cached_enc_ns);
+#endif
+            for (const auto& [variant_name, e_ns] : enc_variants) {
                 if (w5.is_open()) {
                     CommonKey ck;
                     ck.run_id = cli.run_id;
@@ -648,7 +653,11 @@ int main(int argc, char** argv) {
                         ck.s_effective_bytes = s_eff;
                         ck.s_allocated_bytes = s_eff;
                         ck.codec_id = "less_fast26";
+#if defined(LYNX_LESS_PATCH4_PUBLIC)
                         ck.adapter_variant = "less_plan_cached_a" + std::to_string(sp.alpha);
+#else
+                        ck.adapter_variant = "less_upstream_a" + std::to_string(sp.alpha);
+#endif
                         ck.profile_id = prof_base;
                         ck.layout_id = "linear";
                         ck.field_id = runner.schema_field_id();
@@ -659,7 +668,7 @@ int main(int argc, char** argv) {
                         ck.failure_mask = fmask;
                         ck.failure_class = "single";
                         ck.target_node = static_cast<int32_t>(target);
-                        ck.target_group = 0;
+                        ck.target_group = static_cast<int32_t>(target / std::max<uint32_t>(1U, runner.r));
                         ck.evidence_kind = "MEASURED";
                         char tail[256];
                         std::snprintf(
@@ -684,11 +693,13 @@ int main(int argc, char** argv) {
                     const uint64_t logical_b = io.helpers.empty()
                         ? (static_cast<uint64_t>(runner.k) * s_eff)
                         : io.logical_bytes;
-                    for (const auto& [vname, rns] :
-                         std::array<std::pair<const char*, uint64_t>, 2U>{{
-                             {"less_upstream", up_rep0_ns},
-                             {"less_plan_cached", ca_rep0_ns}
-                         }}) {
+                    std::vector<std::pair<const char*, uint64_t>> rep_variants = {
+                        {"less_upstream", up_rep0_ns},
+                    };
+#if defined(LYNX_LESS_PATCH4_PUBLIC)
+                    rep_variants.emplace_back("less_plan_cached", ca_rep0_ns);
+#endif
+                    for (const auto& [vname, rns] : rep_variants) {
                         CommonKey ck;
                         ck.run_id = cli.run_id;
                         ck.cell_id = canonical_cell_id(sp.geom, s_req);

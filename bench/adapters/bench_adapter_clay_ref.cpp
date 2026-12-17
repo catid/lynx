@@ -11,6 +11,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -89,12 +94,31 @@ struct ClayRefCode {
     std::vector<std::vector<uint8_t>> group_dec_mats;
     std::vector<std::vector<uint8_t>> group_dec_gftbls;
 
-    // Reusable scratch workspaces so timed encode/repair/decode calls perform zero heap allocations.
-    mutable std::vector<uint8_t> enc_b_buf_;
-    mutable std::vector<uint8_t> rep_b_slice_;
-    mutable std::vector<uint8_t> rep_solved_b_;
-    mutable std::vector<uint8_t> dec_a_work_;
-    mutable std::vector<uint8_t> dec_b_work_;
+    // Reusable 64-byte-aligned scratch workspaces (zero heap allocations inside timed loops).
+    mutable AlignedBuffer enc_b_buf_;
+    mutable AlignedBuffer rep_b_slice_;
+    mutable AlignedBuffer rep_solved_b_;
+    mutable AlignedBuffer dec_a_work_;
+    mutable AlignedBuffer dec_b_work_;
+
+    static void ensure_scratch64(AlignedBuffer& buf, size_t need) {
+        if (buf.size() < need) {
+            if (!buf.allocate(std::max<size_t>(64U, need), 64U)) {
+                std::abort();
+            }
+            std::memset(buf.data(), 0, buf.size());
+        }
+    }
+
+    void preallocate_scratch(size_t sub_len) const {
+        const size_t shard_len = static_cast<size_t>(alpha) * sub_len;
+        const size_t full_work = static_cast<size_t>(n_mother) * shard_len;
+        ensure_scratch64(enc_b_buf_, full_work);
+        ensure_scratch64(rep_b_slice_, static_cast<size_t>(n_mother) * sub_len);
+        ensure_scratch64(rep_solved_b_, static_cast<size_t>(r) * sub_len);
+        ensure_scratch64(dec_a_work_, full_work);
+        ensure_scratch64(dec_b_work_, full_work);
+    }
 
     ClayRefCode(uint32_t k_in, uint32_t r_in)
         : k(k_in), r(r_in), n(k_in + r_in), isal(&global_isal_engine()), gf(0x11DU) {
@@ -293,47 +317,144 @@ struct ClayRefCode {
         return pi;
     }
 
-    // Involutory PFT pair coupling T2 = [[0x03, 0x02], [0x02, 0x03]] via 512-bit ISA-L ec_encode_data.
+    static inline uint8_t xtime_0x11d(uint8_t s) noexcept {
+        return static_cast<uint8_t>((static_cast<uint8_t>(s << 1U)) ^ ((s & 0x80U) != 0U ? 0x1DU : 0x00U));
+    }
+
+    // Optimal 1-multiply single-pass PFT pair coupling T2 = [[0x03, 0x02], [0x02, 0x03]] over GF(2^8) 0x11D:
+    //   s = a ^ b,  t = 0x02 * s,  a_out = a ^ t,  b_out = b ^ t  (alias-safe in-place or out-of-place).
     inline void couple_pair(
         const uint8_t* a_in,
         const uint8_t* b_in,
         uint8_t* a_out,
         uint8_t* b_out,
         size_t len) const noexcept {
-        uint8_t* dsts[2] = {a_out, b_out};
-        if (a_in != nullptr && b_in != nullptr) {
-            const uint8_t* srcs[2] = {a_in, b_in};
-            isal->encode_matrix(len, 2U, 2U, pft_t2_mat.data(), pft_t2_gftbls.data(), srcs, dsts);
-        } else if (a_in != nullptr) {
-            const uint8_t* srcs[1] = {a_in};
-            isal->encode_matrix(len, 1U, 2U, pft_a_only_mat.data(), pft_a_only_gftbls.data(), srcs, dsts);
-        } else if (b_in != nullptr) {
-            const uint8_t* srcs[1] = {b_in};
-            isal->encode_matrix(len, 1U, 2U, pft_b_only_mat.data(), pft_b_only_gftbls.data(), srcs, dsts);
-        } else {
+        if (a_in == nullptr && b_in == nullptr) {
             std::memset(a_out, 0, len);
             std::memset(b_out, 0, len);
+            return;
+        }
+        if (a_in != nullptr && b_in != nullptr) {
+            size_t i = 0U;
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+            const __m512i k1d = _mm512_set1_epi8(0x1D);
+            const __m512i kzero = _mm512_setzero_si512();
+            for (; i + 64U <= len; i += 64U) {
+                const __m512i va = _mm512_loadu_si512(a_in + i);
+                const __m512i vb = _mm512_loadu_si512(b_in + i);
+                const __m512i vs = _mm512_xor_si512(va, vb);
+                const __mmask64 m = _mm512_cmpgt_epi8_mask(kzero, vs);
+                const __m512i v2 = _mm512_add_epi8(vs, vs);
+                const __m512i vt = _mm512_xor_si512(v2, _mm512_maskz_mov_epi8(m, k1d));
+                _mm512_storeu_si512(a_out + i, _mm512_xor_si512(va, vt));
+                _mm512_storeu_si512(b_out + i, _mm512_xor_si512(vb, vt));
+            }
+#elif defined(__AVX2__)
+            const __m256i k1d = _mm256_set1_epi8(0x1D);
+            const __m256i kzero = _mm256_setzero_si256();
+            for (; i + 32U <= len; i += 32U) {
+                const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_in + i));
+                const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_in + i));
+                const __m256i vs = _mm256_xor_si256(va, vb);
+                const __m256i m = _mm256_cmpgt_epi8(kzero, vs);
+                const __m256i vt = _mm256_xor_si256(_mm256_add_epi8(vs, vs), _mm256_and_si256(m, k1d));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(a_out + i), _mm256_xor_si256(va, vt));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(b_out + i), _mm256_xor_si256(vb, vt));
+            }
+#elif defined(__aarch64__)
+            const uint8x16_t k1d = vdupq_n_u8(0x1DU);
+            for (; i + 16U <= len; i += 16U) {
+                const uint8x16_t va = vld1q_u8(a_in + i);
+                const uint8x16_t vb = vld1q_u8(b_in + i);
+                const uint8x16_t vs = veorq_u8(va, vb);
+                const uint8x16_t m = vreinterpretq_u8_s8(vcltzq_s8(vreinterpretq_s8_u8(vs)));
+                const uint8x16_t vt = veorq_u8(vaddq_u8(vs, vs), vandq_u8(m, k1d));
+                vst1q_u8(a_out + i, veorq_u8(va, vt));
+                vst1q_u8(b_out + i, veorq_u8(vb, vt));
+            }
+#endif
+            for (; i < len; ++i) {
+                const uint8_t a = a_in[i];
+                const uint8_t b = b_in[i];
+                const uint8_t t_v = xtime_0x11d(static_cast<uint8_t>(a ^ b));
+                a_out[i] = static_cast<uint8_t>(a ^ t_v);
+                b_out[i] = static_cast<uint8_t>(b ^ t_v);
+            }
+            return;
+        }
+        const uint8_t* src = (a_in != nullptr) ? a_in : b_in;
+        uint8_t* d_three = (a_in != nullptr) ? a_out : b_out;
+        uint8_t* d_two   = (a_in != nullptr) ? b_out : a_out;
+        for (size_t i = 0U; i < len; ++i) {
+            const uint8_t v = src[i];
+            const uint8_t t_v = xtime_0x11d(v);
+            d_three[i] = static_cast<uint8_t>(v ^ t_v);
+            d_two[i]   = t_v;
         }
     }
 
-    // Single-output PFT coupling dst = 0x03 * a_in + 0x02 * b_in via 512-bit ISA-L ec_encode_data.
+    // Optimal 1-multiply single-pass PFT coupling dst = 0x03 * a_in + 0x02 * b_in = a_in ^ 0x02 * (a_in ^ b_in).
     inline void couple_single(
         const uint8_t* a_in,
         const uint8_t* b_in,
         uint8_t* dst,
         size_t len) const noexcept {
-        uint8_t* dsts[1] = {dst};
-        if (a_in != nullptr && b_in != nullptr) {
-            const uint8_t* srcs[2] = {a_in, b_in};
-            isal->encode_matrix(len, 2U, 1U, pft_row0_mat.data(), pft_row0_gftbls.data(), srcs, dsts);
-        } else if (a_in != nullptr) {
-            const uint8_t* srcs[1] = {a_in};
-            isal->encode_matrix(len, 1U, 1U, pft_mul03_mat.data(), pft_mul03_gftbls.data(), srcs, dsts);
-        } else if (b_in != nullptr) {
-            const uint8_t* srcs[1] = {b_in};
-            isal->encode_matrix(len, 1U, 1U, pft_mul02_mat.data(), pft_mul02_gftbls.data(), srcs, dsts);
-        } else {
+        if (a_in == nullptr && b_in == nullptr) {
             std::memset(dst, 0, len);
+            return;
+        }
+        if (a_in != nullptr && b_in != nullptr) {
+            size_t i = 0U;
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+            const __m512i k1d = _mm512_set1_epi8(0x1D);
+            const __m512i kzero = _mm512_setzero_si512();
+            for (; i + 64U <= len; i += 64U) {
+                const __m512i va = _mm512_loadu_si512(a_in + i);
+                const __m512i vb = _mm512_loadu_si512(b_in + i);
+                const __m512i vs = _mm512_xor_si512(va, vb);
+                const __mmask64 m = _mm512_cmpgt_epi8_mask(kzero, vs);
+                const __m512i v2 = _mm512_add_epi8(vs, vs);
+                const __m512i vt = _mm512_xor_si512(v2, _mm512_maskz_mov_epi8(m, k1d));
+                _mm512_storeu_si512(dst + i, _mm512_xor_si512(va, vt));
+            }
+#elif defined(__AVX2__)
+            const __m256i k1d = _mm256_set1_epi8(0x1D);
+            const __m256i kzero = _mm256_setzero_si256();
+            for (; i + 32U <= len; i += 32U) {
+                const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_in + i));
+                const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_in + i));
+                const __m256i vs = _mm256_xor_si256(va, vb);
+                const __m256i m = _mm256_cmpgt_epi8(kzero, vs);
+                const __m256i vt = _mm256_xor_si256(_mm256_add_epi8(vs, vs), _mm256_and_si256(m, k1d));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(va, vt));
+            }
+#elif defined(__aarch64__)
+            const uint8x16_t k1d = vdupq_n_u8(0x1DU);
+            for (; i + 16U <= len; i += 16U) {
+                const uint8x16_t va = vld1q_u8(a_in + i);
+                const uint8x16_t vb = vld1q_u8(b_in + i);
+                const uint8x16_t vs = veorq_u8(va, vb);
+                const uint8x16_t m = vreinterpretq_u8_s8(vcltzq_s8(vreinterpretq_s8_u8(vs)));
+                const uint8x16_t vt = veorq_u8(vaddq_u8(vs, vs), vandq_u8(m, k1d));
+                vst1q_u8(dst + i, veorq_u8(va, vt));
+            }
+#endif
+            for (; i < len; ++i) {
+                const uint8_t a = a_in[i];
+                const uint8_t b = b_in[i];
+                dst[i] = static_cast<uint8_t>(a ^ xtime_0x11d(static_cast<uint8_t>(a ^ b)));
+            }
+            return;
+        }
+        if (a_in != nullptr) {
+            for (size_t i = 0U; i < len; ++i) {
+                const uint8_t a = a_in[i];
+                dst[i] = static_cast<uint8_t>(a ^ xtime_0x11d(a));
+            }
+        } else {
+            for (size_t i = 0U; i < len; ++i) {
+                dst[i] = xtime_0x11d(b_in[i]);
+            }
         }
     }
 
@@ -345,9 +466,7 @@ struct ClayRefCode {
         size_t sub_len) const {
         const size_t shard_len = static_cast<size_t>(alpha) * sub_len;
         const size_t need_b = static_cast<size_t>(n_mother) * shard_len;
-        if (enc_b_buf_.size() < need_b) {
-            enc_b_buf_.resize(need_b, 0U);
-        }
+        ensure_scratch64(enc_b_buf_, need_b);
 
         auto b_ptr = [&](uint32_t m_node, uint32_t z) -> uint8_t* {
             return enc_b_buf_.data() + (static_cast<size_t>(m_node) * alpha + z) * sub_len;
@@ -470,20 +589,15 @@ struct ClayRefCode {
 
     // Exact Dimakis single-node partial repair via 512-bit Intel ISA-L:
     // helper_slices[ext_node][z] MUST be nullptr for every z with digit(z, g_star) != u_star!
-    bool repair_single_from_slices(
+    bool validate_helper_slices(
         uint32_t ext_target,
-        const std::vector<std::vector<const uint8_t*>>& helper_slices,
-        uint8_t* out_shard,
-        const std::vector<uint32_t>& pi,
-        size_t sub_len) const {
+        const std::vector<std::vector<const uint8_t*>>& helper_slices) const {
         if (helper_slices.size() != n) {
             return false;
         }
         const uint32_t m_target = ext_to_mother(ext_target);
         const uint32_t g_star = m_target / r;
         const uint32_t u_star = m_target % r;
-
-        // Enforce strict nullptr guard on unrequested slices and target node.
         for (uint32_t en = 0U; en < n; ++en) {
             if (helper_slices[en].size() != alpha) {
                 return false;
@@ -498,15 +612,30 @@ struct ClayRefCode {
                 }
             }
         }
+        return true;
+    }
+
+    bool repair_single_from_slices(
+        uint32_t ext_target,
+        const std::vector<std::vector<const uint8_t*>>& helper_slices,
+        uint8_t* out_shard,
+        const std::vector<uint32_t>& pi,
+        size_t sub_len,
+        bool check_slices = false) const {
+        if (helper_slices.size() != n) {
+            return false;
+        }
+        if (check_slices && !validate_helper_slices(ext_target, helper_slices)) {
+            return false;
+        }
+        const uint32_t m_target = ext_to_mother(ext_target);
+        const uint32_t g_star = m_target / r;
+        const uint32_t u_star = m_target % r;
 
         const size_t need_bs = static_cast<size_t>(n_mother) * sub_len;
         const size_t need_sb = static_cast<size_t>(r) * sub_len;
-        if (rep_b_slice_.size() < need_bs) {
-            rep_b_slice_.resize(need_bs, 0U);
-        }
-        if (rep_solved_b_.size() < need_sb) {
-            rep_solved_b_.resize(need_sb, 0U);
-        }
+        ensure_scratch64(rep_b_slice_, need_bs);
+        ensure_scratch64(rep_solved_b_, need_sb);
 
         auto get_slice_ptr = [&](uint32_t m_node, uint32_t z) -> const uint8_t* {
             if (!is_real_mother(m_node)) {
@@ -546,17 +675,6 @@ struct ClayRefCode {
                     } else {
                         std::memset(dst_fixed, 0, sub_len);
                     }
-                }
-                for (uint32_t j = 0U; j < zg; ++j) {
-                    const uint32_t m_a = g * r + j;
-                    const uint32_t m_b = g * r + zg;
-                    const uint32_t z_p = set_digit(z, g, j);
-                    // Wait: on plane z, we need B[m_a, z] = 0x03*A[m_a, z] + 0x02*A[m_b, z_p];
-                    // while B[m_b, z] pairs with z_p2 = set_digit(z, g, j_other), NOT z_p!
-                    // So each j != zg on fixed plane z uses couple_single(A[m_a, z], A[m_b, z_p]).
-                    (void)m_a;
-                    (void)m_b;
-                    (void)z_p;
                 }
                 for (uint32_t j = 0U; j < r; ++j) {
                     const uint32_t m_a = g * r + j;
@@ -628,12 +746,8 @@ struct ClayRefCode {
 
         const size_t shard_len = static_cast<size_t>(alpha) * sub_len;
         const size_t need_work = static_cast<size_t>(n_mother) * shard_len;
-        if (dec_a_work_.size() < need_work) {
-            dec_a_work_.resize(need_work, 0U);
-        }
-        if (dec_b_work_.size() < need_work) {
-            dec_b_work_.resize(need_work, 0U);
-        }
+        ensure_scratch64(dec_a_work_, need_work);
+        ensure_scratch64(dec_b_work_, need_work);
 
         auto a_ptr = [&](uint32_t mn, uint32_t z) -> uint8_t* {
             return dec_a_work_.data() + (static_cast<size_t>(mn) * alpha + z) * sub_len;
@@ -1019,6 +1133,7 @@ bool verify_spec_4k_anchors() {
 
 struct CliArgs {
     bool smoke = false;
+    bool allow_scalar = false;
     std::string run_id = "smoke_clay";
     std::string out_axis1;
     std::string out_axis2;
@@ -1031,6 +1146,8 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         const std::string a = argv[i];
         if (a == "--smoke") {
             cli.smoke = true;
+        } else if (a == "--allow-scalar") {
+            cli.allow_scalar = true;
         } else if (a == "--run-id" && i + 1 < argc) {
             cli.run_id = argv[++i];
         } else if (a == "--out-axis1" && i + 1 < argc) {
@@ -1045,7 +1162,7 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
                 return false;
             }
         } else if (a == "--help" || a == "-h") {
-            std::printf("Usage: %s [--smoke] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
+            std::printf("Usage: %s [--smoke] [--allow-scalar] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
             std::exit(0);
         } else {
@@ -1071,7 +1188,7 @@ int main(int argc, char** argv) {
     }
 
     const IsalEcEngine& isal = global_isal_engine();
-    if (!isal.verify_self_test()) {
+    if (!isal.verify_self_test(cli.allow_scalar)) {
         std::fprintf(stderr, "[bench_adapter_clay_ref] ISA-L self-test failed!\n");
         return 2;
     }
@@ -1121,6 +1238,7 @@ int main(int argc, char** argv) {
         ClayRefCode code(gc.k, gc.r);
         const uint64_t s_eff = align_shard_up(gc.s_req, static_cast<uint64_t>(code.alpha) * 64ULL);
         const size_t sub_len = static_cast<size_t>(s_eff / code.alpha);
+        code.preallocate_scratch(sub_len);
 
         const std::vector<ClayLayoutKind> layouts = (gc.r == 4U)
             ? std::vector<ClayLayoutKind>{ClayLayoutKind::CephMsb, ClayLayoutKind::LinearLsb,
@@ -1198,6 +1316,7 @@ int main(int argc, char** argv) {
                 ck.failure_mask = "0";
                 ck.failure_class = "encode";
                 ck.evidence_kind = "MEASURED";
+                ck.model_id = "in_tree_isal_pft_t2_cauchy_model";
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
@@ -1275,6 +1394,9 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                        if (!code.validate_helper_slices(target, slices)) {
+                            return 2;
+                        }
                         if (!cli.smoke && target == 0U) {
                             if (!code.repair_single_from_slices(target, slices, recovered.data(), pi, sub_len)) {
                                 return 2;
@@ -1337,6 +1459,7 @@ int main(int argc, char** argv) {
                         ck.target_node = static_cast<int32_t>(target);
                         ck.target_group = g_star;
                         ck.evidence_kind = "MEASURED";
+                ck.model_id = "in_tree_isal_pft_t2_cauchy_model";
                         char tail[256];
                         std::snprintf(
                             tail, sizeof(tail),
@@ -1387,6 +1510,7 @@ int main(int argc, char** argv) {
                     ck.target_node = 0;
                     ck.target_group = 0;
                     ck.evidence_kind = "MEASURED";
+                ck.model_id = "in_tree_isal_pft_t2_cauchy_model";
                     const uint64_t dist_b = io.logical_bytes + s_eff;
                     char tail[256];
                     std::snprintf(

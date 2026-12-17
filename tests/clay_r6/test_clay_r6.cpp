@@ -25,6 +25,7 @@
 #include "lynx/lynx.h"
 #include "lynx/lynx.hpp"
 #include "core/lynx_internal.hpp"
+#include "integrity/lynx_sha256.hpp"
 #include "profiles/clay_r6/clay_r6_engine.hpp"
 #include "profiles/clay_r6/clay_r6_kernels.hpp"
 
@@ -35,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <thread>
 #include <numeric>
 #include <vector>
@@ -2282,9 +2284,689 @@ void test_stage2_exhaustive_2080_rep2_and_edge_kats() {
     }
 }
 
+
+/* ========================================================================== */
+/* 10. Exhaustive 6-Mother MDS Rank & SHA-256 Certificate (857,760 Patterns)  */
+/* ========================================================================== */
+
+struct CertGf8InvTable {
+    uint8_t inv[256]{};
+};
+
+consteval CertGf8InvTable make_cert_gf8_inv_table() noexcept {
+    CertGf8InvTable t{};
+    for (uint32_t i = 1u; i < 256u; ++i) {
+        t.inv[i] = lynx_internal::e16_gf8_inv_ce(static_cast<uint8_t>(i));
+    }
+    return t;
+}
+
+inline constexpr CertGf8InvTable kCertGf8Inv = make_cert_gf8_inv_table();
+
+inline uint8_t cert_gf8_mul(uint8_t a, uint8_t b) noexcept {
+    return static_cast<uint8_t>(
+        lynx_internal::kGf8Tables.lo[a][b & 0x0Fu] ^
+        lynx_internal::kGf8Tables.hi[a][b >> 4u]);
+}
+
+inline uint8_t cert_gf8_inv(uint8_t a) noexcept {
+    return kCertGf8Inv.inv[a];
+}
+
+inline uint16_t cert_e2_mul(uint16_t x, uint16_t y, uint8_t a0) noexcept {
+    const uint8_t x0 = static_cast<uint8_t>(x & 0xFFu);
+    const uint8_t x1 = static_cast<uint8_t>(x >> 8u);
+    const uint8_t y0 = static_cast<uint8_t>(y & 0xFFu);
+    const uint8_t y1 = static_cast<uint8_t>(y >> 8u);
+    const uint8_t p0 = cert_gf8_mul(x0, y0);
+    const uint8_t p2 = cert_gf8_mul(x1, y1);
+    const uint8_t pm = cert_gf8_mul(static_cast<uint8_t>(x0 ^ x1), static_cast<uint8_t>(y0 ^ y1));
+    const uint8_t r0 = static_cast<uint8_t>(p0 ^ cert_gf8_mul(p2, a0));
+    const uint8_t r1 = static_cast<uint8_t>(pm ^ p0);
+    return static_cast<uint16_t>(static_cast<uint16_t>(r0) | static_cast<uint16_t>(static_cast<uint16_t>(r1) << 8u));
+}
+
+inline uint16_t cert_e2_inv(uint16_t x, uint8_t a0) noexcept {
+    if (x == 0u) return 0u;
+    const uint8_t u0 = static_cast<uint8_t>(x & 0xFFu);
+    const uint8_t u1 = static_cast<uint8_t>(x >> 8u);
+    const uint8_t norm = static_cast<uint8_t>(
+        cert_gf8_mul(u0, static_cast<uint8_t>(u0 ^ u1)) ^
+        cert_gf8_mul(a0, cert_gf8_mul(u1, u1)));
+    const uint8_t inorm = cert_gf8_inv(norm);
+    return static_cast<uint16_t>(
+        static_cast<uint16_t>(cert_gf8_mul(static_cast<uint8_t>(u0 ^ u1), inorm)) |
+        static_cast<uint16_t>(static_cast<uint16_t>(cert_gf8_mul(u1, inorm)) << 8u));
+}
+
+inline uint32_t cert_e4_mul_u(uint32_t x, uint8_t a0) noexcept {
+    const uint8_t x0 = static_cast<uint8_t>(x & 0xFFu);
+    const uint8_t x1 = static_cast<uint8_t>((x >> 8u) & 0xFFu);
+    const uint8_t x2 = static_cast<uint8_t>((x >> 16u) & 0xFFu);
+    const uint8_t x3 = static_cast<uint8_t>((x >> 24u) & 0xFFu);
+    return static_cast<uint32_t>(cert_gf8_mul(a0, x3)) |
+           (static_cast<uint32_t>(x0) << 8u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(x1 ^ x3)) << 16u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(x2 ^ x3)) << 24u);
+}
+
+inline uint32_t cert_e4_scale(uint32_t x, uint8_t c) noexcept {
+    return static_cast<uint32_t>(cert_gf8_mul(static_cast<uint8_t>(x & 0xFFu), c)) |
+           (static_cast<uint32_t>(cert_gf8_mul(static_cast<uint8_t>((x >> 8u) & 0xFFu), c)) << 8u) |
+           (static_cast<uint32_t>(cert_gf8_mul(static_cast<uint8_t>((x >> 16u) & 0xFFu), c)) << 16u) |
+           (static_cast<uint32_t>(cert_gf8_mul(static_cast<uint8_t>((x >> 24u) & 0xFFu), c)) << 24u);
+}
+
+inline uint32_t cert_e4_mul(uint32_t x, uint32_t y, uint8_t a0) noexcept {
+    uint32_t acc = cert_e4_scale(x, static_cast<uint8_t>(y & 0xFFu));
+    uint32_t xu = cert_e4_mul_u(x, a0);
+    acc ^= cert_e4_scale(xu, static_cast<uint8_t>((y >> 8u) & 0xFFu));
+    xu = cert_e4_mul_u(xu, a0);
+    acc ^= cert_e4_scale(xu, static_cast<uint8_t>((y >> 16u) & 0xFFu));
+    xu = cert_e4_mul_u(xu, a0);
+    acc ^= cert_e4_scale(xu, static_cast<uint8_t>((y >> 24u) & 0xFFu));
+    return acc;
+}
+
+inline uint32_t cert_e4_pow256(uint32_t x, uint8_t a0) noexcept {
+    uint32_t r = x;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        r = cert_e4_mul(r, r, a0);
+    }
+    return r;
+}
+
+inline uint32_t cert_e4_inv(uint32_t x, uint8_t a0) noexcept {
+    if (x == 0u) return 0u;
+    const uint32_t x1 = cert_e4_pow256(x, a0);
+    const uint32_t x2 = cert_e4_pow256(x1, a0);
+    const uint32_t x3 = cert_e4_pow256(x2, a0);
+    const uint32_t conj = cert_e4_mul(x1, cert_e4_mul(x2, x3, a0), a0);
+    const uint32_t norm = cert_e4_mul(x, conj, a0);
+    const uint8_t inorm = cert_gf8_inv(static_cast<uint8_t>(norm & 0xFFu));
+    return cert_e4_scale(conj, inorm);
+}
+
+uint16_t cert_det_e2(uint16_t* M, uint32_t n, uint8_t a0) noexcept {
+    uint16_t det = 1u;
+    for (uint32_t c = 0u; c < n; ++c) {
+        uint32_t piv = n;
+        for (uint32_t r = c; r < n; ++r) {
+            if (M[r * n + c] != 0u) {
+                piv = r;
+                break;
+            }
+        }
+        if (piv == n) return 0u;
+        if (piv != c) {
+            for (uint32_t j = c; j < n; ++j) std::swap(M[c * n + j], M[piv * n + j]);
+        }
+        const uint16_t pv = M[c * n + c];
+        det = cert_e2_mul(det, pv, a0);
+        const uint16_t ipv = cert_e2_inv(pv, a0);
+        for (uint32_t r = c + 1u; r < n; ++r) {
+            const uint16_t v = M[r * n + c];
+            if (v == 0u) continue;
+            const uint16_t f = cert_e2_mul(v, ipv, a0);
+            for (uint32_t j = c + 1u; j < n; ++j) {
+                M[r * n + j] = static_cast<uint16_t>(M[r * n + j] ^ cert_e2_mul(f, M[c * n + j], a0));
+            }
+        }
+    }
+    return det;
+}
+
+uint32_t cert_det_e4(uint32_t* M, uint32_t n, uint8_t a0) noexcept {
+    uint32_t det = 1u;
+    for (uint32_t c = 0u; c < n; ++c) {
+        uint32_t piv = n;
+        for (uint32_t r = c; r < n; ++r) {
+            if (M[r * n + c] != 0u) {
+                piv = r;
+                break;
+            }
+        }
+        if (piv == n) return 0u;
+        if (piv != c) {
+            for (uint32_t j = c; j < n; ++j) std::swap(M[c * n + j], M[piv * n + j]);
+        }
+        const uint32_t pv = M[c * n + c];
+        det = cert_e4_mul(det, pv, a0);
+        const uint32_t ipv = cert_e4_inv(pv, a0);
+        for (uint32_t r = c + 1u; r < n; ++r) {
+            const uint32_t v = M[r * n + c];
+            if (v == 0u) continue;
+            const uint32_t f = cert_e4_mul(v, ipv, a0);
+            for (uint32_t j = c + 1u; j < n; ++j) {
+                M[r * n + j] ^= cert_e4_mul(f, M[c * n + j], a0);
+            }
+        }
+    }
+    return det;
+}
+
+bool cert_invert_6x6_gf8(const uint8_t in_m[36], uint8_t out_inv[36], uint8_t* out_det) noexcept {
+    uint8_t aug[6][12]{};
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < 6u; ++c) aug[r][c] = in_m[r * 6u + c];
+        aug[r][6u + r] = 1u;
+    }
+    uint8_t det = 1u;
+    for (uint32_t c = 0u; c < 6u; ++c) {
+        uint32_t piv = 6u;
+        for (uint32_t r = c; r < 6u; ++r) {
+            if (aug[r][c] != 0u) {
+                piv = r;
+                break;
+            }
+        }
+        if (piv == 6u) {
+            *out_det = 0u;
+            return false;
+        }
+        if (piv != c) {
+            for (uint32_t j = c; j < 12u; ++j) std::swap(aug[c][j], aug[piv][j]);
+        }
+        const uint8_t pv = aug[c][c];
+        det = cert_gf8_mul(det, pv);
+        const uint8_t ip = cert_gf8_inv(pv);
+        for (uint32_t j = c; j < 12u; ++j) aug[c][j] = cert_gf8_mul(aug[c][j], ip);
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            if (r != c && aug[r][c] != 0u) {
+                const uint8_t f = aug[r][c];
+                for (uint32_t j = c; j < 12u; ++j) {
+                    aug[r][j] = static_cast<uint8_t>(aug[r][j] ^ cert_gf8_mul(f, aug[c][j]));
+                }
+            }
+        }
+    }
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < 6u; ++c) out_inv[r * 6u + c] = aug[r][6u + c];
+    }
+    *out_det = det;
+    return true;
+}
+
+uint16_t cert_check_shared16_pattern(
+    const lynx_clay_r6::ClayR6EnginePlan& plan,
+    const uint32_t                        E[6]) noexcept {
+    const uint32_t n_m = plan.n_mother;
+    const uint32_t k0  = plan.k0_mother;
+    bool is_e[24]{};
+    int32_t e_loc[24]{};
+    int32_t f_loc[24]{};
+    for (uint32_t i = 0u; i < n_m; ++i) {
+        e_loc[i] = -1;
+        f_loc[i] = -1;
+    }
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        is_e[E[i]]  = true;
+        e_loc[E[i]] = static_cast<int32_t>(i);
+    }
+    uint32_t FE[18]{};
+    uint32_t fc = 0u;
+    for (uint32_t m = 0u; m < n_m; ++m) {
+        if (!is_e[m]) {
+            FE[fc]   = m;
+            f_loc[m] = static_cast<int32_t>(fc);
+            ++fc;
+        }
+    }
+
+    uint8_t VE[36]{};
+    uint8_t VEi[36]{};
+    uint8_t vdet = 0u;
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < 6u; ++c) {
+            VE[r * 6u + c] = plan.V_sys[r][E[c]];
+        }
+    }
+    if (!cert_invert_6x6_gf8(VE, VEi, &vdet)) return 0u;
+
+    uint8_t R_E[6u * 18u]{};
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < k0; ++c) {
+            uint8_t acc = 0u;
+            for (uint32_t q = 0u; q < 6u; ++q) {
+                acc = static_cast<uint8_t>(acc ^ cert_gf8_mul(VEi[r * 6u + q], plan.V_sys[q][FE[c]]));
+            }
+            R_E[r * k0 + c] = acc;
+        }
+    }
+
+    struct MixedPairDesc {
+        uint8_t el;
+        uint8_t fl;
+        uint8_t ze;
+        uint8_t zf;
+    };
+    MixedPairDesc mps[72]{};
+    uint32_t M = 0u;
+    for (uint32_t g = 0u; g < plan.t_groups; ++g) {
+        const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
+        for (uint32_t z = 0u; z < 16u; ++z) {
+            const uint32_t d = (z / st) & 3u;
+            for (uint32_t j = d + 1u; j < 4u; ++j) {
+                const uint32_t n1 = 4u * g + j;
+                const uint32_t z1 = z;
+                const uint32_t n2 = 4u * g + d;
+                const uint32_t z2 = z + (j - d) * st;
+                if (is_e[n1] != is_e[n2]) {
+                    const uint32_t en = is_e[n1] ? n1 : n2;
+                    const uint32_t ze = is_e[n1] ? z1 : z2;
+                    const uint32_t fn = is_e[n1] ? n2 : n1;
+                    const uint32_t zf = is_e[n1] ? z2 : z1;
+                    mps[M++] = {
+                        static_cast<uint8_t>(e_loc[en]),
+                        static_cast<uint8_t>(f_loc[fn]),
+                        static_cast<uint8_t>(ze),
+                        static_cast<uint8_t>(zf)};
+                }
+            }
+        }
+    }
+    if (M == 0u) return static_cast<uint16_t>(vdet);
+
+    uint8_t adj[72][72]{};
+    uint8_t adj_cnt[72]{};
+    int32_t disc[72]{};
+    int32_t low[72]{};
+    bool on_stk[72]{};
+    for (uint32_t m = 0u; m < M; ++m) {
+        disc[m] = -1;
+        low[m]  = -1;
+        for (uint32_t l = 0u; l < M; ++l) {
+            if (mps[m].ze == mps[l].zf &&
+                R_E[static_cast<uint32_t>(mps[m].el) * k0 + static_cast<uint32_t>(mps[l].fl)] != 0u) {
+                adj[m][adj_cnt[m]++] = static_cast<uint8_t>(l);
+            }
+        }
+    }
+
+    uint8_t stk[72]{};
+    uint8_t call_u[72]{};
+    uint8_t call_ei[72]{};
+    uint32_t stk_top  = 0u;
+    uint32_t call_top = 0u;
+    int32_t timer     = 0;
+    const uint8_t a0  = plan.a0_6;
+    const uint8_t ia0 = plan.inv_a0_6;
+    const uint16_t z_inv = static_cast<uint16_t>(1u | static_cast<uint16_t>(static_cast<uint16_t>(ia0) << 8u));
+    uint16_t total_det = static_cast<uint16_t>(vdet);
+    uint16_t scc_mat[72u * 72u]{};
+
+    for (uint32_t root = 0u; root < M; ++root) {
+        if (disc[root] >= 0) continue;
+        disc[root] = timer;
+        low[root]  = timer++;
+        stk[stk_top++] = static_cast<uint8_t>(root);
+        on_stk[root]   = true;
+        call_u[0]      = static_cast<uint8_t>(root);
+        call_ei[0]     = 0u;
+        call_top       = 1u;
+        while (call_top > 0u) {
+            const uint32_t u  = call_u[call_top - 1u];
+            const uint32_t ei = call_ei[call_top - 1u];
+            if (ei < adj_cnt[u]) {
+                call_ei[call_top - 1u] = static_cast<uint8_t>(ei + 1u);
+                const uint32_t v = adj[u][ei];
+                if (disc[v] < 0) {
+                    disc[v] = timer;
+                    low[v]  = timer++;
+                    stk[stk_top++]    = static_cast<uint8_t>(v);
+                    on_stk[v]         = true;
+                    call_u[call_top]  = static_cast<uint8_t>(v);
+                    call_ei[call_top] = 0u;
+                    ++call_top;
+                } else if (on_stk[v] && disc[v] < low[u]) {
+                    low[u] = disc[v];
+                }
+            } else {
+                --call_top;
+                if (call_top > 0u) {
+                    const uint32_t p_u = call_u[call_top - 1u];
+                    if (low[u] < low[p_u]) low[p_u] = low[u];
+                }
+                if (low[u] == disc[u]) {
+                    uint8_t vars[72]{};
+                    uint32_t cnt = 0u;
+                    for (;;) {
+                        const uint8_t w = stk[--stk_top];
+                        on_stk[w] = false;
+                        vars[cnt++] = w;
+                        if (w == u) break;
+                    }
+                    if (cnt > 1u) {
+                        for (uint32_t i = 0u; i < cnt * cnt; ++i) scc_mat[i] = 0u;
+                        for (uint32_t i = 0u; i < cnt; ++i) scc_mat[i * cnt + i] = 1u;
+                        for (uint32_t i = 0u; i < cnt; ++i) {
+                            const uint32_t m_i = vars[i];
+                            for (uint32_t j = 0u; j < cnt; ++j) {
+                                const uint32_t l_j = vars[j];
+                                if (mps[m_i].ze == mps[l_j].zf) {
+                                    const uint8_t rc = R_E[static_cast<uint32_t>(mps[m_i].el) * k0 +
+                                                           static_cast<uint32_t>(mps[l_j].fl)];
+                                    if (rc != 0u) {
+                                        scc_mat[i * cnt + j] = static_cast<uint16_t>(
+                                            scc_mat[i * cnt + j] ^ cert_e2_mul(static_cast<uint16_t>(rc), z_inv, a0));
+                                    }
+                                }
+                            }
+                        }
+                        const uint16_t sd = cert_det_e2(scc_mat, cnt, a0);
+                        if (sd == 0u) return 0u;
+                        total_det = cert_e2_mul(total_det, sd, a0);
+                    }
+                }
+            }
+        }
+    }
+    return total_det;
+}
+
+/*
+ * Exact Zariski / exterior-square determinant for FLAT64_R6 operator
+ * L(X) = X + z * B * X^T over E_d (d in {2, 4}):
+ *   det_{E_d}(L) = det_{E_d}(I_{gE} + z B) * det_{E_d}(I_{C(gE,2)} + z^2 (\wedge^2 B)).
+ */
+bool cert_check_flat64_pattern_vsys(
+    const uint8_t  V_sys[6][30],
+    uint32_t       k,
+    uint32_t       deg,
+    uint8_t        a0_6,
+    uint8_t        a0_4,
+    const uint32_t E[6],
+    uint32_t*      out_d6,
+    uint32_t*      out_d4) noexcept {
+    uint8_t VE[36]{};
+    uint8_t VEi[36]{};
+    uint8_t vdet = 0u;
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < 6u; ++c) VE[r * 6u + c] = V_sys[r][E[c]];
+    }
+    if (!cert_invert_6x6_gf8(VE, VEi, &vdet)) return false;
+
+    uint32_t dets[2] = {vdet, vdet};
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        const uint32_t a = (ci == 0u) ? 6u : 4u;
+        const uint8_t a0 = (ci == 0u) ? a0_6 : a0_4;
+        uint32_t act[6]{};
+        uint32_t gE = 0u;
+        for (uint32_t g = 0u; g < a; ++g) {
+            bool has = false;
+            for (uint32_t e = 0u; e < 6u; ++e) {
+                if (E[e] < k && (E[e] % a) == g) has = true;
+            }
+            if (has) act[gE++] = g;
+        }
+        if (gE == 0u) continue;
+
+        uint8_t B[6][6]{};
+        for (uint32_t gi = 0u; gi < gE; ++gi) {
+            const uint32_t g = act[gi];
+            for (uint32_t pi = 0u; pi < gE; ++pi) {
+                const uint32_t p_col = act[pi];
+                uint8_t acc = 0u;
+                for (uint32_t e = 0u; e < 6u; ++e) {
+                    if (E[e] < k && (E[e] % a) == g) acc = static_cast<uint8_t>(acc ^ VEi[e * 6u + p_col]);
+                }
+                B[gi][pi] = acc;
+            }
+        }
+
+        uint8_t pr_i[15]{};
+        uint8_t pr_j[15]{};
+        uint32_t np = 0u;
+        for (uint32_t i = 0u; i < gE; ++i) {
+            for (uint32_t j = i + 1u; j < gE; ++j) {
+                pr_i[np] = static_cast<uint8_t>(i);
+                pr_j[np] = static_cast<uint8_t>(j);
+                ++np;
+            }
+        }
+
+        if (deg == 2u) {
+            uint16_t M1[36]{};
+            for (uint32_t i = 0u; i < gE; ++i) {
+                M1[i * gE + i] = 1u;
+                for (uint32_t j = 0u; j < gE; ++j) {
+                    M1[i * gE + j] = static_cast<uint16_t>(
+                        M1[i * gE + j] ^ static_cast<uint16_t>(static_cast<uint16_t>(B[i][j]) << 8u));
+                }
+            }
+            const uint16_t d1 = cert_det_e2(M1, gE, a0);
+            if (d1 == 0u) return false;
+            uint16_t d2 = 1u;
+            if (np > 0u) {
+                uint16_t M2[225]{};
+                for (uint32_t r = 0u; r < np; ++r) {
+                    M2[r * np + r] = 1u;
+                    const uint32_t i = pr_i[r];
+                    const uint32_t j = pr_j[r];
+                    for (uint32_t c = 0u; c < np; ++c) {
+                        const uint32_t p_a = pr_i[c];
+                        const uint32_t q_b = pr_j[c];
+                        const uint8_t minor2 = static_cast<uint8_t>(
+                            cert_gf8_mul(B[i][p_a], B[j][q_b]) ^
+                            cert_gf8_mul(B[i][q_b], B[j][p_a]));
+                        if (minor2 != 0u) {
+                            const uint16_t z2_scaled = static_cast<uint16_t>(
+                                static_cast<uint16_t>(cert_gf8_mul(minor2, a0)) |
+                                static_cast<uint16_t>(static_cast<uint16_t>(minor2) << 8u));
+                            M2[r * np + c] = static_cast<uint16_t>(M2[r * np + c] ^ z2_scaled);
+                        }
+                    }
+                }
+                d2 = cert_det_e2(M2, np, a0);
+                if (d2 == 0u) return false;
+            }
+            dets[ci] = cert_e2_mul(static_cast<uint16_t>(vdet), cert_e2_mul(d1, d2, a0), a0);
+        } else {
+            uint32_t M1[36]{};
+            for (uint32_t i = 0u; i < gE; ++i) {
+                M1[i * gE + i] = 1u;
+                for (uint32_t j = 0u; j < gE; ++j) {
+                    M1[i * gE + j] ^= (static_cast<uint32_t>(B[i][j]) << 8u);
+                }
+            }
+            const uint32_t d1 = cert_det_e4(M1, gE, a0);
+            if (d1 == 0u) return false;
+            uint32_t d2 = 1u;
+            if (np > 0u) {
+                uint32_t M2[225]{};
+                for (uint32_t r = 0u; r < np; ++r) {
+                    M2[r * np + r] = 1u;
+                    const uint32_t i = pr_i[r];
+                    const uint32_t j = pr_j[r];
+                    for (uint32_t c = 0u; c < np; ++c) {
+                        const uint32_t p_a = pr_i[c];
+                        const uint32_t q_b = pr_j[c];
+                        const uint8_t minor2 = static_cast<uint8_t>(
+                            cert_gf8_mul(B[i][p_a], B[j][q_b]) ^
+                            cert_gf8_mul(B[i][q_b], B[j][p_a]));
+                        if (minor2 != 0u) {
+                            M2[r * np + c] ^= (static_cast<uint32_t>(minor2) << 16u);
+                        }
+                    }
+                }
+                d2 = cert_det_e4(M2, np, a0);
+                if (d2 == 0u) return false;
+            }
+            dets[ci] = cert_e4_mul(static_cast<uint32_t>(vdet), cert_e4_mul(d1, d2, a0), a0);
+        }
+    }
+    *out_d6 = dets[0];
+    *out_d4 = dets[1];
+    return true;
+}
+
+void test_exhaustive_all_mothers_mds_certificate() {
+    /*
+     * Negative control lock on fast exterior-square determinant:
+     * Naive Cauchy outer G on 16+6 with E_2 (a0 = 0x20) at E = {0, 5, 9, 13, 18, 19}
+     * MUST be rejected as singular (rank < 72).
+     */
+    {
+        uint8_t V_cau[6][30]{};
+        for (uint32_t p = 0u; p < 6u; ++p) {
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                V_cau[p][j] = gf256_inv_oracle(static_cast<uint8_t>((16u + p) ^ j));
+            }
+            V_cau[p][16u + p] = 1u;
+        }
+        const uint32_t E_bad[6] = {0u, 5u, 9u, 13u, 18u, 19u};
+        uint32_t d6 = 0u;
+        uint32_t d4 = 0u;
+        REQUIRE(!cert_check_flat64_pattern_vsys(V_cau, 16u, 2u, 0x20u, 0x20u, E_bad, &d6, &d4));
+    }
+
+    struct MotherSpec {
+        const char* label;
+        LynxProfile profile;
+        uint32_t    k;
+        uint32_t    n;
+        std::size_t expected_patterns;
+    };
+    const MotherSpec specs[6] = {
+        {"SHARED16_10p6_N16", static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 10u, 16u,   8008u},
+        {"SHARED16_14p6_N20", static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 14u, 20u,  38760u},
+        {"SHARED16_18p6_N24", static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 18u, 24u, 134596u},
+        {"FLAT64_10p6_N16",   static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   10u, 16u,   8008u},
+        {"FLAT64_16p6_N22",   static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   16u, 22u,  74613u},
+        {"FLAT64_24p6_N30",   static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   24u, 30u, 593775u},
+    };
+
+    lynx_internal::integrity::Sha256Ctx global_sha{};
+    lynx_internal::integrity::sha256_init(&global_sha);
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const uint32_t nth = (hw == 0u) ? 4u : ((hw > 8u) ? 8u : hw);
+    std::size_t grand_total = 0u;
+    std::size_t wide_802984 = 0u;
+
+    for (uint32_t si = 0u; si < 6u; ++si) {
+        const MotherSpec& sp = specs[si];
+        const lynx_config_t cfg = (sp.profile == LYNX_PROFILE_SHARED16_R6)
+                                      ? lynx::make_shared16_r6_config(sp.k, 32768u)
+                                      : lynx::make_flat64_r6_config(sp.k, 32768u);
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        lynx_clay_r6::ClayR6EnginePlan eplan{};
+        REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg, LYNX_ISA_AUTO, info.wire_hash, &eplan) == LYNX_SUCCESS);
+        REQUIRE(eplan.n == sp.n && eplan.n_mother == sp.n && eplan.k0_mother == sp.k);
+
+        std::vector<uint32_t> pats;
+        pats.reserve(sp.expected_patterns * 6u);
+        for (uint32_t e0 = 0u; e0 + 5u < sp.n; ++e0) {
+            for (uint32_t e1 = e0 + 1u; e1 + 4u < sp.n; ++e1) {
+                for (uint32_t e2 = e1 + 1u; e2 + 3u < sp.n; ++e2) {
+                    for (uint32_t e3 = e2 + 1u; e3 + 2u < sp.n; ++e3) {
+                        for (uint32_t e4 = e3 + 1u; e4 + 1u < sp.n; ++e4) {
+                            for (uint32_t e5 = e4 + 1u; e5 < sp.n; ++e5) {
+                                pats.push_back(e0);
+                                pats.push_back(e1);
+                                pats.push_back(e2);
+                                pats.push_back(e3);
+                                pats.push_back(e4);
+                                pats.push_back(e5);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const std::size_t total = pats.size() / 6u;
+        REQUIRE(total == sp.expected_patterns);
+
+        std::vector<uint64_t> witnesses(total, 0ULL);
+        std::atomic<bool> all_ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(nth);
+        for (uint32_t tid = 0u; tid < nth; ++tid) {
+            workers.emplace_back([&, tid]() {
+                const std::size_t b = (static_cast<std::size_t>(tid) * total) / nth;
+                const std::size_t e = (static_cast<std::size_t>(tid + 1u) * total) / nth;
+                for (std::size_t idx = b; idx < e; ++idx) {
+                    const uint32_t* E_ptr = &pats[idx * 6u];
+                    if (sp.profile == LYNX_PROFILE_SHARED16_R6) {
+                        const uint16_t d = cert_check_shared16_pattern(eplan, E_ptr);
+                        if (d == 0u) {
+                            all_ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                        witnesses[idx] = static_cast<uint64_t>(d);
+                    } else {
+                        uint32_t d6 = 0u;
+                        uint32_t d4 = 0u;
+                        if (!cert_check_flat64_pattern_vsys(
+                                eplan.V_sys, eplan.k, eplan.symbol_bytes,
+                                eplan.a0_6, eplan.a0_4, E_ptr, &d6, &d4) ||
+                            d6 == 0u || d4 == 0u) {
+                            all_ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                        witnesses[idx] = (static_cast<uint64_t>(d6) << 32u) | static_cast<uint64_t>(d4);
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        REQUIRE(all_ok.load(std::memory_order_relaxed));
+
+        lynx_internal::integrity::Sha256Ctx m_sha{};
+        lynx_internal::integrity::sha256_init(&m_sha);
+        for (std::size_t idx = 0u; idx < total; ++idx) {
+            const uint32_t* E_ptr = &pats[idx * 6u];
+            uint8_t rec[16];
+            rec[0] = static_cast<uint8_t>(si);
+            for (uint32_t j = 0u; j < 6u; ++j) rec[1u + j] = static_cast<uint8_t>(E_ptr[j]);
+            rec[7] = static_cast<uint8_t>(eplan.symbol_bytes);
+            const uint64_t w = witnesses[idx];
+            for (uint32_t b_i = 0u; b_i < 8u; ++b_i) {
+                rec[8u + b_i] = static_cast<uint8_t>((w >> (8u * b_i)) & 0xFFu);
+            }
+            lynx_internal::integrity::sha256_update(&m_sha, rec, sizeof(rec));
+            lynx_internal::integrity::sha256_update(&global_sha, rec, sizeof(rec));
+        }
+        uint8_t md[32]{};
+        lynx_internal::integrity::sha256_final(&m_sha, md);
+        std::printf("  [MDS-CERT] %-18s : %7zu / %7zu full-rank | sha256=",
+                    sp.label, total, total);
+        for (uint32_t b_i = 0u; b_i < 16u; ++b_i) std::printf("%02x", md[b_i]);
+        std::printf("...\n");
+
+        grand_total += total;
+        if (si == 2u || si == 4u || si == 5u) {
+            wide_802984 += total;
+        }
+    }
+
+    REQUIRE(wide_802984 == 802984u);
+    REQUIRE(grand_total == 857760u);
+
+    uint8_t gmd[32]{};
+    lynx_internal::integrity::sha256_final(&global_sha, gmd);
+    char ghex[65]{};
+    for (uint32_t b_i = 0u; b_i < 32u; ++b_i) {
+        std::snprintf(&ghex[2u * b_i], 3u, "%02x", gmd[b_i]);
+    }
+    static constexpr const char* kExpectedGlobalMdsCertSha256 =
+        "883176b3cb8151bc6ad071462c276453e4419bc759a458e0d8b97339955702f9";
+    std::printf("  [MDS-CERT] ALL 6 MOTHERS VERIFIED (%zu total, %zu wide >10+6) | cert_sha256=%s\n",
+                grand_total, wide_802984, ghex);
+    REQUIRE(std::strcmp(ghex, kExpectedGlobalMdsCertSha256) == 0);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--mds-mothers") == 0) {
+        std::printf("[clay_r6_mds_mothers] Exhaustive 6-mother MDS rank & SHA-256 certificate (857,760 patterns, incl. 802,984 >10+6)...\n");
+        test_exhaustive_all_mothers_mds_certificate();
+        std::printf("[clay_r6_mds_mothers] ALL TESTS PASSED (%" PRIu64 " assertions verified, 0 failures)!\n", g_checks);
+        return 0;
+    }
+
     std::printf("[clay_r6] 1/8 Wire descriptor, recommender & validation hygiene...\n");
     test_wire_and_validation();
 

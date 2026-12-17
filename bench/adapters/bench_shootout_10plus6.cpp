@@ -788,17 +788,17 @@ int main(int argc, char** argv) {
                     }
 
                     auto run_one = [&](size_t sl) {
-                        LrcRepairPlan rp{};
-                        (void)lrc_plan_repair(le.plan, erased, ecnt, &rp);
                         const uint8_t* hp[kN]{};  // nullptr-poisoned non-helpers!
                         const uint8_t* base = shard_ring.data() + sl * kN * S;
                         for (uint32_t nd = 0U; nd < kN; ++nd) {
-                            if (rp.helper_mask[nd] != 0U) hp[nd] = base + static_cast<size_t>(nd) * S;
+                            if (rp_check.helper_mask[nd] != 0U) hp[nd] = base + static_cast<size_t>(nd) * S;
                         }
                         uint8_t* outs[6];
                         uint8_t* obase = out_ring.data() + sl * kRTotal * S;
                         for (uint32_t e = 0U; e < ecnt; ++e) outs[e] = obase + static_cast<size_t>(e) * S;
-                        (void)lrc_repair_subpackets(le.plan, kt, erased, ecnt, hp, outs, S, ws.data(), rep_ws_b);
+                        if (lrc_repair_subpackets(le.plan, kt, erased, ecnt, hp, outs, S, ws.data(), rep_ws_b) != LYNX_SUCCESS) {
+                            std::abort();
+                        }
                     };
 
                     // Bit-exact preflight on slot 0
@@ -1056,7 +1056,7 @@ int main(int argc, char** argv) {
                         rex.struct_size = sizeof(rex);
                         rex.workers = 1U;
                         rex.workspace = lynx_rw_t{rws.data(), rws_cap};
-                        (void)lynx_repair_from_slices(r6_plan, bnd.plan, &rin, &rout, &rex);
+                        if (lynx_repair_from_slices(r6_plan, bnd.plan, &rin, &rout, &rex) != LYNX_SUCCESS) { std::abort(); }
                     };
 
                     std::memset(out_ring.data(), 0x66, static_cast<size_t>(ecnt) * S);

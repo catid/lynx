@@ -94,4 +94,5 @@ if(LYNX_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/clay_r6/test_c
         target_compile_definitions(test_clay_r6 PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=0)
     endif()
     add_test(NAME clay_r6 COMMAND test_clay_r6)
+    add_test(NAME clay_r6_mds_mothers COMMAND test_clay_r6 --mds-mothers)
 endif()

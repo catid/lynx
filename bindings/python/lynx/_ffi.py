@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import threading
 from ctypes import (
     POINTER,
     Structure,
@@ -402,6 +403,7 @@ assert ctypes.sizeof(LynxErrorReport) == 88
 
 
 _LIB: ctypes.CDLL | None = None
+_LOAD_LOCK = threading.Lock()
 
 
 def _candidate_paths() -> list[Path]:
@@ -434,7 +436,14 @@ def load_lib() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
         return _LIB
+    with _LOAD_LOCK:
+        if _LIB is not None:
+            return _LIB
+        return _load_lib_locked()
 
+
+def _load_lib_locked() -> ctypes.CDLL:
+    global _LIB
     lib: ctypes.CDLL | None = None
     last_err: Exception | None = None
     for path in _candidate_paths():
@@ -457,6 +466,11 @@ def load_lib() -> ctypes.CDLL:
     # Configure exact C11 signatures.
     lib.lynx_abi_version.argtypes = []
     lib.lynx_abi_version.restype = c_uint32
+    loaded_abi = int(lib.lynx_abi_version())
+    if (loaded_abi >> 16) != (LYNX_ABI_VERSION >> 16):
+        raise RuntimeError(
+            f"liblynx major ABI mismatch: loaded 0x{loaded_abi:08x}, expected 0x{LYNX_ABI_VERSION:08x}"
+        )
 
     lib.lynx_result_string.argtypes = [c_int32]
     lib.lynx_result_string.restype = c_char_p

@@ -238,11 +238,17 @@ LYNX_NOINLINE void clay_r6_e2_lincomb_128_scalar(
                 }
             }
             for (std::size_t c = 0u; c < cols; ++c) {
+                uint8_t k_or = 0u;
+                for (std::size_t r = 0u; r < nr; ++r) {
+                    k_or |= rows[r][c].kind;
+                }
+                if (k_or == 0u) continue;
                 const uint8_t xl = srcs[c][blk + k];
                 const uint8_t xh = srcs[c][blk + 64u + k];
                 const uint8_t xy = static_cast<uint8_t>(xl ^ xh);
                 for (std::size_t r = 0u; r < nr; ++r) {
                     const ClayR6E2Coeff cf = rows[r][c];
+                    if (cf.kind == 0u) continue;
                     const uint8_t p = sc_mul(cf.c0, xl);
                     al[r] = static_cast<uint8_t>(al[r] ^ p ^ sc_mul(cf.c1, xh));
                     ah[r] = static_cast<uint8_t>(ah[r] ^ p ^ sc_mul(cf.c2, xy));

@@ -835,6 +835,11 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_scalar(
                 dst_r[r] = (mode == 0u) ? (job.out_ptrs[r] + off) : acc_buf[r];
                 std::memset(dst_r[r], 0, tlen);
             }
+            if (mode == 1u) {
+                for (uint32_t j = n_rows; j < 4u; ++j) {
+                    std::memset(acc_buf[j], 0, tlen);
+                }
+            }
             for (std::size_t k = 0u; k < job.n_single; ++k) {
                 scalar_muladd_rows(dst_r, job.single_ptrs[k] + off, job.single_w + k * 4u, n_rows, tlen);
             }

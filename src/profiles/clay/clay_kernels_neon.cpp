@@ -1067,8 +1067,12 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_neon(
         for (; i < len; ++i) {
             uint8_t acc[4] = {0u, 0u, 0u, 0u};
             for (std::size_t c = 0u; c < t.n_cols; ++c) {
-                const uint8_t x = t.col_ptrs[c][i];
                 const uint8_t* w = t.col_w + c * 4u;
+                const uint8_t w_or = static_cast<uint8_t>(
+                    w[0] | ((n_rows > 1u) ? w[1] : 0u) |
+                    ((n_rows > 2u) ? w[2] : 0u) | ((n_rows > 3u) ? w[3] : 0u));
+                if (w_or == 0u) continue;
+                const uint8_t x = t.col_ptrs[c][i];
                 for (uint32_t r = 0u; r < n_rows; ++r)
                     if (w[r] != 0u) acc[r] = static_cast<uint8_t>(acc[r] ^ neon_gf8_byte(w[r], x));
             }

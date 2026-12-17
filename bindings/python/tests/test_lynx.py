@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import unittest
 
 import lynx
@@ -225,6 +226,76 @@ class TestLynxBindings(unittest.TestCase):
                         for idx, e in enumerate(erased):
                             self.assertEqual(bytes(rec_s[idx]), shards[e])
                             self.assertEqual(bytes(rec_f[idx]), shards[e])
+
+    def test_multithreaded_shared_plan_schedule_and_workspace_safety(self) -> None:
+        from lynx import _ffi
+
+        cfg_small = lynx.Config.shared16_r6(10, 4096)
+        cfg_large = lynx.Config.shared16_r6(10, 65536)
+        with (
+            lynx.Plan(cfg_small) as plan_s,
+            lynx.Plan(cfg_large) as plan_l,
+            lynx.Workspace(0) as shared_ws,
+        ):
+            data_s = [make_shard(i + 1, 4096) for i in range(10)]
+            par_s = plan_s.encode(data_s, ws=shared_ws)
+            shards_s = [bytes(x) for x in (data_s + par_s)]
+
+            data_l = [make_shard(i + 31, 65536) for i in range(10)]
+            par_l = plan_l.encode(data_l, ws=shared_ws)
+            shards_l = [bytes(x) for x in (data_l + par_l)]
+
+            with (
+                plan_s.plan_repair((0, 5), (0, 5)) as sched_s,
+                plan_l.plan_repair((2, 11), (2, 11)) as sched_l,
+            ):
+                # Cross-plan schedule misuse rejected cleanly
+                with self.assertRaises(lynx.LynxError) as ctx_cross:
+                    plan_s.repair_shards(sched_l, shards_s, ws=shared_ws)
+                self.assertEqual(ctx_cross.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
+                # In-flight pin prevents Plan.close() and RepairSchedule.close() from UAF
+                with plan_l._pin(), sched_l._pin(expected_parent=plan_l):
+                    with self.assertRaises(lynx.LynxError) as ctx_pc:
+                        plan_l.close()
+                    self.assertEqual(ctx_pc.exception.code, _ffi.LYNX_BAD_STATE)
+                    with self.assertRaises(lynx.LynxError) as ctx_sc:
+                        sched_l.close()
+                    self.assertEqual(ctx_sc.exception.code, _ffi.LYNX_BAD_STATE)
+
+                barrier = threading.Barrier(8)
+                errors: list[BaseException] = []
+                err_lock = threading.Lock()
+
+                def worker(tid: int) -> None:
+                    try:
+                        barrier.wait(timeout=10.0)
+                        for it in range(12):
+                            if ((tid + it) & 1) == 0:
+                                p = plan_s.encode(data_s, ws=shared_ws)
+                                self.assertEqual([bytes(x) for x in p], shards_s[10:])
+                                rec = plan_s.repair_shards(sched_s, shards_s, ws=shared_ws)
+                                self.assertEqual(bytes(rec[0]), shards_s[0])
+                                self.assertEqual(bytes(rec[1]), shards_s[5])
+                            else:
+                                rec_l = plan_l.repair_flat(sched_l, shards_l, ws=shared_ws)
+                                self.assertEqual(bytes(rec_l[0]), shards_l[2])
+                                self.assertEqual(bytes(rec_l[1]), shards_l[11])
+                                plan_l.verify(shards_l, ws=shared_ws)
+                            if (it % 4) == 3 and tid == 0:
+                                shared_ws.close()
+                    except BaseException as exc:  # noqa: BLE001
+                        with err_lock:
+                            errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=30.0)
+                    self.assertFalse(th.is_alive())
+                if errors:
+                    raise errors[0]
 
 
 if __name__ == "__main__":

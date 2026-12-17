@@ -11,6 +11,7 @@ using namespace lynx_bench;
 
 struct CliArgs {
     bool smoke = false;
+    bool allow_scalar = false;
     std::string run_id = "smoke_ceph_lrc";
     std::string out_axis1;
     std::string out_axis2;
@@ -23,6 +24,8 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
         const std::string a = argv[i];
         if (a == "--smoke") {
             cli.smoke = true;
+        } else if (a == "--allow-scalar") {
+            cli.allow_scalar = true;
         } else if (a == "--run-id" && i + 1 < argc) {
             cli.run_id = argv[++i];
         } else if (a == "--out-axis1" && i + 1 < argc) {
@@ -37,7 +40,7 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
                 return false;
             }
         } else if (a == "--help" || a == "-h") {
-            std::printf("Usage: %s [--smoke] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
+            std::printf("Usage: %s [--smoke] [--allow-scalar] [--run-id ID] [--out-axis1 CSV] [--out-axis2 CSV] [--out-axis5 CSV] [--pin-cpu N]\n",
                         argv[0]);
             std::exit(0);
         } else {
@@ -62,7 +65,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const IsalEcEngine& isal = global_isal_engine();
-    if (!isal.verify_self_test() || !verify_ceph_d_h_plus_1_reference()) {
+    if (!isal.verify_self_test(cli.allow_scalar) || !verify_ceph_d_h_plus_1_reference()) {
         return 2;
     }
 

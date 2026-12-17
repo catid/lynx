@@ -96,7 +96,7 @@ Moreover, given one uncoupled data coordinate $`D`$ and the coupled parity coord
 P = D \oplus a_0^{-1} z\, U, \qquad A' = U \oplus P.
 ```
 
-Because $`z \notin \mathbb{F}_{2^8}`$ while all outer Vandermonde entries lie in $`\mathbb{F}_{2^8}`$, every coupled $`6`$-erasure system decomposes into Tarjan strongly connected components over $`E_2`$ that remain nonsingular across all $`\binom{16}{6} = 8{,}008`$ patterns on `10+6` (verified on real payloads in `test_clay_r6.cpp`) and all $`\binom{24}{6} = 134{,}596`$ patterns up to `18+6`.
+Because $`z \notin \mathbb{F}_{2^8}`$ while all outer Vandermonde entries lie in $`\mathbb{F}_{2^8}`$, every coupled $`6`$-erasure system decomposes into Tarjan strongly connected components over $`E_2`$ that remain nonsingular across all $`\binom{16}{6} = 8{,}008`$ patterns on `10+6` (verified on real payloads in `test_clay_r6.cpp`), all $`\binom{20}{6} = 38{,}760`$ patterns on `14+6`, and all $`\binom{24}{6} = 134{,}596`$ patterns up to `18+6` (all `857,760` patterns across the six `SHARED16_R6` and `FLAT64_R6` mother codes are rank-certified in CTest `clay_r6_mds_mothers` under locked SHA-256 certificate `883176b3cb8151bc6ad071462c276453e4419bc759a458e0d8b97339955702f9`, backed by compile-time `consteval` Rabin irreducibility `static_assert`s on every $`E_2`$ and $`E_4`$ modulus).
 
 ### All-Node Symmetric Repair, `Shared-Rotate` Layouts & Centralized 2-Loss Repair
 

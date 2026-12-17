@@ -332,6 +332,133 @@ inline constexpr uint8_t kE16Inv07  = e16_gf8_inv_ce(0x07u);
 static_assert(kE16Inv06 == 0x7Au && e16_gf8_mul_ce(0x06u, kE16Inv06) == 1u, "0x06 * inv(0x06) == 1 in GF(2^8) 0x11D");
 static_assert(kE16Inv07 == 0xBAu && e16_gf8_mul_ce(0x07u, kE16Inv07) == 1u, "0x07 * 0xBA == 1 in GF(2^8) 0x11D");
 
+/*
+ * Compile-time Rabin irreducibility test for monic power-of-two degree
+ * polynomials f(z) = z^{Deg} + sum_{i=0}^{Deg-1} c[i] z^i over GF(2^8) (0x11D).
+ * Uses characteristic-2 linear squaring (sum c_i z^i)^2 = sum c_i^2 z^{2i}
+ * and e16_gf8_mul_ce (~30,000 constexpr steps total across all assertions).
+ */
+template <std::size_t Deg>
+struct CeGf256PolyMod {
+    uint8_t c[Deg + 1u]{};
+};
+
+template <std::size_t Deg>
+consteval CeGf256PolyMod<Deg> ce_gf256_poly_sq_mod(
+    const CeGf256PolyMod<Deg>& a,
+    const CeGf256PolyMod<Deg>& mod_f) noexcept {
+    uint8_t prod[2u * Deg]{};
+    for (std::size_t i = 0u; i < Deg; ++i) {
+        if (a.c[i] != 0u) {
+            prod[2u * i] = e16_gf8_mul_ce(a.c[i], a.c[i]);
+        }
+    }
+    for (std::size_t d = 2u * Deg - 1u; d >= Deg; --d) {
+        const uint8_t lead = prod[d];
+        if (lead != 0u) {
+            const std::size_t shift = d - Deg;
+            prod[d] = 0u;
+            for (std::size_t k = 0u; k < Deg; ++k) {
+                if (mod_f.c[k] != 0u) {
+                    prod[shift + k] = static_cast<uint8_t>(
+                        prod[shift + k] ^ e16_gf8_mul_ce(lead, mod_f.c[k]));
+                }
+            }
+        }
+    }
+    CeGf256PolyMod<Deg> out{};
+    for (std::size_t i = 0u; i < Deg; ++i) out.c[i] = prod[i];
+    return out;
+}
+
+template <std::size_t Deg>
+consteval bool ce_gf256_poly_gcd_is_one(
+    CeGf256PolyMod<Deg> a,
+    CeGf256PolyMod<Deg> b) noexcept {
+    auto deg_of = [](const CeGf256PolyMod<Deg>& p_in) noexcept -> int {
+        for (int i = static_cast<int>(Deg); i >= 0; --i) {
+            if (p_in.c[static_cast<std::size_t>(i)] != 0u) return i;
+        }
+        return -1;
+    };
+    while (true) {
+        const int db = deg_of(b);
+        if (db < 0) return deg_of(a) == 0;
+        if (db == 0) return true;
+        int da = deg_of(a);
+        const uint8_t inv_lb = e16_gf8_inv_ce(b.c[static_cast<std::size_t>(db)]);
+        while (da >= db) {
+            const uint8_t scale = e16_gf8_mul_ce(a.c[static_cast<std::size_t>(da)], inv_lb);
+            const std::size_t shift = static_cast<std::size_t>(da - db);
+            for (int k = 0; k <= db; ++k) {
+                const std::size_t uk = static_cast<std::size_t>(k);
+                a.c[shift + uk] = static_cast<uint8_t>(
+                    a.c[shift + uk] ^ e16_gf8_mul_ce(scale, b.c[uk]));
+            }
+            da = deg_of(a);
+        }
+        const CeGf256PolyMod<Deg> tmp = a;
+        a = b;
+        b = tmp;
+    }
+}
+
+template <std::size_t Deg>
+consteval bool rabin_irreducible_gf256_pow2(const CeGf256PolyMod<Deg>& f) noexcept {
+    static_assert(Deg >= 2u && (Deg & (Deg - 1u)) == 0u, "Deg must be a power of 2 >= 2");
+    if (f.c[Deg] != 1u || f.c[0] == 0u) return false;
+    CeGf256PolyMod<Deg> h{};
+    h.c[1] = 1u; /* h(z) = z */
+    const std::size_t half_sq = 8u * (Deg / 2u);
+    for (std::size_t s = 0u; s < half_sq; ++s) {
+        h = ce_gf256_poly_sq_mod<Deg>(h, f);
+    }
+    CeGf256PolyMod<Deg> h_minus_z = h;
+    h_minus_z.c[1] = static_cast<uint8_t>(h_minus_z.c[1] ^ 1u);
+    if (!ce_gf256_poly_gcd_is_one<Deg>(f, h_minus_z)) return false;
+    for (std::size_t s = 0u; s < half_sq; ++s) {
+        h = ce_gf256_poly_sq_mod<Deg>(h, f);
+    }
+    if (h.c[1] != 1u) return false;
+    for (std::size_t i = 0u; i < Deg; ++i) {
+        if (i != 1u && h.c[i] != 0u) return false;
+    }
+    return true;
+}
+
+/* Compile-time Rabin proofs for all shipped Lynx extension moduli over GF(2^8) (0x11D): */
+static_assert(
+    rabin_irreducible_gf256_pow2<2u>(CeGf256PolyMod<2u>{{0x20u, 1u, 1u}}),
+    "E_2 modulus z^2 + z + 0x20 must be irreducible over GF(2^8) 0x11D");
+static_assert(
+    rabin_irreducible_gf256_pow2<2u>(CeGf256PolyMod<2u>{{0x23u, 1u, 1u}}),
+    "E_2 modulus z^2 + z + 0x23 must be irreducible over GF(2^8) 0x11D");
+static_assert(
+    rabin_irreducible_gf256_pow2<4u>(CeGf256PolyMod<4u>{{0x06u, 0u, 1u, 1u, 1u}}),
+    "E_4 modulus u^4 + u^3 + u^2 + 0x06 must be irreducible over GF(2^8) 0x11D");
+static_assert(
+    rabin_irreducible_gf256_pow2<16u>(CeGf256PolyMod<16u>{{
+        0x06u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u}}),
+    "E_16 modulus z^16 + z^3 + z + 0x06 must be irreducible over GF(2^8) 0x11D");
+static_assert(
+    rabin_irreducible_gf256_pow2<16u>(CeGf256PolyMod<16u>{{
+        0x07u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u}}),
+    "FLAT_T16 gamma minimal polynomial g^16 + g^3 + g^2 + 0x07 must be irreducible over GF(2^8) 0x11D");
+
+/* Non-vacuity negative controls (must reject reducible polynomials, incl. squarefree products): */
+static_assert(
+    !rabin_irreducible_gf256_pow2<2u>(CeGf256PolyMod<2u>{{0x01u, 1u, 1u}}),
+    "z^2 + z + 1 splits over GF(2^8) (Tr(1) = 0) and must be rejected");
+static_assert(
+    !rabin_irreducible_gf256_pow2<4u>(CeGf256PolyMod<4u>{{
+        e16_gf8_mul_ce(0x20u, 0x23u), static_cast<uint8_t>(0x20u ^ 0x23u),
+        static_cast<uint8_t>(0x20u ^ 0x23u ^ 1u), 0u, 1u}}),
+    "Squarefree product (u^2+u+0x20)(u^2+u+0x23) must be rejected by Rabin test");
+static_assert(
+    !rabin_irreducible_gf256_pow2<16u>(CeGf256PolyMod<16u>{{
+        1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u}}),
+    "z^16 + 1 = (z + 1)^16 must be rejected by Rabin test");
+
 struct KernelTable {
     LynxCpuIsa            isa;
     xor_fn                xor_acc;

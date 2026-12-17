@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  source-gates:
+    name: Spec Anchor, Source Gates & Local Math Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run verify_perf_gates.py (--self-test --check-source)
+        run: |
+          python3 -B -W error scripts/verify_perf_gates.py --self-test --check-source .
+          python3 -B -O -W error scripts/verify_perf_gates.py --self-test --check-source .
+
+  build-test-audit:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64 (GCC Release + Shared + ISA Audit)
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            audit_elf: true
+          - name: Linux x86-64 (Clang Release + Shared + ISA Audit)
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            audit_elf: true
+          - name: Linux ARM64 (GCC Release, NEON)
+            os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
+            audit_elf: false
+          - name: macOS ARM64 (Apple Clang Release, NEON)
+            os: macos-15
+            cc: clang
+            cxx: clang++
+            audit_elf: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build Release
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DLYNX_BUILD_TESTS=ON             -DLYNX_BUILD_SHARED=ON             -DLYNX_WARNINGS_AS_ERRORS=ON             -DLYNX_INSTALL=ON
+          cmake --build build -j
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+      - name: Audit x86-64 ISA Purity & 47-Symbol LYNX_1.0 ABI
+        if: ${{ matrix.audit_elf }}
+        run: |
+          python3 -B tests/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs -v
+
+  sanitizers:
+    name: Linux x86-64 (Clang ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, Build & Test (ASan + UBSan)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build-asan -G Ninja             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DLYNX_BUILD_TESTS=ON             -DLYNX_BUILD_SHARED=ON             -DLYNX_ENABLE_SANITIZERS=ON             -DLYNX_WARNINGS_AS_ERRORS=ON
+          cmake --build build-asan -j
+          ctest --test-dir build-asan --output-on-failure
+
+  install-consumer:
+    name: CMake Install & Relocated Consumer Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, Install & Relocate Prefix
+        run: |
+          cmake -S . -B build-inst -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DLYNX_BUILD_TESTS=OFF             -DLYNX_BUILD_SHARED=ON             -DLYNX_INSTALL=ON
+          cmake --build build-inst -j
+          cmake --install build-inst --prefix "${PWD}/stage-prefix"
+          mv "${PWD}/stage-prefix" "${PWD}/relocated-prefix"
+      - name: Verify find_package(lynx CONFIG REQUIRED) Pure-C11 Consumer
+        run: |
+          mkdir -p consumer
+          cat > consumer/CMakeLists.txt << 'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(lynx_consumer LANGUAGES C CXX)
+          find_package(Threads REQUIRED)
+          find_package(lynx CONFIG REQUIRED)
+          add_executable(app main.c)
+          target_link_libraries(app PRIVATE lynx::lynx_shared)
+          EOF
+          cat > consumer/main.c << 'EOF'
+          #include <lynx/lynx.h>
+          int main(void) { return lynx_abi_version() > 0 ? 0 : 1; }
+          EOF
+          cmake -S consumer -B consumer/build -DCMAKE_PREFIX_PATH="${PWD}/relocated-prefix"
+          cmake --build consumer/build
+          ./consumer/build/app
+
+  bindings:
+    name: Language Bindings (Rust, Go, Python)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: bindings/go/go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test Rust Bindings
+        working-directory: bindings/rust
+        run: cargo test --workspace --release
+      - name: Test Go Bindings (-race, cgocheck2)
+        working-directory: bindings/go
+        run: |
+          ./build_native.sh
+          go vet ./...
+          GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
+      - name: Test Python Bindings (Zero-Dep ctypes + unittest)
+        working-directory: bindings/python
+        run: |
+          python3 -B build_native.py
+          python3 -B -W error -m unittest discover -s tests -v
+          python3 -B -W error demo.py
+
+  lean-proofs:
+    name: Lean 4 Formal Proofs (proofs/transposed_parity_mds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean 4 Toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Fetch Mathlib Cache & Verify Proofs
+        working-directory: proofs/transposed_parity_mds
+        run: |
+          lake exe cache get
+          lake build
+          lake env lean Solution.lean

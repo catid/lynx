@@ -3427,6 +3427,13 @@ bool try_build_shared16_pair10_plan(
         return static_cast<uint16_t>(eh * 16u + static_cast<uint32_t>(plan->l2p[m][z]));
     };
 
+    for (uint32_t si = 0u; si < 8u; ++si) {
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            pp->src_slot[si][k]  = 0xFFFFu;
+            pp->mate_slot[si][k] = 0xFFFFu;
+        }
+    }
+
     for (uint32_t td = 0u; td < 2u; ++td) {
         const uint32_t u_ret = (td == 0u) ? j0 : j1;
         for (uint32_t q = 0u; q < 4u; ++q) {
@@ -3754,8 +3761,9 @@ bool optimize_shared16_rep2_dag(
         }
     };
 
+    bool dfs_overflow = false;
     auto emit_with_deps = [&](uint32_t root) noexcept {
-        if (loc->emitted[root]) return;
+        if (loc->emitted[root] || dfs_overflow) return;
         uint32_t sp = 0u;
         loc->dfs_stk[sp++] = root;
         while (sp > 0u) {
@@ -3767,12 +3775,20 @@ bool optimize_shared16_rep2_dag(
             uint32_t deps[24];
             const uint32_t dn = gather_deps(cur, deps);
             if (dn == 0u) {
+                if (sched_cnt >= kMaxRep2DagSteps) {
+                    dfs_overflow = true;
+                    return;
+                }
                 loc->emitted[cur] = true;
                 loc->sched[sched_cnt++] = loc->expanded[cur];
                 --sp;
                 drain_eager();
             } else {
                 for (int32_t di = static_cast<int32_t>(dn) - 1; di >= 0; --di) {
+                    if (sp >= 384u) {
+                        dfs_overflow = true;
+                        return;
+                    }
                     loc->dfs_stk[sp++] = deps[di];
                 }
             }
@@ -3792,7 +3808,7 @@ bool optimize_shared16_rep2_dag(
     for (uint32_t si = 0u; si < exp_cnt; ++si) {
         if (!loc->emitted[si]) emit_with_deps(si);
     }
-    if (sched_cnt > kMaxRep2DagSteps) return false;
+    if (dfs_overflow || sched_cnt > kMaxRep2DagSteps) return false;
 
     for (uint32_t si = 0u; si < sched_cnt; ++si) {
         rp->steps[si] = loc->sched[si];
@@ -4597,8 +4613,9 @@ void shared16_repair2_range(
                 ClayR6Pair10Step& st = job.steps[si];
                 for (uint32_t k = 0u; k < 10u; ++k) {
                     const uint16_t ss = rp.pair10.src_slot[si][k];
+                    const uint16_t ms = rp.pair10.mate_slot[si][k];
                     st.src[k]   = (ss >= 256u) ? p_base[ss - 256u] : node_phys_ptrs[ss];
-                    st.mate[k]  = node_phys_ptrs[rp.pair10.mate_slot[si][k]];
+                    st.mate[k]  = (ms < 256u) ? node_phys_ptrs[ms] : nullptr;
                     st.carry[k] = p_base[rp.pair10.carry_panel[si][k]];
                 }
                 st.sib[0] = node_phys_ptrs[rp.pair10.sib_slot[si][0]];
@@ -6105,6 +6122,9 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
     if (use_prep) {
         for (uint32_t i = 0u; i < prep->num_bound_slots; ++i) {
             const ClayR6BoundSlot& bs = prep->bound_slots[i];
+            if (bs.dst_slot >= kClayR6MaxN * 16u) {
+                return LYNX_INTERNAL_ERROR;
+            }
             const std::size_t len = static_cast<std::size_t>(bs.req_len);
             if (in_is_source_slots && bs.single_source_ok != 0u) {
                 if (bs.source_buf >= source_buffer_count ||

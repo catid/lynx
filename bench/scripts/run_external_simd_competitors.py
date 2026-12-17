@@ -217,7 +217,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--work-dir", default="/tmp/lynx_ext_simd", help="Out-of-tree scratch build directory")
     ap.add_argument("--out-dir", default="", help="Optional directory to write Axis 1/2/5 CSV outputs")
-    ap.add_argument("--isal-root", default="/home/catid/wave3/isal_install", help="Intel ISA-L prefix")
+    ap.add_argument("--isal-root", default=os.environ.get("LYNX_ISAL_ROOT", ""), help="Intel ISA-L prefix (or $LYNX_ISAL_ROOT)")
     ap.add_argument("--pin-cpu", type=int, default=-1, help="Optional CPU core ID to pin execution")
     ap.add_argument("--jobs", type=int, default=8, help="Parallel build job cap (default: 8)")
     ap.add_argument("--cc", default=shutil.which("gcc-13") or "gcc", help="C compiler")
