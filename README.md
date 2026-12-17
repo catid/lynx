@@ -1,5 +1,8 @@
 # Lynx — Storage-Native Erasure Coding with Low Repair I/O
 
+> [!WARNING]
+> **Work in Progress:** Lynx is under active development — we are currently designing and implementing next-generation `r = 6` (`10+6` and general `(k, 6)`) exact-MDS Clay / regenerating codes alongside the four production profiles below.
+
 **Lynx (`LYNX_1.0`)** is a zero-allocation erasure coding library in C11 and C++20 designed to reduce distributed storage's primary operational bottleneck: **disk rebuild traffic**.
 
 In erasure-coded storage, each object is split into `k` **data shards** and encoded into extra **parity shards** (`r` parities in a `k+r` MDS stripe, or `l` local + `h` global parities in a `(k, l, h)` LRC stripe) stored across independent drives. Standard Reed–Solomon (RS) codes treat each shard as an indivisible unit (`α = 1`), so rebuilding a single failed drive requires reading `k` full surviving shards across the network. Lynx replaces standard RS with four storage-native codes that reduce planned `4 KiB` physical repair reads by **`2.57×–7.37×`** on measured `10+4`, `16+4`, and `64+16` stripes (`2.0×–4.0×` on data-disk LRC rebuilds) while delivering **`1.69×–6.48×`** faster single-disk CPU repair than SIMD RS (`Intel ISA-L`, `Cheetah`, `Leopard2`), **`48.4×–58.2×`** faster repair than in-tree scalar reference CLAY/LESS implementations, and up to **`56.2×`** faster encode than in-tree scalar LESS.
