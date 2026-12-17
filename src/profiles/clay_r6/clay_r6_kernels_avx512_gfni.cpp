@@ -149,7 +149,7 @@ LYNX_NOINLINE void gfni_xorsym_20mul_no_fence(
     }
 }
 
-template <bool kStream>
+template <bool kStream, bool kFence = true>
 LYNX_NOINLINE void gfni_xorsym_pair_impl(
     const uint8_t* const       p_ord[10],
     uint8_t*                   out_u,
@@ -211,12 +211,12 @@ LYNX_NOINLINE void gfni_xorsym_pair_impl(
         _mm512_mask_storeu_epi8(out_u + i, m, u);
         _mm512_mask_storeu_epi8(out_v + i, m, v);
     }
-    if constexpr (kStream) {
+    if constexpr (kStream && kFence) {
         _mm_sfence();
     }
 }
 
-template <bool kStream>
+template <bool kStream, bool kFence = true>
 LYNX_NOINLINE void gfni_matvec_3rows_impl(
     const uint8_t* const* srcs,
     std::size_t           cols,
@@ -332,7 +332,7 @@ LYNX_NOINLINE void gfni_matvec_3rows_impl(
         if (rows_active >= 2u) _mm512_mask_storeu_epi8(dst1 + i, m, r1);
         if (rows_active >= 3u) _mm512_mask_storeu_epi8(dst2 + i, m, r2);
     }
-    if constexpr (kStream) {
+    if constexpr (kStream && kFence) {
         _mm_sfence();
     }
 }
@@ -401,7 +401,7 @@ LYNX_NOINLINE void gfni_flat_e4_twist_impl(
     }
 }
 
-template <bool kStream>
+template <bool kStream, bool kFence = true>
 LYNX_NOINLINE void gfni_e2_lincomb_impl(
     const uint8_t* const* srcs,
     std::size_t           cols,
@@ -585,7 +585,7 @@ LYNX_NOINLINE void gfni_e2_lincomb_impl(
             gfni_store64<kStream>(dst3 + blk + 64u, a3h);
         }
     }
-    if constexpr (kStream) {
+    if constexpr (kStream && kFence) {
         _mm_sfence();
     }
 }
@@ -726,7 +726,7 @@ LYNX_NOINLINE void gfni_peel_mixed_no_fence(
     }
 }
 
-template <bool kStream>
+template <bool kStream, bool kFence = true>
 LYNX_NOINLINE void gfni_peel_offdiag_impl(
     const uint8_t* c_known,
     const uint8_t* u_peer,
@@ -753,12 +753,12 @@ LYNX_NOINLINE void gfni_peel_offdiag_impl(
             gfni_store64<kStream>(dst + blk + 64u, t);
         }
     }
-    if constexpr (kStream) {
+    if constexpr (kStream && kFence) {
         _mm_sfence();
     }
 }
 
-template <bool kStream>
+template <bool kStream, bool kFence = true>
 LYNX_NOINLINE void gfni_copy_stream_impl(
     uint8_t*       dst,
     const uint8_t* src,
@@ -777,8 +777,398 @@ LYNX_NOINLINE void gfni_copy_stream_impl(
             _mm512_mask_storeu_epi8(dp + i, m, _mm512_maskz_loadu_epi8(m, sp + i));
         }
     }
-    if constexpr (kStream) {
+    if constexpr (kStream && kFence) {
         _mm_sfence();
+    }
+}
+
+/* ========================================================================== */
+/* Fused 272-GFNI L1D-Carry 10+6 Class-A 2-Loss Kernel (0 ZMM Spills)         */
+/* ========================================================================== */
+
+struct GfniPair128 {
+    __m512i lo;
+    __m512i hi;
+};
+
+struct GfniRows4 {
+    __m512i a;
+    __m512i b;
+    __m512i c;
+    __m512i d;
+};
+
+template <int kIdx>
+inline __m512i gfni_mul_bcst(__m512i x, const uint64_t* kmat) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __m512i r;
+    __asm__(
+        "vgf2p8affineqb $0, %c3(%1)%{1to8%}, %2, %0"
+        : "=v"(r)
+        : "r"(kmat),
+          "v"(x),
+          "i"(kIdx * 8),
+          "m"(*reinterpret_cast<const uint64_t (*)[14]>(kmat)));
+    return r;
+#else
+    return _mm512_gf2p8affine_epi64_epi8(
+        x, _mm512_set1_epi64(static_cast<long long>(kmat[kIdx])), 0);
+#endif
+}
+
+inline GfniPair128 gfni_load128(const uint8_t* p) noexcept {
+    return {_mm512_loadu_si512(p), _mm512_loadu_si512(p + 64u)};
+}
+
+template <bool kStream>
+inline void gfni_store128(uint8_t* p, GfniPair128 v) noexcept {
+    gfni_store64<kStream>(p, v.lo);
+    gfni_store64<kStream>(p + 64u, v.hi);
+}
+
+template <int kIdx>
+inline GfniPair128 gfni_couple_bcst(
+    GfniPair128     a,
+    GfniPair128     b,
+    const uint64_t* kmat,
+    GfniPair128&    other) noexcept {
+    const __m512i t = gfni_mul_bcst<kIdx>(_mm512_xor_si512(a.hi, b.hi), kmat);
+    other = {_mm512_xor_si512(b.lo, t), gfni_xor3(b.lo, a.lo, a.hi)};
+    return {_mm512_xor_si512(a.lo, t), gfni_xor3(a.lo, b.lo, b.hi)};
+}
+
+template <int kIdx>
+inline GfniPair128 gfni_peel_bcst(
+    GfniPair128     c,
+    GfniPair128     b,
+    const uint64_t* kmat) noexcept {
+    const __m512i h = _mm512_xor_si512(b.hi, gfni_mul_bcst<kIdx>(_mm512_xor_si512(c.lo, b.lo), kmat));
+    return {gfni_xor3(b.lo, c.hi, h), h};
+}
+
+inline GfniRows4 gfni_eval_rows4(
+    __m512i         x0,
+    __m512i         y0,
+    __m512i         x1,
+    __m512i         y1,
+    __m512i         x2,
+    __m512i         y2,
+    __m512i         x3,
+    __m512i         y3,
+    __m512i         x4,
+    __m512i         y4,
+    const uint64_t* kmat) noexcept {
+    const __m512i s0 = _mm512_xor_si512(x0, y0);
+    const __m512i s1 = _mm512_xor_si512(x1, y1);
+    const __m512i s2 = _mm512_xor_si512(x2, y2);
+    const __m512i s3 = _mm512_xor_si512(x3, y3);
+    const __m512i s4 = _mm512_xor_si512(x4, y4);
+
+    const __m512i Y = _mm512_xor_si512(gfni_xor3(y1, y2, y3), y4);
+    const __m512i W = _mm512_xor_si512(gfni_xor3(s1, s2, s3), s4);
+
+    const __m512i a = gfni_xor3(
+        gfni_xor3(gfni_mul_bcst<0>(s0, kmat), gfni_mul_bcst<1>(s1, kmat), gfni_mul_bcst<2>(s2, kmat)),
+        gfni_mul_bcst<3>(s3, kmat), gfni_mul_bcst<4>(s4, kmat));
+    const __m512i u = gfni_xor3(a, gfni_mul_bcst<5>(Y, kmat), gfni_xor3(y0, y2, y4));
+    const __m512i v = gfni_xor3(u, gfni_mul_bcst<5>(W, kmat), gfni_xor3(s0, s2, s4));
+
+    const __m512i b = gfni_xor3(
+        gfni_xor3(gfni_mul_bcst<6>(s0, kmat), gfni_mul_bcst<7>(s1, kmat), gfni_mul_bcst<8>(s2, kmat)),
+        gfni_mul_bcst<9>(s3, kmat), gfni_mul_bcst<10>(s4, kmat));
+    const __m512i r = gfni_xor3(b, gfni_mul_bcst<11>(Y, kmat), gfni_xor3(y0, y2, y3));
+    const __m512i s = gfni_xor3(r, gfni_mul_bcst<11>(W, kmat), gfni_xor3(s0, s2, s3));
+
+    return {u, v, r, s};
+}
+
+template <int kQ, int kTDigit, int kCol>
+constexpr int gfni_pair10_coord_kind() noexcept {
+    if constexpr (kCol == 0) {
+        return (kTDigit == 0) ? 0 : 2;
+    } else if constexpr (kCol == 1) {
+        return (kTDigit == 0) ? 1 : 0;
+    } else {
+        constexpr int idx = (kCol < 6) ? (kCol - 2) : (kCol - 6);
+        if constexpr (idx < kQ) {
+            return 2;
+        } else if constexpr (idx == kQ) {
+            return 0;
+        } else {
+            return 1;
+        }
+    }
+}
+
+template <int kQ, int kTDigit, int kCol>
+inline GfniPair128 gfni_pair10_get_coord(
+    const ClayR6Pair10Step* step,
+    std::size_t             wire_off,
+    std::size_t             tile_off,
+    const uint64_t*         kmat) noexcept {
+    constexpr int ck = gfni_pair10_coord_kind<kQ, kTDigit, kCol>();
+    if constexpr (ck == 0) {
+        return gfni_load128(step->src[kCol] + wire_off + tile_off);
+    } else if constexpr (ck == 2) {
+        return gfni_load128(step->src[kCol] + tile_off);
+    } else {
+        GfniPair128 delayed;
+        const GfniPair128 cur = gfni_couple_bcst<12>(
+            gfni_load128(step->src[kCol] + wire_off + tile_off),
+            gfni_load128(step->mate[kCol] + wire_off + tile_off),
+            kmat, delayed);
+        gfni_store128<false>(step->carry[kCol] + tile_off, delayed);
+        return cur;
+    }
+}
+
+template <int kQ, int kTDigit, bool kStream>
+LYNX_NOINLINE void gfni_pair10_step_no_fence(
+    const ClayR6Pair10Step* step,
+    const uint64_t*         kmat,
+    std::size_t             wire_off,
+    std::size_t             bytes) noexcept {
+    for (std::size_t i = 0u; i + 128u <= bytes; i += 128u) {
+        const GfniPair128 x0 = gfni_pair10_get_coord<kQ, kTDigit, 0>(step, wire_off, i, kmat);
+        const GfniPair128 x1 = gfni_pair10_get_coord<kQ, kTDigit, 1>(step, wire_off, i, kmat);
+        const GfniPair128 x2 = gfni_pair10_get_coord<kQ, kTDigit, 2>(step, wire_off, i, kmat);
+        const GfniPair128 x3 = gfni_pair10_get_coord<kQ, kTDigit, 3>(step, wire_off, i, kmat);
+        const GfniPair128 x4 = gfni_pair10_get_coord<kQ, kTDigit, 4>(step, wire_off, i, kmat);
+        const GfniPair128 x5 = gfni_pair10_get_coord<kQ, kTDigit, 5>(step, wire_off, i, kmat);
+        const GfniPair128 x6 = gfni_pair10_get_coord<kQ, kTDigit, 6>(step, wire_off, i, kmat);
+        const GfniPair128 x7 = gfni_pair10_get_coord<kQ, kTDigit, 7>(step, wire_off, i, kmat);
+        const GfniPair128 x8 = gfni_pair10_get_coord<kQ, kTDigit, 8>(step, wire_off, i, kmat);
+        const GfniPair128 x9 = gfni_pair10_get_coord<kQ, kTDigit, 9>(step, wire_off, i, kmat);
+
+        const GfniRows4 rl = gfni_eval_rows4(
+            x0.lo, x1.lo, x2.lo, x3.lo, x4.lo, x5.lo, x6.lo, x7.lo, x8.lo, x9.lo, kmat);
+        const GfniRows4 rh = gfni_eval_rows4(
+            x0.hi, x1.hi, x2.hi, x3.hi, x4.hi, x5.hi, x6.hi, x7.hi, x8.hi, x9.hi, kmat);
+
+        const GfniPair128 a{rl.a, rh.a};
+        const GfniPair128 b{rl.b, rh.b};
+        const GfniPair128 c{rl.c, rh.c};
+        const GfniPair128 d{rl.d, rh.d};
+
+        gfni_store128<kStream>(step->dst[0] + wire_off + i, (kTDigit != 0) ? b : a);
+        gfni_store128<kStream>(
+            step->dst[1] + wire_off + i,
+            gfni_peel_bcst<13>(c, gfni_load128(step->sib[0] + wire_off + i), kmat));
+        gfni_store128<kStream>(
+            step->dst[2] + wire_off + i,
+            gfni_peel_bcst<13>(d, gfni_load128(step->sib[1] + wire_off + i), kmat));
+
+        if constexpr (kTDigit == 0) {
+            gfni_store128<false>(step->cross + i, b);
+        } else {
+            GfniPair128 v_out;
+            const GfniPair128 u_out = gfni_couple_bcst<12>(a, gfni_load128(step->cross + i), kmat, v_out);
+            gfni_store128<kStream>(step->dst[3] + wire_off + i, u_out);
+            gfni_store128<kStream>(step->dst[4] + wire_off + i, v_out);
+        }
+    }
+}
+
+template <bool kStream>
+LYNX_NOINLINE void gfni_pair10_run_no_fence(
+    const ClayR6Pair10Job* job,
+    std::size_t            begin,
+    std::size_t            end) noexcept {
+    const std::size_t tile = job->tile_bytes;
+    const uint64_t* kmat = job->kmat;
+    for (std::size_t off = begin; off < end; off += tile) {
+        const std::size_t len = (end - off < tile) ? (end - off) : tile;
+        gfni_pair10_step_no_fence<0, 0, kStream>(&job->steps[0], kmat, off, len);
+        gfni_pair10_step_no_fence<1, 0, kStream>(&job->steps[1], kmat, off, len);
+        gfni_pair10_step_no_fence<2, 0, kStream>(&job->steps[2], kmat, off, len);
+        gfni_pair10_step_no_fence<3, 0, kStream>(&job->steps[3], kmat, off, len);
+        gfni_pair10_step_no_fence<0, 1, kStream>(&job->steps[4], kmat, off, len);
+        gfni_pair10_step_no_fence<1, 1, kStream>(&job->steps[5], kmat, off, len);
+        gfni_pair10_step_no_fence<2, 1, kStream>(&job->steps[6], kmat, off, len);
+        gfni_pair10_step_no_fence<3, 1, kStream>(&job->steps[7], kmat, off, len);
+    }
+}
+
+/* ========================================================================== */
+/* Single-Fence In-TU Universal Factored DAG Range Executor (All 2,080 Pairs) */
+/* ========================================================================== */
+
+template <bool kStream>
+inline void gfni_run_matvec_no_fence(
+    uint32_t              nrows,
+    uint32_t              ncols,
+    const uint8_t*        mat,
+    const uint8_t* const* srcs,
+    uint8_t* const*       dsts,
+    std::size_t           bytes) noexcept {
+    uint32_t r = 0u;
+    while (r < nrows) {
+        const uint32_t batch = (nrows - r >= 3u) ? 3u : (nrows - r);
+        const uint8_t* c0 = mat + static_cast<std::size_t>(r) * ncols;
+        const uint8_t* c1 = (batch >= 2u) ? (mat + static_cast<std::size_t>(r + 1u) * ncols) : nullptr;
+        const uint8_t* c2 = (batch >= 3u) ? (mat + static_cast<std::size_t>(r + 2u) * ncols) : nullptr;
+        uint8_t* d0 = dsts[r];
+        uint8_t* d1 = (batch >= 2u) ? dsts[r + 1u] : nullptr;
+        uint8_t* d2 = (batch >= 3u) ? dsts[r + 2u] : nullptr;
+        gfni_matvec_3rows_impl<kStream, false>(srcs, ncols, d0, d1, d2, batch, c0, c1, c2, bytes, false);
+        r += batch;
+    }
+}
+
+template <bool kStream>
+LYNX_NOINLINE void gfni_rep2_dag_run_no_fence(
+    const ClayR6Rep2DagJob* job,
+    std::size_t             begin,
+    std::size_t             end) noexcept {
+    const std::size_t strip_b = job->strip_bytes;
+    const std::size_t L16 = job->L16;
+    const uint8_t a0_u8  = job->a0;
+    const uint8_t ia0_u8 = job->inv_a0;
+    const uint32_t k0 = job->k0;
+
+    for (std::size_t off = begin; off < end; off += strip_b) {
+        const std::size_t blk = (end - off < strip_b) ? (end - off) : strip_b;
+
+        auto get_ro = [&](uint16_t slot) noexcept -> const uint8_t* {
+            if (slot < kClayR6Rep2SlotTempBase) {
+                return job->rd_base[slot] + off;
+            }
+            if (slot < kClayR6Rep2SlotOut1Base) {
+                return job->strip_pool + static_cast<std::size_t>(slot - kClayR6Rep2SlotTempBase) * strip_b;
+            }
+            if (slot < kClayR6Rep2SlotOut2Base) {
+                return (job->dst1 != nullptr)
+                           ? (job->dst1 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut1Base) * L16 + off)
+                           : job->discard_strip;
+            }
+            if (slot < kClayR6Rep2SlotOut2Base + 16u) {
+                return (job->dst2 != nullptr)
+                           ? (job->dst2 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut2Base) * L16 + off)
+                           : job->discard_strip;
+            }
+            return job->zero_strip;
+        };
+
+        auto is_live_ext = [&](uint16_t slot) noexcept -> bool {
+            if (slot >= kClayR6Rep2SlotOut1Base && slot < kClayR6Rep2SlotOut2Base) {
+                return job->dst1 != nullptr;
+            }
+            if (slot >= kClayR6Rep2SlotOut2Base && slot < kClayR6Rep2SlotOut2Base + 16u) {
+                return job->dst2 != nullptr;
+            }
+            return false;
+        };
+
+        auto get_rw = [&](uint16_t slot) noexcept -> uint8_t* {
+            if (slot == kClayR6Rep2SlotNone) {
+                return nullptr;
+            }
+            if (slot < kClayR6Rep2SlotOut1Base) {
+                return job->strip_pool + static_cast<std::size_t>(slot - kClayR6Rep2SlotTempBase) * strip_b;
+            }
+            if (slot < kClayR6Rep2SlotOut2Base) {
+                return (job->dst1 != nullptr)
+                           ? (job->dst1 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut1Base) * L16 + off)
+                           : job->discard_strip;
+            }
+            return (job->dst2 != nullptr)
+                       ? (job->dst2 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut2Base) * L16 + off)
+                       : job->discard_strip;
+        };
+
+        for (uint32_t si = 0u; si < job->num_steps; ++si) {
+            const ClayR6Rep2DagStep& stp = job->steps[si];
+            if (stp.op == CLAY_R6_PSTEP_COUPLE_U2C || stp.op == CLAY_R6_PSTEP_COUPLE_C2U) {
+                uint8_t* da = (stp.out_a == kClayR6Rep2SlotNone) ? job->discard_strip : get_rw(stp.out_a);
+                uint8_t* db = get_rw(stp.out_b);
+                const bool st_nt = kStream && is_live_ext(stp.out_a) && (db == nullptr || is_live_ext(stp.out_b));
+                if (st_nt) {
+                    gfni_couple_tz_no_fence<true>(get_ro(stp.in_a), get_ro(stp.in_b), da, db, gfni_bcast(a0_u8), blk);
+                } else {
+                    gfni_couple_tz_no_fence<false>(get_ro(stp.in_a), get_ro(stp.in_b), da, db, gfni_bcast(a0_u8), blk);
+                }
+            } else if (stp.op == CLAY_R6_PSTEP_EXT_COPY) {
+                uint8_t* dp = get_rw(stp.out_a);
+                if (kStream && is_live_ext(stp.out_a)) {
+                    gfni_copy_stream_impl<true, false>(dp, get_ro(stp.in_a), blk, 1u, 0u);
+                } else {
+                    gfni_copy_stream_impl<false, false>(dp, get_ro(stp.in_a), blk, 1u, 0u);
+                }
+            } else if (stp.op == CLAY_R6_PSTEP_PEEL_OFFDIAG) {
+                uint8_t* da = get_rw(stp.out_a);
+                const uint8_t* up = (stp.in_b == kClayR6Rep2SlotZero) ? nullptr : get_ro(stp.in_b);
+                if (kStream && is_live_ext(stp.out_a)) {
+                    gfni_peel_offdiag_impl<true, false>(get_ro(stp.in_a), up, da, ia0_u8, blk);
+                } else {
+                    gfni_peel_offdiag_impl<false, false>(get_ro(stp.in_a), up, da, ia0_u8, blk);
+                }
+            } else if (stp.op == CLAY_R6_PSTEP_PEEL_CROSS) {
+                uint8_t* da = get_rw(stp.out_a);
+                uint8_t* db = get_rw(stp.out_b);
+                const uint8_t* dk = (stp.in_a == kClayR6Rep2SlotZero) ? nullptr : get_ro(stp.in_a);
+                if (kStream && is_live_ext(stp.out_a)) {
+                    gfni_peel_mixed_no_fence<true>(dk, get_ro(stp.in_b), da, db, gfni_bcast(ia0_u8), blk);
+                } else {
+                    gfni_peel_mixed_no_fence<false>(dk, get_ro(stp.in_b), da, db, gfni_bcast(ia0_u8), blk);
+                }
+            } else if (stp.op == CLAY_R6_PSTEP_E2_2X4) {
+                const uint8_t** ins = job->ins_scratch;
+                ins[0] = get_ro(stp.mds_in[0]);
+                ins[1] = get_ro(stp.mds_in[1]);
+                ins[2] = get_ro(stp.mds_in[2]);
+                ins[3] = get_ro(stp.mds_in[3]);
+                uint8_t* da = get_rw(stp.out_a);
+                uint8_t* db = get_rw(stp.out_b);
+                if (kStream && is_live_ext(stp.out_a) && is_live_ext(stp.out_b)) {
+                    gfni_e2_lincomb_impl<true, false>(
+                        ins, 4u, da, db, nullptr, nullptr, 2u,
+                        stp.e2_2x4[0], stp.e2_2x4[1], nullptr, nullptr, blk, false);
+                } else {
+                    gfni_e2_lincomb_impl<false, false>(
+                        ins, 4u, da, db, nullptr, nullptr, 2u,
+                        stp.e2_2x4[0], stp.e2_2x4[1], nullptr, nullptr, blk, false);
+                }
+            } else if (stp.op == CLAY_R6_PSTEP_PLANE_MDS) {
+                const uint32_t nc = (stp.ncols > 0u) ? static_cast<uint32_t>(stp.ncols) : k0;
+                const uint8_t** ins = job->ins_scratch;
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    ins[c] = get_ro(stp.mds_in[c]);
+                }
+                if (stp.use_xorsym != 0u) {
+                    const ClayR6Rep2XorSym6x10& xs = job->xs_pool[stp.xs_idx];
+                    for (uint32_t rp = 0u; rp < 3u; ++rp) {
+                        if (((stp.xs_mask >> rp) & 1u) == 0u) continue;
+                        const uint8_t** p_ord = job->p_ord_scratch;
+                        for (uint32_t c = 0u; c < 10u; ++c) {
+                            p_ord[c] = ins[xs.rp_in[rp][c]];
+                        }
+                        const uint16_t s0 = stp.xs_pair_out[2u * rp];
+                        const uint16_t s1 = stp.xs_pair_out[2u * rp + 1u];
+                        uint8_t* o0 = get_rw(s0);
+                        uint8_t* o1 = get_rw(s1);
+                        if (kStream && is_live_ext(s0) && is_live_ext(s1) && s0 != s1) {
+                            gfni_xorsym_pair_impl<true, false>(p_ord, o0, o1, blk, &xs.pairs[rp], false);
+                        } else {
+                            gfni_xorsym_pair_impl<false, false>(p_ord, o0, o1, blk, &xs.pairs[rp], false);
+                        }
+                    }
+                } else {
+                    uint8_t** outs = job->outs_scratch;
+                    bool all_ext = true;
+                    for (uint32_t r = 0u; r < stp.nrows; ++r) {
+                        if (!is_live_ext(stp.mds_out[r])) all_ext = false;
+                        outs[r] = get_rw(stp.mds_out[r]);
+                    }
+                    if (kStream && all_ext) {
+                        gfni_run_matvec_no_fence<true>(
+                            stp.nrows, nc, job->mds_coeff_pool + stp.mat_off, ins, outs, blk);
+                    } else {
+                        gfni_run_matvec_no_fence<false>(
+                            stp.nrows, nc, job->mds_coeff_pool + stp.mat_off, ins, outs, blk);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1002,6 +1392,53 @@ LYNX_NOINLINE void clay_r6_copy_stream_avx512_gfni(
         gfni_copy_stream_impl<true>(dst, src, block_bytes, block_count, dst_stride);
     } else {
         gfni_copy_stream_impl<false>(dst, src, block_bytes, block_count, dst_stride);
+    }
+}
+
+LYNX_NOINLINE void clay_r6_shared16_pair10_avx512_gfni(
+    const ClayR6Pair10Job* job,
+    std::size_t            begin,
+    std::size_t            end,
+    bool                   stream_out) noexcept {
+    if (end <= begin) return;
+    bool can_stream = stream_out && ((begin & 63u) == 0u) && (((end - begin) & 127u) == 0u);
+    if (can_stream) {
+        for (uint32_t si = 0u; si < 8u && can_stream; ++si) {
+            const uint32_t nd = (si < 4u) ? 3u : 5u;
+            for (uint32_t d = 0u; d < nd; ++d) {
+                if (!gfni_aligned64(job->steps[si].dst[d])) {
+                    can_stream = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (can_stream) {
+        gfni_pair10_run_no_fence<true>(job, begin, end);
+        _mm_sfence();
+    } else {
+        gfni_pair10_run_no_fence<false>(job, begin, end);
+    }
+}
+
+LYNX_NOINLINE void clay_r6_shared16_rep2_dag_avx512_gfni(
+    const ClayR6Rep2DagJob* job,
+    std::size_t             begin,
+    std::size_t             end,
+    bool                    stream_out) noexcept {
+    if (end <= begin) return;
+    const bool can_stream =
+        stream_out &&
+        ((job->L16 & 63u) == 0u) &&
+        ((begin & 63u) == 0u) &&
+        (((end - begin) & 127u) == 0u) &&
+        (job->dst1 == nullptr || gfni_aligned64(job->dst1)) &&
+        (job->dst2 == nullptr || gfni_aligned64(job->dst2));
+    if (can_stream) {
+        gfni_rep2_dag_run_no_fence<true>(job, begin, end);
+        _mm_sfence();
+    } else {
+        gfni_rep2_dag_run_no_fence<false>(job, begin, end);
     }
 }
 

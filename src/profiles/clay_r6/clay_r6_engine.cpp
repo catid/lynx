@@ -270,19 +270,6 @@ inline ClayR6E2Coeff make_e2_coeff(uint8_t m00, uint8_t m01, uint8_t m10, uint8_
     return ClayR6E2Coeff{m00, m01, m11, 3u};
 }
 
-inline uint32_t popcnt64_portable(uint64_t v) noexcept {
-    static constexpr uint8_t kNib[16] = {
-        0u, 1u, 1u, 2u, 1u, 2u, 2u, 3u,
-        1u, 2u, 2u, 3u, 2u, 3u, 3u, 4u
-    };
-    uint32_t acc = 0u;
-    for (uint32_t b = 0u; b < 8u; ++b) {
-        const uint8_t byte = static_cast<uint8_t>((v >> (b * 8u)) & 0xFFu);
-        acc += static_cast<uint32_t>(kNib[byte & 0x0Fu]) + static_cast<uint32_t>(kNib[byte >> 4u]);
-    }
-    return acc;
-}
-
 void run_matvec(
     const ClayR6KernelTable* kt,
     std::size_t              rows,
@@ -3207,48 +3194,705 @@ struct SharedRep2ReadPlane {
     uint8_t pslot;
 };
 
-struct SharedRep2E2Grp {
-    uint8_t  out_which[4];
-    uint8_t  out_pslot[4];
-    uint16_t nrows;
-    uint16_t act_cnt;
-    uint32_t act_off;
-    uint32_t coeff_off;
+struct SharedPair10Plan {
+    uint16_t src_slot[8][10];  /* < 256: ext_h*16+pslot; >= 256: 256 + carry_panel */
+    uint16_t mate_slot[8][10]; /* ext_h*16+pslot */
+    uint16_t sib_slot[8][2];   /* ext_h*16+pslot */
+    uint8_t  dst_which[8][5];  /* 0 = dst1, 1 = dst2 */
+    uint8_t  dst_pslot[8][5];
+    uint8_t  carry_panel[8][10];
+    uint8_t  cross_panel[8];
+    uint64_t kmat[14];
 };
+
+constexpr uint32_t kMaxRep2DagSteps  = 160u;
+constexpr uint32_t kMaxRep2XorSyms   = 16u;
+constexpr uint32_t kMaxRep2CoeffPool = 1280u;
 
 struct SharedRep2Plan {
-    uint32_t            ext_f1;
-    uint32_t            ext_f2;
-    uint32_t            mf1;
-    uint32_t            mf2;
-    bool                fast_partial;
-    uint8_t             req_ext[24][16]; /* [ext_node][logical_z] */
-    uint32_t            num_read_planes;
-    SharedRep2ReadPlane read_planes[kMaxRep2ReadPlanes];
-    uint32_t            num_groups;
-    SharedRep2E2Grp     groups[8];
-    uint16_t            act_pool[8 * kMaxRep2ReadPlanes];
-    ClayR6E2Coeff       coeff_pool[32 * kMaxRep2ReadPlanes];
-    SharedDec6Plan      dec6_fb;
-    uint32_t            fb_out1;
-    uint32_t            fb_out2;
+    uint32_t             ext_f1;
+    uint32_t             ext_f2;
+    uint32_t             mf1;
+    uint32_t             mf2;
+    bool                 is_partial_io;
+    bool                 dag_ready;
+    bool                 has_pair10;
+    bool                 uses_zero_slot;
+    uint8_t              req_ext[24][16]; /* [ext_node][logical_z] */
+    uint32_t             num_read_planes;
+    SharedRep2ReadPlane  read_planes[kMaxRep2ReadPlanes];
+    uint32_t             num_temps;
+    uint32_t             num_steps;
+    uint32_t             num_xs;
+    SharedPair10Plan     pair10;
+    ClayR6Rep2DagStep    steps[kMaxRep2DagSteps];
+    ClayR6Rep2XorSym6x10 xs_pool[kMaxRep2XorSyms];
+    uint8_t              mds_coeff_pool[kMaxRep2CoeffPool];
 };
 
-constexpr std::size_t kSharedRep2L2Tile = 8192u; /* 24 * 8 KiB = 192 KiB <= 1 MiB L2 quartet reuse! */
+constexpr std::size_t kSharedRep2Max4KTemps = 50u;
+constexpr std::size_t kSharedRep2PoolBytes  = kSharedRep2Max4KTemps * 4096u; /* 200 KiB */
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+constexpr std::size_t kSharedPair10Tile     = 2048u;
+#endif
 
-struct SharedRep2FastWs {
-    const uint8_t*      rd_ptrs[kMaxRep2ReadPlanes];
-    const uint8_t*      in_sub[kMaxRep2ReadPlanes];
+struct alignas(64) SharedRep2FastWs {
+    alignas(64) uint8_t strip_pool[kSharedRep2PoolBytes];
+    alignas(64) uint8_t zero_strip[4096];
+    alignas(64) uint8_t discard_strip[4096];
+    const uint8_t*      rd_base[kMaxRep2ReadPlanes];
+    const uint8_t*      ins_scratch[18];
+    const uint8_t*      p_ord_scratch[10];
+    uint8_t*            outs_scratch[6];
+    ClayR6Pair10Job     pair10_job;
+    ClayR6Rep2DagJob    dag_job;
 };
+
+static_assert(
+    sizeof(SharedRep2FastWs) <= sizeof(SharedDec6WorkerWs),
+    "SharedRep2FastWs must fit strictly within SharedDec6WorkerWs per-worker budget");
 
 struct SharedRep2BuildLocals {
-    int32_t       col_of[24][16];
-    uint8_t       req_m[24][16];
-    uint8_t       is_pair_free[24][16];
-    uint8_t       V_sys_m[6][24];
-    uint64_t      supp[32][6];
-    ClayR6E2Coeff row_cf[32][kMaxRep2ReadPlanes];
+    uint8_t           req_m[24][16];
+    uint16_t          slotU[24][16];
+    uint16_t          slotC[24][16];
+    bool              knU[24][16];
+    bool              knC[24][16];
+    ClayR6Rep2DagStep raw_steps[384];
+    ClayR6Rep2DagStep expanded[384];
+    ClayR6Rep2DagStep sched[384];
+    bool              keep[384];
+    bool              emitted[384];
+    uint32_t          dfs_stk[384];
+    bool              slot_needed[2048];
+    int32_t           def_step[2048];
+    int32_t           first_def[1024];
+    int32_t           last_use[1024];
+    int32_t           phys_end[1024];
+    uint16_t          remap[1024];
 };
+
+void sort_u32_small(uint32_t* arr, uint32_t n) noexcept {
+    for (uint32_t i = 1u; i < n; ++i) {
+        const uint32_t key = arr[i];
+        uint32_t j = i;
+        while (j > 0u && arr[j - 1u] > key) {
+            arr[j] = arr[j - 1u];
+            --j;
+        }
+        arr[j] = key;
+    }
+}
+
+bool invert_matrix_4x4(const uint8_t A[4][4], uint8_t Ainv[4][4]) noexcept {
+    uint8_t aug[4][8]{};
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            aug[r][c] = A[r][c];
+        }
+        aug[r][4u + r] = 1u;
+    }
+    for (uint32_t col = 0u; col < 4u; ++col) {
+        int32_t piv = -1;
+        for (uint32_t r = col; r < 4u; ++r) {
+            if (aug[r][col] != 0u) {
+                piv = static_cast<int32_t>(r);
+                break;
+            }
+        }
+        if (piv < 0) return false;
+        const uint32_t upiv = static_cast<uint32_t>(piv);
+        if (upiv != col) {
+            for (uint32_t c = 0u; c < 8u; ++c) {
+                const uint8_t tmp = aug[col][c];
+                aug[col][c] = aug[upiv][c];
+                aug[upiv][c] = tmp;
+            }
+        }
+        const uint8_t ip = gf_inv(aug[col][col]);
+        for (uint32_t c = col; c < 8u; ++c) {
+            aug[col][c] = gf_mul(aug[col][c], ip);
+        }
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            if (r == col || aug[r][col] == 0u) continue;
+            const uint8_t f = aug[r][col];
+            for (uint32_t c = col; c < 8u; ++c) {
+                aug[r][c] = static_cast<uint8_t>(aug[r][c] ^ gf_mul(f, aug[col][c]));
+            }
+        }
+    }
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            Ainv[r][c] = aug[r][4u + c];
+        }
+    }
+    return true;
+}
+
+uint32_t pair10_foreign_panel(uint32_t a, uint32_t b) noexcept {
+    if (a > b) {
+        const uint32_t t = a;
+        a = b;
+        b = t;
+    }
+    if (a == 0u) return b - 1u;
+    if (a == 1u) return 3u + (b - 2u);
+    return 5u;
+}
+
+bool try_build_shared16_pair10_plan(
+    const ClayR6EnginePlan* plan,
+    uint32_t                ma,
+    uint32_t                mb,
+    const int32_t           m_to_ext[24],
+    SharedPair10Plan*       pp) noexcept {
+    if (plan->k != 10u || plan->n != 16u || plan->n_mother != 16u) return false;
+    if ((ma / 4u) != (mb / 4u) || ma == mb) return false;
+
+    const uint32_t f0 = (ma < mb) ? ma : mb;
+    const uint32_t f1 = (ma < mb) ? mb : ma;
+    const uint32_t g0 = f0 / 4u;
+    const uint32_t ax = g0 & 1u;
+    const uint32_t st_same  = (ax != 0u) ? 4u : 1u;
+    const uint32_t st_other = (ax != 0u) ? 1u : 4u;
+    auto plane_z = [&](uint32_t u_same, uint32_t q_for) noexcept -> uint32_t {
+        return u_same * st_same + q_for * st_other;
+    };
+
+    const uint32_t j0 = f0 & 3u;
+    const uint32_t j1 = f1 & 3u;
+    const uint32_t d  = j0 ^ j1;
+    const uint32_t e  = (d == 1u) ? 2u : 1u;
+    const uint32_t v[4] = {0u, d, e, e ^ d};
+
+    const uint32_t H[6] = {f0, f0 ^ d, f0 ^ e, f0 ^ e ^ d, f0 ^ 8u ^ e, f0 ^ 8u ^ e ^ d};
+    const uint32_t FH[10] = {
+        f0 ^ 8u,      f0 ^ 8u ^ d,
+        f0 ^ 4u,      f0 ^ 4u ^ d,
+        f0 ^ 4u ^ e,  f0 ^ 4u ^ e ^ d,
+        f0 ^ 12u,     f0 ^ 12u ^ d,
+        f0 ^ 12u ^ e, f0 ^ 12u ^ e ^ d
+    };
+
+    uint8_t VH[36], VHi[36];
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < 6u; ++c) {
+            VH[r * 6u + c] = gf_pow(static_cast<uint8_t>(H[c]), r);
+        }
+    }
+    if (!invert_matrix_6x6(VH, VHi)) return false;
+
+    uint8_t R[4][10]{};
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        for (uint32_t col = 0u; col < 10u; ++col) {
+            uint8_t acc = 0u;
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                acc = static_cast<uint8_t>(
+                    acc ^ gf_mul(VHi[row * 6u + r], gf_pow(static_cast<uint8_t>(FH[col]), r)));
+            }
+            R[row][col] = acc;
+        }
+    }
+
+    const uint8_t lam0 = static_cast<uint8_t>(R[0][2] ^ R[0][3]);
+    const uint8_t lam1 = static_cast<uint8_t>(R[2][2] ^ R[2][3]);
+    const uint8_t exp_h0[5] = {
+        1u, lam0, static_cast<uint8_t>(lam0 ^ 1u), lam0, static_cast<uint8_t>(lam0 ^ 1u)
+    };
+    const uint8_t exp_h1[5] = {
+        1u, lam1, static_cast<uint8_t>(lam1 ^ 1u), static_cast<uint8_t>(lam1 ^ 1u), lam1
+    };
+    for (uint32_t p = 0u; p < 5u; ++p) {
+        if (R[1][2u * p] != R[0][2u * p + 1u] || R[1][2u * p + 1u] != R[0][2u * p]) return false;
+        if (static_cast<uint8_t>(R[0][2u * p] ^ R[0][2u * p + 1u]) != exp_h0[p]) return false;
+        if (R[3][2u * p] != R[2][2u * p + 1u] || R[3][2u * p + 1u] != R[2][2u * p]) return false;
+        if (static_cast<uint8_t>(R[2][2u * p] ^ R[2][2u * p + 1u]) != exp_h1[p]) return false;
+    }
+
+    uint8_t coeff14[14];
+    for (uint32_t p = 0u; p < 5u; ++p) {
+        coeff14[p]      = R[0][2u * p];
+        coeff14[6u + p] = R[2][2u * p];
+    }
+    coeff14[5]  = lam0;
+    coeff14[11] = lam1;
+    coeff14[12] = plan->a0_6;
+    coeff14[13] = plan->inv_a0_6;
+    for (uint32_t i = 0u; i < 14u; ++i) {
+        pp->kmat[i] = lynx_internal::kGf8Tables.mul_mat_11d[coeff14[i]];
+    }
+
+    auto wire_slot = [&](uint32_t m, uint32_t z) noexcept -> uint16_t {
+        const uint32_t eh = static_cast<uint32_t>(m_to_ext[m]);
+        return static_cast<uint16_t>(eh * 16u + static_cast<uint32_t>(plan->l2p[m][z]));
+    };
+
+    for (uint32_t td = 0u; td < 2u; ++td) {
+        const uint32_t u_ret = (td == 0u) ? j0 : j1;
+        for (uint32_t q = 0u; q < 4u; ++q) {
+            const uint32_t si = td * 4u + q;
+            const uint32_t qf = j0 ^ v[q];
+            const uint32_t z  = plane_z(u_ret, qf);
+
+            if (td == 0u) {
+                pp->src_slot[si][0]    = wire_slot(FH[0], plane_z(j0, qf));
+                pp->src_slot[si][1]    = wire_slot(FH[1], plane_z(j0, qf));
+                pp->mate_slot[si][1]   = wire_slot(FH[0], plane_z(j1, qf));
+                pp->carry_panel[si][1] = static_cast<uint8_t>(12u + q);
+            } else {
+                pp->src_slot[si][0]    = static_cast<uint16_t>(256u + 12u + q);
+                pp->src_slot[si][1]    = wire_slot(FH[1], plane_z(j1, qf));
+            }
+
+            for (uint32_t fg = 0u; fg < 2u; ++fg) {
+                const uint32_t k_base = 2u + fg * 4u;
+                const uint32_t p_base = fg * 6u;
+                for (uint32_t idx = 0u; idx < 4u; ++idx) {
+                    const uint32_t col   = k_base + idx;
+                    const uint32_t m_idx = FH[col];
+                    const uint32_t m_q   = FH[k_base + q];
+                    const uint32_t q_idx = j0 ^ v[idx];
+                    if (idx < q) {
+                        pp->src_slot[si][col] = static_cast<uint16_t>(
+                            256u + p_base + pair10_foreign_panel(idx, q));
+                    } else if (idx == q) {
+                        pp->src_slot[si][col] = wire_slot(m_idx, z);
+                    } else {
+                        pp->src_slot[si][col]    = wire_slot(m_idx, plane_z(u_ret, qf));
+                        pp->mate_slot[si][col]   = wire_slot(m_q,   plane_z(u_ret, q_idx));
+                        pp->carry_panel[si][col] = static_cast<uint8_t>(
+                            p_base + pair10_foreign_panel(q, idx));
+                    }
+                }
+            }
+
+            pp->sib_slot[si][0] = wire_slot(H[2], z);
+            pp->sib_slot[si][1] = wire_slot(H[3], z);
+            pp->cross_panel[si] = static_cast<uint8_t>(16u + q);
+
+            const uint8_t wh_f0  = (f0 == ma) ? 0u : 1u;
+            const uint8_t wh_f1  = (f1 == ma) ? 0u : 1u;
+            const uint8_t wh_cur = (td == 0u) ? wh_f0 : wh_f1;
+            const uint32_t m_cur = (td == 0u) ? f0 : f1;
+
+            pp->dst_which[si][0] = wh_cur;
+            pp->dst_pslot[si][0] = plan->l2p[m_cur][z];
+            pp->dst_which[si][1] = wh_cur;
+            pp->dst_pslot[si][1] = plan->l2p[m_cur][plane_z(j0 ^ e, qf)];
+            pp->dst_which[si][2] = wh_cur;
+            pp->dst_pslot[si][2] = plan->l2p[m_cur][plane_z(j0 ^ e ^ d, qf)];
+
+            if (td == 1u) {
+                pp->dst_which[si][3] = wh_f0;
+                pp->dst_pslot[si][3] = plan->l2p[f0][plane_z(j1, qf)];
+                pp->dst_which[si][4] = wh_f1;
+                pp->dst_pslot[si][4] = plan->l2p[f1][plane_z(j0, qf)];
+            }
+        }
+    }
+    return true;
+}
+
+bool optimize_shared16_rep2_dag(
+    SharedRep2Plan*       rp,
+    SharedRep2BuildLocals* loc,
+    uint32_t              raw_cnt,
+    uint32_t              k0) noexcept {
+    if (raw_cnt > 384u) return false;
+
+    for (uint32_t i = 0u; i < 2048u; ++i) loc->slot_needed[i] = false;
+    for (uint32_t i = 0u; i < 384u; ++i) loc->keep[i] = false;
+    for (uint16_t s = kClayR6Rep2SlotOut1Base; s < kClayR6Rep2SlotOut2Base + 16u; ++s) {
+        loc->slot_needed[s] = true;
+    }
+
+    for (int32_t si = static_cast<int32_t>(raw_cnt) - 1; si >= 0; --si) {
+        ClayR6Rep2DagStep& st = loc->raw_steps[si];
+        bool produces_needed = false;
+
+        if (st.op == CLAY_R6_PSTEP_COUPLE_U2C ||
+            st.op == CLAY_R6_PSTEP_COUPLE_C2U ||
+            st.op == CLAY_R6_PSTEP_PEEL_CROSS) {
+            const bool na = (st.out_a != kClayR6Rep2SlotNone && loc->slot_needed[st.out_a]);
+            const bool nb = (st.out_b != kClayR6Rep2SlotNone && loc->slot_needed[st.out_b]);
+            if (na || nb) {
+                produces_needed = true;
+                if (st.op == CLAY_R6_PSTEP_COUPLE_U2C || st.op == CLAY_R6_PSTEP_COUPLE_C2U) {
+                    if (!na && nb) {
+                        const uint16_t tmp_in = st.in_a;
+                        st.in_a  = st.in_b;
+                        st.in_b  = tmp_in;
+                        st.out_a = st.out_b;
+                        st.out_b = kClayR6Rep2SlotNone;
+                    } else if (na && !nb) {
+                        st.out_b = kClayR6Rep2SlotNone;
+                    }
+                } else if (na && !nb) {
+                    st.out_b = kClayR6Rep2SlotNone;
+                }
+            }
+        } else if (st.op == CLAY_R6_PSTEP_PEEL_OFFDIAG) {
+            if (st.out_a != kClayR6Rep2SlotNone && loc->slot_needed[st.out_a]) {
+                produces_needed = true;
+            } else if (st.out_a >= kClayR6Rep2SlotTempBase && st.out_a < kClayR6Rep2SlotOut1Base) {
+                st.out_a = kClayR6Rep2SlotNone;
+            }
+        } else if (st.op == CLAY_R6_PSTEP_E2_2X4) {
+            if ((st.out_a != kClayR6Rep2SlotNone && loc->slot_needed[st.out_a]) ||
+                (st.out_b != kClayR6Rep2SlotNone && loc->slot_needed[st.out_b])) {
+                produces_needed = true;
+            }
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            if (st.use_xorsym != 0u) {
+                uint8_t new_mask = 0u;
+                for (uint32_t rpi = 0u; rpi < 3u; ++rpi) {
+                    if (((st.xs_mask >> rpi) & 1u) == 0u) continue;
+                    const uint16_t o0 = st.xs_pair_out[2u * rpi];
+                    const uint16_t o1 = st.xs_pair_out[2u * rpi + 1u];
+                    if ((o0 != kClayR6Rep2SlotNone && loc->slot_needed[o0]) ||
+                        (o1 != kClayR6Rep2SlotNone && loc->slot_needed[o1])) {
+                        new_mask = static_cast<uint8_t>(new_mask | static_cast<uint8_t>(1u << rpi));
+                        produces_needed = true;
+                    }
+                }
+                st.xs_mask = new_mask;
+            } else {
+                for (uint32_t r = 0u; r < st.nrows; ++r) {
+                    if (st.mds_out[r] != kClayR6Rep2SlotNone && loc->slot_needed[st.mds_out[r]]) {
+                        produces_needed = true;
+                    }
+                }
+            }
+        }
+
+        if (!produces_needed) continue;
+        loc->keep[si] = true;
+        auto mark_in = [&](uint16_t sl) noexcept {
+            if (sl != kClayR6Rep2SlotNone && sl < 2048u) loc->slot_needed[sl] = true;
+        };
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS) {
+            mark_in(st.in_a);
+            mark_in(st.in_b);
+        } else if (st.op == CLAY_R6_PSTEP_E2_2X4) {
+            for (uint32_t c = 0u; c < 4u; ++c) mark_in(st.mds_in[c]);
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            const uint32_t nc = (st.ncols > 0u) ? static_cast<uint32_t>(st.ncols) : k0;
+            for (uint32_t c = 0u; c < nc; ++c) mark_in(st.mds_in[c]);
+        }
+    }
+
+    uint32_t kept_cnt = 0u;
+    for (uint32_t si = 0u; si < raw_cnt; ++si) {
+        if (loc->keep[si]) {
+            loc->raw_steps[kept_cnt++] = loc->raw_steps[si];
+        }
+    }
+
+    /* Step A: Mirror any external output slot that is later read back into an L1D temp slot! */
+    bool ext_is_read[32]{};
+    auto check_ext_read = [&](uint16_t sl) noexcept {
+        if (sl >= kClayR6Rep2SlotOut1Base && sl < kClayR6Rep2SlotOut2Base + 16u) {
+            ext_is_read[sl - kClayR6Rep2SlotOut1Base] = true;
+        }
+    };
+    for (uint32_t si = 0u; si < kept_cnt; ++si) {
+        const ClayR6Rep2DagStep& st = loc->raw_steps[si];
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS || st.op == CLAY_R6_PSTEP_EXT_COPY) {
+            check_ext_read(st.in_a);
+            check_ext_read(st.in_b);
+        } else if (st.op == CLAY_R6_PSTEP_E2_2X4) {
+            for (uint32_t c = 0u; c < 4u; ++c) check_ext_read(st.mds_in[c]);
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            const uint32_t nc = (st.ncols > 0u) ? static_cast<uint32_t>(st.ncols) : k0;
+            for (uint32_t c = 0u; c < nc; ++c) check_ext_read(st.mds_in[c]);
+        }
+    }
+
+    uint16_t ext_mirror[32];
+    for (uint32_t e = 0u; e < 32u; ++e) {
+        if (ext_is_read[e]) {
+            if (rp->num_temps >= 1024u) return false;
+            ext_mirror[e] = static_cast<uint16_t>(kClayR6Rep2SlotTempBase + (rp->num_temps++));
+        } else {
+            ext_mirror[e] = kClayR6Rep2SlotNone;
+        }
+    }
+
+    uint32_t exp_cnt = 0u;
+    for (uint32_t si = 0u; si < kept_cnt; ++si) {
+        ClayR6Rep2DagStep st = loc->raw_steps[si];
+        auto sub_in = [&](uint16_t& sl) noexcept {
+            if (sl >= kClayR6Rep2SlotOut1Base && sl < kClayR6Rep2SlotOut2Base + 16u) {
+                const uint16_t mir = ext_mirror[sl - kClayR6Rep2SlotOut1Base];
+                if (mir != kClayR6Rep2SlotNone) sl = mir;
+            }
+        };
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS) {
+            sub_in(st.in_a);
+            sub_in(st.in_b);
+        } else if (st.op == CLAY_R6_PSTEP_E2_2X4) {
+            for (uint32_t c = 0u; c < 4u; ++c) sub_in(st.mds_in[c]);
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            const uint32_t nc = (st.ncols > 0u) ? static_cast<uint32_t>(st.ncols) : k0;
+            for (uint32_t c = 0u; c < nc; ++c) sub_in(st.mds_in[c]);
+        }
+
+        uint16_t pending_ext[6];
+        uint16_t pending_tmp[6];
+        uint32_t pend_n = 0u;
+        auto sub_out = [&](uint16_t& sl) noexcept {
+            if (sl >= kClayR6Rep2SlotOut1Base && sl < kClayR6Rep2SlotOut2Base + 16u) {
+                const uint16_t mir = ext_mirror[sl - kClayR6Rep2SlotOut1Base];
+                if (mir != kClayR6Rep2SlotNone) {
+                    pending_ext[pend_n] = sl;
+                    pending_tmp[pend_n] = mir;
+                    sl = mir;
+                    ++pend_n;
+                }
+            }
+        };
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS || st.op == CLAY_R6_PSTEP_E2_2X4) {
+            sub_out(st.out_a);
+            sub_out(st.out_b);
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            if (st.use_xorsym != 0u) {
+                for (uint32_t i = 0u; i < 6u; ++i) sub_out(st.xs_pair_out[i]);
+            } else {
+                for (uint32_t r = 0u; r < st.nrows; ++r) sub_out(st.mds_out[r]);
+            }
+        }
+        if (exp_cnt + 1u + pend_n > 384u) return false;
+        loc->expanded[exp_cnt++] = st;
+        for (uint32_t pi = 0u; pi < pend_n; ++pi) {
+            ClayR6Rep2DagStep cp_st{};
+            cp_st.op    = CLAY_R6_PSTEP_EXT_COPY;
+            cp_st.in_a  = pending_tmp[pi];
+            cp_st.out_a = pending_ext[pi];
+            cp_st.in_b  = kClayR6Rep2SlotNone;
+            cp_st.out_b = kClayR6Rep2SlotNone;
+            loc->expanded[exp_cnt++] = cp_st;
+        }
+    }
+
+    /* Step B: Demand-driven topological schedule (Lazy-U2C + Eager-Peel/Copy)! */
+    for (uint32_t i = 0u; i < 2048u; ++i) loc->def_step[i] = -1;
+    auto reg_def = [&](uint16_t sl, int32_t idx) noexcept {
+        if (sl != kClayR6Rep2SlotNone && sl >= kClayR6Rep2SlotTempBase && sl < kClayR6Rep2SlotZero) {
+            loc->def_step[sl] = idx;
+        }
+    };
+    for (uint32_t si = 0u; si < exp_cnt; ++si) {
+        const ClayR6Rep2DagStep& st = loc->expanded[si];
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS ||
+            st.op == CLAY_R6_PSTEP_E2_2X4 ||
+            st.op == CLAY_R6_PSTEP_EXT_COPY) {
+            reg_def(st.out_a, static_cast<int32_t>(si));
+            reg_def(st.out_b, static_cast<int32_t>(si));
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            if (st.use_xorsym != 0u) {
+                for (uint32_t rpi = 0u; rpi < 3u; ++rpi) {
+                    if (((st.xs_mask >> rpi) & 1u) == 0u) continue;
+                    reg_def(st.xs_pair_out[2u * rpi],      static_cast<int32_t>(si));
+                    reg_def(st.xs_pair_out[2u * rpi + 1u], static_cast<int32_t>(si));
+                }
+            } else {
+                for (uint32_t r = 0u; r < st.nrows; ++r) {
+                    reg_def(st.mds_out[r], static_cast<int32_t>(si));
+                }
+            }
+        }
+        loc->emitted[si] = false;
+    }
+
+    uint32_t sched_cnt = 0u;
+    auto gather_deps = [&](uint32_t si, uint32_t deps[24]) noexcept -> uint32_t {
+        uint32_t dn = 0u;
+        auto add_d = [&](uint16_t sl) noexcept {
+            if (sl != kClayR6Rep2SlotNone && sl < 2048u && loc->def_step[sl] >= 0) {
+                const uint32_t d_idx = static_cast<uint32_t>(loc->def_step[sl]);
+                if (!loc->emitted[d_idx]) {
+                    deps[dn++] = d_idx;
+                }
+            }
+        };
+        const ClayR6Rep2DagStep& st = loc->expanded[si];
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS || st.op == CLAY_R6_PSTEP_EXT_COPY) {
+            add_d(st.in_a);
+            add_d(st.in_b);
+        } else if (st.op == CLAY_R6_PSTEP_E2_2X4) {
+            for (uint32_t c = 0u; c < 4u; ++c) add_d(st.mds_in[c]);
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            const uint32_t nc = (st.ncols > 0u) ? static_cast<uint32_t>(st.ncols) : k0;
+            for (uint32_t c = 0u; c < nc; ++c) add_d(st.mds_in[c]);
+        }
+        return dn;
+    };
+
+    auto drain_eager = [&]() noexcept {
+        bool prog = true;
+        while (prog) {
+            prog = false;
+            for (uint32_t pi = 0u; pi < exp_cnt; ++pi) {
+                if (loc->emitted[pi]) continue;
+                const uint8_t op = loc->expanded[pi].op;
+                if (op == CLAY_R6_PSTEP_EXT_COPY ||
+                    op == CLAY_R6_PSTEP_COUPLE_C2U ||
+                    op == CLAY_R6_PSTEP_PEEL_OFFDIAG ||
+                    op == CLAY_R6_PSTEP_PEEL_CROSS ||
+                    (op == CLAY_R6_PSTEP_PLANE_MDS &&
+                     loc->expanded[pi].use_xorsym == 0u &&
+                     loc->expanded[pi].nrows == 1u &&
+                     loc->expanded[pi].ncols == 1u)) {
+                    uint32_t deps[24];
+                    if (gather_deps(pi, deps) == 0u) {
+                        loc->emitted[pi] = true;
+                        loc->sched[sched_cnt++] = loc->expanded[pi];
+                        prog = true;
+                    }
+                }
+            }
+        }
+    };
+
+    auto emit_with_deps = [&](uint32_t root) noexcept {
+        if (loc->emitted[root]) return;
+        uint32_t sp = 0u;
+        loc->dfs_stk[sp++] = root;
+        while (sp > 0u) {
+            const uint32_t cur = loc->dfs_stk[sp - 1u];
+            if (loc->emitted[cur]) {
+                --sp;
+                continue;
+            }
+            uint32_t deps[24];
+            const uint32_t dn = gather_deps(cur, deps);
+            if (dn == 0u) {
+                loc->emitted[cur] = true;
+                loc->sched[sched_cnt++] = loc->expanded[cur];
+                --sp;
+                drain_eager();
+            } else {
+                for (int32_t di = static_cast<int32_t>(dn) - 1; di >= 0; --di) {
+                    loc->dfs_stk[sp++] = deps[di];
+                }
+            }
+        }
+    };
+
+    for (uint32_t si = 0u; si < exp_cnt; ++si) {
+        if (loc->emitted[si]) continue;
+        const ClayR6Rep2DagStep& st = loc->expanded[si];
+        const bool is_temp_u2c =
+            (st.op == CLAY_R6_PSTEP_COUPLE_U2C) &&
+            !(st.out_a >= kClayR6Rep2SlotOut1Base && st.out_a < kClayR6Rep2SlotOut2Base + 16u) &&
+            !(st.out_b >= kClayR6Rep2SlotOut1Base && st.out_b < kClayR6Rep2SlotOut2Base + 16u);
+        if (is_temp_u2c) continue;
+        emit_with_deps(si);
+    }
+    for (uint32_t si = 0u; si < exp_cnt; ++si) {
+        if (!loc->emitted[si]) emit_with_deps(si);
+    }
+    if (sched_cnt > kMaxRep2DagSteps) return false;
+
+    for (uint32_t si = 0u; si < sched_cnt; ++si) {
+        rp->steps[si] = loc->sched[si];
+    }
+    rp->num_steps = sched_cnt;
+
+    /* Step C: Linear-scan liveness compaction of temp strip slots! */
+    for (uint32_t t = 0u; t < 1024u; ++t) {
+        loc->first_def[t] = -1;
+        loc->last_use[t]  = -1;
+        loc->phys_end[t]  = -1;
+        loc->remap[t]     = 0u;
+    }
+    bool zero_used = false;
+    auto touch_def = [&](uint16_t sl, int32_t step_idx) noexcept {
+        if (sl >= kClayR6Rep2SlotTempBase && sl < kClayR6Rep2SlotOut1Base) {
+            const uint32_t t = static_cast<uint32_t>(sl - kClayR6Rep2SlotTempBase);
+            if (loc->first_def[t] < 0) loc->first_def[t] = step_idx;
+            if (step_idx > loc->last_use[t]) loc->last_use[t] = step_idx;
+        }
+    };
+    auto touch_use = [&](uint16_t sl, int32_t step_idx) noexcept {
+        if (sl == kClayR6Rep2SlotZero) zero_used = true;
+        if (sl >= kClayR6Rep2SlotTempBase && sl < kClayR6Rep2SlotOut1Base) {
+            const uint32_t t = static_cast<uint32_t>(sl - kClayR6Rep2SlotTempBase);
+            if (step_idx > loc->last_use[t]) loc->last_use[t] = step_idx;
+        }
+    };
+
+    for (uint32_t si = 0u; si < rp->num_steps; ++si) {
+        const ClayR6Rep2DagStep& st = rp->steps[si];
+        const int32_t s_i = static_cast<int32_t>(si);
+        if (st.op <= CLAY_R6_PSTEP_PEEL_CROSS || st.op == CLAY_R6_PSTEP_EXT_COPY) {
+            touch_use(st.in_a, s_i);
+            touch_use(st.in_b, s_i);
+            touch_def(st.out_a, s_i);
+            touch_def(st.out_b, s_i);
+        } else if (st.op == CLAY_R6_PSTEP_E2_2X4) {
+            for (uint32_t c = 0u; c < 4u; ++c) touch_use(st.mds_in[c], s_i);
+            touch_def(st.out_a, s_i);
+            touch_def(st.out_b, s_i);
+        } else if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            const uint32_t nc = (st.ncols > 0u) ? static_cast<uint32_t>(st.ncols) : k0;
+            for (uint32_t c = 0u; c < nc; ++c) touch_use(st.mds_in[c], s_i);
+            if (st.use_xorsym != 0u) {
+                for (uint32_t rpi = 0u; rpi < 3u; ++rpi) {
+                    if (((st.xs_mask >> rpi) & 1u) == 0u) continue;
+                    touch_def(st.xs_pair_out[2u * rpi],      s_i);
+                    touch_def(st.xs_pair_out[2u * rpi + 1u], s_i);
+                }
+            } else {
+                for (uint32_t r = 0u; r < st.nrows; ++r) touch_def(st.mds_out[r], s_i);
+            }
+        }
+    }
+
+    uint32_t max_phys = 0u;
+    for (uint32_t si = 0u; si < rp->num_steps; ++si) {
+        const int32_t s_i = static_cast<int32_t>(si);
+        for (uint32_t t = 0u; t < rp->num_temps; ++t) {
+            if (loc->first_def[t] == s_i) {
+                uint32_t p = 0u;
+                while (p < max_phys && loc->phys_end[p] >= s_i) ++p;
+                if (p == max_phys) ++max_phys;
+                loc->phys_end[p] = loc->last_use[t];
+                loc->remap[t] = static_cast<uint16_t>(kClayR6Rep2SlotTempBase + p);
+            }
+        }
+    }
+    if (max_phys > (kSharedRep2PoolBytes / 2048u)) return false;
+
+    auto map_slot = [&](uint16_t& sl) noexcept {
+        if (sl >= kClayR6Rep2SlotTempBase && sl < kClayR6Rep2SlotOut1Base) {
+            sl = loc->remap[sl - kClayR6Rep2SlotTempBase];
+        }
+    };
+    for (uint32_t si = 0u; si < rp->num_steps; ++si) {
+        ClayR6Rep2DagStep& st = rp->steps[si];
+        map_slot(st.in_a);
+        map_slot(st.in_b);
+        map_slot(st.out_a);
+        map_slot(st.out_b);
+        const uint32_t nc = (st.ncols > 0u) ? static_cast<uint32_t>(st.ncols) : k0;
+        if (st.op == CLAY_R6_PSTEP_PLANE_MDS || st.op == CLAY_R6_PSTEP_E2_2X4) {
+            const uint32_t lim = (st.op == CLAY_R6_PSTEP_E2_2X4) ? 4u : nc;
+            for (uint32_t c = 0u; c < lim; ++c) map_slot(st.mds_in[c]);
+        }
+        if (st.op == CLAY_R6_PSTEP_PLANE_MDS) {
+            if (st.use_xorsym != 0u) {
+                for (uint32_t i = 0u; i < 6u; ++i) map_slot(st.xs_pair_out[i]);
+            } else {
+                for (uint32_t r = 0u; r < st.nrows; ++r) map_slot(st.mds_out[r]);
+            }
+        }
+    }
+
+    rp->num_temps      = max_phys;
+    rp->uses_zero_slot = zero_used;
+    return true;
+}
 
 bool build_shared16_rep2_plan(
     const ClayR6EnginePlan* plan,
@@ -3257,12 +3901,15 @@ bool build_shared16_rep2_plan(
     bool                    force_full,
     SharedRep2Plan*         rp,
     Arena&                  arena) noexcept {
+    std::memset(rp, 0, sizeof(*rp));
     rp->ext_f1 = (in_ext_f1 < in_ext_f2) ? in_ext_f1 : in_ext_f2;
     rp->ext_f2 = (in_ext_f1 < in_ext_f2) ? in_ext_f2 : in_ext_f1;
     rp->mf1    = clay_r6_external_to_mother(plan, rp->ext_f1);
     rp->mf2    = clay_r6_external_to_mother(plan, rp->ext_f2);
-    rp->fast_partial = false;
-    std::memset(rp->req_ext, 0, sizeof(rp->req_ext));
+
+    const std::size_t saved_off = arena.off;
+    auto* loc = static_cast<SharedRep2BuildLocals*>(arena_alloc_zero(arena, sizeof(SharedRep2BuildLocals)));
+    if (loc == nullptr) return false;
 
     int32_t m_to_ext[24];
     build_mother_to_ext_map(plan, m_to_ext);
@@ -3270,10 +3917,8 @@ bool build_shared16_rep2_plan(
     const uint32_t g1 = rp->mf1 / 4u, j1 = rp->mf1 & 3u, ax1 = g1 & 1u;
     const uint32_t g2 = rp->mf2 / 4u, j2 = rp->mf2 & 3u, ax2 = g2 & 1u;
 
+    /* 1. Compute byte-for-byte identical req_ext slice I/O schedule! */
     if (!force_full && !(ax1 == ax2 && g1 != g2 && j1 == j2)) {
-        const std::size_t saved_off = arena.off;
-        auto* loc = static_cast<SharedRep2BuildLocals*>(arena_alloc_zero(arena, sizeof(SharedRep2BuildLocals)));
-        if (loc == nullptr) return false;
         auto& req_m = loc->req_m;
         uint32_t K1[3]{}, K2[3]{};
         uint32_t len1 = 0u, len2 = 0u;
@@ -3322,379 +3967,599 @@ bool build_shared16_rep2_plan(
         add_tgt(rp->mf1, K1, len1);
         add_tgt(rp->mf2, K2, len2);
 
-        /*
-         * Exact Pair-Free Decoupling + 7-ISA SIMD Row-Elimination:
-         * Any unread real survivor (m, z) whose T_z partner (peer, zp) is ALSO an
-         * unread real survivor (or fixed j == t) maps bijectively under T_z to an
-         * independent free coupled symbol C_{m, z} appearing ONLY on plane z!
-         * Since V_sys_m is MDS (any 6 columns invertible), any plane z with >= 6
-         * pair-free symbols absorbs all 6 parity equations and can be dropped!
-         */
-        auto& is_pair_free = loc->is_pair_free;
-        uint32_t free_per_z[16]{};
+        for (uint32_t mh = 0u; mh < plan->n_mother; ++mh) {
+            if (mh == rp->mf1 || mh == rp->mf2 || m_to_ext[mh] < 0) continue;
+            const uint32_t eh = static_cast<uint32_t>(m_to_ext[mh]);
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                if (req_m[mh][z] != 0u) {
+                    rp->req_ext[eh][z] = 1u;
+                }
+            }
+        }
+        rp->is_partial_io = true;
+    } else {
+        /* Exact same k surviving helpers as dec6_fb (first k external survivors)! */
+        uint32_t kept_ext = 0u;
+        for (uint32_t eh = 0u; eh < plan->n && kept_ext < plan->k; ++eh) {
+            if (eh == rp->ext_f1 || eh == rp->ext_f2) continue;
+            std::memset(rp->req_ext[eh], 1u, 16u);
+            ++kept_ext;
+        }
+        rp->is_partial_io = false;
+    }
+
+    if (force_full) {
+        arena.off = saved_off;
+        return true;
+    }
+
+    /* 2. Build fused 272-GFNI Pair10 descriptor when k == 10 Class A (same-group)! */
+    rp->has_pair10 = try_build_shared16_pair10_plan(plan, rp->mf1, rp->mf2, m_to_ext, &rp->pair10);
+
+    /* 3. Build universal factored coupled-plane + quartet-projected 2x4 E_2 DAG! */
+    const uint32_t k0 = plan->k0_mother;
+    for (uint32_t m = 0u; m < 24u; ++m) {
+        for (uint32_t z = 0u; z < 16u; ++z) {
+            loc->slotU[m][z] = kClayR6Rep2SlotNone;
+            loc->slotC[m][z] = kClayR6Rep2SlotNone;
+            loc->knU[m][z]   = false;
+            loc->knC[m][z]   = false;
+        }
+    }
+
+    uint32_t rd_cnt = 0u;
+    for (uint32_t m = 0u; m < plan->n_mother; ++m) {
+        if (m == rp->mf1 || m == rp->mf2) {
+            const uint16_t base_s = (m == rp->mf1) ? kClayR6Rep2SlotOut1Base : kClayR6Rep2SlotOut2Base;
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                loc->slotU[m][z] = static_cast<uint16_t>(base_s + static_cast<uint16_t>(plan->l2p[m][z]));
+            }
+            continue;
+        }
+        const int32_t ext = m_to_ext[m];
+        if (ext < 0) {
+            /* Punctured mother node: U_{m, z} == 0, while C_{m, z} couples with any live partner! */
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                loc->slotU[m][z] = kClayR6Rep2SlotZero;
+                loc->knU[m][z]   = true;
+            }
+            continue;
+        }
+        const uint32_t eh = static_cast<uint32_t>(ext);
+        for (uint32_t z = 0u; z < 16u; ++z) {
+            if (rp->req_ext[eh][z] != 0u) {
+                if (rd_cnt >= kMaxRep2ReadPlanes) {
+                    arena.off = saved_off;
+                    return false;
+                }
+                const uint16_t sid = static_cast<uint16_t>(rd_cnt);
+                rp->read_planes[rd_cnt++] = {
+                    static_cast<uint8_t>(eh),
+                    static_cast<uint8_t>(m),
+                    static_cast<uint8_t>(z),
+                    plan->l2p[m][z]
+                };
+                loc->slotU[m][z] = sid;
+                loc->knU[m][z]   = true;
+            }
+        }
+    }
+    rp->num_read_planes = rd_cnt;
+
+    auto alloc_temp = [&]() noexcept -> uint16_t {
+        if (rp->num_temps >= 1000u) return kClayR6Rep2SlotNone;
+        return static_cast<uint16_t>(kClayR6Rep2SlotTempBase + (rp->num_temps++));
+    };
+
+    uint32_t raw_cnt   = 0u;
+    uint32_t coeff_off = 0u;
+    bool progress = true;
+    while (progress) {
+        progress = false;
         for (uint32_t m = 0u; m < plan->n_mother; ++m) {
-            if (m == rp->mf1 || m == rp->mf2 || m_to_ext[m] < 0) continue;
             const uint32_t g  = m / 4u;
             const uint32_t j  = m & 3u;
             const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
             for (uint32_t z = 0u; z < 16u; ++z) {
-                if (req_m[m][z] != 0u) continue;
                 const uint32_t t = (z / st) & 3u;
                 if (j == t) {
-                    is_pair_free[m][z] = 1u;
-                    ++free_per_z[z];
-                } else {
-                    const uint32_t peer = 4u * g + t;
-                    const uint32_t zp   = static_cast<uint32_t>(
-                        static_cast<int32_t>(z) +
-                        (static_cast<int32_t>(j) - static_cast<int32_t>(t)) * static_cast<int32_t>(st));
-                    if (peer != rp->mf1 && peer != rp->mf2 && m_to_ext[peer] >= 0 && req_m[peer][zp] == 0u) {
-                        is_pair_free[m][z] = 1u;
-                        ++free_per_z[z];
+                    if (loc->knU[m][z] && !loc->knC[m][z]) {
+                        loc->slotC[m][z] = loc->slotU[m][z];
+                        loc->knC[m][z]   = true;
+                        progress = true;
+                    } else if (loc->knC[m][z] && !loc->knU[m][z]) {
+                        if (loc->slotU[m][z] >= kClayR6Rep2SlotOut1Base &&
+                            loc->slotU[m][z] < kClayR6Rep2SlotOut2Base + 16u &&
+                            loc->slotC[m][z] != loc->slotU[m][z]) {
+                            if (raw_cnt >= 384u || coeff_off + 1u > kMaxRep2CoeffPool) {
+                                arena.off = saved_off;
+                                return false;
+                            }
+                            ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                            std::memset(&stp, 0, sizeof(stp));
+                            stp.op        = CLAY_R6_PSTEP_PLANE_MDS;
+                            stp.nrows     = 1u;
+                            stp.ncols     = 1u;
+                            stp.mds_in[0] = loc->slotC[m][z];
+                            stp.mds_out[0]= loc->slotU[m][z];
+                            stp.mat_off   = coeff_off;
+                            rp->mds_coeff_pool[coeff_off++] = 1u;
+                        }
+                        loc->knU[m][z] = true;
+                        progress = true;
+                    }
+                } else if (j > t) {
+                    const uint32_t p  = 4u * g + t;
+                    const uint32_t zp = z + (j - t) * st;
+                    if (loc->knU[m][z] && loc->knU[p][zp] && (!loc->knC[m][z] || !loc->knC[p][zp])) {
+                        if (loc->slotU[m][z] == kClayR6Rep2SlotZero &&
+                            loc->slotU[p][zp] == kClayR6Rep2SlotZero) {
+                            loc->slotC[m][z]  = kClayR6Rep2SlotZero;
+                            loc->slotC[p][zp] = kClayR6Rep2SlotZero;
+                        } else {
+                            if (loc->slotC[m][z] == kClayR6Rep2SlotNone)  loc->slotC[m][z]  = alloc_temp();
+                            if (loc->slotC[p][zp] == kClayR6Rep2SlotNone) loc->slotC[p][zp] = alloc_temp();
+                            if (raw_cnt >= 384u ||
+                                loc->slotC[m][z] == kClayR6Rep2SlotNone ||
+                                loc->slotC[p][zp] == kClayR6Rep2SlotNone) {
+                                arena.off = saved_off;
+                                return false;
+                            }
+                            ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                            std::memset(&stp, 0, sizeof(stp));
+                            stp.op    = CLAY_R6_PSTEP_COUPLE_U2C;
+                            stp.in_a  = loc->slotU[m][z];
+                            stp.in_b  = loc->slotU[p][zp];
+                            stp.out_a = loc->slotC[m][z];
+                            stp.out_b = loc->slotC[p][zp];
+                        }
+                        loc->knC[m][z]  = true;
+                        loc->knC[p][zp] = true;
+                        progress = true;
+                    } else if (loc->knC[m][z] && loc->knC[p][zp] && (!loc->knU[m][z] || !loc->knU[p][zp])) {
+                        const bool need_a = !loc->knU[m][z] && (m == rp->mf1 || m == rp->mf2);
+                        const bool need_b = !loc->knU[p][zp] && (p == rp->mf1 || p == rp->mf2);
+                        if (need_a || need_b) {
+                            if (raw_cnt >= 384u) {
+                                arena.off = saved_off;
+                                return false;
+                            }
+                            ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                            std::memset(&stp, 0, sizeof(stp));
+                            stp.op = CLAY_R6_PSTEP_COUPLE_C2U;
+                            if (need_a && need_b) {
+                                stp.in_a  = loc->slotC[m][z];
+                                stp.in_b  = loc->slotC[p][zp];
+                                stp.out_a = loc->slotU[m][z];
+                                stp.out_b = loc->slotU[p][zp];
+                            } else if (need_a) {
+                                stp.in_a  = loc->slotC[m][z];
+                                stp.in_b  = loc->slotC[p][zp];
+                                stp.out_a = loc->slotU[m][z];
+                                stp.out_b = kClayR6Rep2SlotNone;
+                            } else {
+                                stp.in_a  = loc->slotC[p][zp];
+                                stp.in_b  = loc->slotC[m][z];
+                                stp.out_a = loc->slotU[p][zp];
+                                stp.out_b = kClayR6Rep2SlotNone;
+                            }
+                        }
+                        loc->knU[m][z]  = true;
+                        loc->knU[p][zp] = true;
+                        progress = true;
+                    } else if (loc->knC[m][z] && loc->knU[m][z] && !loc->knU[p][zp]) {
+                        if (loc->slotU[p][zp] == kClayR6Rep2SlotNone) loc->slotU[p][zp] = alloc_temp();
+                        if (raw_cnt >= 384u || loc->slotU[p][zp] == kClayR6Rep2SlotNone) {
+                            arena.off = saved_off;
+                            return false;
+                        }
+                        ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                        std::memset(&stp, 0, sizeof(stp));
+                        stp.op    = CLAY_R6_PSTEP_PEEL_OFFDIAG;
+                        stp.in_a  = loc->slotC[m][z];
+                        stp.in_b  = loc->slotU[m][z];
+                        stp.out_a = loc->slotU[p][zp];
+                        stp.out_b = kClayR6Rep2SlotNone;
+                        loc->knU[p][zp] = true;
+                        progress = true;
+                    } else if (loc->knC[p][zp] && loc->knU[p][zp] && !loc->knU[m][z]) {
+                        if (loc->slotU[m][z] == kClayR6Rep2SlotNone) loc->slotU[m][z] = alloc_temp();
+                        if (raw_cnt >= 384u || loc->slotU[m][z] == kClayR6Rep2SlotNone) {
+                            arena.off = saved_off;
+                            return false;
+                        }
+                        ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                        std::memset(&stp, 0, sizeof(stp));
+                        stp.op    = CLAY_R6_PSTEP_PEEL_OFFDIAG;
+                        stp.in_a  = loc->slotC[p][zp];
+                        stp.in_b  = loc->slotU[p][zp];
+                        stp.out_a = loc->slotU[m][z];
+                        stp.out_b = kClayR6Rep2SlotNone;
+                        loc->knU[m][z] = true;
+                        progress = true;
+                    } else if (loc->knU[m][z] && loc->knC[p][zp] && (!loc->knU[p][zp] || !loc->knC[m][z])) {
+                        if (loc->slotU[p][zp] == kClayR6Rep2SlotNone) loc->slotU[p][zp] = alloc_temp();
+                        if (loc->slotC[m][z] == kClayR6Rep2SlotNone)  loc->slotC[m][z]  = alloc_temp();
+                        if (raw_cnt >= 384u ||
+                            loc->slotU[p][zp] == kClayR6Rep2SlotNone ||
+                            loc->slotC[m][z] == kClayR6Rep2SlotNone) {
+                            arena.off = saved_off;
+                            return false;
+                        }
+                        ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                        std::memset(&stp, 0, sizeof(stp));
+                        stp.op    = CLAY_R6_PSTEP_PEEL_CROSS;
+                        stp.in_a  = loc->slotU[m][z];
+                        stp.in_b  = loc->slotC[p][zp];
+                        stp.out_a = loc->slotU[p][zp];
+                        stp.out_b = loc->slotC[m][z];
+                        loc->knU[p][zp] = true;
+                        loc->knC[m][z]  = true;
+                        progress = true;
+                    } else if (loc->knU[p][zp] && loc->knC[m][z] && (!loc->knU[m][z] || !loc->knC[p][zp])) {
+                        if (loc->slotU[m][z] == kClayR6Rep2SlotNone)  loc->slotU[m][z]  = alloc_temp();
+                        if (loc->slotC[p][zp] == kClayR6Rep2SlotNone) loc->slotC[p][zp] = alloc_temp();
+                        if (raw_cnt >= 384u ||
+                            loc->slotU[m][z] == kClayR6Rep2SlotNone ||
+                            loc->slotC[p][zp] == kClayR6Rep2SlotNone) {
+                            arena.off = saved_off;
+                            return false;
+                        }
+                        ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                        std::memset(&stp, 0, sizeof(stp));
+                        stp.op    = CLAY_R6_PSTEP_PEEL_CROSS;
+                        stp.in_a  = loc->slotU[p][zp];
+                        stp.in_b  = loc->slotC[m][z];
+                        stp.out_a = loc->slotU[m][z];
+                        stp.out_b = loc->slotC[p][zp];
+                        loc->knU[m][z]  = true;
+                        loc->knC[p][zp] = true;
+                        progress = true;
                     }
                 }
             }
         }
+        if (progress) continue;
 
-        uint32_t kept_z[16];
-        uint32_t num_kept_z = 0u;
-        int32_t  z_to_kepti[16];
+        bool all_done = true;
         for (uint32_t z = 0u; z < 16u; ++z) {
-            if (free_per_z[z] < 6u) {
-                z_to_kepti[z] = static_cast<int32_t>(num_kept_z);
-                kept_z[num_kept_z++] = z;
-            } else {
-                z_to_kepti[z] = -1;
+            if (!loc->knU[rp->mf1][z] || !loc->knU[rp->mf2][z]) {
+                all_done = false;
+                break;
             }
+        }
+        if (all_done) {
+            const bool opt_ok = optimize_shared16_rep2_dag(rp, loc, raw_cnt, k0);
+            arena.off = saved_off;
+            if (!opt_ok) return false;
+            rp->dag_ready = true;
+            return true;
         }
 
-        uint32_t un_cnt = 0u;
-        uint32_t rd_cnt = 0u;
-        auto&    col_of = loc->col_of;
-        for (uint32_t m = 0u; m < 24u; ++m) {
-            for (uint32_t z = 0u; z < 16u; ++z) col_of[m][z] = -1;
-        }
-        for (uint32_t mh = 0u; mh < plan->n_mother; ++mh) {
-            if (mh == rp->mf1 || mh == rp->mf2 || m_to_ext[mh] < 0) continue;
-            for (uint32_t z = 0u; z < 16u; ++z) {
-                if (req_m[mh][z] == 0u) {
-                    if (is_pair_free[mh][z] != 0u && z_to_kepti[z] < 0) continue;
-                    col_of[mh][z] = static_cast<int32_t>(2u * un_cnt);
-                    ++un_cnt;
-                }
-            }
-        }
-        const uint32_t N_un = 2u * un_cnt;
-        const uint32_t N_tg = 64u;
+        /* Pure-GF(2^8) plane MDS solve whenever 1 <= uc <= 6! */
+        bool did_plane = false;
         for (uint32_t z = 0u; z < 16u; ++z) {
-            col_of[rp->mf1][z] = static_cast<int32_t>(N_un + 2u * z);
-            col_of[rp->mf2][z] = static_cast<int32_t>(N_un + 32u + 2u * z);
-        }
-        /* Enumerate required helper planes in ascending physical (ext_h, pslot) order! */
-        for (uint32_t ext_h = 0u; ext_h < plan->n; ++ext_h) {
-            if (ext_h == rp->ext_f1 || ext_h == rp->ext_f2) continue;
-            const uint32_t mh = clay_r6_external_to_mother(plan, ext_h);
-            for (uint32_t ps = 0u; ps < 16u; ++ps) {
-                const uint32_t z = plan->p2l[mh][ps];
-                if (req_m[mh][z] != 0u) {
-                    if (rd_cnt >= kMaxRep2ReadPlanes) { arena.off = saved_off; return false; }
-                    col_of[mh][z] = static_cast<int32_t>(N_un + N_tg + 2u * rd_cnt);
-                    rp->read_planes[rd_cnt].ext_h = static_cast<uint8_t>(ext_h);
-                    rp->read_planes[rd_cnt].mh    = static_cast<uint8_t>(mh);
-                    rp->read_planes[rd_cnt].z     = static_cast<uint8_t>(z);
-                    rp->read_planes[rd_cnt].pslot = static_cast<uint8_t>(ps);
-                    ++rd_cnt;
-                }
+            uint32_t unkn_list[24], kn_list[24];
+            uint32_t uc = 0u, kc = 0u;
+            for (uint32_t m = 0u; m < plan->n_mother; ++m) {
+                if (loc->knC[m][z]) kn_list[kc++] = m;
+                else                unkn_list[uc++] = m;
             }
-        }
-        const uint32_t N_rd     = 2u * rd_cnt;
-        const uint32_t N_tot    = N_un + N_tg + N_rd;
-        const uint32_t N_stride = (N_tot + 63u) & ~63u;
-        const uint32_t R_eq     = 12u * num_kept_z;
+            if (uc == 0u || uc > 6u) continue;
 
-        auto* H = static_cast<uint8_t*>(arena_alloc_zero(arena, static_cast<std::size_t>(R_eq) * N_stride + 64u));
-        if (H == nullptr) { arena.off = saved_off; return false; }
-
-        auto& V_sys_m = loc->V_sys_m;
-        for (uint32_t r = 0u; r < 6u; ++r) {
-            for (uint32_t c = 0u; c < plan->k0_mother; ++c) V_sys_m[r][c] = plan->G[r][c];
-            V_sys_m[r][plan->k0_mother + r] = 1u;
-        }
-
-        const uint8_t a0 = plan->a0_6;
-        auto add_blk = [&](uint32_t r0, int32_t c0_s, uint8_t v, uint32_t mode) noexcept {
-            if (v == 0u || c0_s < 0) return;
-            const uint32_t c0 = static_cast<uint32_t>(c0_s);
-            if (mode == 0u) {
-                H[r0 * N_stride + c0]            ^= v;
-                H[(r0 + 1u) * N_stride + c0 + 1u] ^= v;
-            } else if (mode == 1u) {
-                /* z * v */
-                H[r0 * N_stride + c0 + 1u]       ^= gf_mul(v, a0);
-                H[(r0 + 1u) * N_stride + c0]     ^= v;
-                H[(r0 + 1u) * N_stride + c0 + 1u] ^= v;
-            } else {
-                /* (1 + z) * v */
-                H[r0 * N_stride + c0]            ^= v;
-                H[r0 * N_stride + c0 + 1u]       ^= gf_mul(v, a0);
-                H[(r0 + 1u) * N_stride + c0]     ^= v;
+            uint32_t E6[6], FE[18];
+            for (uint32_t i = 0u; i < uc; ++i) E6[i] = unkn_list[i];
+            const uint32_t pad_need = 6u - uc;
+            uint32_t fc = 0u;
+            for (uint32_t i = 0u; i < kc; ++i) {
+                if (i < pad_need) E6[uc + i] = kn_list[i];
+                else              FE[fc++]   = kn_list[i];
             }
-        };
+            sort_u32_small(E6, 6u);
+            sort_u32_small(FE, k0);
 
-        for (uint32_t ki = 0u; ki < num_kept_z; ++ki) {
-            const uint32_t z = kept_z[ki];
+            uint8_t VE[36], VEi[36];
             for (uint32_t r = 0u; r < 6u; ++r) {
-                const uint32_t eq0 = (ki * 6u + r) * 2u;
-                for (uint32_t m = 0u; m < plan->n_mother; ++m) {
-                    const uint8_t v = V_sys_m[r][m];
-                    if (v == 0u) continue;
+                for (uint32_t c = 0u; c < 6u; ++c) {
+                    VE[r * 6u + c] = gf_pow(static_cast<uint8_t>(E6[c]), r);
+                }
+            }
+            if (!invert_matrix_6x6(VE, VEi)) {
+                arena.off = saved_off;
+                return false;
+            }
+
+            uint8_t R_E[6][18]{}, R_E10[6][10]{};
+            for (uint32_t row = 0u; row < 6u; ++row) {
+                for (uint32_t c = 0u; c < k0; ++c) {
+                    uint8_t acc = 0u;
+                    const uint8_t x = static_cast<uint8_t>(FE[c]);
+                    for (uint32_t r = 0u; r < 6u; ++r) {
+                        acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[row * 6u + r], gf_pow(x, r)));
+                    }
+                    R_E[row][c] = acc;
+                    if (k0 == 10u) R_E10[row][c] = acc;
+                }
+            }
+
+            bool row_needed[6]{};
+            uint32_t nr = 0u;
+            for (uint32_t row = 0u; row < 6u; ++row) {
+                const uint32_t m = E6[row];
+                if (loc->knC[m][z]) continue;
+                const uint32_t g  = m / 4u;
+                const uint32_t j  = m & 3u;
+                const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
+                const uint32_t t  = (z / st) & 3u;
+                bool useful = false;
+                if (j == t) {
+                    useful = (m == rp->mf1 || m == rp->mf2);
+                } else {
+                    const uint32_t p  = 4u * g + t;
+                    const uint32_t zp = static_cast<uint32_t>(
+                        static_cast<int32_t>(z) +
+                        (static_cast<int32_t>(j) - static_cast<int32_t>(t)) * static_cast<int32_t>(st));
+                    useful = (m == rp->mf1 || m == rp->mf2 ||
+                              p == rp->mf1 || p == rp->mf2 ||
+                              loc->knU[m][z] || loc->knU[p][zp]);
+                }
+                if (useful) {
+                    row_needed[row] = true;
+                    ++nr;
+                }
+            }
+
+            if (nr > 0u) {
+                if (raw_cnt >= 384u) {
+                    arena.off = saved_off;
+                    return false;
+                }
+                ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                std::memset(&stp, 0, sizeof(stp));
+                stp.op    = CLAY_R6_PSTEP_PLANE_MDS;
+                stp.ncols = static_cast<uint8_t>(k0);
+                for (uint32_t c = 0u; c < k0; ++c) {
+                    stp.mds_in[c] = loc->slotC[FE[c]][z];
+                }
+
+                uint16_t e6_slot[6];
+                for (uint32_t row = 0u; row < 6u; ++row) {
+                    const uint32_t m  = E6[row];
                     const uint32_t g  = m / 4u;
                     const uint32_t j  = m & 3u;
                     const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
                     const uint32_t t  = (z / st) & 3u;
-                    if (j == t || is_pair_free[m][z] != 0u) {
-                        add_blk(eq0, col_of[m][z], v, 0u);
-                    } else {
-                        const uint32_t peer = 4u * g + t;
-                        const uint32_t zp   = static_cast<uint32_t>(
-                            static_cast<int32_t>(z) +
-                            (static_cast<int32_t>(j) - static_cast<int32_t>(t)) * static_cast<int32_t>(st));
-                        add_blk(eq0, col_of[m][z],    v, 2u);
-                        add_blk(eq0, col_of[peer][zp], v, 1u);
-                    }
-                }
-            }
-        }
-
-        auto elim_pivot = [&](uint32_t pr, uint32_t r_from, uint32_t col) noexcept {
-            uint8_t* piv_row_p = H + pr * N_stride;
-            const uint8_t ip = gf_inv(piv_row_p[col]);
-            if (ip != 1u) {
-                const uint8_t* tlo = lynx_internal::kGf8Tables.lo[ip];
-                const uint8_t* thi = lynx_internal::kGf8Tables.hi[ip];
-                for (uint32_t c = col; c < N_tot; ++c) {
-                    const uint8_t x = piv_row_p[c];
-                    piv_row_p[c] = static_cast<uint8_t>(tlo[x & 0x0Fu] ^ thi[x >> 4u]);
-                }
-            }
-            for (uint32_t r = r_from; r < R_eq; ++r) {
-                if (r == pr) continue;
-                const uint8_t f = H[r * N_stride + col];
-                if (f == 0u) continue;
-                uint8_t* dst_r = H + r * N_stride;
-                if (f == 1u) {
-                    for (uint32_t c = col; c < N_tot; ++c) {
-                        dst_r[c] = static_cast<uint8_t>(dst_r[c] ^ piv_row_p[c]);
-                    }
-                } else {
-                    const uint8_t* tlo = lynx_internal::kGf8Tables.lo[f];
-                    const uint8_t* thi = lynx_internal::kGf8Tables.hi[f];
-                    for (uint32_t c = col; c < N_tot; ++c) {
-                        const uint8_t x = piv_row_p[c];
-                        dst_r[c] = static_cast<uint8_t>(dst_r[c] ^ tlo[x & 0x0Fu] ^ thi[x >> 4u]);
-                    }
-                }
-            }
-        };
-
-        /* Eliminate unread columns 0 .. N_un - 1: */
-        uint32_t piv_row = 0u;
-        for (uint32_t col = 0u; col < N_un && piv_row < R_eq; ++col) {
-            int32_t sel = -1;
-            for (uint32_t r = piv_row; r < R_eq; ++r) {
-                if (H[r * N_stride + col] != 0u) {
-                    sel = static_cast<int32_t>(r);
-                    break;
-                }
-            }
-            if (sel < 0) continue;
-            const uint32_t usel = static_cast<uint32_t>(sel);
-            if (usel != piv_row) {
-                for (uint32_t c = col; c < N_tot; ++c) {
-                    const uint8_t t = H[piv_row * N_stride + c];
-                    H[piv_row * N_stride + c] = H[usel * N_stride + c];
-                    H[usel * N_stride + c]    = t;
-                }
-            }
-            elim_pivot(piv_row, 0u, col);
-            ++piv_row;
-        }
-
-        const uint32_t r_start = piv_row;
-        bool full_rank = (r_start + N_tg <= R_eq);
-        for (uint32_t tc = 0u; tc < N_tg && full_rank; ++tc) {
-            const uint32_t col = N_un + tc;
-            int32_t sel = -1;
-            for (uint32_t r = r_start + tc; r < R_eq; ++r) {
-                if (H[r * N_stride + col] != 0u) {
-                    sel = static_cast<int32_t>(r);
-                    break;
-                }
-            }
-            if (sel < 0) {
-                full_rank = false;
-                break;
-            }
-            const uint32_t pr   = r_start + tc;
-            const uint32_t usel = static_cast<uint32_t>(sel);
-            if (usel != pr) {
-                for (uint32_t c = col; c < N_tot; ++c) {
-                    const uint8_t t = H[pr * N_stride + c];
-                    H[pr * N_stride + c]   = H[usel * N_stride + c];
-                    H[usel * N_stride + c] = t;
-                }
-            }
-            elim_pivot(pr, r_start, col);
-        }
-
-        if (full_rank) {
-            rp->fast_partial    = true;
-            rp->num_read_planes = rd_cnt;
-            rp->num_groups      = 8u;
-
-            for (uint32_t er = 0u; er < 32u; ++er) {
-                const uint32_t hr0 = r_start + 2u * er;
-                const uint32_t hr1 = hr0 + 1u;
-                for (uint32_t j = 0u; j < rd_cnt; ++j) {
-                    const uint32_t hc0 = N_un + N_tg + 2u * j;
-                    const ClayR6E2Coeff cf = make_e2_coeff(
-                        H[hr0 * N_stride + hc0],
-                        H[hr0 * N_stride + hc0 + 1u],
-                        H[hr1 * N_stride + hc0],
-                        H[hr1 * N_stride + hc0 + 1u]);
-                    loc->row_cf[er][j] = cf;
-                    if (cf.kind != 0u) {
-                        loc->supp[er][j >> 6u] |= (uint64_t{1} << (j & 63u));
-                    }
-                }
-            }
-
-            /* Greedy 8-row quartet clustering -> 4 decoupled quartets of paired (2*q, 2*q+1) 4-row groups! */
-            bool used[32]{};
-            uint32_t act_off   = 0u;
-            uint32_t coeff_off = 0u;
-            for (uint32_t q = 0u; q < 4u; ++q) {
-                uint32_t seed = 32u;
-                uint32_t best_seed_pop = 0xFFFFFFFFu;
-                for (uint32_t er = 0u; er < 32u; ++er) {
-                    if (used[er]) continue;
-                    uint32_t pop = 0u;
-                    for (uint32_t w = 0u; w < 6u; ++w) pop += popcnt64_portable(loc->supp[er][w]);
-                    if (pop < best_seed_pop) {
-                        best_seed_pop = pop;
-                        seed = er;
-                    }
-                }
-                used[seed] = true;
-                uint32_t q_chosen[8] = {seed, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-                uint64_t qmask[6];
-                for (uint32_t w = 0u; w < 6u; ++w) qmask[w] = loc->supp[seed][w];
-
-                for (uint32_t dr = 1u; dr < 8u; ++dr) {
-                    uint32_t best_er  = 32u;
-                    uint32_t best_pop = 0xFFFFFFFFu;
-                    for (uint32_t er = 0u; er < 32u; ++er) {
-                        if (used[er]) continue;
-                        uint32_t pop = 0u;
-                        for (uint32_t w = 0u; w < 6u; ++w) {
-                            pop += popcnt64_portable(qmask[w] | loc->supp[er][w]);
-                        }
-                        if (pop < best_pop) {
-                            best_pop = pop;
-                            best_er  = er;
-                        }
-                    }
-                    used[best_er] = true;
-                    q_chosen[dr] = best_er;
-                    for (uint32_t w = 0u; w < 6u; ++w) qmask[w] |= loc->supp[best_er][w];
-                }
-
-                for (uint32_t sub = 0u; sub < 2u; ++sub) {
-                    const uint32_t gi = 2u * q + sub;
-                    const uint32_t* chosen = q_chosen + 4u * sub;
-                    uint64_t gmask[6]{};
-                    for (uint32_t dr = 0u; dr < 4u; ++dr) {
-                        for (uint32_t w = 0u; w < 6u; ++w) gmask[w] |= loc->supp[chosen[dr]][w];
-                    }
-
-                    SharedRep2E2Grp& grp = rp->groups[gi];
-                    grp.nrows     = 4u;
-                    grp.act_off   = act_off;
-                    grp.coeff_off = coeff_off;
-                    for (uint32_t dr = 0u; dr < 4u; ++dr) {
-                        const uint32_t er = chosen[dr];
-                        const uint32_t mf = (er < 16u) ? rp->mf1 : rp->mf2;
-                        grp.out_which[dr] = static_cast<uint8_t>(er >> 4u);
-                        grp.out_pslot[dr] = plan->l2p[mf][er & 15u];
-                    }
-
-                    uint16_t ac = 0u;
-                    /* Partition pure-GF(2^8) columns (c1 == 0 across all 4 rows) ahead of general E_2 columns! */
-                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
-                        for (uint32_t j = 0u; j < rd_cnt; ++j) {
-                            if (((gmask[j >> 6u] >> (j & 63u)) & 1ULL) == 0ULL) continue;
-                            const uint8_t any_c1 = static_cast<uint8_t>(
-                                loc->row_cf[chosen[0]][j].c1 | loc->row_cf[chosen[1]][j].c1 |
-                                loc->row_cf[chosen[2]][j].c1 | loc->row_cf[chosen[3]][j].c1);
-                            if ((pass == 0u) ? (any_c1 == 0u) : (any_c1 != 0u)) {
-                                rp->act_pool[act_off + ac] = static_cast<uint16_t>(j);
-                                ++ac;
+                    if (row_needed[row]) {
+                        if (j == t && (m == rp->mf1 || m == rp->mf2)) {
+                            loc->slotC[m][z] = loc->slotU[m][z];
+                            loc->knU[m][z]   = true;
+                        } else if (loc->slotC[m][z] == kClayR6Rep2SlotNone) {
+                            loc->slotC[m][z] = alloc_temp();
+                            if (loc->slotC[m][z] == kClayR6Rep2SlotNone) {
+                                arena.off = saved_off;
+                                return false;
                             }
                         }
+                        e6_slot[row] = loc->slotC[m][z];
+                    } else {
+                        e6_slot[row] = kClayR6Rep2SlotNone;
                     }
-                    grp.act_cnt = ac;
-                    act_off += ac;
+                    loc->knC[m][z] = true;
+                }
 
-                    for (uint32_t dr = 0u; dr < 4u; ++dr) {
-                        const uint32_t er = chosen[dr];
-                        for (uint16_t k = 0u; k < ac; ++k) {
-                            const uint32_t j = rp->act_pool[grp.act_off + k];
-                            rp->coeff_pool[coeff_off + dr * ac + k] = loc->row_cf[er][j];
+                XorSym6x10Plan xs_tmp{};
+                if (k0 == 10u && nr >= 2u && rp->num_xs < kMaxRep2XorSyms &&
+                    try_build_xorsym_6x10(E6, FE, R_E10, &xs_tmp)) {
+                    const uint8_t x_idx = static_cast<uint8_t>(rp->num_xs++);
+                    ClayR6Rep2XorSym6x10& dst_xs = rp->xs_pool[x_idx];
+                    std::memcpy(dst_xs.rp_in,    xs_tmp.rp_in,    sizeof(dst_xs.rp_in));
+                    std::memcpy(dst_xs.perm_out, xs_tmp.perm_out, sizeof(dst_xs.perm_out));
+                    std::memcpy(dst_xs.pairs,    xs_tmp.pairs,    sizeof(dst_xs.pairs));
+
+                    stp.use_xorsym = 1u;
+                    stp.xs_idx     = x_idx;
+                    stp.xs_mask    = 0u;
+                    uint16_t discard_slot = kClayR6Rep2SlotNone;
+                    for (uint32_t rpi = 0u; rpi < 3u; ++rpi) {
+                        const uint32_t r0 = dst_xs.perm_out[2u * rpi];
+                        const uint32_t r1 = dst_xs.perm_out[2u * rpi + 1u];
+                        if (e6_slot[r0] != kClayR6Rep2SlotNone || e6_slot[r1] != kClayR6Rep2SlotNone) {
+                            stp.xs_mask = static_cast<uint8_t>(stp.xs_mask | static_cast<uint8_t>(1u << rpi));
+                            if (e6_slot[r0] == kClayR6Rep2SlotNone || e6_slot[r1] == kClayR6Rep2SlotNone) {
+                                if (discard_slot == kClayR6Rep2SlotNone) {
+                                    discard_slot = alloc_temp();
+                                    if (discard_slot == kClayR6Rep2SlotNone) {
+                                        arena.off = saved_off;
+                                        return false;
+                                    }
+                                }
+                            }
+                            stp.xs_pair_out[2u * rpi] =
+                                (e6_slot[r0] != kClayR6Rep2SlotNone) ? e6_slot[r0] : discard_slot;
+                            stp.xs_pair_out[2u * rpi + 1u] =
+                                (e6_slot[r1] != kClayR6Rep2SlotNone) ? e6_slot[r1] : discard_slot;
                         }
                     }
-                    coeff_off += 4u * static_cast<uint32_t>(ac);
+                } else {
+                    if (coeff_off + nr * k0 > kMaxRep2CoeffPool) {
+                        arena.off = saved_off;
+                        return false;
+                    }
+                    stp.use_xorsym = 0u;
+                    stp.nrows      = static_cast<uint8_t>(nr);
+                    stp.mat_off    = coeff_off;
+                    uint32_t out_i = 0u;
+                    for (uint32_t row = 0u; row < 6u; ++row) {
+                        if (!row_needed[row]) continue;
+                        stp.mds_out[out_i] = e6_slot[row];
+                        for (uint32_t c = 0u; c < k0; ++c) {
+                            rp->mds_coeff_pool[coeff_off + out_i * k0 + c] = R_E[row][c];
+                        }
+                        ++out_i;
+                    }
+                    coeff_off += nr * k0;
+                }
+            } else {
+                for (uint32_t row = 0u; row < 6u; ++row) {
+                    loc->knC[E6[row]][z] = true;
                 }
             }
+            did_plane = true;
+            progress  = true;
+        }
+        if (did_plane) continue;
 
-            for (uint32_t i = 0u; i < rd_cnt; ++i) {
-                rp->req_ext[rp->read_planes[i].ext_h][rp->read_planes[i].z] = 1u;
+        /* Case 2 (ax1 == ax2, g1 != g2, j1 != j2): 1-row scalar projection + 2x4 E_2 quartet link! */
+        if (ax1 == ax2 && g1 != g2 && j1 != j2) {
+            const uint32_t link0 = 4u * g1 + j2;
+            const uint32_t link1 = 4u * g2 + j1;
+
+            auto build_proj_E = [&](uint32_t z, uint32_t target_m, uint32_t link_m, uint32_t E_out[6]) noexcept -> bool {
+                E_out[0] = target_m;
+                uint32_t ec = 1u;
+                for (uint32_t m = 0u; m < plan->n_mother; ++m) {
+                    if (m == target_m || m == link_m || loc->knC[m][z]) continue;
+                    if (ec >= 6u) return false;
+                    E_out[ec++] = m;
+                }
+                for (uint32_t m = 0u; m < plan->n_mother && ec < 6u; ++m) {
+                    if (m == target_m || m == link_m || !loc->knC[m][z]) continue;
+                    E_out[ec++] = m;
+                }
+                return (ec == 6u);
+            };
+
+            auto emit_1row_proj = [&](uint32_t z, const uint32_t E[6], uint32_t link_m, uint8_t* out_alpha, uint16_t* out_slot) noexcept -> bool {
+                uint8_t VE[36], VEi[36];
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    for (uint32_t c = 0u; c < 6u; ++c) {
+                        VE[r * 6u + c] = gf_pow(static_cast<uint8_t>(E[c]), r);
+                    }
+                }
+                if (!invert_matrix_6x6(VE, VEi)) return false;
+
+                auto eval_row0 = [&](uint32_t col_m) noexcept -> uint8_t {
+                    uint8_t acc = 0u;
+                    for (uint32_t r = 0u; r < 6u; ++r) {
+                        acc = static_cast<uint8_t>(
+                            acc ^ gf_mul(VEi[r], gf_pow(static_cast<uint8_t>(col_m), r)));
+                    }
+                    return acc;
+                };
+                *out_alpha = eval_row0(link_m);
+
+                const uint16_t s_slot = alloc_temp();
+                if (s_slot == kClayR6Rep2SlotNone || raw_cnt >= 384u) return false;
+                ClayR6Rep2DagStep& stp = loc->raw_steps[raw_cnt++];
+                std::memset(&stp, 0, sizeof(stp));
+                stp.op         = CLAY_R6_PSTEP_PLANE_MDS;
+                stp.nrows      = 1u;
+                stp.use_xorsym = 0u;
+                stp.mds_out[0] = s_slot;
+                stp.mat_off    = coeff_off;
+                uint32_t nc = 0u;
+                for (uint32_t m = 0u; m < plan->n_mother; ++m) {
+                    bool in_e = (m == link_m);
+                    for (uint32_t i = 0u; i < 6u; ++i) {
+                        if (E[i] == m) in_e = true;
+                    }
+                    if (in_e || loc->slotC[m][z] == kClayR6Rep2SlotZero) continue;
+                    if (coeff_off + nc >= kMaxRep2CoeffPool) return false;
+                    stp.mds_in[nc] = loc->slotC[m][z];
+                    rp->mds_coeff_pool[coeff_off + nc] = eval_row0(m);
+                    ++nc;
+                }
+                if (nc == 0u) {
+                    /* All known columns punctured -> 1x1 zero input */
+                    if (coeff_off + 1u >= kMaxRep2CoeffPool) return false;
+                    stp.mds_in[0] = kClayR6Rep2SlotZero;
+                    rp->mds_coeff_pool[coeff_off] = 0u;
+                    nc = 1u;
+                }
+                stp.ncols = static_cast<uint8_t>(nc);
+                coeff_off += nc;
+                *out_slot = s_slot;
+                return true;
+            };
+
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                const uint32_t z0 = (ax1 == 0u) ? (4u * q + j1) : (q + 4u * j1);
+                const uint32_t z1 = (ax1 == 0u) ? (4u * q + j2) : (q + 4u * j2);
+                if (loc->knU[rp->mf1][z1] && loc->knU[rp->mf2][z0]) continue;
+
+                uint32_t E0[6], E1[6];
+                if (!build_proj_E(z0, 4u * g2 + j2, link0, E0) ||
+                    !build_proj_E(z1, 4u * g1 + j1, link1, E1)) {
+                    arena.off = saved_off;
+                    return false;
+                }
+
+                uint8_t alpha = 0u, beta = 0u;
+                uint16_t s0_slot = kClayR6Rep2SlotNone, s1_slot = kClayR6Rep2SlotNone;
+                if (!emit_1row_proj(z0, E0, link0, &alpha, &s0_slot) ||
+                    !emit_1row_proj(z1, E1, link1, &beta,  &s1_slot)) {
+                    arena.off = saved_off;
+                    return false;
+                }
+
+                const uint8_t a0  = plan->a0_6;
+                const uint8_t aa0 = gf_mul(alpha, a0);
+                const uint8_t ba0 = gf_mul(beta,  a0);
+                const uint8_t M_link[4][4] = {
+                    {0u,    aa0,   1u,   a0  },
+                    {alpha, alpha, 1u,   0u  },
+                    {1u,    a0,    0u,   ba0 },
+                    {1u,    0u,    beta, beta}
+                };
+                uint8_t Minv[4][4]{};
+                if (!invert_matrix_4x4(M_link, Minv) || raw_cnt >= 384u) {
+                    arena.off = saved_off;
+                    return false;
+                }
+
+                const uint8_t RHS[4][8] = {
+                    {1u, 0u, 0u, 0u, alpha, aa0, 0u,   a0 },
+                    {0u, 1u, 0u, 0u, alpha, 0u,  1u,   1u },
+                    {0u, 0u, 1u, 0u, 0u,    a0,  beta, ba0},
+                    {0u, 0u, 0u, 1u, 1u,    1u,  beta, 0u }
+                };
+                uint8_t Sol[4][8]{};
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    for (uint32_t c = 0u; c < 8u; ++c) {
+                        uint8_t acc = 0u;
+                        for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                            acc = static_cast<uint8_t>(acc ^ gf_mul(Minv[r][ki], RHS[ki][c]));
+                        }
+                        Sol[r][c] = acc;
+                    }
+                }
+
+                ClayR6Rep2DagStep& e2s = loc->raw_steps[raw_cnt++];
+                std::memset(&e2s, 0, sizeof(e2s));
+                e2s.op        = CLAY_R6_PSTEP_E2_2X4;
+                e2s.mds_in[0] = s0_slot;
+                e2s.mds_in[1] = s1_slot;
+                e2s.mds_in[2] = loc->slotU[link0][z0];
+                e2s.mds_in[3] = loc->slotU[link1][z1];
+                e2s.out_a     = loc->slotU[rp->mf1][z1];
+                e2s.out_b     = loc->slotU[rp->mf2][z0];
+                for (uint32_t er = 0u; er < 2u; ++er) {
+                    for (uint32_t col = 0u; col < 4u; ++col) {
+                        e2s.e2_2x4[er][col] = make_e2_coeff(
+                            Sol[2u * er][2u * col],      Sol[2u * er][2u * col + 1u],
+                            Sol[2u * er + 1u][2u * col], Sol[2u * er + 1u][2u * col + 1u]);
+                    }
+                }
+                loc->knU[rp->mf1][z1] = true;
+                loc->knU[rp->mf2][z0] = true;
+                progress = true;
+                break; /* Immediately peel & recycle quartet q temps before starting q + 1! */
             }
-            arena.off = saved_off;
-            return true;
         }
-        arena.off = saved_off;
     }
 
-    /* Full k-survivor fallback (8/120 supports at 10+6, or explicit LYNX_FULL): */
-    uint32_t E_m[6];
-    uint32_t ec = 0u;
-    E_m[ec++] = rp->mf1;
-    E_m[ec++] = rp->mf2;
-    for (int32_t ext = static_cast<int32_t>(plan->n) - 1; ext >= 0 && ec < 6u; --ext) {
-        const uint32_t uext = static_cast<uint32_t>(ext);
-        if (uext != rp->ext_f1 && uext != rp->ext_f2) {
-            E_m[ec++] = clay_r6_external_to_mother(plan, uext);
-        }
-    }
-    for (uint32_t a = 0u; a < 6u; ++a) {
-        for (uint32_t b = a + 1u; b < 6u; ++b) {
-            if (E_m[b] < E_m[a]) {
-                const uint32_t t = E_m[a];
-                E_m[a] = E_m[b];
-                E_m[b] = t;
-            }
-        }
-    }
-    if (!build_shared16_dec6_plan(plan, E_m, &rp->dec6_fb, arena)) return false;
-    rp->fb_out1 = static_cast<uint32_t>(rp->dec6_fb.e_loc[rp->mf1]);
-    rp->fb_out2 = static_cast<uint32_t>(rp->dec6_fb.e_loc[rp->mf2]);
-    for (uint32_t f = 0u; f < plan->k0_mother; ++f) {
-        const int32_t ext = m_to_ext[rp->dec6_fb.FE[f]];
-        if (ext >= 0) {
-            std::memset(rp->req_ext[ext], 1u, 16u);
-        }
-    }
-    return true;
+    arena.off = saved_off;
+    return false;
 }
 
 void shared16_repair2_range(
@@ -3706,67 +4571,204 @@ void shared16_repair2_range(
     std::size_t             w0,
     std::size_t             w1,
     SharedRep2FastWs*       ws,
-    SharedDec6WorkerWs*     fb_ws,
     bool                    stream_out) noexcept {
-    if (!rp.fast_partial) {
-        uint8_t* out6[6]{};
-        out6[rp.fb_out1] = dst1;
-        out6[rp.fb_out2] = dst2;
-        shared16_decode6_range(plan, rp.dec6_fb, node_phys_ptrs, out6, w0, w1, fb_ws, stream_out);
-        return;
-    }
-
+    if (w1 <= w0 || ws == nullptr) return;
     const ClayR6KernelTable* kt = plan->kt;
     const std::size_t L16 = static_cast<std::size_t>(plan->L16);
-    if (w1 <= w0) return;
-    const uint32_t K_rd = rp.num_read_planes;
 
-    auto run_group = [&](uint32_t gi, std::size_t m_off, std::size_t m_blk, bool inner_stream) noexcept {
-        const SharedRep2E2Grp& grp = rp.groups[gi];
-        const uint32_t ac = grp.act_cnt;
-        const ClayR6E2Coeff* cbase = rp.coeff_pool + grp.coeff_off;
-
-        uint8_t*             act_dst[4]{};
-        const ClayR6E2Coeff* act_row[4]{};
-        std::size_t          nr = 0u;
-        for (uint16_t dr = 0u; dr < grp.nrows; ++dr) {
-            const uint32_t wh = grp.out_which[dr];
-            uint8_t* base_dst = (wh == 0u) ? dst1 : dst2;
-            if (base_dst == nullptr) continue;
-            const std::size_t ps = static_cast<std::size_t>(grp.out_pslot[dr]);
-            act_dst[nr] = base_dst + ps * L16 + m_off;
-            act_row[nr] = cbase + static_cast<std::size_t>(dr) * ac;
-            ++nr;
-        }
-        if (nr == 0u) return;
-        if (ac == 0u) {
-            for (std::size_t r = 0u; r < nr; ++r) {
-                std::memset(act_dst[r], 0, m_blk);
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+    if (kt->isa == LYNX_ISA_AVX512_GFNI) {
+        if (rp.has_pair10 && dst1 != nullptr && dst2 != nullptr) {
+            const std::size_t span_b = w1 - w0;
+            const std::size_t max_tile = (L16 <= 4096u) ? 1024u : kSharedPair10Tile;
+            const std::size_t tile_b = (span_b < max_tile) ? span_b : max_tile;
+            const std::size_t pitch_b = tile_b + 64u;
+            ClayR6Pair10Job& job = ws->pair10_job;
+            job.kmat       = rp.pair10.kmat;
+            job.tile_bytes = tile_b;
+            job.pitch      = pitch_b;
+            uint8_t* p_base[20];
+            uint8_t* p_cur = ws->strip_pool;
+            for (uint32_t p = 0u; p < 20u; ++p, p_cur += pitch_b) {
+                p_base[p] = p_cur;
             }
+            uint8_t* d_arr[2] = {dst1, dst2};
+            for (uint32_t si = 0u; si < 8u; ++si) {
+                ClayR6Pair10Step& st = job.steps[si];
+                for (uint32_t k = 0u; k < 10u; ++k) {
+                    const uint16_t ss = rp.pair10.src_slot[si][k];
+                    st.src[k]   = (ss >= 256u) ? p_base[ss - 256u] : node_phys_ptrs[ss];
+                    st.mate[k]  = node_phys_ptrs[rp.pair10.mate_slot[si][k]];
+                    st.carry[k] = p_base[rp.pair10.carry_panel[si][k]];
+                }
+                st.sib[0] = node_phys_ptrs[rp.pair10.sib_slot[si][0]];
+                st.sib[1] = node_phys_ptrs[rp.pair10.sib_slot[si][1]];
+                st.cross  = p_base[rp.pair10.cross_panel[si]];
+                const uint32_t nd = (si < 4u) ? 3u : 5u;
+                for (uint32_t d = 0u; d < nd; ++d) {
+                    st.dst[d] = d_arr[rp.pair10.dst_which[si][d]] +
+                                static_cast<std::size_t>(rp.pair10.dst_pslot[si][d]) * L16;
+                }
+            }
+            clay_r6_shared16_pair10_avx512_gfni(&job, w0, w1, stream_out);
             return;
         }
-        for (uint32_t k = 0u; k < ac; ++k) {
-            const uint32_t ridx = rp.act_pool[grp.act_off + k];
-            ws->in_sub[k] = ws->rd_ptrs[ridx] + m_off;
-        }
-        kt->e2_lincomb_128(
-            ws->in_sub, ac,
-            act_dst[0], act_dst[1], act_dst[2], act_dst[3],
-            nr,
-            act_row[0], act_row[1], act_row[2], act_row[3],
-            m_blk, false, inner_stream);
-    };
 
-    for (uint32_t i = 0u; i < K_rd; ++i) {
-        const uint32_t ext_h = rp.read_planes[i].ext_h;
-        const uint32_t pslot = rp.read_planes[i].pslot;
-        ws->rd_ptrs[i] = node_phys_ptrs[ext_h * 16u + pslot];
+        const std::size_t strip_b = (rp.num_temps <= kSharedRep2Max4KTemps) ? 4096u : 2048u;
+        if (rp.uses_zero_slot) {
+            const std::size_t zlen = ((w1 - w0) < strip_b) ? (w1 - w0) : strip_b;
+            std::memset(ws->zero_strip, 0, zlen);
+        }
+        for (uint32_t i = 0u; i < rp.num_read_planes; ++i) {
+            ws->rd_base[i] = node_phys_ptrs[static_cast<uint32_t>(rp.read_planes[i].ext_h) * 16u +
+                                            static_cast<uint32_t>(rp.read_planes[i].pslot)];
+        }
+        ClayR6Rep2DagJob& djob = ws->dag_job;
+        djob.rd_base        = ws->rd_base;
+        djob.dst1           = dst1;
+        djob.dst2           = dst2;
+        djob.strip_pool     = ws->strip_pool;
+        djob.zero_strip     = ws->zero_strip;
+        djob.discard_strip  = ws->discard_strip;
+        djob.L16            = L16;
+        djob.strip_bytes    = strip_b;
+        djob.steps          = rp.steps;
+        djob.num_steps      = rp.num_steps;
+        djob.k0             = plan->k0_mother;
+        djob.xs_pool        = rp.xs_pool;
+        djob.mds_coeff_pool = rp.mds_coeff_pool;
+        djob.ins_scratch    = ws->ins_scratch;
+        djob.p_ord_scratch  = ws->p_ord_scratch;
+        djob.outs_scratch   = ws->outs_scratch;
+        djob.a0             = plan->a0_6;
+        djob.inv_a0         = plan->inv_a0_6;
+        clay_r6_shared16_rep2_dag_avx512_gfni(&djob, w0, w1, stream_out);
+        return;
+    }
+#endif
+
+    /* Portable 7-ISA execution path over the universal factored DAG: */
+    const std::size_t strip_b = (rp.num_temps <= kSharedRep2Max4KTemps) ? 4096u : 2048u;
+    if (rp.uses_zero_slot) {
+        const std::size_t zlen = ((w1 - w0) < strip_b) ? (w1 - w0) : strip_b;
+        std::memset(ws->zero_strip, 0, zlen);
+    }
+    for (uint32_t i = 0u; i < rp.num_read_planes; ++i) {
+        ws->rd_base[i] = node_phys_ptrs[static_cast<uint32_t>(rp.read_planes[i].ext_h) * 16u +
+                                        static_cast<uint32_t>(rp.read_planes[i].pslot)];
     }
 
-    for (std::size_t m_off = w0; m_off < w1; m_off += kSharedRep2L2Tile) {
-        const std::size_t m_blk = (w1 - m_off < kSharedRep2L2Tile) ? (w1 - m_off) : kSharedRep2L2Tile;
-        for (uint32_t gi = 0u; gi < rp.num_groups; ++gi) {
-            run_group(gi, m_off, m_blk, stream_out);
+    const uint32_t k0 = plan->k0_mother;
+    const uint8_t  a0 = plan->a0_6;
+    const uint8_t  ia0 = plan->inv_a0_6;
+
+    for (std::size_t off = w0; off < w1; off += strip_b) {
+        const std::size_t blk = (w1 - off < strip_b) ? (w1 - off) : strip_b;
+
+        auto get_ro = [&](uint16_t slot) noexcept -> const uint8_t* {
+            if (slot < kClayR6Rep2SlotTempBase) {
+                return ws->rd_base[slot] + off;
+            }
+            if (slot < kClayR6Rep2SlotOut1Base) {
+                return ws->strip_pool + static_cast<std::size_t>(slot - kClayR6Rep2SlotTempBase) * strip_b;
+            }
+            if (slot < kClayR6Rep2SlotOut2Base) {
+                return (dst1 != nullptr)
+                           ? (dst1 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut1Base) * L16 + off)
+                           : ws->discard_strip;
+            }
+            if (slot < kClayR6Rep2SlotOut2Base + 16u) {
+                return (dst2 != nullptr)
+                           ? (dst2 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut2Base) * L16 + off)
+                           : ws->discard_strip;
+            }
+            return ws->zero_strip;
+        };
+
+        auto is_live_ext = [&](uint16_t slot) noexcept -> bool {
+            if (slot >= kClayR6Rep2SlotOut1Base && slot < kClayR6Rep2SlotOut2Base) {
+                return dst1 != nullptr;
+            }
+            if (slot >= kClayR6Rep2SlotOut2Base && slot < kClayR6Rep2SlotOut2Base + 16u) {
+                return dst2 != nullptr;
+            }
+            return false;
+        };
+
+        auto get_rw = [&](uint16_t slot) noexcept -> uint8_t* {
+            if (slot == kClayR6Rep2SlotNone) return nullptr;
+            if (slot < kClayR6Rep2SlotOut1Base) {
+                return ws->strip_pool + static_cast<std::size_t>(slot - kClayR6Rep2SlotTempBase) * strip_b;
+            }
+            if (slot < kClayR6Rep2SlotOut2Base) {
+                return (dst1 != nullptr)
+                           ? (dst1 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut1Base) * L16 + off)
+                           : ws->discard_strip;
+            }
+            return (dst2 != nullptr)
+                       ? (dst2 + static_cast<std::size_t>(slot - kClayR6Rep2SlotOut2Base) * L16 + off)
+                       : ws->discard_strip;
+        };
+
+        for (uint32_t si = 0u; si < rp.num_steps; ++si) {
+            const ClayR6Rep2DagStep& stp = rp.steps[si];
+            if (stp.op == CLAY_R6_PSTEP_COUPLE_U2C || stp.op == CLAY_R6_PSTEP_COUPLE_C2U) {
+                uint8_t* da = (stp.out_a == kClayR6Rep2SlotNone) ? ws->discard_strip : get_rw(stp.out_a);
+                uint8_t* db = get_rw(stp.out_b);
+                const bool st_nt = stream_out && is_live_ext(stp.out_a) && (db == nullptr || is_live_ext(stp.out_b));
+                kt->shared16_couple_tz(get_ro(stp.in_a), get_ro(stp.in_b), da, db, a0, blk, st_nt);
+            } else if (stp.op == CLAY_R6_PSTEP_EXT_COPY) {
+                kt->copy_stream(get_rw(stp.out_a), get_ro(stp.in_a), blk, 1u, 0u,
+                                stream_out && is_live_ext(stp.out_a));
+            } else if (stp.op == CLAY_R6_PSTEP_PEEL_OFFDIAG) {
+                const uint8_t* up = (stp.in_b == kClayR6Rep2SlotZero) ? nullptr : get_ro(stp.in_b);
+                kt->shared16_peel_offdiag_tz(
+                    get_ro(stp.in_a), up, get_rw(stp.out_a), ia0, blk,
+                    stream_out && is_live_ext(stp.out_a));
+            } else if (stp.op == CLAY_R6_PSTEP_PEEL_CROSS) {
+                const uint8_t* dk = (stp.in_a == kClayR6Rep2SlotZero) ? nullptr : get_ro(stp.in_a);
+                kt->shared16_peel_mixed_tz(
+                    dk, get_ro(stp.in_b), get_rw(stp.out_a), get_rw(stp.out_b), ia0, blk,
+                    stream_out && is_live_ext(stp.out_a));
+            } else if (stp.op == CLAY_R6_PSTEP_E2_2X4) {
+                ws->ins_scratch[0] = get_ro(stp.mds_in[0]);
+                ws->ins_scratch[1] = get_ro(stp.mds_in[1]);
+                ws->ins_scratch[2] = get_ro(stp.mds_in[2]);
+                ws->ins_scratch[3] = get_ro(stp.mds_in[3]);
+                kt->e2_lincomb_128(
+                    ws->ins_scratch, 4u,
+                    get_rw(stp.out_a), get_rw(stp.out_b), nullptr, nullptr, 2u,
+                    stp.e2_2x4[0], stp.e2_2x4[1], nullptr, nullptr, blk, false,
+                    stream_out && is_live_ext(stp.out_a) && is_live_ext(stp.out_b));
+            } else if (stp.op == CLAY_R6_PSTEP_PLANE_MDS) {
+                const uint32_t nc = (stp.ncols > 0u) ? static_cast<uint32_t>(stp.ncols) : k0;
+                for (uint32_t c = 0u; c < nc; ++c) {
+                    ws->ins_scratch[c] = get_ro(stp.mds_in[c]);
+                }
+                if (stp.use_xorsym != 0u) {
+                    const ClayR6Rep2XorSym6x10& xs = rp.xs_pool[stp.xs_idx];
+                    for (uint32_t rpi = 0u; rpi < 3u; ++rpi) {
+                        if (((stp.xs_mask >> rpi) & 1u) == 0u) continue;
+                        for (uint32_t c = 0u; c < 10u; ++c) {
+                            ws->p_ord_scratch[c] = ws->ins_scratch[xs.rp_in[rpi][c]];
+                        }
+                        const uint16_t s0 = stp.xs_pair_out[2u * rpi];
+                        const uint16_t s1 = stp.xs_pair_out[2u * rpi + 1u];
+                        kt->xorsym_pair_10in(
+                            ws->p_ord_scratch, get_rw(s0), get_rw(s1), blk, &xs.pairs[rpi], false,
+                            stream_out && is_live_ext(s0) && is_live_ext(s1) && s0 != s1);
+                    }
+                } else {
+                    bool all_ext = true;
+                    for (uint32_t r = 0u; r < stp.nrows; ++r) {
+                        if (!is_live_ext(stp.mds_out[r])) all_ext = false;
+                        ws->outs_scratch[r] = get_rw(stp.mds_out[r]);
+                    }
+                    run_matvec(
+                        kt, stp.nrows, nc, rp.mds_coeff_pool + stp.mat_off,
+                        ws->ins_scratch, ws->outs_scratch, blk, false, stream_out && all_ext);
+                }
+            }
         }
     }
 }
@@ -3778,7 +4780,6 @@ struct SharedRep2TaskCtx {
     uint8_t*                dst1;
     uint8_t*                dst2;
     SharedRep2FastWs*       workers_ws;
-    SharedDec6WorkerWs*     fb_workers_ws;
     std::size_t             super_unit;
     bool                    stream_out;
 };
@@ -3791,10 +4792,9 @@ void LYNX_CALL shared16_rep2_task(
     auto* ctx = static_cast<SharedRep2TaskCtx*>(arg);
     const std::size_t su = ctx->super_unit;
     SharedRep2FastWs* ws = (ctx->workers_ws != nullptr) ? &ctx->workers_ws[worker] : nullptr;
-    SharedDec6WorkerWs* fb_ws = (ctx->fb_workers_ws != nullptr) ? &ctx->fb_workers_ws[worker] : nullptr;
     shared16_repair2_range(
         ctx->plan, *ctx->rep_plan, ctx->node_phys_ptrs, ctx->dst1, ctx->dst2,
-        begin * su, end * su, ws, fb_ws, ctx->stream_out);
+        begin * su, end * su, ws, ctx->stream_out);
 }
 
 constexpr uint32_t kClayR6PreparedMagic = 0x43523649u; /* "CR6I" */
@@ -4110,7 +5110,7 @@ std::size_t clay_r6_engine_plan_repair_workspace_bytes(
 
     const std::size_t rep_plan_b = sizeof(SharedRep2Plan) + sizeof(FlatRep2Plan) +
                                    sizeof(SharedDec6BuildScratch) +
-                                   (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u) +
+                                   sizeof(SharedRep2BuildLocals) + (144u * 432u) +
                                    max_raw * sizeof(lynx_range_t) + 8192u;
     std::size_t total = 0u;
     if (!add_sz(a2_ws, rep_plan_b, &total) || !align64_sz(total, &total)) return 0u;
@@ -4147,7 +5147,7 @@ std::size_t clay_r6_engine_prepare_io_plan_scratch_bytes(
     if (!plan_valid(plan) || num_erased == 0u || num_erased > 6u) return 0u;
     const std::size_t b = sizeof(SharedRep2Plan) + sizeof(FlatRep2Plan) +
                           sizeof(SharedDec6BuildScratch) +
-                          (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u) + 8192u;
+                          sizeof(SharedRep2BuildLocals) + (144u * 432u) + 8192u;
     std::size_t out = 0u;
     return align64_sz(b, &out) ? out : 0u;
 }
@@ -4182,7 +5182,7 @@ std::size_t clay_r6_engine_workspace_bytes(
             break;
         case CLAY_R6_OP_REPAIR_PAIR: {
             plan_b = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) +
-                     sizeof(SharedDec6BuildScratch) + (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u);
+                     sizeof(SharedDec6BuildScratch) + sizeof(SharedRep2BuildLocals) + (144u * 432u);
             const std::size_t fast_w = is_shared ? sizeof(SharedRep2FastWs) : sizeof(FlatRep2FastWs);
             const std::size_t fb_w   = is_shared ? sizeof(SharedDec6WorkerWs) : (sizeof(FlatRep2FastWs) + sizeof(FlatDec6WorkerWs));
             per_w = (fast_w > fb_w) ? fast_w : fb_w;
@@ -4192,7 +5192,7 @@ std::size_t clay_r6_engine_workspace_bytes(
             const std::size_t dec_plan  = (is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan)) +
                                           sizeof(SharedDec6BuildScratch) + (144u * 432u);
             const std::size_t rep2_plan = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) +
-                                          sizeof(SharedDec6BuildScratch) + (sizeof(SharedRep2BuildLocals) + 192u * 768u) + (144u * 432u);
+                                          sizeof(SharedDec6BuildScratch) + sizeof(SharedRep2BuildLocals) + (144u * 432u);
             plan_b = (num_erased >= 2u && rep2_plan > dec_plan) ? rep2_plan : dec_plan;
             const std::size_t dec_w  = is_shared ? sizeof(SharedDec6WorkerWs) : sizeof(FlatDec6WorkerWs);
             const std::size_t rep2_w = is_shared ? sizeof(SharedRep2FastWs) : (sizeof(FlatRep2FastWs) + sizeof(FlatDec6WorkerWs));
@@ -4596,7 +5596,7 @@ LynxResult clay_r6_engine_plan_repair(
                     }
                 }
             }
-            resolved = rp->fast_partial ? LYNX_PAIR : LYNX_FULL;
+            resolved = rp->is_partial_io ? LYNX_PAIR : LYNX_FULL;
             arena.off = saved;
         } else {
             const std::size_t saved = arena.off;
@@ -4794,7 +5794,7 @@ LynxResult clay_r6_engine_prepare_io_plan(
                 arena_alloc_zero(out_arena, sizeof(SharedRep2Plan)));
             if (rp == nullptr) return LYNX_STORAGE_TOO_SMALL;
             if (build_shared16_rep2_plan(plan, erased_nodes[0], erased_nodes[1], false, rp, sc_arena) &&
-                rp->fast_partial) {
+                rp->dag_ready) {
                 bool avail = true;
                 for (uint32_t i = 0u; i < rp->num_read_planes; ++i) {
                     const uint32_t eh = rp->read_planes[i].ext_h;
@@ -5072,16 +6072,14 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
         }
     }
 
-    auto* slot_ptrs = reinterpret_cast<const uint8_t**>(
-        arena_alloc_zero(arena, static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(const uint8_t*)));
-    if (slot_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-
     const std::size_t stripe_b = static_cast<std::size_t>(num_erased) * sb;
     const bool stream_out =
         (target_auth == nullptr) &&
-        ((num_erased >= 2u && plan->profile == LYNX_PROFILE_SHARED16_R6)
-             ? (sb >= 32768u)
-             : should_stream_out(stripe_b, workers));
+        ((plan->profile == LYNX_PROFILE_SHARED16_R6 && num_erased == 2u && workers > 1u)
+             ? should_stream_out(stripe_b, workers)
+             : ((num_erased >= 2u && plan->profile == LYNX_PROFILE_SHARED16_R6)
+                    ? (sb >= 32768u)
+                    : should_stream_out(stripe_b, workers)));
     LynxResult run_rc = LYNX_BAD_SLICE;
 
     const auto* prep = static_cast<const ClayR6PreparedHeader*>(prepared_io_plan);
@@ -5095,6 +6093,14 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
             }
         }
     }
+
+    const std::size_t slot_ptrs_bytes =
+        static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(const uint8_t*);
+    auto* slot_ptrs = reinterpret_cast<const uint8_t**>(
+        (use_prep && prep->kind == CLAY_R6_DISP_SHARED_REP2)
+            ? arena_alloc(arena, slot_ptrs_bytes)
+            : arena_alloc_zero(arena, slot_ptrs_bytes));
+    if (slot_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
     if (use_prep) {
         for (uint32_t i = 0u; i < prep->num_bound_slots; ++i) {
@@ -5153,12 +6159,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 auto* ws = reinterpret_cast<SharedRep2FastWs*>(
                     arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep2FastWs)));
                 if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                uint8_t* dst1 = decode_dst[caller_idx_of[rp->ext_f1]];
-                uint8_t* dst2 = decode_dst[caller_idx_of[rp->ext_f2]];
+                uint8_t* dst1 = (caller_idx_of[rp->ext_f1] >= 0) ? decode_dst[caller_idx_of[rp->ext_f1]] : nullptr;
+                uint8_t* dst2 = (caller_idx_of[rp->ext_f2] >= 0) ? decode_dst[caller_idx_of[rp->ext_f2]] : nullptr;
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                    shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], nullptr, stream_out);
+                    shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
                 } else {
-                    SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, nullptr, su, stream_out};
+                    SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, stream_out};
                     exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
                 }
                 run_rc = LYNX_SUCCESS;
@@ -5352,7 +6358,7 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 auto* rp = reinterpret_cast<SharedRep2Plan*>(arena_alloc_zero(arena, sizeof(SharedRep2Plan)));
                 if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
                 if (build_shared16_rep2_plan(plan, erased_nodes[0], erased_nodes[1], false, rp, arena) &&
-                    rp->fast_partial) {
+                    rp->dag_ready) {
                     bool all_avail = true;
                     for (uint32_t i = 0u; i < rp->num_read_planes; ++i) {
                         const uint32_t eh = rp->read_planes[i].ext_h;
@@ -5367,12 +6373,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                         auto* ws = reinterpret_cast<SharedRep2FastWs*>(
                             arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep2FastWs)));
                         if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-                        uint8_t* dst1 = decode_dst[caller_idx_of[rp->ext_f1]];
-                        uint8_t* dst2 = decode_dst[caller_idx_of[rp->ext_f2]];
+                        uint8_t* dst1 = (caller_idx_of[rp->ext_f1] >= 0) ? decode_dst[caller_idx_of[rp->ext_f1]] : nullptr;
+                        uint8_t* dst2 = (caller_idx_of[rp->ext_f2] >= 0) ? decode_dst[caller_idx_of[rp->ext_f2]] : nullptr;
                         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
-                            shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], nullptr, stream_out);
+                            shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
                         } else {
-                            SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, nullptr, su, stream_out};
+                            SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, stream_out};
                             exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
                         }
                         dispatched = true;

@@ -52,6 +52,93 @@ struct ClayR6E2Coeff {
     uint8_t kind;
 };
 
+/*
+ * Fused 8-step L1D-carry descriptor for 10+6 SHARED16_R6 Class-A (24 same-group)
+ * 2-loss repairs (272 GFNI per 2,048 shard bytes, 0 ZMM spills, 1 trailing sfence).
+ */
+struct ClayR6Pair10Step {
+    const uint8_t* src[10];
+    const uint8_t* mate[10];
+    uint8_t*       carry[10];
+    uint8_t*       dst[5];
+    const uint8_t* sib[2];
+    uint8_t*       cross;
+};
+
+struct ClayR6Pair10Job {
+    ClayR6Pair10Step steps[8];
+    const uint64_t*  kmat;
+    std::size_t      tile_bytes;
+    std::size_t      pitch;
+};
+
+/*
+ * Universal factored coupled-plane + quartet-projected 2x4 E_2 DAG step & job
+ * descriptors for SHARED16_R6 2-loss repair across all k in [6, 18] (2,080 pairs).
+ */
+enum ClayR6Rep2StepOp : uint8_t {
+    CLAY_R6_PSTEP_COUPLE_U2C   = 1u,
+    CLAY_R6_PSTEP_COUPLE_C2U   = 2u,
+    CLAY_R6_PSTEP_PEEL_OFFDIAG = 3u,
+    CLAY_R6_PSTEP_PEEL_CROSS   = 4u,
+    CLAY_R6_PSTEP_PLANE_MDS    = 5u,
+    CLAY_R6_PSTEP_E2_2X4       = 6u,
+    CLAY_R6_PSTEP_EXT_COPY     = 7u
+};
+
+constexpr uint16_t kClayR6Rep2SlotTempBase = 512u;
+constexpr uint16_t kClayR6Rep2SlotOut1Base = 1536u;
+constexpr uint16_t kClayR6Rep2SlotOut2Base = 1552u;
+constexpr uint16_t kClayR6Rep2SlotZero     = 2047u;
+constexpr uint16_t kClayR6Rep2SlotNone     = 0xFFFFu;
+
+struct ClayR6Rep2XorSym6x10 {
+    uint8_t             rp_in[3][10];
+    uint8_t             perm_out[6];
+    ClayR6XorSymPairOrd pairs[3];
+};
+
+struct ClayR6Rep2DagStep {
+    uint8_t       op;
+    uint8_t       nrows;
+    uint8_t       ncols;
+    uint8_t       use_xorsym;
+    uint8_t       xs_mask;
+    uint8_t       xs_idx;
+    uint16_t      in_a;
+    uint16_t      in_b;
+    uint16_t      out_a;
+    uint16_t      out_b;
+    uint16_t      pad_u16;
+    uint16_t      mds_in[18];
+    uint16_t      mds_out[6];
+    uint16_t      xs_pair_out[6];
+    uint32_t      mat_off;
+    ClayR6E2Coeff e2_2x4[2][4];
+};
+
+struct ClayR6Rep2DagJob {
+    const uint8_t* const*       rd_base;
+    uint8_t*                    dst1;
+    uint8_t*                    dst2;
+    uint8_t*                    strip_pool;
+    uint8_t*                    zero_strip;
+    uint8_t*                    discard_strip;
+    std::size_t                 L16;
+    std::size_t                 strip_bytes;
+    const ClayR6Rep2DagStep*    steps;
+    uint32_t                    num_steps;
+    uint32_t                    k0;
+    const ClayR6Rep2XorSym6x10* xs_pool;
+    const uint8_t*              mds_coeff_pool;
+    const uint8_t**             ins_scratch;
+    const uint8_t**             p_ord_scratch;
+    uint8_t**                   outs_scratch;
+    uint8_t                     a0;
+    uint8_t                     inv_a0;
+    uint8_t                     pad[6];
+};
+
 struct ClayR6KernelTable {
     LynxCpuIsa isa;
 
@@ -275,6 +362,8 @@ void clay_r6_shared16_couple_tz_avx512_gfni(const uint8_t* sa, const uint8_t* sb
 void clay_r6_shared16_peel_mixed_tz_avx512_gfni(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_avx512_gfni(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_copy_stream_avx512_gfni(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
+void clay_r6_shared16_pair10_avx512_gfni(const ClayR6Pair10Job* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
+void clay_r6_shared16_rep2_dag_avx512_gfni(const ClayR6Rep2DagJob* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
