@@ -1,5 +1,6 @@
 #include "lynx_bench_gf256.hpp"
 #include "lynx_bench_io_metrics.hpp"
+#include "lynx_bench_isal.hpp"
 #include "lynx_bench_prng.hpp"
 #include "lynx_bench_schema.hpp"
 
@@ -42,6 +43,11 @@ constexpr std::array<uint32_t, 16U> kQuatGray2 = {
     4U, 7U, 3U, 2U, 14U, 13U, 9U, 8U
 };
 
+// ============================================================================
+// Ceph ErasureCodeClay (scalar_mds=isa, GF(2^8) 0x11D) + CLAY Layout Variants
+// Backed by 512-bit Intel ISA-L ec_init_tables + ec_encode_data for BOTH the
+// (k+m, k) MDS Cauchy layer and the (2, 2) PFT pair-coupling layer.
+// ============================================================================
 struct ClayRefCode {
     uint32_t k = 0U;
     uint32_t r = 0U; // q = r
@@ -51,11 +57,47 @@ struct ClayRefCode {
     uint32_t k0 = 0U;       // q * (t - 1)
     uint32_t alpha = 0U;    // q^t
     std::vector<uint32_t> q_pow;
-    std::vector<uint8_t> c_mat; // q x k0 normalized mother Cauchy matrix over GF(2^8) 0x11B
+    std::vector<uint8_t> c_mat; // q x k0 normalized mother Cauchy matrix over GF(2^8) 0x11D
+    const IsalEcEngine* isal = nullptr;
     Gf256Field gf;
 
+    // Precomputed 512-bit ISA-L gftbls for MDS and PFT layers.
+    std::vector<uint8_t> c_gftbls;
+    std::array<uint8_t, 4U> pft_t2_mat{0x03U, 0x02U, 0x02U, 0x03U};
+    std::array<uint8_t, 2U> pft_a_only_mat{0x03U, 0x02U};
+    std::array<uint8_t, 2U> pft_b_only_mat{0x02U, 0x03U};
+    std::array<uint8_t, 2U> pft_row0_mat{0x03U, 0x02U};
+    std::array<uint8_t, 1U> pft_mul03_mat{0x03U};
+    std::array<uint8_t, 1U> pft_mul02_mat{0x02U};
+    std::array<uint8_t, 2U> pft_unpair02_mat{};
+    std::array<uint8_t, 1U> pft_inv02_mat{};
+    std::array<uint8_t, 2U> pft_unpair03_mat{};
+    std::array<uint8_t, 1U> pft_inv03_mat{};
+
+    std::vector<uint8_t> pft_t2_gftbls;
+    std::vector<uint8_t> pft_a_only_gftbls;
+    std::vector<uint8_t> pft_b_only_gftbls;
+    std::vector<uint8_t> pft_row0_gftbls;
+    std::vector<uint8_t> pft_mul03_gftbls;
+    std::vector<uint8_t> pft_mul02_gftbls;
+    std::vector<uint8_t> pft_unpair02_gftbls;
+    std::vector<uint8_t> pft_inv02_gftbls;
+    std::vector<uint8_t> pft_unpair03_gftbls;
+    std::vector<uint8_t> pft_inv03_gftbls;
+
+    // Per-group (g_star in 0 .. t-1) precomputed single-group MDS decode matrix (r x k0) + gftbls.
+    std::vector<std::vector<uint8_t>> group_dec_mats;
+    std::vector<std::vector<uint8_t>> group_dec_gftbls;
+
+    // Reusable scratch workspaces so timed encode/repair/decode calls perform zero heap allocations.
+    mutable std::vector<uint8_t> enc_b_buf_;
+    mutable std::vector<uint8_t> rep_b_slice_;
+    mutable std::vector<uint8_t> rep_solved_b_;
+    mutable std::vector<uint8_t> dec_a_work_;
+    mutable std::vector<uint8_t> dec_b_work_;
+
     ClayRefCode(uint32_t k_in, uint32_t r_in)
-        : k(k_in), r(r_in), n(k_in + r_in), gf(0x11BU) {
+        : k(k_in), r(r_in), n(k_in + r_in), isal(&global_isal_engine()), gf(0x11DU) {
         t = (n + r - 1U) / r;
         n_mother = r * t;
         k0 = r * (t - 1U);
@@ -65,7 +107,7 @@ struct ClayRefCode {
         }
         alpha = q_pow[t];
 
-        // Mother normalized systematic Cauchy matrix:
+        // Mother normalized systematic Cauchy matrix over GF(2^8) 0x11D:
         // C[row, j] = (x_row * (k0 ^ y_j)) / (k0 * (x_row ^ y_j)), x_row = k0 + row, y_j = j.
         c_mat.assign(static_cast<size_t>(r) * static_cast<size_t>(k0), 0U);
         for (uint32_t row = 0U; row < r; ++row) {
@@ -76,6 +118,82 @@ struct ClayRefCode {
                 const uint8_t den = gf.mul(static_cast<uint8_t>(k0), static_cast<uint8_t>(xr ^ yj));
                 c_mat[static_cast<size_t>(row) * k0 + j] = gf.div(num, den);
             }
+        }
+        isal->init_tables(k0, r, c_mat.data(), c_gftbls);
+
+        const uint8_t inv_02 = gf.inv(0x02U);
+        const uint8_t inv_03 = gf.inv(0x03U);
+        pft_unpair02_mat = {inv_02, gf.mul(inv_02, 0x03U)};
+        pft_inv02_mat = {inv_02};
+        pft_unpair03_mat = {inv_03, gf.mul(inv_03, 0x02U)};
+        pft_inv03_mat = {inv_03};
+
+        isal->init_tables(2U, 2U, pft_t2_mat.data(), pft_t2_gftbls);
+        isal->init_tables(1U, 2U, pft_a_only_mat.data(), pft_a_only_gftbls);
+        isal->init_tables(1U, 2U, pft_b_only_mat.data(), pft_b_only_gftbls);
+        isal->init_tables(2U, 1U, pft_row0_mat.data(), pft_row0_gftbls);
+        isal->init_tables(1U, 1U, pft_mul03_mat.data(), pft_mul03_gftbls);
+        isal->init_tables(1U, 1U, pft_mul02_mat.data(), pft_mul02_gftbls);
+        isal->init_tables(2U, 1U, pft_unpair02_mat.data(), pft_unpair02_gftbls);
+        isal->init_tables(1U, 1U, pft_inv02_mat.data(), pft_inv02_gftbls);
+        isal->init_tables(2U, 1U, pft_unpair03_mat.data(), pft_unpair03_gftbls);
+        isal->init_tables(1U, 1U, pft_inv03_mat.data(), pft_inv03_gftbls);
+
+        // Precompute per-group (g_star in 0 .. t-1) r x k0 MDS decode tables matching Ceph ErasureCodeIsa.
+        group_dec_mats.resize(t);
+        group_dec_gftbls.resize(t);
+        for (uint32_t g_star = 0U; g_star < t; ++g_star) {
+            if (g_star == t - 1U) {
+                group_dec_mats[g_star] = c_mat;
+                group_dec_gftbls[g_star] = c_gftbls;
+                continue;
+            }
+            std::vector<uint8_t> h_sub(static_cast<size_t>(r) * r, 0U);
+            for (uint32_t row = 0U; row < r; ++row) {
+                for (uint32_t j = 0U; j < r; ++j) {
+                    h_sub[static_cast<size_t>(row) * r + j] =
+                        c_mat[static_cast<size_t>(row) * k0 + (g_star * r + j)];
+                }
+            }
+            std::vector<uint8_t> h_inv;
+            if (!gf.invert_matrix(h_sub, r, h_inv)) {
+                std::fprintf(stderr, "[bench_adapter_clay_ref] FATAL: singular Clay Cauchy group block!\n");
+                std::abort();
+            }
+            // Surviving coupled columns are [g != g_star for g in 0 .. t-1], total (t - 1) * r == k0 columns.
+            std::vector<uint8_t> surv_h(static_cast<size_t>(r) * k0, 0U);
+            uint32_t col = 0U;
+            for (uint32_t g = 0U; g < t; ++g) {
+                if (g == g_star) {
+                    continue;
+                }
+                for (uint32_t j = 0U; j < r; ++j) {
+                    for (uint32_t row = 0U; row < r; ++row) {
+                        uint8_t hv = 0U;
+                        if (g < t - 1U) {
+                            hv = c_mat[static_cast<size_t>(row) * k0 + (g * r + j)];
+                        } else {
+                            hv = (j == row) ? 1U : 0U;
+                        }
+                        surv_h[static_cast<size_t>(row) * k0 + col] = hv;
+                    }
+                    ++col;
+                }
+            }
+            std::vector<uint8_t>& m_dec = group_dec_mats[g_star];
+            m_dec.assign(static_cast<size_t>(r) * k0, 0U);
+            for (uint32_t j = 0U; j < r; ++j) {
+                for (uint32_t c = 0U; c < k0; ++c) {
+                    uint8_t acc = 0U;
+                    for (uint32_t row = 0U; row < r; ++row) {
+                        acc = static_cast<uint8_t>(
+                            acc ^ gf.mul(h_inv[static_cast<size_t>(j) * r + row],
+                                         surv_h[static_cast<size_t>(row) * k0 + c]));
+                    }
+                    m_dec[static_cast<size_t>(j) * k0 + c] = acc;
+                }
+            }
+            isal->init_tables(k0, r, m_dec.data(), group_dec_gftbls[g_star]);
         }
     }
 
@@ -156,7 +274,6 @@ struct ClayRefCode {
                 }
                 return pi;
             }
-            // C5: walk C4[k_idx] (3 steps) and d4 (1 step) over 256 micro-cycles.
             uint32_t k_idx = 0U;
             uint32_t d4 = 0U;
             for (uint32_t slot = 0U; slot < 1024U; ++slot) {
@@ -170,27 +287,53 @@ struct ClayRefCode {
             }
             return pi;
         }
-        // Default fallback for non-C4/C5 geometries.
         for (uint32_t z = 0U; z < alpha; ++z) {
             pi[z] = z;
         }
         return pi;
     }
 
-    // Involutory pair coupling T2 = [[0x03, 0x02], [0x02, 0x03]]: u = 0x02*(a^b), out_a = a^u, out_b = b^u.
+    // Involutory PFT pair coupling T2 = [[0x03, 0x02], [0x02, 0x03]] via 512-bit ISA-L ec_encode_data.
     inline void couple_pair(
         const uint8_t* a_in,
         const uint8_t* b_in,
         uint8_t* a_out,
         uint8_t* b_out,
         size_t len) const noexcept {
-        const uint8_t* x2 = &gf.mul_tbl[static_cast<size_t>(0x02U) << 8U];
-        for (size_t i = 0U; i < len; ++i) {
-            const uint8_t av = a_in ? a_in[i] : 0U;
-            const uint8_t bv = b_in ? b_in[i] : 0U;
-            const uint8_t u = x2[av ^ bv];
-            a_out[i] = static_cast<uint8_t>(av ^ u);
-            b_out[i] = static_cast<uint8_t>(bv ^ u);
+        uint8_t* dsts[2] = {a_out, b_out};
+        if (a_in != nullptr && b_in != nullptr) {
+            const uint8_t* srcs[2] = {a_in, b_in};
+            isal->encode_matrix(len, 2U, 2U, pft_t2_mat.data(), pft_t2_gftbls.data(), srcs, dsts);
+        } else if (a_in != nullptr) {
+            const uint8_t* srcs[1] = {a_in};
+            isal->encode_matrix(len, 1U, 2U, pft_a_only_mat.data(), pft_a_only_gftbls.data(), srcs, dsts);
+        } else if (b_in != nullptr) {
+            const uint8_t* srcs[1] = {b_in};
+            isal->encode_matrix(len, 1U, 2U, pft_b_only_mat.data(), pft_b_only_gftbls.data(), srcs, dsts);
+        } else {
+            std::memset(a_out, 0, len);
+            std::memset(b_out, 0, len);
+        }
+    }
+
+    // Single-output PFT coupling dst = 0x03 * a_in + 0x02 * b_in via 512-bit ISA-L ec_encode_data.
+    inline void couple_single(
+        const uint8_t* a_in,
+        const uint8_t* b_in,
+        uint8_t* dst,
+        size_t len) const noexcept {
+        uint8_t* dsts[1] = {dst};
+        if (a_in != nullptr && b_in != nullptr) {
+            const uint8_t* srcs[2] = {a_in, b_in};
+            isal->encode_matrix(len, 2U, 1U, pft_row0_mat.data(), pft_row0_gftbls.data(), srcs, dsts);
+        } else if (a_in != nullptr) {
+            const uint8_t* srcs[1] = {a_in};
+            isal->encode_matrix(len, 1U, 1U, pft_mul03_mat.data(), pft_mul03_gftbls.data(), srcs, dsts);
+        } else if (b_in != nullptr) {
+            const uint8_t* srcs[1] = {b_in};
+            isal->encode_matrix(len, 1U, 1U, pft_mul02_mat.data(), pft_mul02_gftbls.data(), srcs, dsts);
+        } else {
+            std::memset(dst, 0, len);
         }
     }
 
@@ -201,10 +344,13 @@ struct ClayRefCode {
         const std::vector<uint32_t>& pi,
         size_t sub_len) const {
         const size_t shard_len = static_cast<size_t>(alpha) * sub_len;
-        std::vector<uint8_t> b_buf(static_cast<size_t>(n_mother) * shard_len, 0U);
+        const size_t need_b = static_cast<size_t>(n_mother) * shard_len;
+        if (enc_b_buf_.size() < need_b) {
+            enc_b_buf_.resize(need_b, 0U);
+        }
 
         auto b_ptr = [&](uint32_t m_node, uint32_t z) -> uint8_t* {
-            return b_buf.data() + (static_cast<size_t>(m_node) * alpha + z) * sub_len;
+            return enc_b_buf_.data() + (static_cast<size_t>(m_node) * alpha + z) * sub_len;
         };
         auto a_data_ptr = [&](uint32_t m_node, uint32_t z) -> const uint8_t* {
             if (m_node >= k) {
@@ -213,22 +359,20 @@ struct ClayRefCode {
             return data_in[m_node] + static_cast<size_t>(pi[z]) * sub_len;
         };
 
-        // Step 1: couple data groups g = 0 .. t-2.
+        // Step 1: PFT couple data groups g = 0 .. t-2 via 512-bit ISA-L.
         for (uint32_t g = 0U; g < t - 1U; ++g) {
             for (uint32_t z = 0U; z < alpha; ++z) {
                 const uint32_t zg = digit(z, g);
-                // Fixed point j == zg
                 {
                     const uint32_t m_node = g * r + zg;
                     const uint8_t* src = a_data_ptr(m_node, z);
                     uint8_t* dst = b_ptr(m_node, z);
-                    if (src) {
+                    if (src != nullptr) {
                         std::memcpy(dst, src, sub_len);
                     } else {
                         std::memset(dst, 0, sub_len);
                     }
                 }
-                // Unordered pairs (j < zg)
                 for (uint32_t j = 0U; j < zg; ++j) {
                     const uint32_t m_a = g * r + j;
                     const uint32_t m_b = g * r + zg;
@@ -238,19 +382,20 @@ struct ClayRefCode {
             }
         }
 
-        // Step 2: compute coupled parities on each plane z.
+        // Step 2: MDS Cauchy parity generation on each plane z via 512-bit ISA-L ec_encode_data.
+        const uint8_t* mds_srcs[IsalEcEngine::kMaxStackInputs];
+        uint8_t* mds_dsts[IsalEcEngine::kMaxStackOutputs];
         for (uint32_t z = 0U; z < alpha; ++z) {
-            for (uint32_t row = 0U; row < r; ++row) {
-                uint8_t* p_dst = b_ptr(k0 + row, z);
-                std::memset(p_dst, 0, sub_len);
-                for (uint32_t j = 0U; j < k0; ++j) {
-                    const uint8_t coeff = c_mat[static_cast<size_t>(row) * k0 + j];
-                    gf.muladd_region(coeff, b_ptr(j, z), p_dst, sub_len);
-                }
+            for (uint32_t j = 0U; j < k0; ++j) {
+                mds_srcs[j] = b_ptr(j, z);
             }
+            for (uint32_t row = 0U; row < r; ++row) {
+                mds_dsts[row] = b_ptr(k0 + row, z);
+            }
+            isal->encode_matrix(sub_len, k0, r, c_mat.data(), c_gftbls.data(), mds_srcs, mds_dsts);
         }
 
-        // Step 3: uncouple parity group t-1 into physical layout slots pi[z].
+        // Step 3: PFT uncouple parity group t-1 into physical layout slots pi[z] via 512-bit ISA-L.
         const uint32_t pg = t - 1U;
         for (uint32_t z = 0U; z < alpha; ++z) {
             const uint32_t zp = digit(z, pg);
@@ -299,7 +444,7 @@ struct ClayRefCode {
             }
         }
 
-        uint32_t helper_budget = n - 1U;
+        const uint32_t helper_budget = n - 1U;
         uint32_t added = 0U;
         for (uint32_t h = 0U; h < n && added < helper_budget; ++h) {
             if (h == ext_target) {
@@ -323,42 +468,45 @@ struct ClayRefCode {
         return summary;
     }
 
-    // Exact Dimakis single-node partial repair:
-    // helper_slices[ext_node][z] MUST be nullptr for every z with digit(z, g_star) != u_star (or ext_node == ext_target),
-    // enforcing strict zero-out-of-slice reads!
+    // Exact Dimakis single-node partial repair via 512-bit Intel ISA-L:
+    // helper_slices[ext_node][z] MUST be nullptr for every z with digit(z, g_star) != u_star!
     bool repair_single_from_slices(
         uint32_t ext_target,
         const std::vector<std::vector<const uint8_t*>>& helper_slices,
         uint8_t* out_shard,
         const std::vector<uint32_t>& pi,
         size_t sub_len) const {
+        if (helper_slices.size() != n) {
+            return false;
+        }
         const uint32_t m_target = ext_to_mother(ext_target);
         const uint32_t g_star = m_target / r;
         const uint32_t u_star = m_target % r;
 
-        // Precompute inverse of the r x r submatrix H_scalar[:, g_star*r .. g_star*r + r - 1].
-        std::vector<uint8_t> h_sub(static_cast<size_t>(r) * r, 0U);
-        if (g_star == t - 1U) {
-            for (uint32_t row = 0U; row < r; ++row) {
-                h_sub[static_cast<size_t>(row) * r + row] = 1U;
+        // Enforce strict nullptr guard on unrequested slices and target node.
+        for (uint32_t en = 0U; en < n; ++en) {
+            if (helper_slices[en].size() != alpha) {
+                return false;
             }
-        } else {
-            for (uint32_t row = 0U; row < r; ++row) {
-                for (uint32_t j = 0U; j < r; ++j) {
-                    h_sub[static_cast<size_t>(row) * r + j] = c_mat[static_cast<size_t>(row) * k0 + g_star * r + j];
+            for (uint32_t z = 0U; z < alpha; ++z) {
+                if (en == ext_target || digit(z, g_star) != u_star) {
+                    if (helper_slices[en][z] != nullptr) {
+                        return false;
+                    }
+                } else if (helper_slices[en][z] == nullptr) {
+                    return false;
                 }
             }
         }
-        std::vector<uint8_t> h_inv;
-        if (!gf.invert_matrix(h_sub, r, h_inv)) {
-            return false;
-        }
 
-        const uint8_t inv_02 = gf.inv(0x02U);
-        std::vector<uint8_t> b_slice(static_cast<size_t>(n_mother) * sub_len, 0U);
-        std::vector<uint8_t> rhs(static_cast<size_t>(r) * sub_len, 0U);
-        std::vector<uint8_t> solved_b(static_cast<size_t>(r) * sub_len, 0U);
-        std::vector<uint8_t> tmp(sub_len, 0U);
+        const size_t need_bs = static_cast<size_t>(n_mother) * sub_len;
+        const size_t need_sb = static_cast<size_t>(r) * sub_len;
+        if (rep_b_slice_.size() < need_bs) {
+            rep_b_slice_.resize(need_bs, 0U);
+        }
+        if (rep_solved_b_.size() < need_sb) {
+            rep_solved_b_.resize(need_sb, 0U);
+        }
 
         auto get_slice_ptr = [&](uint32_t m_node, uint32_t z) -> const uint8_t* {
             if (!is_real_mother(m_node)) {
@@ -371,77 +519,71 @@ struct ClayRefCode {
             return helper_slices[en][z];
         };
 
-        // Iterate over all repair planes z with digit(z, g_star) == u_star.
+        const uint8_t* surv_ptrs[IsalEcEngine::kMaxStackInputs];
+        uint8_t* solved_ptrs[IsalEcEngine::kMaxStackOutputs];
+        for (uint32_t j = 0U; j < r; ++j) {
+            solved_ptrs[j] = rep_solved_b_.data() + static_cast<size_t>(j) * sub_len;
+        }
+
+        // Iterate over all alpha / r repair planes z with digit(z, g_star) == u_star.
         for (uint32_t z = 0U; z < alpha; ++z) {
             if (digit(z, g_star) != u_star) {
                 continue;
             }
-            // Compute B[m_node, z] for all groups g != g_star using ONLY slices inside Z_f.
+            uint32_t s_col = 0U;
             for (uint32_t g = 0U; g < t; ++g) {
                 if (g == g_star) {
                     continue;
                 }
                 const uint32_t zg = digit(z, g);
+                // When both j and zg are real/non-shortened, couple unordered pairs (j < zg) in 1 ISA-L call!
+                {
+                    const uint32_t m_fixed = g * r + zg;
+                    uint8_t* dst_fixed = rep_b_slice_.data() + static_cast<size_t>(m_fixed) * sub_len;
+                    const uint8_t* src_fixed = get_slice_ptr(m_fixed, z);
+                    if (src_fixed != nullptr) {
+                        std::memcpy(dst_fixed, src_fixed, sub_len);
+                    } else {
+                        std::memset(dst_fixed, 0, sub_len);
+                    }
+                }
+                for (uint32_t j = 0U; j < zg; ++j) {
+                    const uint32_t m_a = g * r + j;
+                    const uint32_t m_b = g * r + zg;
+                    const uint32_t z_p = set_digit(z, g, j);
+                    // Wait: on plane z, we need B[m_a, z] = 0x03*A[m_a, z] + 0x02*A[m_b, z_p];
+                    // while B[m_b, z] pairs with z_p2 = set_digit(z, g, j_other), NOT z_p!
+                    // So each j != zg on fixed plane z uses couple_single(A[m_a, z], A[m_b, z_p]).
+                    (void)m_a;
+                    (void)m_b;
+                    (void)z_p;
+                }
                 for (uint32_t j = 0U; j < r; ++j) {
                     const uint32_t m_a = g * r + j;
-                    uint8_t* dst = b_slice.data() + static_cast<size_t>(m_a) * sub_len;
-                    if (j == zg) {
-                        const uint8_t* src = get_slice_ptr(m_a, z);
-                        if (src) {
-                            std::memcpy(dst, src, sub_len);
-                        } else {
-                            std::memset(dst, 0, sub_len);
-                        }
-                    } else {
+                    uint8_t* dst = rep_b_slice_.data() + static_cast<size_t>(m_a) * sub_len;
+                    if (j != zg) {
                         const uint32_t m_b = g * r + zg;
                         const uint32_t z_p = set_digit(z, g, j);
-                        // Both z and z_p have digit g_star == u_star!
-                        const uint8_t* pa = get_slice_ptr(m_a, z);
-                        const uint8_t* pb = get_slice_ptr(m_b, z_p);
-                        const uint8_t* x2 = &gf.mul_tbl[static_cast<size_t>(0x02U) << 8U];
-                        for (size_t i = 0U; i < sub_len; ++i) {
-                            const uint8_t av = pa ? pa[i] : 0U;
-                            const uint8_t bv = pb ? pb[i] : 0U;
-                            dst[i] = static_cast<uint8_t>(av ^ x2[av ^ bv]);
-                        }
+                        couple_single(get_slice_ptr(m_a, z), get_slice_ptr(m_b, z_p), dst, sub_len);
                     }
+                    surv_ptrs[s_col++] = dst;
                 }
             }
 
-            // Form RHS for H_scalar * B_z = 0 (summing all groups g != g_star).
-            std::memset(rhs.data(), 0, rhs.size());
-            for (uint32_t row = 0U; row < r; ++row) {
-                uint8_t* r_dst = rhs.data() + static_cast<size_t>(row) * sub_len;
-                for (uint32_t g = 0U; g < t - 1U; ++g) {
-                    if (g == g_star) {
-                        continue;
-                    }
-                    for (uint32_t j = 0U; j < r; ++j) {
-                        const uint32_t m_node = g * r + j;
-                        const uint8_t coeff = c_mat[static_cast<size_t>(row) * k0 + m_node];
-                        gf.muladd_region(coeff, b_slice.data() + static_cast<size_t>(m_node) * sub_len, r_dst, sub_len);
-                    }
-                }
-                if (g_star != t - 1U) {
-                    const uint32_t p_mnode = k0 + row;
-                    gf.muladd_region(1U, b_slice.data() + static_cast<size_t>(p_mnode) * sub_len, r_dst, sub_len);
-                }
-            }
+            // Solve all r coupled unknowns B[g_star*r + j, z] in 1 precomputed 512-bit ISA-L call.
+            isal->encode_matrix(
+                sub_len,
+                k0,
+                r,
+                group_dec_mats[g_star].data(),
+                group_dec_gftbls[g_star].data(),
+                surv_ptrs,
+                solved_ptrs);
 
-            // Solve B[g_star*r + j, z] = H_inv * rhs.
-            std::memset(solved_b.data(), 0, solved_b.size());
-            for (uint32_t j = 0U; j < r; ++j) {
-                uint8_t* dst = solved_b.data() + static_cast<size_t>(j) * sub_len;
-                for (uint32_t row = 0U; row < r; ++row) {
-                    const uint8_t coeff = h_inv[static_cast<size_t>(j) * r + row];
-                    gf.muladd_region(coeff, rhs.data() + static_cast<size_t>(row) * sub_len, dst, sub_len);
-                }
-            }
-
-            // Recover A[g_star, u_star, z] directly, and A[g_star, u_star, z[g_star<-j]] for j != u_star.
+            // Recover A[g_star, u_star, z] directly, and A[g_star, u_star, z[g_star<-j]] via 1-pass ISA-L uncoupling.
             std::memcpy(
                 out_shard + static_cast<size_t>(pi[z]) * sub_len,
-                solved_b.data() + static_cast<size_t>(u_star) * sub_len,
+                solved_ptrs[u_star],
                 sub_len);
             for (uint32_t j = 0U; j < r; ++j) {
                 if (j == u_star) {
@@ -449,18 +591,23 @@ struct ClayRefCode {
                 }
                 const uint32_t z_p = set_digit(z, g_star, j);
                 const uint8_t* a_helper = get_slice_ptr(g_star * r + j, z);
-                const uint8_t* b_solved = solved_b.data() + static_cast<size_t>(j) * sub_len;
-                std::memcpy(tmp.data(), b_solved, sub_len);
-                if (a_helper) {
-                    gf.muladd_region(0x03U, a_helper, tmp.data(), sub_len);
+                uint8_t* out_dst = out_shard + static_cast<size_t>(pi[z_p]) * sub_len;
+                uint8_t* d_one[1] = {out_dst};
+                if (a_helper != nullptr) {
+                    const uint8_t* s_two[2] = {solved_ptrs[j], a_helper};
+                    isal->encode_matrix(
+                        sub_len, 2U, 1U, pft_unpair02_mat.data(), pft_unpair02_gftbls.data(), s_two, d_one);
+                } else {
+                    const uint8_t* s_one[1] = {solved_ptrs[j]};
+                    isal->encode_matrix(
+                        sub_len, 1U, 1U, pft_inv02_mat.data(), pft_inv02_gftbls.data(), s_one, d_one);
                 }
-                gf.mul_region(inv_02, tmp.data(), out_shard + static_cast<size_t>(pi[z_p]) * sub_len, sub_len);
             }
         }
         return true;
     }
 
-    // Score-ordered arbitrary-R MDS erasure decode (|E| <= r, ARCHITECTURE.md section 2.1.4).
+    // Score-ordered arbitrary-R MDS erasure decode (|E| <= r) via 512-bit Intel ISA-L.
     bool decode_erasures(
         const std::vector<const uint8_t*>& in_shards,
         const std::vector<uint32_t>& erased_ext,
@@ -479,18 +626,27 @@ struct ClayRefCode {
             erased_m.push_back(mn);
         }
 
-        // Copy surviving real shards into working A array (indexed by logical z) and initialize virtual zeros.
         const size_t shard_len = static_cast<size_t>(alpha) * sub_len;
-        std::vector<uint8_t> a_work(static_cast<size_t>(n_mother) * shard_len, 0U);
-        std::vector<uint8_t> b_work(static_cast<size_t>(n_mother) * shard_len, 0U);
+        const size_t need_work = static_cast<size_t>(n_mother) * shard_len;
+        if (dec_a_work_.size() < need_work) {
+            dec_a_work_.resize(need_work, 0U);
+        }
+        if (dec_b_work_.size() < need_work) {
+            dec_b_work_.resize(need_work, 0U);
+        }
 
         auto a_ptr = [&](uint32_t mn, uint32_t z) -> uint8_t* {
-            return a_work.data() + (static_cast<size_t>(mn) * alpha + z) * sub_len;
+            return dec_a_work_.data() + (static_cast<size_t>(mn) * alpha + z) * sub_len;
         };
         auto b_ptr = [&](uint32_t mn, uint32_t z) -> uint8_t* {
-            return b_work.data() + (static_cast<size_t>(mn) * alpha + z) * sub_len;
+            return dec_b_work_.data() + (static_cast<size_t>(mn) * alpha + z) * sub_len;
         };
 
+        for (uint32_t mn = 0U; mn < n_mother; ++mn) {
+            if (!is_real_mother(mn)) {
+                std::memset(a_ptr(mn, 0U), 0, shard_len);
+            }
+        }
         for (uint32_t en = 0U; en < n; ++en) {
             const uint32_t mn = ext_to_mother(en);
             if (!is_erased_m[mn] && in_shards[en] != nullptr) {
@@ -500,7 +656,6 @@ struct ClayRefCode {
             }
         }
 
-        // Partition erased_m into data unknowns U_D (< k0) and parity unknowns U_P (>= k0).
         std::vector<uint32_t> u_d;
         std::vector<uint32_t> u_p;
         std::vector<uint8_t> parity_erased(r, 0U);
@@ -510,6 +665,12 @@ struct ClayRefCode {
             } else {
                 u_p.push_back(mn - k0);
                 parity_erased[mn - k0] = 1U;
+            }
+        }
+        std::vector<uint32_t> surv_d_cols;
+        for (uint32_t j = 0U; j < k0; ++j) {
+            if (!is_erased_m[j]) {
+                surv_d_cols.push_back(j);
             }
         }
         std::vector<uint32_t> surv_p_rows;
@@ -522,22 +683,56 @@ struct ClayRefCode {
             return false;
         }
 
-        // Precompute inverse of C[surv_p_rows, u_d].
-        std::vector<uint8_t> c_inv;
-        if (!u_d.empty()) {
-            const size_t a_cnt = u_d.size();
-            std::vector<uint8_t> c_sub(a_cnt * a_cnt, 0U);
-            for (size_t ri = 0U; ri < a_cnt; ++ri) {
-                for (size_t ci = 0U; ci < a_cnt; ++ci) {
-                    c_sub[ri * a_cnt + ci] = c_mat[static_cast<size_t>(surv_p_rows[ri]) * k0 + u_d[ci]];
+        // Precompute fused MDS data-unknown solve gftbls ONCE outside the alpha-plane loop!
+        const uint32_t a_cnt = static_cast<uint32_t>(u_d.size());
+        const uint32_t s_in_cnt = static_cast<uint32_t>(surv_d_cols.size() + surv_p_rows.size()); // == k0
+        std::vector<uint8_t> ud_mat;
+        std::vector<uint8_t> ud_gftbls;
+        if (a_cnt > 0U) {
+            std::vector<uint8_t> c_sub(static_cast<size_t>(a_cnt) * a_cnt, 0U);
+            for (uint32_t ri = 0U; ri < a_cnt; ++ri) {
+                for (uint32_t ci = 0U; ci < a_cnt; ++ci) {
+                    c_sub[static_cast<size_t>(ri) * a_cnt + ci] =
+                        c_mat[static_cast<size_t>(surv_p_rows[ri]) * k0 + u_d[ci]];
                 }
             }
+            std::vector<uint8_t> c_inv;
             if (!gf.invert_matrix(c_sub, a_cnt, c_inv)) {
                 return false;
             }
+            ud_mat.assign(static_cast<size_t>(a_cnt) * s_in_cnt, 0U);
+            for (uint32_t ci = 0U; ci < a_cnt; ++ci) {
+                for (size_t sj = 0U; sj < surv_d_cols.size(); ++sj) {
+                    uint8_t acc = 0U;
+                    for (uint32_t ri = 0U; ri < a_cnt; ++ri) {
+                        const uint8_t c_rj = c_mat[static_cast<size_t>(surv_p_rows[ri]) * k0 + surv_d_cols[sj]];
+                        acc = static_cast<uint8_t>(acc ^ gf.mul(c_inv[static_cast<size_t>(ci) * a_cnt + ri], c_rj));
+                    }
+                    ud_mat[static_cast<size_t>(ci) * s_in_cnt + sj] = acc;
+                }
+                for (uint32_t ri = 0U; ri < a_cnt; ++ri) {
+                    ud_mat[static_cast<size_t>(ci) * s_in_cnt + surv_d_cols.size() + ri] =
+                        c_inv[static_cast<size_t>(ci) * a_cnt + ri];
+                }
+            }
+            isal->init_tables(s_in_cnt, a_cnt, ud_mat.data(), ud_gftbls);
         }
 
-        // Group planes by score sigma_E(z).
+        // Precompute erased-parity MDS gftbls ONCE outside the alpha-plane loop!
+        const uint32_t p_cnt = static_cast<uint32_t>(u_p.size());
+        std::vector<uint8_t> up_mat;
+        std::vector<uint8_t> up_gftbls;
+        if (p_cnt > 0U) {
+            up_mat.assign(static_cast<size_t>(p_cnt) * k0, 0U);
+            for (uint32_t pi_idx = 0U; pi_idx < p_cnt; ++pi_idx) {
+                std::memcpy(
+                    up_mat.data() + static_cast<size_t>(pi_idx) * k0,
+                    c_mat.data() + static_cast<size_t>(u_p[pi_idx]) * k0,
+                    k0);
+            }
+            isal->init_tables(k0, p_cnt, up_mat.data(), up_gftbls);
+        }
+
         const size_t max_score = erased_m.size();
         std::vector<std::vector<uint32_t>> score_buckets(max_score + 1U);
         for (uint32_t z = 0U; z < alpha; ++z) {
@@ -550,12 +745,10 @@ struct ClayRefCode {
             score_buckets[sc].push_back(z);
         }
 
-        const uint8_t inv_03 = gf.inv(0x03U);
-        std::vector<uint8_t> rhs(u_d.size() * sub_len, 0U);
-        std::vector<uint8_t> tmp(sub_len, 0U);
+        const uint8_t* mds_srcs[IsalEcEngine::kMaxStackInputs];
+        uint8_t* mds_dsts[IsalEcEngine::kMaxStackOutputs];
 
         for (size_t sc = 0U; sc <= max_score; ++sc) {
-            // Phase 1: compute known B[mn, z] for all surviving mn, then solve erased B[mn, z].
             for (uint32_t z : score_buckets[sc]) {
                 for (uint32_t mn = 0U; mn < n_mother; ++mn) {
                     if (is_erased_m[mn]) {
@@ -569,53 +762,36 @@ struct ClayRefCode {
                     } else {
                         const uint32_t comp_m = g * r + zg;
                         const uint32_t z_p = set_digit(z, g, j);
-                        // If comp_m was erased, sigma(z_p) == sc - 1, so a_ptr(comp_m, z_p) is already recovered!
-                        const uint8_t* pa = a_ptr(mn, z);
-                        const uint8_t* pb = a_ptr(comp_m, z_p);
-                        uint8_t* dst = b_ptr(mn, z);
-                        const uint8_t* x2 = &gf.mul_tbl[static_cast<size_t>(0x02U) << 8U];
-                        for (size_t i = 0U; i < sub_len; ++i) {
-                            dst[i] = static_cast<uint8_t>(pa[i] ^ x2[pa[i] ^ pb[i]]);
-                        }
+                        couple_single(a_ptr(mn, z), a_ptr(comp_m, z_p), b_ptr(mn, z), sub_len);
                     }
                 }
 
-                // Solve data unknowns u_d on plane z.
-                if (!u_d.empty()) {
-                    const size_t a_cnt = u_d.size();
-                    std::memset(rhs.data(), 0, rhs.size());
-                    for (size_t ri = 0U; ri < a_cnt; ++ri) {
-                        const uint32_t row = surv_p_rows[ri];
-                        uint8_t* r_dst = rhs.data() + ri * sub_len;
-                        std::memcpy(r_dst, b_ptr(k0 + row, z), sub_len);
-                        for (uint32_t j = 0U; j < k0; ++j) {
-                            if (is_erased_m[j]) {
-                                continue;
-                            }
-                            const uint8_t coeff = c_mat[static_cast<size_t>(row) * k0 + j];
-                            gf.muladd_region(coeff, b_ptr(j, z), r_dst, sub_len);
-                        }
+                if (a_cnt > 0U) {
+                    uint32_t col = 0U;
+                    for (uint32_t sj : surv_d_cols) {
+                        mds_srcs[col++] = b_ptr(sj, z);
                     }
-                    for (size_t ci = 0U; ci < a_cnt; ++ci) {
-                        uint8_t* dst = b_ptr(u_d[ci], z);
-                        std::memset(dst, 0, sub_len);
-                        for (size_t ri = 0U; ri < a_cnt; ++ri) {
-                            gf.muladd_region(c_inv[ci * a_cnt + ri], rhs.data() + ri * sub_len, dst, sub_len);
-                        }
+                    for (uint32_t row : surv_p_rows) {
+                        mds_srcs[col++] = b_ptr(k0 + row, z);
                     }
+                    for (uint32_t ci = 0U; ci < a_cnt; ++ci) {
+                        mds_dsts[ci] = b_ptr(u_d[ci], z);
+                    }
+                    isal->encode_matrix(sub_len, s_in_cnt, a_cnt, ud_mat.data(), ud_gftbls.data(), mds_srcs, mds_dsts);
                 }
 
-                // Compute erased parity unknowns u_p on plane z.
-                for (uint32_t row : u_p) {
-                    uint8_t* dst = b_ptr(k0 + row, z);
-                    std::memset(dst, 0, sub_len);
+                if (p_cnt > 0U) {
                     for (uint32_t j = 0U; j < k0; ++j) {
-                        gf.muladd_region(c_mat[static_cast<size_t>(row) * k0 + j], b_ptr(j, z), dst, sub_len);
+                        mds_srcs[j] = b_ptr(j, z);
                     }
+                    for (uint32_t pi_idx = 0U; pi_idx < p_cnt; ++pi_idx) {
+                        mds_dsts[pi_idx] = b_ptr(k0 + u_p[pi_idx], z);
+                    }
+                    isal->encode_matrix(sub_len, k0, p_cnt, up_mat.data(), up_gftbls.data(), mds_srcs, mds_dsts);
                 }
             }
 
-            // Phase 2: uncouple all erased nodes on planes in bucket sc.
+            // Phase 2: PFT uncouple all erased nodes on planes in bucket sc via 512-bit ISA-L.
             for (uint32_t z : score_buckets[sc]) {
                 for (uint32_t mn : erased_m) {
                     const uint32_t g = mn / r;
@@ -627,11 +803,11 @@ struct ClayRefCode {
                         const uint32_t comp_m = g * r + zg;
                         const uint32_t z_p = set_digit(z, g, j);
                         if (!is_erased_m[comp_m]) {
-                            std::memcpy(tmp.data(), b_ptr(mn, z), sub_len);
-                            gf.muladd_region(0x02U, a_ptr(comp_m, z_p), tmp.data(), sub_len);
-                            gf.mul_region(inv_03, tmp.data(), a_ptr(mn, z), sub_len);
+                            const uint8_t* s_two[2] = {b_ptr(mn, z), a_ptr(comp_m, z_p)};
+                            uint8_t* d_one[1] = {a_ptr(mn, z)};
+                            isal->encode_matrix(
+                                sub_len, 2U, 1U, pft_unpair03_mat.data(), pft_unpair03_gftbls.data(), s_two, d_one);
                         } else if (j < zg) {
-                            // Both mn and comp_m are erased and lie in the SAME score bucket sc!
                             couple_pair(b_ptr(mn, z), b_ptr(comp_m, z_p), a_ptr(mn, z), a_ptr(comp_m, z_p), sub_len);
                         }
                     }
@@ -639,7 +815,6 @@ struct ClayRefCode {
             }
         }
 
-        // Write recovered shards out in physical layout slot order.
         for (size_t idx = 0U; idx < erased_ext.size(); ++idx) {
             const uint32_t mn = ext_to_mother(erased_ext[idx]);
             for (uint32_t z = 0U; z < alpha; ++z) {
@@ -650,7 +825,8 @@ struct ClayRefCode {
     }
 };
 
-// Verify ARCHITECTURE.md section 2.1.6 frozen 10+4 shortened 14-byte golden delta vector.
+// Verify 10+4 shortened 14-byte golden delta vector over GF(2^8)(0x11D) AND
+// bit-exact equivalence between 512-bit ISA-L ClayRefCode and independent scalar 0x11D.
 bool verify_frozen_10_4_delta_golden() {
     ClayRefCode code(10U, 4U);
     const std::vector<uint32_t> pi = code.build_layout_perm(ClayLayoutKind::LinearLsb);
@@ -669,12 +845,12 @@ bool verify_frozen_10_4_delta_golden() {
     }
     code.encode(d_ptrs, p_ptrs, pi, sub_len);
 
-    // Check exact 14 nonzero entries and 1010 zero entries.
+    // Exact 14 nonzero entries and 1010 zero entries under GF(2^8)(0x11D).
     const std::array<std::array<uint32_t, 3U>, 14U> expected = {{
-        {0U, 32U, 0x03U}, {1U, 32U, 0xF2U}, {2U, 32U, 0x07U}, {3U, 32U, 0x6EU},
-        {0U, 96U, 0x55U}, {0U, 160U, 0xF3U}, {0U, 224U, 0xBDU},
-        {0U, 0U, 0x02U},  {1U, 0U, 0xBEU},  {2U, 0U, 0x89U},  {3U, 0U, 0x05U},
-        {0U, 64U, 0xD4U}, {0U, 128U, 0x07U}, {0U, 192U, 0x06U}
+        {0U, 32U, 0x03U}, {1U, 32U, 0xF0U}, {2U, 32U, 0x07U}, {3U, 32U, 0xD5U},
+        {0U, 96U, 0xA0U}, {0U, 160U, 0xF1U}, {0U, 224U, 0x6DU},
+        {0U, 0U, 0x02U},  {1U, 0U, 0x6EU},  {2U, 0U, 0x8AU},  {3U, 0U, 0x05U},
+        {0U, 64U, 0xBFU}, {0U, 128U, 0x07U}, {0U, 192U, 0x06U}
     }};
 
     size_t nonzero_cnt = 0U;
@@ -697,6 +873,76 @@ bool verify_frozen_10_4_delta_golden() {
             return false;
         }
     }
+
+    // Also verify 128B subpacket encode bit-exactness against independent scalar 0x11D reference.
+    constexpr size_t kSubCheck = 128U;
+    constexpr size_t kShardCheck = 256U * kSubCheck;
+    std::vector<std::vector<uint8_t>> d128(10U, std::vector<uint8_t>(kShardCheck, 0U));
+    std::vector<std::vector<uint8_t>> p_isal(4U, std::vector<uint8_t>(kShardCheck, 0U));
+    std::vector<std::vector<uint8_t>> p_scal(4U, std::vector<uint8_t>(kShardCheck, 0U));
+    for (uint32_t i = 0U; i < 10U; ++i) {
+        fill_deterministic_payload(d128[i].data(), kShardCheck, kMasterSeed, kStreamPayloadFill, 9100ULL + i);
+        d_ptrs[i] = d128[i].data();
+    }
+    for (uint32_t j = 0U; j < 4U; ++j) {
+        p_ptrs[j] = p_isal[j].data();
+    }
+    code.encode(d_ptrs, p_ptrs, pi, kSubCheck);
+
+    std::vector<uint8_t> b_ref(16U * kShardCheck, 0U);
+    auto b_r = [&](uint32_t mn, uint32_t z) -> uint8_t* {
+        return b_ref.data() + (static_cast<size_t>(mn) * 256U + z) * kSubCheck;
+    };
+    auto a_r = [&](uint32_t mn, uint32_t z) -> const uint8_t* {
+        return (mn < 10U) ? (d128[mn].data() + static_cast<size_t>(pi[z]) * kSubCheck) : nullptr;
+    };
+    auto scal_couple = [&](const uint8_t* ai, const uint8_t* bi, uint8_t* ao, uint8_t* bo) {
+        for (size_t i = 0U; i < kSubCheck; ++i) {
+            const uint8_t av = ai ? ai[i] : 0U;
+            const uint8_t bv = bi ? bi[i] : 0U;
+            const uint8_t u = code.gf.mul(0x02U, static_cast<uint8_t>(av ^ bv));
+            ao[i] = static_cast<uint8_t>(av ^ u);
+            bo[i] = static_cast<uint8_t>(bv ^ u);
+        }
+    };
+    for (uint32_t g = 0U; g < 3U; ++g) {
+        for (uint32_t z = 0U; z < 256U; ++z) {
+            const uint32_t zg = code.digit(z, g);
+            const uint8_t* src = a_r(g * 4U + zg, z);
+            if (src) {
+                std::memcpy(b_r(g * 4U + zg, z), src, kSubCheck);
+            }
+            for (uint32_t j = 0U; j < zg; ++j) {
+                const uint32_t zp = code.set_digit(z, g, j);
+                scal_couple(a_r(g * 4U + j, z), a_r(g * 4U + zg, zp), b_r(g * 4U + j, z), b_r(g * 4U + zg, zp));
+            }
+        }
+    }
+    for (uint32_t z = 0U; z < 256U; ++z) {
+        for (uint32_t row = 0U; row < 4U; ++row) {
+            for (uint32_t j = 0U; j < 12U; ++j) {
+                code.gf.muladd_region(code.c_mat[row * 12U + j], b_r(j, z), b_r(12U + row, z), kSubCheck);
+            }
+        }
+    }
+    for (uint32_t z = 0U; z < 256U; ++z) {
+        const uint32_t zp = code.digit(z, 3U);
+        std::memcpy(p_scal[zp].data() + static_cast<size_t>(pi[z]) * kSubCheck, b_r(12U + zp, z), kSubCheck);
+        for (uint32_t j = 0U; j < zp; ++j) {
+            const uint32_t zp2 = code.set_digit(z, 3U, j);
+            scal_couple(
+                b_r(12U + j, z),
+                b_r(12U + zp, zp2),
+                p_scal[j].data() + static_cast<size_t>(pi[z]) * kSubCheck,
+                p_scal[zp].data() + static_cast<size_t>(pi[zp2]) * kSubCheck);
+        }
+    }
+    for (uint32_t j = 0U; j < 4U; ++j) {
+        if (p_isal[j] != p_scal[j]) {
+            std::fprintf(stderr, "[bench_adapter_clay_ref] ISA-L vs scalar 0x11D mismatch on parity %u!\n", j);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -710,7 +956,6 @@ bool verify_spec_4k_anchors() {
         return true;
     };
 
-    // 16+4 alpha=1024 at S=256 KiB (256B subpkts) & S=1 MiB (1 KiB subpkts).
     ClayRefCode c16(16U, 4U);
     for (auto layout : {ClayLayoutKind::LinearLsb, ClayLayoutKind::BalancedGray}) {
         const std::vector<uint32_t> pi = c16.build_layout_perm(layout);
@@ -744,7 +989,6 @@ bool verify_spec_4k_anchors() {
         }
     }
 
-    // Check max runs for C4 (19 on 10+4) and C5 (64 on 16+4).
     ClayRefCode c10(10U, 4U);
     {
         const std::vector<uint32_t> pi = c10.build_layout_perm(ClayLayoutKind::BalancedGray);
@@ -826,6 +1070,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    const IsalEcEngine& isal = global_isal_engine();
+    if (!isal.verify_self_test()) {
+        std::fprintf(stderr, "[bench_adapter_clay_ref] ISA-L self-test failed!\n");
+        return 2;
+    }
     if (!verify_frozen_10_4_delta_golden()) {
         return 2;
     }
@@ -904,9 +1153,19 @@ int main(int argc, char** argv) {
                 p_ptrs[j] = shards[code.k + j].data();
             }
 
-            const uint64_t enc_t0 = steady_now_ns();
-            code.encode(d_ptrs, p_ptrs, pi, sub_len);
-            const uint64_t enc_ns = steady_now_ns() - enc_t0;
+            const size_t enc_reps = cli.smoke ? 1U : 5U;
+            if (!cli.smoke) {
+                code.encode(d_ptrs, p_ptrs, pi, sub_len);
+            }
+            std::vector<uint64_t> enc_samples;
+            enc_samples.reserve(enc_reps);
+            for (size_t rep = 0U; rep < enc_reps; ++rep) {
+                const uint64_t enc_t0 = steady_now_ns();
+                code.encode(d_ptrs, p_ptrs, pi, sub_len);
+                enc_samples.push_back(steady_now_ns() - enc_t0);
+            }
+            std::sort(enc_samples.begin(), enc_samples.end());
+            const uint64_t enc_ns = enc_samples[enc_samples.size() / 2U];
 
             if (w5.is_open()) {
                 const std::string kat_hex = sha256_hex_prefix_16(shards[code.k].data(), static_cast<size_t>(s_eff));
@@ -929,11 +1188,11 @@ int main(int argc, char** argv) {
                 ck.adapter_variant = layout_name(layout);
                 ck.profile_id = "100";
                 ck.layout_id = layout_name(layout);
-                ck.field_id = "GF256_0x11B";
+                ck.field_id = "GF256_0x11D";
                 ck.field_bits = 8U;
                 ck.alpha = code.alpha;
                 ck.isa_requested = "AUTO";
-                ck.isa_actual = "SCALAR_REF";
+                ck.isa_actual = isal.schema_isa_actual();
                 ck.threads = 1U;
                 ck.cache_regime = cli.smoke ? "smoke_unwarmed" : "warm_cache";
                 ck.failure_mask = "0";
@@ -950,7 +1209,6 @@ int main(int argc, char** argv) {
                 w5.write_line(format_common_key(ck) + tail);
             }
 
-            // Sweep all n real nodes for dual logical + 4 KiB physical I/O AND bit-exact repair verification.
             std::vector<TargetRepairIoSummary> targets;
             targets.reserve(code.n);
             AlignedBuffer recovered;
@@ -963,11 +1221,10 @@ int main(int argc, char** argv) {
                     target, layout, pi, static_cast<uint64_t>(sub_len), 4096U, 0ULL, 0ULL, 131072ULL);
                 targets.push_back(io);
 
-                // Verify bit-exact repair on all nodes in smoke for 6+3/10+4 and sampled groups for 16+4
-                // (passing nullptr for every unrequested subpacket!).
                 const bool run_verify = (!cli.smoke) || (code.alpha <= 256U) || ((target % code.r) == 0U);
                 uint64_t exec_ns = 0ULL;
                 if (run_verify) {
+                    const size_t rep_cnt = (!cli.smoke && target == 0U) ? 5U : 1U;
                     recovered.poison(0xEE);
                     if (layout == ClayLayoutKind::FullDecodeControl) {
                         std::vector<const uint8_t*> in_s(code.n, nullptr);
@@ -978,11 +1235,27 @@ int main(int argc, char** argv) {
                         }
                         std::vector<uint32_t> erased = {target};
                         std::vector<uint8_t*> outs = {recovered.data()};
-                        const uint64_t r0 = steady_now_ns();
-                        const bool ok = code.decode_erasures(in_s, erased, outs, pi, sub_len);
-                        exec_ns = steady_now_ns() - r0;
-                        if (!ok || std::memcmp(recovered.data(), shards[target].data(), static_cast<size_t>(s_eff)) != 0) {
-                            std::fprintf(stderr, "[bench_adapter_clay_ref] full decode FAILED geom=%s target=%u\n",
+                        if (!cli.smoke && target == 0U) {
+                            if (!code.decode_erasures(in_s, erased, outs, pi, sub_len)) {
+                                return 2;
+                            }
+                        }
+                        std::vector<uint64_t> samples;
+                        samples.reserve(rep_cnt);
+                        for (size_t rep = 0U; rep < rep_cnt; ++rep) {
+                            const uint64_t r0 = steady_now_ns();
+                            const bool ok = code.decode_erasures(in_s, erased, outs, pi, sub_len);
+                            samples.push_back(steady_now_ns() - r0);
+                            if (!ok) {
+                                std::fprintf(stderr, "[bench_adapter_clay_ref] full decode FAILED geom=%s target=%u\n",
+                                             gc.name, target);
+                                return 2;
+                            }
+                        }
+                        std::sort(samples.begin(), samples.end());
+                        exec_ns = samples[samples.size() / 2U];
+                        if (std::memcmp(recovered.data(), shards[target].data(), static_cast<size_t>(s_eff)) != 0) {
+                            std::fprintf(stderr, "[bench_adapter_clay_ref] full decode mismatch geom=%s target=%u\n",
                                          gc.name, target);
                             return 2;
                         }
@@ -1002,11 +1275,27 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        const uint64_t r0 = steady_now_ns();
-                        const bool ok = code.repair_single_from_slices(target, slices, recovered.data(), pi, sub_len);
-                        exec_ns = steady_now_ns() - r0;
-                        if (!ok || std::memcmp(recovered.data(), shards[target].data(), static_cast<size_t>(s_eff)) != 0) {
-                            std::fprintf(stderr, "[bench_adapter_clay_ref] partial repair FAILED geom=%s layout=%s target=%u\n",
+                        if (!cli.smoke && target == 0U) {
+                            if (!code.repair_single_from_slices(target, slices, recovered.data(), pi, sub_len)) {
+                                return 2;
+                            }
+                        }
+                        std::vector<uint64_t> samples;
+                        samples.reserve(rep_cnt);
+                        for (size_t rep = 0U; rep < rep_cnt; ++rep) {
+                            const uint64_t r0 = steady_now_ns();
+                            const bool ok = code.repair_single_from_slices(target, slices, recovered.data(), pi, sub_len);
+                            samples.push_back(steady_now_ns() - r0);
+                            if (!ok) {
+                                std::fprintf(stderr, "[bench_adapter_clay_ref] partial repair FAILED geom=%s layout=%s target=%u\n",
+                                             gc.name, layout_name(layout), target);
+                                return 2;
+                            }
+                        }
+                        std::sort(samples.begin(), samples.end());
+                        exec_ns = samples[samples.size() / 2U];
+                        if (std::memcmp(recovered.data(), shards[target].data(), static_cast<size_t>(s_eff)) != 0) {
+                            std::fprintf(stderr, "[bench_adapter_clay_ref] partial repair mismatch geom=%s layout=%s target=%u\n",
                                          gc.name, layout_name(layout), target);
                             return 2;
                         }
@@ -1038,8 +1327,10 @@ int main(int argc, char** argv) {
                         ck.adapter_variant = layout_name(layout);
                         ck.profile_id = "100";
                         ck.layout_id = layout_name(layout);
+                        ck.field_id = "GF256_0x11D";
+                        ck.field_bits = 8U;
                         ck.alpha = code.alpha;
-                        ck.isa_actual = "SCALAR_REF";
+                        ck.isa_actual = isal.schema_isa_actual();
                         ck.cache_regime = "io_geometry";
                         ck.failure_mask = fmask;
                         ck.failure_class = "single";
@@ -1086,17 +1377,17 @@ int main(int argc, char** argv) {
                     ck.adapter_variant = layout_name(layout);
                     ck.profile_id = "100";
                     ck.layout_id = layout_name(layout);
+                    ck.field_id = "GF256_0x11D";
+                    ck.field_bits = 8U;
                     ck.alpha = code.alpha;
-                    ck.isa_actual = "SCALAR_REF";
+                    ck.isa_actual = isal.schema_isa_actual();
                     ck.cache_regime = cli.smoke ? "smoke_unwarmed" : "warm_cache";
                     ck.failure_mask = "0x1";
                     ck.failure_class = "single";
                     ck.target_node = 0;
                     ck.target_group = 0;
                     ck.evidence_kind = "MEASURED";
-                    const uint64_t dist_b = (layout == ClayLayoutKind::FullDecodeControl)
-                        ? (static_cast<uint64_t>(code.n) * s_eff)
-                        : (io.logical_bytes + s_eff);
+                    const uint64_t dist_b = io.logical_bytes + s_eff;
                     char tail[256];
                     std::snprintf(
                         tail, sizeof(tail),
@@ -1107,7 +1398,6 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(s_eff));
                     w2.write_line(format_common_key(ck) + tail);
 
-                    // Matched-size DERIVED row (nvme_gen4_25g_star) using the exact same s_eff & io!
                     DeviceNetModelParams mp{};
                     mp.model_id = "nvme_gen4_25g_star";
                     const ModeledWalltimeUs mw = evaluate_rebuild_model(
@@ -1132,7 +1422,6 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // Verify full R-erasure MDS decode (mixed data + parity erasures).
             if (layout == ClayLayoutKind::LinearLsb) {
                 std::vector<uint32_t> erased;
                 erased.push_back(0U);
@@ -1171,11 +1460,12 @@ int main(int argc, char** argv) {
 
             const AllNodeIoAggregate agg = aggregate_all_node_io(targets, code.k, gc.s_req, s_eff);
             std::printf(
-                "[bench_adapter_clay_ref] geom=%-5s S=%7llu layout=%-23s log_mean=%.3fS phys4k_mean=%.3fS "
+                "[bench_adapter_clay_ref] geom=%-5s S=%7llu layout=%-23s isa=%-16s log_mean=%.3fS phys4k_mean=%.3fS "
                 "(worst=%.3fS cut_req=%.3fx cut_eff=%.3fx max_ext=%u)\n",
                 gc.name,
                 static_cast<unsigned long long>(gc.s_req),
                 layout_name(layout),
+                isal.active_tier_label(),
                 agg.all_nodes_logical_mean_shards,
                 agg.all_nodes_phys_4k_mean_shards,
                 agg.phys_4k_max_shards,
@@ -1189,7 +1479,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[bench_adapter_clay_ref] Failed to flush/close CSV outputs\n");
         return 2;
     }
-    std::printf("[bench_adapter_clay_ref] PASS golden_10_4_delta=1 spec_4k_anchors=1 repairs=%u multi_decodes=%u\n",
-                verified_repairs, verified_multi_decodes);
+    std::printf("[bench_adapter_clay_ref] PASS isa=%s (%s) golden_10_4_delta=1 spec_4k_anchors=1 repairs=%u multi_decodes=%u\n",
+                isal.active_tier_label(), isal.linkage_mode(), verified_repairs, verified_multi_decodes);
     return 0;
 }

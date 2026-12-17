@@ -14,8 +14,14 @@ This directory contains the reproducible competitor lockfile, dual logical/physi
 | [`common/lynx_bench_gf256.hpp`](common/lynx_bench_gf256.hpp) | Self-contained `GF(2^8)` arithmetic supporting both `0x11D` (Lynx / Ceph / Jerasure / ISA-L) and `0x11B` (AES / CLAY-Ref / 5-Group LESS-Incidence). |
 | [`lynx_bench_harness.cpp`](lynx_bench_harness.cpp) | Core dual-metric harness verifying `4 KiB` coalescer anchors, 23-symbol positive-control zero-malloc hooks (`-Wl,--wrap`), and persistent-pool 1T/MT `lynx_xor_diff` goodput. |
 | [`adapters/bench_adapter_lynx.cpp`](adapters/bench_adapter_lynx.cpp) | Anti-Greedy Optimization Arena adapter wiring ALL 3 Lynx families side-by-side (Family 1: Clay `100` `HELPER_MINIMAX`/`SECTOR_AWARE` + `SHARED16 101`; Family 2: Cyclic `201/202/211..213` + Flat T16 `230`; Family 3: ALL 14 LRC Arena variants `300/301/305/308/309` + `1001..1009` including BOTH `5B` `8.89 MiB` and `8B` `9.61 MiB` `FROB16_ORBIT_SORTED`) with 5-part timing breakdown, host-supported ISA sweeps, A2 coalescer, strictly unauthenticated `repair_single`/`repair_single_parity` separated from authenticated `heal_auth_ec` / `repair_single_leaf_vtc`, full forged-digest 0-mutation VTC tests, concrete 4 KiB write amplification, per-op cold-DRAM ring sizing (`--max-ring-mib`, `--max-op-ms`), and 23-symbol `hot_alloc == 0 && hot_vm == 0` proof. |
-| [`adapters/bench_adapter_clay_ref.cpp`](adapters/bench_adapter_clay_ref.cpp) | Reference Coupled-Layer Clay MSR adapter (`ceph_clay_is_repair_msb`, `clay_linear_lsb`, `clay_balanced_c4_c5`, `clay_hot_group0`, `ceph_clay_full_decode`) with `nullptr`-enforced partial repair and frozen `10+4` shortened delta vector check. |
-| [`adapters/bench_adapter_less_incidence.cpp`](adapters/bench_adapter_less_incidence.cpp) | `5-Group GF(2^8) LESS-Incidence` (`alpha = 4`, `1` extent/helper, `7.000S` on `16+4`, `8.000S-8.750S` on `20+4`) and `Ceph d = h + 1` (`0x11D`) LRC reference adapter. |
+| [`common/lynx_bench_isal.hpp`](common/lynx_bench_isal.hpp) | Zero-allocation 512-bit Intel ISA-L (`0x11D`, `ec_init_tables` + `ec_encode_data` + `xor_gen`) bridge (static `libisal.a` link + runtime `dlopen` fallback) and `65,536`-pair-verified `0x11B -> 0x11D` field isomorphism (`r0 = 0x03`). |
+| [`common/lynx_bench_ceph_lrc.hpp`](common/lynx_bench_ceph_lrc.hpp) | Shared 512-bit Intel ISA-L `Ceph ErasureCodeLrc` (`plugin=isa`, `0x11D`, `d = h + 1`) implementation across `(12,2,2)`, `(16,2,4)`, `(32,4,4)`, and `(64,8,8)`. |
+| [`adapters/bench_adapter_clay_ref.cpp`](adapters/bench_adapter_clay_ref.cpp) | 512-bit Intel ISA-L Coupled-Layer Clay MSR adapter (`0x11D`, matching upstream Ceph `ErasureCodeClay` `scalar_mds=isa` across `ceph_clay_is_repair_msb`, `clay_linear_lsb`, `clay_balanced_c4_c5`, `clay_hot_group0`, `ceph_clay_full_decode`) with `nullptr`-enforced partial repair and `10+4` shortened `14`-byte `0x11D` golden delta check. |
+| [`adapters/bench_adapter_ceph_lrc.cpp`](adapters/bench_adapter_ceph_lrc.cpp) | Standalone 512-bit Intel ISA-L `Ceph LRC` (`plugin=isa`, `0x11D`) adapter across `(12,2,2)`, `(16,2,4)`, and `(32,4,4)`. |
+| [`adapters/bench_adapter_less_incidence.cpp`](adapters/bench_adapter_less_incidence.cpp) | 512-bit Intel ISA-L `5-Group GF(2^8) LESS-Incidence` (`0x11B -> 0x11D` field isomorphism, `alpha = 4`, `1` extent/helper, `7.000S` on `16+4`, `8.000S-8.750S` on `20+4`) and `Ceph LRC` (`plugin=isa`, `0x11D`) adapter. |
+| [`adapters/bench_adapter_less_official.cpp`](adapters/bench_adapter_less_official.cpp) | Optional official USENIX FAST '26 `adslabcuhk/less` (`0db57f7a`) C++20 adapter (`-DLYNX_LESS_DIR=... -DLYNX_GF_COMPLETE_ROOT=...`, linking 512-bit `libisal.a` for `w = 8` and `libgf_complete.a` for `w = 16`). |
+| [`external/spool_clay_runner/`](external/spool_clay_runner/Cargo.toml) | Official `spool-labs/clay` (`clay-codes 0.3.0` @ `076f827b`, Rust `AVX-512+GFNI` via `tape-reed-solomon`) runner across `10+4`, `16+4`, `20+4`, and `10+6`. |
+| [`scripts/run_external_simd_competitors.py`](scripts/run_external_simd_competitors.py) | Out-of-tree builder and runner for pinned official `adslabcuhk/less` (`0db57f7a` + Patches 1-4) and `spool-labs/clay` (`076f827b`). |
 | [`adapters/bench_adapter_cheetah.cpp`](adapters/bench_adapter_cheetah.cpp) | Process-isolated `Cheetah-RS` adapter (`-DLYNX_CHEETAH_SOURCE_DIR=<path>`). |
 | [`adapters/bench_adapter_leopard.cpp`](adapters/bench_adapter_leopard.cpp) | Process-isolated `Leopard2-RS` adapter (`-DLYNX_LEOPARD_SOURCE_DIR=<path>`). |
 | [`adapters/bench_adapter_isal.cpp`](adapters/bench_adapter_isal.cpp) | Process-isolated `Intel ISA-L` adapter (`gf_gen_cauchy1_matrix` + Parity-Split Cauchy Azure-LRC self-test; auto-detects `libisal` via `-DLYNX_ISAL_ROOT=<prefix>`). |
@@ -61,3 +67,14 @@ Flag scopes in `scripts/run_lynx_benchmarks.py`:
 - `--threads` (`1..256`) applies to the multi-threaded harness and competitor adapters (`lynx_bench_harness`, `bench_adapter_cheetah`, `bench_adapter_leopard`); `bench_adapter_lynx`, `bench_adapter_clay_ref`, `bench_adapter_less_incidence`, and `bench_adapter_isal` always run pinned to a single core (`--pin-cpu`).
 - `--smoke-test` applies to all executed binaries (Mode-A untimed correctness/schema smoke check; smoke timings are diagnostic-only and never publishable benchmark claims).
 - In `diagnostics_report.json`, `arena_analysis` evaluates primary `strongest_flagship_shape` and `worst_bottleneck_cliff` on `cold_dram` core erasure ops (falling back to `warm_cache` only when no `cold_dram` or other non-warm ops exist), while per-profile `integrity_vtc` cohorts (`recovery_trials`, `forged_reject_trials`, `clean_verify_trials`) live under `profiles[*]/integrity_vtc`.
+
+Out-of-tree official `adslabcuhk/less` (`0db57f7a`, `Apache-2.0`, 512-bit `ISA-L` `w = 8` + `gf-complete` `w = 16` SIMD) and `spool-labs/clay` (`076f827b`, `Apache-2.0`, Rust `AVX-512+GFNI` via `tape-reed-solomon`) sweep:
+
+```bash
+python3 -B bench/scripts/run_external_simd_competitors.py \
+  --work-dir /tmp/lynx_ext_simd \
+  --out-dir build-bench/external_simd_csv \
+  --isal-root /home/catid/wave3/isal_install \
+  --pin-cpu 0 \
+  --clean-work-dir
+```

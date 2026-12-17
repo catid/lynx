@@ -1,5 +1,7 @@
+#include "lynx_bench_ceph_lrc.hpp"
 #include "lynx_bench_gf256.hpp"
 #include "lynx_bench_io_metrics.hpp"
+#include "lynx_bench_isal.hpp"
 #include "lynx_bench_prng.hpp"
 #include "lynx_bench_schema.hpp"
 
@@ -18,7 +20,9 @@ namespace {
 using namespace lynx_bench;
 
 // ============================================================================
-// Part 1: 5-Group GF(2^8) LESS-Incidence Baseline (0x11B, alpha = 4, n <= 25)
+// Part 1: 5-Group GF(2^8) LESS-Incidence Baseline (0x11D via exact isomorphism
+// phi: GF(2^8)(0x11B) -> GF(2^8)(0x11D), alpha = 4, n <= 25) backed by 512-bit
+// Intel ISA-L ec_init_tables + ec_encode_data.
 // Certified 12,650 / 12,650 MDS minors on 21+4 mother code; 1 extent/helper;
 // 7.000S on 16+4 (all 20 nodes) and 8.000S-8.750S on 20+4 (all 24 nodes).
 // ============================================================================
@@ -27,18 +31,28 @@ struct Less5GroupIncidenceCode {
     static constexpr uint32_t kR = 4U;
     static constexpr uint32_t kMotherN = 25U;
 
+    struct RepairPlan {
+        std::vector<std::pair<uint32_t, uint32_t>> helper_coords; // (ext_h, sub_s)
+        std::vector<uint8_t> mat;                                 // 4 x M_h over 0x11D
+        std::vector<uint8_t> gftbls;                              // 32 * M_h * 4
+    };
+
     uint32_t k = 16U;
     uint32_t n = 20U;
+    const IsalEcEngine* isal = nullptr;
+    Gf256Isomorphism11BTo11D iso;
     Gf256Field gf;
 
-    // 25 mother nodes x alpha subpackets -> (alpha * r) parity check rows.
+    // 25 mother nodes x alpha subpackets -> (alpha * r) parity check rows over 0x11D.
     std::array<std::array<std::array<uint8_t, kAlpha * kR>, kAlpha>, kMotherN> cols_5g{};
     std::vector<uint32_t> active_nodes; // length n (first k are data, last 4 are parity)
     std::vector<uint8_t> g_sys;         // (alpha*r) x (alpha*k) systematic parity generator matrix
+    std::vector<uint8_t> encode_gftbls; // 32 * (4*k) * 16 precomputed ISA-L tables
+    std::vector<RepairPlan> repair_plans;
 
     explicit Less5GroupIncidenceCode(uint32_t k_in)
-        : k(k_in), n(k_in + kR), gf(0x11BU) {
-        static constexpr uint8_t kCTbl[5][5] = {
+        : k(k_in), n(k_in + kR), isal(&global_isal_engine()), iso(), gf(0x11DU) {
+        static constexpr uint8_t kCTbl11B[5][5] = {
             {223U, 5U, 176U, 240U, 154U},
             {13U, 30U, 22U, 23U, 18U},
             {179U, 188U, 218U, 166U, 115U},
@@ -46,6 +60,14 @@ struct Less5GroupIncidenceCode {
             {220U, 90U, 119U, 12U, 253U}
         };
         static constexpr uint32_t kInv5[5] = {0U, 1U, 3U, 2U, 4U};
+
+        // Map kCTbl from GF(2^8)(0x11B) to isomorphic GF(2^8)(0x11D) once at plan init.
+        uint8_t c_tbl_11d[5][5]{};
+        for (uint32_t r_i = 0U; r_i < 5U; ++r_i) {
+            for (uint32_t c_i = 0U; c_i < 5U; ++c_i) {
+                c_tbl_11d[r_i][c_i] = iso.to_11d[kCTbl11B[r_i][c_i]];
+            }
+        }
 
         for (uint32_t i = 0U; i < kMotherN; ++i) {
             const uint32_t b = i / 5U;
@@ -64,7 +86,7 @@ struct Less5GroupIncidenceCode {
                 uint8_t h_vec[4];
                 for (uint32_t j = 0U; j < 4U; ++j) {
                     const uint32_t col_idx = (((j + 5U - g) % 5U) * kInv5[w % 5U]) % 5U;
-                    h_vec[j] = kCTbl[r_idx][col_idx];
+                    h_vec[j] = c_tbl_11d[r_idx][col_idx];
                 }
                 cols_5g[i][s].fill(0U);
                 const uint32_t eps[2] = {g, t};
@@ -78,10 +100,6 @@ struct Less5GroupIncidenceCode {
             }
         }
 
-        // Select active mother node mapping:
-        // For 16+4: use 4 balanced nodes per group (b in 0..3, g in 0..4 -> mother IDs 0..19), parities at {4,9,14,19}.
-        // For 20+4: use mother IDs 0..23 (groups sizes 5,5,5,5,4), parities at {4,9,14,19}.
-        // For general k <= 21: parities at {4,9,14,19}, data = first k remaining mother nodes.
         const std::array<uint32_t, 4U> par_mother = {4U, 9U, 14U, 19U};
         active_nodes.reserve(n);
         for (uint32_t m = 0U; m < kMotherN && active_nodes.size() < k; ++m) {
@@ -94,7 +112,7 @@ struct Less5GroupIncidenceCode {
             active_nodes.push_back(pm);
         }
 
-        // Build systematic generator G_sys = H_P^{-1} * H_D (16 x 4*k).
+        // Build systematic generator G_sys = H_P^{-1} * H_D (16 x 4*k) over 0x11D.
         std::vector<uint8_t> hp(16U * 16U, 0U);
         for (uint32_t pi = 0U; pi < 4U; ++pi) {
             const uint32_t pm = active_nodes[k + pi];
@@ -105,49 +123,94 @@ struct Less5GroupIncidenceCode {
             }
         }
         std::vector<uint8_t> hp_inv;
-        const bool inv_ok = gf.invert_matrix(hp, 16U, hp_inv);
-        if (!inv_ok) {
+        if (!gf.invert_matrix(hp, 16U, hp_inv)) {
             std::fprintf(stderr, "[bench_adapter_less_incidence] FATAL: parity block singular!\n");
             std::abort();
         }
-        g_sys.assign(16U * (4U * k), 0U);
+        const uint32_t k_sub = 4U * k;
+        g_sys.assign(16U * k_sub, 0U);
         for (uint32_t r = 0U; r < 16U; ++r) {
             for (uint32_t di = 0U; di < k; ++di) {
                 const uint32_t dm = active_nodes[di];
                 for (uint32_t s = 0U; s < 4U; ++s) {
                     uint8_t acc = 0U;
                     for (uint32_t u = 0U; u < 16U; ++u) {
-                        acc ^= gf.mul(hp_inv[r * 16U + u], cols_5g[dm][s][u]);
+                        acc = static_cast<uint8_t>(acc ^ gf.mul(hp_inv[r * 16U + u], cols_5g[dm][s][u]));
                     }
-                    g_sys[r * (4U * k) + (di * 4U + s)] = acc;
+                    g_sys[r * k_sub + (di * 4U + s)] = acc;
                 }
             }
         }
+        isal->init_tables(k_sub, 16U, g_sys.data(), encode_gftbls);
+
+        // Precompute per-target single-node partial repair 4 x M_h tables over 0x11D.
+        repair_plans.resize(n);
+        std::vector<uint32_t> subs;
+        for (uint32_t target = 0U; target < n; ++target) {
+            RepairPlan& rp = repair_plans[target];
+            const uint32_t m_target = active_nodes[target];
+            const uint32_t g_star = m_target % 5U;
+
+            std::vector<uint8_t> t_mat(16U, 0U);
+            for (uint32_t s = 0U; s < 4U; ++s) {
+                const auto v = vertex_check_vec(m_target, s, g_star);
+                for (uint32_t r = 0U; r < 4U; ++r) {
+                    t_mat[r * 4U + s] = v[r];
+                }
+            }
+            std::vector<uint8_t> t_inv;
+            if (!gf.invert_matrix(t_mat, 4U, t_inv)) {
+                std::fprintf(stderr, "[bench_adapter_less_incidence] FATAL: target %u vertex block singular!\n", target);
+                std::abort();
+            }
+
+            std::vector<std::array<uint8_t, 4U>> h_vecs;
+            for (uint32_t h = 0U; h < n; ++h) {
+                if (h == target) {
+                    continue;
+                }
+                helper_needed_subpackets(target, h, subs);
+                for (uint32_t s : subs) {
+                    rp.helper_coords.emplace_back(h, s);
+                    h_vecs.push_back(vertex_check_vec(active_nodes[h], s, g_star));
+                }
+            }
+            const uint32_t m_cnt = static_cast<uint32_t>(rp.helper_coords.size());
+            rp.mat.assign(4U * m_cnt, 0U);
+            for (uint32_t out_s = 0U; out_s < 4U; ++out_s) {
+                for (uint32_t col = 0U; col < m_cnt; ++col) {
+                    uint8_t acc = 0U;
+                    for (uint32_t r = 0U; r < 4U; ++r) {
+                        acc = static_cast<uint8_t>(acc ^ gf.mul(t_inv[out_s * 4U + r], h_vecs[col][r]));
+                    }
+                    rp.mat[out_s * m_cnt + col] = acc;
+                }
+            }
+            isal->init_tables(m_cnt, 4U, rp.mat.data(), rp.gftbls);
+        }
     }
 
+    // Systematic encode via single 512-bit Intel ISA-L ec_encode_data call (16 output subpackets).
     void encode(
         const std::vector<const uint8_t*>& data_in,
         const std::vector<uint8_t*>& parity_out,
-        size_t sub_len) const {
-        for (uint32_t pi = 0U; pi < 4U; ++pi) {
-            for (uint32_t ps = 0U; ps < 4U; ++ps) {
-                const uint32_t row = pi * 4U + ps;
-                uint8_t* dst = parity_out[pi] + static_cast<size_t>(ps) * sub_len;
-                std::memset(dst, 0, sub_len);
-                for (uint32_t di = 0U; di < k; ++di) {
-                    for (uint32_t ds = 0U; ds < 4U; ++ds) {
-                        const uint8_t coeff = g_sys[row * (4U * k) + (di * 4U + ds)];
-                        if (coeff != 0U) {
-                            gf.muladd_region(coeff, data_in[di] + static_cast<size_t>(ds) * sub_len, dst, sub_len);
-                        }
-                    }
-                }
+        size_t sub_len) const noexcept {
+        const uint32_t k_sub = 4U * k;
+        const uint8_t* srcs[IsalEcEngine::kMaxStackInputs];
+        uint8_t* dsts[16];
+        for (uint32_t di = 0U; di < k; ++di) {
+            for (uint32_t ds = 0U; ds < 4U; ++ds) {
+                srcs[di * 4U + ds] = data_in[di] + static_cast<size_t>(ds) * sub_len;
             }
         }
+        for (uint32_t pi = 0U; pi < 4U; ++pi) {
+            for (uint32_t ps = 0U; ps < 4U; ++ps) {
+                dsts[pi * 4U + ps] = parity_out[pi] + static_cast<size_t>(ps) * sub_len;
+            }
+        }
+        isal->encode_matrix(sub_len, k_sub, 16U, g_sys.data(), encode_gftbls.data(), srcs, dsts);
     }
 
-    // Extract vertex g_v's 4 check rows for subpacket (m_node, s):
-    // For g_v < 4: rows [4*g_v .. 4*g_v+3]; for g_v == 4: XOR sum of all 4 vertex blocks!
     std::array<uint8_t, 4U> vertex_check_vec(uint32_t m_node, uint32_t s, uint32_t g_v) const noexcept {
         std::array<uint8_t, 4U> v{0U, 0U, 0U, 0U};
         if (g_v < 4U) {
@@ -164,9 +227,6 @@ struct Less5GroupIncidenceCode {
         return v;
     }
 
-    // Which subpackets of helper ext_h are needed to repair target ext_target?
-    // Same group: all 4 subpackets (0..3, 1 contiguous extent!).
-    // Different group: single subpacket s where partner == g_star (1 contiguous extent!).
     void helper_needed_subpackets(uint32_t ext_target, uint32_t ext_h, std::vector<uint32_t>& out_subs) const {
         out_subs.clear();
         const uint32_t g_star = active_nodes[ext_target] % 5U;
@@ -217,58 +277,58 @@ struct Less5GroupIncidenceCode {
         return summary;
     }
 
-    // Strict nullptr-enforced single-node partial repair using only needed subpackets!
+    // Strict nullptr-enforced single-node partial repair via single 512-bit ISA-L ec_encode_data pass!
     bool repair_single_from_slices(
         uint32_t ext_target,
         const std::vector<std::array<const uint8_t*, 4U>>& helper_slices,
         uint8_t* out_shard,
-        size_t sub_len) const {
-        const uint32_t m_target = active_nodes[ext_target];
-        const uint32_t g_star = m_target % 5U;
-
-        std::vector<uint8_t> t_mat(16U, 0U);
-        for (uint32_t s = 0U; s < 4U; ++s) {
-            const auto v = vertex_check_vec(m_target, s, g_star);
-            for (uint32_t r = 0U; r < 4U; ++r) {
-                t_mat[r * 4U + s] = v[r];
-            }
-        }
-        std::vector<uint8_t> t_inv;
-        if (!gf.invert_matrix(t_mat, 4U, t_inv)) {
+        size_t sub_len) const noexcept {
+        if (ext_target >= n || helper_slices.size() != n) {
             return false;
         }
-
-        std::vector<uint8_t> rhs(4U * sub_len, 0U);
-        std::vector<uint32_t> subs;
+        for (uint32_t s = 0U; s < 4U; ++s) {
+            if (helper_slices[ext_target][s] != nullptr) {
+                return false;
+            }
+        }
+        const RepairPlan& rp = repair_plans[ext_target];
+        const uint32_t m_cnt = static_cast<uint32_t>(rp.helper_coords.size());
+        const uint8_t* srcs[IsalEcEngine::kMaxStackInputs];
+        for (uint32_t col = 0U; col < m_cnt; ++col) {
+            const auto [h, s] = rp.helper_coords[col];
+            const uint8_t* ptr = helper_slices[h][s];
+            if (ptr == nullptr) {
+                return false;
+            }
+            srcs[col] = ptr;
+        }
+        // Verify unrequested subpackets on off-group helpers are strictly nullptr.
+        const uint32_t g_star = active_nodes[ext_target] % 5U;
         for (uint32_t h = 0U; h < n; ++h) {
             if (h == ext_target) {
                 continue;
             }
-            const uint32_t m_h = active_nodes[h];
-            helper_needed_subpackets(ext_target, h, subs);
-            for (uint32_t s : subs) {
-                const uint8_t* ptr = helper_slices[h][s];
-                if (!ptr) {
-                    return false;
-                }
-                const auto v = vertex_check_vec(m_h, s, g_star);
-                for (uint32_t r = 0U; r < 4U; ++r) {
-                    gf.muladd_region(v[r], ptr, rhs.data() + static_cast<size_t>(r) * sub_len, sub_len);
+            const uint32_t g_h = active_nodes[h] % 5U;
+            if (g_h != g_star) {
+                const uint32_t s_need = (g_star < 4U) ? g_star : g_h;
+                for (uint32_t s = 0U; s < 4U; ++s) {
+                    if (s != s_need && helper_slices[h][s] != nullptr) {
+                        return false;
+                    }
                 }
             }
         }
-
-        for (uint32_t s = 0U; s < 4U; ++s) {
-            uint8_t* dst = out_shard + static_cast<size_t>(s) * sub_len;
-            std::memset(dst, 0, sub_len);
-            for (uint32_t r = 0U; r < 4U; ++r) {
-                gf.muladd_region(t_inv[s * 4U + r], rhs.data() + static_cast<size_t>(r) * sub_len, dst, sub_len);
-            }
-        }
+        uint8_t* dsts[4] = {
+            out_shard,
+            out_shard + sub_len,
+            out_shard + 2U * sub_len,
+            out_shard + 3U * sub_len
+        };
+        isal->encode_matrix(sub_len, m_cnt, 4U, rp.mat.data(), rp.gftbls.data(), srcs, dsts);
         return true;
     }
 
-    // Full MDS 4-node erasure decode over the 16 x 16 submatrix H_E.
+    // Full MDS 4-node erasure decode over the 16 x 16 submatrix H_E via 512-bit ISA-L.
     bool decode_4_erasures(
         const std::vector<const uint8_t*>& in_shards,
         const std::array<uint32_t, 4U>& erased_ext,
@@ -287,39 +347,58 @@ struct Less5GroupIncidenceCode {
         if (!gf.invert_matrix(he, 16U, he_inv)) {
             return false;
         }
-        std::vector<uint8_t> rhs(16U * sub_len, 0U);
+
+        const uint8_t* srcs[IsalEcEngine::kMaxStackInputs];
+        uint32_t s_cnt = 0U;
+        std::vector<uint32_t> surv_m;
+        surv_m.reserve(n - 4U);
         for (uint32_t h = 0U; h < n; ++h) {
-            if (!in_shards[h]) {
+            if (in_shards[h] == nullptr) {
                 continue;
             }
-            const uint32_t mh = active_nodes[h];
+            surv_m.push_back(active_nodes[h]);
             for (uint32_t s = 0U; s < 4U; ++s) {
-                const uint8_t* src = in_shards[h] + static_cast<size_t>(s) * sub_len;
-                for (uint32_t r = 0U; r < 16U; ++r) {
-                    const uint8_t coeff = cols_5g[mh][s][r];
-                    if (coeff != 0U) {
-                        gf.muladd_region(coeff, src, rhs.data() + static_cast<size_t>(r) * sub_len, sub_len);
+                srcs[s_cnt++] = in_shards[h] + static_cast<size_t>(s) * sub_len;
+            }
+        }
+
+        std::vector<uint8_t> dec_mat(16U * s_cnt, 0U);
+        for (uint32_t row = 0U; row < 16U; ++row) {
+            uint32_t col = 0U;
+            for (uint32_t mh : surv_m) {
+                for (uint32_t s = 0U; s < 4U; ++s) {
+                    uint8_t acc = 0U;
+                    for (uint32_t u = 0U; u < 16U; ++u) {
+                        acc = static_cast<uint8_t>(acc ^ gf.mul(he_inv[row * 16U + u], cols_5g[mh][s][u]));
                     }
+                    dec_mat[row * s_cnt + col] = acc;
+                    ++col;
                 }
             }
         }
+        std::vector<uint8_t> dec_tbls;
+        isal->init_tables(s_cnt, 16U, dec_mat.data(), dec_tbls);
+
+        uint8_t* dsts[16];
         for (uint32_t ei = 0U; ei < 4U; ++ei) {
             for (uint32_t s = 0U; s < 4U; ++s) {
-                const uint32_t row = ei * 4U + s;
-                uint8_t* dst = out_shards[ei] + static_cast<size_t>(s) * sub_len;
-                std::memset(dst, 0, sub_len);
-                for (uint32_t u = 0U; u < 16U; ++u) {
-                    gf.muladd_region(he_inv[row * 16U + u], rhs.data() + static_cast<size_t>(u) * sub_len, dst, sub_len);
-                }
+                dsts[ei * 4U + s] = out_shards[ei] + static_cast<size_t>(s) * sub_len;
             }
         }
+        isal->encode_matrix(sub_len, s_cnt, 16U, dec_mat.data(), dec_tbls.data(), srcs, dsts);
         return true;
     }
 };
 
 bool verify_less_5group_golden() {
     Less5GroupIncidenceCode c20(20U);
-    // Impulse X[0, 0] = 1 -> parity nodes [4, 9, 14, 19] must match [90 00 00 00, ac 00 00 00, d0 00 00 00, d6 00 00 00].
+    if (!c20.iso.verify_homomorphism()) {
+        std::fprintf(stderr, "[bench_adapter_less_incidence] GF(2^8) 0x11B->0x11D isomorphism check failed!\n");
+        return false;
+    }
+
+    // Impulse X[0, 0] = 1 -> under phi(1) == 1, parity nodes [4, 9, 14, 19] equal
+    // phi([0x90, 0xAC, 0xD0, 0xD6]) == [0xEE, 0xC6, 0xBB, 0xBD] in GF(2^8)(0x11D).
     std::vector<std::array<uint8_t, 4U>> d(20U);
     for (auto& a : d) {
         a.fill(0U);
@@ -333,225 +412,18 @@ bool verify_less_5group_golden() {
     std::vector<uint8_t*> p_ptrs = {p[0].data(), p[1].data(), p[2].data(), p[3].data()};
     c20.encode(d_ptrs, p_ptrs, 1U);
 
-    const std::array<std::array<uint8_t, 4U>, 4U> gold = {{
-        {0x90U, 0x00U, 0x00U, 0x00U},
-        {0xACU, 0x00U, 0x00U, 0x00U},
-        {0xD0U, 0x00U, 0x00U, 0x00U},
-        {0xD6U, 0x00U, 0x00U, 0x00U}
+    const std::array<std::array<uint8_t, 4U>, 4U> gold_11d = {{
+        {0xEEU, 0x00U, 0x00U, 0x00U},
+        {0xC6U, 0x00U, 0x00U, 0x00U},
+        {0xBBU, 0x00U, 0x00U, 0x00U},
+        {0xBDU, 0x00U, 0x00U, 0x00U}
     }};
+    const std::array<uint8_t, 4U> gold_11b = {0x90U, 0xACU, 0xD0U, 0xD6U};
     for (size_t i = 0U; i < 4U; ++i) {
-        if (p[i] != gold[i]) {
-            std::fprintf(stderr, "[bench_adapter_less_incidence] 5-group golden mismatch at p[%zu]\n", i);
+        if (p[i] != gold_11d[i] || c20.iso.to_11b[p[i][0]] != gold_11b[i]) {
+            std::fprintf(stderr, "[bench_adapter_less_incidence] 5-group golden mismatch at p[%zu]: got 0x%02x\n",
+                         i, p[i][0]);
             return false;
-        }
-    }
-    return true;
-}
-
-// ============================================================================
-// Part 2: Ceph/Jerasure Normalized Extended Vandermonde + XOR LRC (0x11D, d = h + 1)
-// Verifies all 4 reference geometries and exact d = h + 1 unrecoverable counts.
-// ============================================================================
-struct CephLrcReference {
-    uint32_t k = 0U;
-    uint32_t l_local = 0U;
-    uint32_t h_global = 0U;
-    uint32_t n = 0U;
-    Gf256Field gf;
-    std::vector<uint8_t> j_mat; // h_global x k over GF(2^8) 0x11D
-
-    CephLrcReference(uint32_t k_in, uint32_t l_in, uint32_t h_in)
-        : k(k_in), l_local(l_in), h_global(h_in), n(k_in + l_in + h_in), gf(0x11DU) {
-        // Extended Vandermonde (k + h) x k over 0x11D.
-        const size_t total_rows = static_cast<size_t>(k + h_global);
-        std::vector<uint8_t> m_ext(total_rows * k, 0U);
-        for (uint32_t x = 0U; x < k + h_global - 1U; ++x) {
-            uint8_t v = 1U;
-            for (uint32_t c = 0U; c < k; ++c) {
-                m_ext[static_cast<size_t>(x) * k + c] = v;
-                v = gf.mul(v, static_cast<uint8_t>(x));
-            }
-        }
-        m_ext[static_cast<size_t>(k + h_global - 1U) * k + (k - 1U)] = 1U;
-
-        std::vector<uint8_t> top(static_cast<size_t>(k) * k, 0U);
-        std::memcpy(top.data(), m_ext.data(), static_cast<size_t>(k) * k);
-        std::vector<uint8_t> top_inv;
-        if (!gf.invert_matrix(top, k, top_inv)) {
-            std::abort();
-        }
-
-        j_mat.assign(static_cast<size_t>(h_global) * k, 0U);
-        for (uint32_t r = 0U; r < h_global; ++r) {
-            for (uint32_t c = 0U; c < k; ++c) {
-                uint8_t acc = 0U;
-                for (uint32_t u = 0U; u < k; ++u) {
-                    acc ^= gf.mul(m_ext[static_cast<size_t>(k + r) * k + u], top_inv[static_cast<size_t>(u) * k + c]);
-                }
-                j_mat[static_cast<size_t>(r) * k + c] = acc;
-            }
-        }
-        // Normalize columns so row 0 is all 1s, then rows so col 0 is all 1s.
-        for (uint32_t c = 0U; c < k; ++c) {
-            const uint8_t iv = gf.inv(j_mat[c]);
-            for (uint32_t r = 0U; r < h_global; ++r) {
-                j_mat[static_cast<size_t>(r) * k + c] = gf.mul(j_mat[static_cast<size_t>(r) * k + c], iv);
-            }
-        }
-        for (uint32_t r = 0U; r < h_global; ++r) {
-            const uint8_t iv = gf.inv(j_mat[static_cast<size_t>(r) * k]);
-            for (uint32_t c = 0U; c < k; ++c) {
-                j_mat[static_cast<size_t>(r) * k + c] = gf.mul(j_mat[static_cast<size_t>(r) * k + c], iv);
-            }
-        }
-    }
-
-    // Encode: data[0..k-1] -> globals[0..h-1] + locals[0..l-1] (Ceph all-symbol groups: dg data + gg globals per local XOR).
-    void encode(
-        const std::vector<const uint8_t*>& data_in,
-        const std::vector<uint8_t*>& global_out,
-        const std::vector<uint8_t*>& local_out,
-        size_t shard_bytes) const {
-        for (uint32_t r = 0U; r < h_global; ++r) {
-            std::memset(global_out[r], 0, shard_bytes);
-            for (uint32_t c = 0U; c < k; ++c) {
-                gf.muladd_region(j_mat[static_cast<size_t>(r) * k + c], data_in[c], global_out[r], shard_bytes);
-            }
-        }
-        const uint32_t dg = k / l_local;
-        const uint32_t gg = h_global / l_local;
-        for (uint32_t g = 0U; g < l_local; ++g) {
-            std::memset(local_out[g], 0, shard_bytes);
-            for (uint32_t di = 0U; di < dg; ++di) {
-                gf.muladd_region(1U, data_in[g * dg + di], local_out[g], shard_bytes);
-            }
-            for (uint32_t gi = 0U; gi < gg; ++gi) {
-                gf.muladd_region(1U, global_out[g * gg + gi], local_out[g], shard_bytes);
-            }
-        }
-    }
-
-    // Verify exact d = h + 1 failure count by enumerating all C(n, h+1) erasure patterns (zero-alloc stack rank, fast for n <= 40).
-    uint32_t count_unrecoverable_h_plus_1() const {
-        const uint32_t dg = k / l_local;
-        const uint32_t gg = h_global / l_local;
-        const size_t rows = static_cast<size_t>(l_local + h_global);
-        // Build check matrix H_ceph (rows x n).
-        std::vector<std::array<uint8_t, 16U>> cols(n);
-        for (auto& col : cols) {
-            col.fill(0U);
-        }
-        uint32_t idx = 0U;
-        for (uint32_t g = 0U; g < l_local; ++g) {
-            for (uint32_t di = 0U; di < dg; ++di) {
-                cols[idx][g] = 1U;
-                for (uint32_t r = 0U; r < h_global; ++r) {
-                    cols[idx][l_local + r] = j_mat[static_cast<size_t>(r) * k + (g * dg + di)];
-                }
-                ++idx;
-            }
-            for (uint32_t gi = 0U; gi < gg; ++gi) {
-                cols[idx][g] = 1U;
-                cols[idx][l_local + (g * gg + gi)] = 1U;
-                ++idx;
-            }
-            cols[idx][g] = 1U; // local XOR
-            ++idx;
-        }
-
-        const uint32_t w = h_global + 1U;
-        uint32_t comb[16]{};
-        for (uint32_t i = 0U; i < w; ++i) {
-            comb[i] = i;
-        }
-        uint32_t lost = 0U;
-        uint8_t sub[16 * 16]{};
-        while (true) {
-            for (size_t r = 0U; r < rows; ++r) {
-                for (uint32_t c = 0U; c < w; ++c) {
-                    sub[r * w + c] = cols[comb[c]][r];
-                }
-            }
-            // Zero-allocation Gaussian rank over GF(2^8) (0x11D).
-            size_t rank = 0U;
-            for (size_t col = 0U; col < w && rank < rows; ++col) {
-                size_t piv = rows;
-                for (size_t r = rank; r < rows; ++r) {
-                    if (sub[r * w + col] != 0U) {
-                        piv = r;
-                        break;
-                    }
-                }
-                if (piv == rows) {
-                    continue;
-                }
-                if (piv != rank) {
-                    for (size_t c = col; c < w; ++c) {
-                        std::swap(sub[rank * w + c], sub[piv * w + c]);
-                    }
-                }
-                const uint8_t inv_p = gf.inv(sub[rank * w + col]);
-                for (size_t r = rank + 1U; r < rows; ++r) {
-                    const uint8_t factor = gf.mul(sub[r * w + col], inv_p);
-                    if (factor != 0U) {
-                        for (size_t c = col; c < w; ++c) {
-                            sub[r * w + c] ^= gf.mul(factor, sub[rank * w + c]);
-                        }
-                    }
-                }
-                ++rank;
-            }
-            if (rank < w) {
-                ++lost;
-            }
-            int pos = static_cast<int>(w) - 1;
-            while (pos >= 0 && comb[static_cast<size_t>(pos)] == n - w + static_cast<uint32_t>(pos)) {
-                --pos;
-            }
-            if (pos < 0) {
-                break;
-            }
-            ++comb[static_cast<size_t>(pos)];
-            for (uint32_t j = static_cast<uint32_t>(pos) + 1U; j < w; ++j) {
-                comb[j] = comb[j - 1U] + 1U;
-            }
-        }
-        return lost;
-    }
-};
-
-bool verify_ceph_d_h_plus_1_reference() {
-    struct RefSpec {
-        const char* geom;
-        uint32_t k;
-        uint32_t l;
-        uint32_t h;
-        std::vector<uint8_t> exp_last_col;
-        uint32_t exp_lost; // checked exhaustively for n <= 40
-    };
-    const std::vector<RefSpec> specs = {
-        {"(12,2,2)", 12U, 2U, 2U, {1U, 179U}, 55U},
-        {"(16,2,4)", 16U, 2U, 4U, {1U, 109U, 94U, 189U}, 213U},
-        {"(32,4,4)", 32U, 4U, 4U, {1U, 55U, 78U, 209U}, 375U},
-        {"(64,8,8)", 64U, 8U, 8U, {1U, 26U, 247U, 95U, 232U, 202U, 123U, 231U}, 3390U}
-    };
-    for (const auto& sp : specs) {
-        CephLrcReference ref(sp.k, sp.l, sp.h);
-        for (uint32_t r = 0U; r < sp.h; ++r) {
-            const uint8_t got = ref.j_mat[static_cast<size_t>(r) * sp.k + (sp.k - 1U)];
-            if (got != sp.exp_last_col[r]) {
-                std::fprintf(stderr, "[bench_adapter_less_incidence] Ceph %s last_col[%u] got %u exp %u\n",
-                             sp.geom, r, got, sp.exp_last_col[r]);
-                return false;
-            }
-        }
-        if (ref.n <= 40U) {
-            const uint32_t lost = ref.count_unrecoverable_h_plus_1();
-            if (lost != sp.exp_lost) {
-                std::fprintf(stderr, "[bench_adapter_less_incidence] Ceph %s d=h+1 lost got %u exp %u\n",
-                             sp.geom, lost, sp.exp_lost);
-                return false;
-            }
         }
     }
     return true;
@@ -610,6 +482,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    const IsalEcEngine& isal = global_isal_engine();
+    if (!isal.verify_self_test()) {
+        std::fprintf(stderr, "[bench_adapter_less_incidence] ISA-L self-test failed!\n");
+        return 2;
+    }
     if (!verify_less_5group_golden()) {
         return 2;
     }
@@ -662,9 +539,19 @@ int main(int argc, char** argv) {
             p_ptrs[j] = shards[code.k + j].data();
         }
 
-        const uint64_t e0 = steady_now_ns();
-        code.encode(d_ptrs, p_ptrs, sub_len);
-        const uint64_t enc_ns = steady_now_ns() - e0;
+        const size_t enc_reps = cli.smoke ? 1U : 7U;
+        if (!cli.smoke) {
+            code.encode(d_ptrs, p_ptrs, sub_len);
+        }
+        std::vector<uint64_t> enc_samples;
+        enc_samples.reserve(enc_reps);
+        for (size_t rep = 0U; rep < enc_reps; ++rep) {
+            const uint64_t e0 = steady_now_ns();
+            code.encode(d_ptrs, p_ptrs, sub_len);
+            enc_samples.push_back(steady_now_ns() - e0);
+        }
+        std::sort(enc_samples.begin(), enc_samples.end());
+        const uint64_t enc_ns = enc_samples[enc_samples.size() / 2U];
 
         if (w5.is_open()) {
             const std::string kat_hex = sha256_hex_prefix_16(shards[code.k].data(), static_cast<size_t>(s_eff));
@@ -685,10 +572,10 @@ int main(int argc, char** argv) {
             ck.adapter_variant = "less_5group_incidence_gf256";
             ck.profile_id = "5group_incidence";
             ck.layout_id = "linear";
-            ck.field_id = "GF256_0x11B";
+            ck.field_id = "GF256_0x11D";
             ck.field_bits = 8U;
             ck.alpha = 4U;
-            ck.isa_actual = "SCALAR_REF";
+            ck.isa_actual = isal.schema_isa_actual();
             ck.cache_regime = cli.smoke ? "smoke_unwarmed" : "warm_cache";
             ck.failure_mask = "0";
             ck.failure_class = "encode";
@@ -704,7 +591,6 @@ int main(int argc, char** argv) {
             w5.write_line(format_common_key(ck) + tail);
         }
 
-        // Sweep ALL n nodes: verify 1 extent/helper, exact logical/4KiB ratio, and bit-exact partial repair!
         std::vector<TargetRepairIoSummary> targets;
         targets.reserve(code.n);
         AlignedBuffer rec;
@@ -732,11 +618,28 @@ int main(int argc, char** argv) {
                 }
             }
             rec.poison(0xD3);
-            const uint64_t r0 = steady_now_ns();
-            const bool ok = code.repair_single_from_slices(target, slices, rec.data(), sub_len);
-            const uint64_t r_ns = steady_now_ns() - r0;
-            if (!ok || std::memcmp(rec.data(), shards[target].data(), static_cast<size_t>(s_eff)) != 0) {
-                std::fprintf(stderr, "[bench_adapter_less_incidence] repair FAILED geom=%s target=%u\n",
+            const size_t rep_cnt = (!cli.smoke && target == 0U) ? 7U : 1U;
+            if (!cli.smoke && target == 0U) {
+                if (!code.repair_single_from_slices(target, slices, rec.data(), sub_len)) {
+                    return 2;
+                }
+            }
+            std::vector<uint64_t> rep_samples;
+            rep_samples.reserve(rep_cnt);
+            for (size_t rep = 0U; rep < rep_cnt; ++rep) {
+                const uint64_t r0 = steady_now_ns();
+                const bool ok = code.repair_single_from_slices(target, slices, rec.data(), sub_len);
+                rep_samples.push_back(steady_now_ns() - r0);
+                if (!ok) {
+                    std::fprintf(stderr, "[bench_adapter_less_incidence] repair FAILED geom=%s target=%u\n",
+                                 geom.c_str(), target);
+                    return 2;
+                }
+            }
+            std::sort(rep_samples.begin(), rep_samples.end());
+            const uint64_t r_ns = rep_samples[rep_samples.size() / 2U];
+            if (std::memcmp(rec.data(), shards[target].data(), static_cast<size_t>(s_eff)) != 0) {
+                std::fprintf(stderr, "[bench_adapter_less_incidence] repair mismatch geom=%s target=%u\n",
                              geom.c_str(), target);
                 return 2;
             }
@@ -763,8 +666,10 @@ int main(int argc, char** argv) {
                     ck.adapter_variant = "less_5group_incidence_gf256";
                     ck.profile_id = "5group_incidence";
                     ck.layout_id = "linear";
+                    ck.field_id = "GF256_0x11D";
+                    ck.field_bits = 8U;
                     ck.alpha = 4U;
-                    ck.isa_actual = "SCALAR_REF";
+                    ck.isa_actual = isal.schema_isa_actual();
                     ck.cache_regime = "io_geometry";
                     ck.failure_mask = fmask;
                     ck.failure_class = "single";
@@ -790,10 +695,11 @@ int main(int argc, char** argv) {
                 }
             }
             if (w2.is_open() && target == 0U) {
+                const std::string meas_id = "ax2_less5g_" + std::to_string(++obs2);
                 CommonKey ck;
                 ck.run_id = cli.run_id;
                 ck.cell_id = canonical_cell_id(geom, s_req);
-                ck.observation_id = "ax2_less5g_" + std::to_string(++obs2);
+                ck.observation_id = meas_id;
                 ck.axis = 2U;
                 ck.geometry = geom;
                 ck.k = code.k;
@@ -807,8 +713,10 @@ int main(int argc, char** argv) {
                 ck.adapter_variant = "less_5group_incidence_gf256";
                 ck.profile_id = "5group_incidence";
                 ck.layout_id = "linear";
+                ck.field_id = "GF256_0x11D";
+                ck.field_bits = 8U;
                 ck.alpha = 4U;
-                ck.isa_actual = "SCALAR_REF";
+                ck.isa_actual = isal.schema_isa_actual();
                 ck.cache_regime = cli.smoke ? "smoke_unwarmed" : "warm_cache";
                 ck.failure_mask = "0x1";
                 ck.failure_class = "single";
@@ -824,10 +732,31 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(r_ns),
                     static_cast<unsigned long long>(s_eff));
                 w2.write_line(format_common_key(ck) + tail);
+
+                DeviceNetModelParams mp{};
+                mp.model_id = "nvme_gen4_25g_star";
+                const ModeledWalltimeUs mw = evaluate_rebuild_model(
+                    io, mp, s_eff, 1U, 0.0, static_cast<double>(r_ns) * 1e-3, 0.0, 8U);
+                CommonKey ck_d = ck;
+                ck_d.observation_id = "ax2_less5g_" + std::to_string(++obs2);
+                ck_d.evidence_kind = "DERIVED";
+                ck_d.cpu_obs_table = "axis2_rebuild_walltime_obs.csv";
+                ck_d.cpu_obs_id = meas_id;
+                ck_d.model_id = mp.model_id;
+                char tail_d[320];
+                std::snprintf(
+                    tail_d, sizeof(tail_d),
+                    ",repair_single,warm_plan,1,%llu,0,0,0,%llu,0,%llu,%llu,1,4096,8,131072,%.3f,%.3f,%.3f,%.3f,%llu,%.3f,",
+                    static_cast<unsigned long long>(io.logical_bytes + s_eff),
+                    static_cast<unsigned long long>(r_ns),
+                    static_cast<unsigned long long>(r_ns),
+                    static_cast<unsigned long long>(s_eff),
+                    mw.disk_us, mw.net_star_us, mw.wall_serial_us, mw.wall_pipe_us,
+                    static_cast<unsigned long long>(mw.ppr_state_bytes), mw.wall_ppr_us);
+                w2.write_line(format_common_key(ck_d) + tail_d);
             }
         }
 
-        // Verify 4-node MDS erasure recovery (mixed data + parity).
         const std::array<uint32_t, 4U> e4 = {0U, 5U, code.k - 1U, code.n - 1U};
         std::vector<const uint8_t*> in_s(code.n, nullptr);
         for (uint32_t i = 0U; i < code.n; ++i) {
@@ -865,51 +794,24 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::printf(
-            "[bench_adapter_less_incidence] 5-Group geom=%-4s log_mean=%.3fS phys4k=[%.3fS..%.3fS] "
+            "[bench_adapter_less_incidence] 5-Group geom=%-4s isa=%-16s log_mean=%.3fS phys4k=[%.3fS..%.3fS] "
             "cut_req=%.3fx max_ext=%u\n",
-            geom.c_str(), agg.all_nodes_logical_mean_shards,
+            geom.c_str(), isal.active_tier_label(), agg.all_nodes_logical_mean_shards,
             agg.phys_4k_min_shards, agg.phys_4k_max_shards,
             agg.phys_4k_cut_req_ratio_of_means, agg.max_helper_extents_max);
     }
 
-    // Also run a Ceph d=h+1 (12,2,2) functional encode + local-group XOR repair smoke check!
-    {
-        CephLrcReference ceph12(12U, 2U, 2U);
-        const size_t s_bytes = 65536U;
-        std::vector<AlignedBuffer> d(12U), g(2U), l(2U);
-        std::vector<const uint8_t*> dp(12U);
-        std::vector<uint8_t*> gp(2U), lp(2U);
-        for (size_t i = 0U; i < 12U; ++i) {
-            if (!d[i].allocate(s_bytes, 64U)) return 2;
-            fill_deterministic_payload(d[i].data(), s_bytes, kMasterSeed, kStreamPayloadFill, 700ULL + i);
-            dp[i] = d[i].data();
-        }
-        for (size_t i = 0U; i < 2U; ++i) {
-            if (!g[i].allocate(s_bytes, 64U) || !l[i].allocate(s_bytes, 64U)) return 2;
-            gp[i] = g[i].data();
-            lp[i] = l[i].data();
-        }
-        ceph12.encode(dp, gp, lp, s_bytes);
-        // Verify local-group XOR recovery of data node 0 (reads 5 data + 1 global + 1 local = 7S in Ceph all-symbol group).
-        AlignedBuffer rec0;
-        if (!rec0.allocate(s_bytes, 64U)) return 2;
-        rec0.zero();
-        for (size_t i = 1U; i < 6U; ++i) {
-            ceph12.gf.muladd_region(1U, d[i].data(), rec0.data(), s_bytes);
-        }
-        ceph12.gf.muladd_region(1U, g[0].data(), rec0.data(), s_bytes);
-        ceph12.gf.muladd_region(1U, l[0].data(), rec0.data(), s_bytes);
-        if (std::memcmp(rec0.data(), d[0].data(), s_bytes) != 0) {
-            std::fprintf(stderr, "[bench_adapter_less_incidence] Ceph (12,2,2) local XOR repair mismatch\n");
-            return 2;
-        }
+    // Part 2: Ceph ErasureCodeLrc (plugin=isa, 0x11D, d = h + 1) across (12,2,2), (16,2,4), (32,4,4).
+    if (!run_ceph_lrc_isal_suite(
+            cli.smoke, cli.run_id, w1, w2, w5, obs1, obs2, obs5, verified_repairs, "bench_adapter_less_incidence")) {
+        return 2;
     }
 
     if (!w1.close_checked() || !w2.close_checked() || !w5.close_checked()) {
         std::fprintf(stderr, "[bench_adapter_less_incidence] Failed to flush/close CSV outputs\n");
         return 2;
     }
-    std::printf("[bench_adapter_less_incidence] PASS 5group_golden=1 ceph_d_h_plus_1_4geoms=1 repairs=%u\n",
-                verified_repairs);
+    std::printf("[bench_adapter_less_incidence] PASS isa=%s (%s) 5group_golden=1 ceph_d_h_plus_1_4geoms=1 repairs=%u\n",
+                isal.active_tier_label(), isal.linkage_mode(), verified_repairs);
     return 0;
 }

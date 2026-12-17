@@ -15,18 +15,102 @@
     13824000
   ],
   "mandatory_geometries": [
-    {"id": "G1", "geometry": "8+2", "k": 8, "r_global": 2, "l_local": 0, "n": 10},
-    {"id": "G2", "geometry": "6+3", "k": 6, "r_global": 3, "l_local": 0, "n": 9},
-    {"id": "G3", "geometry": "10+4", "k": 10, "r_global": 4, "l_local": 0, "n": 14},
-    {"id": "G4", "geometry": "12+4", "k": 12, "r_global": 4, "l_local": 0, "n": 16},
-    {"id": "G5", "geometry": "16+4", "k": 16, "r_global": 4, "l_local": 0, "n": 20},
-    {"id": "G6", "geometry": "20+4", "k": 20, "r_global": 4, "l_local": 0, "n": 24},
-    {"id": "G7", "geometry": "(12,2,2)", "k": 12, "r_global": 2, "l_local": 2, "n": 16},
-    {"id": "G8", "geometry": "(16,2,4)", "k": 16, "r_global": 4, "l_local": 2, "n": 22},
-    {"id": "G9", "geometry": "(32,4,4)", "k": 32, "r_global": 4, "l_local": 4, "n": 40},
-    {"id": "G10", "geometry": "64+16", "k": 64, "r_global": 16, "l_local": 0, "n": 80},
-    {"id": "G7B", "geometry": "(12,3,2)", "k": 12, "r_global": 2, "l_local": 3, "n": 17},
-    {"id": "G8B", "geometry": "(16,4,2)", "k": 16, "r_global": 2, "l_local": 4, "n": 22}
+    {
+      "id": "G1",
+      "geometry": "8+2",
+      "k": 8,
+      "r_global": 2,
+      "l_local": 0,
+      "n": 10
+    },
+    {
+      "id": "G2",
+      "geometry": "6+3",
+      "k": 6,
+      "r_global": 3,
+      "l_local": 0,
+      "n": 9
+    },
+    {
+      "id": "G3",
+      "geometry": "10+4",
+      "k": 10,
+      "r_global": 4,
+      "l_local": 0,
+      "n": 14
+    },
+    {
+      "id": "G4",
+      "geometry": "12+4",
+      "k": 12,
+      "r_global": 4,
+      "l_local": 0,
+      "n": 16
+    },
+    {
+      "id": "G5",
+      "geometry": "16+4",
+      "k": 16,
+      "r_global": 4,
+      "l_local": 0,
+      "n": 20
+    },
+    {
+      "id": "G6",
+      "geometry": "20+4",
+      "k": 20,
+      "r_global": 4,
+      "l_local": 0,
+      "n": 24
+    },
+    {
+      "id": "G7",
+      "geometry": "(12,2,2)",
+      "k": 12,
+      "r_global": 2,
+      "l_local": 2,
+      "n": 16
+    },
+    {
+      "id": "G8",
+      "geometry": "(16,2,4)",
+      "k": 16,
+      "r_global": 4,
+      "l_local": 2,
+      "n": 22
+    },
+    {
+      "id": "G9",
+      "geometry": "(32,4,4)",
+      "k": 32,
+      "r_global": 4,
+      "l_local": 4,
+      "n": 40
+    },
+    {
+      "id": "G10",
+      "geometry": "64+16",
+      "k": 64,
+      "r_global": 16,
+      "l_local": 0,
+      "n": 80
+    },
+    {
+      "id": "G7B",
+      "geometry": "(12,3,2)",
+      "k": 12,
+      "r_global": 2,
+      "l_local": 3,
+      "n": 17
+    },
+    {
+      "id": "G8B",
+      "geometry": "(16,4,2)",
+      "k": 16,
+      "r_global": 2,
+      "l_local": 4,
+      "n": 22
+    }
   ],
   "competitors": [
     {
@@ -38,15 +122,30 @@
       "license": "BSD-3-Clause",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_isal.cpp",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["isal_cauchy_gf256"],
+      "variants": [
+        "isal_cauchy_gf256"
+      ],
       "matrix_policy": "gf_gen_cauchy1_matrix_only",
       "fairness_notes": [
         "Strictly use gf_gen_cauchy1_matrix rather than gf_gen_rs_matrix; gf_gen_rs_matrix is singular on 64+16 when data shards {0,51} are erased and surviving parity rows {0,5} are selected (51 * 5 = 255 in GF(2^8)).",
         "Precompute gftbls via ec_init_tables outside timed loops."
       ],
-      "scope": ["8+2", "6+3", "10+4", "12+4", "16+4", "20+4", "32+8", "64+16"]
+      "scope": [
+        "8+2",
+        "6+3",
+        "10+4",
+        "12+4",
+        "16+4",
+        "20+4",
+        "32+8",
+        "64+16"
+      ]
     },
     {
       "id": "isal_azure_lrc",
@@ -57,15 +156,27 @@
       "license": "BSD-3-Clause",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_isal.cpp",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["isal_parity_split_cauchy"],
+      "variants": [
+        "isal_parity_split_cauchy"
+      ],
       "matrix_policy": "rows_1_to_h_of_K_plus_h_plus_1_cauchy",
       "fairness_notes": [
         "Uses xor_gen for local group parities and rows 1..h of a [K+h+1, K] Cauchy matrix for global parities, avoiding unit-row-0 distance collapse so d_min = h + 2.",
         "Report non-MR singular mask rate beyond distance h + 1."
       ],
-      "scope": ["(12,2,2)", "(12,3,2)", "(16,4,2)", "(16,2,4)", "(32,4,4)"]
+      "scope": [
+        "(12,2,2)",
+        "(12,3,2)",
+        "(16,4,2)",
+        "(16,2,4)",
+        "(32,4,4)"
+      ]
     },
     {
       "id": "cheetah_rs_ec",
@@ -74,22 +185,51 @@
       "ref": "main",
       "commit": "2fd6eab9eb74f5391efd24584a6a2e94061d98cf",
       "pinned_revisions": [
-        {"label": "v1.1.0", "commit": "6ec66729c2a00769744c80d5d1c86445b14bcdff"},
-        {"label": "v2.1.0", "commit": "99383d013ca974aad82ab524697254e96ca796ac"},
-        {"label": "v2.1_pre_nw", "commit": "38dd215db6a0a65b87636ad704d07cb369f0b11f"},
-        {"label": "main", "commit": "2fd6eab9eb74f5391efd24584a6a2e94061d98cf"}
+        {
+          "label": "v1.1.0",
+          "commit": "6ec66729c2a00769744c80d5d1c86445b14bcdff"
+        },
+        {
+          "label": "v2.1.0",
+          "commit": "99383d013ca974aad82ab524697254e96ca796ac"
+        },
+        {
+          "label": "v2.1_pre_nw",
+          "commit": "38dd215db6a0a65b87636ad704d07cb369f0b11f"
+        },
+        {
+          "label": "main",
+          "commit": "2fd6eab9eb74f5391efd24584a6a2e94061d98cf"
+        }
       ],
       "license": "BSD-3-Clause",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_cheetah.cpp",
-      "build_flags": ["-O3", "-DNDEBUG"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["cheetah_auto", "cheetah_direct", "cheetah_gf256_lch", "cheetah_tower_lch"],
+      "variants": [
+        "cheetah_auto",
+        "cheetah_direct",
+        "cheetah_gf256_lch",
+        "cheetah_tower_lch"
+      ],
       "fairness_notes": [
         "Build Cheetah without global -march=native so its per-TU runtime ISA dispatch stays intact.",
         "Use reusable public CheetahPlan (cheetah_plan_encode, cheetah_plan_decode_ex, cheetah_plan_locate, cheetah_plan_correct) and record separate rows per pinned commit and resolved engine."
       ],
-      "scope": ["8+2", "6+3", "10+4", "12+4", "16+4", "20+4", "32+8", "64+16"]
+      "scope": [
+        "8+2",
+        "6+3",
+        "10+4",
+        "12+4",
+        "16+4",
+        "20+4",
+        "32+8",
+        "64+16"
+      ]
     },
     {
       "id": "leopard2",
@@ -100,14 +240,28 @@
       "license": "BSD-3-Clause",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_leopard.cpp",
-      "build_flags": ["-O3", "-DNDEBUG"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["leopard2_auto", "leopard2_gfni", "leopard2_avx512"],
+      "variants": [
+        "leopard2_auto",
+        "leopard2_gfni",
+        "leopard2_avx512"
+      ],
       "fairness_notes": [
         "Build Leopard2 without global -march=native so its per-TU runtime ISA dispatch stays intact.",
         "Use reusable prebuilt leo2_context, leo2_codec, and leo2_decode_plan; report data-only recovery separately from full parity restoration."
       ],
-      "scope": ["10+4", "12+4", "16+4", "20+4", "32+8", "64+16"]
+      "scope": [
+        "10+4",
+        "12+4",
+        "16+4",
+        "20+4",
+        "32+8",
+        "64+16"
+      ]
     },
     {
       "id": "ceph_clay",
@@ -119,7 +273,11 @@
       "license": "LGPL-2.1-only",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_clay_ref.cpp",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
       "variants": [
         "ceph_clay_is_repair_msb",
@@ -129,11 +287,17 @@
         "clay_hot_group"
       ],
       "fairness_notes": [
+        "Backed by 512-bit Intel ISA-L v2.32.1 (0x11D, ec_init_tables + ec_encode_data) for BOTH the (k+m, k) MDS Cauchy layer and (2, 2) PFT pair-coupling layer, matching upstream Ceph ErasureCodeClay scalar_mds=isa.",
         "Evaluates both ceph_clay_is_repair (v19.2.3 sliced minimum_to_decode with MSB-first digit order) and explicit ceph_clay_full_decode (matching the v20.2.5 is_repair=0 control).",
-        "Sweeps all n real nodes (every failure group 0..t-1) to avoid single-position cherry-picking.",
-        "Verifies shortened virtual-B coupling invariance and the 10+4 shortened 14-byte golden delta vector."
+        "Sweeps all n real nodes (every failure group 0..t-1) and verifies shortened virtual-B coupling invariance and the 10+4 shortened 14-byte 0x11D golden delta vector."
       ],
-      "scope": ["6+3", "10+4", "12+4", "16+4", "20+4"]
+      "scope": [
+        "6+3",
+        "10+4",
+        "12+4",
+        "16+4",
+        "20+4"
+      ]
     },
     {
       "id": "ceph_lrc",
@@ -145,9 +309,16 @@
       "license": "LGPL-2.1-only",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_less_incidence.cpp",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["ceph_lrc_d_h_plus_1_0x11d", "ceph_lrc_mapping_layers"],
+      "variants": [
+        "ceph_lrc_d_h_plus_1_0x11d",
+        "ceph_lrc_mapping_layers"
+      ],
       "ceph_d_h_plus_1_reference": {
         "field": "GF(2^8)",
         "primitive_poly": "0x11D",
@@ -160,7 +331,10 @@
             "k": 12,
             "l_local": 2,
             "h_global": 2,
-            "last_column": [1, 179],
+            "last_column": [
+              1,
+              179
+            ],
             "unrecoverable_h_plus_1_losses": 55
           },
           {
@@ -169,7 +343,12 @@
             "k": 16,
             "l_local": 2,
             "h_global": 4,
-            "last_column": [1, 109, 94, 189],
+            "last_column": [
+              1,
+              109,
+              94,
+              189
+            ],
             "unrecoverable_h_plus_1_losses": 213
           },
           {
@@ -178,7 +357,12 @@
             "k": 32,
             "l_local": 4,
             "h_global": 4,
-            "last_column": [1, 55, 78, 209],
+            "last_column": [
+              1,
+              55,
+              78,
+              209
+            ],
             "unrecoverable_h_plus_1_losses": 375
           },
           {
@@ -187,16 +371,42 @@
             "k": 64,
             "l_local": 8,
             "h_global": 8,
-            "last_column": [1, 26, 247, 95, 232, 202, 123, 231],
+            "last_column": [
+              1,
+              26,
+              247,
+              95,
+              232,
+              202,
+              123,
+              231
+            ],
             "unrecoverable_h_plus_1_losses": 3390,
-            "loss_partition_counts": [1, 58, 439, 1077, 136, 1049, 498, 132]
+            "loss_partition_counts": [
+              1,
+              58,
+              439,
+              1077,
+              136,
+              1049,
+              498,
+              132
+            ]
           }
         ]
       },
       "fairness_notes": [
-        "Tests both explicit mapping/layers matching data-only Azure groups and validated native k,m,l (recording actual n, global placement, and d = h + 1 distance collapse)."
+        "Backed by 512-bit Intel ISA-L v2.32.1 (0x11D, ec_init_tables + ec_encode_data for global Vandermonde parities and 512-bit xor_gen for local all-symbol XOR parities/repairs), matching upstream Ceph ErasureCodeLrc plugin=isa.",
+        "Tests both bench_adapter_less_incidence.cpp and standalone bench_adapter_ceph_lrc.cpp across (12,2,2), (16,2,4), (32,4,4), and (64,8,8) d = h + 1 verification."
       ],
-      "scope": ["(12,2,2)", "(12,3,2)", "(16,4,2)", "(16,2,4)", "(32,4,4)", "(64,8,8)"]
+      "scope": [
+        "(12,2,2)",
+        "(12,3,2)",
+        "(16,4,2)",
+        "(16,2,4)",
+        "(32,4,4)",
+        "(64,8,8)"
+      ]
     },
     {
       "id": "less_fast26",
@@ -208,7 +418,11 @@
       "license": "Apache-2.0",
       "compile_target": true,
       "adapter": "bench/adapters/bench_adapter_less_incidence.cpp",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
       "variants": [
         "less_upstream",
@@ -256,21 +470,64 @@
         "repair_read_20_4_shards_min": 8.0,
         "repair_read_20_4_shards_max": 8.75,
         "c_table": [
-          [223, 5, 176, 240, 154],
-          [13, 30, 22, 23, 18],
-          [179, 188, 218, 166, 115],
-          [144, 53, 195, 131, 229],
-          [220, 90, 119, 12, 253]
+          [
+            223,
+            5,
+            176,
+            240,
+            154
+          ],
+          [
+            13,
+            30,
+            22,
+            23,
+            18
+          ],
+          [
+            179,
+            188,
+            218,
+            166,
+            115
+          ],
+          [
+            144,
+            53,
+            195,
+            131,
+            229
+          ],
+          [
+            220,
+            90,
+            119,
+            12,
+            253
+          ]
         ],
-        "parity_nodes_20_4": [4, 9, 14, 19],
+        "parity_nodes_20_4": [
+          4,
+          9,
+          14,
+          19
+        ],
         "golden_impulse_x00_hex": [
           "90 00 00 00",
           "ac 00 00 00",
           "d0 00 00 00",
           "d6 00 00 00"
-        ]
+        ],
+        "isomorphic_isal_field": "GF(2^8) 0x11D via canonical root r0=0x03 isomorphism (65,536/65,536 pair verified)",
+        "simd_backend": "Intel ISA-L v2.32.1 512-bit ec_encode_data (AVX-512+GFNI)"
       },
-      "scope": ["6+3", "10+4", "12+4", "16+4", "20+4"]
+      "scope": [
+        "6+3",
+        "10+4",
+        "12+4",
+        "16+4",
+        "20+4"
+      ]
     },
     {
       "id": "openec_lrc",
@@ -282,13 +539,22 @@
       "license": "MIT",
       "compile_target": true,
       "adapter": "optional_external_extract",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["openec_azure_lrc_flat"],
+      "variants": [
+        "openec_azure_lrc_flat"
+      ],
       "fairness_notes": [
         "Standalone native C++ extract with zero JVM/HDFS/Redis dependencies; single-failure only (multi-failure unimplemented upstream)."
       ],
-      "scope": ["(12,2,2)", "(16,2,4)"]
+      "scope": [
+        "(12,2,2)",
+        "(16,2,4)"
+      ]
     },
     {
       "id": "jerasure2",
@@ -304,14 +570,27 @@
       "license": "BSD-3-Clause",
       "compile_target": true,
       "adapter": "optional_external_extract",
-      "build_flags": ["-O3", "-DNDEBUG", "-march=native"],
+      "build_flags": [
+        "-O3",
+        "-DNDEBUG",
+        "-march=native"
+      ],
       "evidence_kind": "MEASURED",
-      "variants": ["liberation_w11", "liber8tion_w8", "blaum_roth_w10", "cauchy_orig", "cauchy_good"],
+      "variants": [
+        "liberation_w11",
+        "liber8tion_w8",
+        "blaum_roth_w10",
+        "cauchy_orig",
+        "cauchy_good"
+      ],
       "fairness_notes": [
         "Record w, packet_size, and precomputed bitmatrix schedule caching.",
         "Liberation/Liber8tion/Blaum-Roth scoped to 8+2; cauchy_orig and cauchy_good on 8+2 and 64+16."
       ],
-      "scope": ["8+2", "64+16"]
+      "scope": [
+        "8+2",
+        "64+16"
+      ]
     },
     {
       "id": "klauspost_rs",
@@ -323,11 +602,18 @@
       "compile_target": true,
       "adapter": "optional_go_harness",
       "evidence_kind": "MEASURED",
-      "variants": ["klauspost_1t", "klauspost_8t"],
+      "variants": [
+        "klauspost_1t",
+        "klauspost_8t"
+      ],
       "fairness_notes": [
         "Pin GOMAXPROCS and pass WithMaxGoroutines(1) on 1T runs; record Go GC and allocation counts."
       ],
-      "scope": ["10+4", "16+4", "64+16"]
+      "scope": [
+        "10+4",
+        "16+4",
+        "64+16"
+      ]
     },
     {
       "id": "drboost_fast26",
@@ -340,13 +626,40 @@
       "evidence_kind": "PAPER",
       "model_evidence_kind": "MODEL",
       "paper_anchors_16_4_16m_fig10d": {
-        "object_bytes": [65536, 262144, 1048576, 4194304],
-        "ceph_baseline_amp_total": [1216.0, 304.0, 76.0, 19.0],
-        "drboost_paper_amp_total": [7.75, 1.94, 1.23, 1.19],
-        "drboost_alg1_model_amp_total": [7.7500, 1.9375, 1.2344, 1.1875],
-        "drboost_alg1_model_amp_extra": [7.7500, 1.1875, 0.2969, 0.2500]
+        "object_bytes": [
+          65536,
+          262144,
+          1048576,
+          4194304
+        ],
+        "ceph_baseline_amp_total": [
+          1216.0,
+          304.0,
+          76.0,
+          19.0
+        ],
+        "drboost_paper_amp_total": [
+          7.75,
+          1.94,
+          1.23,
+          1.19
+        ],
+        "drboost_alg1_model_amp_total": [
+          7.75,
+          1.9375,
+          1.2344,
+          1.1875
+        ],
+        "drboost_alg1_model_amp_extra": [
+          7.75,
+          1.1875,
+          0.2969,
+          0.25
+        ]
       },
-      "scope": ["16+4"]
+      "scope": [
+        "16+4"
+      ]
     },
     {
       "id": "ncblob_fast25",
@@ -359,7 +672,10 @@
       "fairness_notes": [
         "Audited checkout comments out _row_idx rotation and lacks erMDS verification on w=8 Vandermonde; cited qualitatively as [PAPER] rather than timing a defective build."
       ],
-      "scope": ["10+4", "16+4"]
+      "scope": [
+        "10+4",
+        "16+4"
+      ]
     },
     {
       "id": "nos_osdi25",
@@ -373,6 +689,37 @@
         "Stripeless RDMA in-memory KV replication/XOR digestion over prime-power Singer block designs; outside block/shard erasure-coding library scope."
       ],
       "scope": []
+    },
+    {
+      "id": "spool_clay",
+      "name": "spool-labs/clay (clay-codes 0.3.0 Rust AVX-512+GFNI via tape-reed-solomon)",
+      "repo": "https://github.com/spool-labs/clay.git",
+      "ref": "v0.3.0",
+      "commit": "076f827b614ee07e774baa67d30231a6cbc11afa",
+      "license": "Apache-2.0",
+      "compile_target": true,
+      "adapter": "bench/external/spool_clay_runner",
+      "runner_script": "bench/scripts/run_external_simd_competitors.py",
+      "build_flags": [
+        "-C",
+        "target-cpu=native",
+        "--release"
+      ],
+      "evidence_kind": "MEASURED",
+      "variants": [
+        "spool_clay_msr",
+        "spool_clay_q4"
+      ],
+      "fairness_notes": [
+        "Uses preallocated ClayCode::encode_into and pre-planned ClayCode::plan_repair + repair with tape-reed-solomon v0.2.4 runtime AVX-512+GFNI+VPTERNLOGD dispatch.",
+        "Benchmarks 10+4, 16+4, 20+4, and 10+6 (both d=15 MSR alpha=216 and d=13 q=4 alpha=256)."
+      ],
+      "scope": [
+        "10+4",
+        "16+4",
+        "20+4",
+        "10+6"
+      ]
     }
   ]
 }
