@@ -555,6 +555,7 @@ lynx_add_sources(ISA BASELINE
 include(cmake/kernels.cmake)
 include(cmake/c_api.cmake)
 include(cmake/track_clay.cmake OPTIONAL)
+include(cmake/track_clay_r6.cmake OPTIONAL)
 include(cmake/track_cyclic.cmake OPTIONAL)
 include(cmake/track_lrc.cmake OPTIONAL)
 include(cmake/track_bench.cmake OPTIONAL)

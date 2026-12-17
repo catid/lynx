@@ -449,6 +449,8 @@ const (
 	ProfileAuto             Profile = C.LYNX_PROFILE_AUTO
 	ProfileClayStandard     Profile = C.LYNX_PROFILE_CLAY_STANDARD
 	ProfileClayShared16     Profile = C.LYNX_PROFILE_CLAY_SHARED16
+	ProfileShared16R6       Profile = C.LYNX_PROFILE_SHARED16_R6
+	ProfileFlat64R6         Profile = C.LYNX_PROFILE_FLAT64_R6
 	ProfileTransposeFlatT16 Profile = C.LYNX_PROFILE_TRANSPOSE_FLAT_T16
 	ProfileLRCMRSumrank     Profile = C.LYNX_LRC_MR_SUMRANK
 	ProfileLRCCauchyOptDist Profile = C.LYNX_LRC_CAUCHY_OPT_DIST
@@ -641,6 +643,30 @@ func ClayShared16Config(k, r uint32, shardBytes uint64) Config {
 		Layout:     LayoutSharedRotate,
 		K:          k,
 		R:          r,
+		ShardBytes: shardBytes,
+	}
+}
+
+// Shared16R6Config returns additive r=6 Exact-MDS Shared16-r6 (all-node sub-K repair, alpha=16, k in [6,18]).
+func Shared16R6Config(k uint32, shardBytes uint64) Config {
+	return Config{
+		Family:     FamilyClay,
+		Profile:    ProfileShared16R6,
+		Layout:     LayoutSharedRotate,
+		K:          k,
+		R:          6,
+		ShardBytes: shardBytes,
+	}
+}
+
+// Flat64R6Config returns additive r=6 Exact-MDS Flat64-r6 (compute-optimal alpha=6+4, k in [6,24]).
+func Flat64R6Config(k uint32, shardBytes uint64) Config {
+	return Config{
+		Family:     FamilyClay,
+		Profile:    ProfileFlat64R6,
+		Layout:     LayoutLinear,
+		K:          k,
+		R:          6,
 		ShardBytes: shardBytes,
 	}
 }

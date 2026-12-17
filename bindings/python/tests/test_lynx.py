@@ -89,6 +89,12 @@ class TestLynxBindings(unittest.TestCase):
     def test_winner_clay101_shared16_10_4(self) -> None:
         self._run_winner("Clay101 Shared16 10+4", lynx.Config.clay_shared16(10, 4, 65536), 0, (0, 3, 7, 12), 2)
 
+    def test_winner_shared16_r6_10_6(self) -> None:
+        self._run_winner("Shared16-r6 10+6", lynx.Config.shared16_r6(10, 65536), 12, (3, 6, 7, 10, 12, 13), 2)
+
+    def test_winner_flat64_r6_10_6(self) -> None:
+        self._run_winner("Flat64-r6 10+6", lynx.Config.flat64_r6(10, 32768), 3, (0, 1, 2, 5, 6, 7), 4)
+
     def test_winner_cyc230_flat_t16_64_16(self) -> None:
         self._run_winner("Cyc230 Flat-T16 64+16", lynx.Config.transpose_flat_t16(64, 16, 65536), 0, (0, 17, 45, 70), None)
 

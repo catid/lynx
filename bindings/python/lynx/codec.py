@@ -20,6 +20,8 @@ class Profile(IntEnum):
     AUTO = 0
     CLAY_STANDARD = 100
     CLAY_SHARED16 = 101
+    SHARED16_R6 = 105
+    FLAT64_R6 = 106
     TRANSPOSE_FLAT_T16 = 230
     LRC_MR_SUMRANK = 300
     LRC_CAUCHY_OPT_DIST = 301
@@ -110,6 +112,16 @@ class Config:
     def clay_shared16(cls, k: int, r: int, shard_bytes: int) -> Config:
         """Winner 1: Clay101 Shared16 (minimum-I/O MDS, alpha=16)."""
         return cls(CodeFamily.CLAY, Profile.CLAY_SHARED16, Layout.SHARED_ROTATE, k, r, 0, shard_bytes)
+
+    @classmethod
+    def shared16_r6(cls, k: int, shard_bytes: int) -> Config:
+        """Additive r=6 Exact-MDS Shared16-r6 (all-node sub-K repair, alpha=16, k in [6,18])."""
+        return cls(CodeFamily.CLAY, Profile.SHARED16_R6, Layout.SHARED_ROTATE, k, 6, 0, shard_bytes)
+
+    @classmethod
+    def flat64_r6(cls, k: int, shard_bytes: int) -> Config:
+        """Additive r=6 Exact-MDS Flat64-r6 (compute-optimal alpha=6+4, k in [6,24])."""
+        return cls(CodeFamily.CLAY, Profile.FLAT64_R6, Layout.LINEAR, k, 6, 0, shard_bytes)
 
     @classmethod
     def transpose_flat_t16(cls, k: int, r: int, shard_bytes: int) -> Config:

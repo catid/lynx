@@ -1,0 +1,1247 @@
+/*
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * BSD-3-Clause License — see License.md.
+ *
+ * test_clay_r6.cpp — Exhaustive Verification Suite for Lynx r = 6 Exact-MDS
+ * Regenerating Profiles:
+ *   - Profile 105: LYNX_PROFILE_SHARED16_R6 (All-Node Shared16-r6-Tz, alpha=16, k in [6,18])
+ *   - Profile 106: LYNX_PROFILE_FLAT64_R6   (XorSym-Flat6+Flat4, alpha=6+4, k in [6,24])
+ *
+ * Verifies:
+ *   1. C11 ABI & C++20 lynx.hpp wire descriptor / recommender / negative validation
+ *   2. Cross-ISA bit-exact equivalence across all 6 x86 ISAs (SCALAR..AVX512_GFNI)
+ *   3. Exhaustive 8,008 / 8,008 10+6 6-loss real-payload MDS decode for BOTH profiles
+ *   4. Multi-k scaling (6+6..18+6 & 6+6..24+6) + worst-case cyclic {3,6,7,10,12,13} + 8T MT
+ *   5. Exhaustive 16/16 1-loss & 120/120 2-loss 0xDE-poisoned + nullptr partial-read repairs
+ *      + exact physical 4 KiB sector counts & <= 2 extent budgets + slow_mask straggler bypass
+ *   6. Bounded-distance silent corruption healing (2e + s <= 6, e = 1, 2, 3) + A3 VTC atomicity
+ *   7. Mandatory negative singular controls (Shared16-r6 1B c=0x07 @ {0,2,4,7,11,13};
+ *      Flat6 16+6 Cauchy 0x20 @ {0,5,9,13,18,19}) + 23-symbol --wrap=malloc zero-hot-alloc audit.
+ */
+
+#define LYNX_BENCH_DEFINE_ALLOC_WRAP_IMPL 1
+#include "../../bench/common/lynx_bench_alloc_audit.hpp"
+
+#include "lynx/lynx.h"
+#include "lynx/lynx.hpp"
+#include "core/lynx_internal.hpp"
+#include "profiles/clay_r6/clay_r6_engine.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace {
+
+uint64_t g_checks = 0u;
+
+void require_impl(bool cond, const char* expr, int line) {
+    ++g_checks;
+    if (!cond) {
+        std::fprintf(stderr, "[FATAL] test_clay_r6.cpp:%d: %s\n", line, expr);
+        std::exit(1);
+    }
+}
+
+#define REQUIRE(expr) require_impl(static_cast<bool>(expr), #expr, __LINE__)
+
+struct XorShift64 {
+    uint64_t s;
+    explicit XorShift64(uint64_t seed) noexcept
+        : s(seed != 0u ? seed : UINT64_C(0x9E3779B97F4A7C15)) {}
+    uint64_t next() noexcept {
+        uint64_t x = s;
+        x ^= x << 13u;
+        x ^= x >> 7u;
+        x ^= x << 17u;
+        s = x;
+        return x;
+    }
+    void fill(uint8_t* p, std::size_t n) noexcept {
+        for (std::size_t i = 0u; i < n; ++i) {
+            p[i] = static_cast<uint8_t>(next() & 0xFFu);
+        }
+    }
+};
+
+struct AlignedMem {
+    uint8_t*    ptr  = nullptr;
+    std::size_t size = 0u;
+
+    explicit AlignedMem(std::size_t bytes = 0u, uint8_t fill_byte = 0u) {
+        reset(bytes, fill_byte);
+    }
+    ~AlignedMem() {
+        if (ptr != nullptr) lynx_free_aligned(ptr);
+    }
+    AlignedMem(const AlignedMem&) = delete;
+    AlignedMem& operator=(const AlignedMem&) = delete;
+    AlignedMem(AlignedMem&& o) noexcept : ptr(o.ptr), size(o.size) {
+        o.ptr = nullptr;
+        o.size = 0u;
+    }
+    AlignedMem& operator=(AlignedMem&& o) noexcept {
+        if (this != &o) {
+            if (ptr != nullptr) lynx_free_aligned(ptr);
+            ptr = o.ptr;
+            size = o.size;
+            o.ptr = nullptr;
+            o.size = 0u;
+        }
+        return *this;
+    }
+    void reset(std::size_t bytes, uint8_t fill_byte = 0u) {
+        if (ptr != nullptr) {
+            lynx_free_aligned(ptr);
+            ptr = nullptr;
+        }
+        size = bytes;
+        if (bytes > 0u) {
+            ptr = static_cast<uint8_t*>(lynx_alloc_aligned(bytes));
+            REQUIRE(ptr != nullptr);
+            std::memset(ptr, fill_byte, bytes);
+        }
+    }
+};
+
+/* Adversarial reverse-order parallel_for + real std::thread parallel_for: */
+void LYNX_CALL reverse_parallel_for(
+    void*       /*ctx*/,
+    uint32_t    workers,
+    std::size_t count,
+    LynxTaskFn  task,
+    void*       task_arg) {
+    const uint32_t w = (workers == 0u) ? 1u : workers;
+    for (int32_t wi = static_cast<int32_t>(w) - 1; wi >= 0; --wi) {
+        const uint32_t u = static_cast<uint32_t>(wi);
+        const std::size_t b = (count * u) / w;
+        const std::size_t e = (count * (u + 1u)) / w;
+        if (b < e) task(task_arg, u, b, e);
+    }
+}
+
+void LYNX_CALL threaded_parallel_for(
+    void*       /*ctx*/,
+    uint32_t    workers,
+    std::size_t count,
+    LynxTaskFn  task,
+    void*       task_arg) {
+    const uint32_t w = (workers == 0u) ? 1u : workers;
+    std::vector<std::thread> ts;
+    ts.reserve(w);
+    for (uint32_t u = 0u; u < w; ++u) {
+        const std::size_t b = (count * u) / w;
+        const std::size_t e = (count * (u + 1u)) / w;
+        if (b < e) {
+            ts.emplace_back([=]() { task(task_arg, u, b, e); });
+        }
+    }
+    for (auto& t : ts) t.join();
+}
+
+void mask_set_bit(lynx_mask_t* m, uint32_t bit) noexcept {
+    m->words[bit >> 6u] |= (UINT64_C(1) << (bit & 63u));
+}
+
+bool mask_has_bit(const lynx_mask_t& m, uint32_t bit) noexcept {
+    return ((m.words[bit >> 6u] >> (bit & 63u)) & UINT64_C(1)) != 0u;
+}
+
+/* Independent bit-by-bit GF(2^8) 0x11D oracle for negative singular controls: */
+uint8_t gf256_mul_oracle(uint8_t a, uint8_t b) noexcept {
+    uint8_t res = 0u;
+    for (uint32_t bit = 0u; bit < 8u; ++bit) {
+        if ((b & 1u) != 0u) res = static_cast<uint8_t>(res ^ a);
+        const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi != 0u) a = static_cast<uint8_t>(a ^ 0x1Du);
+        b = static_cast<uint8_t>(b >> 1u);
+    }
+    return res;
+}
+
+uint8_t gf256_pow_oracle(uint8_t v, uint32_t e) noexcept {
+    uint8_t r = 1u;
+    for (uint32_t i = 0u; i < e; ++i) r = gf256_mul_oracle(r, v);
+    return r;
+}
+
+uint8_t gf256_inv_oracle(uint8_t a) noexcept {
+    if (a == 0u) return 0u;
+    return gf256_pow_oracle(a, 254u);
+}
+
+uint32_t gf256_rank_oracle(std::vector<std::vector<uint8_t>> m, uint32_t nrows, uint32_t ncols) {
+    uint32_t rk = 0u;
+    for (uint32_t col = 0u; col < ncols && rk < nrows; ++col) {
+        int32_t piv = -1;
+        for (uint32_t r = rk; r < nrows; ++r) {
+            if (m[r][col] != 0u) {
+                piv = static_cast<int32_t>(r);
+                break;
+            }
+        }
+        if (piv < 0) continue;
+        std::swap(m[rk], m[static_cast<uint32_t>(piv)]);
+        const uint8_t ip = gf256_inv_oracle(m[rk][col]);
+        for (uint32_t j = col; j < ncols; ++j) m[rk][j] = gf256_mul_oracle(m[rk][j], ip);
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            if (r != rk && m[r][col] != 0u) {
+                const uint8_t f = m[r][col];
+                for (uint32_t j = col; j < ncols; ++j) {
+                    m[r][j] = static_cast<uint8_t>(m[r][j] ^ gf256_mul_oracle(f, m[rk][j]));
+                }
+            }
+        }
+        ++rk;
+    }
+    return rk;
+}
+
+/* ========================================================================== */
+/* 1. Wire Descriptor, Recommender, C++20 Helpers & Validation Hygiene        */
+/* ========================================================================== */
+
+void test_wire_and_validation() {
+    /* Confirm existing r = 4 recommender is 100% unchanged! */
+    {
+        lynx_config_t req = lynx::zero_init<lynx_config_t>();
+        req.k = 10u;
+        req.r = 4u;
+        lynx_config_t rec = lynx::zero_init<lynx_config_t>();
+        REQUIRE(lynx_recommend_profile(&req, nullptr, &rec) == LYNX_SUCCESS);
+        REQUIRE(rec.profile == LYNX_CLAY_SHARED16);
+    }
+
+    /* Confirm r = 6 recommender selects SHARED16_R6 for 10+6, FLAT64_R6 for MUTABLE & 24+6: */
+    {
+        lynx_config_t req = lynx::zero_init<lynx_config_t>();
+        req.k = 10u;
+        req.r = 6u;
+        lynx_config_t rec = lynx::zero_init<lynx_config_t>();
+        REQUIRE(lynx_recommend_profile(&req, nullptr, &rec) == LYNX_SUCCESS);
+        REQUIRE(rec.profile == LYNX_PROFILE_SHARED16_R6);
+
+        lynx_workload_t wl = lynx::zero_init<lynx_workload_t>();
+        wl.workload = LYNX_MUTABLE;
+        REQUIRE(lynx_recommend_profile(&req, &wl, &rec) == LYNX_SUCCESS);
+        REQUIRE(rec.profile == LYNX_PROFILE_FLAT64_R6);
+
+        req.k = 24u;
+        REQUIRE(lynx_recommend_profile(&req, nullptr, &rec) == LYNX_SUCCESS);
+        REQUIRE(rec.profile == LYNX_PROFILE_FLAT64_R6);
+    }
+
+    /* Wire pack/unpack/inspect roundtrip & negative validation checks: */
+    const lynx_config_t c105 = lynx::make_shared16_r6_config(10u, 32768u);
+    const lynx_config_t c106 = lynx::make_flat64_r6_config(20u, 65536u);
+
+    for (const lynx_config_t& cfg : {c105, c106}) {
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        REQUIRE(info.distance == 7u);
+        REQUIRE(info.plan_bytes == 8192u);
+
+        lynx_wire_header_t hdr{};
+        REQUIRE(lynx_wire_unpack(&info.wire, &hdr) == LYNX_SUCCESS);
+        REQUIRE(hdr.profile == cfg.profile);
+        REQUIRE(hdr.k == cfg.k && hdr.r == 6u);
+
+        lynx_wire_descriptor_t repacked{};
+        REQUIRE(lynx_wire_pack(&hdr, &repacked) == LYNX_SUCCESS);
+        REQUIRE(std::memcmp(repacked.bytes, info.wire.bytes, LYNX_WIRE_DESCRIPTOR_BYTES) == 0);
+
+        lynx_config_t inspected = lynx::zero_init<lynx_config_t>();
+        REQUIRE(lynx_inspect_wire(&repacked, &inspected) == LYNX_SUCCESS);
+        REQUIRE(inspected.profile == cfg.profile && inspected.k == cfg.k && inspected.r == 6u);
+
+        AlignedMem plan_mem(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.size, &plan) == LYNX_SUCCESS);
+        for (uint32_t nd = 0u; nd < cfg.k + 6u; ++nd) {
+            lynx_node_info_t ni = lynx::zero_init<lynx_node_info_t>();
+            REQUIRE(lynx_node_info(plan, nd, &ni) == LYNX_SUCCESS);
+            REQUIRE(ni.kind == ((nd < cfg.k) ? LYNX_DATA : LYNX_GLOBAL));
+            for (uint32_t z = 0u; z < info.alpha; ++z) {
+                uint32_t slot = UINT32_MAX;
+                REQUIRE(lynx_plane_slot(plan, nd, z, &slot) == LYNX_SUCCESS);
+                REQUIRE(slot < info.alpha);
+            }
+        }
+        lynx_plan_destroy(plan);
+    }
+
+    /* Negative geometry & shard_bytes boundaries (incl. S = 3072 Frobenius gap on FLAT64_R6!): */
+    {
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        lynx_config_t bad = lynx::make_flat64_r6_config(10u, 3072u);
+        REQUIRE(lynx_describe(&bad, nullptr, LYNX_ISA_AUTO, &info) == LYNX_INVALID_SIZE);
+        bad = lynx::make_flat64_r6_config(10u, 4608u); /* 512 * 9 -> valid! */
+        REQUIRE(lynx_describe(&bad, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        bad = lynx::make_flat64_r6_config(25u, 4096u);
+        REQUIRE(lynx_describe(&bad, nullptr, LYNX_ISA_AUTO, &info) == LYNX_INVALID_GEOMETRY);
+        bad = lynx::make_shared16_r6_config(19u, 4096u);
+        REQUIRE(lynx_describe(&bad, nullptr, LYNX_ISA_AUTO, &info) == LYNX_INVALID_GEOMETRY);
+        bad = lynx::make_shared16_r6_config(10u, 3072u);
+        REQUIRE(lynx_describe(&bad, nullptr, LYNX_ISA_AUTO, &info) == LYNX_INVALID_SIZE);
+    }
+}
+
+/* ========================================================================== */
+/* 2. Cross-ISA Bit-Exact Differential Equivalence (All Supported Live ISAs)  */
+/* ========================================================================== */
+
+void test_cross_isa_equivalence() {
+    const LynxCpuIsa isas[] = {
+        LYNX_ISA_SCALAR,
+        LYNX_ISA_SSSE3,
+        LYNX_ISA_AVX2,
+        LYNX_ISA_AVX2_GFNI,
+        LYNX_ISA_AVX512,
+        LYNX_ISA_AVX512_GFNI,
+        LYNX_ISA_NEON
+    };
+    const lynx_config_t cfgs[] = {
+        lynx::make_shared16_r6_config(10u, 32768u, static_cast<LynxLayout>(LYNX_SHARED_ROTATE)),
+        lynx::make_shared16_r6_config(10u, 65536u, static_cast<LynxLayout>(LYNX_SHARED_ROTATE)),
+        lynx::make_shared16_r6_config(12u, 4096u,  static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR)),
+        lynx::make_shared16_r6_config(18u, 4096u,  static_cast<LynxLayout>(LYNX_SHARED_ROTATE)),
+        lynx::make_flat64_r6_config(10u, 32768u),
+        lynx::make_flat64_r6_config(14u, 4608u),
+        lynx::make_flat64_r6_config(20u, 8192u),
+        lynx::make_flat64_r6_config(24u, 8192u)
+    };
+
+    XorShift64 rng(UINT64_C(0xC1A70615A5EED01));
+    for (const lynx_config_t& cfg : cfgs) {
+        const uint32_t k = cfg.k;
+        const uint32_t n = k + 6u;
+        const std::size_t sb = static_cast<std::size_t>(cfg.shard_bytes);
+
+        std::vector<AlignedMem> shards_ref(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            shards_ref[i].reset(sb);
+            if (i < k) rng.fill(shards_ref[i].ptr, sb);
+        }
+
+        uint32_t tested_isas = 0u;
+        for (LynxCpuIsa isa : isas) {
+            lynx_info_t info = lynx::zero_init<lynx_info_t>();
+            const LynxResult drc = lynx_describe(&cfg, nullptr, isa, &info);
+            if (drc == LYNX_PLATFORM_UNSUPPORTED) continue;
+            REQUIRE(drc == LYNX_SUCCESS);
+            ++tested_isas;
+
+            AlignedMem plan_mem(static_cast<std::size_t>(info.plan_bytes));
+            LynxPlan* plan = nullptr;
+            REQUIRE(lynx_plan_create(&cfg, nullptr, isa, plan_mem.ptr, plan_mem.size, &plan) == LYNX_SUCCESS);
+
+            /* Encode: */
+            lynx_need_t need = lynx::zero_init<lynx_need_t>();
+            REQUIRE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &need) == LYNX_SUCCESS);
+            AlignedMem ws(need.workspace_bytes);
+
+            std::vector<lynx_ro_t> d_ro(k);
+            std::vector<AlignedMem> par_cur(6u);
+            std::vector<lynx_rw_t> p_rw(6u);
+            for (uint32_t j = 0u; j < k; ++j) d_ro[j] = {shards_ref[j].ptr, sb};
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                par_cur[r].reset(sb, 0xA5u);
+                p_rw[r] = {par_cur[r].ptr, sb};
+            }
+            lynx_in_t in = lynx::zero_init<lynx_in_t>();
+            in.space = LYNX_EXACT_SLOTS; in.buffers = d_ro.data(); in.count = k;
+            lynx_out_t out = lynx::zero_init<lynx_out_t>();
+            out.buffers = p_rw.data(); out.count = 6u;
+            lynx_exec_t ex = lynx::zero_init<lynx_exec_t>();
+            ex.workers = 1u; ex.workspace = {ws.ptr, ws.size};
+            REQUIRE(lynx_encode(plan, &in, &out, &ex) == LYNX_SUCCESS);
+
+            if (isa == LYNX_ISA_SCALAR) {
+                for (uint32_t r = 0u; r < 6u; ++r) std::memcpy(shards_ref[k + r].ptr, par_cur[r].ptr, sb);
+            } else {
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    REQUIRE(std::memcmp(shards_ref[k + r].ptr, par_cur[r].ptr, sb) == 0);
+                }
+            }
+
+            /* Verify: */
+            REQUIRE(lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 1u, n, &need) == LYNX_SUCCESS);
+            AlignedMem vws(need.workspace_bytes);
+            std::vector<lynx_ro_t> all_ro(n);
+            for (uint32_t i = 0u; i < n; ++i) all_ro[i] = {shards_ref[i].ptr, sb};
+            lynx_in_t vin = lynx::zero_init<lynx_in_t>();
+            vin.space = LYNX_EXACT_SLOTS; vin.buffers = all_ro.data(); vin.count = n;
+            ex.workspace = {vws.ptr, vws.size};
+            REQUIRE(lynx_verify(plan, &vin, &ex) == LYNX_SUCCESS);
+
+            /* Test 1-loss, 2-loss, and worst-case cyclic 6-loss {3,6,7,10,12,13} on this ISA! */
+            const uint32_t cyc6[6] = {3u, 6u, 7u, 10u, 12u, 13u};
+            const uint32_t sym6[6] = {0u, 1u, 2u, 5u, 6u, 7u};
+            for (uint32_t case_id = 0u; case_id < 4u; ++case_id) {
+                lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>(); rreq.objective = LYNX_MIN_BYTES; rreq.trust = LYNX_TRUST_INPUTS;
+                std::vector<uint32_t> er;
+                if (case_id == 0u) {
+                    er = {k - 1u};
+                    rreq.method = LYNX_SINGLE;
+                } else if (case_id == 1u) {
+                    er = {1u, k};
+                    rreq.method = LYNX_PAIR;
+                } else if (case_id == 2u) {
+                    er.assign(cyc6, cyc6 + 6u);
+                    rreq.method = LYNX_FULL;
+                } else {
+                    er.assign(sym6, sym6 + 6u);
+                    rreq.method = LYNX_FULL;
+                }
+                for (uint32_t e : er) {
+                    mask_set_bit(&rreq.unavailable, e);
+                    mask_set_bit(&rreq.wanted, e);
+                }
+
+                lynx_build_t bnd = lynx::zero_init<lynx_build_t>();
+                bnd.mode = LYNX_BOUND;
+                REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+                AlignedMem st_mem(bnd.storage_bytes), sc_mem(bnd.scratch_bytes);
+                bnd.mode    = LYNX_BUILD;
+                bnd.storage = {st_mem.ptr, st_mem.size};
+                bnd.scratch = {sc_mem.ptr, sc_mem.size};
+                REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+
+                lynx_io_info_t ioi = lynx::zero_init<lynx_io_info_t>();
+                REQUIRE(lynx_io_plan_info(bnd.plan, &ioi) == LYNX_SUCCESS);
+
+                std::vector<AlignedMem> src_bufs(ioi.source_count);
+                std::vector<lynx_ro_t>  src_ro(ioi.source_count);
+                for (std::size_t s = 0u; s < ioi.source_count; ++s) {
+                    const lynx_source_t& sd = ioi.sources[s];
+                    const std::size_t len = static_cast<std::size_t>(sd.len);
+                    src_bufs[s].reset(len, 0xDEu);
+                    if (sd.off < sb) {
+                        const std::size_t rem = sb - static_cast<std::size_t>(sd.off);
+                        const std::size_t cp  = (len < rem) ? len : rem;
+                        std::memcpy(src_bufs[s].ptr, shards_ref[sd.node].ptr + sd.off, cp);
+                    }
+                    src_ro[s] = {src_bufs[s].ptr, len};
+                }
+
+                std::vector<AlignedMem> out_bufs(er.size());
+                std::vector<lynx_rw_t>  out_rw(er.size());
+                for (std::size_t i = 0u; i < er.size(); ++i) {
+                    out_bufs[i].reset(sb, 0x5Au);
+                    out_rw[i] = {out_bufs[i].ptr, sb};
+                }
+
+                REQUIRE(lynx_requirements(plan, LYNX_OP_REPAIR, bnd.plan, nullptr, 1u, ioi.source_count, &need) == LYNX_SUCCESS);
+                AlignedMem rws(need.workspace_bytes);
+                lynx_in_t rin = lynx::zero_init<lynx_in_t>();
+                rin.space = LYNX_SOURCE_SLOTS; rin.buffers = src_ro.data(); rin.count = src_ro.size();
+                rin.binding = &ioi.binding_hash;
+                lynx_out_t rout = lynx::zero_init<lynx_out_t>();
+                rout.buffers = out_rw.data(); rout.count = out_rw.size();
+                ex.workspace = {rws.ptr, rws.size};
+                REQUIRE(lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex) == LYNX_SUCCESS);
+
+                for (std::size_t i = 0u; i < er.size(); ++i) {
+                    REQUIRE(std::memcmp(out_bufs[i].ptr, shards_ref[er[i]].ptr, sb) == 0);
+                }
+                lynx_io_plan_destroy(bnd.plan);
+            }
+            lynx_plan_destroy(plan);
+        }
+        REQUIRE(tested_isas >= 2u);
+    }
+}
+
+/* ========================================================================== */
+/* 3. Exhaustive 8,008 / 8,008 Real-Payload 10+6 6-Loss MDS (Both Profiles!)  */
+/* ========================================================================== */
+
+void test_exhaustive_8008_mds(LynxProfile prof) {
+    const uint64_t sb_u64 = (prof == LYNX_PROFILE_SHARED16_R6) ? 2048u : 4096u;
+    const std::size_t sb  = static_cast<std::size_t>(sb_u64);
+    const lynx_config_t cfg = (prof == LYNX_PROFILE_SHARED16_R6)
+                                  ? lynx::make_shared16_r6_config(10u, sb_u64)
+                                  : lynx::make_flat64_r6_config(10u, sb_u64);
+
+    lynx_info_t info = lynx::zero_init<lynx_info_t>();
+    REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+    AlignedMem plan_mem(static_cast<std::size_t>(info.plan_bytes));
+    LynxPlan* plan = nullptr;
+    REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.size, &plan) == LYNX_SUCCESS);
+
+    XorShift64 rng(UINT64_C(0x8008100600000000) ^ static_cast<uint64_t>(prof));
+    std::vector<AlignedMem> ref(16u);
+    std::vector<lynx_ro_t>  d_ro(10u);
+    std::vector<lynx_rw_t>  p_rw(6u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        ref[i].reset(sb);
+        if (i < 10u) {
+            rng.fill(ref[i].ptr, sb);
+            d_ro[i] = {ref[i].ptr, sb};
+        } else {
+            p_rw[i - 10u] = {ref[i].ptr, sb};
+        }
+    }
+
+    lynx_need_t need = lynx::zero_init<lynx_need_t>();
+    REQUIRE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 16u, &need) == LYNX_SUCCESS);
+    AlignedMem ews(need.workspace_bytes);
+    lynx_in_t ein = lynx::zero_init<lynx_in_t>();
+    ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro.data(); ein.count = 10u;
+    lynx_out_t eout = lynx::zero_init<lynx_out_t>();
+    eout.buffers = p_rw.data(); eout.count = 6u;
+    lynx_exec_t ex = lynx::zero_init<lynx_exec_t>();
+    ex.workers = 1u; ex.workspace = {ews.ptr, ews.size};
+    REQUIRE(lynx_encode(plan, &ein, &eout, &ex) == LYNX_SUCCESS);
+
+    /* Direct engine plan view for zero-overhead 8,008-pattern inner loop: */
+    lynx_clay_r6::ClayR6EnginePlan reng{};
+    REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg, LYNX_ISA_AUTO, info.wire_hash, &reng) == LYNX_SUCCESS);
+    const std::size_t dws_b = lynx_clay_r6::clay_r6_engine_workspace_bytes(
+        &reng, lynx_clay_r6::CLAY_R6_OP_DECODE, 6u, 1u);
+    REQUIRE(dws_b > 0u);
+    AlignedMem dws(dws_b);
+    std::vector<AlignedMem> rec(6u);
+    uint8_t* rec_ptrs[6];
+    for (uint32_t e = 0u; e < 6u; ++e) {
+        rec[e].reset(sb);
+        rec_ptrs[e] = rec[e].ptr;
+    }
+
+    uint32_t tested = 0u;
+    for (uint32_t e0 = 0u; e0 < 11u; ++e0)
+    for (uint32_t e1 = e0 + 1u; e1 < 12u; ++e1)
+    for (uint32_t e2 = e1 + 1u; e2 < 13u; ++e2)
+    for (uint32_t e3 = e2 + 1u; e3 < 14u; ++e3)
+    for (uint32_t e4 = e3 + 1u; e4 < 15u; ++e4)
+    for (uint32_t e5 = e4 + 1u; e5 < 16u; ++e5) {
+        const uint32_t E[6] = {e0, e1, e2, e3, e4, e5};
+        const uint8_t* surv[16];
+        for (uint32_t i = 0u; i < 16u; ++i) surv[i] = ref[i].ptr;
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            surv[E[i]] = nullptr; /* Poison erased slots with nullptr! */
+            std::memset(rec_ptrs[i], 0xEE, sb);
+        }
+        REQUIRE(lynx_clay_r6::clay_r6_engine_decode_mt(
+                    &reng, E, 6u, surv, rec_ptrs, nullptr, dws.ptr, dws.size) == LYNX_SUCCESS);
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            REQUIRE(std::memcmp(rec_ptrs[i], ref[E[i]].ptr, sb) == 0);
+        }
+        ++tested;
+    }
+    REQUIRE(tested == 8008u);
+    lynx_plan_destroy(plan);
+}
+
+/* ========================================================================== */
+/* 4. Multi-k Scaling (6+6..18+6 & 6+6..24+6) + 8T Multi-Worker Bit-Exactness */
+/* ========================================================================== */
+
+void test_multi_k_and_mt() {
+    const uint32_t shared_ks[] = {6u, 7u, 8u, 9u, 10u, 11u, 12u, 14u, 15u, 16u, 18u};
+    const uint32_t flat_ks[]   = {6u, 8u, 10u, 11u, 12u, 14u, 16u, 17u, 18u, 20u, 22u, 24u};
+
+    XorShift64 rng(UINT64_C(0x4D545343414C4506));
+    auto run_one = [&](LynxProfile prof, uint32_t k, uint64_t sb_u64, uint32_t workers, LynxParallelForFn pfn) {
+        const std::size_t sb = static_cast<std::size_t>(sb_u64);
+        const uint32_t n = k + 6u;
+        const lynx_config_t cfg = (prof == LYNX_PROFILE_SHARED16_R6)
+                                      ? lynx::make_shared16_r6_config(k, sb_u64)
+                                      : lynx::make_flat64_r6_config(k, sb_u64);
+
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        AlignedMem plan_mem(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.size, &plan) == LYNX_SUCCESS);
+
+        std::vector<AlignedMem> sh(n);
+        std::vector<lynx_ro_t>  d_ro(k);
+        std::vector<lynx_rw_t>  p_rw(6u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            sh[i].reset(sb);
+            if (i < k) { rng.fill(sh[i].ptr, sb); d_ro[i] = {sh[i].ptr, sb}; }
+            else       { p_rw[i - k] = {sh[i].ptr, sb}; }
+        }
+
+        lynx_need_t need = lynx::zero_init<lynx_need_t>();
+        REQUIRE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, workers, n, &need) == LYNX_SUCCESS);
+        AlignedMem ews(need.workspace_bytes);
+        lynx_in_t ein = lynx::zero_init<lynx_in_t>();
+        ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro.data(); ein.count = k;
+        lynx_out_t eout = lynx::zero_init<lynx_out_t>();
+        eout.buffers = p_rw.data(); eout.count = 6u;
+        lynx_exec_t ex = lynx::zero_init<lynx_exec_t>();
+        ex.workers = workers; ex.parallel_for = pfn; ex.workspace = {ews.ptr, ews.size};
+        REQUIRE(lynx_encode(plan, &ein, &eout, &ex) == LYNX_SUCCESS);
+
+        /* Verify full stripe under MT: */
+        REQUIRE(lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, workers, n, &need) == LYNX_SUCCESS);
+        AlignedMem vws(need.workspace_bytes);
+        std::vector<lynx_ro_t> all_ro(n);
+        for (uint32_t i = 0u; i < n; ++i) all_ro[i] = {sh[i].ptr, sb};
+        lynx_in_t vin = lynx::zero_init<lynx_in_t>();
+        vin.space = LYNX_EXACT_SLOTS; vin.buffers = all_ro.data(); vin.count = n;
+        ex.workspace = {vws.ptr, vws.size};
+        REQUIRE(lynx_verify(plan, &vin, &ex) == LYNX_SUCCESS);
+
+        /* Test 1-loss, 2-loss, and 6-loss under MT! */
+        const uint32_t tests[3][6] = {
+            {0u, 0u, 0u, 0u, 0u, 0u},
+            {1u, k + 1u, 0u, 0u, 0u, 0u},
+            {0u, 2u, k - 2u, k - 1u, k + 1u, k + 4u}
+        };
+        const uint32_t counts[3] = {1u, 2u, 6u};
+        for (uint32_t ti = 0u; ti < 3u; ++ti) {
+            lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>(); rreq.objective = LYNX_MIN_BYTES; rreq.trust = LYNX_TRUST_INPUTS;
+            rreq.method = (ti == 0u) ? LYNX_SINGLE : ((ti == 1u) ? LYNX_PAIR : LYNX_FULL);
+            for (uint32_t j = 0u; j < counts[ti]; ++j) {
+                mask_set_bit(&rreq.unavailable, tests[ti][j]);
+                mask_set_bit(&rreq.wanted, tests[ti][j]);
+            }
+            lynx_build_t bnd = lynx::zero_init<lynx_build_t>();
+            bnd.mode = LYNX_BOUND;
+            REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+            AlignedMem stm(bnd.storage_bytes), scm(bnd.scratch_bytes);
+            bnd.mode = LYNX_BUILD; bnd.storage = {stm.ptr, stm.size}; bnd.scratch = {scm.ptr, scm.size};
+            REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+
+            lynx_io_info_t ioi = lynx::zero_init<lynx_io_info_t>();
+            REQUIRE(lynx_io_plan_info(bnd.plan, &ioi) == LYNX_SUCCESS);
+            std::vector<AlignedMem> sbuf(ioi.source_count);
+            std::vector<lynx_ro_t>  sro(ioi.source_count);
+            for (std::size_t s = 0u; s < ioi.source_count; ++s) {
+                const lynx_source_t& sd = ioi.sources[s];
+                const std::size_t len = static_cast<std::size_t>(sd.len);
+                sbuf[s].reset(len, 0xDEu);
+                if (sd.off < sb) {
+                    const std::size_t rem = sb - static_cast<std::size_t>(sd.off);
+                    const std::size_t cp  = (len < rem) ? len : rem;
+                    std::memcpy(sbuf[s].ptr, sh[sd.node].ptr + sd.off, cp);
+                }
+                sro[s] = {sbuf[s].ptr, len};
+            }
+            std::vector<AlignedMem> obuf(counts[ti]);
+            std::vector<lynx_rw_t>  orw(counts[ti]);
+            for (uint32_t j = 0u; j < counts[ti]; ++j) {
+                obuf[j].reset(sb, 0xCCu);
+                orw[j] = {obuf[j].ptr, sb};
+            }
+            REQUIRE(lynx_requirements(plan, LYNX_OP_REPAIR, bnd.plan, nullptr, workers, ioi.source_count, &need) == LYNX_SUCCESS);
+            AlignedMem rws(need.workspace_bytes);
+            lynx_in_t rin = lynx::zero_init<lynx_in_t>();
+            rin.space = LYNX_SOURCE_SLOTS; rin.buffers = sro.data(); rin.count = sro.size();
+            rin.binding = &ioi.binding_hash;
+            lynx_out_t rout = lynx::zero_init<lynx_out_t>();
+            rout.buffers = orw.data(); rout.count = orw.size();
+            ex.workspace = {rws.ptr, rws.size};
+            REQUIRE(lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex) == LYNX_SUCCESS);
+            for (uint32_t j = 0u; j < counts[ti]; ++j) {
+                REQUIRE(std::memcmp(obuf[j].ptr, sh[tests[ti][j]].ptr, sb) == 0);
+            }
+            lynx_io_plan_destroy(bnd.plan);
+        }
+        lynx_plan_destroy(plan);
+    };
+
+    for (uint32_t k : shared_ks) {
+        run_one(static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), k, 16384u, 4u, &reverse_parallel_for);
+    }
+    for (uint32_t k : flat_ks) {
+        run_one(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6), k, 16384u, 4u, &reverse_parallel_for);
+    }
+    run_one(static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 10u, 65536u,  8u, &threaded_parallel_for);
+    run_one(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   10u, 262144u, 8u, &threaded_parallel_for);
+}
+
+/* ========================================================================== */
+/* 5. Exhaustive 16/16 1-Loss & 120/120 2-Loss 0xDE-Poisoned Partial Repairs  */
+/*    + Exact Physical 4 KiB Sector Counts, <= 2 Extents & Straggler Bypass   */
+/* ========================================================================== */
+
+void test_partial_io_sectors_and_poisoned_repairs() {
+    XorShift64 rng(UINT64_C(0x4B49425345435436));
+
+    for (uint64_t sb_u64 : {UINT64_C(32768), UINT64_C(65536)}) {
+        const std::size_t sb = static_cast<std::size_t>(sb_u64);
+        for (LynxProfile prof : {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6),
+                                 static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6)}) {
+            const lynx_config_t cfg = (prof == LYNX_PROFILE_SHARED16_R6)
+                                          ? lynx::make_shared16_r6_config(10u, sb_u64)
+                                          : lynx::make_flat64_r6_config(10u, sb_u64);
+            lynx_info_t info = lynx::zero_init<lynx_info_t>();
+            REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+            AlignedMem plan_mem(static_cast<std::size_t>(info.plan_bytes));
+            LynxPlan* plan = nullptr;
+            REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.size, &plan) == LYNX_SUCCESS);
+
+            std::vector<AlignedMem> sh(16u);
+            std::vector<lynx_ro_t>  d_ro(10u);
+            std::vector<lynx_rw_t>  p_rw(6u);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                sh[i].reset(sb);
+                if (i < 10u) { rng.fill(sh[i].ptr, sb); d_ro[i] = {sh[i].ptr, sb}; }
+                else          { p_rw[i - 10u] = {sh[i].ptr, sb}; }
+            }
+            lynx_need_t need = lynx::zero_init<lynx_need_t>();
+            REQUIRE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 16u, &need) == LYNX_SUCCESS);
+            AlignedMem ews(need.workspace_bytes);
+            lynx_in_t ein = lynx::zero_init<lynx_in_t>();
+            ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro.data(); ein.count = 10u;
+            lynx_out_t eout = lynx::zero_init<lynx_out_t>();
+            eout.buffers = p_rw.data(); eout.count = 6u;
+            lynx_exec_t ex = lynx::zero_init<lynx_exec_t>();
+            ex.workers = 1u; ex.workspace = {ews.ptr, ews.size};
+            REQUIRE(lynx_encode(plan, &ein, &eout, &ex) == LYNX_SUCCESS);
+
+            /* 5A: All 16/16 1-loss targets with 0xDE guard bands & exact 4 KiB sector checks! */
+            uint64_t sum_data_sectors = 0u;
+            for (uint32_t f = 0u; f < 16u; ++f) {
+                lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>(); rreq.objective = LYNX_MIN_BYTES; rreq.trust = LYNX_TRUST_INPUTS;
+                rreq.method = LYNX_SINGLE;
+                mask_set_bit(&rreq.unavailable, f);
+                mask_set_bit(&rreq.wanted, f);
+
+                lynx_build_t bnd = lynx::zero_init<lynx_build_t>();
+                bnd.mode = LYNX_BOUND;
+                REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+                AlignedMem stm(bnd.storage_bytes), scm(bnd.scratch_bytes);
+                bnd.mode = LYNX_BUILD; bnd.storage = {stm.ptr, stm.size}; bnd.scratch = {scm.ptr, scm.size};
+                REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+
+                lynx_io_info_t ioi = lynx::zero_init<lynx_io_info_t>();
+                REQUIRE(lynx_io_plan_info(bnd.plan, &ioi) == LYNX_SUCCESS);
+                REQUIRE((ioi.physical_bytes % 4096u) == 0u);
+                const uint64_t sec4k = ioi.physical_bytes / 4096u;
+
+                if (prof == LYNX_PROFILE_SHARED16_R6) {
+                    /* Exact 3.50 S logical across ALL 16 drives, <= 2 extents, 36 sec @ 32K, 56 sec @ 64K! */
+                    REQUIRE(ioi.helper_count == 13u);
+                    REQUIRE(ioi.logical_bytes * 2u == 7u * sb_u64);
+                    REQUIRE(ioi.max_helper_extents <= 2u);
+                    REQUIRE(sec4k == ((sb_u64 == 32768u) ? 36u : 56u));
+                } else if (f < 10u) {
+                    REQUIRE(ioi.max_helper_extents <= 2u);
+                    sum_data_sectors += sec4k;
+                }
+
+                std::vector<AlignedMem> sbuf(ioi.source_count);
+                std::vector<lynx_ro_t>  sro(ioi.source_count);
+                for (std::size_t s = 0u; s < ioi.source_count; ++s) {
+                    const lynx_source_t& sd = ioi.sources[s];
+                    REQUIRE(sd.node != f);
+                    const std::size_t len = static_cast<std::size_t>(sd.len);
+                    sbuf[s].reset(len + 128u, 0xDEu);
+                    if (sd.off < sb) {
+                        const std::size_t rem = sb - static_cast<std::size_t>(sd.off);
+                        const std::size_t cp  = (len < rem) ? len : rem;
+                        std::memcpy(sbuf[s].ptr + 64u, sh[sd.node].ptr + sd.off, cp);
+                    }
+                    sro[s] = {sbuf[s].ptr + 64u, len};
+                }
+                AlignedMem out_f(sb, 0xDEu);
+                lynx_rw_t orw = {out_f.ptr, sb};
+                REQUIRE(lynx_requirements(plan, LYNX_OP_REPAIR, bnd.plan, nullptr, 1u, ioi.source_count, &need) == LYNX_SUCCESS);
+                AlignedMem rws(need.workspace_bytes, 0xDEu);
+                lynx_in_t rin = lynx::zero_init<lynx_in_t>();
+                rin.space = LYNX_SOURCE_SLOTS; rin.buffers = sro.data(); rin.count = sro.size();
+                rin.binding = &ioi.binding_hash;
+                lynx_out_t rout = lynx::zero_init<lynx_out_t>();
+                rout.buffers = &orw; rout.count = 1u;
+                ex.workspace = {rws.ptr, rws.size};
+                REQUIRE(lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex) == LYNX_SUCCESS);
+                REQUIRE(std::memcmp(out_f.ptr, sh[f].ptr, sb) == 0);
+                lynx_io_plan_destroy(bnd.plan);
+            }
+            if (prof == LYNX_PROFILE_FLAT64_R6) {
+                REQUIRE(sum_data_sectors == ((sb_u64 == 32768u) ? 336u : 558u));
+            }
+
+            /* 5B: All 120/120 2-loss (LYNX_PAIR) pairs with 0xDE poison! */
+            if (sb_u64 == 32768u) {
+                uint64_t sum_pair_logical = 0u;
+                for (uint32_t f1 = 0u; f1 < 16u; ++f1) {
+                    for (uint32_t f2 = f1 + 1u; f2 < 16u; ++f2) {
+                        lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>(); rreq.objective = LYNX_MIN_BYTES; rreq.trust = LYNX_TRUST_INPUTS;
+                        rreq.method = LYNX_PAIR;
+                        mask_set_bit(&rreq.unavailable, f1);
+                        mask_set_bit(&rreq.unavailable, f2);
+                        mask_set_bit(&rreq.wanted, f1);
+                        mask_set_bit(&rreq.wanted, f2);
+
+                        lynx_build_t bnd = lynx::zero_init<lynx_build_t>();
+                        bnd.mode = LYNX_BOUND;
+                        REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+                        AlignedMem stm(bnd.storage_bytes), scm(bnd.scratch_bytes);
+                        bnd.mode = LYNX_BUILD; bnd.storage = {stm.ptr, stm.size}; bnd.scratch = {scm.ptr, scm.size};
+                        REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+
+                        lynx_io_info_t ioi = lynx::zero_init<lynx_io_info_t>();
+                        REQUIRE(lynx_io_plan_info(bnd.plan, &ioi) == LYNX_SUCCESS);
+                        sum_pair_logical += ioi.logical_bytes;
+
+                        std::vector<AlignedMem> sbuf(ioi.source_count);
+                        std::vector<lynx_ro_t>  sro(ioi.source_count);
+                        for (std::size_t s = 0u; s < ioi.source_count; ++s) {
+                            const lynx_source_t& sd = ioi.sources[s];
+                            REQUIRE(sd.node != f1 && sd.node != f2);
+                            const std::size_t len = static_cast<std::size_t>(sd.len);
+                            sbuf[s].reset(len + 128u, 0xDEu);
+                            if (sd.off < sb) {
+                                const std::size_t rem = sb - static_cast<std::size_t>(sd.off);
+                                const std::size_t cp  = (len < rem) ? len : rem;
+                                std::memcpy(sbuf[s].ptr + 64u, sh[sd.node].ptr + sd.off, cp);
+                            }
+                            sro[s] = {sbuf[s].ptr + 64u, len};
+                        }
+                        AlignedMem o1(sb, 0xDEu), o2(sb, 0xDEu);
+                        lynx_rw_t orw[2] = {{o1.ptr, sb}, {o2.ptr, sb}};
+                        REQUIRE(lynx_requirements(plan, LYNX_OP_REPAIR, bnd.plan, nullptr, 1u, ioi.source_count, &need) == LYNX_SUCCESS);
+                        AlignedMem rws(need.workspace_bytes, 0xDEu);
+                        lynx_in_t rin = lynx::zero_init<lynx_in_t>();
+                        rin.space = LYNX_SOURCE_SLOTS; rin.buffers = sro.data(); rin.count = sro.size();
+                        rin.binding = &ioi.binding_hash;
+                        lynx_out_t rout = lynx::zero_init<lynx_out_t>();
+                        rout.buffers = orw; rout.count = 2u;
+                        ex.workspace = {rws.ptr, rws.size};
+                        REQUIRE(lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex) == LYNX_SUCCESS);
+                        REQUIRE(std::memcmp(o1.ptr, sh[f1].ptr, sb) == 0);
+                        REQUIRE(std::memcmp(o2.ptr, sh[f2].ptr, sb) == 0);
+                        lynx_io_plan_destroy(bnd.plan);
+                    }
+                }
+                if (prof == LYNX_PROFILE_SHARED16_R6) {
+                    REQUIRE(sum_pair_logical == 760u * sb_u64);
+                }
+            }
+            lynx_plan_destroy(plan);
+        }
+    }
+
+    /* 5C: Straggler-bypass slow_mask check on SHARED16_R6 18+6: */
+    {
+        const lynx_config_t cfg = lynx::make_shared16_r6_config(18u, 32768u);
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        AlignedMem pm(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pm.ptr, pm.size, &plan) == LYNX_SUCCESS);
+
+        lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>(); rreq.objective = LYNX_MIN_BYTES; rreq.trust = LYNX_TRUST_INPUTS;
+        rreq.method = LYNX_SINGLE;
+        mask_set_bit(&rreq.unavailable, 0u);
+        mask_set_bit(&rreq.wanted, 0u);
+        mask_set_bit(&rreq.slow, 18u);
+        mask_set_bit(&rreq.slow, 19u);
+
+        lynx_build_t bnd = lynx::zero_init<lynx_build_t>();
+        bnd.mode = LYNX_BOUND;
+        REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+        AlignedMem stm(bnd.storage_bytes), scm(bnd.scratch_bytes);
+        bnd.mode = LYNX_BUILD; bnd.storage = {stm.ptr, stm.size}; bnd.scratch = {scm.ptr, scm.size};
+        REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+
+        lynx_io_info_t ioi = lynx::zero_init<lynx_io_info_t>();
+        REQUIRE(lynx_io_plan_info(bnd.plan, &ioi) == LYNX_SUCCESS);
+        REQUIRE(!mask_has_bit(ioi.helpers, 18u));
+        REQUIRE(!mask_has_bit(ioi.helpers, 19u));
+        lynx_io_plan_destroy(bnd.plan);
+        lynx_plan_destroy(plan);
+    }
+}
+
+/* ========================================================================== */
+/* 6. Bounded-Distance Silent Error Healing (2e + s <= 6) & A3 VTC Atomicity  */
+/* ========================================================================== */
+
+void test_bdd_and_vtc_atomicity() {
+    XorShift64 rng(UINT64_C(0xBDD2E50656544301));
+
+    for (LynxProfile prof : {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6),
+                             static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6)}) {
+        const uint64_t sb_u64 = 4096u;
+        const std::size_t sb  = 4096u;
+        const lynx_config_t cfg = (prof == LYNX_PROFILE_SHARED16_R6)
+                                      ? lynx::make_shared16_r6_config(10u, sb_u64)
+                                      : lynx::make_flat64_r6_config(10u, sb_u64);
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        AlignedMem pm(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pm.ptr, pm.size, &plan) == LYNX_SUCCESS);
+
+        std::vector<AlignedMem> ref(16u);
+        std::vector<lynx_ro_t>  d_ro(10u);
+        std::vector<lynx_rw_t>  p_rw(6u);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            ref[i].reset(sb);
+            if (i < 10u) { rng.fill(ref[i].ptr, sb); d_ro[i] = {ref[i].ptr, sb}; }
+            else          { p_rw[i - 10u] = {ref[i].ptr, sb}; }
+        }
+        lynx_need_t need = lynx::zero_init<lynx_need_t>();
+        REQUIRE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 16u, &need) == LYNX_SUCCESS);
+        AlignedMem ews(need.workspace_bytes);
+        lynx_in_t ein = lynx::zero_init<lynx_in_t>();
+        ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro.data(); ein.count = 10u;
+        lynx_out_t eout = lynx::zero_init<lynx_out_t>();
+        eout.buffers = p_rw.data(); eout.count = 6u;
+        lynx_exec_t ex = lynx::zero_init<lynx_exec_t>();
+        ex.workers = 1u; ex.workspace = {ews.ptr, ews.size};
+        REQUIRE(lynx_encode(plan, &ein, &eout, &ex) == LYNX_SUCCESS);
+
+        REQUIRE(lynx_requirements(plan, LYNX_OP_DIGEST, nullptr, nullptr, 1u, 10u, &need) == LYNX_SUCCESS);
+        AlignedMem dig_ws(need.workspace_bytes);
+        ex.workspace = {dig_ws.ptr, dig_ws.size};
+        lynx_hash_t golden_digest{};
+        REQUIRE(lynx_digest(plan, &ein, 42u, 7u, nullptr, &golden_digest, &ex) == LYNX_SUCCESS);
+
+        lynx_ec_t ec = lynx::zero_init<lynx_ec_t>();
+        ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+        REQUIRE(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, 16u, &need) == LYNX_SUCCESS);
+        AlignedMem cws(need.workspace_bytes);
+
+        auto clone_stripe = [&](std::vector<AlignedMem>& work, std::vector<lynx_rw_t>& rw) {
+            work.resize(16u);
+            rw.resize(16u);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                work[i].reset(sb);
+                std::memcpy(work[i].ptr, ref[i].ptr, sb);
+                rw[i] = {work[i].ptr, sb};
+            }
+        };
+
+        /* Case A: e = 3 unknown silent corruptions at disjoint offsets, s = 0 */
+        {
+            std::vector<AlignedMem> work;
+            std::vector<lynx_rw_t>  rw;
+            clone_stripe(work, rw);
+            work[1].ptr[17]        ^= 0x01u;
+            work[6].ptr[sb - 33u]  ^= 0x80u;
+            work[13].ptr[sb / 2u]  ^= 0x55u;
+
+            lynx_integrity_t auth = lynx::zero_init<lynx_integrity_t>();
+            auth.scheme = LYNX_STRIPE_SHA256;
+            auth.stripe_id = 42u;
+            auth.generation = 7u;
+            auth.expected_digest = golden_digest;
+
+            lynx_out_t nodes = lynx::zero_init<lynx_out_t>();
+            nodes.buffers = rw.data(); nodes.count = 16u;
+            lynx_error_report_t rep = lynx::zero_init<lynx_error_report_t>();
+            ex.workspace = {cws.ptr, cws.size};
+            ex.auth = &auth;
+            REQUIRE(lynx_correct(plan, &ec, &nodes, &rep, &ex) == LYNX_SUCCESS);
+            REQUIRE(rep.errors == 3u && rep.erasures == 0u && rep.authenticated == 1u);
+            REQUIRE(mask_has_bit(rep.error_nodes, 1u) &&
+                    mask_has_bit(rep.error_nodes, 6u) &&
+                    mask_has_bit(rep.error_nodes, 13u));
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                REQUIRE(std::memcmp(work[i].ptr, ref[i].ptr, sb) == 0);
+            }
+        }
+
+        /* Case B: e = 2 silent corruptions + s = 2 known erasures (2*2 + 2 == 6) */
+        {
+            std::vector<AlignedMem> work;
+            std::vector<lynx_rw_t>  rw;
+            clone_stripe(work, rw);
+            std::memset(work[0].ptr, 0xEE, sb);
+            std::memset(work[11].ptr, 0xEE, sb);
+            work[4].ptr[513]   ^= 0x40u;
+            work[15].ptr[3900] ^= 0x02u;
+
+            lynx_ec_t ec2 = lynx::zero_init<lynx_ec_t>();
+            ec2.mode = LYNX_EC_BOUNDED_DISTANCE;
+            mask_set_bit(&ec2.erased, 0u);
+            mask_set_bit(&ec2.erased, 11u);
+
+            lynx_out_t nodes = lynx::zero_init<lynx_out_t>();
+            nodes.buffers = rw.data(); nodes.count = 16u;
+            lynx_error_report_t rep = lynx::zero_init<lynx_error_report_t>();
+            ex.workspace = {cws.ptr, cws.size};
+            ex.auth = nullptr;
+            REQUIRE(lynx_correct(plan, &ec2, &nodes, &rep, &ex) == LYNX_SUCCESS);
+            REQUIRE(rep.errors == 2u && rep.erasures == 2u);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                REQUIRE(std::memcmp(work[i].ptr, ref[i].ptr, sb) == 0);
+            }
+        }
+
+        /* Case C: Tampered A3 VTC SHA-256 MUST return LYNX_INTEGRITY_FAILURE with ZERO caller bytes mutated */
+        {
+            std::vector<AlignedMem> work, snap;
+            std::vector<lynx_rw_t>  rw;
+            clone_stripe(work, rw);
+            work[2].ptr[100] ^= 0x33u;
+            snap.resize(16u);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                snap[i].reset(sb);
+                std::memcpy(snap[i].ptr, work[i].ptr, sb);
+            }
+
+            lynx_integrity_t bad_auth = lynx::zero_init<lynx_integrity_t>();
+            bad_auth.scheme = LYNX_STRIPE_SHA256;
+            bad_auth.stripe_id = 42u;
+            bad_auth.generation = 7u;
+            bad_auth.expected_digest = golden_digest;
+            bad_auth.expected_digest.bytes[0] ^= 0x01u;
+
+            lynx_out_t nodes = lynx::zero_init<lynx_out_t>();
+            nodes.buffers = rw.data(); nodes.count = 16u;
+            lynx_error_report_t rep = lynx::zero_init<lynx_error_report_t>();
+            ex.workspace = {cws.ptr, cws.size};
+            ex.auth = &bad_auth;
+            REQUIRE(lynx_correct(plan, &ec, &nodes, &rep, &ex) == LYNX_INTEGRITY_FAILURE);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                REQUIRE(std::memcmp(work[i].ptr, snap[i].ptr, sb) == 0);
+            }
+        }
+
+        /* Case D: e = 4 uncorrectable silent corruptions MUST return LYNX_UNCORRECTABLE with ZERO mutation */
+        {
+            std::vector<AlignedMem> work, snap;
+            std::vector<lynx_rw_t>  rw;
+            clone_stripe(work, rw);
+            work[0].ptr[10] ^= 0x11u;
+            work[3].ptr[20] ^= 0x22u;
+            work[7].ptr[30] ^= 0x44u;
+            work[12].ptr[40] ^= 0x88u;
+            snap.resize(16u);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                snap[i].reset(sb);
+                std::memcpy(snap[i].ptr, work[i].ptr, sb);
+            }
+            lynx_out_t nodes = lynx::zero_init<lynx_out_t>();
+            nodes.buffers = rw.data(); nodes.count = 16u;
+            lynx_error_report_t rep = lynx::zero_init<lynx_error_report_t>();
+            ex.workspace = {cws.ptr, cws.size};
+            ex.auth = nullptr;
+            REQUIRE(lynx_correct(plan, &ec, &nodes, &rep, &ex) == LYNX_UNCORRECTABLE);
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                REQUIRE(std::memcmp(work[i].ptr, snap[i].ptr, sb) == 0);
+            }
+        }
+
+        lynx_plan_destroy(plan);
+    }
+}
+
+/* ========================================================================== */
+/* 7. Mandatory Negative Singular Algebraic Controls & --wrap=malloc Audit    */
+/* ========================================================================== */
+
+void test_negative_singular_controls_and_zero_alloc() {
+    /*
+     * Negative Control A:
+     *   1-byte Shared16-r6 with c = 0x07 at erasure support E = {0, 2, 4, 7, 11, 13}
+     *   is SINGULAR (rank 95 < 96)!
+     */
+    {
+        const uint8_t c = 0x07u;
+        const uint32_t E[6] = {0u, 2u, 4u, 7u, 11u, 13u};
+        std::vector<std::vector<uint8_t>> H(96u, std::vector<uint8_t>(96u, 0u));
+        for (uint32_t ci = 0u; ci < 6u; ++ci) {
+            const uint32_t nd = E[ci];
+            const uint32_t g  = nd / 4u;
+            const uint32_t j  = nd & 3u;
+            const uint32_t st = ((g & 1u) != 0u) ? 4u : 1u;
+            for (uint32_t z = 0u; z < 16u; ++z) {
+                const uint32_t t = (z / st) & 3u;
+                if (j == t) {
+                    for (uint32_t r = 0u; r < 6u; ++r) {
+                        H[z * 6u + r][ci * 16u + z] ^= gf256_pow_oracle(static_cast<uint8_t>(nd), r);
+                    }
+                } else {
+                    const uint32_t peer = 4u * g + t;
+                    const uint32_t zp   = static_cast<uint32_t>(
+                        static_cast<int32_t>(z) +
+                        (static_cast<int32_t>(j) - static_cast<int32_t>(t)) * static_cast<int32_t>(st));
+                    for (uint32_t r = 0u; r < 6u; ++r) {
+                        H[z * 6u + r][ci * 16u + z]  ^= gf256_mul_oracle(gf256_pow_oracle(static_cast<uint8_t>(nd), r), static_cast<uint8_t>(1u ^ c));
+                        H[zp * 6u + r][ci * 16u + z] ^= gf256_mul_oracle(gf256_pow_oracle(static_cast<uint8_t>(peer), r), c);
+                    }
+                }
+            }
+        }
+        const uint32_t rk_bad = gf256_rank_oracle(H, 96u, 96u);
+        REQUIRE(rk_bad == 95u);
+    }
+
+    /*
+     * Negative Control B:
+     *   Flat6 16+6 with naive Cauchy outer matrix G[p][j] = inv((16 + p) ^ j) + E_2 (a0 = 0x20)
+     *   at erasure support E = {0, 5, 9, 13, 18, 19} is SINGULAR (rank < 72)!
+     */
+    {
+        const uint32_t K = 16u;
+        const uint8_t a0 = 0x20u;
+        const uint32_t E[6] = {0u, 5u, 9u, 13u, 18u, 19u};
+        uint8_t V_cau[6][22]{};
+        for (uint32_t p = 0u; p < 6u; ++p) {
+            for (uint32_t j = 0u; j < K; ++j) {
+                V_cau[p][j] = gf256_inv_oracle(static_cast<uint8_t>((K + p) ^ j));
+            }
+            V_cau[p][K + p] = 1u;
+        }
+        std::vector<std::vector<uint8_t>> H(72u, std::vector<uint8_t>(72u, 0u));
+        for (uint32_t ci = 0u; ci < 6u; ++ci) {
+            const uint32_t nd = E[ci];
+            for (uint32_t t = 0u; t < 6u; ++t) {
+                for (uint32_t r = 0u; r < 6u; ++r) {
+                    const uint8_t v = V_cau[r][nd];
+                    const uint32_t eq = (t * 6u + r) * 2u;
+                    H[eq + 0u][ci * 12u + 2u * t + 0u] ^= v;
+                    H[eq + 1u][ci * 12u + 2u * t + 1u] ^= v;
+                }
+            }
+            if (nd < K) {
+                const uint32_t g = nd % 6u;
+                for (uint32_t p = 0u; p < 6u; ++p) {
+                    const uint32_t eq = (g * 6u + p) * 2u;
+                    H[eq + 0u][ci * 12u + 2u * p + 1u] ^= a0;
+                    H[eq + 1u][ci * 12u + 2u * p + 0u] ^= 1u;
+                    H[eq + 1u][ci * 12u + 2u * p + 1u] ^= 1u;
+                }
+            }
+        }
+        const uint32_t rk_bad = gf256_rank_oracle(H, 72u, 72u);
+        REQUIRE(rk_bad < 72u);
+    }
+
+    /*
+     * 23-Symbol -Wl,--wrap=malloc/... Zero-Hot-Alloc Audit across BOTH Profiles:
+     */
+#if defined(LYNX_BENCH_WRAP_ALLOC) && LYNX_BENCH_WRAP_ALLOC && defined(__linux__)
+    const lynx_bench::AllocPositiveControl pos = lynx_bench::run_alloc_positive_control();
+    REQUIRE(pos.hooks_compiled && pos.total_count == 3ULL);
+#endif
+
+    for (LynxProfile prof : {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6),
+                             static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6)}) {
+        const lynx_config_t cfg = (prof == LYNX_PROFILE_SHARED16_R6)
+                                      ? lynx::make_shared16_r6_config(16u, 32768u)
+                                      : lynx::make_flat64_r6_config(16u, 32768u);
+        const std::size_t sb = 32768u;
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        AlignedMem pm(static_cast<std::size_t>(info.plan_bytes));
+
+        std::vector<AlignedMem> sh(22u);
+        std::vector<lynx_ro_t>  d_ro(16u), all_ro(22u);
+        std::vector<lynx_rw_t>  p_rw(6u);
+        for (uint32_t i = 0u; i < 22u; ++i) {
+            sh[i].reset(sb, static_cast<uint8_t>(i + 1u));
+            all_ro[i] = {sh[i].ptr, sb};
+            if (i < 16u) d_ro[i] = {sh[i].ptr, sb};
+            else         p_rw[i - 16u] = {sh[i].ptr, sb};
+        }
+
+        AlignedMem ws(8u * 1024u * 1024u);
+        AlignedMem st_io(1024u * 1024u);
+        AlignedMem sc_io(4u * 1024u * 1024u);
+        AlignedMem out6_mem[6];
+        lynx_rw_t  out6_rw[6];
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            out6_mem[i].reset(sb);
+            out6_rw[i] = {out6_mem[i].ptr, sb};
+        }
+        lynx_ro_t src_ro[352]{};
+
+        lynx_bench::alloc_audit_begin();
+        LynxPlan* plan = nullptr;
+        REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pm.ptr, pm.size, &plan) == LYNX_SUCCESS);
+
+        lynx_in_t ein = lynx::zero_init<lynx_in_t>();
+        ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro.data(); ein.count = 16u;
+        lynx_out_t eout = lynx::zero_init<lynx_out_t>();
+        eout.buffers = p_rw.data(); eout.count = 6u;
+        lynx_exec_t ex = lynx::zero_init<lynx_exec_t>();
+        ex.workers = 1u; ex.workspace = {ws.ptr, ws.size};
+        REQUIRE(lynx_encode(plan, &ein, &eout, &ex) == LYNX_SUCCESS);
+
+        lynx_in_t vin = lynx::zero_init<lynx_in_t>();
+        vin.space = LYNX_EXACT_SLOTS; vin.buffers = all_ro.data(); vin.count = 22u;
+        REQUIRE(lynx_verify(plan, &vin, &ex) == LYNX_SUCCESS);
+
+        const uint32_t E6[6] = {0u, 5u, 9u, 13u, 18u, 19u};
+        lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>(); rreq.objective = LYNX_MIN_BYTES; rreq.trust = LYNX_TRUST_INPUTS;
+        rreq.method = LYNX_FULL;
+        for (uint32_t e : E6) {
+            mask_set_bit(&rreq.unavailable, e);
+            mask_set_bit(&rreq.wanted, e);
+        }
+        lynx_build_t bnd = lynx::zero_init<lynx_build_t>();
+        bnd.mode = LYNX_BOUND;
+        REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+        REQUIRE(bnd.storage_bytes <= st_io.size && bnd.scratch_bytes <= sc_io.size);
+        bnd.mode = LYNX_BUILD;
+        bnd.storage = {st_io.ptr, bnd.storage_bytes};
+        bnd.scratch = {sc_io.ptr, bnd.scratch_bytes};
+        REQUIRE(lynx_plan_repair(plan, &rreq, nullptr, &bnd) == LYNX_SUCCESS);
+
+        lynx_io_info_t ioi = lynx::zero_init<lynx_io_info_t>();
+        REQUIRE(lynx_io_plan_info(bnd.plan, &ioi) == LYNX_SUCCESS);
+        for (std::size_t s = 0u; s < ioi.source_count; ++s) {
+            src_ro[s] = {sh[ioi.sources[s].node].ptr + ioi.sources[s].off,
+                         static_cast<std::size_t>(ioi.sources[s].len)};
+        }
+        lynx_in_t rin = lynx::zero_init<lynx_in_t>();
+        rin.space = LYNX_SOURCE_SLOTS; rin.buffers = src_ro; rin.count = ioi.source_count;
+        rin.binding = &ioi.binding_hash;
+        lynx_out_t rout = lynx::zero_init<lynx_out_t>();
+        rout.buffers = out6_rw; rout.count = 6u;
+        REQUIRE(lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex) == LYNX_SUCCESS);
+
+        lynx_io_plan_destroy(bnd.plan);
+        lynx_plan_destroy(plan);
+        const lynx_bench::AllocWindowCounts cnt = lynx_bench::alloc_audit_end();
+
+#if defined(LYNX_BENCH_WRAP_ALLOC) && LYNX_BENCH_WRAP_ALLOC && defined(__linux__)
+        REQUIRE(cnt.audit_enabled);
+        REQUIRE(cnt.heap_allocs == 0ULL);
+        REQUIRE(cnt.vm_syscalls == 0ULL);
+        REQUIRE(cnt.cumulative_requested_bytes == 0ULL);
+#else
+        (void)cnt;
+#endif
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            REQUIRE(std::memcmp(out6_mem[i].ptr, sh[E6[i]].ptr, sb) == 0);
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    std::printf("[clay_r6] 1/7 Wire descriptor, recommender & validation hygiene...\n");
+    test_wire_and_validation();
+
+    std::printf("[clay_r6] 2/7 Cross-ISA bit-exact differential equivalence...\n");
+    test_cross_isa_equivalence();
+
+    std::printf("[clay_r6] 3/7 Exhaustive 8,008 / 8,008 10+6 6-loss MDS (SHARED16_R6 & FLAT64_R6)...\n");
+    test_exhaustive_8008_mds(static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6));
+    test_exhaustive_8008_mds(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6));
+
+    std::printf("[clay_r6] 4/7 Multi-k scaling (6+6..18+6 & 6+6..24+6) & 8T parallel_for...\n");
+    test_multi_k_and_mt();
+
+    std::printf("[clay_r6] 5/7 Exhaustive 16/16 1-loss & 120/120 2-loss 0xDE-poisoned partial repairs & 4K sectors...\n");
+    test_partial_io_sectors_and_poisoned_repairs();
+
+    std::printf("[clay_r6] 6/7 Bounded-distance silent corruption healing (2e+s<=6) & A3 VTC atomicity...\n");
+    test_bdd_and_vtc_atomicity();
+
+    std::printf("[clay_r6] 7/7 Mandatory negative singular controls & 23-symbol --wrap=malloc 0-alloc audit...\n");
+    test_negative_singular_controls_and_zero_alloc();
+
+    std::printf("[clay_r6] ALL TESTS PASSED (%" PRIu64 " assertions verified, 0 failures)!\n", g_checks);
+    return 0;
+}

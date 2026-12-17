@@ -256,6 +256,10 @@ enum {
     LYNX_CLAY_MSR                      = 100,
     LYNX_CLAY_SHARED16                 = 101,
     LYNX_PROFILE_CLAY_SHARED16         = 101,
+    LYNX_PROFILE_SHARED16_R6           = 105,
+    LYNX_SHARED16_R6                   = 105,
+    LYNX_PROFILE_FLAT64_R6             = 106,
+    LYNX_FLAT64_R6                     = 106,
 
     /* TIER-A Family 2: Wide-Stripe Cyclic & Transposed Array MDS (6 active IDs). */
     LYNX_PROFILE_CYCLIC_DFT_G3         = 201,

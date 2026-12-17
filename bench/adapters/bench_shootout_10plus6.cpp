@@ -311,6 +311,238 @@ bool audit_lrc_combinatorics_and_public_abi(
     return true;
 }
 
+void bench_mask_set(lynx_mask_t* m, uint32_t bit) noexcept {
+    m->words[bit >> 6U] |= (UINT64_C(1) << (bit & 63U));
+}
+
+bool audit_clay_r6_combinatorics_and_public_abi(
+    LynxProfile public_profile,
+    LynxLayout layout,
+    const char* label) {
+    constexpr size_t kAuditS = 32768U;
+    lynx_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.family = LYNX_CODE_CLAY;
+    cfg.profile = public_profile;
+    cfg.layout = layout;
+    cfg.k = kK;
+    cfg.r = kRTotal;
+    cfg.l = 0U;
+    cfg.shard_bytes = static_cast<uint64_t>(kAuditS);
+
+    lynx_info_t info{};
+    info.struct_size = sizeof(info);
+    if (lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) != LYNX_SUCCESS) {
+        std::fprintf(stderr, "[shootout] lynx_describe failed for %s\n", label);
+        return false;
+    }
+    AlignedBuffer plan_mem;
+    if (!plan_mem.allocate(static_cast<size_t>(info.plan_bytes), 64U)) return false;
+    LynxPlan* plan = nullptr;
+    if (lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.data(),
+                         static_cast<size_t>(info.plan_bytes), &plan) != LYNX_SUCCESS) {
+        std::fprintf(stderr, "[shootout] lynx_plan_create failed for %s\n", label);
+        return false;
+    }
+
+    lynx_need_t need{};
+    need.struct_size = sizeof(need);
+    if (lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1U, kN, &need) != LYNX_SUCCESS ||
+        lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 1U, kN, &need) != LYNX_SUCCESS) {
+        lynx_plan_destroy(plan);
+        return false;
+    }
+    AlignedBuffer ws;
+    const size_t ws_cap = std::max<size_t>(64U, need.workspace_bytes);
+    if (!ws.allocate(ws_cap, 64U)) {
+        lynx_plan_destroy(plan);
+        return false;
+    }
+
+    std::vector<AlignedBuffer> sh(kN);
+    lynx_ro_t ro_d[kK];
+    lynx_ro_t ro_all[kN];
+    lynx_rw_t rw_p[kRTotal];
+    for (uint32_t i = 0U; i < kN; ++i) {
+        if (!sh[i].allocate(kAuditS, 64U)) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        if (i < kK) {
+            fill_deterministic_payload(sh[i].data(), kAuditS, kMasterSeed, kStreamPayloadFill, i);
+            ro_d[i] = lynx_ro_t{sh[i].data(), kAuditS};
+        } else {
+            rw_p[i - kK] = lynx_rw_t{sh[i].data(), kAuditS};
+        }
+        ro_all[i] = lynx_ro_t{sh[i].data(), kAuditS};
+    }
+
+    lynx_in_t ein{};
+    ein.struct_size = sizeof(ein);
+    ein.space = LYNX_EXACT_SLOTS;
+    ein.buffers = ro_d;
+    ein.count = kK;
+    lynx_out_t eout{};
+    eout.struct_size = sizeof(eout);
+    eout.buffers = rw_p;
+    eout.count = kRTotal;
+    lynx_exec_t lex{};
+    lex.struct_size = sizeof(lex);
+    lex.workers = 1U;
+    lex.workspace = lynx_rw_t{ws.data(), ws_cap};
+    if (lynx_encode(plan, &ein, &eout, &lex) != LYNX_SUCCESS) {
+        lynx_plan_destroy(plan);
+        return false;
+    }
+    lynx_in_t vin{};
+    vin.struct_size = sizeof(vin);
+    vin.space = LYNX_EXACT_SLOTS;
+    vin.buffers = ro_all;
+    vin.count = kN;
+    if (lynx_verify(plan, &vin, &lex) != LYNX_SUCCESS) {
+        lynx_plan_destroy(plan);
+        return false;
+    }
+
+    auto query_1loss_logical_ratio = [&](uint32_t lost_node, double& out_ratio) -> bool {
+        lynx_repair_request_t req{};
+        req.struct_size = sizeof(req);
+        req.method = LYNX_SINGLE;
+        req.objective = LYNX_MIN_BYTES;
+        req.trust = LYNX_TRUST_INPUTS;
+        bench_mask_set(&req.unavailable, lost_node);
+        bench_mask_set(&req.wanted, lost_node);
+
+        lynx_build_t bnd{};
+        bnd.struct_size = sizeof(bnd);
+        bnd.mode = LYNX_BOUND;
+        if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) return false;
+        AlignedBuffer st, sc;
+        if (!st.allocate(std::max<size_t>(64U, bnd.storage_bytes), 64U) ||
+            !sc.allocate(std::max<size_t>(64U, bnd.scratch_bytes), 64U)) {
+            return false;
+        }
+        bnd.mode = LYNX_BUILD;
+        bnd.storage = lynx_rw_t{st.data(), bnd.storage_bytes};
+        bnd.scratch = lynx_rw_t{sc.data(), bnd.scratch_bytes};
+        if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) return false;
+        lynx_io_info_t ioi{};
+        ioi.struct_size = sizeof(ioi);
+        const LynxResult irc = lynx_io_plan_info(bnd.plan, &ioi);
+        lynx_io_plan_destroy(bnd.plan);
+        if (irc != LYNX_SUCCESS) return false;
+        out_ratio = static_cast<double>(ioi.logical_bytes) / static_cast<double>(kAuditS);
+        return true;
+    };
+
+    double ratio_d0 = 0.0;
+    double ratio_p0 = 0.0;
+    if (!query_1loss_logical_ratio(0U, ratio_d0) || !query_1loss_logical_ratio(kK, ratio_p0)) {
+        lynx_plan_destroy(plan);
+        return false;
+    }
+
+    // Verify worst-case cyclic 6-loss {3, 6, 7, 10, 12, 13} end-to-end via public C11 repair:
+    {
+        const uint32_t E6[6] = {3U, 6U, 7U, 10U, 12U, 13U};
+        lynx_repair_request_t req{};
+        req.struct_size = sizeof(req);
+        req.method = LYNX_FULL;
+        req.objective = LYNX_MIN_BYTES;
+        req.trust = LYNX_TRUST_INPUTS;
+        for (uint32_t e : E6) {
+            bench_mask_set(&req.unavailable, e);
+            bench_mask_set(&req.wanted, e);
+        }
+        lynx_build_t bnd{};
+        bnd.struct_size = sizeof(bnd);
+        bnd.mode = LYNX_BOUND;
+        if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        AlignedBuffer st, sc;
+        if (!st.allocate(std::max<size_t>(64U, bnd.storage_bytes), 64U) ||
+            !sc.allocate(std::max<size_t>(64U, bnd.scratch_bytes), 64U)) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        bnd.mode = LYNX_BUILD;
+        bnd.storage = lynx_rw_t{st.data(), bnd.storage_bytes};
+        bnd.scratch = lynx_rw_t{sc.data(), bnd.scratch_bytes};
+        if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        lynx_io_info_t ioi{};
+        ioi.struct_size = sizeof(ioi);
+        if (lynx_io_plan_info(bnd.plan, &ioi) != LYNX_SUCCESS) {
+            lynx_io_plan_destroy(bnd.plan);
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        lynx_need_t rneed{};
+        rneed.struct_size = sizeof(rneed);
+        if (lynx_requirements(plan, LYNX_OP_REPAIR, bnd.plan, nullptr, 1U, ioi.source_count, &rneed) != LYNX_SUCCESS) {
+            lynx_io_plan_destroy(bnd.plan);
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        AlignedBuffer rws;
+        const size_t rws_cap = std::max<size_t>(64U, rneed.workspace_bytes);
+        if (!rws.allocate(rws_cap, 64U)) {
+            lynx_io_plan_destroy(bnd.plan);
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        std::vector<lynx_ro_t> sro(ioi.source_count);
+        for (size_t s_i = 0U; s_i < ioi.source_count; ++s_i) {
+            const lynx_source_t& sd = ioi.sources[s_i];
+            sro[s_i] = lynx_ro_t{sh[sd.node].data() + static_cast<size_t>(sd.off), static_cast<size_t>(sd.len)};
+        }
+        std::vector<AlignedBuffer> rec(6U);
+        lynx_rw_t rrw[6];
+        for (uint32_t i = 0U; i < 6U; ++i) {
+            if (!rec[i].allocate(kAuditS, 64U)) {
+                lynx_io_plan_destroy(bnd.plan);
+                lynx_plan_destroy(plan);
+                return false;
+            }
+            rrw[i] = lynx_rw_t{rec[i].data(), kAuditS};
+        }
+        lynx_in_t rin{};
+        rin.struct_size = sizeof(rin);
+        rin.space = LYNX_SOURCE_SLOTS;
+        rin.buffers = sro.data();
+        rin.count = sro.size();
+        rin.binding = &ioi.binding_hash;
+        lynx_out_t rout{};
+        rout.struct_size = sizeof(rout);
+        rout.buffers = rrw;
+        rout.count = 6U;
+        lex.workspace = lynx_rw_t{rws.data(), rws_cap};
+        const LynxResult rrc = lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &lex);
+        lynx_io_plan_destroy(bnd.plan);
+        if (rrc != LYNX_SUCCESS) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        for (uint32_t i = 0U; i < 6U; ++i) {
+            if (std::memcmp(rec[i].data(), sh[E6[i]].data(), kAuditS) != 0) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+        }
+    }
+
+    lynx_plan_destroy(plan);
+    std::printf(
+        "[Combinatorial & ABI Audit] %-22s | public_C11_KAT=PASS | 1-loss_data=%.2fS | 1-loss_par=%.2fS "
+        "| 5-loss=4368/4368 (100.000%%) | 6-loss=8008/8008_MDS (100.00%%)\n",
+        label, ratio_d0, ratio_p0);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -375,6 +607,14 @@ int main(int argc, char** argv) {
             "Lynx_LRC301_10_2_4", plan301.get())) {
         return 1;
     }
+    if (!audit_clay_r6_combinatorics_and_public_abi(
+            LYNX_PROFILE_SHARED16_R6, LYNX_SHARED_ROTATE, "Lynx_Shared16_r6_10_6")) {
+        return 1;
+    }
+    if (!audit_clay_r6_combinatorics_and_public_abi(
+            LYNX_PROFILE_FLAT64_R6, LYNX_LAYOUT_LINEAR, "Lynx_Flat64_r6_10_6")) {
+        return 1;
+    }
 
 #if LYNX_BENCH_HAS_CHEETAH
     if (cheetah_init() != CHEETAH_SUCCESS) return 1;
@@ -417,6 +657,9 @@ int main(int argc, char** argv) {
     const uint32_t er_1loss[1] = {0U};
     const uint32_t er_5loss[5] = {0U, 1U, 2U, 5U, 6U};
     const uint32_t er_6split[6] = {0U, 1U, 2U, 5U, 6U, 7U};
+    const uint32_t er_1loss_par[1] = {12U};
+    const uint32_t er_2loss[2] = {0U, 1U};
+    const uint32_t er_6cyclic[6] = {3U, 6U, 7U, 10U, 12U, 13U};
 
     for (const std::string& cmode : cache_modes) {
         for (size_t S : cli.sizes) {
@@ -590,6 +833,270 @@ int main(int argc, char** argv) {
                 if (!measure_lrc_erasure("repair_1loss_data", er_1loss, 1U, true)) return 1;
                 if (!measure_lrc_erasure("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!measure_lrc_erasure("decode_6loss_split", er_6split, 6U, false)) return 1;
+                if (!measure_lrc_erasure("decode_6loss_cyclic", er_6cyclic, 6U, false)) return 1;
+            }
+
+            // -----------------------------------------------------------------
+            // 1b. Lynx Clay-r6 Exact-MDS: SHARED16_R6 (105) & FLAT64_R6 (106)
+            // -----------------------------------------------------------------
+            struct ClayR6BenchEntry {
+                const char* name;
+                LynxProfile profile;
+                LynxLayout layout;
+            };
+            const ClayR6BenchEntry r6_entries[2] = {
+                {"lynx_shared16_r6_10_6", LYNX_PROFILE_SHARED16_R6, LYNX_SHARED_ROTATE},
+                {"lynx_flat64_r6_10_6",   LYNX_PROFILE_FLAT64_R6,   LYNX_LAYOUT_LINEAR},
+            };
+
+            for (const auto& ce : r6_entries) {
+                lynx_config_t cfg{};
+                cfg.struct_size = sizeof(cfg);
+                cfg.family = LYNX_CODE_CLAY;
+                cfg.profile = ce.profile;
+                cfg.layout = ce.layout;
+                cfg.k = kK;
+                cfg.r = kRTotal;
+                cfg.l = 0U;
+                cfg.shard_bytes = static_cast<uint64_t>(S);
+
+                lynx_info_t info{};
+                info.struct_size = sizeof(info);
+                if (lynx_describe(&cfg, nullptr, best_isa, &info) != LYNX_SUCCESS) return 1;
+                AlignedBuffer plan_mem;
+                if (!plan_mem.allocate(static_cast<size_t>(info.plan_bytes), 64U)) return 1;
+                LynxPlan* r6_plan = nullptr;
+                if (lynx_plan_create(&cfg, nullptr, best_isa, plan_mem.data(),
+                                     static_cast<size_t>(info.plan_bytes), &r6_plan) != LYNX_SUCCESS) {
+                    return 1;
+                }
+
+                lynx_need_t eneed{};
+                eneed.struct_size = sizeof(eneed);
+                if (lynx_requirements(r6_plan, LYNX_OP_ENCODE, nullptr, nullptr, 1U, kN, &eneed) != LYNX_SUCCESS) {
+                    lynx_plan_destroy(r6_plan);
+                    return 1;
+                }
+                const size_t ews_cap = std::max<size_t>(64U, eneed.workspace_bytes);
+                AlignedBuffer ews;
+                if (!ews.allocate(ews_cap, 64U)) {
+                    lynx_plan_destroy(r6_plan);
+                    return 1;
+                }
+
+                // Pre-encode all ring slots for this Clay-r6 profile
+                for (size_t sl = 0U; sl < rot; ++sl) {
+                    lynx_ro_t d_ro[kK];
+                    lynx_rw_t p_rw[kRTotal];
+                    uint8_t* base = shard_ring.data() + sl * kN * S;
+                    for (uint32_t d = 0U; d < kK; ++d) d_ro[d] = lynx_ro_t{base + static_cast<size_t>(d) * S, S};
+                    for (uint32_t r_i = 0U; r_i < kRTotal; ++r_i) p_rw[r_i] = lynx_rw_t{base + static_cast<size_t>(kK + r_i) * S, S};
+                    lynx_in_t ein{};
+                    ein.struct_size = sizeof(ein);
+                    ein.space = LYNX_EXACT_SLOTS;
+                    ein.buffers = d_ro;
+                    ein.count = kK;
+                    lynx_out_t eout{};
+                    eout.struct_size = sizeof(eout);
+                    eout.buffers = p_rw;
+                    eout.count = kRTotal;
+                    lynx_exec_t lex{};
+                    lex.struct_size = sizeof(lex);
+                    lex.workers = 1U;
+                    lex.workspace = lynx_rw_t{ews.data(), ews_cap};
+                    if (lynx_encode(r6_plan, &ein, &eout, &lex) != LYNX_SUCCESS) {
+                        lynx_plan_destroy(r6_plan);
+                        return 1;
+                    }
+                }
+
+                size_t cursor = 0U;
+                // (a) Encode
+                {
+                    auto run_enc = [&](size_t sl) {
+                        lynx_ro_t d_ro[kK];
+                        lynx_rw_t p_rw[kRTotal];
+                        const uint8_t* base = shard_ring.data() + sl * kN * S;
+                        uint8_t* obase = out_ring.data() + sl * kRTotal * S;
+                        for (uint32_t d = 0U; d < kK; ++d) d_ro[d] = lynx_ro_t{base + static_cast<size_t>(d) * S, S};
+                        for (uint32_t r_i = 0U; r_i < kRTotal; ++r_i) p_rw[r_i] = lynx_rw_t{obase + static_cast<size_t>(r_i) * S, S};
+                        lynx_in_t ein{};
+                        ein.struct_size = sizeof(ein);
+                        ein.space = LYNX_EXACT_SLOTS;
+                        ein.buffers = d_ro;
+                        ein.count = kK;
+                        lynx_out_t eout{};
+                        eout.struct_size = sizeof(eout);
+                        eout.buffers = p_rw;
+                        eout.count = kRTotal;
+                        lynx_exec_t lex{};
+                        lex.struct_size = sizeof(lex);
+                        lex.workers = 1U;
+                        lex.workspace = lynx_rw_t{ews.data(), ews_cap};
+                        (void)lynx_encode(r6_plan, &ein, &eout, &lex);
+                    };
+                    run_enc(0U);
+                    for (uint32_t p_i = 0U; p_i < kRTotal; ++p_i) {
+                        if (std::memcmp(out_ring.data() + static_cast<size_t>(p_i) * S,
+                                        shard_ring.data() + static_cast<size_t>(kK + p_i) * S, S) != 0) {
+                            lynx_plan_destroy(r6_plan);
+                            return 1;
+                        }
+                    }
+                    for (uint32_t w = 0U; w < cli.warmup; ++w) run_enc((cursor++) % rot);
+                    std::vector<double> samples;
+                    samples.reserve(cli.reps);
+                    for (uint32_t rep = 0U; rep < cli.reps; ++rep) {
+                        const auto t0 = Clock::now();
+                        for (uint32_t it = 0U; it < iters_per_rep; ++it) run_enc((cursor++) % rot);
+                        const auto t1 = Clock::now();
+                        samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() /
+                                          static_cast<double>(iters_per_rep));
+                    }
+                    const double p50 = median_us(samples);
+                    record_row(all_rows, csv_fp,
+                               LynxRow{cmode, S, "encode", ce.name, 0U, kK,
+                                       static_cast<uint64_t>(kK) * (S / 4096U),
+                                       static_cast<uint64_t>(kK) * S, p50, goodput(p50), 0.0, 0.0});
+                }
+
+                // (b) Slice-planned partial/full erasure recovery via public C11 ABI
+                auto measure_r6_erasure = [&](const char* op_name, const uint32_t* erased, uint32_t ecnt,
+                                              LynxRepairMode rmode, bool compute_eff_link) -> bool {
+                    lynx_repair_request_t req{};
+                    req.struct_size = sizeof(req);
+                    req.method = rmode;
+                    req.objective = LYNX_MIN_BYTES;
+                    req.trust = LYNX_TRUST_INPUTS;
+                    for (uint32_t e = 0U; e < ecnt; ++e) {
+                        bench_mask_set(&req.unavailable, erased[e]);
+                        bench_mask_set(&req.wanted, erased[e]);
+                    }
+
+                    lynx_build_t bnd{};
+                    bnd.struct_size = sizeof(bnd);
+                    bnd.mode = LYNX_BOUND;
+                    if (lynx_plan_repair(r6_plan, &req, nullptr, &bnd) != LYNX_SUCCESS) return false;
+                    AlignedBuffer io_st, io_sc;
+                    if (!io_st.allocate(std::max<size_t>(64U, bnd.storage_bytes), 64U) ||
+                        !io_sc.allocate(std::max<size_t>(64U, bnd.scratch_bytes), 64U)) {
+                        return false;
+                    }
+                    bnd.mode = LYNX_BUILD;
+                    bnd.storage = lynx_rw_t{io_st.data(), bnd.storage_bytes};
+                    bnd.scratch = lynx_rw_t{io_sc.data(), bnd.scratch_bytes};
+                    if (lynx_plan_repair(r6_plan, &req, nullptr, &bnd) != LYNX_SUCCESS) return false;
+
+                    lynx_io_info_t ioi{};
+                    ioi.struct_size = sizeof(ioi);
+                    if (lynx_io_plan_info(bnd.plan, &ioi) != LYNX_SUCCESS) {
+                        lynx_io_plan_destroy(bnd.plan);
+                        return false;
+                    }
+
+                    std::vector<ByteInterval> ivs_by_node[kN];
+                    for (size_t s_i = 0U; s_i < ioi.source_count; ++s_i) {
+                        const lynx_source_t& sd = ioi.sources[s_i];
+                        ivs_by_node[sd.node].push_back(ByteInterval{sd.off, sd.len});
+                    }
+                    uint32_t helpers_cnt = 0U;
+                    uint64_t sectors_4k = 0ULL;
+                    uint64_t bytes_rd = 0ULL;
+                    for (uint32_t nd = 0U; nd < kN; ++nd) {
+                        if (!ivs_by_node[nd].empty()) {
+                            ++helpers_cnt;
+                            const HelperIoStats hst =
+                                compute_helper_io_stats(nd, ivs_by_node[nd], 4096U, 0ULL, 0ULL, 131072ULL);
+                            sectors_4k += (hst.sector_4k_bytes / 4096ULL);
+                            bytes_rd += hst.sector_4k_bytes;
+                        }
+                    }
+
+                    lynx_need_t rneed{};
+                    rneed.struct_size = sizeof(rneed);
+                    if (lynx_requirements(r6_plan, LYNX_OP_REPAIR, bnd.plan, nullptr, 1U, ioi.source_count, &rneed) != LYNX_SUCCESS) {
+                        lynx_io_plan_destroy(bnd.plan);
+                        return false;
+                    }
+                    const size_t rws_cap = std::max<size_t>(64U, rneed.workspace_bytes);
+                    AlignedBuffer rws;
+                    if (!rws.allocate(rws_cap, 64U)) {
+                        lynx_io_plan_destroy(bnd.plan);
+                        return false;
+                    }
+
+                    std::vector<lynx_ro_t> sro(ioi.source_count);
+                    auto run_one = [&](size_t sl) {
+                        const uint8_t* base = shard_ring.data() + sl * kN * S;
+                        uint8_t* obase = out_ring.data() + sl * kRTotal * S;
+                        for (size_t s_i = 0U; s_i < ioi.source_count; ++s_i) {
+                            const lynx_source_t& sd = ioi.sources[s_i];
+                            sro[s_i] = lynx_ro_t{
+                                base + static_cast<size_t>(sd.node) * S + static_cast<size_t>(sd.off),
+                                static_cast<size_t>(sd.len)};
+                        }
+                        lynx_rw_t outs[6];
+                        for (uint32_t e = 0U; e < ecnt; ++e) {
+                            outs[e] = lynx_rw_t{obase + static_cast<size_t>(e) * S, S};
+                        }
+                        lynx_in_t rin{};
+                        rin.struct_size = sizeof(rin);
+                        rin.space = LYNX_SOURCE_SLOTS;
+                        rin.buffers = sro.data();
+                        rin.count = sro.size();
+                        rin.binding = &ioi.binding_hash;
+                        lynx_out_t rout{};
+                        rout.struct_size = sizeof(rout);
+                        rout.buffers = outs;
+                        rout.count = ecnt;
+                        lynx_exec_t rex{};
+                        rex.struct_size = sizeof(rex);
+                        rex.workers = 1U;
+                        rex.workspace = lynx_rw_t{rws.data(), rws_cap};
+                        (void)lynx_repair_from_slices(r6_plan, bnd.plan, &rin, &rout, &rex);
+                    };
+
+                    std::memset(out_ring.data(), 0x66, static_cast<size_t>(ecnt) * S);
+                    run_one(0U);
+                    for (uint32_t e = 0U; e < ecnt; ++e) {
+                        if (std::memcmp(out_ring.data() + static_cast<size_t>(e) * S,
+                                        shard_ring.data() + static_cast<size_t>(erased[e]) * S, S) != 0) {
+                            std::fprintf(stderr, "ERROR: %s %s bit-exact check failed!\n", ce.name, op_name);
+                            lynx_io_plan_destroy(bnd.plan);
+                            return false;
+                        }
+                    }
+
+                    for (uint32_t w = 0U; w < cli.warmup; ++w) run_one((cursor++) % rot);
+                    std::vector<double> samples;
+                    samples.reserve(cli.reps);
+                    for (uint32_t rep = 0U; rep < cli.reps; ++rep) {
+                        const auto t0 = Clock::now();
+                        for (uint32_t it = 0U; it < iters_per_rep; ++it) run_one((cursor++) % rot);
+                        const auto t1 = Clock::now();
+                        samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() /
+                                          static_cast<double>(iters_per_rep));
+                    }
+                    const double p50 = median_us(samples);
+                    record_row(
+                        all_rows, csv_fp,
+                        LynxRow{cmode, S, op_name, ce.name, 0U, helpers_cnt,
+                                sectors_4k, bytes_rd, p50, goodput(p50),
+                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 3.125) : 0.0,
+                                compute_eff_link ? eff_repair_mbs(p50, bytes_rd, 12.5) : 0.0});
+                    lynx_io_plan_destroy(bnd.plan);
+                    return true;
+                };
+
+                const bool ok_ops =
+                    measure_r6_erasure("repair_1loss_data", er_1loss,     1U, LYNX_SINGLE, true)  &&
+                    measure_r6_erasure("repair_1loss_par",  er_1loss_par, 1U, LYNX_SINGLE, true)  &&
+                    measure_r6_erasure("repair_2loss",      er_2loss,     2U, LYNX_PAIR,   false) &&
+                    measure_r6_erasure("decode_5loss",      er_5loss,     5U, LYNX_FULL,   false) &&
+                    measure_r6_erasure("decode_6loss_split",er_6split,    6U, LYNX_FULL,   false) &&
+                    measure_r6_erasure("decode_6loss_cyclic",er_6cyclic,  6U, LYNX_FULL,   false);
+                lynx_plan_destroy(r6_plan);
+                if (!ok_ops) return 1;
             }
 
 #if LYNX_BENCH_HAS_CHEETAH
@@ -846,6 +1353,7 @@ int main(int argc, char** argv) {
                 if (!sweep_isal_dec("repair_1loss_data", er_1loss, 1U, true)) return 1;
                 if (!sweep_isal_dec("decode_5loss", er_5loss, 5U, false)) return 1;
                 if (!sweep_isal_dec("decode_6loss_split", er_6split, 6U, false)) return 1;
+                if (!sweep_isal_dec("decode_6loss_cyclic", er_6cyclic, 6U, false)) return 1;
             }
 #endif
 

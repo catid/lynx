@@ -32,6 +32,7 @@ def parse_sources(root: Path) -> dict[str, list[str]]:
         "CMakeLists.txt",
         "cmake/kernels.cmake",
         "cmake/track_clay.cmake",
+        "cmake/track_clay_r6.cmake",
         "cmake/track_cyclic.cmake",
         "cmake/track_lrc.cmake",
     ]

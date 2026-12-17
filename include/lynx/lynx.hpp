@@ -201,6 +201,36 @@ template <class T>
     return c;
 }
 
+[[nodiscard]] constexpr lynx_config_t make_shared16_r6_config(
+    uint32_t   k,
+    uint64_t   shard_bytes,
+    LynxLayout layout = static_cast<LynxLayout>(LYNX_SHARED_ROTATE)) noexcept {
+    lynx_config_t c = zero_init<lynx_config_t>();
+    c.family      = static_cast<LynxCode>(LYNX_CODE_CLAY);
+    c.profile     = static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6);
+    c.layout      = layout;
+    c.k           = k;
+    c.r           = 6u;
+    c.l           = 0u;
+    c.shard_bytes = shard_bytes;
+    return c;
+}
+
+[[nodiscard]] constexpr lynx_config_t make_flat64_r6_config(
+    uint32_t   k,
+    uint64_t   shard_bytes,
+    LynxLayout layout = static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR)) noexcept {
+    lynx_config_t c = zero_init<lynx_config_t>();
+    c.family      = static_cast<LynxCode>(LYNX_CODE_CLAY);
+    c.profile     = static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6);
+    c.layout      = layout;
+    c.k           = k;
+    c.r           = 6u;
+    c.l           = 0u;
+    c.shard_bytes = shard_bytes;
+    return c;
+}
+
 [[nodiscard]] inline lynx_exec_t exec(
     BorrowedWorkspace       workspace,
     uint32_t                workers      = 1u,

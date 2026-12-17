@@ -81,6 +81,8 @@ impl Profile {
     pub const AUTO: Self = Self(sys::LYNX_PROFILE_AUTO);
     pub const CLAY_STANDARD: Self = Self(sys::LYNX_PROFILE_CLAY_STANDARD);
     pub const CLAY_SHARED16: Self = Self(sys::LYNX_PROFILE_CLAY_SHARED16);
+    pub const SHARED16_R6: Self = Self(sys::LYNX_PROFILE_SHARED16_R6);
+    pub const FLAT64_R6: Self = Self(sys::LYNX_PROFILE_FLAT64_R6);
     pub const TRANSPOSE_FLAT_T16: Self = Self(sys::LYNX_PROFILE_TRANSPOSE_FLAT_T16);
     pub const LRC_MR_SUMRANK: Self = Self(sys::LYNX_LRC_MR_SUMRANK);
     pub const LRC_CAUCHY_OPT_DIST: Self = Self(sys::LYNX_LRC_CAUCHY_OPT_DIST);
@@ -301,6 +303,38 @@ impl Config {
             layout_parameter: 0,
             k,
             r,
+            l: 0,
+            shard_bytes,
+        }
+    }
+
+    /// **Additive r=6 Winner A — Shared16-r6 (`LYNX_PROFILE_SHARED16_R6`):**
+    /// All-node optimal `r = 6` Exact-MDS regenerating coupled-layer code (`alpha = 16`, `k in [6, 18]`).
+    #[must_use]
+    pub const fn shared16_r6(k: u32, shard_bytes: u64) -> Self {
+        Self {
+            family: CodeFamily::Clay,
+            profile: Profile::SHARED16_R6,
+            layout: Layout::SHARED_ROTATE,
+            layout_parameter: 0,
+            k,
+            r: 6,
+            l: 0,
+            shard_bytes,
+        }
+    }
+
+    /// **Additive r=6 Winner B — Flat64-r6 (`LYNX_PROFILE_FLAT64_R6`):**
+    /// Compute-optimal `r = 6` Exact-MDS `alpha = 6 + 4` direct-sum code (`k in [6, 24]`).
+    #[must_use]
+    pub const fn flat64_r6(k: u32, shard_bytes: u64) -> Self {
+        Self {
+            family: CodeFamily::Clay,
+            profile: Profile::FLAT64_R6,
+            layout: Layout::LINEAR,
+            layout_parameter: 0,
+            k,
+            r: 6,
             l: 0,
             shard_bytes,
         }
@@ -1764,6 +1798,30 @@ mod tests {
             &[0, 3, 7, 12],
             true,
             Some(2),
+        );
+    }
+
+    #[test]
+    fn winner_shared16_r6_10_6() {
+        run_winner_roundtrip(
+            "Shared16-r6 10+6",
+            Config::shared16_r6(10, 65536),
+            12,
+            &[3, 6, 7, 10, 12, 13],
+            true,
+            Some(2),
+        );
+    }
+
+    #[test]
+    fn winner_flat64_r6_10_6() {
+        run_winner_roundtrip(
+            "Flat64-r6 10+6",
+            Config::flat64_r6(10, 32768),
+            3,
+            &[0, 1, 2, 5, 6, 7],
+            true,
+            Some(4),
         );
     }
 

@@ -212,6 +212,14 @@ func TestWinnerClay101Shared16(t *testing.T) {
 	runWinnerSuite(t, "Clay101 Shared16 10+4", lynx.ClayShared16Config(10, 4, 65536), 0, []uint32{0, 3, 7, 12}, 2)
 }
 
+func TestWinnerShared16R6(t *testing.T) {
+	runWinnerSuite(t, "Shared16-r6 10+6", lynx.Shared16R6Config(10, 65536), 12, []uint32{3, 6, 7, 10, 12, 13}, 2)
+}
+
+func TestWinnerFlat64R6(t *testing.T) {
+	runWinnerSuite(t, "Flat64-r6 10+6", lynx.Flat64R6Config(10, 32768), 3, []uint32{0, 1, 2, 5, 6, 7}, 4)
+}
+
 func TestWinnerCyc230FlatT16(t *testing.T) {
 	runWinnerSuite(t, "Cyc230 Flat-T16 64+16", lynx.TransposeFlatT16Config(64, 16, 65536), 0, []uint32{0, 17, 45, 70}, -1)
 }
