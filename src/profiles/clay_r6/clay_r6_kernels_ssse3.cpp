@@ -193,65 +193,44 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_ssse3(
     bool                  accumulate,
     bool                  /*stream_out*/) noexcept {
     if (rows_active == 0u || bytes == 0u) return;
-    bool init0 = accumulate;
-    bool init1 = accumulate;
-    bool init2 = accumulate;
     const __m128i m0f = _mm_set1_epi8(0x0F);
-    for (std::size_t c = 0u; c < cols; ++c) {
-        const uint8_t* sp = srcs[c];
-        const uint8_t k0 = c0[c];
-        const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
-        const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
-        if ((k0 | k1 | k2) == 0u) continue;
-
-        const __m128i lo0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.lo[k0]));
-        const __m128i hi0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.hi[k0]));
-        const __m128i lo1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.lo[k1]));
-        const __m128i hi1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.hi[k1]));
-        const __m128i lo2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.lo[k2]));
-        const __m128i hi2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.hi[k2]));
-
-        std::size_t i = 0u;
-        for (; i + 16u <= bytes; i += 16u) {
-            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + i));
-            if (k0 != 0u) {
-                const __m128i p0 = ssse3_mul128_tbl(x, lo0, hi0, m0f);
-                const __m128i r0 = init0 ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst0 + i)), p0) : p0;
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + i), r0);
-            }
-            if (rows_active >= 2u && k1 != 0u) {
-                const __m128i p1 = ssse3_mul128_tbl(x, lo1, hi1, m0f);
-                const __m128i r1 = init1 ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst1 + i)), p1) : p1;
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + i), r1);
-            }
-            if (rows_active >= 3u && k2 != 0u) {
-                const __m128i p2 = ssse3_mul128_tbl(x, lo2, hi2, m0f);
-                const __m128i r2 = init2 ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dst2 + i)), p2) : p2;
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst2 + i), r2);
-            }
+    std::size_t i = 0u;
+    for (; i + 16u <= bytes; i += 16u) {
+        __m128i r0 = accumulate ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst0 + i)) : _mm_setzero_si128();
+        __m128i r1 = (accumulate && rows_active >= 2u) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst1 + i)) : _mm_setzero_si128();
+        __m128i r2 = (accumulate && rows_active >= 3u) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst2 + i)) : _mm_setzero_si128();
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[c] + i));
+            if (k0 != 0u) r0 = _mm_xor_si128(r0, (k0 == 1u) ? x : ssse3_mul128(x, k0, m0f));
+            if (rows_active >= 2u && k1 != 0u) r1 = _mm_xor_si128(r1, (k1 == 1u) ? x : ssse3_mul128(x, k1, m0f));
+            if (rows_active >= 3u && k2 != 0u) r2 = _mm_xor_si128(r2, (k2 == 1u) ? x : ssse3_mul128(x, k2, m0f));
         }
-        for (; i < bytes; ++i) {
-            const uint8_t x = sp[i];
-            if (k0 != 0u) {
-                const uint8_t p0 = ssse3_mul_b(k0, x);
-                dst0[i] = init0 ? static_cast<uint8_t>(dst0[i] ^ p0) : p0;
-            }
-            if (rows_active >= 2u && k1 != 0u) {
-                const uint8_t p1 = ssse3_mul_b(k1, x);
-                dst1[i] = init1 ? static_cast<uint8_t>(dst1[i] ^ p1) : p1;
-            }
-            if (rows_active >= 3u && k2 != 0u) {
-                const uint8_t p2 = ssse3_mul_b(k2, x);
-                dst2[i] = init2 ? static_cast<uint8_t>(dst2[i] ^ p2) : p2;
-            }
-        }
-        if (k0 != 0u) init0 = true;
-        if (rows_active >= 2u && k1 != 0u) init1 = true;
-        if (rows_active >= 3u && k2 != 0u) init2 = true;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + i), r0);
+        if (rows_active >= 2u) _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + i), r1);
+        if (rows_active >= 3u) _mm_storeu_si128(reinterpret_cast<__m128i*>(dst2 + i), r2);
     }
-    if (!init0) std::memset(dst0, 0, bytes);
-    if (rows_active >= 2u && !init1) std::memset(dst1, 0, bytes);
-    if (rows_active >= 3u && !init2) std::memset(dst2, 0, bytes);
+    for (; i < bytes; ++i) {
+        uint8_t r0 = accumulate ? dst0[i] : 0u;
+        uint8_t r1 = (accumulate && rows_active >= 2u) ? dst1[i] : 0u;
+        uint8_t r2 = (accumulate && rows_active >= 3u) ? dst2[i] : 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const uint8_t x = srcs[c][i];
+            if (k0 != 0u) r0 = static_cast<uint8_t>(r0 ^ ssse3_mul_b(k0, x));
+            if (rows_active >= 2u && k1 != 0u) r1 = static_cast<uint8_t>(r1 ^ ssse3_mul_b(k1, x));
+            if (rows_active >= 3u && k2 != 0u) r2 = static_cast<uint8_t>(r2 ^ ssse3_mul_b(k2, x));
+        }
+        dst0[i] = r0;
+        if (rows_active >= 2u) dst1[i] = r1;
+        if (rows_active >= 3u) dst2[i] = r2;
+    }
 }
 
 LYNX_NOINLINE void clay_r6_flat_e2_twist_add_ssse3(
@@ -328,30 +307,67 @@ LYNX_NOINLINE void clay_r6_flat_e4_twist_add_ssse3(
 }
 
 LYNX_NOINLINE void clay_r6_e2_lincomb_128_ssse3(
-    const uint8_t* src,
-    const uint8_t* base_xor,
-    uint8_t*       dst,
-    uint8_t        m00,
-    uint8_t        m01,
-    uint8_t        m10,
-    uint8_t        m11,
-    std::size_t    bytes,
-    bool           /*stream_out*/) noexcept {
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t*              dst0,
+    uint8_t*              dst1,
+    uint8_t*              dst2,
+    uint8_t*              dst3,
+    std::size_t           rows_active,
+    const ClayR6E2Coeff*  row0,
+    const ClayR6E2Coeff*  row1,
+    const ClayR6E2Coeff*  row2,
+    const ClayR6E2Coeff*  row3,
+    std::size_t           bytes,
+    bool                  accumulate,
+    bool                  /*stream_out*/) noexcept {
+    if (rows_active == 0u || bytes == 0u) return;
     const __m128i m0f = _mm_set1_epi8(0x0F);
+    const std::size_t nr = (rows_active > 4u) ? 4u : rows_active;
+    auto step_row = [&](const ClayR6E2Coeff cf, __m128i xl, __m128i xh, __m128i& al, __m128i& ah) noexcept {
+        const __m128i p = ssse3_mul128(xl, cf.c0, m0f);
+        al = _mm_xor_si128(al, p);
+        ah = _mm_xor_si128(ah, p);
+        al = _mm_xor_si128(al, ssse3_mul128(xh, cf.c1, m0f));
+        ah = _mm_xor_si128(ah, ssse3_mul128(_mm_xor_si128(xl, xh), cf.c2, m0f));
+    };
     for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
         for (std::size_t k = 0u; k < 64u; k += 16u) {
-            const __m128i sl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + blk + k));
-            const __m128i sh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + blk + 64u + k));
-            const __m128i bl = (base_xor != nullptr)
-                                   ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(base_xor + blk + k))
-                                   : _mm_setzero_si128();
-            const __m128i bh = (base_xor != nullptr)
-                                   ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(base_xor + blk + 64u + k))
-                                   : _mm_setzero_si128();
-            const __m128i rl = _mm_xor_si128(bl, _mm_xor_si128(ssse3_mul128(sl, m00, m0f), ssse3_mul128(sh, m01, m0f)));
-            const __m128i rh = _mm_xor_si128(bh, _mm_xor_si128(ssse3_mul128(sl, m10, m0f), ssse3_mul128(sh, m11, m0f)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + blk + k),        rl);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + blk + 64u + k),  rh);
+            __m128i a0l = accumulate ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst0 + blk + k))       : _mm_setzero_si128();
+            __m128i a0h = accumulate ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst0 + blk + 64u + k)) : _mm_setzero_si128();
+            __m128i a1l = (nr >= 2u && accumulate) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst1 + blk + k))       : _mm_setzero_si128();
+            __m128i a1h = (nr >= 2u && accumulate) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst1 + blk + 64u + k)) : _mm_setzero_si128();
+            __m128i a2l = (nr >= 3u && accumulate) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst2 + blk + k))       : _mm_setzero_si128();
+            __m128i a2h = (nr >= 3u && accumulate) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst2 + blk + 64u + k)) : _mm_setzero_si128();
+            __m128i a3l = (nr >= 4u && accumulate) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst3 + blk + k))       : _mm_setzero_si128();
+            __m128i a3h = (nr >= 4u && accumulate) ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst3 + blk + 64u + k)) : _mm_setzero_si128();
+            for (std::size_t c = 0u; c < cols; ++c) {
+                const ClayR6E2Coeff k0 = row0[c];
+                const ClayR6E2Coeff k1 = (nr >= 2u) ? row1[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                const ClayR6E2Coeff k2 = (nr >= 3u) ? row2[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                const ClayR6E2Coeff k3 = (nr >= 4u) ? row3[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                if ((k0.kind | k1.kind | k2.kind | k3.kind) == 0u) continue;
+                const __m128i xl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[c] + blk + k));
+                const __m128i xh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srcs[c] + blk + 64u + k));
+                step_row(k0, xl, xh, a0l, a0h);
+                if (nr >= 2u) step_row(k1, xl, xh, a1l, a1h);
+                if (nr >= 3u) step_row(k2, xl, xh, a2l, a2h);
+                if (nr >= 4u) step_row(k3, xl, xh, a3l, a3h);
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + blk + k),       a0l);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + blk + 64u + k), a0h);
+            if (nr >= 2u) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + blk + k),       a1l);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + blk + 64u + k), a1h);
+            }
+            if (nr >= 3u) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst2 + blk + k),       a2l);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst2 + blk + 64u + k), a2h);
+            }
+            if (nr >= 4u) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst3 + blk + k),       a3l);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst3 + blk + 64u + k), a3h);
+            }
         }
     }
 }
@@ -510,10 +526,19 @@ LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_ssse3(
 LYNX_NOINLINE void clay_r6_copy_stream_ssse3(
     uint8_t*       dst,
     const uint8_t* src,
-    std::size_t    bytes,
+    std::size_t    block_bytes,
+    std::size_t    block_count,
+    std::size_t    dst_stride,
     bool           /*stream_out*/) noexcept {
-    if (bytes > 0u && dst != src) {
-        std::memcpy(dst, src, bytes);
+    if (block_bytes == 0u || block_count == 0u) return;
+    if (block_count == 1u) {
+        if (dst != src) std::memcpy(dst, src, block_bytes);
+        return;
+    }
+    for (std::size_t b = 0u; b < block_count; ++b) {
+        uint8_t* dp = dst + b * dst_stride;
+        const uint8_t* sp = src + b * block_bytes;
+        if (dp != sp) std::memcpy(dp, sp, block_bytes);
     }
 }
 

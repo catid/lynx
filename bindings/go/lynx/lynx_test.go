@@ -313,3 +313,175 @@ func TestEmbeddedStructCGOCheck2AndRace(t *testing.T) {
 		t.Fatalf("concurrent embedded repair failed: %v", err)
 	}
 }
+
+func TestP0R2TruncatedAndEmptyHelpersRejected(t *testing.T) {
+	cfgs := []lynx.Config{
+		lynx.Shared16R6Config(10, 6144),
+		lynx.Flat64R6Config(10, 6144),
+	}
+	lossCases := [][]uint32{
+		{0},
+		{0, 5},
+		{0, 1, 2, 5, 10, 13},
+	}
+	for _, cfg := range cfgs {
+		plan, err := lynx.NewPlan(cfg, lynx.ISAAuto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := plan.DataShards()
+		n := plan.TotalShards()
+		sb := plan.ShardBytes()
+		shards := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			if i < k {
+				shards[i] = makePattern(i+5, sb)
+			} else {
+				shards[i] = make([]byte, sb)
+			}
+		}
+		ws := lynx.NewWorkspace()
+		if err := plan.Encode(shards[:k], shards[k:], ws); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, erased := range lossCases {
+			sched, err := plan.PlanRepair(erased, erased, lynx.RepairAuto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := sched.IoInfo()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(info.Sources) == 0 {
+				t.Fatal("expected non-empty sources")
+			}
+			helperNode := int(info.Sources[0].Node)
+
+			basePartial := make([][]byte, n)
+			copy(basePartial, shards)
+			for _, e := range erased {
+				basePartial[e] = nil
+			}
+
+			badVariants := [][]byte{
+				nil,
+				[]byte{},
+				shards[helperNode][:sb-1],
+				append(append([]byte(nil), shards[helperNode]...), 0),
+			}
+			for _, badHelper := range badVariants {
+				bad := make([][]byte, n)
+				copy(bad, basePartial)
+				bad[helperNode] = badHelper
+
+				outputs := make([][]byte, len(erased))
+				for i := range outputs {
+					outputs[i] = bytes.Repeat([]byte{0xA5}, sb)
+				}
+				rerr := plan.RepairShards(sched, bad, outputs, ws)
+				if rerr == nil {
+					t.Fatalf("expected LYNX_INVALID_SIZE for helper len=%d (sb=%d)", len(badHelper), sb)
+				}
+				var lerr *lynx.Error
+				if !errors.As(rerr, &lerr) || lerr.Code != -2 {
+					t.Fatalf("expected Code=-2 (LYNX_INVALID_SIZE), got %v", rerr)
+				}
+				for i, out := range outputs {
+					for j, b := range out {
+						if b != 0xA5 {
+							t.Fatalf("output[%d][%d]=0x%02x mutated on helper validation failure", i, j, b)
+						}
+					}
+				}
+			}
+			if err := sched.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ws.Close()
+		if err := plan.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestP0R2Sector4096RoundedTailPositive(t *testing.T) {
+	cfgs := []lynx.Config{
+		lynx.Shared16R6Config(10, 6144),
+		lynx.Flat64R6Config(10, 4608),
+		lynx.Flat64R6Config(10, 6144),
+	}
+	lossCases := [][]uint32{
+		{0},
+		{0, 1},
+	}
+	for _, cfg := range cfgs {
+		plan, err := lynx.NewPlan(cfg, lynx.ISAAuto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := plan.DataShards()
+		n := plan.TotalShards()
+		sb := plan.ShardBytes()
+		shards := make([][]byte, n)
+		for i := 0; i < n; i++ {
+			if i < k {
+				shards[i] = makePattern(i+41, sb)
+			} else {
+				shards[i] = make([]byte, sb)
+			}
+		}
+		ws := lynx.NewWorkspace()
+		if err := plan.Encode(shards[:k], shards[k:], ws); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, erased := range lossCases {
+			sched, err := plan.PlanRepairSector(erased, erased, lynx.RepairAuto, 4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := sched.IoInfo()
+			if err != nil {
+				t.Fatal(err)
+			}
+			crossed := false
+			for _, src := range info.Sources {
+				if src.Off+src.Len > uint64(sb) {
+					crossed = true
+					break
+				}
+			}
+			if !crossed {
+				t.Fatalf("expected sectorBytes=4096 schedule to cross shardBytes=%d", sb)
+			}
+
+			partial := make([][]byte, n)
+			copy(partial, shards)
+			for _, e := range erased {
+				partial[e] = nil
+			}
+			outputs := make([][]byte, len(erased))
+			for i := range outputs {
+				outputs[i] = bytes.Repeat([]byte{0xEE}, sb)
+			}
+			if err := plan.RepairShards(sched, partial, outputs, ws); err != nil {
+				t.Fatalf("RepairShards sectorBytes=4096 failed: %v", err)
+			}
+			for i, e := range erased {
+				if !bytes.Equal(outputs[i], shards[e]) {
+					t.Fatalf("sector-rounded recovery mismatch on node %d (sb=%d)", e, sb)
+				}
+			}
+			if err := sched.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ws.Close()
+		if err := plan.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

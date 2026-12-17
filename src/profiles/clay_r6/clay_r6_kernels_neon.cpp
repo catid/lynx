@@ -319,26 +319,68 @@ LYNX_NOINLINE void clay_r6_flat_e4_twist_add_neon(
 }
 
 LYNX_NOINLINE void clay_r6_e2_lincomb_128_neon(
-    const uint8_t* src,
-    const uint8_t* base_xor,
-    uint8_t*       dst,
-    uint8_t        m00,
-    uint8_t        m01,
-    uint8_t        m10,
-    uint8_t        m11,
-    std::size_t    bytes,
-    bool           /*stream_out*/) noexcept {
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t*              dst0,
+    uint8_t*              dst1,
+    uint8_t*              dst2,
+    uint8_t*              dst3,
+    std::size_t           rows_active,
+    const ClayR6E2Coeff*  row0,
+    const ClayR6E2Coeff*  row1,
+    const ClayR6E2Coeff*  row2,
+    const ClayR6E2Coeff*  row3,
+    std::size_t           bytes,
+    bool                  accumulate,
+    bool                  /*stream_out*/) noexcept {
+    if (rows_active == 0u || bytes == 0u) return;
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    const std::size_t nr = (rows_active > 4u) ? 4u : rows_active;
+    auto step_row = [&](const ClayR6E2Coeff cf, uint8x16_t xl, uint8x16_t xh, uint8x16_t xy, uint8x16_t& al, uint8x16_t& ah) noexcept {
+        const uint8x16_t p = neon_mul128(xl, cf.c0, m0f);
+        al = veorq_u8(al, veorq_u8(p, neon_mul128(xh, cf.c1, m0f)));
+        ah = veorq_u8(ah, veorq_u8(p, neon_mul128(xy, cf.c2, m0f)));
+    };
     for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
         for (std::size_t k = 0u; k < 64u; k += 16u) {
-            const uint8x16_t sl = vld1q_u8(src + blk + k);
-            const uint8x16_t sh = vld1q_u8(src + blk + 64u + k);
-            const uint8x16_t bl = (base_xor != nullptr) ? vld1q_u8(base_xor + blk + k)       : vdupq_n_u8(0u);
-            const uint8x16_t bh = (base_xor != nullptr) ? vld1q_u8(base_xor + blk + 64u + k) : vdupq_n_u8(0u);
-            const uint8x16_t rl = veorq_u8(bl, veorq_u8(neon_mul128(sl, m00, m0f), neon_mul128(sh, m01, m0f)));
-            const uint8x16_t rh = veorq_u8(bh, veorq_u8(neon_mul128(sl, m10, m0f), neon_mul128(sh, m11, m0f)));
-            vst1q_u8(dst + blk + k,       rl);
-            vst1q_u8(dst + blk + 64u + k, rh);
+            uint8x16_t a0l = accumulate ? vld1q_u8(dst0 + blk + k)       : vdupq_n_u8(0u);
+            uint8x16_t a0h = accumulate ? vld1q_u8(dst0 + blk + 64u + k) : vdupq_n_u8(0u);
+            uint8x16_t a1l = (nr >= 2u && accumulate) ? vld1q_u8(dst1 + blk + k)       : vdupq_n_u8(0u);
+            uint8x16_t a1h = (nr >= 2u && accumulate) ? vld1q_u8(dst1 + blk + 64u + k) : vdupq_n_u8(0u);
+            uint8x16_t a2l = (nr >= 3u && accumulate) ? vld1q_u8(dst2 + blk + k)       : vdupq_n_u8(0u);
+            uint8x16_t a2h = (nr >= 3u && accumulate) ? vld1q_u8(dst2 + blk + 64u + k) : vdupq_n_u8(0u);
+            uint8x16_t a3l = (nr >= 4u && accumulate) ? vld1q_u8(dst3 + blk + k)       : vdupq_n_u8(0u);
+            uint8x16_t a3h = (nr >= 4u && accumulate) ? vld1q_u8(dst3 + blk + 64u + k) : vdupq_n_u8(0u);
+
+            for (std::size_t c = 0u; c < cols; ++c) {
+                const ClayR6E2Coeff k0 = row0[c];
+                const ClayR6E2Coeff k1 = (nr >= 2u) ? row1[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                const ClayR6E2Coeff k2 = (nr >= 3u) ? row2[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                const ClayR6E2Coeff k3 = (nr >= 4u) ? row3[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                if ((k0.kind | k1.kind | k2.kind | k3.kind) == 0u) continue;
+                const uint8x16_t xl = vld1q_u8(srcs[c] + blk + k);
+                const uint8x16_t xh = vld1q_u8(srcs[c] + blk + 64u + k);
+                const uint8x16_t xy = veorq_u8(xl, xh);
+                step_row(k0, xl, xh, xy, a0l, a0h);
+                if (nr >= 2u) step_row(k1, xl, xh, xy, a1l, a1h);
+                if (nr >= 3u) step_row(k2, xl, xh, xy, a2l, a2h);
+                if (nr >= 4u) step_row(k3, xl, xh, xy, a3l, a3h);
+            }
+
+            vst1q_u8(dst0 + blk + k,       a0l);
+            vst1q_u8(dst0 + blk + 64u + k, a0h);
+            if (nr >= 2u) {
+                vst1q_u8(dst1 + blk + k,       a1l);
+                vst1q_u8(dst1 + blk + 64u + k, a1h);
+            }
+            if (nr >= 3u) {
+                vst1q_u8(dst2 + blk + k,       a2l);
+                vst1q_u8(dst2 + blk + 64u + k, a2h);
+            }
+            if (nr >= 4u) {
+                vst1q_u8(dst3 + blk + k,       a3l);
+                vst1q_u8(dst3 + blk + 64u + k, a3h);
+            }
         }
     }
 }
@@ -483,10 +525,19 @@ LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_neon(
 LYNX_NOINLINE void clay_r6_copy_stream_neon(
     uint8_t*       dst,
     const uint8_t* src,
-    std::size_t    bytes,
+    std::size_t    block_bytes,
+    std::size_t    block_count,
+    std::size_t    dst_stride,
     bool           /*stream_out*/) noexcept {
-    if (bytes > 0u && dst != src) {
-        std::memcpy(dst, src, bytes);
+    if (block_bytes == 0u || block_count == 0u) return;
+    if (block_count == 1u) {
+        if (dst != src) std::memcpy(dst, src, block_bytes);
+        return;
+    }
+    for (std::size_t b = 0u; b < block_count; ++b) {
+        uint8_t* dp = dst + b * dst_stride;
+        const uint8_t* sp = src + b * block_bytes;
+        if (dp != sp) std::memcpy(dp, sp, block_bytes);
     }
 }
 

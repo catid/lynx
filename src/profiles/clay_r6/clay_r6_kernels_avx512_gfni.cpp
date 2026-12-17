@@ -403,25 +403,187 @@ LYNX_NOINLINE void gfni_flat_e4_twist_impl(
 
 template <bool kStream>
 LYNX_NOINLINE void gfni_e2_lincomb_impl(
-    const uint8_t* src,
-    const uint8_t* base_xor,
-    uint8_t*       dst,
-    uint8_t        m00,
-    uint8_t        m01,
-    uint8_t        m10,
-    uint8_t        m11,
-    std::size_t    bytes) noexcept {
-    const __m512i k00 = gfni_bcast(m00), k01 = gfni_bcast(m01);
-    const __m512i k10 = gfni_bcast(m10), k11 = gfni_bcast(m11);
-    for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
-        const __m512i sl = _mm512_loadu_si512(src + blk);
-        const __m512i sh = _mm512_loadu_si512(src + blk + 64u);
-        const __m512i bl = (base_xor != nullptr) ? _mm512_loadu_si512(base_xor + blk)       : _mm512_setzero_si512();
-        const __m512i bh = (base_xor != nullptr) ? _mm512_loadu_si512(base_xor + blk + 64u) : _mm512_setzero_si512();
-        const __m512i rl = gfni_xor3(bl, gfni_mulp(sl, k00), gfni_mulp(sh, k01));
-        const __m512i rh = gfni_xor3(bh, gfni_mulp(sl, k10), gfni_mulp(sh, k11));
-        gfni_store64<kStream>(dst + blk,       rl);
-        gfni_store64<kStream>(dst + blk + 64u, rh);
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t*              dst0,
+    uint8_t*              dst1,
+    uint8_t*              dst2,
+    uint8_t*              dst3,
+    std::size_t           rows_active,
+    const ClayR6E2Coeff*  row0,
+    const ClayR6E2Coeff*  row1,
+    const ClayR6E2Coeff*  row2,
+    const ClayR6E2Coeff*  row3,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    auto step_row = [](const ClayR6E2Coeff cf, __m512i xl, __m512i xh, __m512i xy, __m512i& al, __m512i& ah) noexcept {
+        const __m512i p = gfni_mulp(xl, gfni_bcast(cf.c0));
+        al = gfni_xor3(al, p, gfni_mulp(xh, gfni_bcast(cf.c1)));
+        ah = gfni_xor3(ah, p, gfni_mulp(xy, gfni_bcast(cf.c2)));
+    };
+    std::size_t blk = 0u;
+    if (rows_active == 4u) {
+        for (; blk + 256u <= bytes; blk += 256u) {
+            __m512i a0l0 = accumulate ? _mm512_loadu_si512(dst0 + blk)        : _mm512_setzero_si512();
+            __m512i a0h0 = accumulate ? _mm512_loadu_si512(dst0 + blk + 64u)  : _mm512_setzero_si512();
+            __m512i a0l1 = accumulate ? _mm512_loadu_si512(dst0 + blk + 128u) : _mm512_setzero_si512();
+            __m512i a0h1 = accumulate ? _mm512_loadu_si512(dst0 + blk + 192u) : _mm512_setzero_si512();
+
+            __m512i a1l0 = accumulate ? _mm512_loadu_si512(dst1 + blk)        : _mm512_setzero_si512();
+            __m512i a1h0 = accumulate ? _mm512_loadu_si512(dst1 + blk + 64u)  : _mm512_setzero_si512();
+            __m512i a1l1 = accumulate ? _mm512_loadu_si512(dst1 + blk + 128u) : _mm512_setzero_si512();
+            __m512i a1h1 = accumulate ? _mm512_loadu_si512(dst1 + blk + 192u) : _mm512_setzero_si512();
+
+            __m512i a2l0 = accumulate ? _mm512_loadu_si512(dst2 + blk)        : _mm512_setzero_si512();
+            __m512i a2h0 = accumulate ? _mm512_loadu_si512(dst2 + blk + 64u)  : _mm512_setzero_si512();
+            __m512i a2l1 = accumulate ? _mm512_loadu_si512(dst2 + blk + 128u) : _mm512_setzero_si512();
+            __m512i a2h1 = accumulate ? _mm512_loadu_si512(dst2 + blk + 192u) : _mm512_setzero_si512();
+
+            __m512i a3l0 = accumulate ? _mm512_loadu_si512(dst3 + blk)        : _mm512_setzero_si512();
+            __m512i a3h0 = accumulate ? _mm512_loadu_si512(dst3 + blk + 64u)  : _mm512_setzero_si512();
+            __m512i a3l1 = accumulate ? _mm512_loadu_si512(dst3 + blk + 128u) : _mm512_setzero_si512();
+            __m512i a3h1 = accumulate ? _mm512_loadu_si512(dst3 + blk + 192u) : _mm512_setzero_si512();
+
+            for (std::size_t c = 0u; c < cols; ++c) {
+                const uint8_t* sp = srcs[c] + blk;
+                const __m512i xl0 = _mm512_loadu_si512(sp);
+                const __m512i xh0 = _mm512_loadu_si512(sp + 64u);
+                const __m512i xl1 = _mm512_loadu_si512(sp + 128u);
+                const __m512i xh1 = _mm512_loadu_si512(sp + 192u);
+
+                if ((row0[c].c1 | row1[c].c1 | row2[c].c1 | row3[c].c1) == 0u) {
+                    {
+                        const __m512i k0 = gfni_bcast(row0[c].c0);
+                        a0l0 = _mm512_xor_si512(a0l0, gfni_mulp(xl0, k0));
+                        a0h0 = _mm512_xor_si512(a0h0, gfni_mulp(xh0, k0));
+                        a0l1 = _mm512_xor_si512(a0l1, gfni_mulp(xl1, k0));
+                        a0h1 = _mm512_xor_si512(a0h1, gfni_mulp(xh1, k0));
+                    }
+                    {
+                        const __m512i k0 = gfni_bcast(row1[c].c0);
+                        a1l0 = _mm512_xor_si512(a1l0, gfni_mulp(xl0, k0));
+                        a1h0 = _mm512_xor_si512(a1h0, gfni_mulp(xh0, k0));
+                        a1l1 = _mm512_xor_si512(a1l1, gfni_mulp(xl1, k0));
+                        a1h1 = _mm512_xor_si512(a1h1, gfni_mulp(xh1, k0));
+                    }
+                    {
+                        const __m512i k0 = gfni_bcast(row2[c].c0);
+                        a2l0 = _mm512_xor_si512(a2l0, gfni_mulp(xl0, k0));
+                        a2h0 = _mm512_xor_si512(a2h0, gfni_mulp(xh0, k0));
+                        a2l1 = _mm512_xor_si512(a2l1, gfni_mulp(xl1, k0));
+                        a2h1 = _mm512_xor_si512(a2h1, gfni_mulp(xh1, k0));
+                    }
+                    {
+                        const __m512i k0 = gfni_bcast(row3[c].c0);
+                        a3l0 = _mm512_xor_si512(a3l0, gfni_mulp(xl0, k0));
+                        a3h0 = _mm512_xor_si512(a3h0, gfni_mulp(xh0, k0));
+                        a3l1 = _mm512_xor_si512(a3l1, gfni_mulp(xl1, k0));
+                        a3h1 = _mm512_xor_si512(a3h1, gfni_mulp(xh1, k0));
+                    }
+                    continue;
+                }
+
+                const __m512i xy0 = _mm512_xor_si512(xl0, xh0);
+                const __m512i xy1 = _mm512_xor_si512(xl1, xh1);
+
+                {
+                    const ClayR6E2Coeff cf = row0[c];
+                    const __m512i k0 = gfni_bcast(cf.c0), k1 = gfni_bcast(cf.c1), k2 = gfni_bcast(cf.c2);
+                    const __m512i p0 = gfni_mulp(xl0, k0), p1 = gfni_mulp(xl1, k0);
+                    a0l0 = gfni_xor3(a0l0, p0, gfni_mulp(xh0, k1));
+                    a0h0 = gfni_xor3(a0h0, p0, gfni_mulp(xy0, k2));
+                    a0l1 = gfni_xor3(a0l1, p1, gfni_mulp(xh1, k1));
+                    a0h1 = gfni_xor3(a0h1, p1, gfni_mulp(xy1, k2));
+                }
+                {
+                    const ClayR6E2Coeff cf = row1[c];
+                    const __m512i k0 = gfni_bcast(cf.c0), k1 = gfni_bcast(cf.c1), k2 = gfni_bcast(cf.c2);
+                    const __m512i p0 = gfni_mulp(xl0, k0), p1 = gfni_mulp(xl1, k0);
+                    a1l0 = gfni_xor3(a1l0, p0, gfni_mulp(xh0, k1));
+                    a1h0 = gfni_xor3(a1h0, p0, gfni_mulp(xy0, k2));
+                    a1l1 = gfni_xor3(a1l1, p1, gfni_mulp(xh1, k1));
+                    a1h1 = gfni_xor3(a1h1, p1, gfni_mulp(xy1, k2));
+                }
+                {
+                    const ClayR6E2Coeff cf = row2[c];
+                    const __m512i k0 = gfni_bcast(cf.c0), k1 = gfni_bcast(cf.c1), k2 = gfni_bcast(cf.c2);
+                    const __m512i p0 = gfni_mulp(xl0, k0), p1 = gfni_mulp(xl1, k0);
+                    a2l0 = gfni_xor3(a2l0, p0, gfni_mulp(xh0, k1));
+                    a2h0 = gfni_xor3(a2h0, p0, gfni_mulp(xy0, k2));
+                    a2l1 = gfni_xor3(a2l1, p1, gfni_mulp(xh1, k1));
+                    a2h1 = gfni_xor3(a2h1, p1, gfni_mulp(xy1, k2));
+                }
+                {
+                    const ClayR6E2Coeff cf = row3[c];
+                    const __m512i k0 = gfni_bcast(cf.c0), k1 = gfni_bcast(cf.c1), k2 = gfni_bcast(cf.c2);
+                    const __m512i p0 = gfni_mulp(xl0, k0), p1 = gfni_mulp(xl1, k0);
+                    a3l0 = gfni_xor3(a3l0, p0, gfni_mulp(xh0, k1));
+                    a3h0 = gfni_xor3(a3h0, p0, gfni_mulp(xy0, k2));
+                    a3l1 = gfni_xor3(a3l1, p1, gfni_mulp(xh1, k1));
+                    a3h1 = gfni_xor3(a3h1, p1, gfni_mulp(xy1, k2));
+                }
+            }
+
+            gfni_store64<kStream>(dst0 + blk,        a0l0);
+            gfni_store64<kStream>(dst0 + blk + 64u,  a0h0);
+            gfni_store64<kStream>(dst0 + blk + 128u, a0l1);
+            gfni_store64<kStream>(dst0 + blk + 192u, a0h1);
+
+            gfni_store64<kStream>(dst1 + blk,        a1l0);
+            gfni_store64<kStream>(dst1 + blk + 64u,  a1h0);
+            gfni_store64<kStream>(dst1 + blk + 128u, a1l1);
+            gfni_store64<kStream>(dst1 + blk + 192u, a1h1);
+
+            gfni_store64<kStream>(dst2 + blk,        a2l0);
+            gfni_store64<kStream>(dst2 + blk + 64u,  a2h0);
+            gfni_store64<kStream>(dst2 + blk + 128u, a2l1);
+            gfni_store64<kStream>(dst2 + blk + 192u, a2h1);
+
+            gfni_store64<kStream>(dst3 + blk,        a3l0);
+            gfni_store64<kStream>(dst3 + blk + 64u,  a3h0);
+            gfni_store64<kStream>(dst3 + blk + 128u, a3l1);
+            gfni_store64<kStream>(dst3 + blk + 192u, a3h1);
+        }
+    }
+    for (; blk + 128u <= bytes; blk += 128u) {
+        __m512i a0l = accumulate ? _mm512_loadu_si512(dst0 + blk)       : _mm512_setzero_si512();
+        __m512i a0h = accumulate ? _mm512_loadu_si512(dst0 + blk + 64u) : _mm512_setzero_si512();
+        __m512i a1l = (rows_active >= 2u && accumulate) ? _mm512_loadu_si512(dst1 + blk)       : _mm512_setzero_si512();
+        __m512i a1h = (rows_active >= 2u && accumulate) ? _mm512_loadu_si512(dst1 + blk + 64u) : _mm512_setzero_si512();
+        __m512i a2l = (rows_active >= 3u && accumulate) ? _mm512_loadu_si512(dst2 + blk)       : _mm512_setzero_si512();
+        __m512i a2h = (rows_active >= 3u && accumulate) ? _mm512_loadu_si512(dst2 + blk + 64u) : _mm512_setzero_si512();
+        __m512i a3l = (rows_active >= 4u && accumulate) ? _mm512_loadu_si512(dst3 + blk)       : _mm512_setzero_si512();
+        __m512i a3h = (rows_active >= 4u && accumulate) ? _mm512_loadu_si512(dst3 + blk + 64u) : _mm512_setzero_si512();
+
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const ClayR6E2Coeff k0 = row0[c];
+            const ClayR6E2Coeff k1 = (rows_active >= 2u) ? row1[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+            const ClayR6E2Coeff k2 = (rows_active >= 3u) ? row2[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+            const ClayR6E2Coeff k3 = (rows_active >= 4u) ? row3[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+            if ((k0.kind | k1.kind | k2.kind | k3.kind) == 0u) continue;
+            const __m512i xl = _mm512_loadu_si512(srcs[c] + blk);
+            const __m512i xh = _mm512_loadu_si512(srcs[c] + blk + 64u);
+            const __m512i xy = _mm512_xor_si512(xl, xh);
+            step_row(k0, xl, xh, xy, a0l, a0h);
+            if (rows_active >= 2u) step_row(k1, xl, xh, xy, a1l, a1h);
+            if (rows_active >= 3u) step_row(k2, xl, xh, xy, a2l, a2h);
+            if (rows_active >= 4u) step_row(k3, xl, xh, xy, a3l, a3h);
+        }
+
+        gfni_store64<kStream>(dst0 + blk,       a0l);
+        gfni_store64<kStream>(dst0 + blk + 64u, a0h);
+        if (rows_active >= 2u) {
+            gfni_store64<kStream>(dst1 + blk,       a1l);
+            gfni_store64<kStream>(dst1 + blk + 64u, a1h);
+        }
+        if (rows_active >= 3u) {
+            gfni_store64<kStream>(dst2 + blk,       a2l);
+            gfni_store64<kStream>(dst2 + blk + 64u, a2h);
+        }
+        if (rows_active >= 4u) {
+            gfni_store64<kStream>(dst3 + blk,       a3l);
+            gfni_store64<kStream>(dst3 + blk + 64u, a3h);
+        }
     }
     if constexpr (kStream) {
         _mm_sfence();
@@ -600,14 +762,20 @@ template <bool kStream>
 LYNX_NOINLINE void gfni_copy_stream_impl(
     uint8_t*       dst,
     const uint8_t* src,
-    std::size_t    bytes) noexcept {
-    std::size_t i = 0u;
-    for (; i + 64u <= bytes; i += 64u) {
-        gfni_store64<kStream>(dst + i, _mm512_loadu_si512(src + i));
-    }
-    if (i < bytes) {
-        const __mmask64 m = gfni_tmask(bytes - i);
-        _mm512_mask_storeu_epi8(dst + i, m, _mm512_maskz_loadu_epi8(m, src + i));
+    std::size_t    block_bytes,
+    std::size_t    block_count,
+    std::size_t    dst_stride) noexcept {
+    for (std::size_t b = 0u; b < block_count; ++b) {
+        uint8_t* dp = dst + b * dst_stride;
+        const uint8_t* sp = src + b * block_bytes;
+        std::size_t i = 0u;
+        for (; i + 64u <= block_bytes; i += 64u) {
+            gfni_store64<kStream>(dp + i, _mm512_loadu_si512(sp + i));
+        }
+        if (i < block_bytes) {
+            const __mmask64 m = gfni_tmask(block_bytes - i);
+            _mm512_mask_storeu_epi8(dp + i, m, _mm512_maskz_loadu_epi8(m, sp + i));
+        }
     }
     if constexpr (kStream) {
         _mm_sfence();
@@ -712,19 +880,31 @@ LYNX_NOINLINE void clay_r6_flat_e4_twist_add_avx512_gfni(
 }
 
 LYNX_NOINLINE void clay_r6_e2_lincomb_128_avx512_gfni(
-    const uint8_t* src,
-    const uint8_t* base_xor,
-    uint8_t*       dst,
-    uint8_t        m00,
-    uint8_t        m01,
-    uint8_t        m10,
-    uint8_t        m11,
-    std::size_t    bytes,
-    bool           stream_out) noexcept {
-    if (stream_out && (bytes >= 128u) && gfni_aligned64(dst)) {
-        gfni_e2_lincomb_impl<true>(src, base_xor, dst, m00, m01, m10, m11, bytes);
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t*              dst0,
+    uint8_t*              dst1,
+    uint8_t*              dst2,
+    uint8_t*              dst3,
+    std::size_t           rows_active,
+    const ClayR6E2Coeff*  row0,
+    const ClayR6E2Coeff*  row1,
+    const ClayR6E2Coeff*  row2,
+    const ClayR6E2Coeff*  row3,
+    std::size_t           bytes,
+    bool                  accumulate,
+    bool                  stream_out) noexcept {
+    if (rows_active == 0u || bytes == 0u) return;
+    const std::size_t nr = (rows_active > 4u) ? 4u : rows_active;
+    const bool aligned =
+        gfni_aligned64(dst0) &&
+        (nr < 2u || gfni_aligned64(dst1)) &&
+        (nr < 3u || gfni_aligned64(dst2)) &&
+        (nr < 4u || gfni_aligned64(dst3));
+    if (stream_out && !accumulate && (bytes >= 128u) && aligned) {
+        gfni_e2_lincomb_impl<true>(srcs, cols, dst0, dst1, dst2, dst3, nr, row0, row1, row2, row3, bytes, false);
     } else {
-        gfni_e2_lincomb_impl<false>(src, base_xor, dst, m00, m01, m10, m11, bytes);
+        gfni_e2_lincomb_impl<false>(srcs, cols, dst0, dst1, dst2, dst3, nr, row0, row1, row2, row3, bytes, accumulate);
     }
 }
 
@@ -811,13 +991,17 @@ LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_avx512_gfni(
 LYNX_NOINLINE void clay_r6_copy_stream_avx512_gfni(
     uint8_t*       dst,
     const uint8_t* src,
-    std::size_t    bytes,
+    std::size_t    block_bytes,
+    std::size_t    block_count,
+    std::size_t    dst_stride,
     bool           stream_out) noexcept {
-    if (bytes == 0u || dst == src) return;
-    if (stream_out && (bytes >= 64u) && gfni_aligned64(dst)) {
-        gfni_copy_stream_impl<true>(dst, src, bytes);
+    if (block_bytes == 0u || block_count == 0u) return;
+    if (block_count == 1u && dst == src) return;
+    const bool aligned = gfni_aligned64(dst) && ((block_count <= 1u) || ((dst_stride & 63u) == 0u));
+    if (stream_out && (block_bytes >= 64u) && aligned) {
+        gfni_copy_stream_impl<true>(dst, src, block_bytes, block_count, dst_stride);
     } else {
-        gfni_copy_stream_impl<false>(dst, src, bytes);
+        gfni_copy_stream_impl<false>(dst, src, block_bytes, block_count, dst_stride);
     }
 }
 

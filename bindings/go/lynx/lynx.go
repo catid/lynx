@@ -284,17 +284,28 @@ static inline LynxResult lynx_go_correct(
 static inline LynxResult lynx_go_build_repair_schedule(
 	const LynxPlan              *plan,
 	const lynx_repair_request_t *req,
+	uint32_t                     sector_bytes,
 	void                       **out_storage,
 	lynx_io_plan_t             **out_sched
 ) {
 	*out_storage = NULL;
 	*out_sched   = NULL;
 
+	lynx_io_limits_t lim;
+	const lynx_io_limits_t *lim_ptr = NULL;
+	if (sector_bytes > 0u) {
+		memset(&lim, 0, sizeof(lim));
+		lim.struct_size  = (uint32_t)sizeof(lim);
+		lim.policy       = LYNX_IO_MIN_BYTES;
+		lim.sector_bytes = sector_bytes;
+		lim_ptr          = &lim;
+	}
+
 	lynx_build_t build;
 	memset(&build, 0, sizeof(build));
 	build.struct_size = (uint32_t)sizeof(build);
 	build.mode        = LYNX_BOUND;
-	LynxResult rc = lynx_plan_repair(plan, req, NULL, &build);
+	LynxResult rc = lynx_plan_repair(plan, req, lim_ptr, &build);
 	if (rc != LYNX_SUCCESS) return rc;
 
 	void *scratch = NULL;
@@ -306,7 +317,7 @@ static inline LynxResult lynx_go_build_repair_schedule(
 	build.mode          = LYNX_MEASURE;
 	build.scratch.data  = scratch;
 	build.scratch.bytes = build.scratch_bytes;
-	rc = lynx_plan_repair(plan, req, NULL, &build);
+	rc = lynx_plan_repair(plan, req, lim_ptr, &build);
 	if (rc != LYNX_SUCCESS) {
 		lynx_free_aligned(scratch);
 		return rc;
@@ -324,7 +335,7 @@ static inline LynxResult lynx_go_build_repair_schedule(
 	build.mode          = LYNX_BUILD;
 	build.storage.data  = storage;
 	build.storage.bytes = build.storage_bytes;
-	rc = lynx_plan_repair(plan, req, NULL, &build);
+	rc = lynx_plan_repair(plan, req, lim_ptr, &build);
 	lynx_free_aligned(scratch);
 	if (rc != LYNX_SUCCESS) {
 		lynx_free_aligned(storage);
@@ -1355,6 +1366,11 @@ func (s *RepairSchedule) Close() error {
 
 // PlanRepair constructs an immutable repair schedule for wanted nodes given unavailable nodes.
 func (p *Plan) PlanRepair(unavailable, wanted []uint32, mode RepairMode) (*RepairSchedule, error) {
+	return p.PlanRepairSector(unavailable, wanted, mode, 0)
+}
+
+// PlanRepairSector constructs an immutable repair schedule with optional physical sectorBytes rounding (0 = exact).
+func (p *Plan) PlanRepairSector(unavailable, wanted []uint32, mode RepairMode, sectorBytes uint32) (*RepairSchedule, error) {
 	if p == nil || p.state == nil {
 		return nil, ErrClosed
 	}
@@ -1389,7 +1405,7 @@ func (p *Plan) PlanRepair(unavailable, wanted []uint32, mode RepairMode) (*Repai
 
 	var storage unsafe.Pointer
 	var schedPtr *C.lynx_io_plan_t
-	rc := C.lynx_go_build_repair_schedule(planPtr, &req, &storage, &schedPtr)
+	rc := C.lynx_go_build_repair_schedule(planPtr, &req, C.uint32_t(sectorBytes), &storage, &schedPtr)
 	runtime.KeepAlive(st)
 	if err := checkRC("Plan.PlanRepair", rc); err != nil {
 		return nil, err
@@ -1531,28 +1547,41 @@ func (p *Plan) RepairFromSlices(sched *RepairSchedule, sources, outputs [][]byte
 
 // RepairShards slices only the helper ranges required by sched from allShards and repairs into outputs.
 func (p *Plan) RepairShards(sched *RepairSchedule, allShards, outputs [][]byte, ws *Workspace) error {
+	if p == nil || p.state == nil {
+		return ErrClosed
+	}
 	info, err := sched.IoInfo()
 	if err != nil {
 		return err
 	}
-	if len(allShards) != p.TotalShards() {
+	tot := p.TotalShards()
+	sbInt := p.ShardBytes()
+	if tot == 0 || sbInt == 0 {
+		return ErrClosed
+	}
+	if len(allShards) != tot {
 		return &Error{Op: "Plan.RepairShards", Code: C.LYNX_INVALID_SIZE}
 	}
+	sb := uint64(sbInt)
 	slices := make([][]byte, len(info.Sources))
 	for i, src := range info.Sources {
 		if int(src.Node) >= len(allShards) {
 			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_INVALID_ARGUMENT}
 		}
 		shard := allShards[src.Node]
+		if uint64(len(shard)) != sb {
+			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_INVALID_SIZE}
+		}
 		end := src.Off + src.Len
-		if end < src.Off || src.Off > uint64(len(shard)) {
+		if end < src.Off || src.Off > sb {
 			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_BAD_SLICE}
 		}
-		if end <= uint64(len(shard)) {
+		if end <= sb {
 			slices[i] = shard[src.Off:end]
 		} else {
+			// Zero-pad exclusively beyond plan.ShardBytes() on sector-rounded tail reads!
 			pad := make([]byte, src.Len)
-			copy(pad, shard[src.Off:])
+			copy(pad, shard[src.Off:sb])
 			slices[i] = pad
 		}
 	}

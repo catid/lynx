@@ -111,6 +111,121 @@ class TestLynxBindings(unittest.TestCase):
     def test_winner_lrc301_cauchy_12_2_2(self) -> None:
         self._run_winner("LRC301 Cauchy (12,2,2)", lynx.Config.lrc_cauchy(12, 2, 2, 4096), 0, (0, 7, 15), 4)
 
+    def test_ffi_all_30_status_codes(self) -> None:
+        from lynx import _ffi
+
+        expected = {
+            "LYNX_SUCCESS": 0,
+            "LYNX_INVALID_ARGUMENT": -1,
+            "LYNX_INVALID_SIZE": -2,
+            "LYNX_BAD_ALIGNMENT": -3,
+            "LYNX_INVALID_GEOMETRY": -4,
+            "LYNX_UNSUPPORTED": -5,
+            "LYNX_PLATFORM_UNSUPPORTED": -6,
+            "LYNX_NOT_INITIALIZED": -7,
+            "LYNX_WORKSPACE_TOO_SMALL": -8,
+            "LYNX_STORAGE_TOO_SMALL": -9,
+            "LYNX_NEED_MORE_DATA": -10,
+            "LYNX_DATA_CORRUPTED": -11,
+            "LYNX_UNCORRECTABLE": -12,
+            "LYNX_OVERLAP": -13,
+            "LYNX_OVERFLOW": -14,
+            "LYNX_BAD_SLICE": -15,
+            "LYNX_IO_BUDGET_EXCEEDED": -16,
+            "LYNX_WIRE_MISMATCH": -17,
+            "LYNX_INTEGRITY_FAILURE": -18,
+            "LYNX_OUT_OF_MEMORY": -19,
+            "LYNX_INTERNAL_ERROR": -20,
+            "LYNX_ABI_MISMATCH": -21,
+            "LYNX_AUTH_REQUIRED": -22,
+            "LYNX_BYZANTINE_HELPER_DETECTED": -23,
+            "LYNX_STALE": -24,
+            "LYNX_DUPLICATE": -25,
+            "LYNX_BAD_STATE": -26,
+            "LYNX_BAD_RECIPE": -27,
+            "LYNX_AMBIGUOUS": -28,
+            "LYNX_SEARCH_LIMIT": -29,
+        }
+        lib = _ffi.load_lib()
+        for name, val in expected.items():
+            self.assertEqual(getattr(_ffi, name), val)
+            msg = lib.lynx_result_string(val)
+            self.assertIsNotNone(msg)
+            self.assertGreater(len(msg), 0)
+
+    def test_p0_r2_2_truncated_and_empty_helpers_rejected(self) -> None:
+        from lynx import _ffi
+
+        cfgs = (
+            lynx.Config.shared16_r6(10, 6144),
+            lynx.Config.flat64_r6(10, 6144),
+        )
+        loss_cases = (
+            (0,),
+            (0, 5),
+            (0, 1, 2, 5, 10, 13),
+        )
+        for cfg in cfgs:
+            with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
+                data = [make_shard(i + 1, plan.shard_bytes) for i in range(plan.k)]
+                par = plan.encode(data, ws=ws)
+                shards = [bytes(x) for x in (data + par)]
+
+                for erased in loss_cases:
+                    with plan.plan_repair(erased, erased) as sched:
+                        io = sched.io_info()
+                        self.assertGreater(len(io.sources), 0)
+                        helper_node = io.sources[0].node
+
+                        # Erased slots set to empty b"" remain valid:
+                        valid_partial = list(shards)
+                        for e in erased:
+                            valid_partial[e] = b""
+                        rec_s = plan.repair_shards(sched, valid_partial, ws=ws)
+                        rec_f = plan.repair_flat(sched, valid_partial, ws=ws)
+                        for idx, e in enumerate(erased):
+                            self.assertEqual(bytes(rec_s[idx]), shards[e])
+                            self.assertEqual(bytes(rec_f[idx]), shards[e])
+
+                        # Participating helper empty (0 B), truncated (S - 1 B), or oversized (S + 1 B) MUST fail with LYNX_INVALID_SIZE:
+                        for bad_bytes in (b"", shards[helper_node][:-1], shards[helper_node] + b"\x00"):
+                            bad = list(valid_partial)
+                            bad[helper_node] = bad_bytes
+                            with self.assertRaises(lynx.LynxError) as ctx_s:
+                                plan.repair_shards(sched, bad, ws=ws)
+                            self.assertEqual(ctx_s.exception.code, _ffi.LYNX_INVALID_SIZE)
+                            with self.assertRaises(lynx.LynxError) as ctx_f:
+                                plan.repair_flat(sched, bad, ws=ws)
+                            self.assertEqual(ctx_f.exception.code, _ffi.LYNX_INVALID_SIZE)
+
+    def test_p0_r2_2_sector_4096_rounded_tail_positive(self) -> None:
+        cfgs = (
+            lynx.Config.shared16_r6(10, 6144),
+            lynx.Config.flat64_r6(10, 4608),
+            lynx.Config.flat64_r6(10, 6144),
+        )
+        for cfg in cfgs:
+            with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
+                sb = plan.shard_bytes
+                data = [make_shard(i + 17, sb) for i in range(plan.k)]
+                par = plan.encode(data, ws=ws)
+                shards = [bytes(x) for x in (data + par)]
+
+                for erased in ((0,), (0, 1)):
+                    with plan.plan_repair(erased, erased, sector_bytes=4096) as sched:
+                        io = sched.io_info()
+                        crossed = any((src.off + src.length) > sb for src in io.sources)
+                        self.assertTrue(crossed)
+
+                        partial = list(shards)
+                        for e in erased:
+                            partial[e] = b""
+                        rec_s = plan.repair_shards(sched, partial, ws=ws)
+                        rec_f = plan.repair_flat(sched, partial, ws=ws)
+                        for idx, e in enumerate(erased):
+                            self.assertEqual(bytes(rec_s[idx]), shards[e])
+                            self.assertEqual(bytes(rec_f[idx]), shards[e])
+
 
 if __name__ == "__main__":
     unittest.main()

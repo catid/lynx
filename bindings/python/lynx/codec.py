@@ -622,9 +622,16 @@ class Plan:
                 use_ws.close()
 
     def plan_repair(
-        self, unavailable: Sequence[int], wanted: Sequence[int], mode: RepairMode = RepairMode.AUTO
+        self,
+        unavailable: Sequence[int],
+        wanted: Sequence[int],
+        mode: RepairMode = RepairMode.AUTO,
+        *,
+        sector_bytes: int = 0,
     ) -> RepairSchedule:
         ptr = self._require_open()
+        if sector_bytes < 0 or sector_bytes > 0xFFFFFFFF:
+            raise LynxError("Plan.plan_repair", _ffi.LYNX_INVALID_ARGUMENT)
         req = _ffi.LynxRepairRequest()
         req.struct_size = ctypes.sizeof(_ffi.LynxRepairRequest)
         req.method = int(mode)
@@ -634,10 +641,19 @@ class Plan:
         req.trust = _ffi.LYNX_TRUST_INPUTS
         req.route = _ffi.LYNX_DIRECT
 
+        lim = None
+        lim_ptr = None
+        if sector_bytes > 0:
+            lim = _ffi.LynxIoLimits()
+            lim.struct_size = ctypes.sizeof(_ffi.LynxIoLimits)
+            lim.policy = _ffi.LYNX_IO_MIN_BYTES
+            lim.sector_bytes = sector_bytes
+            lim_ptr = ctypes.byref(lim)
+
         build = _ffi.LynxBuild()
         build.struct_size = ctypes.sizeof(_ffi.LynxBuild)
         build.mode = _ffi.LYNX_BOUND
-        _check("Plan.plan_repair(BOUND)", self._lib.lynx_plan_repair(ptr, ctypes.byref(req), None, ctypes.byref(build)))
+        _check("Plan.plan_repair(BOUND)", self._lib.lynx_plan_repair(ptr, ctypes.byref(req), lim_ptr, ctypes.byref(build)))
 
         scratch = self._lib.lynx_alloc_aligned(build.scratch_bytes) if build.scratch_bytes else None
         if build.scratch_bytes and not scratch:
@@ -648,7 +664,7 @@ class Plan:
             build.scratch = _ffi.LynxRw(scratch, build.scratch_bytes)
             _check(
                 "Plan.plan_repair(MEASURE)",
-                self._lib.lynx_plan_repair(ptr, ctypes.byref(req), None, ctypes.byref(build)),
+                self._lib.lynx_plan_repair(ptr, ctypes.byref(req), lim_ptr, ctypes.byref(build)),
             )
 
             storage = self._lib.lynx_alloc_aligned(build.storage_bytes) if build.storage_bytes else None
@@ -658,7 +674,7 @@ class Plan:
             build.storage = _ffi.LynxRw(storage, build.storage_bytes)
             _check(
                 "Plan.plan_repair(BUILD)",
-                self._lib.lynx_plan_repair(ptr, ctypes.byref(req), None, ctypes.byref(build)),
+                self._lib.lynx_plan_repair(ptr, ctypes.byref(req), lim_ptr, ctypes.byref(build)),
             )
             if not build.plan:
                 raise LynxError("Plan.plan_repair", _ffi.LYNX_INTERNAL_ERROR)
@@ -682,19 +698,23 @@ class Plan:
 
         io = sched.io_info()
         in_keep = []
+        sb = self.shard_bytes
         for src in io.sources:
-            if src.node >= len(all_shards):
+            if src.node < 0 or src.node >= len(all_shards):
                 raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_ARGUMENT)
             sh = all_shards[src.node]
-            if src.off < 0 or src.off > len(sh):
+            if len(sh) != sb:
+                raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_SIZE)
+            if src.off < 0 or src.length < 0 or src.off > sb:
                 raise LynxError("Plan.repair_shards", _ffi.LYNX_BAD_SLICE)
             end = src.off + src.length
-            if end <= len(sh):
+            if end <= sb:
                 chunk = sh[src.off:end]
             else:
+                # Zero-pad exclusively beyond plan.shard_bytes on sector-rounded tail reads!
                 chunk = bytearray(src.length)
-                avail = len(sh) - src.off
-                chunk[:avail] = sh[src.off:]
+                avail = sb - src.off
+                chunk[:avail] = sh[src.off:sb]
             in_keep.append((ctypes.c_uint8 * src.length).from_buffer_copy(chunk))
         in_arr = (_ffi.LynxRo * len(in_keep))()
         for i, buf in enumerate(in_keep):
@@ -743,19 +763,23 @@ class Plan:
 
         src_blob = bytearray()
         in_pcs = (_ffi.LynxPiece * len(io.sources))()
+        sb = self.shard_bytes
         for i, src in enumerate(io.sources):
-            if src.node >= len(all_shards):
+            if src.node < 0 or src.node >= len(all_shards):
                 raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_ARGUMENT)
             sh = all_shards[src.node]
-            if src.off < 0 or src.off > len(sh):
+            if len(sh) != sb:
+                raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_SIZE)
+            if src.off < 0 or src.length < 0 or src.off > sb:
                 raise LynxError("Plan.repair_flat", _ffi.LYNX_BAD_SLICE)
             off = len(src_blob)
             end = src.off + src.length
-            if end <= len(sh):
+            if end <= sb:
                 src_blob.extend(sh[src.off:end])
             else:
-                avail = len(sh) - src.off
-                src_blob.extend(sh[src.off:])
+                # Zero-pad exclusively beyond plan.shard_bytes on sector-rounded tail reads!
+                avail = sb - src.off
+                src_blob.extend(sh[src.off:sb])
                 src_blob.extend(b"\x00" * (src.length - avail))
             in_pcs[i] = _ffi.LynxPiece(i, 0, 0, off, src.length)
 

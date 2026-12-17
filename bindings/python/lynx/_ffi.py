@@ -30,9 +30,36 @@ LYNX_INVALID_SIZE = -2
 LYNX_BAD_ALIGNMENT = -3
 LYNX_INVALID_GEOMETRY = -4
 LYNX_UNSUPPORTED = -5
+LYNX_PLATFORM_UNSUPPORTED = -6
+LYNX_NOT_INITIALIZED = -7
+LYNX_WORKSPACE_TOO_SMALL = -8
+LYNX_STORAGE_TOO_SMALL = -9
+LYNX_NEED_MORE_DATA = -10
+LYNX_DATA_CORRUPTED = -11
+LYNX_UNCORRECTABLE = -12
+LYNX_OVERLAP = -13
+LYNX_OVERFLOW = -14
+LYNX_BAD_SLICE = -15
+LYNX_IO_BUDGET_EXCEEDED = -16
+LYNX_WIRE_MISMATCH = -17
+LYNX_INTEGRITY_FAILURE = -18
 LYNX_OUT_OF_MEMORY = -19
 LYNX_INTERNAL_ERROR = -20
+LYNX_ABI_MISMATCH = -21
+LYNX_AUTH_REQUIRED = -22
+LYNX_BYZANTINE_HELPER_DETECTED = -23
+LYNX_STALE = -24
+LYNX_DUPLICATE = -25
 LYNX_BAD_STATE = -26
+LYNX_BAD_RECIPE = -27
+LYNX_AMBIGUOUS = -28
+LYNX_SEARCH_LIMIT = -29
+
+LYNX_IO_EXACT = 0
+LYNX_IO_MIN_BYTES = 1
+LYNX_IO_MIN_BYTES_UNDER_REQUEST_LIMIT = 1
+LYNX_IO_MIN_REQUESTS = 2
+LYNX_IO_MIN_ESTIMATED_TIME = 3
 
 LYNX_CAP_MDS = 1 << 0
 LYNX_CAP_MR = 1 << 1
@@ -189,6 +216,28 @@ class LynxRegion(Structure):
         ("lo", c_uint64),
         ("hi", c_uint64),
         ("max_transfer", c_uint64),
+    ]
+
+
+class LynxIoLimits(Structure):
+    _fields_ = [
+        ("struct_size", c_uint32),
+        ("policy", c_uint32),
+        ("sector_bytes", c_uint32),
+        ("max_extents_per_helper", c_uint32),
+        ("max_extents", c_uint32),
+        ("reserved", c_uint32),
+        ("max_transfer", c_uint64),
+        ("max_gap", c_uint64),
+        ("overread_budget", c_uint64),
+        ("max_read", c_uint64),
+        ("max_helper_read", c_uint64),
+        ("regions", POINTER(LynxRegion)),
+        ("region_count", c_size_t),
+        ("resident", POINTER(LynxRange)),
+        ("resident_count", c_size_t),
+        ("costs", c_void_p),
+        ("cost_count", c_size_t),
     ]
 
 

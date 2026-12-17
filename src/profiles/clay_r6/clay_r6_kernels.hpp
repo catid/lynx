@@ -38,6 +38,20 @@ struct ClayR6XorSymPairOrd {
     uint8_t pad[2];
 };
 
+/*
+ * Pre-classified E_2 = GF(2^8)[z]/(z^2 + z + a0) coefficient on 128 B [64B lo][64B hi] blocks:
+ *   kind == 0: zero       (0 muls, 0 XORs)
+ *   kind == 1: identity   (0 muls: lo ^= xl; hi ^= xh)
+ *   kind == 2: GF8 scalar (2 muls: lo ^= c0*xl; hi ^= c0*xh)
+ *   kind == 3: E_2 Karatsuba (2..3 muls: p = c0*xl; t = c1*xh; q = c2*(xl^xh); lo ^= p^t; hi ^= p^q)
+ */
+struct ClayR6E2Coeff {
+    uint8_t c0;
+    uint8_t c1;
+    uint8_t c2;
+    uint8_t kind;
+};
+
 struct ClayR6KernelTable {
     LynxCpuIsa isa;
 
@@ -94,17 +108,22 @@ struct ClayR6KernelTable {
         std::size_t           bytes,
         bool                  stream_out) noexcept;
 
-    /* E_2 128 B [64B lo][64B hi] general 2x2 GF(2^8) linear map (+ optional base XOR). */
+    /* E_2 128 B [64B lo][64B hi] 1..4 output rows x cols Karatsuba matrix-vector multiply. */
     void (*e2_lincomb_128)(
-        const uint8_t* src,
-        const uint8_t* base_xor,
-        uint8_t*       dst,
-        uint8_t        m00,
-        uint8_t        m01,
-        uint8_t        m10,
-        uint8_t        m11,
-        std::size_t    bytes,
-        bool           stream_out) noexcept;
+        const uint8_t* const* srcs,
+        std::size_t           cols,
+        uint8_t*              dst0,
+        uint8_t*              dst1,
+        uint8_t*              dst2,
+        uint8_t*              dst3,
+        std::size_t           rows_active,
+        const ClayR6E2Coeff*  row0,
+        const ClayR6E2Coeff*  row1,
+        const ClayR6E2Coeff*  row2,
+        const ClayR6E2Coeff*  row3,
+        std::size_t           bytes,
+        bool                  accumulate,
+        bool                  stream_out) noexcept;
 
     /* E_2 128 B [64B lo][64B hi] off-diagonal 1/2-loss peel: dst = z^{-1} * (rhs ^ g0*diag0 ^ g1*diag1). */
     void (*e2_inv_z_peel)(
@@ -161,7 +180,9 @@ struct ClayR6KernelTable {
     void (*copy_stream)(
         uint8_t*       dst,
         const uint8_t* src,
-        std::size_t    bytes,
+        std::size_t    block_bytes,
+        std::size_t    block_count,
+        std::size_t    dst_stride,
         bool           stream_out) noexcept;
 };
 
@@ -173,13 +194,13 @@ void clay_r6_xorsym_pair_10in_scalar(const uint8_t* const p_ord[10], uint8_t* ou
 void clay_r6_matvec_3rows_scalar(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_scalar(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_scalar(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_scalar(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_scalar(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_scalar(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_scalar(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_scalar(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_scalar(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_scalar(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_scalar(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_scalar(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 
 #if defined(__x86_64__) || defined(_M_X64)
 void clay_r6_xorsym_20mul_10to6_ssse3(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
@@ -187,13 +208,13 @@ void clay_r6_xorsym_pair_10in_ssse3(const uint8_t* const p_ord[10], uint8_t* out
 void clay_r6_matvec_3rows_ssse3(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_ssse3(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_ssse3(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_ssse3(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_ssse3(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_ssse3(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_ssse3(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_ssse3(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_ssse3(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_ssse3(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_ssse3(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_ssse3(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -202,13 +223,13 @@ void clay_r6_xorsym_pair_10in_avx2(const uint8_t* const p_ord[10], uint8_t* out_
 void clay_r6_matvec_3rows_avx2(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx2(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx2(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_avx2(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_avx2(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_avx2(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_avx2(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_avx2(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_avx2(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_avx2(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_avx2(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_avx2(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -217,13 +238,13 @@ void clay_r6_xorsym_pair_10in_avx2_gfni(const uint8_t* const p_ord[10], uint8_t*
 void clay_r6_matvec_3rows_avx2_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx2_gfni(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx2_gfni(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_avx2_gfni(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_avx2_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_avx2_gfni(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_avx2_gfni(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_avx2_gfni(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_avx2_gfni(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_avx2_gfni(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_avx2_gfni(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_avx2_gfni(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -232,13 +253,13 @@ void clay_r6_xorsym_pair_10in_avx512(const uint8_t* const p_ord[10], uint8_t* ou
 void clay_r6_matvec_3rows_avx512(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx512(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx512(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_avx512(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_avx512(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_avx512(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_avx512(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_avx512(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_avx512(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_avx512(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_avx512(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_avx512(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -247,13 +268,13 @@ void clay_r6_xorsym_pair_10in_avx512_gfni(const uint8_t* const p_ord[10], uint8_
 void clay_r6_matvec_3rows_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx512_gfni(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx512_gfni(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_avx512_gfni(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_avx512_gfni(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_avx512_gfni(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_avx512_gfni(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_avx512_gfni(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_avx512_gfni(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_avx512_gfni(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_avx512_gfni(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -262,13 +283,13 @@ void clay_r6_xorsym_pair_10in_neon(const uint8_t* const p_ord[10], uint8_t* out_
 void clay_r6_matvec_3rows_neon(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_neon(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_neon(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_e2_lincomb_128_neon(const uint8_t* src, const uint8_t* base_xor, uint8_t* dst, uint8_t m00, uint8_t m01, uint8_t m10, uint8_t m11, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_neon(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_e2_inv_z_peel_neon(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e4_inv_u_peel_neon(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_couple_tz_neon(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_shared16_peel_mixed_tz_neon(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
 void clay_r6_shared16_peel_offdiag_tz_neon(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
-void clay_r6_copy_stream_neon(uint8_t* dst, const uint8_t* src, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_neon(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
 } // namespace lynx_clay_r6

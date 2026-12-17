@@ -1179,6 +1179,17 @@ impl Plan {
         wanted: &[u32],
         mode: RepairMode,
     ) -> Result<RepairSchedule<'_>> {
+        self.plan_repair_sector(unavailable, wanted, mode, 0)
+    }
+
+    /// Build an immutable slice-planned repair schedule with optional physical `sector_bytes` rounding (`0` = exact).
+    pub fn plan_repair_sector(
+        &self,
+        unavailable: &[u32],
+        wanted: &[u32],
+        mode: RepairMode,
+        sector_bytes: u32,
+    ) -> Result<RepairSchedule<'_>> {
         let mut req: sys::lynx_repair_request_t = unsafe { zeroed() };
         req.struct_size = size_of::<sys::lynx_repair_request_t>() as u32;
         req.method = mode as u32;
@@ -1188,20 +1199,30 @@ impl Plan {
         req.trust = sys::LYNX_TRUST_INPUTS;
         req.route = sys::LYNX_DIRECT;
 
+        let mut lim: sys::lynx_io_limits_t = unsafe { zeroed() };
+        let lim_ptr: *const sys::lynx_io_limits_t = if sector_bytes > 0 {
+            lim.struct_size = size_of::<sys::lynx_io_limits_t>() as u32;
+            lim.policy = sys::LYNX_IO_MIN_BYTES;
+            lim.sector_bytes = sector_bytes;
+            &lim
+        } else {
+            ptr::null()
+        };
+
         let mut build: sys::lynx_build_t = unsafe { zeroed() };
         build.struct_size = size_of::<sys::lynx_build_t>() as u32;
         build.mode = sys::LYNX_BOUND;
-        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, ptr::null(), &mut build) })?;
+        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, lim_ptr, &mut build) })?;
 
         let mut scratch = AlignedArena::new(build.scratch_bytes)?;
         build.mode = sys::LYNX_MEASURE;
         build.scratch = scratch.as_rw();
-        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, ptr::null(), &mut build) })?;
+        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, lim_ptr, &mut build) })?;
 
         let mut storage = AlignedArena::new(build.storage_bytes)?;
         build.mode = sys::LYNX_BUILD;
         build.storage = storage.as_rw();
-        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, ptr::null(), &mut build) })?;
+        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, lim_ptr, &mut build) })?;
 
         let ptr = NonNull::new(build.plan).ok_or(Error {
             code: sys::LYNX_INTERNAL_ERROR,
@@ -1310,6 +1331,11 @@ impl Plan {
                     code: sys::LYNX_INVALID_ARGUMENT,
                 })?
                 .as_ref();
+            if shard.len() != self.shard_bytes {
+                return Err(Error {
+                    code: sys::LYNX_INVALID_SIZE,
+                });
+            }
             let off = usize::try_from(src.off).map_err(|_| Error {
                 code: sys::LYNX_OVERFLOW,
             })?;
@@ -1319,17 +1345,18 @@ impl Plan {
             let end = off.checked_add(len).ok_or(Error {
                 code: sys::LYNX_OVERFLOW,
             })?;
-            if off > shard.len() {
+            if off > self.shard_bytes {
                 return Err(Error {
                     code: sys::LYNX_BAD_SLICE,
                 });
             }
-            if end <= shard.len() {
+            if end <= self.shard_bytes {
                 refs.push(Ok(&shard[off..end]));
             } else {
+                // Zero-pad exclusively beyond plan.shard_bytes on sector-rounded tail reads!
                 let mut buf = vec![0u8; len];
-                let avail = shard.len() - off;
-                buf[..avail].copy_from_slice(&shard[off..]);
+                let avail = self.shard_bytes - off;
+                buf[..avail].copy_from_slice(&shard[off..self.shard_bytes]);
                 let p_idx = padded_tail.len();
                 padded_tail.push(buf);
                 refs.push(Err(Error { code: 0 }));
@@ -1922,5 +1949,98 @@ mod tests {
             true,
             Some(4),
         );
+    }
+
+    #[test]
+    fn p0_r2_2_truncated_and_empty_helpers_rejected() {
+        let cfgs = [
+            Config::shared16_r6(10, 6144),
+            Config::flat64_r6(10, 6144),
+        ];
+        let loss_cases: [&[u32]; 3] = [&[0], &[0, 5], &[0, 1, 2, 5, 10, 13]];
+        for cfg in &cfgs {
+            let plan = Plan::new(cfg, Isa::Auto).unwrap();
+            let k = plan.data_shards();
+            let n = plan.total_shards();
+            let sb = plan.shard_bytes();
+            let mut shards: Vec<Vec<u8>> = (0..n)
+                .map(|i| if i < k { fill_pattern(i + 3, sb) } else { vec![0u8; sb] })
+                .collect();
+            let mut ws = Workspace::new();
+            {
+                let (d, p) = shards.split_at_mut(k);
+                plan.encode(d, p, &mut ws).unwrap();
+            }
+
+            for erased in &loss_cases {
+                let sched = plan.plan_repair(erased, erased, RepairMode::Auto).unwrap();
+                let info = sched.io_info().unwrap();
+                assert!(!info.sources.is_empty());
+                let helper_node = info.sources[0].node as usize;
+
+                let mut base_partial = shards.clone();
+                for &e in *erased {
+                    base_partial[e as usize].clear();
+                }
+
+                for bad_len in [0usize, sb - 1, sb + 1] {
+                    let mut bad = base_partial.clone();
+                    bad[helper_node] = shards[helper_node][..bad_len.min(sb)].to_vec();
+                    if bad_len > sb {
+                        bad[helper_node].push(0u8);
+                    }
+                    let mut outputs: Vec<Vec<u8>> = (0..erased.len()).map(|_| vec![0xA5u8; sb]).collect();
+                    let err = plan
+                        .repair_shards(&sched, &bad, &mut outputs, &mut ws)
+                        .expect_err("expected LYNX_INVALID_SIZE on malformed participating helper");
+                    assert_eq!(err.code(), sys::LYNX_INVALID_SIZE);
+                    for out in &outputs {
+                        assert!(out.iter().all(|&b| b == 0xA5u8), "outputs mutated on helper validation error");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p0_r2_2_sector_4096_rounded_tail_positive() {
+        let cfgs = [
+            Config::shared16_r6(10, 6144),
+            Config::flat64_r6(10, 4608),
+            Config::flat64_r6(10, 6144),
+        ];
+        let loss_cases: [&[u32]; 2] = [&[0], &[0, 1]];
+        for cfg in &cfgs {
+            let plan = Plan::new(cfg, Isa::Auto).unwrap();
+            let k = plan.data_shards();
+            let n = plan.total_shards();
+            let sb = plan.shard_bytes();
+            let mut shards: Vec<Vec<u8>> = (0..n)
+                .map(|i| if i < k { fill_pattern(i + 29, sb) } else { vec![0u8; sb] })
+                .collect();
+            let mut ws = Workspace::new();
+            {
+                let (d, p) = shards.split_at_mut(k);
+                plan.encode(d, p, &mut ws).unwrap();
+            }
+
+            for erased in &loss_cases {
+                let sched = plan.plan_repair_sector(erased, erased, RepairMode::Auto, 4096).unwrap();
+                let info = sched.io_info().unwrap();
+                assert!(
+                    info.sources.iter().any(|s| (s.off + s.len) as usize > sb),
+                    "expected sector_bytes=4096 schedule to cross shard_bytes={sb}"
+                );
+                let mut partial = shards.clone();
+                for &e in *erased {
+                    partial[e as usize].clear();
+                }
+                let mut outputs: Vec<Vec<u8>> = (0..erased.len()).map(|_| vec![0xEEu8; sb]).collect();
+                plan.repair_shards(&sched, &partial, &mut outputs, &mut ws).unwrap();
+                for (idx, &e) in erased.iter().enumerate() {
+                    assert_eq!(outputs[idx], shards[e as usize]);
+                }
+            }
+        }
     }
 }

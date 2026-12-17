@@ -26,6 +26,7 @@
 #include "lynx/lynx.hpp"
 #include "core/lynx_internal.hpp"
 #include "profiles/clay_r6/clay_r6_engine.hpp"
+#include "profiles/clay_r6/clay_r6_kernels.hpp"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1748,6 +1749,191 @@ void test_dual_613_audit_regression_locks() {
     }
 }
 
+void test_p1_r2_1_cross_isa_aliasing() {
+    using namespace lynx_clay_r6;
+    const LynxCpuIsa isas[] = {
+        LYNX_ISA_SCALAR,
+        LYNX_ISA_SSSE3,
+        LYNX_ISA_AVX2,
+        LYNX_ISA_AVX2_GFNI,
+        LYNX_ISA_AVX512,
+        LYNX_ISA_AVX512_GFNI,
+        LYNX_ISA_NEON
+    };
+    const lynx_config_t probe_cfg = lynx::make_flat64_r6_config(10u, 32768u);
+    XorShift64 rng(UINT64_C(0xA11A5C0117E5702));
+
+    for (LynxCpuIsa isa : isas) {
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        const LynxResult drc = lynx_describe(&probe_cfg, nullptr, isa, &info);
+        if (drc == LYNX_PLATFORM_UNSUPPORTED) continue;
+        REQUIRE(drc == LYNX_SUCCESS);
+
+        const ClayR6KernelTable* kt = clay_r6_kernel_table_for_isa(isa);
+        REQUIRE(kt != nullptr);
+
+        /* 1. Astra's minimal 1-byte dst0 == srcs[1] reproducer: {1, 2} dot {1, 1} == 3 (not 0)! */
+        {
+            uint8_t b0[1] = {1u};
+            uint8_t b1[1] = {2u};
+            const uint8_t* srcs[2] = {b0, b1};
+            const uint8_t c0[2] = {1u, 1u};
+            kt->matvec_3rows(srcs, 2u, b1, nullptr, nullptr, 1u, c0, nullptr, nullptr, 1u, false, false);
+            REQUIRE(b1[0] == 3u);
+        }
+
+        /* 2. matvec_3rows arbitrary-column dst_r == srcs[alias_col] across all vector/tail lengths: */
+        const std::size_t mv_sizes[] = {1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 193u, 256u, 333u};
+        for (std::size_t bytes : mv_sizes) {
+            constexpr std::size_t kCols = 4u;
+            AlignedMem src_orig[kCols];
+            for (std::size_t c = 0u; c < kCols; ++c) {
+                src_orig[c].reset(bytes);
+                rng.fill(src_orig[c].ptr, bytes);
+            }
+            uint8_t coeff[3][kCols];
+            for (std::size_t r = 0u; r < 3u; ++r) {
+                for (std::size_t c = 0u; c < kCols; ++c) {
+                    coeff[r][c] = static_cast<uint8_t>((rng.next() & 0xFFu) | 1u);
+                }
+            }
+            for (std::size_t nr = 1u; nr <= 3u; ++nr) {
+                for (int acc_i = 0; acc_i <= 1; ++acc_i) {
+                    const bool accumulate = (acc_i != 0);
+                    AlignedMem init_out[3], ref_out[3];
+                    for (std::size_t r = 0u; r < 3u; ++r) {
+                        init_out[r].reset(bytes);
+                        ref_out[r].reset(bytes);
+                        rng.fill(init_out[r].ptr, bytes);
+                        std::memcpy(ref_out[r].ptr, init_out[r].ptr, bytes);
+                    }
+                    const uint8_t* ref_srcs[kCols] = {
+                        src_orig[0].ptr, src_orig[1].ptr, src_orig[2].ptr, src_orig[3].ptr
+                    };
+                    kt->matvec_3rows(
+                        ref_srcs, kCols,
+                        ref_out[0].ptr, (nr >= 2u) ? ref_out[1].ptr : nullptr, (nr >= 3u) ? ref_out[2].ptr : nullptr,
+                        nr, coeff[0], coeff[1], coeff[2], bytes, accumulate, false);
+
+                    for (std::size_t alias_r = 0u; alias_r < nr; ++alias_r) {
+                        for (std::size_t alias_c = 0u; alias_c < kCols; ++alias_c) {
+                            AlignedMem work_src[kCols], work_out[3];
+                            for (std::size_t c = 0u; c < kCols; ++c) {
+                                work_src[c].reset(bytes);
+                                std::memcpy(work_src[c].ptr, src_orig[c].ptr, bytes);
+                            }
+                            for (std::size_t r = 0u; r < 3u; ++r) {
+                                work_out[r].reset(bytes);
+                                std::memcpy(work_out[r].ptr, init_out[r].ptr, bytes);
+                            }
+                            const uint8_t* alias_srcs[kCols] = {
+                                work_src[0].ptr, work_src[1].ptr, work_src[2].ptr, work_src[3].ptr
+                            };
+                            uint8_t* dsts[3] = {work_out[0].ptr, work_out[1].ptr, work_out[2].ptr};
+                            if (!accumulate) {
+                                /* Alias dsts[alias_r] directly onto srcs[alias_c]! */
+                                dsts[alias_r] = work_src[alias_c].ptr;
+                            } else {
+                                /* In accumulate mode, seed work_src[alias_c] and ref comparison with work_src[alias_c] as initial dst! */
+                                std::memcpy(init_out[alias_r].ptr, src_orig[alias_c].ptr, bytes);
+                                std::memcpy(ref_out[0].ptr, init_out[0].ptr, bytes);
+                                std::memcpy(ref_out[1].ptr, init_out[1].ptr, bytes);
+                                std::memcpy(ref_out[2].ptr, init_out[2].ptr, bytes);
+                                kt->matvec_3rows(
+                                    ref_srcs, kCols,
+                                    ref_out[0].ptr, (nr >= 2u) ? ref_out[1].ptr : nullptr, (nr >= 3u) ? ref_out[2].ptr : nullptr,
+                                    nr, coeff[0], coeff[1], coeff[2], bytes, true, false);
+                                dsts[alias_r] = work_src[alias_c].ptr;
+                            }
+                            kt->matvec_3rows(
+                                alias_srcs, kCols,
+                                dsts[0], (nr >= 2u) ? dsts[1] : nullptr, (nr >= 3u) ? dsts[2] : nullptr,
+                                nr, coeff[0], coeff[1], coeff[2], bytes, accumulate, false);
+                            for (std::size_t r = 0u; r < nr; ++r) {
+                                REQUIRE(std::memcmp(dsts[r], ref_out[r].ptr, bytes) == 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 3. e2_lincomb_128 arbitrary-column dst_r == srcs[alias_col] (both pure-GF8 and general E_2 cols): */
+        const std::size_t e2_sizes[] = {128u, 256u, 384u, 512u};
+        for (std::size_t bytes : e2_sizes) {
+            constexpr std::size_t kCols = 4u;
+            AlignedMem src_orig[kCols];
+            for (std::size_t c = 0u; c < kCols; ++c) {
+                src_orig[c].reset(bytes);
+                rng.fill(src_orig[c].ptr, bytes);
+            }
+            ClayR6E2Coeff rows_cf[4][kCols]{};
+            for (std::size_t r = 0u; r < 4u; ++r) {
+                /* Cols 0, 1: pure GF(2^8) (c1 == 0, c0 == c2); Cols 2, 3: general E_2 (c1 != 0) */
+                for (std::size_t c = 0u; c < kCols; ++c) {
+                    const uint8_t a = static_cast<uint8_t>((rng.next() & 0xFFu) | 1u);
+                    if (c < 2u) {
+                        rows_cf[r][c] = ClayR6E2Coeff{a, 0u, a, 2u};
+                    } else {
+                        const uint8_t b = static_cast<uint8_t>((rng.next() & 0xFFu) | 1u);
+                        const uint8_t d = static_cast<uint8_t>((rng.next() & 0xFFu) | 1u);
+                        rows_cf[r][c] = ClayR6E2Coeff{a, b, d, 3u};
+                    }
+                }
+            }
+            for (std::size_t nr = 1u; nr <= 4u; ++nr) {
+                for (int acc_i = 0; acc_i <= 1; ++acc_i) {
+                    const bool accumulate = (acc_i != 0);
+                    for (std::size_t alias_r = 0u; alias_r < nr; ++alias_r) {
+                        for (std::size_t alias_c = 0u; alias_c < kCols; ++alias_c) {
+                            AlignedMem init_out[4], ref_out[4], work_src[kCols], work_out[4];
+                            for (std::size_t c = 0u; c < kCols; ++c) {
+                                work_src[c].reset(bytes);
+                                std::memcpy(work_src[c].ptr, src_orig[c].ptr, bytes);
+                            }
+                            for (std::size_t r = 0u; r < 4u; ++r) {
+                                init_out[r].reset(bytes);
+                                ref_out[r].reset(bytes);
+                                work_out[r].reset(bytes);
+                                rng.fill(init_out[r].ptr, bytes);
+                                if (accumulate && r == alias_r) {
+                                    std::memcpy(init_out[r].ptr, src_orig[alias_c].ptr, bytes);
+                                }
+                                std::memcpy(ref_out[r].ptr, init_out[r].ptr, bytes);
+                                std::memcpy(work_out[r].ptr, init_out[r].ptr, bytes);
+                            }
+                            const uint8_t* ref_srcs[kCols] = {
+                                src_orig[0].ptr, src_orig[1].ptr, src_orig[2].ptr, src_orig[3].ptr
+                            };
+                            kt->e2_lincomb_128(
+                                ref_srcs, kCols,
+                                ref_out[0].ptr, (nr >= 2u) ? ref_out[1].ptr : nullptr,
+                                (nr >= 3u) ? ref_out[2].ptr : nullptr, (nr >= 4u) ? ref_out[3].ptr : nullptr,
+                                nr, rows_cf[0], rows_cf[1], rows_cf[2], rows_cf[3],
+                                bytes, accumulate, false);
+
+                            const uint8_t* alias_srcs[kCols] = {
+                                work_src[0].ptr, work_src[1].ptr, work_src[2].ptr, work_src[3].ptr
+                            };
+                            uint8_t* dsts[4] = {work_out[0].ptr, work_out[1].ptr, work_out[2].ptr, work_out[3].ptr};
+                            dsts[alias_r] = work_src[alias_c].ptr;
+                            kt->e2_lincomb_128(
+                                alias_srcs, kCols,
+                                dsts[0], (nr >= 2u) ? dsts[1] : nullptr,
+                                (nr >= 3u) ? dsts[2] : nullptr, (nr >= 4u) ? dsts[3] : nullptr,
+                                nr, rows_cf[0], rows_cf[1], rows_cf[2], rows_cf[3],
+                                bytes, accumulate, false);
+                            for (std::size_t r = 0u; r < nr; ++r) {
+                                REQUIRE(std::memcmp(dsts[r], ref_out[r].ptr, bytes) == 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1773,8 +1959,9 @@ int main() {
     std::printf("[clay_r6] 7/8 Mandatory negative singular controls & 23-symbol --wrap=malloc 0-alloc audit...\n");
     test_negative_singular_controls_and_zero_alloc();
 
-    std::printf("[clay_r6] 8/8 Dual #613 Audit regression locks (6-ISA 120/120 2-loss, schedule=NULL, non-4K, slow_mask)...\n");
+    std::printf("[clay_r6] 8/8 Dual #613 Audit regression locks (6-ISA 120/120 2-loss, schedule=NULL, non-4K, slow_mask, P1-R2-1 aliasing)...\n");
     test_dual_613_audit_regression_locks();
+    test_p1_r2_1_cross_isa_aliasing();
 
     std::printf("[clay_r6] ALL TESTS PASSED (%" PRIu64 " assertions verified, 0 failures)!\n", g_checks);
     return 0;

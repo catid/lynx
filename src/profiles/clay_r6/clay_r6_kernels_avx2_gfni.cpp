@@ -189,59 +189,43 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_avx2_gfni(
     bool                  accumulate,
     bool                  /*stream_out*/) noexcept {
     if (rows_active == 0u || bytes == 0u) return;
-    bool init0 = accumulate;
-    bool init1 = accumulate;
-    bool init2 = accumulate;
-    for (std::size_t c = 0u; c < cols; ++c) {
-        const uint8_t* sp = srcs[c];
-        const uint8_t k0 = c0[c];
-        const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
-        const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
-        if ((k0 | k1 | k2) == 0u) continue;
-        const __m256i m0 = avx2g_bcast(k0);
-        const __m256i m1 = avx2g_bcast(k1);
-        const __m256i m2 = avx2g_bcast(k2);
-        std::size_t i = 0u;
-        for (; i + 32u <= bytes; i += 32u) {
-            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + i));
-            if (k0 != 0u) {
-                const __m256i p0 = avx2g_mulp(x, m0);
-                const __m256i r0 = init0 ? _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i)), p0) : p0;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i), r0);
-            }
-            if (rows_active >= 2u && k1 != 0u) {
-                const __m256i p1 = avx2g_mulp(x, m1);
-                const __m256i r1 = init1 ? _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i)), p1) : p1;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i), r1);
-            }
-            if (rows_active >= 3u && k2 != 0u) {
-                const __m256i p2 = avx2g_mulp(x, m2);
-                const __m256i r2 = init2 ? _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + i)), p2) : p2;
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + i), r2);
-            }
+    std::size_t i = 0u;
+    for (; i + 32u <= bytes; i += 32u) {
+        __m256i r0 = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i)) : _mm256_setzero_si256();
+        __m256i r1 = (accumulate && rows_active >= 2u) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i)) : _mm256_setzero_si256();
+        __m256i r2 = (accumulate && rows_active >= 3u) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + i)) : _mm256_setzero_si256();
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + i));
+            if (k0 != 0u) r0 = _mm256_xor_si256(r0, (k0 == 1u) ? x : avx2g_mulp(x, avx2g_bcast(k0)));
+            if (rows_active >= 2u && k1 != 0u) r1 = _mm256_xor_si256(r1, (k1 == 1u) ? x : avx2g_mulp(x, avx2g_bcast(k1)));
+            if (rows_active >= 3u && k2 != 0u) r2 = _mm256_xor_si256(r2, (k2 == 1u) ? x : avx2g_mulp(x, avx2g_bcast(k2)));
         }
-        for (; i < bytes; ++i) {
-            const uint8_t x = sp[i];
-            if (k0 != 0u) {
-                const uint8_t p0 = avx2g_mul_b(k0, x);
-                dst0[i] = init0 ? static_cast<uint8_t>(dst0[i] ^ p0) : p0;
-            }
-            if (rows_active >= 2u && k1 != 0u) {
-                const uint8_t p1 = avx2g_mul_b(k1, x);
-                dst1[i] = init1 ? static_cast<uint8_t>(dst1[i] ^ p1) : p1;
-            }
-            if (rows_active >= 3u && k2 != 0u) {
-                const uint8_t p2 = avx2g_mul_b(k2, x);
-                dst2[i] = init2 ? static_cast<uint8_t>(dst2[i] ^ p2) : p2;
-            }
-        }
-        if (k0 != 0u) init0 = true;
-        if (rows_active >= 2u && k1 != 0u) init1 = true;
-        if (rows_active >= 3u && k2 != 0u) init2 = true;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i), r0);
+        if (rows_active >= 2u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i), r1);
+        if (rows_active >= 3u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + i), r2);
     }
-    if (!init0) std::memset(dst0, 0, bytes);
-    if (rows_active >= 2u && !init1) std::memset(dst1, 0, bytes);
-    if (rows_active >= 3u && !init2) std::memset(dst2, 0, bytes);
+    for (; i < bytes; ++i) {
+        uint8_t r0 = accumulate ? dst0[i] : 0u;
+        uint8_t r1 = (accumulate && rows_active >= 2u) ? dst1[i] : 0u;
+        uint8_t r2 = (accumulate && rows_active >= 3u) ? dst2[i] : 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const uint8_t x = srcs[c][i];
+            if (k0 != 0u) r0 = static_cast<uint8_t>(r0 ^ avx2g_mul_b(k0, x));
+            if (rows_active >= 2u && k1 != 0u) r1 = static_cast<uint8_t>(r1 ^ avx2g_mul_b(k1, x));
+            if (rows_active >= 3u && k2 != 0u) r2 = static_cast<uint8_t>(r2 ^ avx2g_mul_b(k2, x));
+        }
+        dst0[i] = r0;
+        if (rows_active >= 2u) dst1[i] = r1;
+        if (rows_active >= 3u) dst2[i] = r2;
+    }
 }
 
 LYNX_NOINLINE void clay_r6_flat_e2_twist_add_avx2_gfni(
@@ -309,31 +293,64 @@ LYNX_NOINLINE void clay_r6_flat_e4_twist_add_avx2_gfni(
 }
 
 LYNX_NOINLINE void clay_r6_e2_lincomb_128_avx2_gfni(
-    const uint8_t* src,
-    const uint8_t* base_xor,
-    uint8_t*       dst,
-    uint8_t        m00,
-    uint8_t        m01,
-    uint8_t        m10,
-    uint8_t        m11,
-    std::size_t    bytes,
-    bool           /*stream_out*/) noexcept {
-    const __m256i k00 = avx2g_bcast(m00), k01 = avx2g_bcast(m01);
-    const __m256i k10 = avx2g_bcast(m10), k11 = avx2g_bcast(m11);
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t*              dst0,
+    uint8_t*              dst1,
+    uint8_t*              dst2,
+    uint8_t*              dst3,
+    std::size_t           rows_active,
+    const ClayR6E2Coeff*  row0,
+    const ClayR6E2Coeff*  row1,
+    const ClayR6E2Coeff*  row2,
+    const ClayR6E2Coeff*  row3,
+    std::size_t           bytes,
+    bool                  accumulate,
+    bool                  /*stream_out*/) noexcept {
+    if (rows_active == 0u || bytes == 0u) return;
+    const std::size_t nr = (rows_active > 4u) ? 4u : rows_active;
+    auto step_row = [](const ClayR6E2Coeff cf, __m256i xl, __m256i xh, __m256i& al, __m256i& ah) noexcept {
+        const __m256i p = avx2g_mulp(xl, avx2g_bcast(cf.c0));
+        al = _mm256_xor_si256(al, _mm256_xor_si256(p, avx2g_mulp(xh, avx2g_bcast(cf.c1))));
+        ah = _mm256_xor_si256(ah, _mm256_xor_si256(p, avx2g_mulp(_mm256_xor_si256(xl, xh), avx2g_bcast(cf.c2))));
+    };
     for (std::size_t blk = 0u; blk + 128u <= bytes; blk += 128u) {
         for (std::size_t k = 0u; k < 64u; k += 32u) {
-            const __m256i sl = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + blk + k));
-            const __m256i sh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + blk + 64u + k));
-            const __m256i bl = (base_xor != nullptr)
-                                   ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base_xor + blk + k))
-                                   : _mm256_setzero_si256();
-            const __m256i bh = (base_xor != nullptr)
-                                   ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base_xor + blk + 64u + k))
-                                   : _mm256_setzero_si256();
-            const __m256i rl = _mm256_xor_si256(bl, _mm256_xor_si256(avx2g_mulp(sl, k00), avx2g_mulp(sh, k01)));
-            const __m256i rh = _mm256_xor_si256(bh, _mm256_xor_si256(avx2g_mulp(sl, k10), avx2g_mulp(sh, k11)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + blk + k),       rl);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + blk + 64u + k), rh);
+            __m256i a0l = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + blk + k))       : _mm256_setzero_si256();
+            __m256i a0h = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + blk + 64u + k)) : _mm256_setzero_si256();
+            __m256i a1l = (nr >= 2u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + blk + k))       : _mm256_setzero_si256();
+            __m256i a1h = (nr >= 2u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + blk + 64u + k)) : _mm256_setzero_si256();
+            __m256i a2l = (nr >= 3u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + blk + k))       : _mm256_setzero_si256();
+            __m256i a2h = (nr >= 3u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + blk + 64u + k)) : _mm256_setzero_si256();
+            __m256i a3l = (nr >= 4u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst3 + blk + k))       : _mm256_setzero_si256();
+            __m256i a3h = (nr >= 4u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst3 + blk + 64u + k)) : _mm256_setzero_si256();
+            for (std::size_t c = 0u; c < cols; ++c) {
+                const ClayR6E2Coeff k0 = row0[c];
+                const ClayR6E2Coeff k1 = (nr >= 2u) ? row1[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                const ClayR6E2Coeff k2 = (nr >= 3u) ? row2[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                const ClayR6E2Coeff k3 = (nr >= 4u) ? row3[c] : ClayR6E2Coeff{0u, 0u, 0u, 0u};
+                if ((k0.kind | k1.kind | k2.kind | k3.kind) == 0u) continue;
+                const __m256i xl = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + blk + k));
+                const __m256i xh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + blk + 64u + k));
+                step_row(k0, xl, xh, a0l, a0h);
+                if (nr >= 2u) step_row(k1, xl, xh, a1l, a1h);
+                if (nr >= 3u) step_row(k2, xl, xh, a2l, a2h);
+                if (nr >= 4u) step_row(k3, xl, xh, a3l, a3h);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + blk + k),       a0l);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + blk + 64u + k), a0h);
+            if (nr >= 2u) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + blk + k),       a1l);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + blk + 64u + k), a1h);
+            }
+            if (nr >= 3u) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + blk + k),       a2l);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + blk + 64u + k), a2h);
+            }
+            if (nr >= 4u) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst3 + blk + k),       a3l);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst3 + blk + 64u + k), a3h);
+            }
         }
     }
 }
@@ -487,10 +504,19 @@ LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_avx2_gfni(
 LYNX_NOINLINE void clay_r6_copy_stream_avx2_gfni(
     uint8_t*       dst,
     const uint8_t* src,
-    std::size_t    bytes,
+    std::size_t    block_bytes,
+    std::size_t    block_count,
+    std::size_t    dst_stride,
     bool           /*stream_out*/) noexcept {
-    if (bytes > 0u && dst != src) {
-        std::memcpy(dst, src, bytes);
+    if (block_bytes == 0u || block_count == 0u) return;
+    if (block_count == 1u) {
+        if (dst != src) std::memcpy(dst, src, block_bytes);
+        return;
+    }
+    for (std::size_t b = 0u; b < block_count; ++b) {
+        uint8_t* dp = dst + b * dst_stride;
+        const uint8_t* sp = src + b * block_bytes;
+        if (dp != sp) std::memcpy(dp, sp, block_bytes);
     }
 }
 
