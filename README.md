@@ -1,6 +1,4 @@
-<img src="docs/logo.svg" alt="Lynx logo" width="96" height="96" align="right">
-
-# Lynx — Storage-Native Erasure Coding with Low Repair I/O
+# <img src="docs/logo.svg" alt="Lynx logo" width="64" height="64" align="absmiddle">&nbsp; Lynx — Storage-Native Erasure Coding with Low Repair I/O
 
 > [!WARNING]
 > **Work in Progress:** Lynx is under active development — we are currently designing and implementing next-generation `r = 6` (`10+6` and general `(k, 6)`) exact-MDS Clay / regenerating codes alongside the four production profiles below.
