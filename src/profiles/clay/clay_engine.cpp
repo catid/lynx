@@ -10789,7 +10789,7 @@ LynxResult clay_engine_decode_mt_core(
     std::size_t           workspace_bytes,
     bool                  partial_read_only) noexcept;
 
-constexpr uint32_t kClayShared16PrepMagic = 0x43313031u; /* 'C101' */
+/* kClayShared16PrepMagic is defined in clay_engine.hpp. */
 
 struct ClayShared16BoundSubpkt {
     uint16_t    dst_slot;

@@ -4181,30 +4181,19 @@ LynxResult cyclic_engine_repair_mt(
     return LYNX_SUCCESS;
 }
 
-LynxResult cyclic_engine_repair_from_sources_mt(
+/* Non-inlined preflight check so targets_local/is_target/lay/geom pop BEFORE calling _impl on !use_mt. */
+static LYNX_NOINLINE LynxResult cyc_mt_check_sources_pool_eligible(
     const CyclicEnginePlan&                   plan,
     const uint32_t*                           targets,
     uint32_t                                  target_count,
     const lynx_internal::io::CoalesceOutputs* io_plan,
-    const lynx_ro_t*                          source_buffers,
-    size_t                                    source_count,
     uint8_t* const*                           target_outs,
     size_t                                    shard_bytes,
     bool                                      verify_witness,
     const lynx_integrity_t*                   auth,
-    const lynx_exec_t*                        exec,
-    void*                                     workspace,
-    size_t                                    workspace_bytes) noexcept {
-    uint32_t workers = 1u;
-    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
-    if (erc != LYNX_SUCCESS) {
-        return erc;
-    }
-    if (workers <= 1u) {
-        return cyclic_engine_repair_from_sources_impl(
-            plan, targets, target_count, io_plan, source_buffers, source_count,
-            target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes, exec);
-    }
+    uint32_t                                  workers,
+    bool*                                     out_use_mt) noexcept {
+    *out_use_mt = false;
     if (!plan_valid(plan) || io_plan == nullptr || target_outs == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -4227,14 +4216,12 @@ LynxResult cyclic_engine_repair_from_sources_mt(
     if (auth_rc != LYNX_SUCCESS) {
         return auth_rc;
     }
-
     FromSourcesWsLayout lay{};
     const LynxResult lay_rc = compute_from_sources_ws_layout(
         plan, target_count, io_plan, shard_bytes, &lay);
     if (lay_rc != LYNX_SUCCESS) {
         return lay_rc;
     }
-
     const bool subk = cyc_is_subk_repair(plan, target_count);
     CycMtGeometry geom{};
     const LynxResult grc = cyc_mt_compute_pool_geometry(
@@ -4242,12 +4229,52 @@ LynxResult cyclic_engine_repair_from_sources_mt(
     if (grc != LYNX_SUCCESS) {
         return grc;
     }
-    if (!geom.use_mt) {
-        return cyclic_engine_repair_from_sources_impl(
-            plan, targets, target_count, io_plan, source_buffers, source_count,
-            target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes, exec);
-    }
+    *out_use_mt = geom.use_mt;
+    return LYNX_SUCCESS;
+}
 
+/* Non-inlined MT pool execution body so the synchronous fallback path in cyclic_engine_repair_from_sources_mt
+ * never reserves whole_shards/staged/meta_in/t16_masks or inlined commit frames on top of _impl. */
+static LYNX_NOINLINE LynxResult cyclic_engine_repair_from_sources_mt_pool(
+    const CyclicEnginePlan&                   plan,
+    const uint32_t*                           targets,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    size_t                                    source_count,
+    uint8_t* const*                           target_outs,
+    size_t                                    shard_bytes,
+    bool                                      verify_witness,
+    const lynx_integrity_t*                   auth,
+    const lynx_exec_t*                        exec,
+    uint32_t                                  workers,
+    void*                                     workspace,
+    size_t                                    workspace_bytes) noexcept {
+    size_t sub_bytes = 0u;
+    const LynxResult sz_rc = check_engine_shard_bytes(plan, shard_bytes, &sub_bytes);
+    if (sz_rc != LYNX_SUCCESS) {
+        return sz_rc;
+    }
+    uint32_t targets_local[kMaxParity];
+    uint8_t  is_target[kMaxNodes];
+    const LynxResult t_rc = validate_distinct_targets(
+        plan, targets, target_count, targets_local, is_target);
+    if (t_rc != LYNX_SUCCESS) {
+        return t_rc;
+    }
+    FromSourcesWsLayout lay{};
+    const LynxResult lay_rc = compute_from_sources_ws_layout(
+        plan, target_count, io_plan, shard_bytes, &lay);
+    if (lay_rc != LYNX_SUCCESS) {
+        return lay_rc;
+    }
+    const bool subk = cyc_is_subk_repair(plan, target_count);
+    CycMtGeometry geom{};
+    const LynxResult grc = cyc_mt_compute_pool_geometry(
+        plan, CYCLIC_OP_REPAIR, subk, target_count, shard_bytes, workers, &geom);
+    if (grc != LYNX_SUCCESS) {
+        return grc;
+    }
     size_t req_ws = lay.total_bytes;
     if (geom.workers_pool_bytes > lay.backend_bytes) {
         if (!detail::checked_add_sz(lay.backend_off, geom.workers_pool_bytes, &req_ws)) {
@@ -4568,6 +4595,48 @@ LynxResult cyclic_engine_repair_from_sources_mt(
     }
     return commit_repaired_targets(
         plan, targets_local, target_count, staged, target_outs, shard_bytes, auth);
+}
+
+LynxResult cyclic_engine_repair_from_sources_mt(
+    const CyclicEnginePlan&                   plan,
+    const uint32_t*                           targets,
+    uint32_t                                  target_count,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    const lynx_ro_t*                          source_buffers,
+    size_t                                    source_count,
+    uint8_t* const*                           target_outs,
+    size_t                                    shard_bytes,
+    bool                                      verify_witness,
+    const lynx_integrity_t*                   auth,
+    const lynx_exec_t*                        exec,
+    void*                                     workspace,
+    size_t                                    workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (workers <= 1u) {
+        return cyclic_engine_repair_from_sources_impl(
+            plan, targets, target_count, io_plan, source_buffers, source_count,
+            target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes, exec);
+    }
+    bool use_mt = false;
+    const LynxResult chk_rc = cyc_mt_check_sources_pool_eligible(
+        plan, targets, target_count, io_plan, target_outs,
+        shard_bytes, verify_witness, auth, workers, &use_mt);
+    if (chk_rc != LYNX_SUCCESS) {
+        return chk_rc;
+    }
+    if (!use_mt) {
+        return cyclic_engine_repair_from_sources_impl(
+            plan, targets, target_count, io_plan, source_buffers, source_count,
+            target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes, exec);
+    }
+    return cyclic_engine_repair_from_sources_mt_pool(
+        plan, targets, target_count, io_plan, source_buffers, source_count,
+        target_outs, shard_bytes, verify_witness, auth, exec, workers,
+        workspace, workspace_bytes);
 }
 
 LynxResult cyclic_engine_decode_mt(

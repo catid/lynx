@@ -280,6 +280,18 @@ uint8_t* bump_alloc(BumpArena& a, std::size_t bytes) noexcept {
  * P0593R6 implicit-lifetime trivial object/array lifetime via std::memmove
  * (zero `#include <new>`, literal 0 weak COMDATs at -O0 on GCC 13 & Clang 20).
  */
+/* Non-zeroing C++20 P0593R6 implicit-lifetime allocation helper from BumpArena. */
+void* bump_alloc_pod(BumpArena& a, std::size_t bytes) noexcept {
+    uint8_t* out = bump_alloc(a, bytes);
+    if (out == nullptr) {
+        return nullptr;
+    }
+    if (bytes > 0u) {
+        return std::memmove(out, out, bytes);
+    }
+    return static_cast<void*>(out);
+}
+
 void* bump_alloc_zero(BumpArena& a, std::size_t bytes) noexcept {
     uint8_t* out = bump_alloc(a, bytes);
     if (out == nullptr) {
@@ -1015,6 +1027,80 @@ void LYNX_CALL lrc_prep_1loss_mt_task(
     } else {
         ctx->kt->gf16_mul_add_batch(ctx->lrc->c16[ctx->global_row], 1u, ctx->src_cnt, w_srcs, &w_dst, len, false);
     }
+}
+
+/* Non-inlined 1-loss LRC prepared fastpath (direct_cnt <= 64, never bloats execute_repair_core stack). */
+static LYNX_NOINLINE LynxResult execute_lrc_prepared_1loss(
+    const lynx_internal::KernelTable* kt,
+    const LrcPreparedIoPlan*          lrc_prep,
+    const lynx_ro_t*                  in_ro,
+    std::size_t                       expected_in_slots,
+    bool                              is_src_space,
+    uint8_t*                          dst0,
+    std::size_t                       shard_bytes,
+    const lynx_exec_t*                exec) noexcept {
+    if (lrc_prep->direct_cnt > 64u) {
+        return LYNX_BAD_SLICE;
+    }
+    const uint8_t* srcs[64];
+    for (uint32_t i = 0u; i < lrc_prep->direct_cnt; ++i) {
+        const LrcBoundSlot& bs = lrc_prep->bound_slots[lrc_prep->direct_bound_idx[i]];
+        if (is_src_space) {
+            if (bs.source_buf >= expected_in_slots ||
+                in_ro[bs.source_buf].data == nullptr ||
+                bs.source_buf_off + bs.pkt_len > in_ro[bs.source_buf].bytes) {
+                return LYNX_BAD_SLICE;
+            }
+            srcs[i] = static_cast<const uint8_t*>(in_ro[bs.source_buf].data) + bs.source_buf_off;
+        } else {
+            if (bs.exact_slot >= expected_in_slots ||
+                in_ro[bs.exact_slot].data == nullptr ||
+                bs.exact_rel_off + bs.pkt_len > in_ro[bs.exact_slot].bytes) {
+                return LYNX_BAD_SLICE;
+            }
+            srcs[i] = static_cast<const uint8_t*>(in_ro[bs.exact_slot].data) + bs.exact_rel_off;
+        }
+    }
+    const uint32_t workers = (exec != nullptr) ? exec->workers : 1u;
+    const std::size_t unit = (lrc_prep->cached_lrc.base_field_bits == 16u) ? 256u : 64u;
+    if (workers > 1u && exec != nullptr && exec->parallel_for != nullptr &&
+        shard_bytes >= 2u * unit) {
+        const std::size_t w_sz = static_cast<std::size_t>(workers);
+        const std::size_t ceil_per_w = (shard_bytes + w_sz - 1u) / w_sz;
+        std::size_t tile_strip = ((ceil_per_w + (unit - 1u)) & ~(unit - 1u));
+        if (tile_strip < unit) tile_strip = unit;
+        if (tile_strip >= shard_bytes) {
+            tile_strip = ((shard_bytes / 2u) / unit) * unit;
+            if (tile_strip < unit) tile_strip = unit;
+        }
+        const std::size_t tile_cnt = (shard_bytes + tile_strip - 1u) / tile_strip;
+        const uint32_t eff_w = (static_cast<std::size_t>(workers) < tile_cnt)
+                                   ? workers
+                                   : static_cast<uint32_t>(tile_cnt);
+        if (eff_w > 1u) {
+            const uint32_t eff_grow =
+                (lrc_prep->kind == LRC_PREP_GLOBAL_ROW_1LOSS) ? lrc_prep->global_row : 0u;
+            LrcPrep1LossMtCtx mctx{
+                kt, &lrc_prep->cached_lrc, srcs, dst0,
+                shard_bytes, tile_strip, lrc_prep->direct_cnt,
+                eff_grow, eff_w, lrc_prep->kind, 0u
+            };
+            exec->parallel_for(exec->ctx, eff_w, tile_cnt, &lrc_prep_1loss_mt_task, &mctx);
+            return (LYNX_ATOMIC_LOAD_U32_RELAXED(&mctx.bad_worker) != 0u)
+                       ? LYNX_INVALID_ARGUMENT
+                       : LYNX_SUCCESS;
+        }
+    }
+    if (lrc_prep->kind == LRC_PREP_LOCAL_XOR_1LOSS) {
+        kt->xor_multi_region(dst0, srcs, lrc_prep->direct_cnt, shard_bytes, false);
+        return LYNX_SUCCESS;
+    }
+    if (lrc_prep->cached_lrc.base_field_bits == 8u) {
+        kt->gf8_matvec(lrc_prep->cached_lrc.c8[lrc_prep->global_row], 1u, lrc_prep->direct_cnt, srcs, &dst0, shard_bytes, false);
+        return LYNX_SUCCESS;
+    }
+    kt->gf16_mul_add_batch(lrc_prep->cached_lrc.c16[lrc_prep->global_row], 1u, lrc_prep->direct_cnt, srcs, &dst0, shard_bytes, false);
+    return LYNX_SUCCESS;
 }
 
 std::size_t query_lrc_mt_workspace(
@@ -2461,8 +2547,8 @@ LynxResult execute_repair_core(
         !checked_mul_sz(expected_in_slots, sizeof(lynx_ro_t), &in_ro_bytes)) {
         return record_repair_diag(exec, wk, LYNX_OVERFLOW);
     }
-    auto* in_lens = static_cast<std::size_t*>(static_cast<void*>(bump_alloc(arena, in_lens_bytes)));
-    auto* in_ro   = static_cast<lynx_ro_t*>(static_cast<void*>(bump_alloc(arena, in_ro_bytes)));
+    auto* in_lens = static_cast<std::size_t*>(bump_alloc_pod(arena, in_lens_bytes));
+    auto* in_ro   = static_cast<lynx_ro_t*>(bump_alloc_pod(arena, in_ro_bytes));
     if (expected_in_slots > 0u && (in_lens == nullptr || in_ro == nullptr)) {
         return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
     }
@@ -2484,9 +2570,32 @@ LynxResult execute_repair_core(
     co_view.exact        = const_cast<lynx_range_t*>(schedule->info.exact);
     co_view.exact_cap    = schedule->info.exact_count;
     co_view.exact_count  = schedule->info.exact_count;
-    const bool has_active_prep =
-        (schedule->engine_prepared != nullptr &&
-         *static_cast<const uint32_t*>(schedule->engine_prepared) != 0u);
+    bool has_active_prep = false;
+    if (schedule->engine_prepared != nullptr && schedule->engine_prepared_bytes >= sizeof(uint32_t)) {
+        uint32_t prep_magic = 0u;
+        std::memcpy(&prep_magic, schedule->engine_prepared, sizeof(prep_magic));
+        if (lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile))) {
+            constexpr uint32_t kClayR6PrepMagic = 0x43523649u; /* "CR6I" */
+            const std::size_t need_r6 = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
+                &as_clay_r6_plan(plan)->engine, rep_cnt);
+            has_active_prep = (prep_magic == kClayR6PrepMagic &&
+                               need_r6 > 0u &&
+                               schedule->engine_prepared_bytes >= need_r6);
+        } else if (plan->family == LYNX_CODE_CLAY) {
+            const std::size_t need_clay = lynx_clay::clay_engine_prepared_io_plan_bytes(
+                &as_clay_plan(plan)->engine, rep_cnt);
+            has_active_prep = (prep_magic == lynx_clay::kClayShared16PrepMagic &&
+                               rep_cnt == 1u &&
+                               need_clay > 0u &&
+                               schedule->engine_prepared_bytes >= need_clay);
+        } else if (plan->family == LYNX_CODE_LRC) {
+            if (prep_magic == kLrcPreparedIoMagic &&
+                schedule->engine_prepared_bytes >= sizeof(LrcPreparedIoPlan)) {
+                const auto* lp = static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared);
+                has_active_prep = (lp->kind != LRC_PREP_NONE);
+            }
+        }
+    }
     if (in->space == LYNX_SOURCE_SLOTS) {
         co_view.sources      = const_cast<lynx_source_t*>(schedule->info.sources);
         co_view.sources_cap  = schedule->info.source_count;
@@ -2621,84 +2730,20 @@ LynxResult execute_repair_core(
             exec,
             sub_ws,
             sub_ws_bytes);
-    } else if (const auto* lrc_prep = static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared);
-               lrc_prep != nullptr && lrc_prep->magic == kLrcPreparedIoMagic &&
-               lrc_prep->kind != LRC_PREP_NONE) {
+    } else if (plan->family == LYNX_CODE_LRC &&
+               schedule->engine_prepared != nullptr &&
+               schedule->engine_prepared_bytes >= sizeof(LrcPreparedIoPlan) &&
+               static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared)->magic == kLrcPreparedIoMagic &&
+               static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared)->kind != LRC_PREP_NONE) {
+        const auto* lrc_prep = static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared);
         const bool is_src_space = (in->space == LYNX_SOURCE_SLOTS);
         if (lrc_prep->kind == LRC_PREP_LOCAL_XOR_1LOSS ||
             lrc_prep->kind == LRC_PREP_GLOBAL_ROW_1LOSS) {
-            const uint8_t* srcs[lynx_internal::lrc::kLrcMaxNodes];
-            bool ok_bind = true;
-            for (uint32_t i = 0u; i < lrc_prep->direct_cnt; ++i) {
-                const LrcBoundSlot& bs = lrc_prep->bound_slots[lrc_prep->direct_bound_idx[i]];
-                if (is_src_space) {
-                    if (bs.source_buf >= expected_in_slots ||
-                        in_ro[bs.source_buf].data == nullptr ||
-                        bs.source_buf_off + bs.pkt_len > in_ro[bs.source_buf].bytes) {
-                        ok_bind = false;
-                        break;
-                    }
-                    srcs[i] = static_cast<const uint8_t*>(in_ro[bs.source_buf].data) + bs.source_buf_off;
-                } else {
-                    if (bs.exact_slot >= expected_in_slots ||
-                        in_ro[bs.exact_slot].data == nullptr ||
-                        bs.exact_rel_off + bs.pkt_len > in_ro[bs.exact_slot].bytes) {
-                        ok_bind = false;
-                        break;
-                    }
-                    srcs[i] = static_cast<const uint8_t*>(in_ro[bs.exact_slot].data) + bs.exact_rel_off;
-                }
-            }
-            if (!ok_bind) {
+            run_rc = execute_lrc_prepared_1loss(
+                plan->kt, lrc_prep, in_ro, expected_in_slots, is_src_space,
+                decode_dst[0], shard_bytes, exec);
+            if (run_rc == LYNX_BAD_SLICE) {
                 return record_repair_diag(exec, wk, LYNX_BAD_SLICE);
-            }
-            const uint32_t workers = (exec != nullptr) ? exec->workers : 1u;
-            const std::size_t unit = (lrc_prep->cached_lrc.base_field_bits == 16u) ? 256u : 64u;
-            if (workers > 1u && exec != nullptr && exec->parallel_for != nullptr &&
-                shard_bytes >= 2u * unit) {
-                const std::size_t w_sz = static_cast<std::size_t>(workers);
-                const std::size_t ceil_per_w = (shard_bytes + w_sz - 1u) / w_sz;
-                std::size_t tile_strip = ((ceil_per_w + (unit - 1u)) & ~(unit - 1u));
-                if (tile_strip < unit) tile_strip = unit;
-                if (tile_strip >= shard_bytes) {
-                    tile_strip = ((shard_bytes / 2u) / unit) * unit;
-                    if (tile_strip < unit) tile_strip = unit;
-                }
-                const std::size_t tile_cnt = (shard_bytes + tile_strip - 1u) / tile_strip;
-                const uint32_t eff_w = (static_cast<std::size_t>(workers) < tile_cnt)
-                                           ? workers
-                                           : static_cast<uint32_t>(tile_cnt);
-                if (eff_w > 1u) {
-                    const uint32_t eff_grow =
-                        (lrc_prep->kind == LRC_PREP_GLOBAL_ROW_1LOSS) ? lrc_prep->global_row : 0u;
-                    LrcPrep1LossMtCtx mctx{
-                        plan->kt, &lrc_prep->cached_lrc, srcs, decode_dst[0],
-                        shard_bytes, tile_strip, lrc_prep->direct_cnt,
-                        eff_grow, eff_w, lrc_prep->kind, 0u
-                    };
-                    exec->parallel_for(exec->ctx, eff_w, tile_cnt, &lrc_prep_1loss_mt_task, &mctx);
-                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&mctx.bad_worker) != 0u)
-                                 ? LYNX_INVALID_ARGUMENT
-                                 : LYNX_SUCCESS;
-                } else if (lrc_prep->kind == LRC_PREP_LOCAL_XOR_1LOSS) {
-                    plan->kt->xor_multi_region(decode_dst[0], srcs, lrc_prep->direct_cnt, shard_bytes, false);
-                    run_rc = LYNX_SUCCESS;
-                } else if (lrc_prep->cached_lrc.base_field_bits == 8u) {
-                    plan->kt->gf8_matvec(lrc_prep->cached_lrc.c8[lrc_prep->global_row], 1u, lrc_prep->direct_cnt, srcs, &decode_dst[0], shard_bytes, false);
-                    run_rc = LYNX_SUCCESS;
-                } else {
-                    plan->kt->gf16_mul_add_batch(lrc_prep->cached_lrc.c16[lrc_prep->global_row], 1u, lrc_prep->direct_cnt, srcs, &decode_dst[0], shard_bytes, false);
-                    run_rc = LYNX_SUCCESS;
-                }
-            } else if (lrc_prep->kind == LRC_PREP_LOCAL_XOR_1LOSS) {
-                plan->kt->xor_multi_region(decode_dst[0], srcs, lrc_prep->direct_cnt, shard_bytes, false);
-                run_rc = LYNX_SUCCESS;
-            } else if (lrc_prep->cached_lrc.base_field_bits == 8u) {
-                plan->kt->gf8_matvec(lrc_prep->cached_lrc.c8[lrc_prep->global_row], 1u, lrc_prep->direct_cnt, srcs, &decode_dst[0], shard_bytes, false);
-                run_rc = LYNX_SUCCESS;
-            } else {
-                plan->kt->gf16_mul_add_batch(lrc_prep->cached_lrc.c16[lrc_prep->global_row], 1u, lrc_prep->direct_cnt, srcs, &decode_dst[0], shard_bytes, false);
-                run_rc = LYNX_SUCCESS;
             }
         } else {
             const std::size_t total_slots = static_cast<std::size_t>(plan->n) *

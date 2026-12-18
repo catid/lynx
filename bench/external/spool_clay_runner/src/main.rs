@@ -642,6 +642,8 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
 
             let mean_log = sum_log_shards / (clay.n as f64);
             let mean_p4k = sum_p4k_shards / (clay.n as f64);
+            // Console throughput denominators: encode uses user payload (k * s_req);
+            // single-node repair uses effective repaired shard bytes (s_eff, equal to s_req when aligned).
             let enc_gbs = ((sp.k as f64) * (s_req as f64)) / (enc_ns.max(1) as f64);
             let rep_exec_gbs = (s_eff as f64) / (rep0_exec_ns.max(1) as f64);
             let rep_tot_gbs = (s_eff as f64) / ((rep0_gather_ns + rep0_exec_ns).max(1) as f64);

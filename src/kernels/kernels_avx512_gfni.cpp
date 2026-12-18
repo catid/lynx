@@ -1090,27 +1090,29 @@ LYNX_NOINLINE void avx512_gfni_gf16_batch_r23(
     }
 }
 
-/* 1-row GF(2^16) 8 KiB strip-tiled hoisted-broadcast 4-col kernel (0 4K aliasing, 8.3 KiB stack). */
-LYNX_NOINLINE void avx512_gfni_gf16_batch_row1(
+/* Pure embedded GF(2^8) sibling for 1-row GF(2^16) dispatch (tiny stack frame, never nests 8.3 KiB acc). */
+static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_pure_gf8(
     const uint16_t*       row,
     std::size_t           cols,
     const uint8_t* const* inputs,
     uint8_t*              out_row,
     std::size_t           n,
     bool                  accumulate) noexcept {
-    if (cols <= 64u) {
-        uint8_t c8[64];
-        bool pure_gf8 = true;
-        for (std::size_t c = 0u; c < cols; ++c) {
-            const uint16_t cf = row[c];
-            if ((cf >> 8u) != 0u) { pure_gf8 = false; break; }
-            c8[c] = static_cast<uint8_t>(cf & 0xFFu);
-        }
-        if (pure_gf8) {
-            gf8_lincomb_avx512_gfni(out_row, inputs, c8, cols, n, accumulate);
-            return;
-        }
+    uint8_t c8[64];
+    for (std::size_t c = 0u; c < cols; ++c) {
+        c8[c] = static_cast<uint8_t>(row[c] & 0xFFu);
     }
+    gf8_lincomb_avx512_gfni(out_row, inputs, c8, cols, n, accumulate);
+}
+
+/* 1-row GF(2^16) 8 KiB strip-tiled hoisted-broadcast 4-col kernel (0 4K aliasing, 8.3 KiB stack). */
+static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_gf16_core(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           n,
+    bool                  accumulate) noexcept {
     constexpr std::size_t kStripBytes = kAvx512GfniGf16Row1Lane * 2u; /* 8192 B */
     alignas(64) uint8_t acc[2][kAvx512GfniGf16Row1Pad];
 
@@ -1170,6 +1172,30 @@ LYNX_NOINLINE void avx512_gfni_gf16_batch_row1(
             avx512_gfni_gf16_matvec_tail(row, 0u, 1u, cols, inputs, oarr, off + vec_end, len - vec_end, accumulate);
         }
     }
+}
+
+/* Zero-array wrapper: dispatches pure embedded GF(2^8) rows BEFORE allocating the 8.3 KiB GF(2^16) acc frame. */
+LYNX_NOINLINE void avx512_gfni_gf16_batch_row1(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           n,
+    bool                  accumulate) noexcept {
+    if (cols <= 64u) {
+        bool pure_gf8 = true;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            if ((row[c] >> 8u) != 0u) {
+                pure_gf8 = false;
+                break;
+            }
+        }
+        if (pure_gf8) {
+            avx512_gfni_gf16_batch_row1_pure_gf8(row, cols, inputs, out_row, n, accumulate);
+            return;
+        }
+    }
+    avx512_gfni_gf16_batch_row1_gf16_core(row, cols, inputs, out_row, n, accumulate);
 }
 
 /* ========================================================================== */
@@ -2582,8 +2608,8 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
     /* Dispatch policy (strictly <= 12,288 B worker call-chain stack via sub_ws & non-inlined siblings):
      * - For single-pass working sets <= direct_cap (64 KiB for k <= 32, 32 KiB for k <= 64) AND
      *   medium wide-k spans (k > 16, n < 512 KiB, e.g. LRC300(32,4,4) 256 KiB), run the 256 B
-     *   register-accumulated 1-pass fused kernel tiled at kL2FusedTile = 32 KiB across <= 8-column
-     *   group chunks (<= 13 streams * 32 KiB = 416 KiB in private 1 MiB L2, 1x data read!).
+     *   register-accumulated 1-pass fused kernel tiled at kL2FusedTile = 32 KiB across whole-group
+     *   chunks (<= 8 columns when group sizes <= 8, or one full group if a single group exceeds 8).
      * - For large spans (k <= 16 && n > 64 KiB, or n >= 512 KiB), strip-tile xor_multi_region +
      *   hoisted-ZMM gf16_mul_add_batch at kStrip16 (32/16/8 KiB) to avoid 1 MiB-stride L2 aliasing. */
     const std::size_t direct_cap = (total_k <= 32u) ? 65536u : 32768u;
@@ -3514,10 +3540,8 @@ LYNX_NOINLINE void avx512_gfni_lrc_12_2_2_1pass(
     }
 }
 
-/* Single-pass 128 B register-accumulator fused LRC GF(2^8) encoder (1 <= Rows <= 4, total_k <= 64):
- *   - Used when per-worker slice fits inside L2 without 1 MiB-stride set-associativity aliasing (bytes <= 64 KiB),
- *     eliminating 100% of intermediate global parity RMWs (0 spills!).
- *   - Larger single-worker / 1 MiB-strided spans fall through to the 4 KiB x 4-column 16-hoisted-ZMM L1D loop below. */
+/* 16-column, 2-group, 2-row fused LRC GF(2^8) kernel (64 B step): columns 0..7 in 16 hoisted ZMMs,
+ * columns 8..15 packed into 2 hoisted ZMMs via valignq + vpbroadcastq (18 hoisted ZMMs, 0 ZMM spills). */
 template <bool kDoLocals, bool kAccGlob>
 LYNX_NOINLINE void avx512_gfni_lrc_16_2_rowpair_64b(
     const uint8_t*        r0_mat,

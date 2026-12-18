@@ -24,7 +24,8 @@
 
 namespace lynx_clay {
 
-inline constexpr uint32_t kClayEngineMagic = 0x43454731u; /* "CEG1" */
+inline constexpr uint32_t kClayEngineMagic      = 0x43454731u; /* "CEG1" */
+inline constexpr uint32_t kClayShared16PrepMagic = 0x43313031u; /* "C101" */
 
 enum ClayEngineOp : uint32_t {
     CLAY_ENGINE_OP_ENCODE                = 1u,

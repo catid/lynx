@@ -1276,6 +1276,40 @@ LynxResult init_active_plan(
 /* Active Profile Encode, Verify, Repair Plan & Sub-Packet Repair             */
 /* ========================================================================== */
 
+LYNX_NOINLINE void encode_active_gf8_strip_small(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    std::size_t           strip_b) noexcept {
+    const uint8_t* in_strip[64];
+    uint8_t*       glob_strip[4];
+    uint8_t        mat[4u * 64u];
+    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
+    for (uint32_t row = 0u; row < rows; ++row) {
+        std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
+    }
+    for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+        const std::size_t rem = shard_bytes - off;
+        const std::size_t len = (rem < strip_b) ? rem : strip_b;
+        for (uint32_t d = 0u; d < plan->k; ++d) {
+            in_strip[d] = data_shards[d] + off;
+        }
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            kt.xor_multi_region(local_parities[g] + off,
+                                in_strip + plan->group_starts[g],
+                                plan->group_sizes[g], len, false);
+        }
+        for (uint32_t row = 0u; row < rows; ++row) {
+            glob_strip[row] = global_parities[row] + off;
+        }
+        kt.gf8_matvec(mat, rows, plan->k, in_strip, glob_strip, len, false);
+    }
+}
+
+/* Chunked no-workspace fallback for wide GF(2^8) LRC (k > 64): <= 512 B stack frame. */
 LYNX_NOINLINE void encode_active_gf8_strip_wide(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -1284,27 +1318,42 @@ LYNX_NOINLINE void encode_active_gf8_strip_wide(
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     std::size_t           strip_b) noexcept {
-    const uint8_t* full_in[kLrcMaxNodes];
-    uint8_t*       glob_strip[kLrcMaxGlobalR];
-    uint8_t        full_mat[4u * 256u];
-    for (uint32_t row = 0u; row < plan->r; ++row) {
-        std::memcpy(&full_mat[row * plan->k], plan->c8[row], plan->k);
-    }
+    constexpr uint32_t kColChunk = 32u;
+    const uint8_t* chunk_in[kColChunk];
+    uint8_t*       glob_strip[4];
+    uint8_t        chunk_mat[4u * kColChunk];
+    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
     for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
         const std::size_t rem = shard_bytes - off;
         const std::size_t len = (rem < strip_b) ? rem : strip_b;
-        for (uint32_t d = 0u; d < plan->k; ++d) {
-            full_in[d] = data_shards[d] + off;
-        }
         for (uint32_t g = 0u; g < plan->l; ++g) {
-            kt.xor_multi_region(local_parities[g] + off,
-                                full_in + plan->group_starts[g],
-                                plan->group_sizes[g], len, false);
+            const uint32_t gstart = plan->group_starts[g];
+            const uint32_t gsize  = plan->group_sizes[g];
+            if (gsize == 0u) {
+                std::memset(local_parities[g] + off, 0, len);
+                continue;
+            }
+            for (uint32_t pos = 0u; pos < gsize; pos += kColChunk) {
+                const uint32_t cnt = (gsize - pos < kColChunk) ? (gsize - pos) : kColChunk;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    chunk_in[i] = data_shards[gstart + pos + i] + off;
+                }
+                kt.xor_multi_region(local_parities[g] + off, chunk_in, cnt, len, pos > 0u);
+            }
         }
-        for (uint32_t row = 0u; row < plan->r; ++row) {
+        for (uint32_t row = 0u; row < rows; ++row) {
             glob_strip[row] = global_parities[row] + off;
         }
-        kt.gf8_matvec(full_mat, plan->r, plan->k, full_in, glob_strip, len, false);
+        for (uint32_t c0 = 0u; c0 < plan->k; c0 += kColChunk) {
+            const uint32_t cnt = (plan->k - c0 < kColChunk) ? (plan->k - c0) : kColChunk;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                chunk_in[i] = data_shards[c0 + i] + off;
+            }
+            for (uint32_t row = 0u; row < rows; ++row) {
+                std::memcpy(&chunk_mat[row * cnt], &plan->c8[row][c0], cnt);
+            }
+            kt.gf8_matvec(chunk_mat, rows, cnt, chunk_in, glob_strip, len, c0 > 0u);
+        }
     }
 }
 
@@ -1320,25 +1369,15 @@ LYNX_NOINLINE void encode_active_gf8_strip(
     std::size_t           ws_bytes) noexcept {
     constexpr std::size_t kPtrBytes = kLrcMaxNodes * sizeof(const uint8_t*);
     constexpr std::size_t kMatBytes = 4u * 256u;
-    const uint8_t* stack_in[64];
-    uint8_t        stack_mat[4u * 64u];
-    const uint8_t** in_strip = nullptr;
-    uint8_t*        mat      = nullptr;
 
-    uintptr_t uptr = reinterpret_cast<uintptr_t>(ws);
-    uintptr_t aptr = (uptr + 63u) & ~uintptr_t{63u};
-    std::size_t pad = (ws != nullptr && aptr >= uptr) ? static_cast<std::size_t>(aptr - uptr) : SIZE_MAX;
-    if (ws != nullptr && pad < ws_bytes && (ws_bytes - pad) >= (kPtrBytes + kMatBytes)) {
-        uint8_t* base = reinterpret_cast<uint8_t*>(aptr);
-        in_strip = static_cast<const uint8_t**>(std::memmove(base, base, kPtrBytes));
-        mat      = base + kPtrBytes;
-    } else if (plan->k <= 64u && plan->r <= 4u) {
-        in_strip = stack_in;
-        mat      = stack_mat;
-    }
-
-    if (in_strip != nullptr && mat != nullptr) {
-        uint8_t* glob_strip[kLrcMaxGlobalR];
+    const uintptr_t uptr = reinterpret_cast<uintptr_t>(ws);
+    const uintptr_t aptr = (uptr + 63u) & ~uintptr_t{63u};
+    const std::size_t pad = (ws != nullptr && aptr >= uptr) ? static_cast<std::size_t>(aptr - uptr) : SIZE_MAX;
+    if (plan->r <= 4u && ws != nullptr && pad < ws_bytes && (ws_bytes - pad) >= (kPtrBytes + kMatBytes)) {
+        uint8_t* base      = reinterpret_cast<uint8_t*>(aptr);
+        auto**   in_strip  = static_cast<const uint8_t**>(std::memmove(base, base, kPtrBytes));
+        uint8_t* mat       = base + kPtrBytes;
+        uint8_t* glob_strip[4];
         for (uint32_t row = 0u; row < plan->r; ++row) {
             std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
         }
@@ -1361,9 +1400,49 @@ LYNX_NOINLINE void encode_active_gf8_strip(
         return;
     }
 
+    if (plan->k <= 64u && plan->r <= 4u) {
+        encode_active_gf8_strip_small(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
+        return;
+    }
+
     encode_active_gf8_strip_wide(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
 }
 
+LYNX_NOINLINE void encode_active_gf16_strip_small(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    std::size_t           strip_b16) noexcept {
+    const uint8_t* in_strip[64];
+    uint8_t*       glob_strip[4];
+    uint16_t       mat[4u * 64u];
+    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
+    for (uint32_t row = 0u; row < rows; ++row) {
+        std::memcpy(&mat[row * plan->k], plan->c16[row],
+                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
+    }
+    for (std::size_t off = 0u; off < shard_bytes; off += strip_b16) {
+        const std::size_t rem = shard_bytes - off;
+        const std::size_t len = (rem < strip_b16) ? rem : strip_b16;
+        for (uint32_t d = 0u; d < plan->k; ++d) {
+            in_strip[d] = data_shards[d] + off;
+        }
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            kt.xor_multi_region(local_parities[g] + off,
+                                in_strip + plan->group_starts[g],
+                                plan->group_sizes[g], len, false);
+        }
+        for (uint32_t row = 0u; row < rows; ++row) {
+            glob_strip[row] = global_parities[row] + off;
+        }
+        kt.gf16_mul_add_batch(mat, rows, plan->k, in_strip, glob_strip, len, false);
+    }
+}
+
+/* Chunked no-workspace fallback for wide GF(2^16) LRC (k > 64): <= 704 B stack frame. */
 LYNX_NOINLINE void encode_active_gf16_strip_wide(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -1372,28 +1451,43 @@ LYNX_NOINLINE void encode_active_gf16_strip_wide(
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     std::size_t           strip_b16) noexcept {
-    const uint8_t* full_in[kLrcMaxNodes];
-    uint8_t*       glob_strip[kLrcMaxGlobalR];
-    uint16_t       full_mat[4u * 256u];
-    for (uint32_t row = 0u; row < plan->r; ++row) {
-        std::memcpy(&full_mat[row * plan->k], plan->c16[row],
-                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
-    }
+    constexpr uint32_t kColChunk = 32u;
+    const uint8_t* chunk_in[kColChunk];
+    uint8_t*       glob_strip[4];
+    uint16_t       chunk_mat[4u * kColChunk];
+    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
     for (std::size_t off = 0u; off < shard_bytes; off += strip_b16) {
         const std::size_t rem = shard_bytes - off;
         const std::size_t len = (rem < strip_b16) ? rem : strip_b16;
-        for (uint32_t d = 0u; d < plan->k; ++d) {
-            full_in[d] = data_shards[d] + off;
-        }
         for (uint32_t g = 0u; g < plan->l; ++g) {
-            kt.xor_multi_region(local_parities[g] + off,
-                                full_in + plan->group_starts[g],
-                                plan->group_sizes[g], len, false);
+            const uint32_t gstart = plan->group_starts[g];
+            const uint32_t gsize  = plan->group_sizes[g];
+            if (gsize == 0u) {
+                std::memset(local_parities[g] + off, 0, len);
+                continue;
+            }
+            for (uint32_t pos = 0u; pos < gsize; pos += kColChunk) {
+                const uint32_t cnt = (gsize - pos < kColChunk) ? (gsize - pos) : kColChunk;
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    chunk_in[i] = data_shards[gstart + pos + i] + off;
+                }
+                kt.xor_multi_region(local_parities[g] + off, chunk_in, cnt, len, pos > 0u);
+            }
         }
-        for (uint32_t row = 0u; row < plan->r; ++row) {
+        for (uint32_t row = 0u; row < rows; ++row) {
             glob_strip[row] = global_parities[row] + off;
         }
-        kt.gf16_mul_add_batch(full_mat, plan->r, plan->k, full_in, glob_strip, len, false);
+        for (uint32_t c0 = 0u; c0 < plan->k; c0 += kColChunk) {
+            const uint32_t cnt = (plan->k - c0 < kColChunk) ? (plan->k - c0) : kColChunk;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                chunk_in[i] = data_shards[c0 + i] + off;
+            }
+            for (uint32_t row = 0u; row < rows; ++row) {
+                std::memcpy(&chunk_mat[row * cnt], &plan->c16[row][c0],
+                            static_cast<std::size_t>(cnt) * sizeof(uint16_t));
+            }
+            kt.gf16_mul_add_batch(chunk_mat, rows, cnt, chunk_in, glob_strip, len, c0 > 0u);
+        }
     }
 }
 
@@ -1409,25 +1503,15 @@ LYNX_NOINLINE void encode_active_gf16_strip(
     std::size_t           ws_bytes) noexcept {
     constexpr std::size_t kPtrBytes = kLrcMaxNodes * sizeof(const uint8_t*);
     constexpr std::size_t kMatBytes = 4u * 256u * sizeof(uint16_t);
-    const uint8_t* stack_in[64];
-    uint16_t       stack_mat[4u * 64u];
-    const uint8_t** in_strip = nullptr;
-    uint16_t*       mat      = nullptr;
 
-    uintptr_t uptr = reinterpret_cast<uintptr_t>(ws);
-    uintptr_t aptr = (uptr + 63u) & ~uintptr_t{63u};
-    std::size_t pad = (ws != nullptr && aptr >= uptr) ? static_cast<std::size_t>(aptr - uptr) : SIZE_MAX;
-    if (ws != nullptr && pad < ws_bytes && (ws_bytes - pad) >= (kPtrBytes + kMatBytes)) {
-        uint8_t* base = reinterpret_cast<uint8_t*>(aptr);
-        in_strip = static_cast<const uint8_t**>(std::memmove(base, base, kPtrBytes));
-        mat      = static_cast<uint16_t*>(std::memmove(base + kPtrBytes, base + kPtrBytes, kMatBytes));
-    } else if (plan->k <= 64u && plan->r <= 4u) {
-        in_strip = stack_in;
-        mat      = stack_mat;
-    }
-
-    if (in_strip != nullptr && mat != nullptr) {
-        uint8_t* glob_strip[kLrcMaxGlobalR];
+    const uintptr_t uptr = reinterpret_cast<uintptr_t>(ws);
+    const uintptr_t aptr = (uptr + 63u) & ~uintptr_t{63u};
+    const std::size_t pad = (ws != nullptr && aptr >= uptr) ? static_cast<std::size_t>(aptr - uptr) : SIZE_MAX;
+    if (plan->r <= 4u && ws != nullptr && pad < ws_bytes && (ws_bytes - pad) >= (kPtrBytes + kMatBytes)) {
+        uint8_t*  base     = reinterpret_cast<uint8_t*>(aptr);
+        auto**    in_strip = static_cast<const uint8_t**>(std::memmove(base, base, kPtrBytes));
+        uint16_t* mat      = static_cast<uint16_t*>(std::memmove(base + kPtrBytes, base + kPtrBytes, kMatBytes));
+        uint8_t*  glob_strip[4];
         for (uint32_t row = 0u; row < plan->r; ++row) {
             std::memcpy(&mat[row * plan->k], plan->c16[row],
                         static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
@@ -1448,6 +1532,11 @@ LYNX_NOINLINE void encode_active_gf16_strip(
             }
             kt.gf16_mul_add_batch(mat, plan->r, plan->k, in_strip, glob_strip, len, false);
         }
+        return;
+    }
+
+    if (plan->k <= 64u && plan->r <= 4u) {
+        encode_active_gf16_strip_small(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16);
         return;
     }
 

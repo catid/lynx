@@ -109,8 +109,6 @@ else()
         list(APPEND LYNX_COMMON_CXX_FLAGS -Werror)
         list(APPEND LYNX_COMMON_C_FLAGS -Werror)
     endif()
-    list(APPEND LYNX_COMMON_CXX_FLAGS $<$<CONFIG:>:-O2>)
-    list(APPEND LYNX_COMMON_C_FLAGS $<$<CONFIG:>:-O2>)
 
     if(LYNX_BUILD_FUZZERS)
         if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")

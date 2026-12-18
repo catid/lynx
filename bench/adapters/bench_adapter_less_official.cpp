@@ -758,6 +758,7 @@ int main(int argc, char** argv) {
             const double log_shards = targets.empty()
                 ? static_cast<double>(runner.k)
                 : aggregate_all_node_io(targets, runner.k, s_req, s_eff).all_nodes_logical_mean_shards;
+            /* Console denominators: encode uses user payload (k * s_req); 1-node repair uses s_eff (== s_req when aligned). */
             const double enc_up_gbs = (static_cast<double>(runner.k) * static_cast<double>(s_req)) /
                                       static_cast<double>(std::max<uint64_t>(up_enc_ns, 1ULL));
             const double rep_up_gbs = static_cast<double>(s_eff) /

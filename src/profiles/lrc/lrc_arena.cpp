@@ -181,9 +181,15 @@ std::size_t lrc_workspace_bytes_geom(
 
     std::size_t need = 0u;
     switch (op) {
-        case LRC_OP_ENCODE:
+        case LRC_OP_ENCODE: {
             need = stride;
+            /* Wide active LRC (k > 64) strip encode backs full_in[256] + mat[4*256] (<= 4096 B) in ws. */
+            constexpr std::size_t kWideEncodeScratchBytes = 4096u;
+            if (geom.k > 64u && need < kWideEncodeScratchBytes) {
+                need = kWideEncodeScratchBytes;
+            }
             break;
+        }
 
         case LRC_OP_VERIFY: {
             const std::size_t enc_need = lrc_workspace_bytes_geom(geom, LRC_OP_ENCODE, shard_bytes);
