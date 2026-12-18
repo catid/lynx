@@ -73,6 +73,27 @@ struct ClayR6Pair10Job {
 };
 
 /*
+ * Fused zero-spill AVX-512+GFNI 2-loss repair descriptor for 10+6 FLAT64_R6
+ * XOR-symmetric pairs {2m, 2m+1} (m in 0..4) across both Flat6 (alpha=6) and Flat4 (alpha=4).
+ */
+struct ClayR6FlatRep2Pair10Job {
+    const uint8_t*  data_q0[8];
+    const uint8_t*  data_q1[8];
+    const uint8_t*  par_q0[6];
+    const uint8_t*  par_q1[6];
+    const uint8_t*  sib1_off[4][2];
+    const uint8_t*  sib2_off[4][2];
+    uint8_t*        dst1[6];
+    uint8_t*        dst2[6];
+    const uint64_t* kmat;
+    uint8_t*        scratch;
+    uint32_t        alpha;
+    uint32_t        pair_m;
+    uint32_t        sc;
+    uint32_t        pad;
+};
+
+/*
  * Universal factored coupled-plane + quartet-projected 2x4 E_2 DAG step & job
  * descriptors for SHARED16_R6 2-loss repair across all k in [6, 18] (2,080 pairs).
  */
@@ -394,6 +415,7 @@ void clay_r6_shared16_peel_offdiag_tz_avx512_gfni(const uint8_t* c_known, const 
 void clay_r6_copy_stream_avx512_gfni(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 void clay_r6_shared16_pair10_avx512_gfni(const ClayR6Pair10Job* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
 void clay_r6_shared16_rep2_dag_avx512_gfni(const ClayR6Rep2DagJob* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
+void clay_r6_flat64_rep2_pair10_avx512_gfni(const ClayR6FlatRep2Pair10Job* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)

@@ -677,6 +677,7 @@ int main(int argc, char** argv) {
             if (!shard_ring.allocate(rot * kN * S, 64U) || !out_ring.allocate(rot * kRTotal * S, 64U)) {
                 return 1;
             }
+            std::memset(out_ring.data(), 0x5A, rot * kRTotal * S);
             for (uint32_t d = 0U; d < kK; ++d) {
                 fill_deterministic_payload(
                     shard_ring.data() + static_cast<size_t>(d) * S, S, kMasterSeed, kStreamPayloadFill, d);
