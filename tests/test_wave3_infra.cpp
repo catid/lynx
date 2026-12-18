@@ -5042,7 +5042,9 @@ bool run_r6_closure_regressions_body() noexcept {
             /* Allocate >= 4,096 + 64 B so the scalar reference executes the workspace-backed GF16 branch
              * (kPtrBytes + kMatBytes == 4,096 B in lrc_active.cpp) rather than the tested null-workspace fallback. */
             const std::size_t ref_ws_bytes = (q_ws >= 4160u) ? q_ws : 4160u;
-            AlignedBuf wsb(ref_ws_bytes);
+            AlignedBuf wsb;
+            CHECK_TRUE(wsb.alloc(ref_ws_bytes) && wsb.ptr != nullptr && wsb.bytes >= 4160u,
+                       "R6 P2-4 small-GF16 ws ref alloc");
             CHECK_TRUE(lynx_internal::lrc::encode_active(&spl, *sc_kt, dptrs.data(), rlp.data(), rgp.data(),
                                                          kSbSmall, wsb.ptr, wsb.bytes) == LYNX_SUCCESS,
                        "R6 P2-4 small-GF16 ws ref encode_active");
