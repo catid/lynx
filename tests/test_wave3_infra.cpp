@@ -3090,14 +3090,14 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             for (LynxCpuIsa isa : {static_cast<LynxCpuIsa>(LYNX_ISA_AUTO), static_cast<LynxCpuIsa>(LYNX_ISA_AVX512)}) {
                 lynx_info_t info{}; info.struct_size = sizeof(info);
                 const LynxResult drc = lynx_describe(&cfg, nullptr, isa, &info);
-                if (isa != LYNX_ISA_AUTO && drc != LYNX_SUCCESS) {
+                if (isa != LYNX_ISA_AUTO && drc == LYNX_PLATFORM_UNSUPPORTED) {
                     continue;
                 }
                 CHECK_TRUE(drc == LYNX_SUCCESS, tc.label);
                 AlignedBuf pmem(info.plan_bytes);
                 LynxPlan* pl = nullptr;
                 const LynxResult prc = lynx_plan_create(&cfg, nullptr, isa, pmem.ptr, pmem.bytes, &pl);
-                if (isa != LYNX_ISA_AUTO && prc != LYNX_SUCCESS) {
+                if (isa != LYNX_ISA_AUTO && prc == LYNX_PLATFORM_UNSUPPORTED) {
                     continue;
                 }
                 CHECK_TRUE(prc == LYNX_SUCCESS, tc.label);
@@ -3158,7 +3158,174 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 CHECK_TRUE(lynx_repair_from_slices(pl, b.plan, &rin, &rout, &rex) == LYNX_SUCCESS, tc.label);
                 CHECK_TRUE(rec == sh[gnode], tc.label);
                 lynx_io_plan_destroy(b.plan);
+
+                /* R4 P0-A: Also exercise Stage 1+3 ({0, gnode}) and Stage 2 ({0, 1} when r >= 2) on wide k=80 8T! */
+                if (tc.k == 80u) {
+                    const uint32_t pair_cases[2][2] = {{0u, gnode}, {0u, 1u}};
+                    const uint32_t n_pairs = (tc.r >= 2u) ? 2u : 1u;
+                    for (uint32_t pi = 0u; pi < n_pairs; ++pi) {
+                        const uint32_t e0 = pair_cases[pi][0];
+                        const uint32_t e1 = pair_cases[pi][1];
+                        lynx_repair_request_t prq{};
+                        prq.struct_size = sizeof(prq);
+                        prq.objective   = LYNX_MIN_BYTES;
+                        prq.trust       = LYNX_TRUST_INPUTS;
+                        prq.route       = LYNX_DIRECT;
+                        prq.unavailable.words[e0 / 64u] |= (1ULL << (e0 % 64u));
+                        prq.unavailable.words[e1 / 64u] |= (1ULL << (e1 % 64u));
+                        prq.wanted = prq.unavailable;
+
+                        lynx_build_t pb{}; pb.struct_size = sizeof(pb); pb.mode = LYNX_BOUND;
+                        CHECK_TRUE(lynx_plan_repair(pl, &prq, nullptr, &pb) == LYNX_SUCCESS, tc.label);
+                        AlignedBuf psc(pb.scratch_bytes ? pb.scratch_bytes : 64u);
+                        pb.mode = LYNX_MEASURE; pb.scratch = {psc.ptr, pb.scratch_bytes};
+                        CHECK_TRUE(lynx_plan_repair(pl, &prq, nullptr, &pb) == LYNX_SUCCESS, tc.label);
+                        AlignedBuf pst(pb.storage_bytes ? pb.storage_bytes : 64u);
+                        pb.mode = LYNX_BUILD; pb.storage = {pst.ptr, pb.storage_bytes};
+                        CHECK_TRUE(lynx_plan_repair(pl, &prq, nullptr, &pb) == LYNX_SUCCESS && pb.plan != nullptr, tc.label);
+
+                        lynx_io_info_t pio{}; pio.struct_size = sizeof(pio);
+                        CHECK_TRUE(lynx_io_plan_info(pb.plan, &pio) == LYNX_SUCCESS, tc.label);
+                        std::vector<lynx_ro_t> psro(pio.source_count);
+                        for (std::size_t si = 0u; si < pio.source_count; ++si) {
+                            psro[si] = {sh[pio.sources[si].node].data() + pio.sources[si].off,
+                                        static_cast<std::size_t>(pio.sources[si].len)};
+                        }
+                        std::vector<uint8_t> rec0(tc.sb, 0x55u), rec1(tc.sb, 0xAAu);
+                        lynx_rw_t prw2[2] = {{rec0.data(), tc.sb}, {rec1.data(), tc.sb}};
+                        lynx_need_t prn{}; prn.struct_size = sizeof(prn);
+                        CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, pb.plan, nullptr, 8u,
+                                                     pio.source_count + 2u, &prn) == LYNX_SUCCESS, tc.label);
+                        AlignedBuf prws(prn.workspace_bytes ? prn.workspace_bytes : 64u);
+                        std::memset(prws.ptr, 0xA5, prws.bytes);
+                        lynx_exec_t prex = pool8.make_exec(prws.ptr, prws.bytes);
+                        lynx_in_t prin{sizeof(prin), LYNX_SOURCE_SLOTS, psro.data(), psro.size(), nullptr, 0u, &pio.binding_hash};
+                        lynx_out_t prout{sizeof(prout), 0u, prw2, 2u, nullptr, 0u};
+                        CHECK_TRUE(lynx_repair_from_slices(pl, pb.plan, &prin, &prout, &prex) == LYNX_SUCCESS, tc.label);
+                        CHECK_TRUE(rec0 == sh[e0] && rec1 == sh[e1], tc.label);
+                        lynx_io_plan_destroy(pb.plan);
+                    }
+                }
                 lynx_plan_destroy(pl);
+            }
+        }
+
+        /* R4 Nit: Direct null-workspace fallback coverage for wide k=80 GF(2^8) (301) & GF(2^16) (300) encode_active! */
+        for (lynx_internal::lrc::LrcArenaVariant var : {
+                 lynx_internal::lrc::LRC_VAR_P301_CAUCHY,
+                 lynx_internal::lrc::LRC_VAR_P300_SUMRANK}) {
+            lynx_internal::lrc::LrcPlan raw_pl{};
+            CHECK_TRUE(lynx_internal::lrc::lrc_plan_init(var, 80u, 4u, 2u, nullptr, &raw_pl) == LYNX_SUCCESS,
+                       "R4 direct null-ws lrc_plan_init(80,4,2)");
+            constexpr std::size_t kSb = 4160u;
+            std::vector<std::vector<uint8_t>> dsh(80u, std::vector<uint8_t>(kSb));
+            for (uint32_t d = 0u; d < 80u; ++d) {
+                for (std::size_t b = 0u; b < kSb; ++b) {
+                    dsh[d][b] = static_cast<uint8_t>(((b * 73u) ^ (d * 19u) ^ 0x3Cu) & 0xFFu);
+                }
+            }
+            const uint8_t* dptrs[80];
+            for (uint32_t d = 0u; d < 80u; ++d) dptrs[d] = dsh[d].data();
+            std::vector<std::vector<uint8_t>> ref_l(4u, std::vector<uint8_t>(kSb, 0u));
+            std::vector<std::vector<uint8_t>> ref_g(2u, std::vector<uint8_t>(kSb, 0u));
+            uint8_t* rlp[4] = {ref_l[0].data(), ref_l[1].data(), ref_l[2].data(), ref_l[3].data()};
+            uint8_t* rgp[2] = {ref_g[0].data(), ref_g[1].data()};
+            AlignedBuf wsb(lynx_internal::lrc::lrc_workspace_bytes(&raw_pl, lynx_internal::lrc::LRC_OP_ENCODE, kSb));
+            const auto* sc_kt = lynx_internal::kernel_table_for_isa(LYNX_ISA_SCALAR);
+            CHECK_TRUE(sc_kt != nullptr, "R4 scalar kt");
+            CHECK_TRUE(lynx_internal::lrc::encode_active(&raw_pl, *sc_kt, dptrs, rlp, rgp, kSb, wsb.ptr, wsb.bytes) == LYNX_SUCCESS,
+                       "R4 reference ws encode_active");
+
+            for (LynxCpuIsa isa : {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX2_GFNI,
+                                   LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI, LYNX_ISA_NEON}) {
+                const auto* kt = lynx_internal::kernel_table_for_isa(isa);
+                if (kt == nullptr) continue;
+                std::vector<std::vector<uint8_t>> got_l(4u, std::vector<uint8_t>(kSb, 0xCCu));
+                std::vector<std::vector<uint8_t>> got_g(2u, std::vector<uint8_t>(kSb, 0xCCu));
+                uint8_t* glp[4] = {got_l[0].data(), got_l[1].data(), got_l[2].data(), got_l[3].data()};
+                uint8_t* ggp[2] = {got_g[0].data(), got_g[1].data()};
+                CHECK_TRUE(lynx_internal::lrc::encode_active(&raw_pl, *kt, dptrs, glp, ggp, kSb, nullptr, 0u) == LYNX_SUCCESS,
+                           "R4 null-workspace encode_active fallback");
+                CHECK_TRUE(got_l == ref_l && got_g == ref_g, "R4 null-workspace encode_active parity");
+            }
+        }
+
+        /* R4 P0-B: Synchronous Wide230(64,16) same-group {0, 16} direct & sub-K repair on SCALAR, AVX2_GFNI, and AUTO! */
+        {
+            lynx_config_t wcfg{};
+            wcfg.struct_size = sizeof(wcfg);
+            wcfg.family      = LYNX_CODE_WIDE;
+            wcfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+            wcfg.layout      = LYNX_LAYOUT_LINEAR;
+            wcfg.k = 64u; wcfg.r = 16u; wcfg.l = 0u; wcfg.shard_bytes = 4096u;
+            std::vector<std::vector<uint8_t>> wsh(80u, std::vector<uint8_t>(4096u, 0u));
+            for (uint32_t d = 0u; d < 64u; ++d) {
+                for (std::size_t b = 0u; b < 4096u; ++b) {
+                    wsh[d][b] = static_cast<uint8_t>(((b * 97u) ^ (d * 53u) ^ 0xA3u) & 0xFFu);
+                }
+            }
+            for (LynxCpuIsa wisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AUTO}) {
+                lynx_info_t winfo{}; winfo.struct_size = sizeof(winfo);
+                const LynxResult wdrc = lynx_describe(&wcfg, nullptr, wisa, &winfo);
+                if (wisa != LYNX_ISA_AUTO && wisa != LYNX_ISA_SCALAR && wdrc == LYNX_PLATFORM_UNSUPPORTED) {
+                    continue;
+                }
+                CHECK_TRUE(wdrc == LYNX_SUCCESS, "R4 Wide230 describe");
+                AlignedBuf wpm(winfo.plan_bytes);
+                LynxPlan* wpl = nullptr;
+                CHECK_TRUE(lynx_plan_create(&wcfg, nullptr, wisa, wpm.ptr, wpm.bytes, &wpl) == LYNX_SUCCESS,
+                           "R4 Wide230 plan_create");
+                std::vector<lynx_ro_t> wdro(64u);
+                for (uint32_t d = 0u; d < 64u; ++d) wdro[d] = {wsh[d].data(), 4096u};
+                std::vector<lynx_rw_t> wprw(16u);
+                for (uint32_t p = 0u; p < 16u; ++p) wprw[p] = {wsh[64u + p].data(), 4096u};
+                lynx_need_t wen{}; wen.struct_size = sizeof(wen);
+                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 80u, &wen) == LYNX_SUCCESS,
+                           "R4 Wide230 enc req");
+                AlignedBuf wews(wen.workspace_bytes ? wen.workspace_bytes : 64u);
+                lynx_exec_t weex{}; weex.struct_size = sizeof(weex); weex.workers = 1u; weex.workspace = {wews.ptr, wews.bytes};
+                lynx_in_t wein{sizeof(wein), LYNX_EXACT_SLOTS, wdro.data(), 64u, nullptr, 0u, nullptr};
+                lynx_out_t weout{sizeof(weout), 0u, wprw.data(), 16u, nullptr, 0u};
+                CHECK_TRUE(lynx_encode(wpl, &wein, &weout, &weex) == LYNX_SUCCESS, "R4 Wide230 encode");
+
+                lynx_repair_request_t wrq{};
+                wrq.struct_size = sizeof(wrq);
+                wrq.objective   = LYNX_MIN_BYTES;
+                wrq.trust       = LYNX_TRUST_INPUTS;
+                wrq.route       = LYNX_DIRECT;
+                wrq.unavailable.words[0] = (1ULL << 0u) | (1ULL << 16u);
+                wrq.wanted = wrq.unavailable;
+                lynx_build_t wb{}; wb.struct_size = sizeof(wb); wb.mode = LYNX_BOUND;
+                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS, "R4 Wide230 bound");
+                AlignedBuf wsc(wb.scratch_bytes ? wb.scratch_bytes : 64u);
+                wb.mode = LYNX_MEASURE; wb.scratch = {wsc.ptr, wb.scratch_bytes};
+                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS, "R4 Wide230 measure");
+                AlignedBuf wst(wb.storage_bytes ? wb.storage_bytes : 64u);
+                wb.mode = LYNX_BUILD; wb.storage = {wst.ptr, wb.storage_bytes};
+                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS && wb.plan != nullptr,
+                           "R4 Wide230 build");
+                lynx_io_info_t wio{}; wio.struct_size = sizeof(wio);
+                CHECK_TRUE(lynx_io_plan_info(wb.plan, &wio) == LYNX_SUCCESS, "R4 Wide230 io_info");
+                std::vector<lynx_ro_t> wsro(wio.source_count);
+                for (std::size_t si = 0u; si < wio.source_count; ++si) {
+                    wsro[si] = {wsh[wio.sources[si].node].data() + wio.sources[si].off,
+                                static_cast<std::size_t>(wio.sources[si].len)};
+                }
+                std::vector<uint8_t> wrec0(4096u, 0xCCu), wrec16(4096u, 0xDDu);
+                lynx_rw_t wrrw[2] = {{wrec0.data(), 4096u}, {wrec16.data(), 4096u}};
+                lynx_need_t wrn{}; wrn.struct_size = sizeof(wrn);
+                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_REPAIR, wb.plan, nullptr, 1u,
+                                             wio.source_count + 2u, &wrn) == LYNX_SUCCESS, "R4 Wide230 rep req");
+                AlignedBuf wrws(wrn.workspace_bytes ? wrn.workspace_bytes : 64u);
+                std::memset(wrws.ptr, 0xA5, wrws.bytes);
+                lynx_exec_t wrex{}; wrex.struct_size = sizeof(wrex); wrex.workers = 1u; wrex.workspace = {wrws.ptr, wrws.bytes};
+                lynx_in_t wrin{sizeof(wrin), LYNX_SOURCE_SLOTS, wsro.data(), wsro.size(), nullptr, 0u, &wio.binding_hash};
+                lynx_out_t wrout{sizeof(wrout), 0u, wrrw, 2u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(wpl, wb.plan, &wrin, &wrout, &wrex) == LYNX_SUCCESS,
+                           "R4 Wide230 sync {0,16} repair");
+                CHECK_TRUE(wrec0 == wsh[0] && wrec16 == wsh[16], "R4 Wide230 sync {0,16} parity");
+                lynx_io_plan_destroy(wb.plan);
+                lynx_plan_destroy(wpl);
             }
         }
     }

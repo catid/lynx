@@ -1053,12 +1053,27 @@ LYNX_NOINLINE void neon_t16_inv_group_strip(
     #define LYNX_T16_LD(PTR) (((PTR) == nullptr) ? vdupq_n_u8(0u) : neon_t16_ld_tail<kFull>((PTR) + off, tail_rem))
     #define LYNX_T16_LDU_NN(PTR) neon_t16_ld_tail<kFull>((PTR) + off, tail_rem)
     #define LYNX_T16_STU(PTR, V) neon_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
+    #if defined(__GNUC__) || defined(__clang__)
+    #define LYNX_NEON_TBL_FENCE(P) __asm__ volatile("" : "+r"(P))
+    #else
+    #define LYNX_NEON_TBL_FENCE(P) ((void)0)
+    #endif
     #define LYNX_AFF_INV_BF(A, B, C_U8) do { \
+        const uint8_t _c = (C_U8); \
         (B) = veorq_u8((A), (B)); \
-        (A) = veorq_u8((A), neon_gf8_mul_vec((B), neon_load_lo(C_U8), neon_load_hi(C_U8), m0f)); \
+        (A) = veorq_u8((A), neon_gf8_mul_vec((B), vld1q_u8(tbl->lo[_c]), vld1q_u8(tbl->hi[_c]), m0f)); \
+    } while (0)
+    #define LYNX_AFF_INV_S3_STORE(I0, I1) do { \
+        LYNX_AFF_INV_BF(x[I0], x[I1], tw.s3); \
+        uint8x16_t _v0 = kFirstGroup ? x[I0] : veorq_u8(x[I0], LYNX_T16_LDU_NN(acc[I0])); \
+        uint8x16_t _v1 = kFirstGroup ? x[I1] : veorq_u8(x[I1], LYNX_T16_LDU_NN(acc[I1])); \
+        LYNX_T16_STU(acc[I0], _v0); \
+        LYNX_T16_STU(acc[I1], _v1); \
     } while (0)
 
+    const Gf8NibbleTables* tbl = &kGf8Tables;
     for (std::size_t s = 0u; s < strip_len; s += 16u) {
+        LYNX_NEON_TBL_FENCE(tbl);
         const std::size_t off = base_off + s;
         uint8x16_t x[16];
         for (std::size_t u = 0u; u < 16u; ++u) x[u] = LYNX_T16_LD(dm[u]);
@@ -1068,28 +1083,40 @@ LYNX_NOINLINE void neon_t16_inv_group_strip(
                 LYNX_T16_STU(dx_acc[u], v);
             }
         }
-        LYNX_AFF_INV_BF(x[0],  x[1],  tw.s0[0]); LYNX_AFF_INV_BF(x[2],  x[3],  tw.s0[1]);
-        LYNX_AFF_INV_BF(x[4],  x[5],  tw.s0[2]); LYNX_AFF_INV_BF(x[6],  x[7],  tw.s0[3]);
-        LYNX_AFF_INV_BF(x[8],  x[9],  tw.s0[4]); LYNX_AFF_INV_BF(x[10], x[11], tw.s0[5]);
-        LYNX_AFF_INV_BF(x[12], x[13], tw.s0[6]); LYNX_AFF_INV_BF(x[14], x[15], tw.s0[7]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[0],  x[1],  tw.s0[0]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[2],  x[3],  tw.s0[1]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[4],  x[5],  tw.s0[2]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[6],  x[7],  tw.s0[3]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[8],  x[9],  tw.s0[4]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[10], x[11], tw.s0[5]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[12], x[13], tw.s0[6]);
+        LYNX_NEON_TBL_FENCE(tbl); LYNX_AFF_INV_BF(x[14], x[15], tw.s0[7]);
+        LYNX_NEON_TBL_FENCE(tbl);
         LYNX_AFF_INV_BF(x[0],  x[2],  tw.s1[0]); LYNX_AFF_INV_BF(x[1],  x[3],  tw.s1[0]);
+        LYNX_NEON_TBL_FENCE(tbl);
         LYNX_AFF_INV_BF(x[4],  x[6],  tw.s1[1]); LYNX_AFF_INV_BF(x[5],  x[7],  tw.s1[1]);
+        LYNX_NEON_TBL_FENCE(tbl);
         LYNX_AFF_INV_BF(x[8],  x[10], tw.s1[2]); LYNX_AFF_INV_BF(x[9],  x[11], tw.s1[2]);
+        LYNX_NEON_TBL_FENCE(tbl);
         LYNX_AFF_INV_BF(x[12], x[14], tw.s1[3]); LYNX_AFF_INV_BF(x[13], x[15], tw.s1[3]);
+        LYNX_NEON_TBL_FENCE(tbl);
         LYNX_AFF_INV_BF(x[0],  x[4],  tw.s2[0]); LYNX_AFF_INV_BF(x[1],  x[5],  tw.s2[0]);
         LYNX_AFF_INV_BF(x[2],  x[6],  tw.s2[0]); LYNX_AFF_INV_BF(x[3],  x[7],  tw.s2[0]);
+        LYNX_NEON_TBL_FENCE(tbl);
         LYNX_AFF_INV_BF(x[8],  x[12], tw.s2[1]); LYNX_AFF_INV_BF(x[9],  x[13], tw.s2[1]);
         LYNX_AFF_INV_BF(x[10], x[14], tw.s2[1]); LYNX_AFF_INV_BF(x[11], x[15], tw.s2[1]);
-        LYNX_AFF_INV_BF(x[0],  x[8],  tw.s3);    LYNX_AFF_INV_BF(x[1],  x[9],  tw.s3);
-        LYNX_AFF_INV_BF(x[2],  x[10], tw.s3);    LYNX_AFF_INV_BF(x[3],  x[11], tw.s3);
-        LYNX_AFF_INV_BF(x[4],  x[12], tw.s3);    LYNX_AFF_INV_BF(x[5],  x[13], tw.s3);
-        LYNX_AFF_INV_BF(x[6],  x[14], tw.s3);    LYNX_AFF_INV_BF(x[7],  x[15], tw.s3);
-        for (std::size_t u = 0u; u < 16u; ++u) {
-            uint8x16_t v = kFirstGroup ? x[u] : veorq_u8(x[u], LYNX_T16_LDU_NN(acc[u]));
-            LYNX_T16_STU(acc[u], v);
-        }
+        LYNX_NEON_TBL_FENCE(tbl);
+        LYNX_AFF_INV_S3_STORE(0, 8);  LYNX_AFF_INV_S3_STORE(1, 9);
+        LYNX_NEON_TBL_FENCE(tbl);
+        LYNX_AFF_INV_S3_STORE(2, 10); LYNX_AFF_INV_S3_STORE(3, 11);
+        LYNX_NEON_TBL_FENCE(tbl);
+        LYNX_AFF_INV_S3_STORE(4, 12); LYNX_AFF_INV_S3_STORE(5, 13);
+        LYNX_NEON_TBL_FENCE(tbl);
+        LYNX_AFF_INV_S3_STORE(6, 14); LYNX_AFF_INV_S3_STORE(7, 15);
     }
+    #undef LYNX_AFF_INV_S3_STORE
     #undef LYNX_AFF_INV_BF
+    #undef LYNX_NEON_TBL_FENCE
     #undef LYNX_T16_STU
     #undef LYNX_T16_LDU_NN
     #undef LYNX_T16_LD
@@ -1106,13 +1133,21 @@ LYNX_NOINLINE void neon_t16_fwd_strip(
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
     #define LYNX_T16_LDU_NN(PTR) neon_t16_ld_tail<kFull>((PTR) + off, tail_rem)
     #define LYNX_T16_STU(PTR, V) neon_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
+    #if defined(__GNUC__) || defined(__clang__)
+    #define LYNX_NEON_FWD_FENCE(P) __asm__ volatile("" : "+r"(P))
+    #else
+    #define LYNX_NEON_FWD_FENCE(P) ((void)0)
+    #endif
     #define LYNX_AFF_FWD_BF(A, B, C_U8) do { \
-        (A) = veorq_u8((A), neon_gf8_mul_vec((B), neon_load_lo(C_U8), neon_load_hi(C_U8), m0f)); \
+        const uint8_t _c = (C_U8); \
+        (A) = veorq_u8((A), neon_gf8_mul_vec((B), vld1q_u8(tbl->lo[_c]), vld1q_u8(tbl->hi[_c]), m0f)); \
         (B) = veorq_u8((A), (B)); \
     } while (0)
     #define LYNX_AFF_FWD_BF0(A, B) do { (B) = veorq_u8((A), (B)); } while (0)
 
+    const Gf8NibbleTables* tbl = &kGf8Tables;
     for (std::size_t s = 0u; s < strip_len; s += 16u) {
+        LYNX_NEON_FWD_FENCE(tbl);
         const std::size_t off = base_off + s;
         uint8x16_t x[16];
         for (std::size_t u = 0u; u < 16u; ++u) x[u] = LYNX_T16_LDU_NN(y_out[u]);
@@ -1122,16 +1157,23 @@ LYNX_NOINLINE void neon_t16_fwd_strip(
         LYNX_AFF_FWD_BF0(x[6], x[14]); LYNX_AFF_FWD_BF0(x[7], x[15]);
         LYNX_AFF_FWD_BF0(x[0], x[4]);  LYNX_AFF_FWD_BF0(x[1], x[5]);
         LYNX_AFF_FWD_BF0(x[2], x[6]);  LYNX_AFF_FWD_BF0(x[3], x[7]);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[8],  x[12], 0x16u); LYNX_AFF_FWD_BF(x[9],  x[13], 0x16u);
         LYNX_AFF_FWD_BF(x[10], x[14], 0x16u); LYNX_AFF_FWD_BF(x[11], x[15], 0x16u);
         LYNX_AFF_FWD_BF0(x[0], x[2]);  LYNX_AFF_FWD_BF0(x[1], x[3]);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[4],  x[6],  0x06u); LYNX_AFF_FWD_BF(x[5],  x[7],  0x06u);
         LYNX_AFF_FWD_BF(x[8],  x[10], 0x1cu); LYNX_AFF_FWD_BF(x[9],  x[11], 0x1cu);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[12], x[14], 0x1au); LYNX_AFF_FWD_BF(x[13], x[15], 0x1au);
         LYNX_AFF_FWD_BF0(x[0], x[1]);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[2],  x[3],  0x02u); LYNX_AFF_FWD_BF(x[4],  x[5],  0x04u);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[6],  x[7],  0x06u); LYNX_AFF_FWD_BF(x[8],  x[9],  0x08u);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[10], x[11], 0x0au); LYNX_AFF_FWD_BF(x[12], x[13], 0x0cu);
+        LYNX_NEON_FWD_FENCE(tbl);
         LYNX_AFF_FWD_BF(x[14], x[15], 0x0eu);
         if (xor_diag_into_y) {
             for (std::size_t u = 0u; u < 16u; ++u) x[u] = veorq_u8(x[u], LYNX_T16_LDU_NN(dx_acc[u]));
@@ -1140,6 +1182,7 @@ LYNX_NOINLINE void neon_t16_fwd_strip(
     }
     #undef LYNX_AFF_FWD_BF0
     #undef LYNX_AFF_FWD_BF
+    #undef LYNX_NEON_FWD_FENCE
     #undef LYNX_T16_STU
     #undef LYNX_T16_LDU_NN
 }
@@ -1160,13 +1203,13 @@ LYNX_NOINLINE void neon_t16_cauchy145_diag_nodx(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     std::size_t          bytes) noexcept {
-    alignas(64) uint8_t dx_local[16][256];
+    alignas(64) uint8_t dx_local[16][64];
     uint8_t* dx_p[16];
     for (std::size_t u = 0u; u < 16u; ++u) dx_p[u] = dx_local[u];
     const uint8_t* dm_sub[64];
     uint8_t* y_sub[16];
-    for (std::size_t off = 0u; off < bytes; off += 256u) {
-        const std::size_t chunk = (bytes - off < 256u) ? (bytes - off) : 256u;
+    for (std::size_t off = 0u; off < bytes; off += 64u) {
+        const std::size_t chunk = (bytes - off < 64u) ? (bytes - off) : 64u;
         for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
         for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
         t16_cauchy145_neon(dm_sub, y_sub, dx_p, true, chunk);

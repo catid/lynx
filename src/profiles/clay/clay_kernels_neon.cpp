@@ -404,10 +404,31 @@ inline void neon_project5_plane(
     vst1q_u8(bp_u + 3u * len + i, y3);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LYNX_CLAY_NEON_FENCE(P) __asm__ volatile("" : "+r"(P))
+#else
+#define LYNX_CLAY_NEON_FENCE(P) ((void)0)
+#endif
+
+inline uint8x16_t neon_muladd_nibs_tbl(
+    uint8x16_t acc,
+    uint8x16_t x,
+    uint8x16_t x_lo,
+    uint8x16_t x_hi,
+    uint8_t    c,
+    const lynx_internal::Gf8NibbleTables* tbl) noexcept {
+    if (c == 0u) return acc;
+    if (c == 1u) return veorq_u8(acc, x);
+    LYNX_CLAY_NEON_FENCE(tbl);
+    return veorq_u8(acc, veorq_u8(vqtbl1q_u8(vld1q_u8(tbl->lo[c]), x_lo),
+                                  vqtbl1q_u8(vld1q_u8(tbl->hi[c]), x_hi)));
+}
+
 inline void neon_plane_rc4(
     uint8_t* bp_u, std::size_t len, std::size_t i, bool accum,
     uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3,
-    const uint8_t h_grp[4][4], uint8x16_t zero, uint8x16_t mask_0f) noexcept {
+    const uint8_t h_grp[4][4], uint8x16_t zero, uint8x16_t mask_0f,
+    const lynx_internal::Gf8NibbleTables* tbl) noexcept {
     uint8x16_t a0 = accum ? vld1q_u8(bp_u + 0u * len + i) : zero;
     uint8x16_t a1 = accum ? vld1q_u8(bp_u + 1u * len + i) : zero;
     uint8x16_t a2 = accum ? vld1q_u8(bp_u + 2u * len + i) : zero;
@@ -417,15 +438,68 @@ inline void neon_plane_rc4(
         const uint8x16_t vx   = vx_arr[j];
         const uint8x16_t x_lo = vandq_u8(vx, mask_0f);
         const uint8x16_t x_hi = vshrq_n_u8(vx, 4);
-        a0 = neon_muladd_nibs(a0, vx, x_lo, x_hi, h_grp[0][j]);
-        a1 = neon_muladd_nibs(a1, vx, x_lo, x_hi, h_grp[1][j]);
-        a2 = neon_muladd_nibs(a2, vx, x_lo, x_hi, h_grp[2][j]);
-        a3 = neon_muladd_nibs(a3, vx, x_lo, x_hi, h_grp[3][j]);
+        a0 = neon_muladd_nibs_tbl(a0, vx, x_lo, x_hi, h_grp[0][j], tbl);
+        a1 = neon_muladd_nibs_tbl(a1, vx, x_lo, x_hi, h_grp[1][j], tbl);
+        a2 = neon_muladd_nibs_tbl(a2, vx, x_lo, x_hi, h_grp[2][j], tbl);
+        a3 = neon_muladd_nibs_tbl(a3, vx, x_lo, x_hi, h_grp[3][j], tbl);
     }
     vst1q_u8(bp_u + 0u * len + i, a0);
     vst1q_u8(bp_u + 1u * len + i, a1);
     vst1q_u8(bp_u + 2u * len + i, a2);
     vst1q_u8(bp_u + 3u * len + i, a3);
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
+#endif
+LYNX_NOINLINE void neon_encode_group_q4_scalar_tail(
+    const ClayEncodeGroupQ4Args* args,
+    const uint8_t* const         in_p[4][4],
+    uint8_t* const               bp_u[4],
+    std::size_t                  i,
+    std::size_t                  len,
+    uint32_t                     real_cnt,
+    bool                         accum,
+    uint8_t                      c) noexcept {
+            for (; i < len; ++i) {
+                uint8_t acc[4][4];
+                if (accum) {
+                    for (uint32_t u = 0u; u < 4u; ++u)
+                        for (uint32_t r = 0u; r < 4u; ++r)
+                            acc[u][r] = bp_u[u][r * len + i];
+                } else {
+                    std::memset(acc, 0, sizeof(acc));
+                }
+                for (uint32_t u = 0u; u < real_cnt; ++u) {
+                    const uint8_t x = in_p[u][u][i];
+                    for (uint32_t r = 0u; r < 4u; ++r)
+                        acc[u][r] = static_cast<uint8_t>(acc[u][r] ^ neon_gf8_byte(args->h_grp[r][u], x));
+                }
+                for (uint32_t u = 1u; u < 4u; ++u) {
+                    for (uint32_t j = 0u; j < u; ++j) {
+                        if (j >= real_cnt) continue;
+                        const uint8_t x = in_p[u][j][i];
+                        if (u < real_cnt) {
+                            const uint8_t y  = in_p[j][u][i];
+                            const uint8_t t  = neon_gf8_byte(c, static_cast<uint8_t>(x ^ y));
+                            const uint8_t b1 = static_cast<uint8_t>(x ^ t);
+                            const uint8_t b2 = static_cast<uint8_t>(y ^ t);
+                            for (uint32_t r = 0u; r < 4u; ++r) {
+                                acc[u][r] = static_cast<uint8_t>(acc[u][r] ^ neon_gf8_byte(args->h_grp[r][j], b1));
+                                acc[j][r] = static_cast<uint8_t>(acc[j][r] ^ neon_gf8_byte(args->h_grp[r][u], b2));
+                            }
+                        } else {
+                            for (uint32_t r = 0u; r < 4u; ++r) {
+                                acc[u][r] = static_cast<uint8_t>(acc[u][r] ^ neon_gf8_byte(args->h_grp_c1[r][j], x));
+                                acc[j][r] = static_cast<uint8_t>(acc[j][r] ^ neon_gf8_byte(args->h_grp_c[r][u], x));
+                            }
+                        }
+                    }
+                }
+                for (uint32_t u = 0u; u < 4u; ++u)
+                    for (uint32_t r = 0u; r < 4u; ++r)
+                        bp_u[u][r * len + i] = acc[u][r];
+            }
 }
 
 } // namespace
@@ -466,13 +540,7 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
     const uint8_t b_c = xc_col ? static_cast<uint8_t>(cs_v[1] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
     const uint8_t c_c = xc_col ? static_cast<uint8_t>(cs_v[2] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
     const uint8_t d_c = xc_col ? cs_v[3] : args->h_grp[0][3];
-    const uint8x16_t lo_B = use_xc ? neon_load_lo(b_c) : zero, hi_B = use_xc ? neon_load_hi(b_c) : zero;
-    const uint8x16_t lo_C = use_xc ? neon_load_lo(c_c) : zero, hi_C = use_xc ? neon_load_hi(c_c) : zero;
-    const uint8x16_t lo_D = use_xc ? neon_load_lo(d_c) : zero, hi_D = use_xc ? neon_load_hi(d_c) : zero;
-    const uint8x16_t lo_d0 = xc_col ? neon_load_lo(cs_d[0]) : zero, hi_d0 = xc_col ? neon_load_hi(cs_d[0]) : zero;
-    const uint8x16_t lo_d1 = xc_col ? neon_load_lo(cs_d[1]) : zero, hi_d1 = xc_col ? neon_load_hi(cs_d[1]) : zero;
-    const uint8x16_t lo_d2 = xc_col ? neon_load_lo(cs_d[2]) : zero, hi_d2 = xc_col ? neon_load_hi(cs_d[2]) : zero;
-    const uint8x16_t lo_d3 = xc_col ? neon_load_lo(cs_d[3]) : zero, hi_d3 = xc_col ? neon_load_hi(cs_d[3]) : zero;
+    const lynx_internal::Gf8NibbleTables* tbl = &lynx_internal::kGf8Tables;
 
     const uint32_t n_fib_tot  = alpha >> 2u;
     const uint32_t fib_beg    = args->fiber_begin;
@@ -503,63 +571,95 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
             }
 
             std::size_t i = 0u;
-            if (real_cnt == 4u) {
+            if (real_cnt == 4u && use_xc && !xc_col) {
+                const uint8x16_t lo_B = neon_load_lo(b_c), hi_B = neon_load_hi(b_c);
+                const uint8x16_t lo_C = neon_load_lo(c_c), hi_C = neon_load_hi(c_c);
+                const uint8x16_t lo_D = neon_load_lo(d_c), hi_D = neon_load_hi(d_c);
                 for (; len - i >= 16u; i += 16u) {
-                    /* C5: Fused single-pass triangular couple + project5/rc4 (eliminates fb[12] temp array). */
                     uint8x16_t u10, u01, u20, u02, u30, u03;
                     neon_couple_pair_vecs(vld1q_u8(in_p[1][0] + i), vld1q_u8(in_p[0][1] + i), c, poly, lo_c, hi_c, mask_0f, u10, u01);
                     neon_couple_pair_vecs(vld1q_u8(in_p[2][0] + i), vld1q_u8(in_p[0][2] + i), c, poly, lo_c, hi_c, mask_0f, u20, u02);
                     neon_couple_pair_vecs(vld1q_u8(in_p[3][0] + i), vld1q_u8(in_p[0][3] + i), c, poly, lo_c, hi_c, mask_0f, u30, u03);
-                    uint8x16_t d00 = vld1q_u8(in_p[0][0] + i);
-                    if (xc_col) {
-                        d00 = neon_mul_vec(d00, lo_d0, hi_d0, mask_0f);
-                        u10 = neon_mul_vec(u10, lo_d0, hi_d0, mask_0f);
-                        u20 = neon_mul_vec(u20, lo_d0, hi_d0, mask_0f);
-                        u30 = neon_mul_vec(u30, lo_d0, hi_d0, mask_0f);
-                        u01 = neon_mul_vec(u01, lo_d1, hi_d1, mask_0f);
-                        u02 = neon_mul_vec(u02, lo_d2, hi_d2, mask_0f);
-                        u03 = neon_mul_vec(u03, lo_d3, hi_d3, mask_0f);
-                    }
-                    if (use_xc) {
-                        neon_project5_plane(bp_u[0], len, i, accum, d00, u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
-                    } else {
-                        neon_plane_rc4(bp_u[0], len, i, accum, d00, u01, u02, u03, args->h_grp, zero, mask_0f);
-                    }
+                    const uint8x16_t d00 = vld1q_u8(in_p[0][0] + i);
+                    neon_project5_plane(bp_u[0], len, i, accum, d00, u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
 
                     uint8x16_t u21, u12, u31, u13;
                     neon_couple_pair_vecs(vld1q_u8(in_p[2][1] + i), vld1q_u8(in_p[1][2] + i), c, poly, lo_c, hi_c, mask_0f, u21, u12);
                     neon_couple_pair_vecs(vld1q_u8(in_p[3][1] + i), vld1q_u8(in_p[1][3] + i), c, poly, lo_c, hi_c, mask_0f, u31, u13);
-                    uint8x16_t d11 = vld1q_u8(in_p[1][1] + i);
-                    if (xc_col) {
-                        d11 = neon_mul_vec(d11, lo_d1, hi_d1, mask_0f);
-                        u21 = neon_mul_vec(u21, lo_d1, hi_d1, mask_0f);
-                        u31 = neon_mul_vec(u31, lo_d1, hi_d1, mask_0f);
-                        u12 = neon_mul_vec(u12, lo_d2, hi_d2, mask_0f);
-                        u13 = neon_mul_vec(u13, lo_d3, hi_d3, mask_0f);
-                    }
-                    if (use_xc) {
-                        neon_project5_plane(bp_u[1], len, i, accum, u10, d11, u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
-                    } else {
-                        neon_plane_rc4(bp_u[1], len, i, accum, u10, d11, u12, u13, args->h_grp, zero, mask_0f);
-                    }
+                    const uint8x16_t d11 = vld1q_u8(in_p[1][1] + i);
+                    neon_project5_plane(bp_u[1], len, i, accum, u10, d11, u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
 
                     uint8x16_t u32, u23;
                     neon_couple_pair_vecs(vld1q_u8(in_p[3][2] + i), vld1q_u8(in_p[2][3] + i), c, poly, lo_c, hi_c, mask_0f, u32, u23);
-                    uint8x16_t d22 = vld1q_u8(in_p[2][2] + i);
-                    uint8x16_t d33 = vld1q_u8(in_p[3][3] + i);
-                    if (xc_col) {
-                        d22 = neon_mul_vec(d22, lo_d2, hi_d2, mask_0f);
-                        u32 = neon_mul_vec(u32, lo_d2, hi_d2, mask_0f);
-                        u23 = neon_mul_vec(u23, lo_d3, hi_d3, mask_0f);
-                        d33 = neon_mul_vec(d33, lo_d3, hi_d3, mask_0f);
-                    }
-                    if (use_xc) {
-                        neon_project5_plane(bp_u[2], len, i, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
-                        neon_project5_plane(bp_u[3], len, i, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
-                    } else {
-                        neon_plane_rc4(bp_u[2], len, i, accum, u20, u21, d22, u23, args->h_grp, zero, mask_0f);
-                        neon_plane_rc4(bp_u[3], len, i, accum, u30, u31, u32, d33, args->h_grp, zero, mask_0f);
-                    }
+                    const uint8x16_t d22 = vld1q_u8(in_p[2][2] + i);
+                    const uint8x16_t d33 = vld1q_u8(in_p[3][3] + i);
+                    neon_project5_plane(bp_u[2], len, i, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                    neon_project5_plane(bp_u[3], len, i, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                }
+            } else if (real_cnt == 4u && xc_col) {
+                const uint8x16_t lo_B = neon_load_lo(b_c), hi_B = neon_load_hi(b_c);
+                const uint8x16_t lo_C = neon_load_lo(c_c), hi_C = neon_load_hi(c_c);
+                const uint8x16_t lo_D = neon_load_lo(d_c), hi_D = neon_load_hi(d_c);
+                auto scale_col = [&](uint8x16_t v, uint8_t dc) noexcept -> uint8x16_t {
+                    LYNX_CLAY_NEON_FENCE(tbl);
+                    return neon_mul_vec(v, vld1q_u8(tbl->lo[dc]), vld1q_u8(tbl->hi[dc]), mask_0f);
+                };
+                for (; len - i >= 16u; i += 16u) {
+                    LYNX_CLAY_NEON_FENCE(tbl);
+                    uint8x16_t u10, u01, u20, u02, u30, u03;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[1][0] + i), vld1q_u8(in_p[0][1] + i), c, poly, lo_c, hi_c, mask_0f, u10, u01);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[2][0] + i), vld1q_u8(in_p[0][2] + i), c, poly, lo_c, hi_c, mask_0f, u20, u02);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][0] + i), vld1q_u8(in_p[0][3] + i), c, poly, lo_c, hi_c, mask_0f, u30, u03);
+                    uint8x16_t d00 = scale_col(vld1q_u8(in_p[0][0] + i), cs_d[0]);
+                    u10 = scale_col(u10, cs_d[0]);
+                    u20 = scale_col(u20, cs_d[0]);
+                    u30 = scale_col(u30, cs_d[0]);
+                    u01 = scale_col(u01, cs_d[1]);
+                    u02 = scale_col(u02, cs_d[2]);
+                    u03 = scale_col(u03, cs_d[3]);
+                    neon_project5_plane(bp_u[0], len, i, accum, d00, u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+
+                    uint8x16_t u21, u12, u31, u13;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[2][1] + i), vld1q_u8(in_p[1][2] + i), c, poly, lo_c, hi_c, mask_0f, u21, u12);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][1] + i), vld1q_u8(in_p[1][3] + i), c, poly, lo_c, hi_c, mask_0f, u31, u13);
+                    uint8x16_t d11 = scale_col(vld1q_u8(in_p[1][1] + i), cs_d[1]);
+                    u21 = scale_col(u21, cs_d[1]);
+                    u31 = scale_col(u31, cs_d[1]);
+                    u12 = scale_col(u12, cs_d[2]);
+                    u13 = scale_col(u13, cs_d[3]);
+                    neon_project5_plane(bp_u[1], len, i, accum, u10, d11, u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+
+                    uint8x16_t u32, u23;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][2] + i), vld1q_u8(in_p[2][3] + i), c, poly, lo_c, hi_c, mask_0f, u32, u23);
+                    uint8x16_t d22 = scale_col(vld1q_u8(in_p[2][2] + i), cs_d[2]);
+                    u32 = scale_col(u32, cs_d[2]);
+                    u23 = scale_col(u23, cs_d[3]);
+                    uint8x16_t d33 = scale_col(vld1q_u8(in_p[3][3] + i), cs_d[3]);
+                    neon_project5_plane(bp_u[2], len, i, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                    neon_project5_plane(bp_u[3], len, i, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
+                }
+            } else if (real_cnt == 4u) {
+                for (; len - i >= 16u; i += 16u) {
+                    LYNX_CLAY_NEON_FENCE(tbl);
+                    uint8x16_t u10, u01, u20, u02, u30, u03;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[1][0] + i), vld1q_u8(in_p[0][1] + i), c, poly, lo_c, hi_c, mask_0f, u10, u01);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[2][0] + i), vld1q_u8(in_p[0][2] + i), c, poly, lo_c, hi_c, mask_0f, u20, u02);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][0] + i), vld1q_u8(in_p[0][3] + i), c, poly, lo_c, hi_c, mask_0f, u30, u03);
+                    const uint8x16_t d00 = vld1q_u8(in_p[0][0] + i);
+                    neon_plane_rc4(bp_u[0], len, i, accum, d00, u01, u02, u03, args->h_grp, zero, mask_0f, tbl);
+
+                    uint8x16_t u21, u12, u31, u13;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[2][1] + i), vld1q_u8(in_p[1][2] + i), c, poly, lo_c, hi_c, mask_0f, u21, u12);
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][1] + i), vld1q_u8(in_p[1][3] + i), c, poly, lo_c, hi_c, mask_0f, u31, u13);
+                    const uint8x16_t d11 = vld1q_u8(in_p[1][1] + i);
+                    neon_plane_rc4(bp_u[1], len, i, accum, u10, d11, u12, u13, args->h_grp, zero, mask_0f, tbl);
+
+                    uint8x16_t u32, u23;
+                    neon_couple_pair_vecs(vld1q_u8(in_p[3][2] + i), vld1q_u8(in_p[2][3] + i), c, poly, lo_c, hi_c, mask_0f, u32, u23);
+                    const uint8x16_t d22 = vld1q_u8(in_p[2][2] + i);
+                    const uint8x16_t d33 = vld1q_u8(in_p[3][3] + i);
+                    neon_plane_rc4(bp_u[2], len, i, accum, u20, u21, d22, u23, args->h_grp, zero, mask_0f, tbl);
+                    neon_plane_rc4(bp_u[3], len, i, accum, u30, u31, u32, d33, args->h_grp, zero, mask_0f, tbl);
                 }
             } else {
                 for (; len - i >= 16u; i += 16u) {
@@ -597,10 +697,10 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
                             }
                             const uint8x16_t x_lo = vandq_u8(vx, mask_0f);
                             const uint8x16_t x_hi = vshrq_n_u8(vx, 4);
-                            a0 = neon_muladd_nibs(a0, vx, x_lo, x_hi, w0);
-                            a1 = neon_muladd_nibs(a1, vx, x_lo, x_hi, w1);
-                            a2 = neon_muladd_nibs(a2, vx, x_lo, x_hi, w2);
-                            a3 = neon_muladd_nibs(a3, vx, x_lo, x_hi, w3);
+                            a0 = neon_muladd_nibs_tbl(a0, vx, x_lo, x_hi, w0, tbl);
+                            a1 = neon_muladd_nibs_tbl(a1, vx, x_lo, x_hi, w1, tbl);
+                            a2 = neon_muladd_nibs_tbl(a2, vx, x_lo, x_hi, w2, tbl);
+                            a3 = neon_muladd_nibs_tbl(a3, vx, x_lo, x_hi, w3, tbl);
                         }
                         vst1q_u8(bp_u[u] + 0u * len + i, a0);
                         vst1q_u8(bp_u[u] + 1u * len + i, a1);
@@ -609,44 +709,8 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
                     }
                 }
             }
-            for (; i < len; ++i) {
-                uint8_t acc[4][4];
-                if (accum) {
-                    for (uint32_t u = 0u; u < 4u; ++u)
-                        for (uint32_t r = 0u; r < 4u; ++r)
-                            acc[u][r] = bp_u[u][r * len + i];
-                } else {
-                    std::memset(acc, 0, sizeof(acc));
-                }
-                for (uint32_t u = 0u; u < real_cnt; ++u) {
-                    const uint8_t x = in_p[u][u][i];
-                    for (uint32_t r = 0u; r < 4u; ++r)
-                        acc[u][r] = static_cast<uint8_t>(acc[u][r] ^ neon_gf8_byte(args->h_grp[r][u], x));
-                }
-                for (uint32_t u = 1u; u < 4u; ++u) {
-                    for (uint32_t j = 0u; j < u; ++j) {
-                        if (j >= real_cnt) continue;
-                        const uint8_t x = in_p[u][j][i];
-                        if (u < real_cnt) {
-                            const uint8_t y  = in_p[j][u][i];
-                            const uint8_t t  = neon_gf8_byte(c, static_cast<uint8_t>(x ^ y));
-                            const uint8_t b1 = static_cast<uint8_t>(x ^ t);
-                            const uint8_t b2 = static_cast<uint8_t>(y ^ t);
-                            for (uint32_t r = 0u; r < 4u; ++r) {
-                                acc[u][r] = static_cast<uint8_t>(acc[u][r] ^ neon_gf8_byte(args->h_grp[r][j], b1));
-                                acc[j][r] = static_cast<uint8_t>(acc[j][r] ^ neon_gf8_byte(args->h_grp[r][u], b2));
-                            }
-                        } else {
-                            for (uint32_t r = 0u; r < 4u; ++r) {
-                                acc[u][r] = static_cast<uint8_t>(acc[u][r] ^ neon_gf8_byte(args->h_grp_c1[r][j], x));
-                                acc[j][r] = static_cast<uint8_t>(acc[j][r] ^ neon_gf8_byte(args->h_grp_c[r][u], x));
-                            }
-                        }
-                    }
-                }
-                for (uint32_t u = 0u; u < 4u; ++u)
-                    for (uint32_t r = 0u; r < 4u; ++r)
-                        bp_u[u][r * len + i] = acc[u][r];
+            if (i < len) {
+                neon_encode_group_q4_scalar_tail(args, in_p, bp_u, i, len, real_cnt, accum, c);
             }
         }
     }

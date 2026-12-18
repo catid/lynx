@@ -205,11 +205,18 @@ std::size_t lrc_workspace_bytes_geom(
         }
 
         case LRC_OP_REPAIR_SUBPKT:
-        case LRC_OP_DECODE:
-            if (!safe_mul_size(static_cast<std::size_t>(geom.l + geom.r + 2u), stride, &need)) {
+        case LRC_OP_DECODE: {
+            /* Multi-group strip staging ((l + r + 2) * stride) plus 12,288 B 64B-aligned
+             * metadata scratch for ScalarDecodeScratch (<= 8,704 B) so decode_scalar_erased
+             * and Stage 1/2/3 allocate zero large coefficient/pointer arrays on worker stacks. */
+            constexpr std::size_t kDecodeMetaScratchBytes = 12288u;
+            std::size_t strip_need = 0u;
+            if (!safe_mul_size(static_cast<std::size_t>(geom.l + geom.r + 2u), stride, &strip_need) ||
+                !safe_add_size(strip_need, kDecodeMetaScratchBytes, &need)) {
                 return 0u;
             }
             break;
+        }
 
         case LRC_OP_LOCATE_EC: {
             const std::size_t ver_need = lrc_workspace_bytes_geom(geom, LRC_OP_VERIFY, shard_bytes);

@@ -1655,13 +1655,13 @@ LYNX_NOINLINE void ssse3_t16_cauchy145_diag_nodx(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     std::size_t          bytes) noexcept {
-    alignas(64) uint8_t dx_local[16][256];
+    alignas(64) uint8_t dx_local[16][64];
     uint8_t* dx_p[16];
     for (std::size_t u = 0u; u < 16u; ++u) dx_p[u] = dx_local[u];
     const uint8_t* dm_sub[64];
     uint8_t* y_sub[16];
-    for (std::size_t off = 0u; off < bytes; off += 256u) {
-        const std::size_t chunk = (bytes - off < 256u) ? (bytes - off) : 256u;
+    for (std::size_t off = 0u; off < bytes; off += 64u) {
+        const std::size_t chunk = (bytes - off < 64u) ? (bytes - off) : 64u;
         for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
         for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
         t16_cauchy145_ssse3(dm_sub, y_sub, dx_p, true, chunk);

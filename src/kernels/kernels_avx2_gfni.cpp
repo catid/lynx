@@ -1059,10 +1059,10 @@ LYNX_NOINLINE void gf8_lincomb_avx2_gfni(
     }
     const std::size_t active_n = ones_n + mul_n;
     constexpr std::size_t strip_b = 4096u;
-    if (mul_n > 0u && active_n <= 128u) {
-        const uint8_t* ones_s[128];
-        const uint8_t* mul_s[128];
-        uint8_t        mul_c[128];
+    if (mul_n > 0u && active_n <= 64u) {
+        const uint8_t* ones_s[64];
+        const uint8_t* mul_s[64];
+        uint8_t        mul_c[64];
         std::size_t    ocnt = 0u, mcnt = 0u;
         for (std::size_t k = 0u; k < src_count; ++k) {
             const uint8_t c = coeffs[k];
@@ -1463,11 +1463,6 @@ static LYNX_NOINLINE void avx2_gfni_gf16_batch_multi(
     std::size_t r = 0u;
     while (r < rows) {
         const std::size_t rb = (rows - r >= 4u) ? 4u : (rows - r);
-        if (rb == 1u) {
-            gf16_lincomb_avx2_gfni(outputs[r], inputs, matrix + r * cols, cols, n, accumulate);
-            r += 1u;
-            continue;
-        }
         for (std::size_t off = 0u; off < n; off += kAvx2GfniGf16Strip) {
             const std::size_t rem   = n - off;
             const std::size_t len   = (rem < kAvx2GfniGf16Strip) ? rem : kAvx2GfniGf16Strip;
@@ -1559,7 +1554,15 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx2_gfni(
         avx2_gfni_gf16_matvec_tail(matrix, 0u, rows, cols, inputs, outputs, 0u, n, accumulate);
         return;
     }
-    avx2_gfni_gf16_batch_multi(matrix, rows, cols, inputs, outputs, n, accumulate);
+    const std::size_t rem_one    = (rows % 4u == 1u) ? 1u : 0u;
+    const std::size_t multi_rows = rows - rem_one;
+    if (multi_rows > 0u) {
+        avx2_gfni_gf16_batch_multi(matrix, multi_rows, cols, inputs, outputs, n, accumulate);
+    }
+    if (rem_one != 0u) {
+        gf16_lincomb_avx2_gfni(
+            outputs[multi_rows], inputs, matrix + multi_rows * cols, cols, n, accumulate);
+    }
 }
 
 LYNX_NOINLINE void gf16_matvec_avx2_gfni(
@@ -2232,13 +2235,13 @@ LYNX_NOINLINE void avx2_gfni_t16_cauchy145_diag_nodx(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     std::size_t          bytes) noexcept {
-    alignas(64) uint8_t dx_local[16][256];
+    alignas(64) uint8_t dx_local[16][64];
     uint8_t* dx_p[16];
     for (std::size_t u = 0u; u < 16u; ++u) dx_p[u] = dx_local[u];
     const uint8_t* dm_sub[64];
     uint8_t* y_sub[16];
-    for (std::size_t off = 0u; off < bytes; off += 256u) {
-        const std::size_t chunk = (bytes - off < 256u) ? (bytes - off) : 256u;
+    for (std::size_t off = 0u; off < bytes; off += 64u) {
+        const std::size_t chunk = (bytes - off < 64u) ? (bytes - off) : 64u;
         for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
         for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
         t16_cauchy145_avx2_gfni(dm_sub, y_sub, dx_p, true, chunk);

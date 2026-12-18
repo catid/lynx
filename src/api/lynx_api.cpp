@@ -2596,6 +2596,7 @@ LynxResult execute_repair_core(
             }
         }
     }
+    const void* const valid_engine_prep = has_active_prep ? schedule->engine_prepared : nullptr;
     if (in->space == LYNX_SOURCE_SLOTS) {
         co_view.sources      = const_cast<lynx_source_t*>(schedule->info.sources);
         co_view.sources_cap  = schedule->info.source_count;
@@ -2679,7 +2680,7 @@ LynxResult execute_repair_core(
             in_ro,
             expected_in_slots,
             (in->space == LYNX_SOURCE_SLOTS),
-            schedule->engine_prepared,
+            valid_engine_prep,
             decode_dst,
             engine_target_auth,
             exec,
@@ -2707,7 +2708,7 @@ LynxResult execute_repair_core(
             sub_ws,
             sub_ws_bytes,
             (in->space == LYNX_SOURCE_SLOTS),
-            schedule->engine_prepared);
+            valid_engine_prep);
     } else if (plan->family == LYNX_CODE_WIDE) {
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
@@ -2730,12 +2731,8 @@ LynxResult execute_repair_core(
             exec,
             sub_ws,
             sub_ws_bytes);
-    } else if (plan->family == LYNX_CODE_LRC &&
-               schedule->engine_prepared != nullptr &&
-               schedule->engine_prepared_bytes >= sizeof(LrcPreparedIoPlan) &&
-               static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared)->magic == kLrcPreparedIoMagic &&
-               static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared)->kind != LRC_PREP_NONE) {
-        const auto* lrc_prep = static_cast<const LrcPreparedIoPlan*>(schedule->engine_prepared);
+    } else if (plan->family == LYNX_CODE_LRC && valid_engine_prep != nullptr) {
+        const auto* lrc_prep = static_cast<const LrcPreparedIoPlan*>(valid_engine_prep);
         const bool is_src_space = (in->space == LYNX_SOURCE_SLOTS);
         if (lrc_prep->kind == LRC_PREP_LOCAL_XOR_1LOSS ||
             lrc_prep->kind == LRC_PREP_GLOBAL_ROW_1LOSS) {

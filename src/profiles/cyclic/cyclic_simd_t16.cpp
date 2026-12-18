@@ -296,15 +296,15 @@ constexpr T16AffTwFallback kT16AffTwFb[4] = {
     {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xb3u, 0xb5u, 0xafu, 0xa9u}, {0xb7u, 0xa1u}, 0x21u},
 };
 
-LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& kt,
-                                             const uint8_t* const              data_in[64],
-                                             uint8_t* const                    y_out[16],
-                                             uint8_t* const                    dxor_out[16],
-                                             bool                              xor_diag_into_y,
-                                             size_t                            bytes) noexcept {
-    static constexpr size_t kStrip = 256u;
-    alignas(64) uint8_t x[16][kStrip];
-    alignas(64) uint8_t dx_local[16][kStrip];
+LYNX_NOINLINE void t16_cauchy145_kt_fallback_core(const lynx_internal::KernelTable& kt,
+                                                  const uint8_t* const              data_in[64],
+                                                  uint8_t* const                    y_out[16],
+                                                  uint8_t* const                    dxor_out[16],
+                                                  bool                              xor_diag_into_y,
+                                                  size_t                            bytes,
+                                                  uint8_t*                          x_base,
+                                                  uint8_t*                          dx_base,
+                                                  size_t                            strip_cap) noexcept {
     const bool need_dx = (dxor_out != nullptr) || xor_diag_into_y;
 
     auto inv_bf = [&](uint8_t* a, uint8_t* b, uint8_t c, size_t len) noexcept {
@@ -318,11 +318,17 @@ LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& k
         kt.xor_acc(b, a, len);
     };
 
-    for (size_t off = 0u; off < bytes; off += kStrip) {
-        const size_t len = (bytes - off < kStrip) ? (bytes - off) : kStrip;
+    uint8_t* x[16];
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        x[j] = x_base + static_cast<size_t>(j) * strip_cap;
+    }
+
+    for (size_t off = 0u; off < bytes; off += strip_cap) {
+        const size_t len = (bytes - off < strip_cap) ? (bytes - off) : strip_cap;
         uint8_t* dx_p[16];
         for (uint32_t j = 0u; j < 16u; ++j) {
-            dx_p[j] = (dxor_out != nullptr) ? (dxor_out[j] + off) : dx_local[j];
+            dx_p[j] = (dxor_out != nullptr) ? (dxor_out[j] + off)
+                                            : (dx_base + static_cast<size_t>(j) * strip_cap);
         }
         for (uint32_t m = 0u; m < 4u; ++m) {
             const uint8_t* const* dm = data_in + m * 16u;
@@ -373,6 +379,19 @@ LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& k
     }
 }
 
+LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& kt,
+                                             const uint8_t* const              data_in[64],
+                                             uint8_t* const                    y_out[16],
+                                             uint8_t* const                    dxor_out[16],
+                                             bool                              xor_diag_into_y,
+                                             size_t                            bytes) noexcept {
+    static constexpr size_t kTinyStrip = 32u;
+    alignas(64) uint8_t x_tiny[16 * kTinyStrip];
+    alignas(64) uint8_t dx_tiny[16 * kTinyStrip];
+    t16_cauchy145_kt_fallback_core(kt, data_in, y_out, dxor_out, xor_diag_into_y,
+                                   bytes, x_tiny, dx_tiny, kTinyStrip);
+}
+
 inline void t16_run_cauchy145(const lynx_internal::KernelTable& kt,
                               const uint8_t* const              data_in[64],
                               uint8_t* const                    y_out[16],
@@ -395,7 +414,6 @@ void t16_apply_vdata_adapt(const FlatT16Plan&                plan,
                            uint8_t*                          x_buf,
                            size_t                            n_bytes) noexcept {
     (void)plan;
-    (void)x_buf;
     const uint8_t* masked_in[kT16K];
     for (uint32_t d = 0u; d < kT16K; ++d) {
         masked_in[d] = (skip_data_mask != nullptr && skip_data_mask[d] != 0u) ? nullptr : data_in[d];
@@ -404,7 +422,14 @@ void t16_apply_vdata_adapt(const FlatT16Plan&                plan,
     for (uint32_t p = 0u; p < kT16R; ++p) {
         out_p[p] = out_buf + static_cast<size_t>(p) * out_stride;
     }
-    t16_run_cauchy145(kt, masked_in, out_p, nullptr, false, n_bytes);
+    if (kt.t16_cauchy145 != nullptr) {
+        kt.t16_cauchy145(masked_in, out_p, nullptr, false, n_bytes);
+    } else {
+        // x_buf points to x_t4_buf in backend_ws (>= 8,192 B unused 64B-aligned headroom);
+        // xor_diag_into_y is false and dxor_out is nullptr so only x_base[16 * 256] (4,096 B) is accessed.
+        t16_cauchy145_kt_fallback_core(kt, masked_in, out_p, nullptr, false,
+                                       n_bytes, x_buf, x_buf + 4096u, 256u);
+    }
 }
 
 inline constexpr size_t align64(size_t n) noexcept {
@@ -939,7 +964,7 @@ bool t16_norm_solve_byte_mod(const uint8_t* a_in,
     return true;
 }
 
-bool t16_cross_setup(const uint8_t* Q, uint32_t k, T16CrossPlan& cp) noexcept {
+LYNX_NOINLINE bool t16_cross_setup(const uint8_t* Q, uint32_t k, T16CrossPlan& cp) noexcept {
     if (k == 0u || k > 16u) return false;
     const size_t kk = static_cast<size_t>(k) * k;
     memcpy(cp.q1, Q, kk);
@@ -2420,14 +2445,53 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     uint8_t* O_mat      = ptr; ptr += 16u * 256u;  // 4,096 B
     uint8_t* M_kron     = ptr; ptr += 256u * 16u;  // 4,096 B
     uint8_t* T_kron     = ptr; ptr += 65536u;      // 65,536 B
-    uint8_t** t_ptrs    = reinterpret_cast<uint8_t**>(ptr); // 2,048 B (total 89,664 B <= 98,304 B)
+    uint8_t** t_ptrs    = reinterpret_cast<uint8_t**>(ptr);
+    ptr += 256u * sizeof(uint8_t*); // 89,664 B used; >= 8,640 B remaining in setup_tmp (>= 98,304 B)
+
+    struct NormRecScratch {
+        int32_t     piv_map[256];
+        uint8_t     row[320];
+        uint8_t     even_m[256];
+        uint8_t     odd_m[256];
+        T16NormPoly l;
+        T16NormPoly tmp_f;
+        T16NormPoly p2;
+        T16NormPoly p3;
+        T16NormPoly p6;
+        T16NormPoly p12;
+        T16NormPoly w_pre;
+        T16NormPoly w;
+        T16NormPoly n_poly;
+        T16NormPoly ni;
+        T16NormPoly b_poly;
+        T16NormPoly r_poly;
+    };
+    static_assert(89664u + sizeof(NormRecScratch) <= 98304u,
+                  "NormRecScratch must fit inside existing 98,304 B setup_tmp");
+    NormRecScratch& nr = *reinterpret_cast<NormRecScratch*>(ptr);
+    memset(&nr, 0, sizeof(nr));
+    int32_t (&piv_map)[256] = nr.piv_map;
+    uint8_t (&row)[320]     = nr.row;
+    uint8_t (&even_m)[256]  = nr.even_m;
+    uint8_t (&odd_m)[256]   = nr.odd_m;
+    T16NormPoly& l          = nr.l;
+    T16NormPoly& tmp_f      = nr.tmp_f;
+    T16NormPoly& p2         = nr.p2;
+    T16NormPoly& p3         = nr.p3;
+    T16NormPoly& p6         = nr.p6;
+    T16NormPoly& p12        = nr.p12;
+    T16NormPoly& w_pre      = nr.w_pre;
+    T16NormPoly& w          = nr.w;
+    T16NormPoly& n_poly     = nr.n_poly;
+    T16NormPoly& ni         = nr.ni;
+    T16NormPoly& b_poly     = nr.b_poly;
+    T16NormPoly& r_poly     = nr.r_poly;
 
     memset(powers, 0, dim2);
     for (uint32_t i = 0u; i < dim; ++i) {
         powers[i * dim + i] = 1u;
     }
 
-    int32_t piv_map[256];
     for (uint32_t i = 0u; i < dim2; ++i) piv_map[i] = -1;
     uint32_t basis_cnt = 0u;
     uint32_t d = 0u;
@@ -2435,7 +2499,7 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     bool found_minpoly = false;
 
     for (d = 0u; d <= dim; ++d) {
-        uint8_t row[320] = {};
+        memset(row, 0, sizeof(row));
         memcpy(row, powers + static_cast<size_t>(d) * 256u, dim2);
         row[dim2 + d] = 1u;
         bool extended = false;
@@ -2469,8 +2533,6 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
                              dim, dim, b_rows, nxt_rows, dim, false);
     }
     if (!found_minpoly || d == 0u) return false;
-
-    T16NormPoly l{};
     uint8_t t_elem[16] = {};
     uint8_t t_tmp[16]  = {};
     t_elem[0] = 1u;
@@ -2491,7 +2553,6 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
         l.c[0][i] = static_cast<uint8_t>(l.c[0][i] ^ gf8_mul(f[0], f[i]));
     }
 
-    T16NormPoly tmp_f{}, p2{}, p3{}, p6{}, p12{}, w_pre{}, w{}, n_poly{};
     t16_norm_frobenius(kt, l, 1u, tmp_f);
     t16_norm_poly_product(kt, l, tmp_f, f, d, false, p2);
     t16_norm_frobenius(kt, l, 2u, tmp_f);
@@ -2539,14 +2600,12 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
         if (!t16_norm_solve_byte_mod(a_byte, h_q, f, d, v_inv)) return false;
     }
 
-    T16NormPoly ni{}, b_poly{}, r_poly{};
     memcpy(ni.c[0], v_inv, d);
     t16_norm_poly_product(kt, ni, w, f, d, true, b_poly);
     for (uint32_t i = 0u; i < d; ++i) {
         t16_norm_poly_shift(b_poly, f, d);
     }
 
-    uint8_t even_m[256] = {}, odd_m[256] = {};
     for (uint32_t j = 0u; j < d; ++j) {
         t16_norm_poly_shift(r_poly, f, d);
         if (j == 0u) r_poly.c[0][0] = static_cast<uint8_t>(r_poly.c[0][0] ^ 1u);
