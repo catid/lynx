@@ -1171,16 +1171,27 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                     }
                 }
             }
-            const std::size_t lens[] = {0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 255u, 256u, 257u, 577u};
+            const std::size_t lens[] = {
+                0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u,
+                127u, 128u, 255u, 256u, 257u, 577u, 2047u, 2048u, 2049u, 4113u
+            };
             for (const std::size_t len : lens) {
                 std::vector<std::vector<uint8_t>> c_in(64u, std::vector<uint8_t>(len + 16u, 0u));
-                const uint8_t* cin_p[64]{};
                 for (std::size_t i = 0u; i < 64u; ++i) {
                     fill_rand(c_in[i].data(), len, rng);
-                    cin_p[i] = ((i % 7u) == 3u) ? nullptr : c_in[i].data();
                 }
-                for (int mode = 0; mode < 3; ++mode) {
-                    const bool want_dx = (mode == 1), xor_dy = (mode == 2);
+                /* Exercise all-64-present plus two complementary rotating null masks so every column 0..63 is active & nulled. */
+                const int max_pat = (len >= 2047u) ? 2 : 3;
+                for (int pat = 0; pat < max_pat; ++pat) {
+                    const uint8_t* cin_p[64]{};
+                    for (std::size_t i = 0u; i < 64u; ++i) {
+                        const bool is_null = (pat == 1 && (i % 7u) == 3u) ||
+                                             (pat == 2 && ((i + 3u) % 7u) == 3u);
+                        cin_p[i] = is_null ? nullptr : c_in[i].data();
+                    }
+                    /* Exercise all 4 combinations of (dxor_out != nullptr, xor_diag_into_y), including mode==3 (both true). */
+                    for (int mode = 0; mode < 4; ++mode) {
+                        const bool want_dx = ((mode & 1) != 0), xor_dy = ((mode & 2) != 0);
                     std::vector<std::vector<uint8_t>> yg(16u, std::vector<uint8_t>(len + 16u, kCanary));
                     std::vector<std::vector<uint8_t>> yw(16u, std::vector<uint8_t>(len + 16u, kCanary));
                     std::vector<std::vector<uint8_t>> dxg(16u, std::vector<uint8_t>(len + 16u, kCanary));
@@ -1208,9 +1219,11 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                             yw[u][b] = y_acc;
                         }
                     }
-                    if (yg != yw || (want_dx && dxg != dxw)) {
-                        std::fprintf(stderr, "FAIL [%s]: t16_cauchy145 mode=%d mismatch len=%zu\n", isa_name(kt.isa), mode, len);
-                        return false;
+                        if (yg != yw || (want_dx && dxg != dxw)) {
+                            std::fprintf(stderr, "FAIL [%s]: t16_cauchy145 pat=%d mode=%d mismatch len=%zu\n",
+                                         isa_name(kt.isa), pat, mode, len);
+                            return false;
+                        }
                     }
                 }
             }
