@@ -169,7 +169,7 @@ def build_less_official(
             "-o", str(obj_dir / f"less_{cc_name}.o"),
         ])
 
-    has_subdir = 1 if (isal_inc / "isa-l" / "erasure_code.h").is_file() else 0
+    has_subdir = 1 if ((isal_inc / "isa-l" / "erasure_code.h").is_file() and (isal_inc / "isa-l" / "raid.h").is_file()) else 0
     out_exe = bin_dir / "bench_adapter_less_official"
     run_cmd([
         cxx, "-std=c++20",
