@@ -78,13 +78,11 @@ bool plan_valid(const CyclicEnginePlan& plan) noexcept {
     if (plan.magic != kCyclicEngineMagic || plan.kt == nullptr) {
         return false;
     }
-    if (plan.r == 0u || plan.r > kMaxParity ||
-        plan.n == 0u || plan.n > kMaxNodes ||
-        plan.r >= plan.n || plan.k != (plan.n - plan.r) ||
-        plan.alpha == 0u) {
+    if (!is_t16_profile(plan.profile)) {
         return false;
     }
-    return is_t16_profile(plan.profile);
+    return (plan.k == kT16K && plan.r == kT16R &&
+            plan.n == kT16N && plan.alpha == kT16Alpha);
 }
 
 bool checked_add_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
@@ -601,7 +599,7 @@ LynxResult compute_plan_repair_ws_layout(const CyclicEnginePlan&        plan,
 }
 
 // Atomic A3 leaf VTC commit helper for 1..R target shards.
-// Kept noinline so its [kMaxParity] hash buffers do not stack onto callers in Clang -O2!
+// Kept noinline so its [kT16R] hash buffers do not stack onto callers in Clang -O2!
 LYNX_NOINLINE LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
                                    const uint32_t*         targets,
                                    uint32_t                target_count,
@@ -688,7 +686,7 @@ LynxResult cyclic_parity_verify_cb(const void*      ctx,
         return sz_rc;
     }
 
-    const uint8_t* ptrs[kMaxNodes];
+    const uint8_t* ptrs[kT16N];
     for (uint32_t i = 0u; i < plan.n; ++i) {
         if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
             return LYNX_INVALID_ARGUMENT;
@@ -3680,7 +3678,7 @@ LynxResult cyclic_parity_verify_mt_cb(
     if (!plan_valid(plan) || k != static_cast<size_t>(plan.k) || n != static_cast<size_t>(plan.n)) {
         return LYNX_INTERNAL_ERROR;
     }
-    const uint8_t* ptrs[kMaxNodes];
+    const uint8_t* ptrs[kT16N];
     for (uint32_t i = 0u; i < plan.n; ++i) {
         if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
             return LYNX_INVALID_ARGUMENT;

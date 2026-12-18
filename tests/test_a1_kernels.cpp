@@ -1145,8 +1145,32 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                 std::fprintf(stderr, "FAIL [%s]: t16_cauchy145 is null on SIMD tier\n", isa_name(kt.isa));
                 return false;
             }
-            const lynx_internal::KernelTable* simd_ref = lynx_internal::kernel_table_for_isa(LYNX_ISA_SSSE3);
-            if (simd_ref == nullptr) simd_ref = &kt;
+            /* Independent scalar GF(2^8) (0x11D) Lagrange interpolation oracle across all 64 inputs -> 16 outputs. */
+            uint8_t lag_mat[16][64]{};
+            auto gf_inv_ref = [](uint8_t a) noexcept -> uint8_t {
+                if (a == 0u) return 0u;
+                uint8_t r = 1u;
+                for (int e = 0; e < 254; ++e) r = ref_gf8_mul(r, a);
+                return r;
+            };
+            for (uint32_t m = 0u; m < 4u; ++m) {
+                uint8_t xs[16]{};
+                for (uint32_t j = 0u; j < 16u; ++j) xs[j] = static_cast<uint8_t>(((m + 1u) << 4u) | j);
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    uint8_t den = 1u;
+                    for (uint32_t t = 0u; t < 16u; ++t) {
+                        if (t != j) den = ref_gf8_mul(den, static_cast<uint8_t>(xs[j] ^ xs[t]));
+                    }
+                    const uint8_t inv_den = gf_inv_ref(den);
+                    for (uint32_t u = 0u; u < 16u; ++u) {
+                        uint8_t num = 1u;
+                        for (uint32_t t = 0u; t < 16u; ++t) {
+                            if (t != j) num = ref_gf8_mul(num, static_cast<uint8_t>(static_cast<uint8_t>(u) ^ xs[t]));
+                        }
+                        lag_mat[u][m * 16u + j] = ref_gf8_mul(num, inv_den);
+                    }
+                }
+            }
             const std::size_t lens[] = {0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 255u, 256u, 257u, 577u};
             for (const std::size_t len : lens) {
                 std::vector<std::vector<uint8_t>> c_in(64u, std::vector<uint8_t>(len + 16u, 0u));
@@ -1161,13 +1185,29 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                     std::vector<std::vector<uint8_t>> yw(16u, std::vector<uint8_t>(len + 16u, kCanary));
                     std::vector<std::vector<uint8_t>> dxg(16u, std::vector<uint8_t>(len + 16u, kCanary));
                     std::vector<std::vector<uint8_t>> dxw(16u, std::vector<uint8_t>(len + 16u, kCanary));
-                    uint8_t* ygp[16]{}; uint8_t* ywp[16]{}; uint8_t* dxgp[16]{}; uint8_t* dxwp[16]{};
+                    uint8_t* ygp[16]{}; uint8_t* dxgp[16]{};
                     for (std::size_t u = 0u; u < 16u; ++u) {
-                        ygp[u] = yg[u].data(); ywp[u] = yw[u].data();
-                        dxgp[u] = dxg[u].data(); dxwp[u] = dxw[u].data();
+                        ygp[u]  = yg[u].data();
+                        dxgp[u] = dxg[u].data();
                     }
                     kt.t16_cauchy145(cin_p, ygp, want_dx ? dxgp : nullptr, xor_dy, len);
-                    simd_ref->t16_cauchy145(cin_p, ywp, want_dx ? dxwp : nullptr, xor_dy, len);
+                    for (std::size_t u = 0u; u < 16u; ++u) {
+                        for (std::size_t b = 0u; b < len; ++b) {
+                            uint8_t dx_acc = 0u;
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                const uint8_t* sp = cin_p[m * 16u + u];
+                                if (sp != nullptr) dx_acc ^= sp[b];
+                            }
+                            if (want_dx) dxw[u][b] = dx_acc;
+                            uint8_t y_acc = xor_dy ? dx_acc : 0u;
+                            for (std::size_t col = 0u; col < 64u; ++col) {
+                                if (cin_p[col] != nullptr) {
+                                    y_acc ^= ref_gf8_mul(lag_mat[u][col], cin_p[col][b]);
+                                }
+                            }
+                            yw[u][b] = y_acc;
+                        }
+                    }
                     if (yg != yw || (want_dx && dxg != dxw)) {
                         std::fprintf(stderr, "FAIL [%s]: t16_cauchy145 mode=%d mismatch len=%zu\n", isa_name(kt.isa), mode, len);
                         return false;

@@ -636,7 +636,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_gfni(
     const __m256i     vc256    = avx2_gfni_bcast256(c);
     const __m128i     vc128    = avx2_gfni_bcast128(c);
 
-    constexpr std::size_t kTile = 256u;
+    constexpr std::size_t kTile = 64u;
     alignas(32) uint8_t fb[12][kTile];
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);

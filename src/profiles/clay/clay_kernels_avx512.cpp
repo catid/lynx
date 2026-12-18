@@ -11,37 +11,48 @@
 #include "profiles/clay/clay_kernels.hpp"
 
 #include <cstring>
+#include <type_traits>
 #include <immintrin.h>
 
 namespace lynx_clay {
 
 namespace {
 
-inline __mmask64 avx512_tail_mask(std::size_t rem) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+#define LYNX_CLAY_AVX512_FORCEINLINE __attribute__((always_inline)) inline
+#define LYNX_CLAY_AVX512_FENCE(P) __asm__ volatile("" : "+r"(P))
+#else
+#define LYNX_CLAY_AVX512_FORCEINLINE inline
+#define LYNX_CLAY_AVX512_FENCE(P) ((void)0)
+#endif
+
+using Gf8TablesRef = std::remove_reference_t<decltype(lynx_internal::kGf8Tables)>;
+
+LYNX_CLAY_AVX512_FORCEINLINE __mmask64 avx512_tail_mask(std::size_t rem) noexcept {
     /* Caller guarantees 1 <= rem <= 63. */
     return static_cast<__mmask64>((UINT64_C(1) << rem) - UINT64_C(1));
 }
 
-inline __m512i avx512_xtime_vec512(__m512i d, __m512i zero, __m512i poly) noexcept {
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_xtime_vec512(__m512i d, __m512i zero, __m512i poly) noexcept {
     const __m512i   sh  = _mm512_add_epi8(d, d);
     const __mmask64 hi  = _mm512_cmpgt_epi8_mask(zero, d);
     const __m512i   red = _mm512_maskz_mov_epi8(hi, poly);
     return _mm512_xor_si512(sh, red);
 }
 
-inline __m512i avx512_load_lo512(uint8_t c) noexcept {
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_load_lo512(uint8_t c) noexcept {
     const __m128i t = _mm_load_si128(
         reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.lo[c]));
     return _mm512_broadcast_i32x4(t);
 }
 
-inline __m512i avx512_load_hi512(uint8_t c) noexcept {
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_load_hi512(uint8_t c) noexcept {
     const __m128i t = _mm_load_si128(
         reinterpret_cast<const __m128i*>(lynx_internal::kGf8Tables.hi[c]));
     return _mm512_broadcast_i32x4(t);
 }
 
-inline __m512i avx512_mul_vec512(
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_mul_vec512(
     __m512i x,
     __m512i lo_tbl,
     __m512i hi_tbl,
@@ -53,7 +64,7 @@ inline __m512i avx512_mul_vec512(
         _mm512_shuffle_epi8(hi_tbl, hi));
 }
 
-inline __m512i avx512_muladd_vec512(
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_muladd_vec512(
     __m512i acc,
     __m512i x,
     __m512i lo_tbl,
@@ -338,7 +349,7 @@ inline void avx512_store_chunk(uint8_t* p, std::size_t off, std::size_t mb, __m5
 }
 
 template <bool kFull64>
-inline __m512i avx512_ld_vec(const uint8_t* p, std::size_t off, __mmask64 mask) noexcept {
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_ld_vec(const uint8_t* p, std::size_t off, __mmask64 mask) noexcept {
     if constexpr (kFull64) {
         (void)mask;
         return _mm512_loadu_si512(p + off);
@@ -348,7 +359,7 @@ inline __m512i avx512_ld_vec(const uint8_t* p, std::size_t off, __mmask64 mask) 
 }
 
 template <bool kFull64>
-inline void avx512_st_vec(uint8_t* p, std::size_t off, __mmask64 mask, __m512i v) noexcept {
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_st_vec(uint8_t* p, std::size_t off, __mmask64 mask, __m512i v) noexcept {
     if constexpr (kFull64) {
         (void)mask;
         _mm512_storeu_si512(p + off, v);
@@ -357,7 +368,7 @@ inline void avx512_st_vec(uint8_t* p, std::size_t off, __mmask64 mask, __m512i v
     }
 }
 
-inline __m512i avx512_muladd_nibs(
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_muladd_nibs(
     __m512i acc,
     __m512i x,
     __m512i x_lo,
@@ -390,7 +401,7 @@ inline const uint8_t* avx512_resolve_src(
     return args->subpkt_ptrs[j][pslot] + args->subpkt_off;
 }
 
-inline void avx512_acc_vec_r4(
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_acc_vec_r4(
     __m512i& a0, __m512i& a1, __m512i& a2, __m512i& a3,
     __m512i x,
     uint8_t w0, uint8_t w1, uint8_t w2, uint8_t w3,
@@ -404,29 +415,36 @@ inline void avx512_acc_vec_r4(
 }
 
 /* Branchless dense PSHUFB mul-add for encode_plane_q (exact for all w in 0..255, 0 CFG diamonds -> 0 Clang/GCC ZMM spills!). */
-inline __m512i avx512_muladd_nibs_dense(
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_muladd_nibs_dense(
     __m512i acc,
     __m512i x_lo,
     __m512i x_hi,
-    uint8_t w) noexcept {
+    uint8_t w,
+    const Gf8TablesRef* tbl) noexcept {
+    LYNX_CLAY_AVX512_FENCE(tbl);
+    const __m512i lo_t = _mm512_broadcast_i32x4(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[w])));
+    const __m512i hi_t = _mm512_broadcast_i32x4(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[w])));
     return _mm512_ternarylogic_epi32(
         acc,
-        _mm512_shuffle_epi8(avx512_load_lo512(w), x_lo),
-        _mm512_shuffle_epi8(avx512_load_hi512(w), x_hi),
+        _mm512_shuffle_epi8(lo_t, x_lo),
+        _mm512_shuffle_epi8(hi_t, x_hi),
         0x96);
 }
 
-inline void avx512_acc_vec_r4_dense(
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_acc_vec_r4_dense(
     __m512i& a0, __m512i& a1, __m512i& a2, __m512i& a3,
     __m512i x,
     uint8_t w0, uint8_t w1, uint8_t w2, uint8_t w3,
-    __m512i mask_0f) noexcept {
+    __m512i mask_0f,
+    const Gf8TablesRef* tbl) noexcept {
     const __m512i x_lo = _mm512_and_si512(x, mask_0f);
     const __m512i x_hi = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f);
-    a0 = avx512_muladd_nibs_dense(a0, x_lo, x_hi, w0);
-    a1 = avx512_muladd_nibs_dense(a1, x_lo, x_hi, w1);
-    a2 = avx512_muladd_nibs_dense(a2, x_lo, x_hi, w2);
-    a3 = avx512_muladd_nibs_dense(a3, x_lo, x_hi, w3);
+    a0 = avx512_muladd_nibs_dense(a0, x_lo, x_hi, w0, tbl);
+    a1 = avx512_muladd_nibs_dense(a1, x_lo, x_hi, w1, tbl);
+    a2 = avx512_muladd_nibs_dense(a2, x_lo, x_hi, w2, tbl);
+    a3 = avx512_muladd_nibs_dense(a3, x_lo, x_hi, w3, tbl);
 }
 
 inline uint8_t avx512_gf8_byte(uint8_t a, uint8_t b) noexcept {
@@ -490,7 +508,7 @@ inline bool avx512_is_xor_conv1(const uint8_t h[4][4]) noexcept {
 
 /* C5 5-product XOR-convolution plane emitter for non-GFNI AVX-512 shuffle (0 %zmm spills). */
 template <bool kFull64, bool kAccum>
-inline void avx512_project5_plane(
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_project5_plane(
     uint8_t* bp_q, std::size_t len, std::size_t i, __mmask64 mask,
     __m512i x0, __m512i x1, __m512i x2, __m512i x3,
     uint8_t b_c, uint8_t c_c, uint8_t d_c, __m512i mask_0f) noexcept {
@@ -526,7 +544,7 @@ inline void avx512_project5_plane(
 }
 
 template <bool kFull64, bool kAccum, bool kAllRows, int kXcMode = 0>
-inline void avx512_encode_plane_q(
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_encode_plane_q(
     uint8_t*       bp_q,
     std::size_t    len,
     std::size_t    i,
@@ -560,12 +578,13 @@ inline void avx512_encode_plane_q(
             return;
         }
         (void)xc_p;
+        const Gf8TablesRef* tbl = &lynx_internal::kGf8Tables;
         const std::size_t o0 = i, o1 = len + i, o2 = 2u * len + i, o3 = 3u * len + i;
         __m512i a0 = z, a1 = z, a2 = z, a3 = z;
-        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v0, h_grp[0][0], h_grp[1][0], h_grp[2][0], h_grp[3][0], mask_0f);
-        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v1, h_grp[0][1], h_grp[1][1], h_grp[2][1], h_grp[3][1], mask_0f);
-        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v2, h_grp[0][2], h_grp[1][2], h_grp[2][2], h_grp[3][2], mask_0f);
-        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v3, h_grp[0][3], h_grp[1][3], h_grp[2][3], h_grp[3][3], mask_0f);
+        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v0, h_grp[0][0], h_grp[1][0], h_grp[2][0], h_grp[3][0], mask_0f, tbl);
+        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v1, h_grp[0][1], h_grp[1][1], h_grp[2][1], h_grp[3][1], mask_0f, tbl);
+        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v2, h_grp[0][2], h_grp[1][2], h_grp[2][2], h_grp[3][2], mask_0f, tbl);
+        avx512_acc_vec_r4_dense(a0, a1, a2, a3, v3, h_grp[0][3], h_grp[1][3], h_grp[2][3], h_grp[3][3], mask_0f, tbl);
         if constexpr (kAccum) {
             a0 = _mm512_xor_si512(a0, avx512_ld_vec<kFull64>(bp_q, o0, mask));
             a1 = _mm512_xor_si512(a1, avx512_ld_vec<kFull64>(bp_q, o1, mask));
@@ -599,18 +618,19 @@ inline void avx512_encode_plane_q(
                 }
                 continue;
             }
+            const Gf8TablesRef* tbl = &lynx_internal::kGf8Tables;
             __m512i a = kAccum ? avx512_ld_vec<kFull64>(bp_q, roff, mask) : z;
-            a = avx512_muladd_nibs_dense(a, v0_lo, v0_hi, h_grp[r][0]);
-            a = avx512_muladd_nibs_dense(a, v1_lo, v1_hi, h_grp[r][1]);
-            a = avx512_muladd_nibs_dense(a, v2_lo, v2_hi, h_grp[r][2]);
-            a = avx512_muladd_nibs_dense(a, v3_lo, v3_hi, h_grp[r][3]);
+            a = avx512_muladd_nibs_dense(a, v0_lo, v0_hi, h_grp[r][0], tbl);
+            a = avx512_muladd_nibs_dense(a, v1_lo, v1_hi, h_grp[r][1], tbl);
+            a = avx512_muladd_nibs_dense(a, v2_lo, v2_hi, h_grp[r][2], tbl);
+            a = avx512_muladd_nibs_dense(a, v3_lo, v3_hi, h_grp[r][3], tbl);
             avx512_st_vec<kFull64>(bp_q, roff, mask, a);
         }
     }
 }
 
 template <bool kC2>
-inline void avx512_couple_pair_vecs_t(
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_couple_pair_vecs_t(
     __m512i va,
     __m512i vb,
     __m512i zero,
@@ -637,7 +657,7 @@ inline void avx512_couple_pair_vecs_t(
     out_b = _mm512_xor_si512(vb, t);
 }
 
-inline __m512i avx512_couple_one_vec(
+LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_couple_one_vec(
     uint8_t c,
     __m512i zero,
     __m512i poly,
@@ -659,7 +679,7 @@ inline __m512i avx512_couple_one_vec(
  * and zero internal CFG branches when kAllRows==true (0 %rsp ZMM spills on GCC 13 & Clang 20!).
  */
 template <bool kFull64, bool kAccum, bool kC2, bool kAllRows, int kXcMode = 0>
-inline void avx512_encode_fiber_rc4_step(
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_encode_fiber_rc4_step(
     const uint8_t* const in_p[4][4],
     uint8_t* const       bp[4],
     std::size_t          len,
@@ -1695,5 +1715,8 @@ LYNX_NOINLINE void clay_uncouple_pair_q4_avx512(
         }
     }
 }
+
+#undef LYNX_CLAY_AVX512_FENCE
+#undef LYNX_CLAY_AVX512_FORCEINLINE
 
 } // namespace lynx_clay

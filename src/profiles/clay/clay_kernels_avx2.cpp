@@ -825,7 +825,8 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
     const __m256i     lo_c     = avx2_load_lo256(c);
     const __m256i     hi_c     = avx2_load_hi256(c);
 
-    alignas(32) uint8_t fb[12][kAvx2TileBytes];
+    constexpr std::size_t kGroupTileBytes = 64u;
+    alignas(32) uint8_t fb[12][kGroupTileBytes];
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);
     const uint32_t sp[4]    = {
@@ -1026,8 +1027,8 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
         }
 
         if (real_cnt == 4u) {
-                for (std::size_t off = 0u; off < len; off += kAvx2TileBytes) {
-                    const std::size_t tb = (len - off >= kAvx2TileBytes) ? kAvx2TileBytes : (len - off);
+                for (std::size_t off = 0u; off < len; off += kGroupTileBytes) {
+                    const std::size_t tb = (len - off >= kGroupTileBytes) ? kGroupTileBytes : (len - off);
                     /* Pass A: Couple all 6 off-diagonal pairs ONCE into L1D-hot fb[12][tb]. */
                     avx2_couple_pair_tile(fb[0],  fb[1],  in_p[1][0] + off, in_p[0][1] + off, tb, c, lo_c, hi_c, mask_0f);
                     avx2_couple_pair_tile(fb[2],  fb[3],  in_p[2][0] + off, in_p[0][2] + off, tb, c, lo_c, hi_c, mask_0f);
@@ -1075,8 +1076,8 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
                     }
                 }
             } else {
-                for (std::size_t off = 0u; off < len; off += kAvx2TileBytes) {
-                    const std::size_t tb = (len - off >= kAvx2TileBytes) ? kAvx2TileBytes : (len - off);
+                for (std::size_t off = 0u; off < len; off += kGroupTileBytes) {
+                    const std::size_t tb = (len - off >= kGroupTileBytes) ? kGroupTileBytes : (len - off);
                     uint32_t fb_idx[4][4]{};
                     uint32_t fslot = 0u;
                     for (uint32_t u = 1u; u < real_cnt; ++u) {

@@ -1467,41 +1467,7 @@ LYNX_NOINLINE void encode_active_gf8_strip(
     encode_active_gf8_strip_wide(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
 }
 
-LYNX_NOINLINE void encode_active_gf16_strip_small(
-    const LrcPlan*        plan,
-    const KernelTable&    kt,
-    const uint8_t* const* data_shards,
-    uint8_t* const*       local_parities,
-    uint8_t* const*       global_parities,
-    std::size_t           shard_bytes,
-    std::size_t           strip_b16) noexcept {
-    const uint8_t* in_strip[64];
-    uint8_t*       glob_strip[4];
-    uint16_t       mat[4u * 64u];
-    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
-    for (uint32_t row = 0u; row < rows; ++row) {
-        std::memcpy(&mat[row * plan->k], plan->c16[row],
-                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
-    }
-    for (std::size_t off = 0u; off < shard_bytes; off += strip_b16) {
-        const std::size_t rem = shard_bytes - off;
-        const std::size_t len = (rem < strip_b16) ? rem : strip_b16;
-        for (uint32_t d = 0u; d < plan->k; ++d) {
-            in_strip[d] = data_shards[d] + off;
-        }
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            kt.xor_multi_region(local_parities[g] + off,
-                                in_strip + plan->group_starts[g],
-                                plan->group_sizes[g], len, false);
-        }
-        for (uint32_t row = 0u; row < rows; ++row) {
-            glob_strip[row] = global_parities[row] + off;
-        }
-        kt.gf16_mul_add_batch(mat, rows, plan->k, in_strip, glob_strip, len, false);
-    }
-}
-
-/* Chunked no-workspace fallback for wide GF(2^16) LRC (k > 64): <= 768 B stack frame (GCC-13 x86-64: 752 B, ARM64: 752..768 B). */
+/* Chunked 32-column no-workspace fallback for GF(2^16) LRC (1 <= k <= 256; single pass for k <= 32): <= 768 B stack frame. */
 LYNX_NOINLINE void encode_active_gf16_strip_wide(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -1591,11 +1557,6 @@ LYNX_NOINLINE void encode_active_gf16_strip(
             }
             kt.gf16_mul_add_batch(mat, plan->r, plan->k, in_strip, glob_strip, len, false);
         }
-        return;
-    }
-
-    if (plan->k <= 64u && plan->r <= 4u) {
-        encode_active_gf16_strip_small(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16);
         return;
     }
 

@@ -1607,7 +1607,9 @@ LynxResult lrc_decode_erased(
     return LYNX_UNSUPPORTED;
 }
 
-LynxResult lrc_encode_mt(
+namespace {
+
+LYNX_NOINLINE LynxResult prepare_lrc_encode_mt_ctx(
     const LrcPlan*        plan,
     const KernelTable*    kt,
     const uint8_t* const* data_shards,
@@ -1616,7 +1618,10 @@ LynxResult lrc_encode_mt(
     std::size_t           shard_bytes,
     const lynx_exec_t*    exec,
     void*                 workspace,
-    std::size_t           workspace_bytes) noexcept {
+    std::size_t           workspace_bytes,
+    bool*                 out_use_mt,
+    LrcMtEncodeCtx*       out_ctx) noexcept {
+    *out_use_mt = false;
     uint32_t workers = 1u;
     const LynxResult erc = lrc_mt_validate_exec(exec, &workers);
     if (erc != LYNX_SUCCESS) {
@@ -1634,9 +1639,7 @@ LynxResult lrc_encode_mt(
         return LYNX_INVALID_SIZE;
     }
     if (!geom.use_mt) {
-        return lrc_encode(
-            plan, kt, data_shards, local_parities, global_parities,
-            shard_bytes, workspace, workspace_bytes);
+        return LYNX_SUCCESS;
     }
     if (workspace == nullptr || !span_valid(workspace, workspace_bytes)) {
         return LYNX_INVALID_ARGUMENT;
@@ -1644,7 +1647,6 @@ LynxResult lrc_encode_mt(
     if (workspace_bytes < geom.mt_total_bytes) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
-
     const KernelTable& kref = resolve_kt(kt);
     const LynxResult pf_rc = preflight_lrc_encode_mt_spans(
         plan, kref, data_shards, local_parities, global_parities,
@@ -1652,22 +1654,50 @@ LynxResult lrc_encode_mt(
     if (pf_rc != LYNX_SUCCESS) {
         return pf_rc;
     }
-
     std::size_t ws_avail = 0u;
     uint8_t* ws = align_up_64(workspace, workspace_bytes, &ws_avail);
     if (ws == nullptr || ws_avail < geom.status_array_bytes + static_cast<std::size_t>(geom.eff_workers) * geom.worker_stride_bytes) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
     LrcMtStatusSlot* slots = lrc_mt_init_status_slots(ws, geom.eff_workers);
-    LrcMtEncodeCtx ctx{
+    *out_ctx = LrcMtEncodeCtx{
         plan, &kref, data_shards, local_parities, global_parities,
         geom, slots, ws + geom.status_array_bytes, 0u
     };
-    exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &lrc_mt_encode_task, &ctx);
+    *out_use_mt = true;
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
+LynxResult lrc_encode_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    bool use_mt = false;
+    LrcMtEncodeCtx ctx{};
+    const LynxResult prc = prepare_lrc_encode_mt_ctx(
+        plan, kt, data_shards, local_parities, global_parities,
+        shard_bytes, exec, workspace, workspace_bytes, &use_mt, &ctx);
+    if (prc != LYNX_SUCCESS) {
+        return prc;
+    }
+    if (!use_mt) {
+        return lrc_encode(
+            plan, kt, data_shards, local_parities, global_parities,
+            shard_bytes, workspace, workspace_bytes);
+    }
+    exec->parallel_for(exec->ctx, ctx.geom.eff_workers, ctx.geom.tile_count, &lrc_mt_encode_task, &ctx);
     if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
         return LYNX_INVALID_ARGUMENT;
     }
-    return lrc_mt_reduce_status(slots, geom.eff_workers);
+    return lrc_mt_reduce_status(ctx.status, ctx.geom.eff_workers);
 }
 
 LynxResult lrc_verify_mt(
@@ -1795,7 +1825,7 @@ LynxResult lrc_repair_subpackets_mt(
     };
 
     if (is_active_variant(plan->variant)) {
-        /* Active variants have total_slots <= 256 (alpha==1 n<=256, or P309 22*4=88). Unwind rp before parallel_for! */
+        /* Supported active variants (LRC300/LRC301) enforce alpha==1 and n<=256 (total_slots <= 256). Unwind rp before parallel_for! */
         uint8_t     active_hmask[kLrcMaxNodes]{};
         uint8_t     glob_helper_mask = 0u;
         uint8_t*    ws               = nullptr;

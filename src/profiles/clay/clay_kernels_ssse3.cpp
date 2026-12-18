@@ -623,7 +623,8 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
     const __m128i     lo_c     = ssse3_load_lo(c);
     const __m128i     hi_c     = ssse3_load_hi(c);
 
-    alignas(16) uint8_t fb[12][kSsse3TileBytes];
+    constexpr std::size_t kGroupTileBytes = 64u;
+    alignas(16) uint8_t fb[12][kGroupTileBytes];
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);
     const uint32_t sp[4]    = {
@@ -722,8 +723,8 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
         }
 
         if (real_cnt == 4u) {
-                for (std::size_t off = 0u; off < len; off += kSsse3TileBytes) {
-                    const std::size_t tb = (len - off >= kSsse3TileBytes) ? kSsse3TileBytes : (len - off);
+                for (std::size_t off = 0u; off < len; off += kGroupTileBytes) {
+                    const std::size_t tb = (len - off >= kGroupTileBytes) ? kGroupTileBytes : (len - off);
                     ssse3_couple_pair_tile(fb[0],  fb[1],  in_p[1][0] + off, in_p[0][1] + off, tb, c, lo_c, hi_c, mask_0f);
                     ssse3_couple_pair_tile(fb[2],  fb[3],  in_p[2][0] + off, in_p[0][2] + off, tb, c, lo_c, hi_c, mask_0f);
                     ssse3_couple_pair_tile(fb[4],  fb[5],  in_p[2][1] + off, in_p[1][2] + off, tb, c, lo_c, hi_c, mask_0f);
@@ -769,8 +770,8 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
                     }
                 }
             } else {
-                for (std::size_t off = 0u; off < len; off += kSsse3TileBytes) {
-                    const std::size_t tb = (len - off >= kSsse3TileBytes) ? kSsse3TileBytes : (len - off);
+                for (std::size_t off = 0u; off < len; off += kGroupTileBytes) {
+                    const std::size_t tb = (len - off >= kGroupTileBytes) ? kGroupTileBytes : (len - off);
                     uint32_t fb_idx[4][4]{};
                     uint32_t fslot = 0u;
                     for (uint32_t u = 1u; u < real_cnt; ++u) {

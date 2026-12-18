@@ -280,8 +280,8 @@ constinit const T16T4Table kT16T4 = make_t16_t4_table();
 }
 
 // Y1: 145-product additive-FFT 16x64 Cauchy evaluator across all 7 ISAs:
-//   - On AVX512_GFNI / AVX512 / AVX2_GFNI: single-pass L1d-skewed in-register A1 leaf (kt.t16_cauchy145).
-//   - On AVX2 / SSSE3 / NEON / SCALAR: 32B-strip KernelTable butterfly (145 vs 360 muls = 2.48x fewer!).
+//   - On AVX512_GFNI / AVX512 / AVX2_GFNI / AVX2 / SSSE3 / NEON: in-register A1 leaf (kt.t16_cauchy145).
+//   - On SCALAR: 32B-strip tiny fallback or 256B-strip workspace-backed KernelTable butterfly (145 vs 360 muls = 2.48x fewer!).
 struct T16AffTwFallback {
     uint8_t s0[8];
     uint8_t s1[4];
@@ -425,7 +425,7 @@ void t16_apply_vdata_adapt(const FlatT16Plan&                plan,
     if (kt.t16_cauchy145 != nullptr) {
         kt.t16_cauchy145(masked_in, out_p, nullptr, false, n_bytes);
     } else {
-        // x_buf points to x_t4_buf in backend_ws (>= 8,192 B unused 64B-aligned headroom);
+        // x_buf points to x_t4_buf in backend_ws (>= 8,192 B unused 64B-aligned headroom) for 256 B strips;
         // xor_diag_into_y is false and dxor_out is nullptr so only x_base[16 * 256] (4,096 B) is accessed.
         t16_cauchy145_kt_fallback_core(kt, masked_in, out_p, nullptr, false,
                                        n_bytes, x_buf, x_buf + 4096u, 256u);
@@ -2432,7 +2432,8 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     void*                             setup_tmp,
     size_t                            setup_tmp_bytes) noexcept {
     if (dim == 0u || dim > 16u || B == nullptr || m_inv == nullptr ||
-        setup_tmp == nullptr || setup_tmp_bytes < 98304u) {
+        setup_tmp == nullptr || setup_tmp_bytes < 98304u ||
+        (reinterpret_cast<uintptr_t>(setup_tmp) & 15u) != 0u) {
         return false;
     }
     const uint32_t dim2 = dim * dim;
@@ -2468,6 +2469,8 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     };
     static_assert(89664u + sizeof(NormRecScratch) <= 98304u,
                   "NormRecScratch must fit inside existing 98,304 B setup_tmp");
+    static_assert(alignof(NormRecScratch) <= 16u && alignof(uint8_t*) <= 16u,
+                  "setup_tmp 16-byte alignment check covers t_ptrs and NormRecScratch");
     NormRecScratch& nr = *static_cast<NormRecScratch*>(memmove(ptr, ptr, sizeof(NormRecScratch)));
     memset(&nr, 0, sizeof(nr));
     int32_t (&piv_map)[256] = nr.piv_map;
@@ -3264,6 +3267,9 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
     if (ws == nullptr || ws_bytes < kT16InternalRepairWsBytes) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
+    if ((reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
 
     uint8_t* base = static_cast<uint8_t*>(ws);
     auto* dp_ptr = static_cast<T16ErasureDecodePlan*>(memmove(base, base, sizeof(T16ErasureDecodePlan)));
@@ -3614,6 +3620,9 @@ LYNX_NOINLINE LynxResult t16_decode_general_ycat_core(
     bool*                             out_has_preverified_parity,
     LynxResult*                       out_preverified_parity_rc,
     const T16ErasureDecodePlan*       pre_plan) noexcept {
+    if (ws == nullptr || (reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     uint8_t* ptr = static_cast<uint8_t*>(ws);
     const T16ErasureDecodePlan* dp_p = pre_plan;
     if (dp_p == nullptr) {
@@ -3956,6 +3965,9 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
     const size_t req = t16_simd_decode_ws_bytes();
     if (ws == nullptr || ws_bytes < req) {
         return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if ((reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
     }
 
     const bool check_residual = (!skip_final_verify) || (out_has_preverified_parity != nullptr);

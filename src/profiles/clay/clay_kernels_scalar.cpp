@@ -557,7 +557,7 @@ LYNX_NOINLINE void clay_encode_group_q4_scalar(
         row_nz[r] = nz;
     }
 
-    constexpr std::size_t kTile = 256u;
+    constexpr std::size_t kTile = 64u;
     uint8_t fb[12][kTile];
 
     const uint32_t n_fib_tot  = alpha >> 2u;
