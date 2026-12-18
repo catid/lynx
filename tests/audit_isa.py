@@ -934,6 +934,12 @@ def _x86_join_exact(
     return a if a == b else None
 
 
+def _x86_join_const(a: Optional[int], b: Optional[int]) -> Optional[int]:
+    if a is None or b is None:
+        return None
+    return a if a == b else None
+
+
 def _x86_loop_val_join(a: Tuple, b: Tuple) -> Tuple:
     if a == b:
         return a
@@ -944,16 +950,102 @@ def _x86_loop_val_join(a: Tuple, b: Tuple) -> Tuple:
     return ("SCALAR_VAR",)
 
 
+def _resolve_x86_inv_stack_slot(
+    mem_op: Optional[Tuple[int, Optional[str], Optional[str], int]],
+    vmap: Dict[str, Tuple],
+) -> Optional[Tuple[str, int]]:
+    """Resolve an AT&T memory operand to a canonical invariant stack slot `(root, off)`
+    when its base/index resolve to `STACK_INV` + `SCALAR_CONST` (including constant register indices)."""
+    if mem_op is None:
+        return None
+    md, mb, mi, ms = mem_op
+    vb = vmap.get(mb, ("SCALAR_VAR",)) if mb is not None else ("SCALAR_CONST", 0)
+    vi = vmap.get(mi, ("SCALAR_VAR",)) if mi is not None else ("SCALAR_CONST", 0)
+    if vb[0] == "STACK_INV" and vi[0] == "SCALAR_CONST":
+        return (vb[1], vb[2] + md + vi[1] * ms)
+    if vi[0] == "STACK_INV" and ms == 1 and vb[0] == "SCALAR_CONST":
+        return (vi[1], vi[2] + md + vb[1])
+    return None
+
+
+def _resolve_x86_exact_slot(
+    mem_op: Optional[Tuple[int, Optional[str], Optional[str], int]],
+    ex_map: Dict[str, Optional[Tuple[str, int]]],
+    const_map: Dict[str, Optional[int]],
+) -> Optional[Tuple[str, int]]:
+    """Resolve a function-level AT&T memory operand to a canonical `(root, off)` stack slot,
+    handling constant register indices (`disp(%rsp,%rax,1)` when `%rax` has a known constant)."""
+    if mem_op is None:
+        return None
+    md, mb, mi, ms = mem_op
+    eb = ex_map.get(mb) if mb is not None else None
+    ei = ex_map.get(mi) if mi is not None else None
+    if eb is not None:
+        if mi is None:
+            return (eb[0], eb[1] + md)
+        ci = const_map.get(mi)
+        if ci is not None:
+            return (eb[0], eb[1] + md + ci * ms)
+    if ei is not None and ms == 1:
+        if mb is None:
+            return (ei[0], ei[1] + md)
+        cb = const_map.get(mb)
+        if cb is not None:
+            return (ei[0], ei[1] + md + cb)
+    return None
+
+
 def _is_small_const_bounded_x86_loop(
     lnodes: Set[int],
     insns: Sequence[Tuple[int, str, str, str, str]],
     adj: Sequence[Sequence[int]],
+    radj: Sequence[Sequence[int]],
+    const_out: Sequence[Dict[str, Optional[int]]],
+    reachable: Sequence[bool],
 ) -> bool:
     """Return True if the loop has an explicit small-constant induction bound (<= 16),
-    e.g. a per-plane/per-row inner loop (`cmp $0x4, %rax; jne ...`) inside a 64B strip loop."""
+    including `cmp $imm; jne` (`0 < imm <= 16`) and constant-initialized `dec`/`sub`/`inc`/`add`/`loop`
+    countdown/countup loops (`mov $4, %ecx; ...; dec %ecx; jne ...`)."""
+    entry_hdrs = [bi for bi in lnodes if any((p not in lnodes and reachable[p]) for p in radj[bi])]
+    outside_preds: List[int] = []
+    for h in entry_hdrs:
+        for p in radj[h]:
+            if p not in lnodes and reachable[p] and p not in outside_preds:
+                outside_preds.append(p)
+
+    def _const_trips_small(creg: str, step: int, jmnem: str) -> bool:
+        if not outside_preds or step == 0:
+            return False
+        for p in outside_preds:
+            init_v = const_out[p].get(creg)
+            if init_v is None:
+                return False
+            if step < 0:
+                k = -step
+                if jmnem == "jns":
+                    if not (0 <= init_v and (init_v // k) + 1 <= 16):
+                        return False
+                elif jmnem in ("jge", "jae"):
+                    if not (0 <= init_v and (init_v // k) + 1 <= 16):
+                        return False
+                else:
+                    if not (init_v > 0 and ((init_v + k - 1) // k) <= 16):
+                        return False
+            else:
+                k = step
+                if not (init_v < 0 and (((-init_v) + k - 1) // k) <= 16):
+                    return False
+        return True
+
+    _FLAG_SAFE_PREFIXES = ("mov", "lea", "v", "nop", "prefetch", "cmov")
+
     for u in lnodes:
         _addr, mnem, code, _rc, _orig = insns[u]
         ml = mnem.lower().strip()
+        if ml in ("loop", "loope", "loopz", "loopne", "loopnz"):
+            if _const_trips_small("rcx", -1, "jne"):
+                return True
+            continue
         if not ml.startswith("j") or ml in ("jmp", "jmpq"):
             continue
         is_loop_branch = any(w in lnodes for w in adj[u]) and any(
@@ -961,18 +1053,65 @@ def _is_small_const_bounded_x86_loop(
         )
         if not is_loop_branch:
             continue
-        for back in range(1, 4):
+        tested_reg: Optional[str] = None
+        for back in range(1, 7):
             ci = u - back
             if ci < 0 or ci not in lnodes:
                 break
             cm = insns[ci][1].lower().strip()
+            cparts = _split_att_operands(insns[ci][2][len(insns[ci][1]):].strip())
             if cm in ("cmp", "cmpb", "cmpw", "cmpl", "cmpq"):
-                cparts = _split_att_operands(insns[ci][2][len(insns[ci][1]):].strip())
                 if len(cparts) == 2:
                     imm = _parse_x86_imm(cparts[0])
                     if imm is not None and 0 < imm <= 16:
                         return True
+                    if imm == 0 and tested_reg is None:
+                        r = _norm_x86_gpr(cparts[1])
+                        if r is not None:
+                            tested_reg = r
+                            continue
                 break
+            if cm in ("test", "testb", "testw", "testl", "testq"):
+                if len(cparts) == 2 and tested_reg is None:
+                    r0 = _norm_x86_gpr(cparts[0])
+                    r1 = _norm_x86_gpr(cparts[1])
+                    if r0 is not None and r0 == r1:
+                        tested_reg = r0
+                        continue
+                break
+            if cm in ("dec", "decb", "decw", "decl", "decq") and len(cparts) == 1:
+                r = _norm_x86_gpr(cparts[0])
+                if r is not None and (tested_reg is None or tested_reg == r):
+                    if _const_trips_small(r, -1, ml):
+                        return True
+                break
+            if cm in ("inc", "incb", "incw", "incl", "incq") and len(cparts) == 1:
+                r = _norm_x86_gpr(cparts[0])
+                if r is not None and (tested_reg is None or tested_reg == r):
+                    if _const_trips_small(r, 1, ml):
+                        return True
+                break
+            if cm in ("sub", "subb", "subw", "subl", "subq") and len(cparts) == 2:
+                imm = _parse_x86_imm(cparts[0])
+                r = _norm_x86_gpr(cparts[1])
+                if imm is not None and (1 << 31) <= imm < (1 << 32):
+                    imm -= (1 << 32)
+                if imm is not None and imm != 0 and r is not None and (tested_reg is None or tested_reg == r):
+                    if _const_trips_small(r, -imm, ml):
+                        return True
+                break
+            if cm in ("add", "addb", "addw", "addl", "addq") and len(cparts) == 2:
+                imm = _parse_x86_imm(cparts[0])
+                r = _norm_x86_gpr(cparts[1])
+                if imm is not None and (1 << 31) <= imm < (1 << 32):
+                    imm -= (1 << 32)
+                if imm is not None and imm != 0 and r is not None and (tested_reg is None or tested_reg == r):
+                    if _const_trips_small(r, imm, ml):
+                        return True
+                break
+            if cm.startswith(_FLAG_SAFE_PREFIXES):
+                continue
+            break
     return False
 
 
@@ -980,9 +1119,10 @@ def scan_avx512_hot_loop_zmm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str]]]],
 ) -> List[Tuple[str, str]]:
     """Detect 64-byte %zmm vector register spills/reloads inside hot CFG SIMD loops,
-    tracking frame-address invariance separately from register writes, inspecting parent
-    payload loops over scalar or small constant-bounded inner loops, and verifying exact
-    pointer-array stack regions passed to callees."""
+    preserving canonical frame-base identity across loop latches and stack-slot reloads,
+    recognizing small constant-bounded countdown/cmp inner loops, tracking constant register
+    indices, and scoping pointer-array call-setup exemptions strictly to individual proven
+    write-only argument stores."""
     spills: List[Tuple[str, str]] = []
     for fn_name, insns in func_insns:
         n = len(insns)
@@ -998,7 +1138,7 @@ def scan_avx512_hot_loop_zmm_spills(
                 continue
             if ml in ("call", "callq") and _is_noreturn_callee(raw_code):
                 continue
-            if ml.startswith("j"):
+            if ml.startswith("j") or ml in ("loop", "loope", "loopz", "loopne", "loopnz"):
                 is_uncond = ml in ("jmp", "jmpq")
                 is_ext_reloc = (
                     is_uncond
@@ -1026,17 +1166,22 @@ def scan_avx512_hot_loop_zmm_spills(
 
         # Function-level forward dataflow tracking:
         # - `in_sets`: may-be-SP-derived GPRs (incl. active %rbp, reg-add/sub/and/lea/mov/cmov)
-        # - `exact_in`: known canonical (root, offset) stack pointers (including through stack slot saves)
-        # - `slot_in`: stack slot (root, slot_off) -> known canonical (root, target_off) pointer saved there
+        # - `exact_in`: canonical `(root, offset)` stack pointers (tracking `sub`/`add`/`push`/`pop`/`and` on `rsp` & slot reloads)
+        # - `slot_in`: stack slot `(root, slot_off)` -> canonical `(root, target_off)` pointer saved there (None = widened)
+        # - `const_in` / `const_out`: known constant integer values in GPRs (for countdown loops & constant-indexed slots)
         in_sets: List[Set[str]] = [set() for _ in range(n)]
         in_sets[0] = {"rsp"}
         exact_in: List[Dict[str, Optional[Tuple[str, int]]]] = [{} for _ in range(n)]
-        exact_in[0] = {"rsp": ("rsp", 0)}
-        slot_in: List[Dict[Tuple[str, int], Tuple[str, int]]] = [{} for _ in range(n)]
+        exact_in[0] = {"rsp": ("frame", 0)}
+        slot_in: List[Dict[Tuple[str, int], Optional[Tuple[str, int]]]] = [{} for _ in range(n)]
+        const_in: List[Dict[str, Optional[int]]] = [{} for _ in range(n)]
+        const_out: List[Dict[str, Optional[int]]] = [{} for _ in range(n)]
+        visited_fn: List[bool] = [False] * n
+        visited_fn[0] = True
         written_gprs: List[Optional[str]] = [None] * n
         for idx, (_addr, mnem, code, _raw_code, _orig) in enumerate(insns):
             ml = mnem.lower().strip()
-            if ml in ("call", "callq") or ml.startswith(("cmp", "test", "j", "set", "v", "push")):
+            if ml in ("call", "callq", "leave", "leaveq") or ml.startswith(("cmp", "test", "j", "set", "v", "push", "loop")):
                 continue
             ops_str = code[len(mnem):].strip()
             parts = _split_att_operands(ops_str)
@@ -1049,113 +1194,286 @@ def scan_avx512_hot_loop_zmm_spills(
         while changed:
             changed = False
             for idx, (_addr, mnem, code, _raw_code, _orig) in enumerate(insns):
-                if not in_sets[idx]:
+                if not visited_fn[idx]:
                     continue
                 cur = set(in_sets[idx]) | {"rsp"}
                 cur_ex: Dict[str, Optional[Tuple[str, int]]] = dict(exact_in[idx])
-                cur_ex["rsp"] = ("rsp", 0)
-                cur_sl: Dict[Tuple[str, int], Tuple[str, int]] = dict(slot_in[idx])
+                if "rsp" not in cur_ex:
+                    cur_ex["rsp"] = ("frame", 0)
+                cur_sl: Dict[Tuple[str, int], Optional[Tuple[str, int]]] = dict(slot_in[idx])
+                cur_c: Dict[str, Optional[int]] = dict(const_in[idx])
                 ml = mnem.lower().strip()
                 if ml in ("call", "callq"):
                     cur -= _X86_CALLER_SAVED_GPRS
                     for cg in _X86_CALLER_SAVED_GPRS:
                         cur_ex.pop(cg, None)
+                        cur_c[cg] = None
                 else:
                     ops_str = code[len(mnem):].strip()
                     parts = _split_att_operands(ops_str)
                     dst = written_gprs[idx]
-                    if ml in ("mov", "movq") and len(parts) == 2 and dst is None:
+                    raw_dst = _norm_x86_gpr(parts[-1]) if parts else None
+
+                    if ml in ("push", "pushq") and len(parts) == 1:
+                        sreg = _norm_x86_gpr(parts[0])
+                        rsp_ex = cur_ex.get("rsp")
+                        if rsp_ex is not None:
+                            new_rsp = (rsp_ex[0], rsp_ex[1] - 8)
+                            cur_ex["rsp"] = new_rsp
+                            if sreg is not None and sreg in cur_ex and cur_ex[sreg] is not None:
+                                if len(cur_sl) < 64 or new_rsp in cur_sl:
+                                    cur_sl[new_rsp] = cur_ex[sreg]
+                            else:
+                                cur_sl[new_rsp] = None
+                    elif ml in ("pop", "popq") and len(parts) == 1:
+                        rsp_ex = cur_ex.get("rsp")
+                        saved_val = cur_sl.get(rsp_ex) if rsp_ex is not None else None
+                        if rsp_ex is not None:
+                            cur_ex["rsp"] = (rsp_ex[0], rsp_ex[1] + 8)
+                        if dst is not None:
+                            if saved_val is not None:
+                                cur.add(dst)
+                                cur_ex[dst] = saved_val
+                            else:
+                                cur.discard(dst)
+                                cur_ex.pop(dst, None)
+                            cur_c[dst] = None
+                    elif ml in ("leave", "leaveq"):
+                        rbp_ex = cur_ex.get("rbp")
+                        if rbp_ex is not None:
+                            saved_rbp = cur_sl.get(rbp_ex)
+                            cur_ex["rsp"] = (rbp_ex[0], rbp_ex[1] + 8)
+                            if saved_rbp is not None:
+                                cur.add("rbp")
+                                cur_ex["rbp"] = saved_rbp
+                            else:
+                                cur.discard("rbp")
+                                cur_ex.pop("rbp", None)
+                        else:
+                            cur_ex["rsp"] = None
+                            cur.discard("rbp")
+                            cur_ex.pop("rbp", None)
+                        cur_c["rbp"] = None
+                    elif raw_dst == "rsp" and not ml.startswith(("cmp", "test", "j", "set", "v", "loop")):
+                        rsp_ex = cur_ex.get("rsp")
+                        if ml in ("sub", "subq") and len(parts) == 2:
+                            simm = _parse_x86_imm(parts[0])
+                            if rsp_ex is not None and simm is not None:
+                                cur_ex["rsp"] = (rsp_ex[0], rsp_ex[1] - simm)
+                            else:
+                                cur_ex["rsp"] = None
+                        elif ml in ("add", "addq") and len(parts) == 2:
+                            simm = _parse_x86_imm(parts[0])
+                            if rsp_ex is not None and simm is not None:
+                                cur_ex["rsp"] = (rsp_ex[0], rsp_ex[1] + simm)
+                            else:
+                                cur_ex["rsp"] = None
+                        elif ml in ("mov", "movq") and len(parts) == 2:
+                            sreg = _norm_x86_gpr(parts[0])
+                            if sreg is not None and sreg in cur_ex and cur_ex[sreg] is not None:
+                                cur_ex["rsp"] = cur_ex[sreg]
+                            else:
+                                cur_ex["rsp"] = None
+                        elif ml in ("lea", "leaq") and len(parts) == 2:
+                            m_src = _parse_x86_mem_operand(parts[0])
+                            resolved = _resolve_x86_exact_slot(m_src, cur_ex, cur_c)
+                            cur_ex["rsp"] = resolved
+                        elif ml in ("and", "andq") and len(parts) == 2:
+                            simm = _parse_x86_imm(parts[0])
+                            if (
+                                rsp_ex is not None
+                                and not rsp_ex[0].startswith("align(")
+                                and simm is not None
+                                and (simm < 0 or simm >= (1 << 32))
+                            ):
+                                cur_ex["rsp"] = (f"align({rsp_ex[0]},{rsp_ex[1]},{simm})", 0)
+                            else:
+                                cur_ex["rsp"] = None
+                        else:
+                            cur_ex["rsp"] = None
+                    elif ml in ("mov", "movq") and len(parts) == 2 and dst is None:
                         sreg = _norm_x86_gpr(parts[0])
                         m_dst = _parse_x86_mem_operand(parts[1])
-                        if m_dst is not None:
-                            mdisp, mb, mi, _ms = m_dst
-                            if mb is not None and mi is None and mb in cur_ex and cur_ex[mb] is not None:
-                                broot, boff = cur_ex[mb]
-                                skey = (broot, boff + mdisp)
-                                if sreg is not None and sreg in cur_ex and cur_ex[sreg] is not None:
-                                    if len(cur_sl) < 64:
-                                        cur_sl[skey] = cur_ex[sreg]
-                                else:
-                                    cur_sl.pop(skey, None)
+                        skey = _resolve_x86_exact_slot(m_dst, cur_ex, cur_c)
+                        if skey is not None:
+                            if sreg is not None and sreg in cur_ex and cur_ex[sreg] is not None:
+                                if len(cur_sl) < 64 or skey in cur_sl:
+                                    cur_sl[skey] = cur_ex[sreg]
+                            else:
+                                cur_sl[skey] = None
                     elif dst is not None:
                         is_sp_alias = False
                         new_ex: Optional[Tuple[str, int]] = None
-                        if ml in ("mov", "movq") and len(parts) == 2:
+                        new_c: Optional[int] = None
+                        if ml in ("xor", "xorl", "xorq") and len(parts) == 2 and _norm_x86_gpr(parts[0]) == dst:
+                            new_c = 0
+                        elif ml in ("mov", "movq", "movl", "movabs", "movabsq") and len(parts) == 2:
                             sreg = _norm_x86_gpr(parts[0])
+                            simm = _parse_x86_imm(parts[0])
                             if sreg is not None:
-                                is_sp_alias = sreg in cur
-                                new_ex = cur_ex.get(sreg)
-                            else:
+                                if ml != "movl":
+                                    is_sp_alias = sreg in cur
+                                    new_ex = cur_ex.get(sreg)
+                                sc = cur_c.get(sreg)
+                                if sc is not None:
+                                    new_c = (sc & 0xFFFFFFFF) if ml == "movl" else sc
+                            elif simm is not None:
+                                new_c = (simm & 0xFFFFFFFF) if ml == "movl" else simm
+                            elif ml in ("mov", "movq"):
                                 m_src = _parse_x86_mem_operand(parts[0])
-                                if m_src is not None:
-                                    mdisp, mb, mi, _ms = m_src
-                                    if mb is not None and mi is None and mb in cur_ex and cur_ex[mb] is not None:
-                                        broot, boff = cur_ex[mb]
-                                        saved = cur_sl.get((broot, boff + mdisp))
-                                        if saved is not None:
-                                            is_sp_alias = True
-                                            new_ex = saved
+                                skey = _resolve_x86_exact_slot(m_src, cur_ex, cur_c)
+                                if skey is not None:
+                                    saved = cur_sl.get(skey)
+                                    if saved is not None:
+                                        is_sp_alias = True
+                                        new_ex = saved
                         elif ml in ("lea", "leaq") and len(parts) == 2:
                             m_src = _parse_x86_mem_operand(parts[0])
                             if m_src is not None:
-                                mdisp, mb, mi, _ms = m_src
+                                mdisp, mb, mi, ms = m_src
                                 is_sp_alias = (mb in cur) or (mi in cur)
-                                if mb is not None and mi is None and mb in cur_ex and cur_ex[mb] is not None:
-                                    broot, boff = cur_ex[mb]
-                                    new_ex = (broot, boff + mdisp)
-                        elif ml in ("add", "addq") and len(parts) == 2:
+                                new_ex = _resolve_x86_exact_slot(m_src, cur_ex, cur_c)
+                                if not is_sp_alias:
+                                    cb = cur_c.get(mb) if mb is not None else 0
+                                    ci = cur_c.get(mi) if mi is not None else 0
+                                    if cb is not None and ci is not None:
+                                        new_c = cb + ci * ms + mdisp
+                        elif ml in ("add", "addq", "addl") and len(parts) == 2:
                             sreg = _norm_x86_gpr(parts[0])
                             simm = _parse_x86_imm(parts[0])
-                            is_sp_alias = (dst in cur) or (sreg in cur)
-                            if dst in cur_ex and cur_ex[dst] is not None and simm is not None:
-                                broot, boff = cur_ex[dst]
-                                new_ex = (broot, boff + simm)
-                        elif ml in ("sub", "subq") and len(parts) == 2:
+                            if ml != "addl":
+                                is_sp_alias = (dst in cur) or (sreg in cur)
+                                delta = simm if simm is not None else (cur_c.get(sreg) if sreg is not None else None)
+                                if dst in cur_ex and cur_ex[dst] is not None and delta is not None:
+                                    broot, boff = cur_ex[dst]
+                                    new_ex = (broot, boff + delta)
+                                elif sreg is not None and sreg in cur_ex and cur_ex[sreg] is not None:
+                                    dc = cur_c.get(dst)
+                                    if dc is not None:
+                                        broot, boff = cur_ex[sreg]
+                                        new_ex = (broot, boff + dc)
+                            dc = cur_c.get(dst)
+                            sc = simm if simm is not None else (cur_c.get(sreg) if sreg is not None else None)
+                            if not is_sp_alias and dc is not None and sc is not None:
+                                new_c = ((dc + sc) & 0xFFFFFFFF) if ml == "addl" else (dc + sc)
+                        elif ml in ("sub", "subq", "subl") and len(parts) == 2:
                             sreg = _norm_x86_gpr(parts[0])
                             simm = _parse_x86_imm(parts[0])
                             if sreg == dst:
                                 is_sp_alias = False
+                                new_c = 0
                             else:
-                                is_sp_alias = (dst in cur) and (sreg not in ("rsp",))
-                                if dst in cur_ex and cur_ex[dst] is not None and simm is not None:
+                                if ml != "subl":
+                                    is_sp_alias = (dst in cur) and (sreg not in ("rsp",))
+                                    delta = simm if simm is not None else (cur_c.get(sreg) if sreg is not None else None)
+                                    if dst in cur_ex and cur_ex[dst] is not None and delta is not None:
+                                        broot, boff = cur_ex[dst]
+                                        new_ex = (broot, boff - delta)
+                                dc = cur_c.get(dst)
+                                sc = simm if simm is not None else (cur_c.get(sreg) if sreg is not None else None)
+                                if not is_sp_alias and dc is not None and sc is not None:
+                                    new_c = ((dc - sc) & 0xFFFFFFFF) if ml == "subl" else (dc - sc)
+                        elif ml in ("inc", "incq", "incl", "dec", "decq", "decl"):
+                            delta = 1 if ml.startswith("inc") else -1
+                            if ml not in ("incl", "decl") and dst in cur:
+                                is_sp_alias = True
+                                if cur_ex.get(dst) is not None:
                                     broot, boff = cur_ex[dst]
-                                    new_ex = (broot, boff - simm)
+                                    new_ex = (broot, boff + delta)
+                            dc = cur_c.get(dst)
+                            if not is_sp_alias and dc is not None:
+                                new_c = ((dc + delta) & 0xFFFFFFFF) if ml in ("incl", "decl") else (dc + delta)
                         elif ml in ("and", "andq") and len(parts) == 2:
                             simm = _parse_x86_imm(parts[0])
                             if dst in cur:
                                 is_sp_alias = (simm is None) or (simm < 0) or (simm >= (1 << 32))
+                                d_ex = cur_ex.get(dst)
+                                if (
+                                    is_sp_alias
+                                    and d_ex is not None
+                                    and not d_ex[0].startswith("align(")
+                                    and simm is not None
+                                ):
+                                    new_ex = (f"align({d_ex[0]},{d_ex[1]},{simm})", 0)
                         elif ml.startswith("cmov") and len(parts) == 2:
                             sreg = _norm_x86_gpr(parts[0])
                             is_sp_alias = (dst in cur) or (sreg in cur)
+                            if is_sp_alias and sreg is not None:
+                                new_ex = _x86_join_exact(cur_ex.get(dst), cur_ex.get(sreg))
+                            if not is_sp_alias and sreg is not None:
+                                new_c = _x86_join_const(cur_c.get(dst), cur_c.get(sreg))
+
                         if is_sp_alias:
                             cur.add(dst)
-                            if new_ex is not None:
-                                cur_ex[dst] = new_ex
-                            else:
-                                cur_ex[dst] = None
+                            cur_ex[dst] = new_ex
+                            cur_c[dst] = None
                         else:
                             cur.discard(dst)
                             cur_ex.pop(dst, None)
+                            cur_c[dst] = new_c
+
+                const_out[idx] = cur_c
 
                 for w in adj[idx]:
+                    first_w = not visited_fn[w]
+                    if first_w:
+                        visited_fn[w] = True
+                        in_sets[w] = set(cur)
+                        exact_in[w] = dict(cur_ex)
+                        slot_in[w] = dict(cur_sl)
+                        const_in[w] = dict(cur_c)
+                        changed = True
+                        continue
+
                     before = len(in_sets[w])
                     in_sets[w] |= cur
                     if len(in_sets[w]) != before:
                         changed = True
+
                     w_ex = exact_in[w]
                     for rk, rv in cur_ex.items():
                         if rk not in w_ex:
-                            w_ex[rk] = rv
+                            w_ex[rk] = None
                             changed = True
                         else:
                             joined = _x86_join_exact(w_ex[rk], rv)
                             if joined != w_ex[rk]:
                                 w_ex[rk] = joined
                                 changed = True
+                    for rk in list(w_ex.keys()):
+                        if rk not in cur_ex and w_ex[rk] is not None:
+                            w_ex[rk] = None
+                            changed = True
+
                     w_sl = slot_in[w]
                     for sk, sv in cur_sl.items():
-                        if sk not in w_sl and len(w_sl) < 64:
-                            w_sl[sk] = sv
+                        if sk not in w_sl:
+                            if len(w_sl) < 64:
+                                w_sl[sk] = None
+                                changed = True
+                        else:
+                            joined_sl = _x86_join_exact(w_sl[sk], sv)
+                            if joined_sl != w_sl[sk]:
+                                w_sl[sk] = joined_sl
+                                changed = True
+                    for sk in list(w_sl.keys()):
+                        if sk not in cur_sl and w_sl[sk] is not None:
+                            w_sl[sk] = None
+                            changed = True
+
+                    w_c = const_in[w]
+                    for ck, cv in cur_c.items():
+                        if ck not in w_c:
+                            w_c[ck] = None
+                            changed = True
+                        else:
+                            joined_c = _x86_join_const(w_c[ck], cv)
+                            if joined_c != w_c[ck]:
+                                w_c[ck] = joined_c
+                                changed = True
+                    for ck in list(w_c.keys()):
+                        if ck not in cur_c and w_c[ck] is not None:
+                            w_c[ck] = None
                             changed = True
 
         # Extract natural loops within each cyclic SCC via reverse-CFG reachability.
@@ -1198,8 +1516,10 @@ def scan_avx512_hot_loop_zmm_spills(
                     and not X86_QWORD_PTR_SETUP_MNEM_RE.match(insns[i][1].lower())
                 )
             )
-            is_small_const = _is_small_const_bounded_x86_loop(lnodes, insns, adj)
-            loop_is_unbounded_inner_simd.append(p_ops >= 2 and not is_small_const)
+            is_small_const = _is_small_const_bounded_x86_loop(
+                lnodes, insns, adj, radj, const_out, visited_fn
+            )
+            loop_is_unbounded_inner_simd.append(p_ops >= 1 and not is_small_const)
 
         candidate_loops = [
             lnodes
@@ -1227,64 +1547,23 @@ def scan_avx512_hot_loop_zmm_spills(
                 continue
 
             has_returning_call = any(ins[1].lower() in ("call", "callq") for ins in body)
-            if has_returning_call:
-                payload_zmm_compute_ops = sum(
-                    1
-                    for ins in body
-                    if (
-                        "%zmm" in ins[2]
-                        and not ZMM_STACK_MOVE_RE.match(ins[1])
-                        and not SCALAR_BROADCAST_MNEM_RE.match(ins[1])
-                        and not X86_QWORD_PTR_SETUP_MNEM_RE.match(ins[1].lower())
-                    )
+            payload_zmm_compute_ops = sum(
+                1
+                for ins in body
+                if (
+                    "%zmm" in ins[2]
+                    and not ZMM_STACK_MOVE_RE.match(ins[1])
+                    and not SCALAR_BROADCAST_MNEM_RE.match(ins[1])
+                    and not X86_QWORD_PTR_SETUP_MNEM_RE.match(ins[1].lower())
                 )
-                if payload_zmm_compute_ops == 0:
-                    callee_arg_regions: Set[Tuple[str, int]] = set()
-                    for bi in body_idxs:
-                        if insns[bi][1].lower() in ("call", "callq"):
-                            ex_here = exact_in[bi]
-                            for arg_r in _X86_SYSV_ARG_GPRS:
-                                ev = ex_here.get(arg_r)
-                                if ev is not None:
-                                    callee_arg_regions.add(ev)
-                    stored_slots: Set[Tuple[str, int]] = set()
-                    reloaded_slots: Set[Tuple[str, int]] = set()
-                    for bi in body_idxs:
-                        _a, bm, bc, _brc, _bo = insns[bi]
-                        if "%zmm" not in bc or not ZMM_STACK_MOVE_RE.match(bm):
-                            continue
-                        bparts = _split_att_operands(bc[len(bm):].strip())
-                        if len(bparts) < 2:
-                            continue
-                        m_dst = _parse_x86_mem_operand(bparts[-1])
-                        if m_dst is not None:
-                            md, mb, _mi, _ms = m_dst
-                            ev = exact_in[bi].get(mb) if mb else None
-                            if ev is not None:
-                                stored_slots.add((ev[0], ev[1] + md))
-                        m_src = _parse_x86_mem_operand(bparts[0])
-                        if m_src is not None:
-                            md, mb, _mi, _ms = m_src
-                            ev = exact_in[bi].get(mb) if mb else None
-                            if ev is not None:
-                                reloaded_slots.add((ev[0], ev[1] + md))
-                    has_clean_passed_ptr_array = any(
-                        any(ar == sr and aoff <= soff < aoff + 512 for (sr, soff) in stored_slots)
-                        and not any(
-                            ar == rr and aoff <= roff < aoff + 512
-                            for (rr, roff) in reloaded_slots
-                            if (rr, roff) in stored_slots
-                        )
-                        for (ar, aoff) in callee_arg_regions
-                    )
-                    if has_clean_passed_ptr_array:
-                        continue
+            )
 
             # Loop-local symbolic invariance vs induction dataflow inside `lnodes`:
-            # distinguishes loop-invariant stack addresses (even when rematerialized via
-            # `lea 0x0(%rbp),%r10` or register-added/constant-indexed inside the loop)
-            # from genuinely stepped/inductive L1D scratch pointers.
+            # initializes from canonical function-level `exact_in`, `const_in`, and `slot_in`
+            # so identical recomputations at loop latches, stack-slot reloads of invariant frame
+            # bases, and constant register indices all preserve canonical frame identity.
             val_in: Dict[int, Dict[str, Tuple]] = {bi: {} for bi in body_idxs}
+            lslot_in: Dict[int, Dict[Tuple[str, int], Tuple]] = {bi: {} for bi in body_idxs}
             entry_hdrs = [
                 bi for bi in body_idxs if bi == 0 or any(p not in lnodes for p in radj[bi])
             ]
@@ -1293,13 +1572,26 @@ def scan_avx512_hot_loop_zmm_spills(
             uniq_gprs = tuple(dict.fromkeys(_X86_GPR_NORM_MAP.values()))
             for h in entry_hdrs:
                 vh = val_in[h]
+                ex_h = exact_in[h]
+                c_h = const_in[h]
                 for g in uniq_gprs:
-                    if g == "rsp":
+                    ev = ex_h.get(g)
+                    if ev is not None:
+                        vh[g] = ("STACK_INV", ev[0], ev[1])
+                    elif g == "rsp":
                         vh[g] = ("STACK_INV", "rsp", 0)
                     elif g in in_sets[h]:
                         vh[g] = ("STACK_INV", f"entry:{g}", 0)
                     else:
-                        vh[g] = ("SCALAR_INV", f"entry:{g}", 0)
+                        cv = c_h.get(g)
+                        if cv is not None:
+                            vh[g] = ("SCALAR_CONST", cv)
+                        else:
+                            vh[g] = ("SCALAR_INV", f"entry:{g}", 0)
+                sh = lslot_in[h]
+                for sk, sv in slot_in[h].items():
+                    if sv is not None:
+                        sh[sk] = ("STACK_INV", sv[0], sv[1])
 
             lchanged = True
             while lchanged:
@@ -1308,17 +1600,74 @@ def scan_avx512_hot_loop_zmm_spills(
                     cur_v = dict(val_in[bi])
                     if not cur_v:
                         continue
-                    cur_v["rsp"] = ("STACK_INV", "rsp", 0)
+                    cur_lsl = dict(lslot_in[bi])
+                    if "rsp" not in cur_v:
+                        cur_v["rsp"] = ("STACK_INV", "rsp", 0)
                     _a, mnem, code, _rc, _orig = insns[bi]
                     ml = mnem.lower().strip()
                     if ml in ("call", "callq"):
                         for cg in _X86_CALLER_SAVED_GPRS:
                             cur_v[cg] = ("SCALAR_VAR",)
                     else:
+                        ops_str = code[len(mnem):].strip()
+                        parts = _split_att_operands(ops_str)
                         dst = written_gprs[bi]
-                        if dst is not None:
-                            ops_str = code[len(mnem):].strip()
-                            parts = _split_att_operands(ops_str)
+                        raw_dst = _norm_x86_gpr(parts[-1]) if parts else None
+
+                        if ml in ("push", "pushq") and len(parts) == 1:
+                            vr = cur_v.get("rsp", ("STACK_INV", "rsp", 0))
+                            if vr[0] == "STACK_INV":
+                                new_rsp_v = ("STACK_INV", vr[1], vr[2] - 8)
+                                cur_v["rsp"] = new_rsp_v
+                                sreg = _norm_x86_gpr(parts[0])
+                                simm = _parse_x86_imm(parts[0])
+                                sv = (
+                                    cur_v.get(sreg, ("SCALAR_VAR",))
+                                    if sreg is not None
+                                    else (("SCALAR_CONST", simm) if simm is not None else ("SCALAR_VAR",))
+                                )
+                                skey = (new_rsp_v[1], new_rsp_v[2])
+                                if len(cur_lsl) < 64 or skey in cur_lsl:
+                                    cur_lsl[skey] = sv
+                        elif ml in ("pop", "popq") and len(parts) == 1:
+                            vr = cur_v.get("rsp", ("STACK_INV", "rsp", 0))
+                            popped_v: Tuple = ("SCALAR_VAR",)
+                            if vr[0] == "STACK_INV":
+                                popped_v = cur_lsl.get((vr[1], vr[2]), ("SCALAR_VAR",))
+                                cur_v["rsp"] = ("STACK_INV", vr[1], vr[2] + 8)
+                            if dst is not None:
+                                cur_v[dst] = popped_v
+                        elif raw_dst == "rsp" and not ml.startswith(("cmp", "test", "j", "set", "v", "loop")):
+                            vr = cur_v.get("rsp", ("STACK_INV", "rsp", 0))
+                            if ml in ("sub", "subq") and len(parts) == 2:
+                                simm = _parse_x86_imm(parts[0])
+                                if vr[0] == "STACK_INV" and simm is not None:
+                                    cur_v["rsp"] = ("STACK_INV", vr[1], vr[2] - simm)
+                            elif ml in ("add", "addq") and len(parts) == 2:
+                                simm = _parse_x86_imm(parts[0])
+                                if vr[0] == "STACK_INV" and simm is not None:
+                                    cur_v["rsp"] = ("STACK_INV", vr[1], vr[2] + simm)
+                            elif ml in ("mov", "movq") and len(parts) == 2:
+                                sreg = _norm_x86_gpr(parts[0])
+                                if sreg is not None and sreg in cur_v and cur_v[sreg][0].startswith("STACK"):
+                                    cur_v["rsp"] = cur_v[sreg]
+                            elif ml in ("lea", "leaq") and len(parts) == 2:
+                                skey = _resolve_x86_inv_stack_slot(_parse_x86_mem_operand(parts[0]), cur_v)
+                                if skey is not None:
+                                    cur_v["rsp"] = ("STACK_INV", skey[0], skey[1])
+                        elif ml in ("mov", "movq") and len(parts) == 2 and dst is None:
+                            skey = _resolve_x86_inv_stack_slot(_parse_x86_mem_operand(parts[1]), cur_v)
+                            if skey is not None:
+                                sreg = _norm_x86_gpr(parts[0])
+                                simm = _parse_x86_imm(parts[0])
+                                sv = (
+                                    cur_v.get(sreg, ("SCALAR_VAR",))
+                                    if sreg is not None
+                                    else (("SCALAR_CONST", simm) if simm is not None else ("SCALAR_VAR",))
+                                )
+                                if len(cur_lsl) < 64 or skey in cur_lsl:
+                                    cur_lsl[skey] = sv
+                        elif dst is not None:
                             nv: Tuple = ("SCALAR_VAR",)
                             if ml in ("xor", "xorl", "xorq") and len(parts) == 2 and _norm_x86_gpr(parts[0]) == dst:
                                 nv = ("SCALAR_CONST", 0)
@@ -1328,9 +1677,19 @@ def scan_avx512_hot_loop_zmm_spills(
                                 sreg = _norm_x86_gpr(parts[0])
                                 simm = _parse_x86_imm(parts[0])
                                 if sreg is not None and sreg in cur_v:
-                                    nv = cur_v[sreg]
+                                    sv = cur_v[sreg]
+                                    if ml == "movl" and sv[0] == "SCALAR_CONST":
+                                        nv = ("SCALAR_CONST", sv[1] & 0xFFFFFFFF)
+                                    elif ml == "movl" and sv[0].startswith("STACK"):
+                                        nv = ("SCALAR_VAR",)
+                                    else:
+                                        nv = sv
                                 elif simm is not None:
-                                    nv = ("SCALAR_CONST", simm)
+                                    nv = ("SCALAR_CONST", (simm & 0xFFFFFFFF) if ml == "movl" else simm)
+                                elif ml in ("mov", "movq"):
+                                    skey = _resolve_x86_inv_stack_slot(_parse_x86_mem_operand(parts[0]), cur_v)
+                                    if skey is not None and skey in cur_lsl:
+                                        nv = cur_lsl[skey]
                             elif ml in ("lea", "leaq") and len(parts) == 2:
                                 m_src = _parse_x86_mem_operand(parts[0])
                                 if m_src is not None:
@@ -1362,18 +1721,18 @@ def scan_avx512_hot_loop_zmm_spills(
                                 vs = cur_v.get(sreg, ("SCALAR_VAR",)) if sreg is not None else (
                                     ("SCALAR_CONST", simm) if simm is not None else ("SCALAR_VAR",)
                                 )
-                                if vd[0] == "STACK_INV" and vs[0] == "SCALAR_CONST":
+                                if ml != "addl" and vd[0] == "STACK_INV" and vs[0] == "SCALAR_CONST":
                                     nv = ("STACK_INV", vd[1], vd[2] + vs[1])
-                                elif vs[0] == "STACK_INV" and vd[0] == "SCALAR_CONST":
+                                elif ml != "addl" and vs[0] == "STACK_INV" and vd[0] == "SCALAR_CONST":
                                     nv = ("STACK_INV", vs[1], vs[2] + vd[1])
-                                elif vd[0] in ("STACK_INV", "STACK_INV_SYM") and vs[0] in ("SCALAR_CONST", "SCALAR_INV"):
+                                elif ml != "addl" and vd[0] in ("STACK_INV", "STACK_INV_SYM") and vs[0] in ("SCALAR_CONST", "SCALAR_INV"):
                                     nv = ("STACK_INV_SYM", "add", vd, vs)
-                                elif vs[0] in ("STACK_INV", "STACK_INV_SYM") and vd[0] in ("SCALAR_CONST", "SCALAR_INV"):
+                                elif ml != "addl" and vs[0] in ("STACK_INV", "STACK_INV_SYM") and vd[0] in ("SCALAR_CONST", "SCALAR_INV"):
                                     nv = ("STACK_INV_SYM", "add", vs, vd)
-                                elif vd[0].startswith("STACK") or vs[0].startswith("STACK"):
+                                elif ml != "addl" and (vd[0].startswith("STACK") or vs[0].startswith("STACK")):
                                     nv = ("STACK_VAR",)
                                 elif vd[0] == "SCALAR_CONST" and vs[0] == "SCALAR_CONST":
-                                    nv = ("SCALAR_CONST", vd[1] + vs[1])
+                                    nv = ("SCALAR_CONST", ((vd[1] + vs[1]) & 0xFFFFFFFF) if ml == "addl" else (vd[1] + vs[1]))
                                 elif vd[0] == "SCALAR_INV" and vs[0] == "SCALAR_CONST":
                                     nv = ("SCALAR_INV", vd[1], vd[2] + vs[1])
                                 else:
@@ -1385,14 +1744,14 @@ def scan_avx512_hot_loop_zmm_spills(
                                 vs = cur_v.get(sreg, ("SCALAR_VAR",)) if sreg is not None else (
                                     ("SCALAR_CONST", simm) if simm is not None else ("SCALAR_VAR",)
                                 )
-                                if vd[0] == "STACK_INV" and vs[0] == "SCALAR_CONST":
+                                if ml != "subl" and vd[0] == "STACK_INV" and vs[0] == "SCALAR_CONST":
                                     nv = ("STACK_INV", vd[1], vd[2] - vs[1])
-                                elif vd[0] in ("STACK_INV", "STACK_INV_SYM") and vs[0] in ("SCALAR_CONST", "SCALAR_INV"):
+                                elif ml != "subl" and vd[0] in ("STACK_INV", "STACK_INV_SYM") and vs[0] in ("SCALAR_CONST", "SCALAR_INV"):
                                     nv = ("STACK_INV_SYM", "sub", vd, vs)
-                                elif vd[0].startswith("STACK") and not vs[0].startswith("STACK"):
+                                elif ml != "subl" and vd[0].startswith("STACK") and not vs[0].startswith("STACK"):
                                     nv = ("STACK_VAR",)
                                 elif vd[0] == "SCALAR_CONST" and vs[0] == "SCALAR_CONST":
-                                    nv = ("SCALAR_CONST", vd[1] - vs[1])
+                                    nv = ("SCALAR_CONST", ((vd[1] - vs[1]) & 0xFFFFFFFF) if ml == "subl" else (vd[1] - vs[1]))
                                 elif vd[0] == "SCALAR_INV" and vs[0] == "SCALAR_CONST":
                                     nv = ("SCALAR_INV", vd[1], vd[2] - vs[1])
                                 else:
@@ -1400,7 +1759,11 @@ def scan_avx512_hot_loop_zmm_spills(
                             elif ml in ("and", "andq") and len(parts) == 2:
                                 simm = _parse_x86_imm(parts[0])
                                 vd = cur_v.get(dst, ("SCALAR_VAR",))
-                                if vd[0] in ("STACK_INV", "STACK_INV_SYM") and (
+                                if vd[0] == "STACK_INV" and not vd[1].startswith("align(") and simm is not None and (
+                                    simm < 0 or simm >= (1 << 32)
+                                ):
+                                    nv = ("STACK_INV", f"align({vd[1]},{vd[2]},{simm})", 0)
+                                elif vd[0] in ("STACK_INV", "STACK_INV_SYM") and (
                                     simm is None or simm < 0 or simm >= (1 << 32)
                                 ):
                                     nv = ("STACK_INV_SYM", "and", vd, simm)
@@ -1411,11 +1774,13 @@ def scan_avx512_hot_loop_zmm_spills(
                             elif ml in ("inc", "incq", "incl", "dec", "decq", "decl"):
                                 vd = cur_v.get(dst, ("SCALAR_VAR",))
                                 delta = 1 if ml.startswith("inc") else -1
-                                if vd[0] == "SCALAR_INV":
+                                if vd[0] == "SCALAR_CONST":
+                                    nv = ("SCALAR_CONST", ((vd[1] + delta) & 0xFFFFFFFF) if ml in ("incl", "decl") else (vd[1] + delta))
+                                elif vd[0] == "SCALAR_INV":
                                     nv = ("SCALAR_INV", vd[1], vd[2] + delta)
-                                elif vd[0] == "STACK_INV":
+                                elif ml not in ("incl", "decl") and vd[0] == "STACK_INV":
                                     nv = ("STACK_INV", vd[1], vd[2] + delta)
-                                elif vd[0].startswith("STACK"):
+                                elif ml not in ("incl", "decl") and vd[0].startswith("STACK"):
                                     nv = ("STACK_VAR",)
                             elif ml.startswith("cmov") and len(parts) == 2:
                                 sreg = _norm_x86_gpr(parts[0])
@@ -1437,8 +1802,239 @@ def scan_avx512_hot_loop_zmm_spills(
                                 if jv != vw[g]:
                                     vw[g] = jv
                                     lchanged = True
+                        sw = lslot_in[w]
+                        for sk, sv in cur_lsl.items():
+                            if sk not in sw:
+                                if len(sw) < 64:
+                                    sw[sk] = sv
+                                    lchanged = True
+                            else:
+                                jsv = _x86_loop_val_join(sw[sk], sv)
+                                if jsv != sw[sk]:
+                                    sw[sk] = jsv
+                                    lchanged = True
+
+            # Scope pointer-array call-setup exemption strictly to individual proven pointer-array
+            # setup accesses inside `has_returning_call and payload_zmm_compute_ops == 0` loops:
+            #   1. Write-only `%zmm` stores into a callee-passed stack arg region `[aoff, aoff + 512)`
+            #      whose stored slots are NEVER overlapped by any `%zmm` reload (incl. constant-indexed).
+            #   2. Read-only `vpaddq` base-pointer loads from stack slots NEVER stored by `%zmm` in the loop.
+            #   3. Pure `vpbroadcast*` scalar-offset save/reloads consumed exclusively by `vpaddq`
+            #      pointer-array setup (e.g. Clang saving `vpbroadcastq %off` across `call`).
+            # Unrelated `%zmm` spills (e.g. `0x240(%rsp)`) and reloaded pointer-array slots are ALWAYS caught!
+            exempt_ptr_array_idxs: Set[int] = set()
+            if has_returning_call and payload_zmm_compute_ops == 0:
+                callee_arg_regions: Set[Tuple[str, int]] = set()
+                for bi in body_idxs:
+                    if insns[bi][1].lower() in ("call", "callq"):
+                        vi_here = val_in[bi]
+                        ex_here = exact_in[bi]
+                        for arg_r in _X86_SYSV_ARG_GPRS:
+                            vv = vi_here.get(arg_r)
+                            if vv is not None and vv[0] == "STACK_INV":
+                                callee_arg_regions.add((vv[1], vv[2]))
+                            ev = ex_here.get(arg_r)
+                            if ev is not None:
+                                callee_arg_regions.add(ev)
+
+                def _zmm_regs_in(op_s: str) -> List[str]:
+                    return re.findall(r"%zmm\d+", op_s.lower())
+
+                stored_by_idx: Dict[int, Tuple[str, int]] = {}
+                stepped_store_bases: Set[Tuple[str, int]] = set()
+                reloaded_slots: Set[Tuple[str, int]] = set()
+                reloaded_by_idx: Dict[int, Tuple[str, int]] = {}
+                has_unresolved_inv_stack_zmm_load = False
+
+                # Track which `%zmm` registers are defined ONLY by scalar broadcast (`vpbroadcast*`)
+                # or reload from a pure broadcast slot, and which are used ONLY by `vpaddq` / pure store.
+                zmm_defs: Dict[str, Set[str]] = {}
+                zmm_uses: Dict[str, Set[str]] = {}
+
+                for bi in body_idxs:
+                    _a, bm, bc, _brc, _bo = insns[bi]
+                    if "%zmm" not in bc:
+                        continue
+                    bml = bm.lower().strip()
+                    bparts = _split_att_operands(bc[len(bm):].strip())
+                    if len(bparts) >= 2:
+                        dst_zmms = _zmm_regs_in(bparts[-1]) if _parse_x86_mem_operand(bparts[-1]) is None else []
+                        src_zmms: List[str] = []
+                        for sp in bparts[:-1]:
+                            src_zmms.extend(_zmm_regs_in(sp))
+                        if SCALAR_BROADCAST_MNEM_RE.match(bm):
+                            dkind = "bcast"
+                        elif ZMM_STACK_MOVE_RE.match(bm) and _parse_x86_mem_operand(bparts[0]) is not None:
+                            dkind = f"load@{bi}"
+                        elif X86_QWORD_PTR_SETUP_MNEM_RE.match(bml):
+                            dkind = "ptr_setup"
+                        else:
+                            dkind = "other"
+                        for zr in dst_zmms:
+                            zmm_defs.setdefault(zr, set()).add(dkind)
+                        if X86_QWORD_PTR_SETUP_MNEM_RE.match(bml):
+                            ukind = "ptr_setup"
+                        elif ZMM_STACK_MOVE_RE.match(bm) and _parse_x86_mem_operand(bparts[-1]) is not None:
+                            ukind = f"store@{bi}"
+                        else:
+                            ukind = "other"
+                        for zr in src_zmms:
+                            zmm_uses.setdefault(zr, set()).add(ukind)
+
+                    is_sb = bool(EVEX_SCALAR_BROADCAST_OP_RE.search(bc)) or bool(
+                        SCALAR_BROADCAST_MNEM_RE.match(bm)
+                    )
+                    if is_sb or len(bparts) < 2:
+                        continue
+                    vi_here = val_in[bi]
+                    m_dst = _parse_x86_mem_operand(bparts[-1])
+                    if m_dst is not None and ZMM_STACK_MOVE_RE.match(bm):
+                        slot = _resolve_x86_inv_stack_slot(m_dst, vi_here)
+                        if slot is not None:
+                            stored_by_idx[bi] = slot
+                        else:
+                            md, mb, _mi, _ms = m_dst
+                            vb = vi_here.get(mb) if mb is not None else None
+                            if vb is not None and vb[0] == "STACK_INV":
+                                stepped_store_bases.add((vb[1], vb[2] + md))
+                    for src_op in bparts[:-1]:
+                        m_src = _parse_x86_mem_operand(src_op)
+                        if m_src is None:
+                            continue
+                        slot = _resolve_x86_inv_stack_slot(m_src, vi_here)
+                        if slot is not None:
+                            reloaded_slots.add(slot)
+                            reloaded_by_idx[bi] = slot
+                        else:
+                            _md, mb, mi, _ms = m_src
+                            vb = vi_here.get(mb) if mb is not None else None
+                            vi = vi_here.get(mi) if mi is not None else None
+                            b_inv_st = vb is not None and vb[0] in ("STACK_INV", "STACK_INV_SYM")
+                            i_inv_st = vi is not None and vi[0] in ("STACK_INV", "STACK_INV_SYM")
+                            b_inv_sc = (mb is None) or (vb is not None and vb[0] in ("SCALAR_CONST", "SCALAR_INV"))
+                            i_inv_sc = (mi is None) or (vi is not None and vi[0] in ("SCALAR_CONST", "SCALAR_INV"))
+                            if (b_inv_st and i_inv_sc) or (i_inv_st and b_inv_sc):
+                                has_unresolved_inv_stack_zmm_load = True
+
+                if not has_unresolved_inv_stack_zmm_load:
+                    # Identify pure `vpbroadcast*` scalar-offset save/reload slots feeding ONLY `vpaddq`
+                    # BEFORE checking `clean_arg_regions` so an adjacent compiler-spilled `vpbroadcastq`
+                    # slot (e.g. `0x100(%rsp)` next to `tile_ptrs` at `0x60(%rsp)`) does not falsely
+                    # disqualify `0x60(%rsp)` as a clean write-only callee-arg pointer array.
+                    stores_by_slot: Dict[Tuple[str, int], List[int]] = {}
+                    for bi, slot in stored_by_idx.items():
+                        stores_by_slot.setdefault(slot, []).append(bi)
+                    reloads_by_slot: Dict[Tuple[str, int], List[int]] = {}
+                    for bi, slot in reloaded_by_idx.items():
+                        reloads_by_slot.setdefault(slot, []).append(bi)
+
+                    bcast_slots: Set[Tuple[str, int]] = set()
+                    bcast_idxs: Set[int] = set()
+                    for slot, s_idxs in stores_by_slot.items():
+                        r_idxs = reloads_by_slot.get(slot, [])
+                        if not r_idxs:
+                            continue
+                        all_stores_bcast = True
+                        for sbi in s_idxs:
+                            _a, bm, bc, _brc, _bo = insns[sbi]
+                            bparts = _split_att_operands(bc[len(bm):].strip())
+                            sz = _zmm_regs_in(bparts[0]) if len(bparts) >= 2 else []
+                            if len(sz) != 1:
+                                all_stores_bcast = False
+                                break
+                            zreg = sz[0]
+                            prev_bi = sbi - 1
+                            found_bcast = False
+                            for _step in range(8):
+                                if prev_bi < 0 or prev_bi not in lnodes:
+                                    break
+                                _pa, pm, pc, _prc, _po = insns[prev_bi]
+                                if zreg in pc.lower():
+                                    pp = _split_att_operands(pc[len(pm):].strip())
+                                    if pp and zreg in _zmm_regs_in(pp[-1]) and SCALAR_BROADCAST_MNEM_RE.match(pm):
+                                        found_bcast = True
+                                    break
+                                prev_bi -= 1
+                            if not found_bcast:
+                                all_stores_bcast = False
+                                break
+                        if not all_stores_bcast:
+                            continue
+                        all_reloads_ptr_setup = True
+                        allowed_store_tags = {f"store@{sbi}" for sbi in s_idxs}
+                        for rbi in r_idxs:
+                            _a, bm, bc, _brc, _bo = insns[rbi]
+                            bml = bm.lower().strip()
+                            if X86_QWORD_PTR_SETUP_MNEM_RE.match(bml):
+                                continue
+                            if not ZMM_STACK_MOVE_RE.match(bm):
+                                all_reloads_ptr_setup = False
+                                break
+                            bparts = _split_att_operands(bc[len(bm):].strip())
+                            dz = _zmm_regs_in(bparts[-1]) if len(bparts) >= 2 else []
+                            if len(dz) != 1:
+                                all_reloads_ptr_setup = False
+                                break
+                            zreg = dz[0]
+                            uses = zmm_uses.get(zreg, set())
+                            if not uses or not uses.issubset({"ptr_setup"} | allowed_store_tags):
+                                all_reloads_ptr_setup = False
+                                break
+                        if all_reloads_ptr_setup:
+                            bcast_slots.add(slot)
+                            bcast_idxs.update(s_idxs)
+                            bcast_idxs.update(r_idxs)
+
+                    non_bcast_reloads = {s for s in reloaded_slots if s not in bcast_slots}
+                    clean_arg_regions: Set[Tuple[str, int]] = set()
+                    for ar, aoff in callee_arg_regions:
+                        region_stores = [
+                            (sr, soff)
+                            for sr, soff in stored_by_idx.values()
+                            if (sr, soff) not in bcast_slots and sr == ar and aoff <= soff < aoff + 512
+                        ]
+                        has_stepped_store = any(
+                            sr == ar and aoff <= soff < aoff + 512
+                            for sr, soff in stepped_store_bases
+                        )
+                        if not region_stores and not has_stepped_store:
+                            continue
+                        has_overlap_reload = any(
+                            any(rr == sr and abs(roff - soff) < 64 for rr, roff in non_bcast_reloads)
+                            for sr, soff in region_stores
+                        ) or (
+                            has_stepped_store
+                            and any(
+                                rr == ar and (aoff - 63) <= roff < (aoff + 512)
+                                for rr, roff in non_bcast_reloads
+                            )
+                        )
+                        if not has_overlap_reload:
+                            clean_arg_regions.add((ar, aoff))
+
+                    if clean_arg_regions:
+                        # 1. Exempt individual write-only callee-passed pointer-array stores
+                        for bi, (sr, soff) in stored_by_idx.items():
+                            if (sr, soff) in bcast_slots:
+                                continue
+                            if any(ar == sr and aoff <= soff < aoff + 512 for ar, aoff in clean_arg_regions):
+                                if not any(rr == sr and abs(roff - soff) < 64 for rr, roff in non_bcast_reloads):
+                                    exempt_ptr_array_idxs.add(bi)
+
+                        # 2. Exempt read-only `vpaddq` base-pointer loads (slot NEVER written by `%zmm` in loop)
+                        all_stored_slots = set(stored_by_idx.values())
+                        for bi, (rr, roff) in reloaded_by_idx.items():
+                            bml = insns[bi][1].lower().strip()
+                            if X86_QWORD_PTR_SETUP_MNEM_RE.match(bml):
+                                if not any(sr == rr and abs(soff - roff) < 64 for sr, soff in all_stored_slots):
+                                    exempt_ptr_array_idxs.add(bi)
+
+                        # 3. Exempt pure `vpbroadcast*` scalar-offset save/reload ops feeding ONLY `vpaddq`
+                        exempt_ptr_array_idxs.update(bcast_idxs)
 
             for i in body_idxs:
+                if i in exempt_ptr_array_idxs:
+                    continue
                 addr, mnem, code, _raw_code, orig = insns[i]
                 if addr in seen_addrs or "%zmm" not in code:
                     continue
@@ -1594,6 +2190,11 @@ _ARM64_GPR_NO_WRITE_PREFIXES = (
     "str", "stp", "stur", "stlr", "st1", "st2", "st3", "st4",
     "cmp", "cmn", "tst", "ccmp", "ccmn", "cbz", "cbnz", "tbz", "tbnz", "prfm",
 )
+_ARM64_GPR_NO_WRITE_EXACT = frozenset({
+    "br", "braa", "brab", "braaz", "brabz",
+    "ret", "retaa", "retab", "b", "brk", "hlt", "udf", "eret",
+    "nop", "hint", "dmb", "dsb", "isb", "msr",
+})
 
 
 def _norm_arm64_gpr(tok: str) -> Optional[str]:
@@ -1760,7 +2361,7 @@ def scan_arm64_hot_loop_q_spills(
                 elif ml in ("bl", "blr"):
                     for cg in _CALLER_CLOBBERED_ARM64_GPRS:
                         cur_adr.pop(cg, None)
-                elif parts and not ml.startswith(_ARM64_GPR_NO_WRITE_PREFIXES):
+                elif parts and ml not in _ARM64_GPR_NO_WRITE_EXACT and not ml.startswith(_ARM64_GPR_NO_WRITE_PREFIXES):
                     rd = _norm_arm64_gpr(parts[0])
                     if rd:
                         cur_adr.pop(rd, None)
@@ -1823,12 +2424,13 @@ def scan_arm64_hot_loop_q_spills(
         # - `may_sp[idx]`: GPRs that may hold an SP-derived pointer
         # - `may_non_sp[idx]`: GPRs that may hold a non-SP scalar/heap value (for sound `sub` at joins)
         # - `exact_off[idx]`: GPR -> bounded set of canonical FRAME-relative offsets (None = widened)
-        # - `slot_sp[idx]`: set of canonical FRAME-relative byte offsets holding a saved SP pointer
+        # - `slot_val[idx]`: canonical FRAME-relative byte slot -> bounded set of saved canonical
+        #                    FRAME-relative pointer offsets (None = SP pointer with unknown offset)
         # - `const_int[idx]`: GPR -> bounded set of known constant integers (for register-held masks)
         may_sp: List[Set[str]] = [set() for _ in range(n)]
         may_non_sp: List[Set[str]] = [set() for _ in range(n)]
         exact_off: List[Dict[str, Optional[Set[int]]]] = [{} for _ in range(n)]
-        slot_sp: List[Set[int]] = [set() for _ in range(n)]
+        slot_val: List[Dict[int, Optional[Set[int]]]] = [{} for _ in range(n)]
         const_int: List[Dict[str, Optional[Set[int]]]] = [{} for _ in range(n)]
 
         may_sp[0] = {"sp"}
@@ -1849,7 +2451,9 @@ def scan_arm64_hot_loop_q_spills(
                 }
                 if "sp" not in cur_ex:
                     cur_ex["sp"] = {0}
-                cur_slots = set(slot_sp[idx])
+                cur_slots: Dict[int, Optional[Set[int]]] = {
+                    k: (None if v is None else set(v)) for k, v in slot_val[idx].items()
+                }
                 cur_ci: Dict[str, Optional[Set[int]]] = {
                     k: (None if v is None else set(v)) for k, v in const_int[idx].items()
                 }
@@ -1885,6 +2489,40 @@ def scan_arm64_hot_loop_q_spills(
                         shifted = {o + delta for o in ev if -1048576 <= o + delta <= 1048576}
                         cur_ex[r] = shifted if shifted else None
 
+                def _store_slot_sp(b_offs: Set[int], eff_off: int, rt: Optional[str], is_x64: bool) -> None:
+                    if is_x64 and rt is not None and rt in cur_sp:
+                        rt_ex = cur_ex.get(rt)
+                        val = None if rt_ex is None else set(rt_ex)
+                        if len(b_offs) == 1:
+                            co = next(iter(b_offs)) + eff_off
+                            if -1048576 <= co <= 1048576 and (co in cur_slots or len(cur_slots) < 128):
+                                cur_slots[co] = val
+                        else:
+                            for o in b_offs:
+                                co = o + eff_off
+                                if -1048576 <= co <= 1048576 and (co in cur_slots or len(cur_slots) < 128):
+                                    _arm64_merge_int_set(cur_slots, co, val, cap=8)
+                    elif len(b_offs) == 1:
+                        co = next(iter(b_offs)) + eff_off
+                        cur_slots.pop(co, None)
+
+                def _load_slot_sp(b_offs: Set[int], eff_off: int) -> Tuple[bool, Optional[Set[int]]]:
+                    hits = [o + eff_off for o in b_offs if (o + eff_off) in cur_slots]
+                    if not hits:
+                        return (False, None)
+                    merged: Optional[Set[int]] = set()
+                    for co in hits:
+                        sv = cur_slots[co]
+                        if sv is None:
+                            merged = None
+                            break
+                        assert merged is not None
+                        merged |= sv
+                        if len(merged) > 8:
+                            merged = None
+                            break
+                    return (True, merged)
+
                 if ml in ("bl", "blr"):
                     for cg in _CALLER_CLOBBERED_ARM64_GPRS:
                         _kill_gpr(cg)
@@ -1902,14 +2540,7 @@ def scan_arm64_hot_loop_q_spills(
                                 rt = _norm_arm64_gpr(parts[0])
                                 is_x64 = parts[0].startswith(("x", "fp", "sp"))
                                 eff_off = 0 if is_pre else boff
-                                if rt is not None and rt in cur_sp and is_x64:
-                                    for o in b_offs:
-                                        co = o + eff_off
-                                        if -1048576 <= co <= 1048576:
-                                            cur_slots.add(co)
-                                elif len(b_offs) == 1:
-                                    co = next(iter(b_offs)) + eff_off
-                                    cur_slots.discard(co)
+                                _store_slot_sp(b_offs, eff_off, rt, is_x64)
                             if not is_pre and pdelta != 0:
                                 _shift_reg_ex(breg, pdelta)
                     elif ml == "stp" and len(parts) >= 3:
@@ -1924,14 +2555,7 @@ def scan_arm64_hot_loop_q_spills(
                                 eff_off = 0 if is_pre else boff
                                 for pi, lane_off in ((0, eff_off), (1, eff_off + width)):
                                     rt = _norm_arm64_gpr(parts[pi])
-                                    if width == 8 and rt is not None and rt in cur_sp:
-                                        for o in b_offs:
-                                            co = o + lane_off
-                                            if -1048576 <= co <= 1048576:
-                                                cur_slots.add(co)
-                                    elif len(b_offs) == 1:
-                                        co = next(iter(b_offs)) + lane_off
-                                        cur_slots.discard(co)
+                                    _store_slot_sp(b_offs, lane_off, rt, width == 8)
                             if not is_pre and pdelta != 0:
                                 _shift_reg_ex(breg, pdelta)
                     elif ml.startswith(("ldr", "ldur")) and len(parts) >= 2:
@@ -1939,6 +2563,7 @@ def scan_arm64_hot_loop_q_spills(
                         sinfo = _parse_arm64_mem_slot(clean_ops)
                         is_x64_load = ml in ("ldr", "ldur") and parts[0].startswith(("x", "fp"))
                         from_sp_slot = False
+                        loaded_ex: Optional[Set[int]] = None
                         if sinfo is not None:
                             breg, boff, is_pre, pdelta = sinfo
                             if is_pre:
@@ -1946,12 +2571,12 @@ def scan_arm64_hot_loop_q_spills(
                             b_offs = cur_ex.get(breg)
                             eff_off = 0 if is_pre else boff
                             if is_x64_load and b_offs is not None and breg in cur_sp:
-                                from_sp_slot = any((o + eff_off) in cur_slots for o in b_offs)
+                                from_sp_slot, loaded_ex = _load_slot_sp(b_offs, eff_off)
                             if not is_pre and pdelta != 0:
                                 _shift_reg_ex(breg, pdelta)
                         if rd is not None and rd != "sp":
                             if from_sp_slot:
-                                _set_sp_gpr(rd, None, also_non_sp=True)
+                                _set_sp_gpr(rd, loaded_ex, also_non_sp=True)
                             else:
                                 _kill_gpr(rd)
                     elif ml == "ldp" and len(parts) >= 3:
@@ -1959,6 +2584,8 @@ def scan_arm64_hot_loop_q_spills(
                         sinfo = _parse_arm64_mem_slot(clean_ops)
                         t0 = False
                         t1 = False
+                        ex0: Optional[Set[int]] = None
+                        ex1: Optional[Set[int]] = None
                         if sinfo is not None:
                             breg, boff, is_pre, pdelta = sinfo
                             if is_pre:
@@ -1966,23 +2593,36 @@ def scan_arm64_hot_loop_q_spills(
                             b_offs = cur_ex.get(breg)
                             eff_off = 0 if is_pre else boff
                             if width == 8 and b_offs is not None and breg in cur_sp:
-                                t0 = any((o + eff_off) in cur_slots for o in b_offs)
-                                t1 = any((o + eff_off + width) in cur_slots for o in b_offs)
+                                t0, ex0 = _load_slot_sp(b_offs, eff_off)
+                                t1, ex1 = _load_slot_sp(b_offs, eff_off + width)
                             if not is_pre and pdelta != 0:
                                 _shift_reg_ex(breg, pdelta)
-                        for pi, t_flag in ((0, t0), (1, t1)):
+                        for pi, t_flag, ex_v in ((0, t0, ex0), (1, t1, ex1)):
                             rd = _norm_arm64_gpr(parts[pi])
                             if rd is not None and rd != "sp":
                                 if t_flag:
-                                    _set_sp_gpr(rd, None, also_non_sp=True)
+                                    _set_sp_gpr(rd, ex_v, also_non_sp=True)
                                 else:
                                     _kill_gpr(rd)
-                    elif parts and not ml.startswith(_ARM64_GPR_NO_WRITE_PREFIXES):
+                    elif parts and ml not in _ARM64_GPR_NO_WRITE_EXACT and not ml.startswith(_ARM64_GPR_NO_WRITE_PREFIXES):
                         rd = _norm_arm64_gpr(parts[0])
-                        if rd == "sp" and ml in ("add", "sub") and len(parts) >= 3 and _norm_arm64_reg_head(parts[1]) == "sp":
-                            imm_v = _parse_arm64_shifted_imm(parts[2:])
-                            if imm_v is not None:
-                                _shift_reg_ex("sp", imm_v if ml == "add" else -imm_v)
+                        if rd == "sp":
+                            r1 = _norm_arm64_reg_head(parts[1]) if len(parts) >= 2 else None
+                            r2 = _norm_arm64_reg_head(parts[2]) if len(parts) >= 3 else None
+                            if ml == "mov" and len(parts) == 2 and r1 is not None:
+                                if r1 in cur_sp and r1 in cur_ex and cur_ex[r1] is not None:
+                                    cur_ex["sp"] = set(cur_ex[r1])
+                                else:
+                                    cur_ex["sp"] = None
+                            elif ml in ("add", "adds", "sub", "subs") and len(parts) >= 3 and r1 is not None:
+                                r1_ex = cur_ex.get(r1) if r1 in cur_sp else None
+                                imm_v = _parse_arm64_shifted_imm(parts[2:]) if r2 is None else None
+                                if r1_ex is not None and imm_v is not None:
+                                    delta = imm_v if ml.startswith("add") else -imm_v
+                                    shifted = {o + delta for o in r1_ex if -1048576 <= o + delta <= 1048576}
+                                    cur_ex["sp"] = shifted if shifted else None
+                                else:
+                                    cur_ex["sp"] = None
                             else:
                                 cur_ex["sp"] = None
                         elif rd is not None and rd != "sp":
@@ -2069,6 +2709,11 @@ def scan_arm64_hot_loop_q_spills(
                             elif ml in ("csel", "csinc", "csinv", "csneg") and len(parts) >= 4:
                                 is_sp_alias = (r1 in cur_sp) or (r2 in cur_sp)
                                 also_nsp = (r1 is None or r1 in cur_nsp) or (r2 is None or r2 in cur_nsp)
+                                if ml == "csel" and r1 in cur_sp and r2 in cur_sp:
+                                    e1 = cur_ex.get(r1)
+                                    e2 = cur_ex.get(r2)
+                                    if e1 is not None and e2 is not None and len(e1 | e2) <= 8:
+                                        new_ex = e1 | e2
                             elif ml in ("cinc", "cinv", "cneg") and len(parts) >= 3:
                                 is_sp_alias = r1 in cur_sp
                                 also_nsp = r1 is None or r1 in cur_nsp
@@ -2089,10 +2734,10 @@ def scan_arm64_hot_loop_q_spills(
                     may_non_sp[w] |= cur_nsp
                     if len(may_non_sp[w]) != b2:
                         changed = True
-                    b3 = len(slot_sp[w])
-                    slot_sp[w] |= cur_slots
-                    if len(slot_sp[w]) != b3:
-                        changed = True
+                    for sk, sv in cur_slots.items():
+                        if sk in slot_val[w] or len(slot_val[w]) < 128:
+                            if _arm64_merge_int_set(slot_val[w], sk, sv, cap=8):
+                                changed = True
                     for ek, ev in cur_ex.items():
                         if _arm64_merge_int_set(exact_off[w], ek, ev, cap=8):
                             changed = True
@@ -3776,6 +4421,147 @@ def run_self_test() -> int:
             i4_c, b4_c = audit_arm64_object(p_pac, e4, False)
             if i4_c != 6 or b4_c != 6:
                 failures.append(f"ARM64 binary PAC/BTI ELF expected (6, 6), got ({i4_c}, {b4_c}), errs={e4}")
+
+    # R7-P1-1: x86 synthetic closure fixtures (all 5 residual cases:
+    #   (a) latch-recomputed identical frame alias,
+    #   (b) saved-slot invariant frame-base reload (`mov %rbp, -0x20(%rsp)` -> `mov -0x20(%rsp), %r10`),
+    #   (c) small-constant `dec`/`sub $1` + `jne`/`jnz` inner countdown loop,
+    #   (d) per-access pointer-array store exemption catching unrelated spill at `0x240(%rsp)`,
+    #   (e) constant-register-indexed reload of the same pointer-array slot (`mov $0x40,%eax; vmovdqu64 (%rsp,%rax,1),%zmm0`))
+    x86_r8_adv_fixture = [
+        (
+            "r8_a_latch_recomputed_alias",
+            [
+                (0x100, "movq", "movq %rsp,%rbp", "movq %rsp,%rbp", "100: fp"),
+                (0x108, "subq", "subq $0x200,%rsp", "subq $0x200,%rsp", "108: alloc"),
+                (0x110, "leaq", "leaq -0x130(%rbp),%r10", "leaq -0x130(%rbp),%r10", "110: init_r10"),
+                (0x118, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "118: compute"),
+                (0x120, "vmovdqa32", "vmovdqa32 %zmm0,(%r10)", "vmovdqa32 %zmm0,(%r10)", "120: hit_latch_store"),
+                (0x128, "vmovdqa32", "vmovdqa32 (%r10),%zmm3", "vmovdqa32 (%r10),%zmm3", "128: hit_latch_reload"),
+                (0x130, "leaq", "leaq -0x130(%rbp),%r10", "leaq -0x130(%rbp),%r10", "130: latch_remat"),
+                (0x138, "jne", "jne 118", "jne 118 <r8_a+0x18>", "138: backedge"),
+            ],
+        ),
+        (
+            "r8_b_saved_slot_frame_reload",
+            [
+                (0x200, "movq", "movq %rsp,%rbp", "movq %rsp,%rbp", "200: fp"),
+                (0x208, "subq", "subq $0x100,%rsp", "subq $0x100,%rsp", "208: alloc"),
+                (0x210, "movq", "movq %rbp,-0x20(%rsp)", "movq %rbp,-0x20(%rsp)", "210: save_rbp"),
+                (0x218, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "218: compute"),
+                (0x220, "movq", "movq -0x20(%rsp),%r10", "movq -0x20(%rsp),%r10", "220: reload_r10_1"),
+                (0x228, "vmovdqa32", "vmovdqa32 %zmm0,-0x40(%r10)", "vmovdqa32 %zmm0,-0x40(%r10)", "228: hit_slot_store"),
+                (0x230, "call", "call 900", "call 900 <helper_fn>", "230: call"),
+                (0x238, "movq", "movq -0x20(%rsp),%r10", "movq -0x20(%rsp),%r10", "238: reload_r10_2"),
+                (0x240, "vmovdqa32", "vmovdqa32 -0x40(%r10),%zmm0", "vmovdqa32 -0x40(%r10),%zmm0", "240: hit_slot_reload"),
+                (0x248, "jne", "jne 218", "jne 218 <r8_b+0x18>", "248: backedge"),
+            ],
+        ),
+        (
+            "r8_c_dec_jne_small_countdown",
+            [
+                (0x300, "vpxord", "vpxord %zmm1,%zmm2,%zmm0", "vpxord %zmm1,%zmm2,%zmm0", "300: outer_vec"),
+                (0x308, "vmovdqa64", "vmovdqa64 %zmm0,0x40(%rsp)", "vmovdqa64 %zmm0,0x40(%rsp)", "308: hit_dec_outer_store"),
+                (0x310, "movl", "movl $0x4,%ecx", "movl $0x4,%ecx", "310: trip4"),
+                (0x318, "vpxord", "vpxord %zmm3,%zmm4,%zmm5", "vpxord %zmm3,%zmm4,%zmm5", "318: inner1"),
+                (0x320, "vpxord", "vpxord %zmm5,%zmm6,%zmm7", "vpxord %zmm5,%zmm6,%zmm7", "320: inner2"),
+                (0x328, "decl", "decl %ecx", "decl %ecx", "328: dec_ecx"),
+                (0x330, "jne", "jne 318", "jne 318 <r8_c+0x18>", "330: inner_be"),
+                (0x338, "vmovdqa64", "vmovdqa64 0x40(%rsp),%zmm0", "vmovdqa64 0x40(%rsp),%zmm0", "338: hit_dec_outer_reload"),
+                (0x340, "decq", "decq %r8", "decq %r8", "340: outer_dec"),
+                (0x348, "jnz", "jnz 300", "jnz 300 <r8_c>", "348: outer_be"),
+            ],
+        ),
+        (
+            "r8_d_ptr_array_plus_unrelated_spill",
+            [
+                (0x400, "leaq", "leaq 0x0(%rsp),%rdi", "leaq 0x0(%rsp),%rdi", "400: arg_ptr_arr"),
+                (0x408, "vpaddq", "vpaddq %zmm1,%zmm2,%zmm0", "vpaddq %zmm1,%zmm2,%zmm0", "408: ptr_step"),
+                (0x410, "vmovdqu64", "vmovdqu64 %zmm0,0x0(%rsp)", "vmovdqu64 %zmm0,0x0(%rsp)", "410: clean_ptr_store_ok"),
+                (0x418, "vmovdqa64", "vmovdqa64 %zmm3,0x240(%rsp)", "vmovdqa64 %zmm3,0x240(%rsp)", "418: hit_unrel_store"),
+                (0x420, "call", "call 900", "call 900 <kernel_fn>", "420: call"),
+                (0x428, "vmovdqa64", "vmovdqa64 0x240(%rsp),%zmm3", "vmovdqa64 0x240(%rsp),%zmm3", "428: hit_unrel_reload"),
+                (0x430, "jne", "jne 400", "jne 400 <r8_d>", "430: backedge"),
+            ],
+        ),
+        (
+            "r8_e_const_idx_same_slot_reload",
+            [
+                (0x500, "leaq", "leaq 0x0(%rsp),%rdi", "leaq 0x0(%rsp),%rdi", "500: arg_ptr_arr"),
+                (0x508, "vpaddq", "vpaddq %zmm1,%zmm2,%zmm0", "vpaddq %zmm1,%zmm2,%zmm0", "508: ptr_step"),
+                (0x510, "vmovdqu64", "vmovdqu64 %zmm0,0x40(%rsp)", "vmovdqu64 %zmm0,0x40(%rsp)", "510: hit_cidx_store"),
+                (0x518, "call", "call 900", "call 900 <kernel_fn>", "518: call"),
+                (0x520, "movl", "movl $0x40,%eax", "movl $0x40,%eax", "520: const_eax"),
+                (0x528, "vmovdqu64", "vmovdqu64 (%rsp,%rax,1),%zmm0", "vmovdqu64 (%rsp,%rax,1),%zmm0", "528: hit_cidx_reload"),
+                (0x530, "jne", "jne 500", "jne 500 <r8_e>", "530: backedge"),
+            ],
+        ),
+    ]
+    x86_r8_hits = scan_avx512_hot_loop_zmm_spills(x86_r8_adv_fixture)
+    expected_x86_r8 = [
+        "hit_latch_store",
+        "hit_latch_reload",
+        "hit_slot_store",
+        "hit_slot_reload",
+        "hit_dec_outer_store",
+        "hit_dec_outer_reload",
+        "hit_unrel_store",
+        "hit_unrel_reload",
+        "hit_cidx_store",
+        "hit_cidx_reload",
+    ]
+    if [h[1].split(": ")[1] for h in x86_r8_hits] != expected_x86_r8:
+        failures.append(f"Expected exact {expected_x86_r8} on R8 x86 adversarial probes, got {x86_r8_hits}")
+
+    # R7-P1-2 & R7-P2-1: ARM64 synthetic closure fixtures:
+    #   (a) `mov sp, x29` SP restoration after `sub sp, sp, #1, lsl #12` preserving `[x27, #-232]` canonical match,
+    #   (b) saving & reloading frame-derived `x27` from a stack slot preserving exact canonical frame offset,
+    #   (c) chained `adr x10, L -> br x10 -> L -> br x10` loop without killing `br` operand before propagation!
+    arm64_r8_adv_fixture = [
+        (
+            "r8_arm_mov_sp_x29_restore",
+            [
+                (0x100, "mov", "x29, sp", "x29, sp", "100: save_fp"),
+                (0x104, "add", "x27, sp, #0x130", "x27, sp, #0x130", "104: x27_base"),
+                (0x108, "add", "x0, sp, #0x40", "x0, sp, #0x40", "108: sp_ptr"),
+                (0x10C, "stur", "x0, [x27, #-232]", "x0, [x27, #-232]", "10c: save_slot_72"),
+                (0x110, "sub", "sp, sp, #1, lsl #12", "sp, sp, #1, lsl #12", "110: sub_4096"),
+                (0x114, "mov", "sp, x29", "sp, x29", "114: restore_sp_fp"),
+                (0x118, "ldr", "x1, [sp, #72]", "x1, [sp, #72]", "118: reload_slot_72"),
+                (0x11C, "str", "q0, [x1]", "q0, [x1]", "11c: hit_mov_sp_x29"),
+                (0x120, "b.ne", "118", "118 <r8_arm_a+0x18>", "120: backedge"),
+            ],
+        ),
+        (
+            "r8_arm_saved_x27_exact_offset",
+            [
+                (0x200, "add", "x27, sp, #0x130", "x27, sp, #0x130", "200: x27_base"),
+                (0x204, "str", "x27, [sp, #16]", "x27, [sp, #16]", "204: save_x27"),
+                (0x208, "mov", "x27, #0", "x27, #0", "208: clobber_x27"),
+                (0x20C, "ldr", "x27, [sp, #16]", "x27, [sp, #16]", "20c: reload_x27"),
+                (0x210, "add", "x0, sp, #0x40", "x0, sp, #0x40", "210: sp_ptr"),
+                (0x214, "stur", "x0, [x27, #-232]", "x0, [x27, #-232]", "214: save_slot_72"),
+                (0x218, "ldr", "x1, [sp, #72]", "x1, [sp, #72]", "218: reload_slot_72"),
+                (0x21C, "str", "q0, [x1]", "q0, [x1]", "21c: hit_saved_x27"),
+                (0x220, "b.ne", "218", "218 <r8_arm_b+0x18>", "220: backedge"),
+            ],
+        ),
+        (
+            "r8_arm_chained_br_br_loop",
+            [
+                (0x300, "adr", "x10, 308", "x10, 308 <L>", "300: adr_L"),
+                (0x304, "br", "x10", "x10", "304: first_br"),
+                (0x308, "str", "q0, [sp, #16]", "q0, [sp, #16]", "308: hit_chained_br"),
+                (0x30C, "cbz", "x1, 314", "x1, 314 <exit>", "30c: exit_cond"),
+                (0x310, "br", "x10", "x10", "310: second_br"),
+                (0x314, "ret", "", "", "314: ret"),
+            ],
+        ),
+    ]
+    arm_r8_hits = scan_arm64_hot_loop_q_spills(arm64_r8_adv_fixture)
+    expected_arm_r8 = ["hit_mov_sp_x29", "hit_saved_x27", "hit_chained_br"]
+    if [h[1].split(": ")[1] for h in arm_r8_hits] != expected_arm_r8:
+        failures.append(f"Expected exact {expected_arm_r8} on R8 ARM64 adversarial probes, got {arm_r8_hits}")
 
     if failures:
         print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)

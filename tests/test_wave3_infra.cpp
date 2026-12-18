@@ -4522,8 +4522,10 @@ bool run_r6_closure_regressions_body() noexcept {
 
         /* 3. R5-P2-6(a): Single-allocation cross-type Cyclic scratch reuse across all 7 C++20 memmove sites
          *    (data node d belongs to group d % 16, so {0,16}=same-group, {0,1}=cross-group,
-         *     {0,16,32}=1-group staged, and {0,1,2,3,4,5,6,23}=8 distinct groups activating
-         *     T16ErasureDecodePlan + t_ptrs + NormRecScratch in both repair & hoisted-plan MT decode!). */
+         *     {0,16,32}=1-group staged, and {0,1,2,3,4,5,6,23}=8 distinct groups: step 4 repair uses
+         *     allow_idle_rows=false so m1=8 activates T16ErasureDecodePlan + t_ptrs + NormRecScratch,
+         *     while steps 5-6 ordinary/hoisted decode use allow_idle_rows=true yielding m1=0 and
+         *     activating local_dp/dp_slot T16ErasureDecodePlan + strip staging on shared_ws). */
         {
             CyclicEnginePlan auto_cpl{};
             CHECK_TRUE(cyclic_engine_init(&auto_cpl, &cfg, LYNX_ISA_AUTO) == LYNX_SUCCESS, "R6 P2-6 init auto Wide230");
@@ -4597,7 +4599,7 @@ bool run_r6_closure_regressions_body() noexcept {
                                "R6 P2-6 shared_ws step 4 exact bytes");
                 }
             }
-            /* (v) General 1T staged decode {0,1,2,3,4,5,6,23} -> local_dp T16ErasureDecodePlan + NormRecScratch */
+            /* (v) General 1T staged decode {0,1,2,3,4,5,6,23} (allow_idle_rows=true => m1=0) -> local_dp T16ErasureDecodePlan + strip staging */
             {
                 const uint32_t e8[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 23u};
                 for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(work[i].ptr, clean[i].ptr, kS64K);
@@ -4610,8 +4612,8 @@ bool run_r6_closure_regressions_body() noexcept {
                                "R6 P2-6 shared_ws step 5 exact bytes");
                 }
             }
-            /* (vi) Hoisted-plan MT pool decode {0,1,2,3,4,5,6,23} on 2 inline workers -> dp_slot + NormRecScratch
-             *      with explicit submission counter proving MT inline execution fired! */
+            /* (vi) Hoisted-plan MT pool decode {0,1,2,3,4,5,6,23} on 2 inline workers (allow_idle_rows=true => m1=0)
+             *      -> dp_slot T16ErasureDecodePlan + per-worker strip staging with explicit submission counter! */
             {
                 const uint32_t e8[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 23u};
                 for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(work[i].ptr, clean[i].ptr, kS64K);
@@ -5036,7 +5038,11 @@ bool run_r6_closure_regressions_body() noexcept {
             std::vector<uint8_t*> rlp(tc.l), rgp(tc.r);
             for (uint32_t i = 0u; i < tc.l; ++i) rlp[i] = ref_l[i].data();
             for (uint32_t i = 0u; i < tc.r; ++i) rgp[i] = ref_g[i].data();
-            AlignedBuf wsb(lynx_internal::lrc::lrc_workspace_bytes(&spl, lynx_internal::lrc::LRC_OP_ENCODE, kSbSmall));
+            const std::size_t q_ws = lynx_internal::lrc::lrc_workspace_bytes(&spl, lynx_internal::lrc::LRC_OP_ENCODE, kSbSmall);
+            /* Allocate >= 4,096 + 64 B so the scalar reference executes the workspace-backed GF16 branch
+             * (kPtrBytes + kMatBytes == 4,096 B in lrc_active.cpp) rather than the tested null-workspace fallback. */
+            const std::size_t ref_ws_bytes = (q_ws >= 4160u) ? q_ws : 4160u;
+            AlignedBuf wsb(ref_ws_bytes);
             CHECK_TRUE(lynx_internal::lrc::encode_active(&spl, *sc_kt, dptrs.data(), rlp.data(), rgp.data(),
                                                          kSbSmall, wsb.ptr, wsb.bytes) == LYNX_SUCCESS,
                        "R6 P2-4 small-GF16 ws ref encode_active");

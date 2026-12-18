@@ -1180,13 +1180,15 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                 for (std::size_t i = 0u; i < 64u; ++i) {
                     fill_rand(c_in[i].data(), len, rng);
                 }
-                /* Exercise all-64-present plus two complementary rotating null masks so every column 0..63 is active & nulled. */
-                const int max_pat = (len >= 2047u) ? 2 : 3;
-                for (int pat = 0; pat < max_pat; ++pat) {
+                /* Exercise all-64-present (pat=0) plus two genuinely complementary checkerboard null masks
+                 * (pat=1 nulls 32/64 columns; pat=2 nulls the exact other 32/64 columns) across EVERY length
+                 * (including >= 2,047 B) so all 64/64 inputs (and every residue 0..15 mod 16) are both active & nulled. */
+                for (int pat = 0; pat < 3; ++pat) {
                     const uint8_t* cin_p[64]{};
                     for (std::size_t i = 0u; i < 64u; ++i) {
-                        const bool is_null = (pat == 1 && (i % 7u) == 3u) ||
-                                             (pat == 2 && ((i + 3u) % 7u) == 3u);
+                        const bool half_bit = (((i ^ (i >> 4u)) & 1u) != 0u);
+                        const bool is_null = (pat == 1 && !half_bit) ||
+                                             (pat == 2 && half_bit);
                         cin_p[i] = is_null ? nullptr : c_in[i].data();
                     }
                     /* Exercise all 4 combinations of (dxor_out != nullptr, xor_diag_into_y), including mode==3 (both true). */
