@@ -311,6 +311,32 @@ const KernelTable& active_kernel_table() noexcept {
     return (tbl != nullptr) ? *tbl : kKernelTableScalar;
 }
 
+bool gf16_lrc_fused_encode_fast(
+    LynxCpuIsa            isa,
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           num_groups,
+    const uint32_t*       group_sizes,
+    const uint8_t* const* data_in,
+    uint8_t* const*       local_out,
+    uint8_t* const*       global_out,
+    std::size_t           bytes,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+    if (isa == LYNX_ISA_AVX512_GFNI && rows >= 1u && rows <= 4u && num_groups <= 64u) {
+        gf16_lrc_fused_encode_avx512_gfni(
+            matrix, rows, num_groups, group_sizes, data_in, local_out, global_out, bytes, ws, ws_bytes);
+        return true;
+    }
+#else
+    (void)isa; (void)matrix; (void)rows; (void)num_groups;
+    (void)group_sizes; (void)data_in; (void)local_out; (void)global_out; (void)bytes;
+    (void)ws; (void)ws_bytes;
+#endif
+    return false;
+}
+
 void xor_dispatch(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept {
     active_kernel_table().xor_acc(dst, src, bytes);
 }

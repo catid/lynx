@@ -554,6 +554,34 @@ void LYNX_CALL lrc_mt_encode_task(
     uint8_t* const sub_ws     = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
     const std::size_t sub_ws_avail = ctx->geom.tile_engine_ws_bytes;
 
+    if (begin < end && plan->alpha == 1u && active &&
+        kref.isa == LYNX_ISA_AVX512_GFNI &&
+        plan->r >= 1u && plan->r <= 4u && plan->k <= 64u) {
+        const std::size_t off_beg = begin * ctx->geom.tile_pkt_bytes;
+        if (off_beg < ctx->geom.pkt_bytes) {
+            std::size_t off_end = end * ctx->geom.tile_pkt_bytes;
+            if (off_end > ctx->geom.pkt_bytes) {
+                off_end = ctx->geom.pkt_bytes;
+            }
+            for (uint32_t i = 0u; i < plan->k; ++i) {
+                d_ptrs[i] = ctx->data_shards[i] + off_beg;
+            }
+            for (uint32_t g = 0u; g < plan->l; ++g) {
+                l_ptrs[g] = ctx->local_parities[g] + off_beg;
+            }
+            for (uint32_t j = 0u; j < plan->r; ++j) {
+                g_ptrs[j] = ctx->global_parities[j] + off_beg;
+            }
+            const LynxResult rc = encode_active(
+                plan, kref, d_ptrs, l_ptrs, g_ptrs, off_end - off_beg, sub_ws, sub_ws_avail);
+            if (rc != LYNX_SUCCESS) {
+                ctx->status[worker].fail_tile = begin;
+                ctx->status[worker].fail_rc   = rc;
+            }
+        }
+        return;
+    }
+
     for (std::size_t t = begin; t < end; ++t) {
         if (ctx->status[worker].fail_rc != LYNX_SUCCESS ||
             LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) != 0u) {

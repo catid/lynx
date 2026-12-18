@@ -758,12 +758,12 @@ int main(int argc, char** argv) {
             const double log_shards = targets.empty()
                 ? static_cast<double>(runner.k)
                 : aggregate_all_node_io(targets, runner.k, s_req, s_eff).all_nodes_logical_mean_shards;
-            const double enc_up_gbs = (static_cast<double>(runner.n) * static_cast<double>(s_eff)) /
+            const double enc_up_gbs = (static_cast<double>(runner.k) * static_cast<double>(s_req)) /
                                       static_cast<double>(std::max<uint64_t>(up_enc_ns, 1ULL));
             const double rep_up_gbs = static_cast<double>(s_eff) /
                                       static_cast<double>(std::max<uint64_t>(up_rep0_ns, 1ULL));
 #if LYNX_HAS_LESS_PATCH4
-            const double enc_ca_gbs = (static_cast<double>(runner.n) * static_cast<double>(s_eff)) /
+            const double enc_ca_gbs = (static_cast<double>(runner.k) * static_cast<double>(s_req)) /
                                       static_cast<double>(std::max<uint64_t>(cached_enc_ns, 1ULL));
             const double rep_ca_gbs = static_cast<double>(s_eff) /
                                       static_cast<double>(std::max<uint64_t>(ca_rep0_ns, 1ULL));

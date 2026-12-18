@@ -604,7 +604,7 @@ LYNX_NOINLINE void gf8_lincomb_neon(
         const std::size_t rem = bytes - off;
         const std::size_t len = (rem < kNeonStripBytes) ? rem : kNeonStripBytes;
         bool acc = accumulate;
-        const uint8_t* ptrs[4];
+        const uint8_t* ptrs[8] = {};
         uint8_t cf[4];
         std::size_t cnt = 0u;
         for (std::size_t k = 0u; k < src_count; ++k) {

@@ -761,7 +761,7 @@ inline bool run_ceph_lrc_isal_suite(
             }
 
             const AllNodeIoAggregate agg = aggregate_all_node_io(targets, code.k, s_req, s_eff);
-            const double enc_gbs = (static_cast<double>(code.n) * static_cast<double>(s_eff)) /
+            const double enc_gbs = (static_cast<double>(code.k) * static_cast<double>(s_req)) /
                                    static_cast<double>(std::max<uint64_t>(enc_ns, 1ULL));
             const double rep_gbs = static_cast<double>(s_eff) /
                                    static_cast<double>(std::max<uint64_t>(target0_ns, 1ULL));

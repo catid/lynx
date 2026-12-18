@@ -78,6 +78,10 @@ BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+([0-9a-fA-F]+)\s+<")
 ZMM_STACK_MOVE_RE = re.compile(
     r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd])\b"
 )
+EVEX_SCALAR_BROADCAST_OP_RE = re.compile(r"\{1to(?:2|4|8|16)\}")
+SCALAR_BROADCAST_MNEM_RE = re.compile(
+    r"^v(?:pbroadcast[bwdq]|broadcast[if]32x2|broadcasts[sd])\b"
+)
 RSP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rsp[^)]*\)")
 RBP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rbp[^)]*\)")
 ARM64_INSN_RE = re.compile(
@@ -782,7 +786,10 @@ def scan_avx512_hot_loop_zmm_spills(
             ):
                 innermost.append((lo, hi))
         has_rbp_frame = any(
-            (ins[1] in ("mov", "movq", "lea", "leaq") and "%rsp" in ins[2] and "%rbp" in ins[2])
+            (
+                (ins[1] in ("mov", "movq") and re.match(r"^(?:movq?\s+)?%rsp\s*,\s*%rbp\s*$", ins[2]))
+                or (ins[1] in ("lea", "leaq") and re.match(r"^(?:leaq?\s+)?[^,]*\(%rsp\)\s*,\s*%rbp\s*$", ins[2]))
+            )
             for ins in insns[:24]
         )
         seen_addrs: Set[int] = set()
@@ -801,10 +808,13 @@ def scan_avx512_hot_loop_zmm_spills(
                 is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
                     has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
                 )
+                is_scalar_bcast = bool(EVEX_SCALAR_BROADCAST_OP_RE.search(code)) or bool(
+                    SCALAR_BROADCAST_MNEM_RE.match(mnem)
+                )
                 if (
                     "%zmm" in code
                     and is_stack_op
-                    and ZMM_STACK_MOVE_RE.match(mnem)
+                    and not is_scalar_bcast
                 ):
                     seen_addrs.add(addr)
                     spills.append((fn_name, orig))
@@ -1615,6 +1625,37 @@ def run_self_test() -> int:
     idx_hits = scan_avx512_hot_loop_zmm_spills(indexed_spill_fixture)
     if len(idx_hits) != 2:
         failures.append(f"Expected 2 indexed %rsp/%rbp hot-loop spill hits, got {idx_hits}")
+
+    fused_evex_spill_fixture = [
+        (
+            "fused_evex_spill_kernel",
+            [
+                (0x00, "movq", "movq %rsp,%rbp", "movq %rsp,%rbp", "00: fp_setup"),
+                (0x10, "vgf2p8affineqb", "vgf2p8affineqb $0x0,-0x80(%rsp),%zmm2,%zmm1", "vgf2p8affineqb $0x0,-0x80(%rsp),%zmm2,%zmm1", "10: evex_affine_rsp"),
+                (0x18, "vpxorq", "vpxorq 0x40(%rbp),%zmm3,%zmm4", "vpxorq 0x40(%rbp),%zmm3,%zmm4", "18: evex_xor_rbp"),
+                (0x20, "vpternlogd", "vpternlogd $0x96,0x80(%rsp,%rax,1),%zmm5,%zmm6", "vpternlogd $0x96,0x80(%rsp,%rax,1),%zmm5,%zmm6", "20: evex_tern_idx"),
+                (0x28, "vpternlogd", "vpternlogd $0x96,0x20(%rsp){1to8},%zmm7,%zmm8", "vpternlogd $0x96,0x20(%rsp){1to8},%zmm7,%zmm8", "28: scalar_bcast_ok"),
+                (0x30, "vpbroadcastq", "vpbroadcastq 0x28(%rsp),%zmm9", "vpbroadcastq 0x28(%rsp),%zmm9", "30: vpbroadcastq_ok"),
+                (0x38, "jne", "jne 10", "jne 10 <fused_evex_spill_kernel+0x10>", "38: backedge"),
+            ],
+        ),
+        (
+            "rbp_not_frame_ptr_kernel",
+            [
+                (0x00, "movq", "movq 0x8(%rsp),%rbp", "movq 0x8(%rsp),%rbp", "00: rbp_data_load"),
+                (0x10, "vpxorq", "vpxorq %zmm1,%zmm2,%zmm0", "vpxorq %zmm1,%zmm2,%zmm0", "10: xor0"),
+                (0x18, "vpxorq", "vpxorq 0x40(%rbp),%zmm3,%zmm4", "vpxorq 0x40(%rbp),%zmm3,%zmm4", "18: rbp_heap_ptr_ok"),
+                (0x20, "jne", "jne 10", "jne 10 <rbp_not_frame_ptr_kernel+0x10>", "20: backedge"),
+            ],
+        ),
+    ]
+    fe_hits = scan_avx512_hot_loop_zmm_spills(fused_evex_spill_fixture)
+    if len(fe_hits) != 3 or [h[1].split(": ")[1] for h in fe_hits] != [
+        "evex_affine_rsp",
+        "evex_xor_rbp",
+        "evex_tern_idx",
+    ]:
+        failures.append(f"Expected exact 3 fused-EVEX spill hits (exempting {{1to8}}, vpbroadcastq & non-FP %rbp), got {fe_hits}")
 
     if find_arm64_objdump() is not None:
         import struct

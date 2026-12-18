@@ -124,7 +124,7 @@ struct ClayUncoupleParityQ4Args {
     uint32_t        dim_stride;
     uint8_t         coupling_c;
     uint8_t         use_nt_stores;
-    uint8_t         reserved[2];
+    uint8_t         reserved[2]; /* [0] bit0: compact_bp, bit2: defer sfence */
     uint8_t         row_scale[4]; /* {0,0,0,0} or {1,1,1,1} = identity; else pre-uncouple row norm */
     uint32_t        fiber_begin;  /* 0 = start at fiber 0 */
     uint32_t        fiber_end;    /* 0 = process through alpha / 4 */

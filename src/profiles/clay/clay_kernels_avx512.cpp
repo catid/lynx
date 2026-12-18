@@ -1177,7 +1177,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_avx512(
             }
         }
     }
-    if (did_nt) {
+    if (did_nt && ((args->reserved[0] & 4u) == 0u)) {
         _mm_sfence();
     }
 }
@@ -1277,6 +1277,9 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512(
             } else if (fargs->verify_nonzero != nullptr) {
                 uint64_t nz = 0u;
                 const std::size_t tot = (slen <= kSub) ? (16u * slen) : (16u * kSub);
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
                 for (std::size_t k = 0u; k + 8u <= tot; k += 8u) {
                     uint64_t v = 0u;
                     std::memcpy(&v, fbuf + k, 8u);

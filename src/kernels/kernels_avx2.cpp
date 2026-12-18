@@ -87,8 +87,8 @@ inline __m128i avx2_deint_mask128() noexcept {
 
 constexpr std::size_t kAvx2StripBytes      = 4096u;
 constexpr std::size_t kAvx2XorStripBytes   = 4096u;
-constexpr std::size_t kAvx2Gf16Strip       = 4096u;
-constexpr std::size_t kAvx2Gf16AccStride   = 2080u; /* 65*32B -> 0 4K aliasing */
+constexpr std::size_t kAvx2Gf16Strip       = 1024u;
+constexpr std::size_t kAvx2Gf16AccStride   = 544u;  /* 17*32B -> 0 4K aliasing, 6.0 KiB stack */
 constexpr std::size_t kAvx2Gf16R1Strip     = 8192u;
 constexpr std::size_t kAvx2Gf16R1Stride    = 4128u; /* 129*32B -> 0 4K aliasing */
 
@@ -1125,30 +1125,14 @@ LYNX_NOINLINE void gf16_muladd_avx2(
     avx2_gf16_tail(dst, src, k0, k1b, k01, i, n, true);
 }
 
-LYNX_NOINLINE void gf16_mul_add_batch_avx2(
+static LYNX_NOINLINE void avx2_gf16_batch_multi(
     const uint16_t*       matrix,
     std::size_t           rows,
     std::size_t           cols,
     const uint8_t* const* inputs,
     uint8_t* const*       outputs,
-    std::size_t           bytes,
+    std::size_t           n,
     bool                  accumulate) noexcept {
-    const std::size_t n = bytes & ~std::size_t(1u);
-    if (rows == 0u || n == 0u) return;
-    if (cols == 0u) {
-        if (!accumulate) {
-            for (std::size_t r = 0u; r < rows; ++r) std::memset(outputs[r], 0, n);
-        }
-        return;
-    }
-    if (rows == 1u) {
-        gf16_lincomb_avx2(outputs[0], inputs, matrix, cols, n, accumulate);
-        return;
-    }
-    if (n < 64u) {
-        avx2_gf16_matvec_tail(matrix, 0u, rows, cols, inputs, outputs, 0u, n, accumulate);
-        return;
-    }
 
     alignas(32) uint8_t acc_lo[4][kAvx2Gf16AccStride];
     alignas(32) uint8_t acc_hi[4][kAvx2Gf16AccStride];
@@ -1264,6 +1248,33 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx2(
             r += rb;
         }
     }
+}
+
+LYNX_NOINLINE void gf16_mul_add_batch_avx2(
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t* const*       outputs,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    const std::size_t n = bytes & ~std::size_t(1u);
+    if (rows == 0u || n == 0u) return;
+    if (cols == 0u) {
+        if (!accumulate) {
+            for (std::size_t r = 0u; r < rows; ++r) std::memset(outputs[r], 0, n);
+        }
+        return;
+    }
+    if (rows == 1u) {
+        gf16_lincomb_avx2(outputs[0], inputs, matrix, cols, n, accumulate);
+        return;
+    }
+    if (n < 64u) {
+        avx2_gf16_matvec_tail(matrix, 0u, rows, cols, inputs, outputs, 0u, n, accumulate);
+        return;
+    }
+    avx2_gf16_batch_multi(matrix, rows, cols, inputs, outputs, n, accumulate);
 }
 
 LYNX_NOINLINE void gf16_matvec_avx2(

@@ -296,6 +296,19 @@ LynxResult clay_engine_repair_single_mt(
     void*                 workspace,
     std::size_t           workspace_bytes) noexcept;
 
+std::size_t clay_engine_prepared_io_plan_bytes(
+    const ClayEnginePlan* plan,
+    uint32_t              num_erased) noexcept;
+
+LynxResult clay_engine_prepare_io_plan(
+    const ClayEnginePlan*                     plan,
+    const uint32_t*                           erased_nodes,
+    uint32_t                                  num_erased,
+    std::size_t                               subpacket_bytes,
+    const lynx_internal::io::CoalesceOutputs* io_plan,
+    void*                                     out_prepared,
+    std::size_t                               out_prepared_cap) noexcept;
+
 LynxResult clay_engine_repair_from_coalesced_mt(
     const ClayEnginePlan*                     plan,
     const uint32_t*                           erased_nodes,
@@ -309,7 +322,9 @@ LynxResult clay_engine_repair_from_coalesced_mt(
     const lynx_integrity_t*                   target_auth,
     const lynx_exec_t*                        exec,
     void*                                     workspace,
-    std::size_t                               workspace_bytes) noexcept;
+    std::size_t                               workspace_bytes,
+    bool                                      in_is_source_slots = true,
+    const void*                               prepared_io_plan   = nullptr) noexcept;
 
 LynxResult clay_engine_decode_mt(
     const ClayEnginePlan* plan,

@@ -40,7 +40,7 @@ if(LYNX_BUILD_BENCHMARKS)
             set(_lynx_bench_base_cxx_flags
                 -Wall -Wextra -Wpedantic -Wconversion -Wshadow
                 -fno-exceptions -fno-rtti -fno-lto
-                $<$<NOT:$<CONFIG:Debug>>:-O2>
+                $<$<CONFIG:>:-O2>
             )
             if(NOT DEFINED LYNX_WARNINGS_AS_ERRORS OR LYNX_WARNINGS_AS_ERRORS)
                 list(APPEND _lynx_bench_base_cxx_flags -Werror)

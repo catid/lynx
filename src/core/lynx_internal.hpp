@@ -601,6 +601,18 @@ void soa16_to_aos16_dispatch(
     const uint8_t* const* src_lanes,
     uint8_t* dst,
     std::size_t n_stripes) noexcept;
+bool gf16_lrc_fused_encode_fast(
+    LynxCpuIsa            isa,
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           num_groups,
+    const uint32_t*       group_sizes,
+    const uint8_t* const* data_in,
+    uint8_t* const*       local_out,
+    uint8_t* const*       global_out,
+    std::size_t           bytes,
+    uint8_t*              ws = nullptr,
+    std::size_t           ws_bytes = 0u) noexcept;
 
 /*
  * Alias-enforcing matvec entry points: validate non-null pointers, checked
@@ -788,6 +800,17 @@ void t16_cauchy145_avx512_gfni(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
+void gf16_lrc_fused_encode_avx512_gfni(
+    const uint16_t*       matrix,
+    std::size_t           rows,
+    std::size_t           num_groups,
+    const uint32_t*       group_sizes,
+    const uint8_t* const* data_in,
+    uint8_t* const*       local_out,
+    uint8_t* const*       global_out,
+    std::size_t           bytes,
+    uint8_t*              ws = nullptr,
+    std::size_t           ws_bytes = 0u) noexcept;
 #endif
 
 } // namespace lynx_internal

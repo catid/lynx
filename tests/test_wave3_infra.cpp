@@ -2915,6 +2915,126 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
 
     }
 
+    /* 8. Wave-1 R2 P1-1 & P1-2: Poisoned (0xA5) non-zeroed schedule MT LOCAL_XOR_1LOSS & GLOBAL_ROW_1LOSS
+     *    plus exact-sized (256..4098 B) LRC300/LRC301(32,4,4) encode boundary checks under ASan/UBSan. */
+    {
+        for (LynxProfile prof : {LYNX_LRC_MR_SUMRANK, LYNX_LRC_CAUCHY_OPT_DIST}) {
+            lynx_config_t cfg{};
+            cfg.struct_size = sizeof(cfg);
+            cfg.family      = LYNX_CODE_LRC;
+            cfg.profile     = prof;
+            cfg.layout      = LYNX_LAYOUT_LINEAR;
+            cfg.k = 16u; cfg.r = 4u; cfg.l = 2u; cfg.shard_bytes = 65536u;
+
+            lynx_info_t info{}; info.struct_size = sizeof(info);
+            CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 describe");
+            AlignedBuf pmem(info.plan_bytes);
+            LynxPlan* pl = nullptr;
+            CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
+                       "W1-R2 plan_create");
+
+            const uint32_t n = info.n;
+            const uint32_t par = n - cfg.k;
+            std::vector<std::vector<uint8_t>> sh(n, std::vector<uint8_t>(65536u));
+            for (uint32_t i = 0u; i < cfg.k; ++i) {
+                for (std::size_t j = 0u; j < 65536u; ++j) sh[i][j] = static_cast<uint8_t>((i * 41u + j * 17u) & 0xFFu);
+            }
+            std::vector<lynx_ro_t> dro(cfg.k);
+            std::vector<lynx_rw_t> prw(par);
+            for (uint32_t i = 0u; i < cfg.k; ++i) dro[i] = {sh[i].data(), 65536u};
+            for (uint32_t i = 0u; i < par; ++i)   prw[i] = {sh[cfg.k + i].data(), 65536u};
+
+            lynx_need_t en{}; en.struct_size = sizeof(en);
+            CHECK_TRUE(lynx_requirements(pl, LYNX_OP_ENCODE, nullptr, nullptr, 8u, n, &en) == LYNX_SUCCESS, "W1-R2 enc req");
+            AlignedBuf ews(en.workspace_bytes ? en.workspace_bytes : 64u);
+            lynx_exec_t eex = pool8.make_exec(ews.ptr, ews.bytes);
+            lynx_in_t ein{sizeof(ein), LYNX_EXACT_SLOTS, dro.data(), cfg.k, nullptr, 0u, nullptr};
+            lynx_out_t eout{sizeof(eout), 0u, prw.data(), par, nullptr, 0u};
+            CHECK_TRUE(lynx_encode(pl, &ein, &eout, &eex) == LYNX_SUCCESS, "W1-R2 8T encode");
+
+            /* Test both LOCAL_XOR_1LOSS (node 0) and GLOBAL_ROW_1LOSS (node k+l = 18) with 0xA5-poisoned storage! */
+            for (uint32_t fnode : {0u, 18u}) {
+                lynx_repair_request_t rreq{};
+                rreq.struct_size = sizeof(rreq);
+                rreq.objective   = LYNX_MIN_BYTES;
+                rreq.trust       = LYNX_TRUST_INPUTS;
+                rreq.route       = LYNX_DIRECT;
+                rreq.unavailable.words[0] = (1ULL << fnode);
+                rreq.wanted.words[0]      = (1ULL << fnode);
+
+                lynx_build_t b{}; b.struct_size = sizeof(b); b.mode = LYNX_BOUND;
+                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, "W1-R2 BOUND");
+                AlignedBuf sc(b.scratch_bytes ? b.scratch_bytes : 64u);
+                std::memset(sc.ptr, 0xA5, sc.bytes);
+                b.mode = LYNX_MEASURE; b.scratch = {sc.ptr, b.scratch_bytes};
+                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, "W1-R2 MEASURE");
+                AlignedBuf st(b.storage_bytes ? b.storage_bytes : 64u);
+                std::memset(st.ptr, 0xA5, st.bytes); /* Non-zeroed poisoned schedule storage! */
+                std::memset(sc.ptr, 0x5A, sc.bytes);
+                b.mode = LYNX_BUILD; b.storage = {st.ptr, b.storage_bytes};
+                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS && b.plan != nullptr, "W1-R2 BUILD");
+
+                lynx_io_info_t io{}; io.struct_size = sizeof(io);
+                CHECK_TRUE(lynx_io_plan_info(b.plan, &io) == LYNX_SUCCESS, "W1-R2 io_plan_info");
+                std::vector<lynx_ro_t> sro(io.source_count);
+                for (std::size_t s = 0u; s < io.source_count; ++s) {
+                    sro[s] = {sh[io.sources[s].node].data() + io.sources[s].off, static_cast<std::size_t>(io.sources[s].len)};
+                }
+                std::vector<uint8_t> rec(65536u, 0xEEu);
+                lynx_rw_t rrw{rec.data(), 65536u};
+                lynx_need_t rn{}; rn.struct_size = sizeof(rn);
+                CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, b.plan, nullptr, 8u, io.source_count + 1u, &rn) == LYNX_SUCCESS,
+                           "W1-R2 rep req");
+                AlignedBuf rws(rn.workspace_bytes ? rn.workspace_bytes : 64u);
+                std::memset(rws.ptr, 0xA5, rws.bytes);
+                lynx_exec_t rex = pool8.make_exec(rws.ptr, rws.bytes);
+                lynx_in_t rin{sizeof(rin), LYNX_SOURCE_SLOTS, sro.data(), sro.size(), nullptr, 0u, &io.binding_hash};
+                lynx_out_t rout{sizeof(rout), 0u, &rrw, 1u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(pl, b.plan, &rin, &rout, &rex) == LYNX_SUCCESS, "W1-R2 poisoned 8T repair");
+                CHECK_TRUE(rec == sh[fnode], "W1-R2 poisoned 8T repair bit-exact");
+                lynx_io_plan_destroy(b.plan);
+            }
+            lynx_plan_destroy(pl);
+        }
+
+        /* Exact-sized heap buffers (256 B, 640 B, 896 B, 4098 B non-256B tail) for P1-1 prefetch bounds! */
+        for (LynxProfile prof : {LYNX_LRC_MR_SUMRANK, LYNX_LRC_CAUCHY_OPT_DIST}) {
+            for (std::size_t sb : {std::size_t{256u}, std::size_t{640u}, std::size_t{896u}, std::size_t{4160u}}) {
+                lynx_config_t cfg{};
+                cfg.struct_size = sizeof(cfg);
+                cfg.family      = LYNX_CODE_LRC;
+                cfg.profile     = prof;
+                cfg.layout      = LYNX_LAYOUT_LINEAR;
+                cfg.k = 32u; cfg.r = 4u; cfg.l = 4u; cfg.shard_bytes = sb;
+                lynx_info_t info{}; info.struct_size = sizeof(info);
+                CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 exact describe");
+                AlignedBuf pmem(info.plan_bytes);
+                LynxPlan* pl = nullptr;
+                CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
+                           "W1-R2 exact plan");
+                std::vector<std::vector<uint8_t>> dsh(32u), psh(8u);
+                std::vector<lynx_ro_t> dro(32u);
+                std::vector<lynx_rw_t> prw(8u);
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    dsh[i].resize(sb, static_cast<uint8_t>(0x33u ^ i));
+                    dro[i] = {dsh[i].data(), sb};
+                }
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    psh[i].resize(sb, 0xCCu);
+                    prw[i] = {psh[i].data(), sb};
+                }
+                lynx_need_t en{}; en.struct_size = sizeof(en);
+                CHECK_TRUE(lynx_requirements(pl, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 40u, &en) == LYNX_SUCCESS, "W1-R2 exact req");
+                AlignedBuf ews(en.workspace_bytes ? en.workspace_bytes : 64u);
+                lynx_exec_t eex{}; eex.struct_size = sizeof(eex); eex.workers = 1u; eex.workspace = {ews.ptr, ews.bytes};
+                lynx_in_t ein{sizeof(ein), LYNX_EXACT_SLOTS, dro.data(), 32u, nullptr, 0u, nullptr};
+                lynx_out_t eout{sizeof(eout), 0u, prw.data(), 8u, nullptr, 0u};
+                CHECK_TRUE(lynx_encode(pl, &ein, &eout, &eex) == LYNX_SUCCESS, "W1-R2 exact encode");
+                lynx_plan_destroy(pl);
+            }
+        }
+    }
+
     /* 7. P1-LX-STK-01..05 (B-P1-3 & B-P1-4): Execute Clay/Cyclic/LRC inside real 128 KiB OS pthread stacks! */
 #if defined(__linux__) && !LYNX_HAS_ACTIVE_SANITIZER
     g_128k_pthread_spawn_failures.store(0u, std::memory_order_relaxed);

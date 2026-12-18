@@ -3367,6 +3367,90 @@ LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&            
         target_outs, subpacket_bytes, ws, ws_bytes, out_planes_read);
 }
 
+bool t16_carve_helper_planes_ws(void*               ws,
+                                size_t              ws_bytes,
+                                T16HelperPlaneRow** out_planes,
+                                void**              out_sub_ws,
+                                size_t*             out_sub_ws_bytes) noexcept {
+    const size_t req = t16_simd_repair_ws_bytes();
+    if (ws == nullptr || ws_bytes < req) {
+        return false;
+    }
+    static constexpr size_t kGridRaw   = static_cast<size_t>(kT16N) * sizeof(T16HelperPlaneRow);
+    static constexpr size_t kGridBytes = align64(kGridRaw);
+    size_t rem_ws = ws_bytes;
+    uint8_t* const base = align_ptr64(ws, &rem_ws);
+    if (base == nullptr || rem_ws <= kGridBytes || (rem_ws - kGridBytes) < kT16InternalRepairWsBytes) {
+        return false;
+    }
+    auto* const planes = static_cast<T16HelperPlaneRow*>(memmove(base, base, kGridRaw));
+    memset(planes, 0, kGridRaw);
+    *out_planes       = planes;
+    *out_sub_ws       = base + kGridBytes;
+    *out_sub_ws_bytes = rem_ws - kGridBytes;
+    return true;
+}
+
+LynxResult t16_repair_single_planes_subws(const FlatT16Plan&                plan,
+                                          const lynx_internal::KernelTable& kt,
+                                          uint32_t                          target_ext,
+                                          const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                          uint8_t*                          target_out,
+                                          size_t                            subpacket_bytes,
+                                          void*                             sub_ws,
+                                          size_t                            sub_ws_bytes,
+                                          uint32_t*                         out_planes_read) noexcept {
+    return t16_repair_single_planes_core(
+        plan, kt, target_ext, helper_planes, target_out, subpacket_bytes, sub_ws, sub_ws_bytes, out_planes_read);
+}
+
+LynxResult t16_repair_two_cross_group_planes_subws(const FlatT16Plan&                plan,
+                                                   const lynx_internal::KernelTable& kt,
+                                                   uint32_t                          target1_ext,
+                                                   uint32_t                          target2_ext,
+                                                   const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                   uint8_t*                          target1_out,
+                                                   uint8_t*                          target2_out,
+                                                   size_t                            subpacket_bytes,
+                                                   void*                             sub_ws,
+                                                   size_t                            sub_ws_bytes,
+                                                   uint32_t*                         out_planes_read) noexcept {
+    return t16_repair_two_cross_group_planes_core(
+        plan, kt, target1_ext, target2_ext, helper_planes,
+        target1_out, target2_out, subpacket_bytes, sub_ws, sub_ws_bytes, out_planes_read);
+}
+
+LynxResult t16_repair_two_same_group_planes_subws(const FlatT16Plan&                plan,
+                                                  const lynx_internal::KernelTable& kt,
+                                                  uint32_t                          target1_ext,
+                                                  uint32_t                          target2_ext,
+                                                  const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                  uint8_t*                          target1_out,
+                                                  uint8_t*                          target2_out,
+                                                  size_t                            subpacket_bytes,
+                                                  void*                             sub_ws,
+                                                  size_t                            sub_ws_bytes,
+                                                  uint32_t*                         out_planes_read) noexcept {
+    return t16_repair_two_same_group_planes_core(
+        plan, kt, target1_ext, target2_ext, helper_planes,
+        target1_out, target2_out, subpacket_bytes, sub_ws, sub_ws_bytes, out_planes_read);
+}
+
+LynxResult t16_repair_distinct_groups_planes_subws(const FlatT16Plan&                plan,
+                                                   const lynx_internal::KernelTable& kt,
+                                                   const uint32_t*                   targets_ext,
+                                                   uint32_t                          target_count,
+                                                   const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                   uint8_t* const*                   target_outs,
+                                                   size_t                            subpacket_bytes,
+                                                   void*                             sub_ws,
+                                                   size_t                            sub_ws_bytes,
+                                                   uint32_t*                         out_planes_read) noexcept {
+    return t16_repair_distinct_groups_planes_core(
+        plan, kt, targets_ext, target_count, helper_planes,
+        target_outs, subpacket_bytes, sub_ws, sub_ws_bytes, out_planes_read);
+}
+
 namespace {
 
 // Fast unchecked sub-K dispatch: carves helper_planes[80][16] (10,240 B) from ws

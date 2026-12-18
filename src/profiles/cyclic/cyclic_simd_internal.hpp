@@ -174,6 +174,59 @@ LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&            
                                                   size_t                            ws_bytes,
                                                   uint32_t*                         out_planes_read) noexcept;
 
+using T16HelperPlaneRow = const uint8_t*[kT16Alpha];
+
+bool t16_carve_helper_planes_ws(void*               ws,
+                                size_t              ws_bytes,
+                                T16HelperPlaneRow** out_planes,
+                                void**              out_sub_ws,
+                                size_t*             out_sub_ws_bytes) noexcept;
+
+LynxResult t16_repair_single_planes_subws(const FlatT16Plan&                plan,
+                                          const lynx_internal::KernelTable& kt,
+                                          uint32_t                          target_ext,
+                                          const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                          uint8_t*                          target_out,
+                                          size_t                            subpacket_bytes,
+                                          void*                             sub_ws,
+                                          size_t                            sub_ws_bytes,
+                                          uint32_t*                         out_planes_read = nullptr) noexcept;
+
+LynxResult t16_repair_two_cross_group_planes_subws(const FlatT16Plan&                plan,
+                                                   const lynx_internal::KernelTable& kt,
+                                                   uint32_t                          target1_ext,
+                                                   uint32_t                          target2_ext,
+                                                   const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                   uint8_t*                          target1_out,
+                                                   uint8_t*                          target2_out,
+                                                   size_t                            subpacket_bytes,
+                                                   void*                             sub_ws,
+                                                   size_t                            sub_ws_bytes,
+                                                   uint32_t*                         out_planes_read = nullptr) noexcept;
+
+LynxResult t16_repair_two_same_group_planes_subws(const FlatT16Plan&                plan,
+                                                  const lynx_internal::KernelTable& kt,
+                                                  uint32_t                          target1_ext,
+                                                  uint32_t                          target2_ext,
+                                                  const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                  uint8_t*                          target1_out,
+                                                  uint8_t*                          target2_out,
+                                                  size_t                            subpacket_bytes,
+                                                  void*                             sub_ws,
+                                                  size_t                            sub_ws_bytes,
+                                                  uint32_t*                         out_planes_read = nullptr) noexcept;
+
+LynxResult t16_repair_distinct_groups_planes_subws(const FlatT16Plan&                plan,
+                                                   const lynx_internal::KernelTable& kt,
+                                                   const uint32_t*                   targets_ext,
+                                                   uint32_t                          target_count,
+                                                   const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+                                                   uint8_t* const*                   target_outs,
+                                                   size_t                            subpacket_bytes,
+                                                   void*                             sub_ws,
+                                                   size_t                            sub_ws_bytes,
+                                                   uint32_t*                         out_planes_read = nullptr) noexcept;
+
 LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                plan,
                                            const lynx_internal::KernelTable& kt,
                                            const uint8_t* const*             shards,

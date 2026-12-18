@@ -1161,7 +1161,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_avx2_gfni(
             }
         }
     }
-    if (did_nt) {
+    if (did_nt && ((args->reserved[0] & 4u) == 0u)) {
         _mm_sfence();
     }
 }

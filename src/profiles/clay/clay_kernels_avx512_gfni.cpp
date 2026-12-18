@@ -2051,7 +2051,7 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_avx512_gfni(
             }
         }
     }
-    if (did_nt) {
+    if (did_nt && ((args->reserved[0] & 4u) == 0u)) {
         _mm_sfence();
     }
 }
@@ -2075,7 +2075,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512_gfni(
         return;
     }
     const uint32_t step = 4u * s;
-    constexpr std::size_t kSub = 128u;
+    constexpr std::size_t kSub = 256u;
     alignas(64) uint8_t fbuf[16u * kSub];
 
     ClayEncodeGroupQ4Args lg[3]{};

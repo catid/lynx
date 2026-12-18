@@ -1078,8 +1078,12 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
     size_t                                    sub_bytes,
     void*                                     backend_ws,
     size_t                                    backend_ws_bytes) noexcept {
-    const uint8_t* helper_planes[kT16N][kT16Alpha];
-    memset(helper_planes, 0, sizeof(helper_planes));
+    detail::T16HelperPlaneRow* helper_planes = nullptr;
+    void*                      sub_ws        = nullptr;
+    size_t                     sub_ws_bytes  = 0u;
+    if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes)) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
     const uint64_t sb = static_cast<uint64_t>(sub_bytes);
     for (size_t e = 0u; e < io_plan->exact_count; ++e) {
         const lynx_range_t& er = io_plan->exact[e];
@@ -1109,9 +1113,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
                 }
             }
         }
-        return detail::t16_repair_single_planes_simd(
-            plan.impl.t16, *plan.kt, t, helper_planes, out_targets[0],
-            sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+        return detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, out_targets[0],
+            sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     if (target_count >= 3u) {
@@ -1135,9 +1138,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
                 }
             }
         }
-        return detail::t16_repair_distinct_groups_planes_simd(
-            plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
-            out_targets, sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+        return detail::t16_repair_distinct_groups_planes_subws(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
+            out_targets, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     const uint32_t t1 = targets_local[0];
@@ -1158,9 +1160,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
                 }
             }
         }
-        return detail::t16_repair_two_cross_group_planes_simd(
-            plan.impl.t16, *plan.kt, t1, t2, helper_planes, out_targets[0], out_targets[1],
-            sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+        return detail::t16_repair_two_cross_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, out_targets[0], out_targets[1],
+            sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     uint16_t masks[kT16N];
@@ -1176,9 +1177,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
             }
         }
     }
-    return detail::t16_repair_two_same_group_planes_simd(
-        plan.impl.t16, *plan.kt, t1, t2, helper_planes, out_targets[0], out_targets[1],
-        sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+    return detail::t16_repair_two_same_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, out_targets[0], out_targets[1],
+        sub_bytes, sub_ws, sub_ws_bytes, nullptr);
 }
 
 // Out-of-line fast direct-mapped dispatcher so its [kMaxNodes] index arrays never stack
@@ -1246,7 +1246,12 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                                                       size_t                  sub_bytes,
                                                       void*                   backend_ws,
                                                       size_t                  backend_ws_bytes) noexcept {
-    const uint8_t* helper_planes[kT16N][kT16Alpha];
+    detail::T16HelperPlaneRow* helper_planes = nullptr;
+    void*                      sub_ws        = nullptr;
+    size_t                     sub_ws_bytes  = 0u;
+    if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes)) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
     if (target_count == 1u) {
         const uint32_t t = targets_local[0];
         const uint32_t g = t16_ext_group(t);
@@ -1260,9 +1265,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                 helper_planes[j][pl] = need ? row[pl] : nullptr;
             }
         }
-        return detail::t16_repair_single_planes_simd(
-            plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
-            sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+        return detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
+            sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     if (target_count >= 3u) {
@@ -1285,9 +1289,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                 helper_planes[j][pl] = need ? row[pl] : nullptr;
             }
         }
-        return detail::t16_repair_distinct_groups_planes_simd(
-            plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
-            staged, sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+        return detail::t16_repair_distinct_groups_planes_subws(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
+            staged, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     const uint32_t t1 = targets_local[0];
@@ -1307,9 +1310,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                 helper_planes[j][pl] = need ? row[pl] : nullptr;
             }
         }
-        return detail::t16_repair_two_cross_group_planes_simd(
-            plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-            sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+        return detail::t16_repair_two_cross_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+            sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     uint16_t masks[kT16N];
@@ -1324,9 +1326,8 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
             helper_planes[j][pl] = need ? row[pl] : nullptr;
         }
     }
-    return detail::t16_repair_two_same_group_planes_simd(
-        plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-        sub_bytes, backend_ws, backend_ws_bytes, nullptr);
+    return detail::t16_repair_two_same_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+        sub_bytes, sub_ws, sub_ws_bytes, nullptr);
 }
 
 } // namespace
@@ -2176,8 +2177,13 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
     LynxResult rec_rc = LYNX_INTERNAL_ERROR;
 
     if ((target_count == 1u || target_count == 2u || t16_dist_subk) && is_t16_profile(plan.profile)) {
-        // Shared helper_planes table across 1- and 2-target T16 repair keeps Clang -O0 frame < 16 KiB!
-        const uint8_t* helper_planes[kT16N][kT16Alpha];
+        // Carve helper_planes[80][16] (10,240 B) directly from backend_ws (<= 12,288 B stack cap).
+        detail::T16HelperPlaneRow* helper_planes = nullptr;
+        void*                      sub_ws        = nullptr;
+        size_t                     sub_ws_bytes  = 0u;
+        if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes)) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
         uint32_t planes_read = 0u;
         if (target_count == 1u) {
             const uint32_t t = targets_local[0];
@@ -2191,9 +2197,8 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
                     }
                 }
             }
-            rec_rc = detail::t16_repair_single_planes_simd(
-                plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
-                sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
+            rec_rc = detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
+                sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
         } else if (target_count >= 3u) {
             for (uint32_t j = 0u; j < kT16N; ++j) {
                 const bool is_peer = (((t16_dist_gmask >> t16_ext_group(j)) & 1u) != 0u);
@@ -2205,9 +2210,8 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
                         : nullptr;
                 }
             }
-            rec_rc = detail::t16_repair_distinct_groups_planes_simd(
-                plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
-                staged, sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
+            rec_rc = detail::t16_repair_distinct_groups_planes_subws(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
+                staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
         } else {
             const uint32_t t1 = targets_local[0];
             const uint32_t t2 = targets_local[1];
@@ -2224,9 +2228,8 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
                             : nullptr;
                     }
                 }
-                rec_rc = detail::t16_repair_two_cross_group_planes_simd(
-                    plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-                    sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
+                rec_rc = detail::t16_repair_two_cross_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+                    sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
             } else {
                 uint16_t masks[kT16N];
                 build_t16_same_group_plane_masks(t1, t2, masks);
@@ -2238,9 +2241,8 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
                             : nullptr;
                     }
                 }
-                rec_rc = detail::t16_repair_two_same_group_planes_simd(
-                    plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-                    sub_bytes, backend_ws, backend_ws_bytes, &planes_read);
+                rec_rc = detail::t16_repair_two_same_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+                    sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
             }
         }
         logical_bytes_read = static_cast<uint64_t>(planes_read) * static_cast<uint64_t>(sub_bytes);

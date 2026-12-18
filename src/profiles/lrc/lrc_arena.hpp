@@ -58,8 +58,10 @@ struct LrcPlan {
     uint32_t        reserved;
 
     /* Precomputed global generator coefficients (row-major [r][k]): */
-    uint8_t         c8[4][256];       /* GF(2^8) profiles: 300(h<=2, q<=16), 301 */
-    uint16_t        c16[4][256];      /* GF(2^16) profiles: 300(h>=3 or wide q=256) */
+    union {
+        uint8_t     c8[4][256];       /* GF(2^8) profiles: 300(h<=2, q<=16), 301 */
+        uint16_t    c16[4][256];      /* GF(2^16) profiles: 300(h>=3 or wide q=256) */
+    };
 
     /* Sum-Rank 300 metadata for Zero-Search Inverse-Frobenius locator: */
     uint16_t        sr_W[4][4];
