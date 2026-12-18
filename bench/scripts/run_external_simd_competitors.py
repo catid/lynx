@@ -229,7 +229,13 @@ def main() -> int:
 
     bench_dir = Path(__file__).resolve().parent.parent
     work_dir = Path(args.work_dir).resolve()
-    isal_root = Path(args.isal_root).resolve()
+    if args.only in ("all", "less"):
+        if not args.isal_root or not (Path(args.isal_root).resolve() / "include").is_dir():
+            raise SystemExit(
+                "ERROR: --isal-root <prefix> (or $LYNX_ISAL_ROOT) pointing to a valid Intel ISA-L install "
+                "(<prefix>/include) is required when building official LESS."
+            )
+    isal_root = Path(args.isal_root).resolve() if args.isal_root else work_dir
     work_dir.mkdir(parents=True, exist_ok=True)
 
     out_dir: Path | None = Path(args.out_dir).resolve() if args.out_dir else None

@@ -434,6 +434,12 @@ static_assert(
     rabin_irreducible_gf256_pow2<2u>(CeGf256PolyMod<2u>{{0x23u, 1u, 1u}}),
     "E_2 modulus z^2 + z + 0x23 must be irreducible over GF(2^8) 0x11D");
 static_assert(
+    rabin_irreducible_gf256_pow2<2u>(CeGf256PolyMod<2u>{{0x27u, 1u, 1u}}),
+    "E_2 modulus z^2 + z + 0x27 (FLAT64_R6 k in [11,16] ASR-RS Flat4) must be irreducible over GF(2^8) 0x11D");
+static_assert(
+    rabin_irreducible_gf256_pow2<2u>(CeGf256PolyMod<2u>{{0x2Bu, 1u, 1u}}),
+    "E_2 modulus z^2 + z + 0x2B (SHARED16_R6 k > 10 ASR-RS) must be irreducible over GF(2^8) 0x11D");
+static_assert(
     rabin_irreducible_gf256_pow2<4u>(CeGf256PolyMod<4u>{{0x06u, 0u, 1u, 1u, 1u}}),
     "E_4 modulus u^4 + u^3 + u^2 + 0x06 must be irreducible over GF(2^8) 0x11D");
 static_assert(

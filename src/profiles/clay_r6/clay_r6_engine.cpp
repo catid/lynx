@@ -172,6 +172,52 @@ bool invert_matrix_6x6(const uint8_t in_m[36], uint8_t out_inv[36]) noexcept {
     return true;
 }
 
+/*
+ * Build exact systematic 6 x K generator matrix for Augmented Self-Reciprocal RS
+ * (ASR-RS, r = 6) over GF(2^8) (0x11D, alpha = 2):
+ *   g_5(x) = x^5 + 206 x^4 + 230 x^3 + 230 x^2 + 206 x + 1 (roots alpha^{-2..+2}),
+ *   P_5 = C_5(alpha^3 = 0x08).
+ * Verified 100% Exact MDS (0 singular minors across all 14+6, 16+6, 18+6, 24+6).
+ *
+ * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
+ * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ */
+void build_asr_rs_generator(uint32_t cols, uint8_t out_G[6][24]) noexcept {
+    static constexpr uint8_t kC1   = 206u; /* 0xCE */
+    static constexpr uint8_t kC2   = 230u; /* 0xE6 */
+    static constexpr uint8_t kBeta = 8u;   /* alpha^3 = 0x08 */
+    static constexpr uint8_t kB1   = 8u;
+    static constexpr uint8_t kB2   = 64u;
+    static constexpr uint8_t kB3   = 58u;
+    static constexpr uint8_t kB4   = 205u;
+    static constexpr uint8_t kB5   = 38u;
+
+    for (uint32_t j = 0u; j < cols; ++j) {
+        uint8_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, acc = 0u;
+        for (uint32_t t = 0u; t < cols; ++t) {
+            const uint8_t d  = (t == j) ? 1u : 0u;
+            const uint8_t f  = static_cast<uint8_t>(d ^ p4);
+            const uint8_t t1 = gf_mul(kC1, f);
+            const uint8_t t2 = gf_mul(kC2, f);
+            p4  = static_cast<uint8_t>(p3 ^ t1);
+            p3  = static_cast<uint8_t>(p2 ^ t2);
+            p2  = static_cast<uint8_t>(p1 ^ t2);
+            p1  = static_cast<uint8_t>(p0 ^ t1);
+            p0  = f;
+            acc = static_cast<uint8_t>(gf_mul(kBeta, acc) ^ d);
+        }
+        const uint8_t p5 = static_cast<uint8_t>(
+            gf_mul(kB5, acc) ^ gf_mul(kB4, p4) ^ gf_mul(kB3, p3) ^
+            gf_mul(kB2, p2)  ^ gf_mul(kB1, p1) ^ p0);
+        out_G[0][j] = p0;
+        out_G[1][j] = p1;
+        out_G[2][j] = p2;
+        out_G[3][j] = p3;
+        out_G[4][j] = p4;
+        out_G[5][j] = p5;
+    }
+}
+
 /* General n x n GF(2^8) matrix inversion using caller-arena scratch aug [n * 2 * n]. */
 bool invert_matrix_arena(
     uint32_t       n,
@@ -721,6 +767,14 @@ void flat64_encode_comp_range(
         ws->l1_p[0], ws->l1_p[1], ws->l1_p[2],
         ws->l1_p[3], ws->l1_p[4], ws->l1_p[5]
     };
+    uint8_t G_comp[6 * 24];
+    if (plan->k != 10u) {
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            for (uint32_t j = 0u; j < plan->k; ++j) {
+                G_comp[r * plan->k + j] = plan->G[r][j];
+            }
+        }
+    }
     for (std::size_t b_off = b0; b_off < b1; b_off += kFlatEncTileBytes) {
         const std::size_t blk = (b1 - b_off < kFlatEncTileBytes) ? (b1 - b_off) : kFlatEncTileBytes;
         for (uint32_t t = 0u; t < alpha_comp; ++t) {
@@ -738,13 +792,9 @@ void flat64_encode_comp_range(
             }
             if (plan->k == 10u) {
                 kt->xorsym_20mul_10to6(d_in, l1_ptrs, blk, false);
+            } else if (plan->k > 10u && clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+                clay_r6_asr_rs_for_isa(kt->isa)(d_in, plan->k, l1_ptrs, 6u, G_comp, blk, false, false);
             } else {
-                uint8_t G_comp[6 * 24];
-                for (uint32_t r = 0u; r < 6u; ++r) {
-                    for (uint32_t j = 0u; j < plan->k; ++j) {
-                        G_comp[r * plan->k + j] = plan->G[r][j];
-                    }
-                }
                 run_matvec(kt, 6u, plan->k, G_comp, d_in, l1_ptrs, blk, false, false);
             }
             flat64_apply_twist_and_store(
@@ -1322,6 +1372,12 @@ void flat64_repair1_comp_range(
     const uint32_t km1 = plan->k - 1u;
     const uint32_t p_slot_base = (ci == 0u) ? 0u : 6u;
 
+    uint8_t G_comp_r1[6 * 24];
+    if (plan->k > 10u) {
+        for (uint32_t r = 0u; r < a; ++r) {
+            for (uint32_t j = 0u; j < plan->k; ++j) G_comp_r1[r * plan->k + j] = plan->G[r][j];
+        }
+    }
     for (std::size_t b_off = b0; b_off < b1; b_off += kFlatEncTileBytes) {
         const std::size_t blk = (b1 - b_off < kFlatEncTileBytes) ? (b1 - b_off) : kFlatEncTileBytes;
 
@@ -1364,6 +1420,13 @@ void flat64_repair1_comp_range(
             for (uint32_t p = 0u; p < a; ++p) {
                 lynx_internal::xor_dispatch(ws->rhs[p], ws->tmp_xs[p], blk);
             }
+        } else if (plan->k > 10u && clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+            const uint8_t* d_all[24];
+            for (uint32_t j = 0u; j < plan->k; ++j) {
+                d_all[j] = (j == f) ? nullptr : (node_plane_ptrs[j * plan->alpha + p_slot_base + gf] + b_off);
+            }
+            uint8_t* rhs_ptrs[6] = {ws->rhs[0], ws->rhs[1], ws->rhs[2], ws->rhs[3], ws->rhs[4], ws->rhs[5]};
+            clay_r6_asr_rs_for_isa(kt->isa)(d_all, plan->k, rhs_ptrs, a, G_comp_r1, blk, true, false);
         } else {
             const uint8_t* surv_in[24];
             uint32_t sc = 0u;
@@ -1740,6 +1803,12 @@ void flat64_repair2_comp_range(
     const uint32_t g2  = cp.g2;
     const uint32_t km2 = plan->k - 2u;
     const uint32_t p_slot_base = (ci == 0u) ? 0u : 6u;
+    uint8_t G_comp_r2[6 * 24];
+    if (plan->k > 10u) {
+        for (uint32_t r = 0u; r < a; ++r) {
+            for (uint32_t j = 0u; j < plan->k; ++j) G_comp_r2[r * plan->k + j] = plan->G[r][j];
+        }
+    }
 
     for (std::size_t b_off = b0; b_off < b1; b_off += kFlatDecTileBytes) {
         const std::size_t blk = (b1 - b_off < kFlatDecTileBytes) ? (b1 - b_off) : kFlatDecTileBytes;
@@ -1793,6 +1862,18 @@ void flat64_repair2_comp_range(
                     lynx_internal::xor_dispatch(rdst, ws->tmp_xs[p], blk);
                 }
             }
+        } else if (plan->k > 10u && clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+            const uint8_t* d1_all[24];
+            const uint8_t* d2_all[24];
+            for (uint32_t j = 0u; j < plan->k; ++j) {
+                const bool er = (j == rp.f1 || j == rp.f2);
+                d1_all[j] = er ? nullptr : (node_plane_ptrs[j * plan->alpha + p_slot_base + g1] + b_off);
+                d2_all[j] = er ? nullptr : (node_plane_ptrs[j * plan->alpha + p_slot_base + g2] + b_off);
+            }
+            uint8_t* r1_ptrs[6] = {ws->rhs1[0], ws->rhs1[1], ws->rhs1[2], ws->rhs1[3], ws->rhs1[4], ws->rhs1[5]};
+            uint8_t* r2_ptrs[6] = {ws->rhs2[0], ws->rhs2[1], ws->rhs2[2], ws->rhs2[3], ws->rhs2[4], ws->rhs2[5]};
+            clay_r6_asr_rs_for_isa(kt->isa)(d1_all, plan->k, r1_ptrs, a, G_comp_r2, blk, true, false);
+            clay_r6_asr_rs_for_isa(kt->isa)(d2_all, plan->k, r2_ptrs, a, G_comp_r2, blk, true, false);
         } else {
             const uint8_t* s1_in[24];
             const uint8_t* s2_in[24];
@@ -2212,6 +2293,11 @@ void shared16_encode_range(
                 }
                 if (k0 == 10u) {
                     kt->xorsym_20mul_10to6(in_p, out_p, blk, false);
+                } else if (clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+                    for (uint32_t c = 0u; c < k0; ++c) {
+                        if (in_p[c] == ws->zero_tile) in_p[c] = nullptr;
+                    }
+                    clay_r6_asr_rs_for_isa(kt->isa)(in_p, k0, out_p, 6u, G_m, blk, false, false);
                 } else {
                     run_matvec(kt, 6u, k0, G_m, in_p, out_p, blk, false, false);
                 }
@@ -2249,6 +2335,11 @@ void shared16_encode_range(
                 }
                 if (k0 == 10u) {
                     kt->xorsym_20mul_10to6(in_p, out_p, blk, false);
+                } else if (clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+                    for (uint32_t c = 0u; c < k0; ++c) {
+                        if (in_p[c] == ws->zero_tile) in_p[c] = nullptr;
+                    }
+                    clay_r6_asr_rs_for_isa(kt->isa)(in_p, k0, out_p, 6u, G_m, blk, false, false);
                 } else {
                     run_matvec(kt, 6u, k0, G_m, in_p, out_p, blk, false, false);
                 }
@@ -2331,6 +2422,11 @@ void build_mother_to_ext_map(const ClayR6EnginePlan* plan, int32_t m_to_ext[24])
     for (uint32_t r = 0u; r < 6u; ++r) m_to_ext[plan->k0_mother + r] = static_cast<int32_t>(plan->k + r);
 }
 
+inline uint8_t mother_h_sys(const ClayR6EnginePlan* plan, uint32_t r, uint32_t col) noexcept {
+    if (col < plan->k0_mother) return plan->G[r][col];
+    return (col - plan->k0_mother == r) ? 1u : 0u;
+}
+
 uint32_t select_shared16_rep1_partner_group(
     const ClayR6EnginePlan* plan,
     uint32_t                gf,
@@ -2396,11 +2492,11 @@ bool build_shared16_rep1_plan(
     }
     if (fc != k0) return false;
 
-    /* Invert 6x6 Consecutive Vandermonde V_{E6}[r, c] = E6[c]^r: */
+    /* Invert 6x6 systematic parity-check submatrix H_{E6} = [G | I_6]_{E6}: */
     uint8_t VE[36], VEi[36];
     for (uint32_t r = 0u; r < 6u; ++r) {
         for (uint32_t c = 0u; c < 6u; ++c) {
-            VE[r * 6u + c] = gf_pow(static_cast<uint8_t>(E6[c]), r);
+            VE[r * 6u + c] = mother_h_sys(plan, r, E6[c]);
         }
     }
     if (!invert_matrix_6x6(VE, VEi)) return false;
@@ -2409,9 +2505,9 @@ bool build_shared16_rep1_plan(
     for (uint32_t row = 0u; row < 4u; ++row) {
         for (uint32_t c = 0u; c < k0; ++c) {
             uint8_t acc = 0u;
-            const uint8_t x = static_cast<uint8_t>(rp->FE[c]);
+            const uint32_t col_m = rp->FE[c];
             for (uint32_t r = 0u; r < 6u; ++r) {
-                acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[row * 6u + r], gf_pow(x, r)));
+                acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[row * 6u + r], mother_h_sys(plan, r, col_m)));
             }
             rp->M4[row * k0 + c] = acc;
             if (k0 == 10u) M4_10[row][c] = acc;
@@ -2715,7 +2811,7 @@ bool build_shared16_dec6_plan(
     uint8_t VE[36], VEi[36];
     for (uint32_t r = 0u; r < 6u; ++r) {
         for (uint32_t c = 0u; c < 6u; ++c) {
-            VE[r * 6u + c] = gf_pow(static_cast<uint8_t>(pl->E[c]), r);
+            VE[r * 6u + c] = mother_h_sys(plan, r, pl->E[c]);
         }
     }
     if (!invert_matrix_6x6(VE, VEi)) return false;
@@ -2724,9 +2820,9 @@ bool build_shared16_dec6_plan(
     for (uint32_t r = 0u; r < 6u; ++r) {
         for (uint32_t c = 0u; c < k0; ++c) {
             uint8_t acc = 0u;
-            const uint8_t x = static_cast<uint8_t>(pl->FE[c]);
+            const uint32_t col_m = pl->FE[c];
             for (uint32_t q = 0u; q < 6u; ++q) {
-                acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[r * 6u + q], gf_pow(x, q)));
+                acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[r * 6u + q], mother_h_sys(plan, q, col_m)));
             }
             pl->R_E[r * k0 + c] = acc;
             if (k0 == 10u) R_10[r][c] = acc;
@@ -4277,7 +4373,7 @@ bool build_shared16_rep2_plan(
             uint8_t VE[36], VEi[36];
             for (uint32_t r = 0u; r < 6u; ++r) {
                 for (uint32_t c = 0u; c < 6u; ++c) {
-                    VE[r * 6u + c] = gf_pow(static_cast<uint8_t>(E6[c]), r);
+                    VE[r * 6u + c] = mother_h_sys(plan, r, E6[c]);
                 }
             }
             if (!invert_matrix_6x6(VE, VEi)) {
@@ -4289,9 +4385,9 @@ bool build_shared16_rep2_plan(
             for (uint32_t row = 0u; row < 6u; ++row) {
                 for (uint32_t c = 0u; c < k0; ++c) {
                     uint8_t acc = 0u;
-                    const uint8_t x = static_cast<uint8_t>(FE[c]);
+                    const uint32_t col_m = FE[c];
                     for (uint32_t r = 0u; r < 6u; ++r) {
-                        acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[row * 6u + r], gf_pow(x, r)));
+                        acc = static_cast<uint8_t>(acc ^ gf_mul(VEi[row * 6u + r], mother_h_sys(plan, r, col_m)));
                     }
                     R_E[row][c] = acc;
                     if (k0 == 10u) R_E10[row][c] = acc;
@@ -4449,7 +4545,7 @@ bool build_shared16_rep2_plan(
                 uint8_t VE[36], VEi[36];
                 for (uint32_t r = 0u; r < 6u; ++r) {
                     for (uint32_t c = 0u; c < 6u; ++c) {
-                        VE[r * 6u + c] = gf_pow(static_cast<uint8_t>(E[c]), r);
+                        VE[r * 6u + c] = mother_h_sys(plan, r, E[c]);
                     }
                 }
                 if (!invert_matrix_6x6(VE, VEi)) return false;
@@ -4458,7 +4554,7 @@ bool build_shared16_rep2_plan(
                     uint8_t acc = 0u;
                     for (uint32_t r = 0u; r < 6u; ++r) {
                         acc = static_cast<uint8_t>(
-                            acc ^ gf_mul(VEi[r], gf_pow(static_cast<uint8_t>(col_m), r)));
+                            acc ^ gf_mul(VEi[r], mother_h_sys(plan, r, col_m)));
                     }
                     return acc;
                 };
@@ -4971,29 +5067,49 @@ LynxResult clay_r6_engine_init(
         p.n_mother     = 4u * p.t_groups;
         p.k0_mother    = p.n_mother - 6u;
         p.L16          = cfg->shard_bytes / 16u;
-        p.a0_6         = 0x20u;
-        p.a0_4         = 0x20u;
-        p.inv_a0_6     = gf_inv(0x20u);
+        /*
+         * Coupled E_2 = GF(2^8)[z]/(z^2 + z + a0) parameter:
+         *   - k0_mother == 10 (k <= 10, Vandermonde XorSym): a0 = 0x20 (8,008 / 8,008 full-rank).
+         *   - k0_mother > 10  (k > 10, ASR-RS): a0 = 0x2B (38,760 / 38,760 on 14+6 & 134,596 / 134,596
+         *     on 18+6 full-rank; avoids the 2/134,596 coupled-SCC root collision of ASR-RS at a0 = 0x20).
+         */
+        const uint8_t sh_a0 = (p.k0_mother > 10u) ? 0x2Bu : 0x20u;
+        p.a0_6         = sh_a0;
+        p.a0_4         = sh_a0;
+        p.inv_a0_6     = gf_inv(sh_a0);
         p.inv_a0_4     = p.inv_a0_6;
 
-        /* Generator G = V_P^{-1} * V_D on Mother [0 .. n_mother - 1], P = [k0 .. n_mother - 1]: */
-        uint8_t VP[36], VPi[36];
-        for (uint32_t r = 0u; r < 6u; ++r) {
-            for (uint32_t c = 0u; c < 6u; ++c) {
-                VP[r * 6u + c] = gf_pow(static_cast<uint8_t>(p.k0_mother + c), r);
+        /*
+         * Generator G on Mother [0 .. n_mother - 1]:
+         *   - k0_mother == 10 (k <= 10): exact Vandermonde V_P^{-1} * V_D (preserves XorSym Pair10!).
+         *   - k0_mother > 10  (k > 10):  Augmented Self-Reciprocal RS (ASR-RS, 3 constants).
+         * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+         */
+        if (p.k0_mother > 10u) {
+            build_asr_rs_generator(p.k0_mother, p.G);
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t j = 0u; j < p.k; ++j) p.V_sys[r][j] = p.G[r][j];
+                for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
             }
-        }
-        if (!invert_matrix_6x6(VP, VPi)) return LYNX_INTERNAL_ERROR;
-        for (uint32_t r = 0u; r < 6u; ++r) {
-            for (uint32_t c = 0u; c < p.k0_mother; ++c) {
-                uint8_t acc = 0u;
-                for (uint32_t q = 0u; q < 6u; ++q) {
-                    acc = static_cast<uint8_t>(acc ^ gf_mul(VPi[r * 6u + q], gf_pow(static_cast<uint8_t>(c), q)));
+        } else {
+            uint8_t VP[36], VPi[36];
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t c = 0u; c < 6u; ++c) {
+                    VP[r * 6u + c] = gf_pow(static_cast<uint8_t>(p.k0_mother + c), r);
                 }
-                p.G[r][c] = acc;
             }
-            for (uint32_t j = 0u; j < p.k; ++j) p.V_sys[r][j] = p.G[r][j];
-            for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
+            if (!invert_matrix_6x6(VP, VPi)) return LYNX_INTERNAL_ERROR;
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t c = 0u; c < p.k0_mother; ++c) {
+                    uint8_t acc = 0u;
+                    for (uint32_t q = 0u; q < 6u; ++q) {
+                        acc = static_cast<uint8_t>(acc ^ gf_mul(VPi[r * 6u + q], gf_pow(static_cast<uint8_t>(c), q)));
+                    }
+                    p.G[r][c] = acc;
+                }
+                for (uint32_t j = 0u; j < p.k; ++j) p.V_sys[r][j] = p.G[r][j];
+                for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
+            }
         }
 
         /* Initialize physical <-> logical plane maps for all mother nodes 0 .. n_mother - 1: */
@@ -5070,7 +5186,8 @@ LynxResult clay_r6_engine_init(
             p_start        = 16u;
             p.symbol_bytes = 2u;
             p.a0_6         = 0x20u;
-            p.a0_4         = 0x23u;
+            /* a0_4 = 0x27 achieves 74,613 / 74,613 full-rank under ASR-RS (avoiding 0x23's 1/74,613 collision). */
+            p.a0_4         = 0x27u;
         } else {
             p_start        = 24u;
             p.symbol_bytes = 4u;
@@ -5080,24 +5197,37 @@ LynxResult clay_r6_engine_init(
         p.inv_a0_6 = gf_inv(p.a0_6);
         p.inv_a0_4 = gf_inv(p.a0_4);
 
-        /* Prefix-shortened Consecutive Vandermonde: D = [0 .. k-1], P = [p_start .. p_start+5]: */
-        uint8_t VP[36], VPi[36];
-        for (uint32_t r = 0u; r < 6u; ++r) {
-            for (uint32_t c = 0u; c < 6u; ++c) {
-                VP[r * 6u + c] = gf_pow(static_cast<uint8_t>(p_start + c), r);
+        /*
+         * Generator G for FLAT64_R6:
+         *   - k <= 10: exact Vandermonde V_P^{-1} * V_D (preserves XorSym Pair10!).
+         *   - k > 10:  Augmented Self-Reciprocal RS (ASR-RS, 3 constants, exact MDS up to 24+6).
+         * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+         */
+        if (p.k > 10u) {
+            build_asr_rs_generator(p.k, p.G);
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t j = 0u; j < p.k; ++j) p.V_sys[r][j] = p.G[r][j];
+                for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
             }
-        }
-        if (!invert_matrix_6x6(VP, VPi)) return LYNX_INTERNAL_ERROR;
-        for (uint32_t r = 0u; r < 6u; ++r) {
-            for (uint32_t j = 0u; j < p.k; ++j) {
-                uint8_t acc = 0u;
-                for (uint32_t q = 0u; q < 6u; ++q) {
-                    acc = static_cast<uint8_t>(acc ^ gf_mul(VPi[r * 6u + q], gf_pow(static_cast<uint8_t>(j), q)));
+        } else {
+            uint8_t VP[36], VPi[36];
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t c = 0u; c < 6u; ++c) {
+                    VP[r * 6u + c] = gf_pow(static_cast<uint8_t>(p_start + c), r);
                 }
-                p.G[r][j]     = acc;
-                p.V_sys[r][j] = acc;
             }
-            for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
+            if (!invert_matrix_6x6(VP, VPi)) return LYNX_INTERNAL_ERROR;
+            for (uint32_t r = 0u; r < 6u; ++r) {
+                for (uint32_t j = 0u; j < p.k; ++j) {
+                    uint8_t acc = 0u;
+                    for (uint32_t q = 0u; q < 6u; ++q) {
+                        acc = static_cast<uint8_t>(acc ^ gf_mul(VPi[r * 6u + q], gf_pow(static_cast<uint8_t>(j), q)));
+                    }
+                    p.G[r][j]     = acc;
+                    p.V_sys[r][j] = acc;
+                }
+                for (uint32_t q = 0u; q < 6u; ++q) p.V_sys[r][p.k + q] = (r == q) ? 1u : 0u;
+            }
         }
         for (uint32_t nd = 0u; nd < p.n; ++nd) {
             for (uint32_t z = 0u; z < 10u; ++z) {

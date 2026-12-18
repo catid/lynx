@@ -222,6 +222,7 @@ fn format_common_key(
     alpha: usize,
     isa_actual: &str,
     cache_regime: &str,
+    seed: u64,
     fmask: &str,
     fclass: &str,
     target_node: Option<usize>,
@@ -229,8 +230,8 @@ fn format_common_key(
 ) -> String {
     let tn = target_node.map(|v| v.to_string()).unwrap_or_default();
     let tg = target_group.map(|v| v.to_string()).unwrap_or_default();
-    format!(
-        "{},{},{},blk_0,{},{},{},{},{},{},{},,{},{},{},spool_clay_rs,{},{},spool_clay,,GF256_TAPE,8,{},AUTO,{},1,{},987,1,0,0,{},{},{},{},MEASURED,,,,,OK,",
+    let ck = format!(
+        "{},{},{},blk_0,{},{},{},{},{},{},{},,{},{},{},spool_clay_rs,{},{},spool_clay,,GF256_TAPE,8,{},AUTO,{},1,{},{},1,0,0,{},{},{},{},MEASURED,,,,OK,",
         SCHEMA_VERSION,
         run_id,
         cell_id,
@@ -249,11 +250,28 @@ fn format_common_key(
         alpha,
         isa_actual,
         cache_regime,
+        seed,
         fmask,
         fclass,
         tn,
         tg
-    )
+    );
+    assert_eq!(
+        ck.split(',').count(),
+        common_key_header().split(',').count(),
+        "CommonKey column count mismatch (expected 41)"
+    );
+    ck
+}
+
+fn write_checked_csv_row(bw: &mut BufWriter<File>, expected_cols: usize, row: &str) {
+    let cols = row.split(',').count();
+    assert_eq!(
+        cols, expected_cols,
+        "CSV column count mismatch: got {} vs header {}",
+        cols, expected_cols
+    );
+    writeln!(bw, "{}", row).unwrap();
 }
 
 fn median_ns(samples: &mut [u64]) -> u64 {
@@ -380,7 +398,8 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
             let s_target = ((s_req + align - 1) / align) * align;
             let raw_data_len = sp.k * (s_target as usize);
             let mut data = vec![0u8; raw_data_len];
-            fill_payload(&mut data, ((sp.k as u64) << 16) ^ ((sp.m as u64) << 8) ^ (sp.d as u64));
+            let seed_tag: u64 = ((sp.k as u64) << 16) ^ ((sp.m as u64) << 8) ^ (sp.d as u64);
+            fill_payload(&mut data, seed_tag);
 
             let chunk_bytes = clay.chunk_size(data.len());
             let s_eff = chunk_bytes as u64;
@@ -421,13 +440,13 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                     alpha,
                     isa_actual,
                     cache_regime,
+                    seed_tag,
                     "0",
                     "encode",
                     None,
                     None,
                 );
-                writeln!(
-                    bw,
+                let row5 = format!(
                     "{},encode,warm_plan,1,{},{},{},0,0,0,0,{},,,,,,{}",
                     ck,
                     (clay.n as u64) * s_eff,
@@ -435,8 +454,9 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                     enc_ns,
                     (clay.n as u64) * s_eff,
                     kat_hex
-                )
-                .unwrap();
+                );
+                assert_eq!(row5.split(',').nth(57).unwrap_or(""), kat_hex);
+                write_checked_csv_row(bw, 58, &row5);
             }
 
             // Full m-erasure MDS decode check (erase nodes 0..m).
@@ -494,13 +514,13 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                             alpha,
                             isa_actual,
                             "io_geometry",
+                            seed_tag,
                             &fmask,
                             "single",
                             Some(target),
                             Some(g_star),
                         );
-                        writeln!(
-                            bw,
+                        let row1 = format!(
                             "{},{},4096,0,0,131072,{},{},{},{},{},{},{},{},{},{}",
                             ck,
                             hio.helper_node,
@@ -514,8 +534,8 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                             hio.extents_exact,
                             hio.extents_coalesced,
                             hio.nvme_split_cmds
-                        )
-                        .unwrap();
+                        );
+                        write_checked_csv_row(bw, 56, &row1);
                     }
                 }
 
@@ -593,13 +613,13 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                                 alpha,
                                 isa_actual,
                                 cache_regime,
+                                seed_tag,
                                 "0x1",
                                 "single",
                                 Some(0),
                                 Some(0),
                             );
-                            writeln!(
-                                bw,
+                            let row2 = format!(
                                 "{},repair_single,warm_plan,1,{},{},{},{},{},0,{},{},1,4096,8,131072,,,,,,,",
                                 ck,
                                 tot_log + s_eff,
@@ -609,8 +629,12 @@ hot_path_alloc_peak_bytes,hot_path_retained_bytes,kat_sha256_prefix",
                                 rep0_exec_ns,
                                 tot_ns,
                                 s_eff
-                            )
-                            .unwrap();
+                            );
+                            assert_eq!(
+                                row2.split(',').nth(50).unwrap_or("0").parse::<u64>().unwrap(),
+                                tot_ns
+                            );
+                            write_checked_csv_row(bw, 63, &row2);
                         }
                     }
                 }

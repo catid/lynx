@@ -417,8 +417,8 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 2048u;
             out.plan_bytes      = 8192u;
             out.field_tag       = 0x0000011Du;
-            out.ring_param      = 0x00000020u;
-            out.generator_tag   = 0x00060001u;
+            out.ring_param      = (t <= 4u) ? 0x00000020u : 0x0000002Bu;
+            out.generator_tag   = (t <= 4u) ? 0x00060001u : 0x00060002u;
             out.group_tag       = 4u * t;
             break;
         }
@@ -454,8 +454,8 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 4096u;
             out.plan_bytes      = 8192u;
             out.field_tag       = 0x0000011Du;
-            out.ring_param      = (cfg.k <= 10u) ? 0x00200020u : ((cfg.k <= 16u) ? 0x00230020u : 0x00040006u);
-            out.generator_tag   = (p_start << 8u) | 1u;
+            out.ring_param      = (cfg.k <= 10u) ? 0x00200020u : ((cfg.k <= 16u) ? 0x00270020u : 0x00040006u);
+            out.generator_tag   = (cfg.k <= 10u) ? ((p_start << 8u) | 1u) : ((p_start << 8u) | 2u);
             out.group_tag       = 0x00060004u;
             break;
         }

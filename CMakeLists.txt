@@ -14,6 +14,7 @@ option(LYNX_BUILD_TESTS "Build Lynx ABI, unit, and C/C++ API verification tests"
 option(LYNX_BUILD_SHARED "Build liblynx shared library with strict 47-symbol export map" ON)
 option(LYNX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(LYNX_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(LYNX_BUILD_FUZZERS "Build Clang libFuzzer targets (fuzz/fuzz_lynx_*.cpp) with ASan+UBSan" OFF)
 option(LYNX_INSTALL "Enable CMake install targets" ON)
 set(LYNX_PGO_MODE "OFF" CACHE STRING
     "Deterministic Multi-ISA -fno-lto PGO mode: OFF, GENERATE (or GEN), or USE")
@@ -111,7 +112,16 @@ else()
     list(APPEND LYNX_COMMON_CXX_FLAGS $<$<NOT:$<CONFIG:Debug>>:-O2>)
     list(APPEND LYNX_COMMON_C_FLAGS $<$<NOT:$<CONFIG:Debug>>:-O2>)
 
-    if(LYNX_ENABLE_SANITIZERS)
+    if(LYNX_BUILD_FUZZERS)
+        if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            message(FATAL_ERROR "LYNX_BUILD_FUZZERS=ON requires Clang (-fsanitize=fuzzer)")
+        endif()
+        set(LYNX_SANITIZER_FLAGS
+            -fsanitize=fuzzer-no-link,address,undefined
+            -fno-omit-frame-pointer
+            -fno-sanitize-recover=all
+        )
+    elseif(LYNX_ENABLE_SANITIZERS)
         set(LYNX_SANITIZER_FLAGS
             -fsanitize=address,undefined
             -fno-omit-frame-pointer
@@ -559,6 +569,9 @@ include(cmake/track_clay_r6.cmake OPTIONAL)
 include(cmake/track_cyclic.cmake OPTIONAL)
 include(cmake/track_lrc.cmake OPTIONAL)
 include(cmake/track_bench.cmake OPTIONAL)
+if(LYNX_BUILD_FUZZERS)
+    include(cmake/fuzz.cmake)
+endif()
 
 # ----------------------------------------------------------------------------
 # Unit, ABI & API Tests (CTest)

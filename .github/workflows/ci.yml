@@ -91,6 +91,24 @@ jobs:
           cmake --build build-asan -j
           ctest --test-dir build-asan --output-on-failure
 
+  libfuzzer-smoke:
+    name: Linux x86-64 (Clang libFuzzer Smoke + ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, Build & Smoke-Run 3/3 libFuzzer Targets
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLYNX_BUILD_TESTS=OFF -DLYNX_BUILD_SHARED=OFF -DLYNX_BUILD_FUZZERS=ON -DLYNX_WARNINGS_AS_ERRORS=ON
+          cmake --build build-fuzz --target fuzz_lynx_wire_and_describe fuzz_lynx_a2_io fuzz_lynx_c_api -j
+          ctest --test-dir build-fuzz -R "^fuzz_lynx_.*_smoke$" --no-tests=error --output-on-failure
+
   install-consumer:
     name: CMake Install & Relocated Consumer Smoke
     runs-on: ubuntu-24.04
@@ -108,8 +126,7 @@ jobs:
           mkdir -p consumer
           cat > consumer/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.22)
-          project(lynx_consumer LANGUAGES C CXX)
-          find_package(Threads REQUIRED)
+          project(lynx_consumer LANGUAGES C)
           find_package(lynx CONFIG REQUIRED)
           add_executable(app main.c)
           target_link_libraries(app PRIVATE lynx::lynx_shared)

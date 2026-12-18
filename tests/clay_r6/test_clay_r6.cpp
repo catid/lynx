@@ -2819,6 +2819,38 @@ void test_exhaustive_all_mothers_mds_certificate() {
         uint32_t d4 = 0u;
         REQUIRE(!cert_check_flat64_pattern_vsys(V_cau, 16u, 2u, 0x20u, 0x20u, E_bad, &d6, &d4));
     }
+    /*
+     * Negative controls C & D + real-payload 6-loss recovery locks on ASR-RS (k > 10):
+     *   - Under ASR-RS on SHARED16 18+6, naive a0 = 0x20 is singular at E = {0, 3, 5, 13, 18, 22},
+     *     whereas production a0 = 0x2B is nonsingular and recovers bit-for-bit on real payloads.
+     *   - Under ASR-RS on FLAT64 16+6, naive a0_4 = 0x23 is singular at E = {0, 5, 9, 10, 14, 20},
+     *     whereas production a0_4 = 0x27 is nonsingular and recovers bit-for-bit on real payloads.
+     */
+    {
+        const lynx_config_t cfg18 = lynx::make_shared16_r6_config(18u, 32768u);
+        lynx_info_t info18 = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg18, nullptr, LYNX_ISA_AUTO, &info18) == LYNX_SUCCESS);
+        lynx_clay_r6::ClayR6EnginePlan ep18{};
+        REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg18, LYNX_ISA_AUTO, info18.wire_hash, &ep18) == LYNX_SUCCESS);
+        REQUIRE(ep18.a0_6 == 0x2Bu);
+        const uint32_t E_sh_col[6] = {0u, 3u, 5u, 13u, 18u, 22u};
+        REQUIRE(cert_check_shared16_pattern(ep18, E_sh_col) != 0u);
+        lynx_clay_r6::ClayR6EnginePlan ep18_bad = ep18;
+        ep18_bad.a0_6 = 0x20u;
+        ep18_bad.inv_a0_6 = cert_gf8_inv(0x20u);
+        REQUIRE(cert_check_shared16_pattern(ep18_bad, E_sh_col) == 0u);
+
+        const lynx_config_t cfg16 = lynx::make_flat64_r6_config(16u, 32768u);
+        lynx_info_t info16 = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg16, nullptr, LYNX_ISA_AUTO, &info16) == LYNX_SUCCESS);
+        lynx_clay_r6::ClayR6EnginePlan ep16{};
+        REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg16, LYNX_ISA_AUTO, info16.wire_hash, &ep16) == LYNX_SUCCESS);
+        REQUIRE(ep16.a0_6 == 0x20u && ep16.a0_4 == 0x27u);
+        const uint32_t E_fl_col[6] = {0u, 5u, 9u, 10u, 14u, 20u};
+        uint32_t d6 = 0u, d4 = 0u;
+        REQUIRE(cert_check_flat64_pattern_vsys(ep16.V_sys, 16u, 2u, 0x20u, 0x27u, E_fl_col, &d6, &d4));
+        REQUIRE(!cert_check_flat64_pattern_vsys(ep16.V_sys, 16u, 2u, 0x20u, 0x23u, E_fl_col, &d6, &d4));
+    }
 
     struct MotherSpec {
         const char* label;
@@ -2842,7 +2874,7 @@ void test_exhaustive_all_mothers_mds_certificate() {
     const unsigned hw = std::thread::hardware_concurrency();
     const uint32_t nth = (hw == 0u) ? 4u : ((hw > 8u) ? 8u : hw);
     std::size_t grand_total = 0u;
-    std::size_t wide_802984 = 0u;
+    std::size_t wide_841744 = 0u;
 
     for (uint32_t si = 0u; si < 6u; ++si) {
         const MotherSpec& sp = specs[si];
@@ -2936,12 +2968,12 @@ void test_exhaustive_all_mothers_mds_certificate() {
         std::printf("...\n");
 
         grand_total += total;
-        if (si == 2u || si == 4u || si == 5u) {
-            wide_802984 += total;
+        if (si == 1u || si == 2u || si == 4u || si == 5u) {
+            wide_841744 += total;
         }
     }
 
-    REQUIRE(wide_802984 == 802984u);
+    REQUIRE(wide_841744 == 841744u);
     REQUIRE(grand_total == 857760u);
 
     uint8_t gmd[32]{};
@@ -2951,9 +2983,9 @@ void test_exhaustive_all_mothers_mds_certificate() {
         std::snprintf(&ghex[2u * b_i], 3u, "%02x", gmd[b_i]);
     }
     static constexpr const char* kExpectedGlobalMdsCertSha256 =
-        "883176b3cb8151bc6ad071462c276453e4419bc759a458e0d8b97339955702f9";
+        "79d0f4d4f7d8a47c3bebed8ff0b4f8a580c74cfab83ceff1fa31671496854a08";
     std::printf("  [MDS-CERT] ALL 6 MOTHERS VERIFIED (%zu total, %zu wide >10+6) | cert_sha256=%s\n",
-                grand_total, wide_802984, ghex);
+                grand_total, wide_841744, ghex);
     REQUIRE(std::strcmp(ghex, kExpectedGlobalMdsCertSha256) == 0);
 }
 
@@ -2961,7 +2993,7 @@ void test_exhaustive_all_mothers_mds_certificate() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--mds-mothers") == 0) {
-        std::printf("[clay_r6_mds_mothers] Exhaustive 6-mother MDS rank & SHA-256 certificate (857,760 patterns, incl. 802,984 >10+6)...\n");
+        std::printf("[clay_r6_mds_mothers] Exhaustive 6-mother MDS rank & SHA-256 certificate (857,760 patterns, incl. 841,744 >10+6)...\n");
         test_exhaustive_all_mothers_mds_certificate();
         std::printf("[clay_r6_mds_mothers] ALL TESTS PASSED (%" PRIu64 " assertions verified, 0 failures)!\n", g_checks);
         return 0;

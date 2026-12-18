@@ -123,17 +123,20 @@ public:
 #elif defined(__linux__) || defined(__APPLE__)
         const char* env_so = std::getenv("LYNX_ISAL_SO");
         const char* env_root = std::getenv("LYNX_ISAL_ROOT");
+        const bool explicit_so = (env_so != nullptr && env_so[0] != '\0');
+        const bool explicit_root = (env_root != nullptr && env_root[0] != '\0');
         std::vector<std::string> candidates;
-        if (env_so != nullptr && env_so[0] != '\0') {
+        if (explicit_so) {
             candidates.emplace_back(env_so);
-        }
-        if (env_root != nullptr && env_root[0] != '\0') {
+        } else if (explicit_root) {
             candidates.push_back(std::string(env_root) + "/lib/libisal.so");
             candidates.push_back(std::string(env_root) + "/lib64/libisal.so");
             candidates.push_back(std::string(env_root) + "/lib/libisal.so.2");
+            candidates.push_back(std::string(env_root) + "/lib64/libisal.so.2");
+        } else {
+            candidates.emplace_back("libisal.so.2");
+            candidates.emplace_back("libisal.so");
         }
-        candidates.emplace_back("libisal.so.2");
-        candidates.emplace_back("libisal.so");
 
         for (const std::string& path : candidates) {
             void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -143,12 +146,10 @@ public:
             void* s_init = ::dlsym(h, "ec_init_tables");
             void* s_enc = ::dlsym(h, "ec_encode_data");
             void* s_xor = ::dlsym(h, "xor_gen");
-            if (s_init != nullptr && s_enc != nullptr) {
+            if (s_init != nullptr && s_enc != nullptr && s_xor != nullptr) {
                 std::memcpy(&init_tables_fn_, &s_init, sizeof(init_tables_fn_));
                 std::memcpy(&encode_data_fn_, &s_enc, sizeof(encode_data_fn_));
-                if (s_xor != nullptr) {
-                    std::memcpy(&xor_gen_fn_, &s_xor, sizeof(xor_gen_fn_));
-                }
+                std::memcpy(&xor_gen_fn_, &s_xor, sizeof(xor_gen_fn_));
                 dl_handle_ = h;
                 available_ = true;
                 sym_has_avx512_gfni_ = (::dlsym(h, "ec_encode_data_avx512_gfni") != nullptr);
@@ -156,6 +157,9 @@ public:
                 break;
             }
             ::dlclose(h);
+        }
+        if ((explicit_so || explicit_root) && !available_) {
+            explicit_override_failed_ = true;
         }
 #endif
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -255,14 +259,21 @@ public:
             return;
         }
 
-        if (!available_ && !allow_scalar_) {
+        if (explicit_override_failed_ || !allow_scalar_ || mat == nullptr) {
             std::fprintf(
                 stderr,
-                "[IsalEcEngine] FATAL: Intel ISA-L is unavailable; refusing silent scalar fallback "
-                "(link ISA-L via -DLYNX_ISAL_ROOT=<prefix> / LYNX_ISAL_SO=<path>, or pass --allow-scalar).\n");
+                "[IsalEcEngine] FATAL: refusing non-ISA-L encode_matrix fallback "
+                "(available=%d, explicit_override_failed=%d, allow_scalar=%d, gftbls=%p, len=%zu, k=%u, rows=%u).\n",
+                available_ ? 1 : 0,
+                explicit_override_failed_ ? 1 : 0,
+                allow_scalar_ ? 1 : 0,
+                static_cast<const void*>(gftbls),
+                len,
+                k_in,
+                rows_out);
             std::abort();
         }
-        // Scalar 0x11D fallback (only reached with explicit --allow-scalar or len < 32 on non-GFNI CPUs).
+        // Scalar 0x11D fallback (strictly reachable ONLY with explicit --allow-scalar).
         for (uint32_t r = 0U; r < rows_out; ++r) {
             std::memset(dsts[r], 0, len);
             for (uint32_t c = 0U; c < k_in; ++c) {
@@ -290,26 +301,50 @@ public:
             std::memcpy(dst, srcs[0], len);
             return;
         }
-        if (available_ && num_srcs <= kMaxStackInputs && len <= 0x7FFFFFFFU) {
+        if (available_ && !explicit_override_failed_ && num_srcs <= kMaxStackInputs && len <= 0x7FFFFFFFU) {
             bool aligned32 = ((reinterpret_cast<uintptr_t>(dst) & 31U) == 0U);
             for (uint32_t i = 0U; i < num_srcs && aligned32; ++i) {
                 aligned32 = ((reinterpret_cast<uintptr_t>(srcs[i]) & 31U) == 0U);
             }
-            if (xor_gen_fn_ != nullptr && aligned32 && len >= 64U) {
+            if (aligned32 && len >= 64U) {
+                if (xor_gen_fn_ == nullptr) {
+                    std::fprintf(stderr, "[IsalEcEngine] FATAL: ISA-L xor_gen symbol missing.\n");
+                    std::abort();
+                }
                 void* ptrs[kMaxStackInputs + 1U];
                 for (uint32_t i = 0U; i < num_srcs; ++i) {
                     ptrs[i] = const_cast<uint8_t*>(srcs[i]);
                 }
                 ptrs[num_srcs] = dst;
-                if (xor_gen_fn_(static_cast<int>(num_srcs + 1U), static_cast<int>(len), ptrs) == 0) {
-                    return;
+                const int xrc = xor_gen_fn_(static_cast<int>(num_srcs + 1U), static_cast<int>(len), ptrs);
+                if (xrc != 0) {
+                    std::fprintf(
+                        stderr,
+                        "[IsalEcEngine] FATAL: ISA-L xor_gen failed (rc=%d, vects=%u, len=%zu).\n",
+                        xrc,
+                        num_srcs + 1U,
+                        len);
+                    std::abort();
                 }
+                return;
             }
             if (len >= 32U || has_avx512_gfni_) {
                 uint8_t* d_one[1] = {dst};
                 encode_matrix(len, num_srcs, 1U, ones_row_.data(), ones_gftbls_.data(), srcs, d_one);
                 return;
             }
+        }
+        if (explicit_override_failed_ || !allow_scalar_) {
+            std::fprintf(
+                stderr,
+                "[IsalEcEngine] FATAL: refusing non-ISA-L xor_regions scalar fallback "
+                "(available=%d, explicit_override_failed=%d, allow_scalar=%d, len=%zu, num_srcs=%u).\n",
+                available_ ? 1 : 0,
+                explicit_override_failed_ ? 1 : 0,
+                allow_scalar_ ? 1 : 0,
+                len,
+                num_srcs);
+            std::abort();
         }
         std::memcpy(dst, srcs[0], len);
         for (uint32_t i = 1U; i < num_srcs; ++i) {
@@ -319,6 +354,13 @@ public:
 
     bool verify_self_test(bool allow_scalar = false) const {
         allow_scalar_ = allow_scalar;
+        if (explicit_override_failed_) {
+            std::fprintf(
+                stderr,
+                "[IsalEcEngine] FATAL: explicit LYNX_ISAL_SO / LYNX_ISAL_ROOT failed to load valid ISA-L "
+                "(ec_init_tables + ec_encode_data + xor_gen required).\n");
+            return false;
+        }
         if (!available_ && !allow_scalar) {
             std::fprintf(
                 stderr,
@@ -337,27 +379,50 @@ public:
         std::vector<uint8_t> tbls;
         init_tables(kIn, rOut, mat.data(), tbls);
 
-        for (size_t len : {size_t{1U}, size_t{31U}, size_t{64U}, size_t{256U}, size_t{4096U}}) {
-            std::vector<std::vector<uint8_t>> src(kIn, std::vector<uint8_t>(len, 0U));
-            std::vector<std::vector<uint8_t>> got(rOut, std::vector<uint8_t>(len, 0xAAU));
+        const std::vector<size_t> test_lens = (allow_scalar || has_avx512_gfni_)
+            ? std::vector<size_t>{size_t{1U}, size_t{31U}, size_t{32U}, size_t{64U}, size_t{256U}, size_t{4096U}}
+            : std::vector<size_t>{size_t{32U}, size_t{64U}, size_t{256U}, size_t{4096U}};
+        auto align64_ptr = [](std::vector<uint8_t>& buf) noexcept -> uint8_t* {
+            const uintptr_t p = (reinterpret_cast<uintptr_t>(buf.data()) + 63U) & ~uintptr_t{63U};
+            return reinterpret_cast<uint8_t*>(p);
+        };
+        for (size_t len : test_lens) {
+            std::vector<std::vector<uint8_t>> src_raw(kIn, std::vector<uint8_t>(len + 64U, 0U));
+            std::vector<std::vector<uint8_t>> got_raw(rOut, std::vector<uint8_t>(len + 64U, 0xAAU));
             std::vector<std::vector<uint8_t>> exp(rOut, std::vector<uint8_t>(len, 0U));
             std::vector<const uint8_t*> s_ptrs(kIn);
             std::vector<uint8_t*> g_ptrs(rOut);
             for (uint32_t c = 0U; c < kIn; ++c) {
+                uint8_t* sp = align64_ptr(src_raw[c]);
                 for (size_t i = 0U; i < len; ++i) {
-                    src[c][i] = static_cast<uint8_t>((c * 37U + i * 13U + 0x5AU) & 0xFFU);
+                    sp[i] = static_cast<uint8_t>((c * 37U + i * 13U + 0x5AU) & 0xFFU);
                 }
-                s_ptrs[c] = src[c].data();
+                s_ptrs[c] = sp;
             }
             for (uint32_t r = 0U; r < rOut; ++r) {
-                g_ptrs[r] = got[r].data();
+                g_ptrs[r] = align64_ptr(got_raw[r]);
                 for (uint32_t c = 0U; c < kIn; ++c) {
-                    gf11d_.muladd_region(mat[static_cast<size_t>(r) * kIn + c], src[c].data(), exp[r].data(), len);
+                    gf11d_.muladd_region(mat[static_cast<size_t>(r) * kIn + c], s_ptrs[c], exp[r].data(), len);
                 }
             }
             encode_matrix(len, kIn, rOut, mat.data(), tbls.data(), s_ptrs.data(), g_ptrs.data());
             for (uint32_t r = 0U; r < rOut; ++r) {
-                if (got[r] != exp[r]) {
+                if (std::memcmp(g_ptrs[r], exp[r].data(), len) != 0) {
+                    return false;
+                }
+            }
+            // Also verify 64 B-aligned xor_regions / xor_gen path directly
+            if (len >= 64U || allow_scalar || has_avx512_gfni_) {
+                std::vector<uint8_t> xgot_raw(len + 64U, 0x55U);
+                uint8_t* xgot = align64_ptr(xgot_raw);
+                std::vector<uint8_t> xexp(len, 0U);
+                for (uint32_t c = 0U; c < kIn; ++c) {
+                    for (size_t i = 0U; i < len; ++i) {
+                        xexp[i] ^= s_ptrs[c][i];
+                    }
+                }
+                xor_regions(len, kIn, s_ptrs.data(), xgot);
+                if (std::memcmp(xgot, xexp.data(), len) != 0) {
                     return false;
                 }
             }
@@ -374,6 +439,7 @@ private:
     void* dl_handle_ = nullptr;
 #endif
     bool available_ = false;
+    bool explicit_override_failed_ = false;
     mutable bool allow_scalar_ = false;
     bool sym_has_avx512_gfni_ = false;
     bool has_avx512_gfni_ = false;

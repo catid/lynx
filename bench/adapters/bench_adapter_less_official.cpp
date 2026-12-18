@@ -12,6 +12,12 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #endif
 #include "LESS.hh"
+
+#if LYNX_HAS_LESS_PATCH4 && (LYNX_LESS_PATCH4_PUBLIC != 0)
+#define LYNX_HAS_LESS_PATCH4 1
+#else
+#define LYNX_HAS_LESS_PATCH4 0
+#endif
 extern "C" {
 void jerasure_matrix_encode(int k, int m, int w, int* matrix, char** data_ptrs, char** coding_ptrs, int size);
 }
@@ -77,7 +83,7 @@ struct OfficialLessRunner {
         w_bits = static_cast<uint32_t>(code.w);
         ec_lib = (w_bits == 8U) ? "ISA-L" : "Jerasure";
 
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
         // Build Patch-4 precomputed encode schedules per extended sub-stripe (0 .. alpha-1),
         // matching LESS::encodeData() exact _layout / _symbolGroups ordering.
         cached_enc.resize(alpha);
@@ -208,7 +214,7 @@ struct OfficialLessRunner {
     }
 
     bool encode_cached(char* const* all_pkts, size_t sub_len) const {
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
         for (uint32_t es = 0U; es < alpha; ++es) {
             const CachedSubStripeEncode& ce = cached_enc[es];
             if (w_bits == 8U) {
@@ -252,7 +258,7 @@ struct OfficialLessRunner {
         TargetRepairIoSummary summary{};
         summary.target_node = target;
         summary.is_parity = (target >= k);
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
         const CachedSingleRepair& cr = cached_rep[target];
         if (cr.valid) {
             for (uint32_t h = 0U; h < n; ++h) {
@@ -283,12 +289,14 @@ struct OfficialLessRunner {
                 ++summary.helper_count;
             }
         }
+#else
+        (void)sub_len;
 #endif
         return summary;
     }
 
     bool repair_single_cached(uint32_t target, char* const* all_pkts, uint8_t* out_shard, size_t sub_len) const {
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
         const CachedSingleRepair& cr = cached_rep[target];
         if (!cr.valid || cr.num_failed_syms != alpha) {
             return false;
@@ -488,7 +496,7 @@ int main(int argc, char** argv) {
 
             // 2. Measure less_plan_cached (Patches 1-4)
             uint64_t cached_enc_ns = up_enc_ns;
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
             for (uint32_t j = 0U; j < runner.r; ++j) {
                 shards[runner.k + j].poison(0x55);
             }
@@ -515,7 +523,7 @@ int main(int argc, char** argv) {
             std::vector<std::pair<const char*, uint64_t>> enc_variants = {
                 {"less_upstream", up_enc_ns},
             };
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
             enc_variants.emplace_back("less_plan_cached", cached_enc_ns);
 #endif
             for (const auto& [variant_name, e_ns] : enc_variants) {
@@ -607,7 +615,7 @@ int main(int argc, char** argv) {
                 }
 
                 uint64_t ca_r_ns = up_r_v[up_r_v.size() / 2U];
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
                 rec.poison(0xE2);
                 if (!cli.smoke && target == 0U) {
                     if (!runner.repair_single_cached(target, all_pkts.data(), rec.data(), sub_len)) {
@@ -653,7 +661,7 @@ int main(int argc, char** argv) {
                         ck.s_effective_bytes = s_eff;
                         ck.s_allocated_bytes = s_eff;
                         ck.codec_id = "less_fast26";
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
                         ck.adapter_variant = "less_plan_cached_a" + std::to_string(sp.alpha);
 #else
                         ck.adapter_variant = "less_upstream_a" + std::to_string(sp.alpha);
@@ -696,7 +704,7 @@ int main(int argc, char** argv) {
                     std::vector<std::pair<const char*, uint64_t>> rep_variants = {
                         {"less_upstream", up_rep0_ns},
                     };
-#if defined(LYNX_LESS_PATCH4_PUBLIC)
+#if LYNX_HAS_LESS_PATCH4
                     rep_variants.emplace_back("less_plan_cached", ca_rep0_ns);
 #endif
                     for (const auto& [vname, rns] : rep_variants) {
@@ -745,10 +753,11 @@ int main(int argc, char** argv) {
                 : aggregate_all_node_io(targets, runner.k, s_req, s_eff).all_nodes_logical_mean_shards;
             const double enc_up_gbs = (static_cast<double>(runner.n) * static_cast<double>(s_eff)) /
                                       static_cast<double>(std::max<uint64_t>(up_enc_ns, 1ULL));
-            const double enc_ca_gbs = (static_cast<double>(runner.n) * static_cast<double>(s_eff)) /
-                                      static_cast<double>(std::max<uint64_t>(cached_enc_ns, 1ULL));
             const double rep_up_gbs = static_cast<double>(s_eff) /
                                       static_cast<double>(std::max<uint64_t>(up_rep0_ns, 1ULL));
+#if LYNX_HAS_LESS_PATCH4
+            const double enc_ca_gbs = (static_cast<double>(runner.n) * static_cast<double>(s_eff)) /
+                                      static_cast<double>(std::max<uint64_t>(cached_enc_ns, 1ULL));
             const double rep_ca_gbs = static_cast<double>(s_eff) /
                                       static_cast<double>(std::max<uint64_t>(ca_rep0_ns, 1ULL));
             if (s_eff == 262144ULL) {
@@ -758,6 +767,17 @@ int main(int argc, char** argv) {
                     sp.geom, sp.alpha, runner.w_bits, runner.ec_lib.c_str(), log_shards,
                     enc_up_gbs, enc_ca_gbs, rep_up_gbs, rep_ca_gbs);
             }
+#else
+            (void)cached_enc_ns;
+            (void)ca_rep0_ns;
+            if (s_eff == 262144ULL) {
+                std::printf(
+                    "[bench_adapter_less_official] geom=%-4s alpha=%u w=%2u (%-8s) log=%.3fS "
+                    "enc[up=%.2f GB/s, cached=disabled] rep[up=%.2f GB/s, cached=disabled]\n",
+                    sp.geom, sp.alpha, runner.w_bits, runner.ec_lib.c_str(), log_shards,
+                    enc_up_gbs, rep_up_gbs);
+            }
+#endif
         }
     }
 

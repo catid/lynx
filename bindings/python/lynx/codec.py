@@ -79,11 +79,30 @@ def _check(op: str, rc: int) -> None:
         raise LynxError(op, rc)
 
 
-def _mask_from_nodes(nodes: Sequence[int]) -> _ffi.LynxMask:
+def _check_u32(op: str, val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"lynx.{op}: expected integer, got {type(val).__name__}")
+    if val < 0 or val > 0xFFFFFFFF:
+        raise LynxError(op, _ffi.LYNX_INVALID_ARGUMENT)
+    return val
+
+
+def _check_u64(op: str, val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"lynx.{op}: expected integer, got {type(val).__name__}")
+    if val < 0 or val > 0xFFFFFFFFFFFFFFFF:
+        raise LynxError(op, _ffi.LYNX_INVALID_ARGUMENT)
+    return val
+
+
+def _mask_from_nodes(op: str, nodes: Sequence[int]) -> _ffi.LynxMask:
     m = _ffi.LynxMask()
     for n in nodes:
-        if 0 <= n < _ffi.LYNX_MAX_NODES:
-            m.words[n >> 6] |= 1 << (n & 63)
+        if isinstance(n, bool) or not isinstance(n, int):
+            raise TypeError(f"lynx.{op}: node index must be int, got {type(n).__name__}")
+        if n < 0 or n >= _ffi.LYNX_MAX_NODES:
+            raise LynxError(op, _ffi.LYNX_INVALID_ARGUMENT)
+        m.words[n >> 6] |= 1 << (n & 63)
     return m
 
 
@@ -143,14 +162,14 @@ class Config:
     def _to_c(self) -> _ffi.LynxConfig:
         c = _ffi.LynxConfig()
         c.struct_size = ctypes.sizeof(_ffi.LynxConfig)
-        c.family = int(self.family)
-        c.profile = int(self.profile)
-        c.layout = int(self.layout)
-        c.layout_parameter = int(self.layout_parameter)
-        c.k = int(self.k)
-        c.r = int(self.r)
-        c.l = int(self.l)
-        c.shard_bytes = int(self.shard_bytes)
+        c.family = _check_u32("Config.family", self.family)
+        c.profile = _check_u32("Config.profile", self.profile)
+        c.layout = _check_u32("Config.layout", self.layout)
+        c.layout_parameter = _check_u32("Config.layout_parameter", self.layout_parameter)
+        c.k = _check_u32("Config.k", self.k)
+        c.r = _check_u32("Config.r", self.r)
+        c.l = _check_u32("Config.l", self.l)
+        c.shard_bytes = _check_u64("Config.shard_bytes", self.shard_bytes)
         return c
 
 
@@ -217,8 +236,8 @@ class StripeAuth:
         a = _ffi.LynxIntegrity()
         a.struct_size = ctypes.sizeof(_ffi.LynxIntegrity)
         a.scheme = _ffi.LYNX_STRIPE_SHA256
-        a.stripe_id = int(self.stripe_id)
-        a.generation = int(self.generation)
+        a.stripe_id = _check_u64("StripeAuth.stripe_id", self.stripe_id)
+        a.generation = _check_u64("StripeAuth.generation", self.generation)
         ctypes.memmove(a.expected_digest.bytes, self.expected_digest, _ffi.LYNX_HASH_BYTES)
         return a
 
@@ -311,10 +330,27 @@ class Workspace:
         self._lib = _ffi.load_lib()
         self._ptr: int | None = None
         self._cap: int = 0
+        if isinstance(initial_bytes, bool) or not isinstance(initial_bytes, int):
+            raise TypeError(f"lynx.Workspace: expected int, got {type(initial_bytes).__name__}")
+        if initial_bytes < 0 or initial_bytes > 0x7FFFFFFFFFFFFFFF:
+            raise LynxError("Workspace.__init__", _ffi.LYNX_INVALID_SIZE)
         if initial_bytes > 0:
             self.ensure(initial_bytes)
 
+    def __copy__(self) -> Workspace:
+        raise TypeError("cannot copy lynx.Workspace")
+
+    def __deepcopy__(self, memo: object) -> Workspace:
+        raise TypeError("cannot deepcopy lynx.Workspace")
+
+    def __reduce__(self) -> object:
+        raise TypeError("cannot pickle lynx.Workspace")
+
     def ensure(self, needed: int) -> None:
+        if isinstance(needed, bool) or not isinstance(needed, int):
+            raise TypeError(f"lynx.Workspace.ensure: expected int, got {type(needed).__name__}")
+        if needed < 0 or needed > 0x7FFFFFFFFFFFFFFF:
+            raise LynxError("Workspace.ensure", _ffi.LYNX_INVALID_SIZE)
         with self._lock:
             if needed <= self._cap:
                 return
@@ -352,10 +388,20 @@ class RepairSchedule:
     def __init__(self, parent: Plan, sched_ptr: int, arena_ptr: int | None) -> None:
         self._lock = threading.Lock()
         self._inflight = 0
+        self._registered = False
         self._lib = _ffi.load_lib()
         self._parent: Plan | None = parent
         self._ptr: int | None = sched_ptr
         self._arena: int | None = arena_ptr
+
+    def __copy__(self) -> RepairSchedule:
+        raise TypeError("cannot copy lynx.RepairSchedule")
+
+    def __deepcopy__(self, memo: object) -> RepairSchedule:
+        raise TypeError("cannot deepcopy lynx.RepairSchedule")
+
+    def __reduce__(self) -> object:
+        raise TypeError("cannot pickle lynx.RepairSchedule")
 
     @contextlib.contextmanager
     def _pin(self, expected_parent: Plan | None = None) -> Iterator[int]:
@@ -420,14 +466,16 @@ class RepairSchedule:
             ptr = self._ptr
             arena = self._arena
             parent = self._parent
+            was_reg = self._registered
             self._ptr = None
             self._arena = None
             self._parent = None
+            self._registered = False
         if ptr:
             self._lib.lynx_io_plan_destroy(ptr)
         if arena:
             self._lib.lynx_free_aligned(arena)
-        if parent is not None:
+        if parent is not None and was_reg:
             with parent._lock:
                 parent._active_schedules -= 1
 
@@ -511,6 +559,15 @@ class Plan:
         obj.parity_shards = info.n - cfg.k
         obj.shard_bytes = cfg.shard_bytes
         return obj
+
+    def __copy__(self) -> Plan:
+        raise TypeError("cannot copy lynx.Plan")
+
+    def __deepcopy__(self, memo: object) -> Plan:
+        raise TypeError("cannot deepcopy lynx.Plan")
+
+    def __reduce__(self) -> object:
+        raise TypeError("cannot pickle lynx.Plan")
 
     @contextlib.contextmanager
     def _pin(self) -> Iterator[int]:
@@ -614,6 +671,8 @@ class Plan:
     def stripe_digest(
         self, data_shards: Sequence[bytes | bytearray], stripe_id: int, generation: int, ws: Workspace | None = None
     ) -> bytes:
+        stripe_id = _check_u64("Plan.stripe_digest.stripe_id", stripe_id)
+        generation = _check_u64("Plan.stripe_digest.generation", generation)
         with self._pin() as ptr:
             if len(data_shards) != self.k:
                 raise LynxError("Plan.stripe_digest", _ffi.LYNX_INVALID_SIZE)
@@ -669,15 +728,14 @@ class Plan:
         *,
         sector_bytes: int = 0,
     ) -> RepairSchedule:
+        sector_bytes = _check_u32("Plan.plan_repair.sector_bytes", sector_bytes)
         with self._pin() as ptr:
-            if sector_bytes < 0 or sector_bytes > 0xFFFFFFFF:
-                raise LynxError("Plan.plan_repair", _ffi.LYNX_INVALID_ARGUMENT)
             req = _ffi.LynxRepairRequest()
             req.struct_size = ctypes.sizeof(_ffi.LynxRepairRequest)
             req.method = int(mode)
             req.objective = _ffi.LYNX_MIN_BYTES
-            req.unavailable = _mask_from_nodes(unavailable)
-            req.wanted = _mask_from_nodes(wanted)
+            req.unavailable = _mask_from_nodes("Plan.plan_repair", unavailable)
+            req.wanted = _mask_from_nodes("Plan.plan_repair", wanted)
             req.trust = _ffi.LYNX_TRUST_INPUTS
             req.route = _ffi.LYNX_DIRECT
 
@@ -721,10 +779,11 @@ class Plan:
                 )
                 if not build.plan:
                     raise LynxError("Plan.plan_repair", _ffi.LYNX_INTERNAL_ERROR)
-                with self._lock:
-                    self._active_schedules += 1
                 sched = RepairSchedule(self, int(build.plan), storage)
                 storage = None
+                with self._lock:
+                    self._active_schedules += 1
+                sched._registered = True
                 return sched
             finally:
                 if scratch:
@@ -883,7 +942,7 @@ class Plan:
             for i, buf in enumerate(in_keep):
                 in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
 
-            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), int(mode), 0, 0, _mask_from_nodes(erased))
+            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), int(mode), 0, 0, _mask_from_nodes("Plan.ec", erased))
             with self._borrow_ws(ptr, _ffi.LYNX_OP_LOCATE, None, ctypes.byref(ec), self.n, ws) as use_ws:
                 in_v = _ffi.LynxIn(ctypes.sizeof(_ffi.LynxIn), _ffi.LYNX_EXACT_SLOTS, in_arr, self.n, None, 0, None)
                 c_auth = auth._to_c() if auth is not None else None
@@ -923,38 +982,45 @@ class Plan:
         with self._pin() as ptr:
             if len(shards) != self.n:
                 raise LynxError("Plan.correct", _ffi.LYNX_INVALID_SIZE)
-            out_views = [(ctypes.c_uint8 * len(b)).from_buffer(b) for b in shards]
-            out_arr = (_ffi.LynxRw * self.n)()
-            for i, buf in enumerate(out_views):
-                out_arr[i] = _ffi.LynxRw(ctypes.addressof(buf), len(buf))
-
-            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), int(mode), 0, 0, _mask_from_nodes(erased))
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_CORRECT, None, ctypes.byref(ec), self.n, ws) as use_ws:
-                out_v = _ffi.LynxOut(ctypes.sizeof(_ffi.LynxOut), 0, out_arr, self.n, None, 0)
-                c_auth = auth._to_c() if auth is not None else None
-                ex = _ffi.LynxExec(
-                    ctypes.sizeof(_ffi.LynxExec),
-                    1,
-                    _ffi.LynxRw(use_ws._ptr, use_ws._cap),
-                    None,
-                    None,
-                    ctypes.pointer(c_auth) if c_auth is not None else None,
-                    None,
-                )
-                rep = _ffi.LynxErrorReport()
-                rep.struct_size = ctypes.sizeof(_ffi.LynxErrorReport)
-                _check(
-                    "Plan.correct",
-                    self._lib.lynx_correct(
+            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), int(mode), 0, 0, _mask_from_nodes("Plan.ec", erased))
+            c_auth = auth._to_c() if auth is not None else None
+            out_views: list[ctypes.Array[ctypes.c_uint8]] | None = None
+            out_arr = None
+            out_v = None
+            try:
+                out_views = [(ctypes.c_uint8 * len(b)).from_buffer(b) for b in shards]
+                out_arr = (_ffi.LynxRw * self.n)()
+                for i, buf in enumerate(out_views):
+                    out_arr[i] = _ffi.LynxRw(ctypes.addressof(buf), len(buf))
+                with self._borrow_ws(ptr, _ffi.LYNX_OP_CORRECT, None, ctypes.byref(ec), self.n, ws) as use_ws:
+                    out_v = _ffi.LynxOut(ctypes.sizeof(_ffi.LynxOut), 0, out_arr, self.n, None, 0)
+                    ex = _ffi.LynxExec(
+                        ctypes.sizeof(_ffi.LynxExec),
+                        1,
+                        _ffi.LynxRw(use_ws._ptr, use_ws._cap),
+                        None,
+                        None,
+                        ctypes.pointer(c_auth) if c_auth is not None else None,
+                        None,
+                    )
+                    rep = _ffi.LynxErrorReport()
+                    rep.struct_size = ctypes.sizeof(_ffi.LynxErrorReport)
+                    rc = self._lib.lynx_correct(
                         ptr, ctypes.byref(ec), ctypes.byref(out_v), ctypes.byref(rep), ctypes.byref(ex)
-                    ),
-                )
-                return ErrorReport(
-                    mode=EcMode(int(rep.mode)),
-                    errors=int(rep.errors),
-                    erasures=int(rep.erasures),
-                    rank=int(rep.rank),
-                    authenticated=bool(rep.authenticated),
-                    error_nodes=_nodes_from_mask(rep.error_nodes),
-                    erased_nodes=_nodes_from_mask(rep.erased_nodes),
-                )
+                    )
+            finally:
+                out_v = None
+                out_arr = None
+                if out_views is not None:
+                    out_views.clear()
+                out_views = None
+            _check("Plan.correct", rc)
+            return ErrorReport(
+                mode=EcMode(int(rep.mode)),
+                errors=int(rep.errors),
+                erasures=int(rep.erasures),
+                rank=int(rep.rank),
+                authenticated=bool(rep.authenticated),
+                error_nodes=_nodes_from_mask(rep.error_nodes),
+                erased_nodes=_nodes_from_mask(rep.erased_nodes),
+            )

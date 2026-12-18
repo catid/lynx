@@ -112,4 +112,25 @@ const ClayR6KernelTable& active_clay_r6_kernel_table() noexcept {
     return (tbl != nullptr) ? *tbl : kClayR6KernelTableScalar;
 }
 
+ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(LynxCpuIsa isa) noexcept {
+    switch (isa) {
+        case LYNX_ISA_SCALAR:
+            return &clay_r6_asr_rs_encode_scalar;
+#if defined(LYNX_HAS_AVX512_KERNELS)
+        case LYNX_ISA_AVX512:
+            return &clay_r6_asr_rs_encode_avx512;
+#endif
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+        case LYNX_ISA_AVX512_GFNI:
+            return &clay_r6_asr_rs_encode_avx512_gfni;
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+        case LYNX_ISA_NEON:
+            return &clay_r6_asr_rs_encode_neon;
+#endif
+        default:
+            return nullptr;
+    }
+}
+
 } // namespace lynx_clay_r6

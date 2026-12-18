@@ -74,7 +74,7 @@ Out-of-tree official `adslabcuhk/less` (`0db57f7a`, `Apache-2.0`, 512-bit `ISA-L
 python3 -B bench/scripts/run_external_simd_competitors.py \
   --work-dir /tmp/lynx_ext_simd \
   --out-dir build-bench/external_simd_csv \
-  --isal-root /home/catid/wave3/isal_install \
+  --isal-root /path/to/isal_prefix \
   --pin-cpu 0 \
   --clean-work-dir
 ```

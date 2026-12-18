@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import copy
+import os
+import pickle
 import threading
 import unittest
 
@@ -296,6 +299,79 @@ class TestLynxBindings(unittest.TestCase):
                     self.assertFalse(th.is_alive())
                 if errors:
                     raise errors[0]
+
+    def test_ownership_copy_narrowing_buffer_release_and_fork(self) -> None:
+        from lynx import _ffi
+
+        cfg = lynx.Config.shared16_r6(10, 4096)
+        with lynx.Plan(cfg) as plan, lynx.Workspace(4096) as ws:
+            with plan.plan_repair((0,), (0,)) as sched:
+                for obj in (plan, ws, sched):
+                    with self.assertRaises(TypeError):
+                        copy.copy(obj)
+                    with self.assertRaises(TypeError):
+                        copy.deepcopy(obj)
+                    with self.assertRaises(TypeError):
+                        pickle.dumps(obj)
+
+            # Reject ctypes 2**32 / 2**64 modular truncation, negative sizes, booleans, and out-of-range node indices
+            with self.assertRaises(lynx.LynxError) as c_k:
+                lynx.describe(lynx.Config.shared16_r6(10 + (1 << 32), 4096))
+            self.assertEqual(c_k.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
+            with self.assertRaises(lynx.LynxError) as c_sb:
+                lynx.describe(lynx.Config.shared16_r6(10, 4096 + (1 << 64)))
+            self.assertEqual(c_sb.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
+            with self.assertRaises(TypeError):
+                lynx.describe(lynx.Config.shared16_r6(True, 4096))  # type: ignore[arg-type]
+
+            with self.assertRaises(lynx.LynxError) as c_ws:
+                ws.ensure(-1)
+            self.assertEqual(c_ws.exception.code, _ffi.LYNX_INVALID_SIZE)
+
+            with self.assertRaises(TypeError):
+                ws.ensure(True)  # type: ignore[arg-type]
+
+            with self.assertRaises(lynx.LynxError) as c_mask_neg:
+                plan.plan_repair((-1,), (0,))
+            self.assertEqual(c_mask_neg.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
+            with self.assertRaises(lynx.LynxError) as c_mask_hi:
+                plan.plan_repair((256,), (0,))
+            self.assertEqual(c_mask_hi.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
+            with self.assertRaises(lynx.LynxError):
+                lynx.StripeAuth(1 << 64, 1, b"\x00" * 32)._to_c()
+
+            # Failed Plan.correct() must immediately release writable ctypes buffer exports even while exception lives!
+            bad_shards = [make_shard(i + 1, 2048) for i in range(plan.n)]  # wrong shard size -> LYNX_INVALID_SIZE
+            caught: lynx.LynxError | None = None
+            try:
+                plan.correct(lynx.EcMode.BOUNDED_DISTANCE, bad_shards, ws=ws)
+            except lynx.LynxError as exc:
+                caught = exc
+                bad_shards[0].append(0x7F)  # must NOT raise BufferError!
+            self.assertIsNotNone(caught)
+            self.assertEqual(len(bad_shards[0]), 2049)
+
+            # Linux os.fork() safety smoke (Lynx spawns zero background threads)
+            if hasattr(os, "fork"):
+                data = [make_shard(i + 9, 4096) for i in range(plan.k)]
+                expected_par = [bytes(p) for p in plan.encode(data, ws=ws)]
+                pid = os.fork()
+                if pid == 0:
+                    ok = 0
+                    try:
+                        with lynx.Workspace() as child_ws:
+                            got_par = [bytes(p) for p in plan.encode(data, ws=child_ws)]
+                            if got_par != expected_par:
+                                ok = 2
+                    except BaseException:  # noqa: BLE001
+                        ok = 3
+                    os._exit(ok)
+                _, status = os.waitpid(pid, 0)
+                self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
 
 
 if __name__ == "__main__":

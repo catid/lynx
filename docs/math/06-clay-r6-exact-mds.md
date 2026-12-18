@@ -6,26 +6,44 @@ This chapter specifies Lynx's two six-parity ($`r = 6`$) exact-MDS regenerating 
 
 ---
 
-## 6.1 Outer Prefix-Shortened Consecutive Vandermonde Code
+## 6.1 Outer Systematic MDS Generators: Consecutive Vandermonde ($`k \le 10`$) & `ASR-RS` ($`k \gt 10`$)
 
-For $`r = 6`$ parity shards, both profiles build their systematic $`6 \times k`$ base-field generator matrix $`G \in \mathbb{F}_{2^8}^{6 \times k}`$ from a **Consecutive Vandermonde** evaluation domain on non-negative integer field elements $`0, 1, \dots, n_{\mathrm{mother}} - 1 \in \mathbb{F}_{2^8}`$:
+For $`r = 6`$ parity shards, both profiles build a systematic $`6 \times k`$ base-field generator matrix $`G \in \mathbb{F}_{2^8}^{6 \times k}`$ ($`[\,G \mid I_6\,]`$ exact MDS) tailored to two width regimes:
+
+1. **$`k \le 10`$ — Prefix-Shortened Consecutive Vandermonde:** Evaluates on integer field elements $`0, 1, \dots, 15 \in \mathbb{F}_{2^8}`$ with parity anchor $`p_{\mathrm{start}} = 10`$:
 
 ```math
 V_D = \bigl[\, c^{r} \,\bigr]_{0 \le r \lt 6,\; 0 \le c \lt k}, \qquad
-V_P = \bigl[\, (p_{\mathrm{start}} + c)^{r} \,\bigr]_{0 \le r \lt 6,\; 0 \le c \lt 6}, \qquad
-G = V_P^{-1} V_D.
+V_P = \bigl[\, (10 + c)^{r} \,\bigr]_{0 \le r \lt 6,\; 0 \le c \lt 6}, \qquad
+G = V_P^{-1} V_D,
 ```
 
-Because $`V_P`$ is a $`6 \times 6`$ Vandermonde matrix over distinct points in $`\mathbb{F}_{2^8}`$, $`V_P`$ is unconditionally invertible and $`[\,G \mid I_6\,]`$ is an exact $`(k+6, k)`$ MDS parity-check matrix over $`\mathbb{F}_{2^8}`$:
+unlocking exact `20`-multiply bit-0 XOR symmetry on the canonical `10+6` stripe (§6.2).
 
-| Profile | ID | Supported $`k`$ | Parity Anchor $`p_{\mathrm{start}}`$ | Extension Field & Twist Constant | Exhaustive 6-Loss MDS Support |
-| :--- | :---: | :---: | :---: | :--- | :--- |
-| **`SHARED16_R6`** | `105` | `6..18` | $`4 \max(4, \lceil (k+6)/4 \rceil) - 6`$ | $`E_2`$ (`2 B`): $`a_0 = \mathtt{0x20}`$ | All $`\binom{24}{6} = 134{,}596`$ patterns (`18+6`) |
-| **`FLAT64_R6`** | `106` | `6..10` | `10` | $`E_2`$ (`2 B`): $`a_{0,6} = a_{0,4} = \mathtt{0x20}`$ | All $`\binom{16}{6} = 8{,}008`$ patterns (`10+6`) |
-| **`FLAT64_R6`** | `106` | `11..16` | `16` | $`E_2`$ (`2 B`): $`a_{0,6} = \mathtt{0x20},\; a_{0,4} = \mathtt{0x23}`$ | All $`\binom{22}{6} = 74{,}613`$ patterns (`16+6`) |
-| **`FLAT64_R6`** | `106` | `17..24` | `24` | $`E_4`$ (`4 B`): $`c_0 = \mathtt{0x06}`$ | All $`\binom{30}{6} = 593{,}775`$ patterns (`24+6`) |
+2. **$`k \gt 10`$ — Augmented Self-Reciprocal Reed–Solomon (`ASR-RS`, Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`):** On wider stripes (`11+6` through `24+6`), parities $`P_0 \dots P_4`$ form a systematic degree-5 cyclic RS remainder modulo the palindromic self-reciprocal generator over $`\alpha = \mathtt{0x02} \in \mathbb{F}_{2^8}`$ (`0x11D`):
 
-*Note:* Why Consecutive Vandermonde instead of naive Cauchy $`1 / ((k+p) \oplus j)`$? As locked by Negative Control B in `tests/clay_r6/test_clay_r6.cpp`, combining a naive Cauchy outer matrix with the $`E_2`$ (`0x20`) twist on `16+6` drops below full rank (`< 72`) on the erasure support $`E = \{0, 5, 9, 13, 18, 19\}`$. Prefix-shortened Consecutive Vandermonde eliminates every such cross-plane cancellation while unlocking exact bit-0 XOR symmetry on `10+6`.
+```math
+g_5(x) = \prod_{m=-2}^{2} (x \oplus \alpha^{m}) = x^5 \oplus \mathtt{0xCE}\,x^4 \oplus \mathtt{0xE6}\,x^3 \oplus \mathtt{0xE6}\,x^2 \oplus \mathtt{0xCE}\,x \oplus 1,
+```
+
+while $`P_5`$ extends the consecutive root locus from $`\{\alpha^{-2}, \dots, \alpha^{2}\}`$ to six consecutive powers $`\{\alpha^{-2}, \dots, \alpha^{3}\}`$ via simultaneous Horner evaluation of the degree-5 codeword $`C_5(x)`$ at $`\alpha^3 = \mathtt{0x08}`$:
+
+```math
+C_5(x) = \bigoplus_{j=0}^{k-1} D_j x^{k + 4 - j} \;\oplus\; \bigoplus_{p=0}^{4} P_p x^{4 - p}, \qquad
+P_5 = C_5(\alpha^3).
+```
+
+Because $`g_5`$ is palindromic with unit constant term, each LFSR feedback step costs only **2 constant multiplies** (`0xCE`, `0xE6`) plus `1` Horner multiply (`0x08`) for $`P_5`$ — cutting full 6-parity layer-1 encode from $`6k`$ multiplies to **$`3k + 4`$ multiplies** (`52` vs `96` on `16+6`, `76` vs `144` on `24+6`) while keeping all six parity accumulators resident in registers (`clay_r6_asr_rs_for_isa`).
+
+| Profile | ID | Supported $`k`$ | Outer Systematic $`G`$ | Extension Field & Twist Constant | Exhaustive 6-Loss MDS Support |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| **`SHARED16_R6`** | `105` | `6..10` | Consecutive Vandermonde ($`p_{\mathrm{start}} = 10`$) | $`E_2`$ (`2 B`): $`a_0 = \mathtt{0x20}`$ | All $`\binom{16}{6} = 8{,}008`$ patterns (`10+6`) |
+| **`SHARED16_R6`** | `105` | `11..18` | `ASR-RS` ($`g_5`$, $`\alpha^3 = \mathtt{0x08}`$) | $`E_2`$ (`2 B`): $`a_0 = \mathtt{0x2B}`$ | All $`\binom{20}{6} = 38{,}760`$ (`14+6`) & $`\binom{24}{6} = 134{,}596`$ (`18+6`) |
+| **`FLAT64_R6`** | `106` | `6..10` | Consecutive Vandermonde ($`p_{\mathrm{start}} = 10`$) | $`E_2`$ (`2 B`): $`a_{0,6} = a_{0,4} = \mathtt{0x20}`$ | All $`\binom{16}{6} = 8{,}008`$ patterns (`10+6`) |
+| **`FLAT64_R6`** | `106` | `11..16` | `ASR-RS` ($`g_5`$, $`\alpha^3 = \mathtt{0x08}`$) | $`E_2`$ (`2 B`): $`a_{0,6} = \mathtt{0x20},\; a_{0,4} = \mathtt{0x27}`$ | All $`\binom{22}{6} = 74{,}613`$ patterns (`16+6`) |
+| **`FLAT64_R6`** | `106` | `17..24` | `ASR-RS` ($`g_5`$, $`\alpha^3 = \mathtt{0x08}`$) | $`E_4`$ (`4 B`): $`c_0 = \mathtt{0x06}`$ | All $`\binom{30}{6} = 593{,}775`$ patterns (`24+6`) |
+
+*Note (Coupled-Array MDS vs Outer-Minor Checks):* Checking $`6 \times 6`$ outer RS minors alone is insufficient for coupled or transposed array codes. As locked by Negative Controls B, C, and D in `tests/clay_r6/test_clay_r6.cpp`, naive Cauchy + $`E_2`$ (`0x20`) drops rank on `16+6` ($`E = \{0, 5, 9, 13, 18, 19\}`$), and pairing `ASR-RS` with unadjusted $`a_0 = \mathtt{0x20}`$ on `18+6` `Shared16` (`2 / 134,596` supports, e.g. $`\{0, 3, 5, 13, 18, 22\}`$) or $`a_{0,4} = \mathtt{0x23}`$ on `16+6` `Flat4` (`1 / 74,613` support $`\{0, 5, 9, 10, 14, 20\}`$) hits an $`E_2`$ coupled eigenvalue collision. Selecting irreducible Artin–Schreier constants $`a_0 = \mathtt{0x2B}`$ (`Shared16` $`k \gt 10`$) and $`a_{0,4} = \mathtt{0x27}`$ (`Flat4` $`11 \le k \le 16`$) eliminates every coupled collision across all `857,760` mother erasure patterns.
 
 ---
 
@@ -66,7 +84,8 @@ In `Clay101` ($`r = 4`$), pairwise subpacket coupling uses a base-field scalar $
 `SHARED16_R6` eliminates every base-field cancellation by lifting payload symbols to the quadratic Artin–Schreier extension field
 
 ```math
-E_2 = \mathbb{F}_{2^8}[z] / (z^2 + z + a_0), \qquad a_0 = \mathtt{0x20} \in \mathbb{F}_{2^8}.
+E_2 = \mathbb{F}_{2^8}[z] / (z^2 + z + a_0), \qquad
+a_0 = \begin{cases} \mathtt{0x20} & (k \le 10,\; a_0^{-1} = \mathtt{0x8E}), \\ \mathtt{0x2B} & (11 \le k \le 18,\; a_0^{-1} = \mathtt{0xA8}). \end{cases}
 ```
 
 Every `128 B` payload strip is laid out as `[64B lo][64B hi]`, representing `64` parallel $`E_2`$ elements $`A = a_l + z a_h`$. Multiplication by the generator $`z`$ uses $`z^2 = z \oplus a_0`$:
@@ -96,7 +115,7 @@ Moreover, given one uncoupled data coordinate $`D`$ and the coupled parity coord
 P = D \oplus a_0^{-1} z\, U, \qquad A' = U \oplus P.
 ```
 
-Because $`z \notin \mathbb{F}_{2^8}`$ while all outer Vandermonde entries lie in $`\mathbb{F}_{2^8}`$, every coupled $`6`$-erasure system decomposes into Tarjan strongly connected components over $`E_2`$ that remain nonsingular across all $`\binom{16}{6} = 8{,}008`$ patterns on `10+6` (verified on real payloads in `test_clay_r6.cpp`), all $`\binom{20}{6} = 38{,}760`$ patterns on `14+6`, and all $`\binom{24}{6} = 134{,}596`$ patterns up to `18+6` (all `857,760` patterns across the six `SHARED16_R6` and `FLAT64_R6` mother codes are rank-certified in CTest `clay_r6_mds_mothers` under locked SHA-256 certificate `883176b3cb8151bc6ad071462c276453e4419bc759a458e0d8b97339955702f9`, backed by compile-time `consteval` Rabin irreducibility `static_assert`s on every $`E_2`$ and $`E_4`$ modulus).
+Because $`z \notin \mathbb{F}_{2^8}`$ while all outer Vandermonde entries lie in $`\mathbb{F}_{2^8}`$, every coupled $`6`$-erasure system decomposes into Tarjan strongly connected components over $`E_2`$ that remain nonsingular across all $`\binom{16}{6} = 8{,}008`$ patterns on `10+6` (verified on real payloads in `test_clay_r6.cpp`), all $`\binom{20}{6} = 38{,}760`$ patterns on `14+6`, and all $`\binom{24}{6} = 134{,}596`$ patterns up to `18+6` (all `857,760` patterns across the six `SHARED16_R6` and `FLAT64_R6` mother codes are rank-certified in CTest `clay_r6_mds_mothers` under locked SHA-256 certificate `79d0f4d4f7d8a47c3bebed8ff0b4f8a580c74cfab83ceff1fa31671496854a08`, backed by compile-time `consteval` Rabin irreducibility `static_assert`s on every $`E_2`$ and $`E_4`$ modulus).
 
 ### All-Node Symmetric Repair, `Shared-Rotate` Layouts & Centralized 2-Loss Repair
 
@@ -121,24 +140,24 @@ S = 6 L_6 + 4 L_4.
 ```
 
 Specifically (`clay_r6_split_flat64_sizes`):
-1. Whenever $`S \ge 17{,}920`$ and $`1536 \mid (S - 16384)`$ (covering `64 KiB`, `256 KiB`, `1 MiB`, and standard power-of-two shards), Lynx fixes $`L_4 = 4096\text{ B}`$ (`1` exact `4 KiB` sector) and $`L_6 = (S - 16384) / 6`$ — giving $`L_6 = 8\text{ KiB}, 40\text{ KiB}, 172\text{ KiB}`$ (`2`, `10`, and `42` exact `4 KiB` sectors) at `64 KiB`, `256 KiB`, and `1 MiB`!
+1. Whenever $`S \ge 17{,}920`$ and $`1536 \mid (S - 16384)`$ (covering `64 KiB`, `256 KiB`, `1 MiB`, and standard power-of-two shards), Lynx fixes $`L_4 = 4096\text{ B}`$ (`1` exact `4 KiB` sector) and $`L_6 = (S - 16384) / 6`$ — giving $`L_6 = 8\text{ KiB}, 40\text{ KiB}, 168\text{ KiB}`$ (`2`, `10`, and `42` exact `4 KiB` sectors: $`6 \times 168 + 4 \times 4 = 1024\text{ KiB}`$) at `64 KiB`, `256 KiB`, and `1 MiB`!
 2. At $`S = 32\text{ KiB}`$, $`L_4 = 2048\text{ B}`$ and $`L_6 = 4096\text{ B}`$.
 3. For general $`512 \mid S`$ (`m = S / 512 >= 8`), the Frobenius split $`b \equiv 2m \pmod 3`$ ($`b \in \{1, 2, 3\}`$), $`a = (m - 2b)/3`$ guarantees $`L_6 = 256 a`$, $`L_4 = 256 b`$, $`6 L_6 + 4 L_4 = S`$.
 
 ### Transposed Parity Twists over $`E_2`$ (`k <= 16`) & Quartic $`E_4`$ (`17 <= k <= 24`)
 
-In a component of $`\alpha \in \{6, 4\}`$ planes, data node $`j \in [0, k-1]`$ belongs to group $`g(j) = j \bmod \alpha`$. First, the outer systematic Vandermonde matrix $`G`$ generates uncoupled layer-1 parities $`L^{(1)}_{p, t} = \bigoplus_{j=0}^{k-1} G_{p,j} X_{j, t}`$ independently on each plane $`t \in [0, \alpha - 1]`$ (using `20`-mul `xorsym_20mul_10to6` when $`k = 10`$). Then, for each parity shard $`p \lt \alpha`$, the off-diagonal data plane $`t`$ receives an additive **transposed extension-field twist** from the group-$`p`$ data nodes residing on plane $`p`$:
+In a component of $`\alpha \in \{6, 4\}`$ planes, data node $`j \in [0, k-1]`$ belongs to group $`g(j) = j \bmod \alpha`$. First, the outer systematic matrix $`G`$ generates uncoupled layer-1 parities $`L^{(1)}_{p, t} = \bigoplus_{j=0}^{k-1} G_{p,j} X_{j, t}`$ independently on each plane $`t \in [0, \alpha - 1]`$ (using `20`-mul `xorsym_20mul_10to6` when $`k = 10`$, and `3k+4`-mul `asr_rs_encode` when $`k \gt 10`$). Defining the group-aggregated plane matrix $`Y_{t, p} = \bigoplus_{0 \le j \lt k,\; j \bmod \alpha = t} X_{j, p}`$, each parity shard $`p \lt \alpha`$ on every plane $`t \in [0, \alpha - 1]`$ (including the diagonal $`t = p`$, matching `flat64_apply_twist_and_store`) receives the additive **transposed extension-field twist** $`\theta Y_{t, p} = \theta (Y^{\mathsf{T}})_{p, t}`$:
 
 ```math
 P_{p, t} =
 \begin{cases}
-L^{(1)}_{p, t} \oplus \theta \displaystyle\bigoplus_{\substack{0 \le j \lt k \\ j \bmod \alpha = p}} X_{j, p} & \text{if } p \lt \alpha \text{ and } t \neq p, \\[10pt]
-L^{(1)}_{p, t} & \text{otherwise},
+L^{(1)}_{p, t} \oplus \theta \displaystyle\bigoplus_{\substack{0 \le j \lt k \\ j \bmod \alpha = t}} X_{j, p} & \text{if } p \lt \alpha, \\[10pt]
+L^{(1)}_{p, t} & \text{if } p \ge \alpha,
 \end{cases}
 ```
 
-where the twist generator $`\theta`$ is:
-- **$`k \in [6, 16]`$ (`2 B` strips, `flat_e2_twist_add`):** $`\theta = z \in E_2 = \mathbb{F}_{2^8}[z]/(z^2 + z + a_0)`$ with $`(a_{0,6}, a_{0,4}) = (\mathtt{0x20}, \mathtt{0x20})`$ for $`k \le 10`$ and $`(\mathtt{0x20}, \mathtt{0x23})`$ for $`11 \le k \le 16`$, costing `0.5` muls/byte (`1` multiply per `128 B` strip pair).
+so an active-group erasure submatrix acts via $`Y \mapsto B Y \oplus \theta Y^{\mathsf{T}}`$ ($`B \in \mathbb{F}_{2^8}^{\alpha \times \alpha}`$ invertible), whose determinant factors cleanly over the exterior square $`\det(B)\det(I \oplus \theta B^{-1})\det(I \oplus \theta^2 \wedge^2 B^{-1})`$, where the twist generator $`\theta`$ is:
+- **$`k \in [6, 16]`$ (`2 B` strips, `flat_e2_twist_add`):** $`\theta = z \in E_2 = \mathbb{F}_{2^8}[z]/(z^2 + z + a_0)`$ with $`(a_{0,6}, a_{0,4}) = (\mathtt{0x20}, \mathtt{0x20})`$ for $`k \le 10`$ and $`(\mathtt{0x20}, \mathtt{0x27})`$ for $`11 \le k \le 16`$, costing `0.5` muls/byte (`1` multiply per `128 B` strip pair).
 - **$`k \in [17, 24]`$ (`4 B` strips, `flat_e4_twist_add`):** $`\theta = u \in E_4 = \mathbb{F}_{2^8}[u]/(u^4 + u^3 + u^2 + \mathtt{0x06})`$ stored in `256 B` `[4 × 64B]` strips:
 
 ```math
@@ -173,3 +192,5 @@ r_l \mathrel{\oplus}= p \oplus t, \qquad r_h \mathrel{\oplus}= p \oplus q.
 ```
 
 Indeed, $`r_l = u x_l \oplus a_0 v x_h`$ and $`r_h = u x_l \oplus (u \oplus v)(x_l \oplus x_h) = v x_l \oplus (u \oplus v) x_h`$. Special-casing `kind == 2` ($`v = 0`$, `2` muls), `kind == 1` (identity, `0` muls), and `kind == 0` (skip) lets `e2_lincomb_128` hold up to `4` output rows (`8` `ZMM` accumulators on AVX-512) completely in registers across all `7` ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, baseline `ARMv8.0-A NEON`, `Scalar`) with **`0` `%zmm` spills**, **`0` ARM64 `Q`-register spills**, stack frames `<= 1,680 B`, and cache-size-gated non-temporal stores (`stripe_bytes * workers > 16 MiB` with per-function `_mm_sfence()`).
+
+For base-field $`3`$-, $`4`$-, and $`6`$-row matrix-vector passes (`matvec_3rows`, `matvec_4rows`, `matvec_6rows`), all SIMD backends additionally employ **`2-Vec` paired-register LUT sharing** (*Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`*): advancing two consecutive vectors (`2 × W` bytes: `32 B` on `SSSE3`/`NEON`, `64 B` on `AVX2`, `128 B` on `AVX-512`) per input column builds or loads each `GFNI` affine matrix or 4-bit split-nibble `PSHUFB`/`TBL` table once across both vectors, halving table-setup instructions on 16-register ISAs with zero wire changes and zero register spills.

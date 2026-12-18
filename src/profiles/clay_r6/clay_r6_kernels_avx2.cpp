@@ -183,6 +183,145 @@ LYNX_NOINLINE void clay_r6_xorsym_pair_10in_avx2(
     }
 }
 
+namespace {
+
+/*
+ * 64 B paired-YMM (2-Vec) AVX2 vpshufb matvec with hoisted nibble extraction
+ * and sequential lo/hi LUT sharing (branchless, <= 14 live YMMs, 0 YMM spills).
+ * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
+ * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ */
+template <std::size_t kRows>
+LYNX_NOINLINE void avx2_matvec_3rows_k_impl(
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t*              dst0,
+    uint8_t*              dst1,
+    uint8_t*              dst2,
+    const uint8_t*        c0,
+    const uint8_t*        c1,
+    const uint8_t*        c2,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    std::size_t i = 0u;
+    for (; i + 64u <= bytes; i += 64u) {
+        __m256i r00 = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i))       : _mm256_setzero_si256();
+        __m256i r01 = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i + 32u)) : _mm256_setzero_si256();
+        __m256i r10 = (kRows >= 2u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i))       : _mm256_setzero_si256();
+        __m256i r11 = (kRows >= 2u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i + 32u)) : _mm256_setzero_si256();
+        __m256i r20 = (kRows >= 3u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + i))       : _mm256_setzero_si256();
+        __m256i r21 = (kRows >= 3u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + i + 32u)) : _mm256_setzero_si256();
+
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (kRows >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (kRows >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + i));
+            const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + i + 32u));
+            const __m256i x0_lo = _mm256_and_si256(x0, m0f);
+            const __m256i x0_hi = _mm256_and_si256(_mm256_srli_epi16(x0, 4), m0f);
+            const __m256i x1_lo = _mm256_and_si256(x1, m0f);
+            const __m256i x1_hi = _mm256_and_si256(_mm256_srli_epi16(x1, 4), m0f);
+            if (k0 != 0u) {
+                const __m256i tlo = avx2_bcast128(lynx_internal::kGf8Tables.lo[k0]);
+                r00 = _mm256_xor_si256(r00, _mm256_shuffle_epi8(tlo, x0_lo));
+                r01 = _mm256_xor_si256(r01, _mm256_shuffle_epi8(tlo, x1_lo));
+                const __m256i thi = avx2_bcast128(lynx_internal::kGf8Tables.hi[k0]);
+                r00 = _mm256_xor_si256(r00, _mm256_shuffle_epi8(thi, x0_hi));
+                r01 = _mm256_xor_si256(r01, _mm256_shuffle_epi8(thi, x1_hi));
+            }
+            if constexpr (kRows >= 2u) {
+                if (k1 != 0u) {
+                    const __m256i tlo = avx2_bcast128(lynx_internal::kGf8Tables.lo[k1]);
+                    r10 = _mm256_xor_si256(r10, _mm256_shuffle_epi8(tlo, x0_lo));
+                    r11 = _mm256_xor_si256(r11, _mm256_shuffle_epi8(tlo, x1_lo));
+                    const __m256i thi = avx2_bcast128(lynx_internal::kGf8Tables.hi[k1]);
+                    r10 = _mm256_xor_si256(r10, _mm256_shuffle_epi8(thi, x0_hi));
+                    r11 = _mm256_xor_si256(r11, _mm256_shuffle_epi8(thi, x1_hi));
+                }
+            }
+            if constexpr (kRows >= 3u) {
+                if (k2 != 0u) {
+                    const __m256i tlo = avx2_bcast128(lynx_internal::kGf8Tables.lo[k2]);
+                    r20 = _mm256_xor_si256(r20, _mm256_shuffle_epi8(tlo, x0_lo));
+                    r21 = _mm256_xor_si256(r21, _mm256_shuffle_epi8(tlo, x1_lo));
+                    const __m256i thi = avx2_bcast128(lynx_internal::kGf8Tables.hi[k2]);
+                    r20 = _mm256_xor_si256(r20, _mm256_shuffle_epi8(thi, x0_hi));
+                    r21 = _mm256_xor_si256(r21, _mm256_shuffle_epi8(thi, x1_hi));
+                }
+            }
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i), r00);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i + 32u), r01);
+        if constexpr (kRows >= 2u) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i), r10);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i + 32u), r11);
+        }
+        if constexpr (kRows >= 3u) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + i), r20);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + i + 32u), r21);
+        }
+    }
+    for (; i + 32u <= bytes; i += 32u) {
+        __m256i r0 = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i)) : _mm256_setzero_si256();
+        __m256i r1 = (kRows >= 2u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i)) : _mm256_setzero_si256();
+        __m256i r2 = (kRows >= 3u && accumulate) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + i)) : _mm256_setzero_si256();
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (kRows >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (kRows >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + i));
+            const __m256i x_lo = _mm256_and_si256(x, m0f);
+            const __m256i x_hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), m0f);
+            if (k0 != 0u) {
+                r0 = _mm256_xor_si256(r0, _mm256_xor_si256(
+                    _mm256_shuffle_epi8(avx2_bcast128(lynx_internal::kGf8Tables.lo[k0]), x_lo),
+                    _mm256_shuffle_epi8(avx2_bcast128(lynx_internal::kGf8Tables.hi[k0]), x_hi)));
+            }
+            if constexpr (kRows >= 2u) {
+                if (k1 != 0u) {
+                    r1 = _mm256_xor_si256(r1, _mm256_xor_si256(
+                        _mm256_shuffle_epi8(avx2_bcast128(lynx_internal::kGf8Tables.lo[k1]), x_lo),
+                        _mm256_shuffle_epi8(avx2_bcast128(lynx_internal::kGf8Tables.hi[k1]), x_hi)));
+                }
+            }
+            if constexpr (kRows >= 3u) {
+                if (k2 != 0u) {
+                    r2 = _mm256_xor_si256(r2, _mm256_xor_si256(
+                        _mm256_shuffle_epi8(avx2_bcast128(lynx_internal::kGf8Tables.lo[k2]), x_lo),
+                        _mm256_shuffle_epi8(avx2_bcast128(lynx_internal::kGf8Tables.hi[k2]), x_hi)));
+                }
+            }
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i), r0);
+        if constexpr (kRows >= 2u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i), r1);
+        if constexpr (kRows >= 3u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + i), r2);
+    }
+    for (; i < bytes; ++i) {
+        uint8_t r0 = accumulate ? dst0[i] : 0u;
+        uint8_t r1 = (kRows >= 2u && accumulate) ? dst1[i] : 0u;
+        uint8_t r2 = (kRows >= 3u && accumulate) ? dst2[i] : 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t k0 = c0[c];
+            const uint8_t k1 = (kRows >= 2u) ? c1[c] : 0u;
+            const uint8_t k2 = (kRows >= 3u) ? c2[c] : 0u;
+            if ((k0 | k1 | k2) == 0u) continue;
+            const uint8_t x = srcs[c][i];
+            if (k0 != 0u) r0 = static_cast<uint8_t>(r0 ^ avx2_mul_b(k0, x));
+            if constexpr (kRows >= 2u) { if (k1 != 0u) r1 = static_cast<uint8_t>(r1 ^ avx2_mul_b(k1, x)); }
+            if constexpr (kRows >= 3u) { if (k2 != 0u) r2 = static_cast<uint8_t>(r2 ^ avx2_mul_b(k2, x)); }
+        }
+        dst0[i] = r0;
+        if constexpr (kRows >= 2u) dst1[i] = r1;
+        if constexpr (kRows >= 3u) dst2[i] = r2;
+    }
+}
+
+} // namespace
+
 LYNX_NOINLINE void clay_r6_matvec_3rows_avx2(
     const uint8_t* const* srcs,
     std::size_t           cols,
@@ -197,43 +336,12 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_avx2(
     bool                  accumulate,
     bool                  /*stream_out*/) noexcept {
     if (rows_active == 0u || bytes == 0u) return;
-    const __m256i m0f = _mm256_set1_epi8(0x0F);
-    std::size_t i = 0u;
-    for (; i + 32u <= bytes; i += 32u) {
-        __m256i r0 = accumulate ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i)) : _mm256_setzero_si256();
-        __m256i r1 = (accumulate && rows_active >= 2u) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i)) : _mm256_setzero_si256();
-        __m256i r2 = (accumulate && rows_active >= 3u) ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst2 + i)) : _mm256_setzero_si256();
-        for (std::size_t c = 0u; c < cols; ++c) {
-            const uint8_t k0 = c0[c];
-            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
-            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
-            if ((k0 | k1 | k2) == 0u) continue;
-            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[c] + i));
-            if (k0 != 0u) r0 = _mm256_xor_si256(r0, (k0 == 1u) ? x : avx2_mul256(x, k0, m0f));
-            if (rows_active >= 2u && k1 != 0u) r1 = _mm256_xor_si256(r1, (k1 == 1u) ? x : avx2_mul256(x, k1, m0f));
-            if (rows_active >= 3u && k2 != 0u) r2 = _mm256_xor_si256(r2, (k2 == 1u) ? x : avx2_mul256(x, k2, m0f));
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i), r0);
-        if (rows_active >= 2u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i), r1);
-        if (rows_active >= 3u) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + i), r2);
-    }
-    for (; i < bytes; ++i) {
-        uint8_t r0 = accumulate ? dst0[i] : 0u;
-        uint8_t r1 = (accumulate && rows_active >= 2u) ? dst1[i] : 0u;
-        uint8_t r2 = (accumulate && rows_active >= 3u) ? dst2[i] : 0u;
-        for (std::size_t c = 0u; c < cols; ++c) {
-            const uint8_t k0 = c0[c];
-            const uint8_t k1 = (rows_active >= 2u) ? c1[c] : 0u;
-            const uint8_t k2 = (rows_active >= 3u) ? c2[c] : 0u;
-            if ((k0 | k1 | k2) == 0u) continue;
-            const uint8_t x = srcs[c][i];
-            if (k0 != 0u) r0 = static_cast<uint8_t>(r0 ^ avx2_mul_b(k0, x));
-            if (rows_active >= 2u && k1 != 0u) r1 = static_cast<uint8_t>(r1 ^ avx2_mul_b(k1, x));
-            if (rows_active >= 3u && k2 != 0u) r2 = static_cast<uint8_t>(r2 ^ avx2_mul_b(k2, x));
-        }
-        dst0[i] = r0;
-        if (rows_active >= 2u) dst1[i] = r1;
-        if (rows_active >= 3u) dst2[i] = r2;
+    if (rows_active >= 3u) {
+        avx2_matvec_3rows_k_impl<3u>(srcs, cols, dst0, dst1, dst2, c0, c1, c2, bytes, accumulate);
+    } else if (rows_active == 2u) {
+        avx2_matvec_3rows_k_impl<2u>(srcs, cols, dst0, dst1, nullptr, c0, c1, nullptr, bytes, accumulate);
+    } else {
+        avx2_matvec_3rows_k_impl<1u>(srcs, cols, dst0, nullptr, nullptr, c0, nullptr, nullptr, bytes, accumulate);
     }
 }
 

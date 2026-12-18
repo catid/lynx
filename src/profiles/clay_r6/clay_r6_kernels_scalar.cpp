@@ -148,6 +148,57 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_scalar(
     }
 }
 
+/*
+ * Pure-scalar Augmented Self-Reciprocal RS (ASR-RS, r = 6) 3-constant encoder (0 SIMD).
+ * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
+ * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ */
+LYNX_NOINLINE void clay_r6_asr_rs_encode_scalar(
+    const uint8_t* const* srcs,
+    std::size_t           cols,
+    uint8_t* const*       dsts,
+    std::size_t           rows_out,
+    const uint8_t*        /*G_mat*/,
+    std::size_t           bytes,
+    bool                  accumulate,
+    bool                  /*stream_out*/) noexcept {
+    if (rows_out == 0u || bytes == 0u) return;
+    if (rows_out > 6u) rows_out = 6u;
+    const bool full6 = (rows_out >= 6u);
+    for (std::size_t i = 0u; i < bytes; ++i) {
+        uint8_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, acc = 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            const uint8_t d  = (srcs[c] != nullptr) ? srcs[c][i] : 0u;
+            const uint8_t f  = static_cast<uint8_t>(d ^ p4);
+            const uint8_t t1 = sc_mul(206u, f);
+            const uint8_t t2 = sc_mul(230u, f);
+            p4 = static_cast<uint8_t>(p3 ^ t1);
+            p3 = static_cast<uint8_t>(p2 ^ t2);
+            p2 = static_cast<uint8_t>(p1 ^ t2);
+            p1 = static_cast<uint8_t>(p0 ^ t1);
+            p0 = f;
+            if (full6) {
+                acc = static_cast<uint8_t>(sc_mul(8u, acc) ^ d);
+            }
+        }
+        uint8_t out[6] = {p0, p1, p2, p3, p4, 0u};
+        if (full6) {
+            out[5] = static_cast<uint8_t>(
+                sc_mul(38u, acc) ^ sc_mul(205u, p4) ^ sc_mul(58u, p3) ^
+                sc_mul(64u, p2)  ^ sc_mul(8u, p1)   ^ p0);
+        }
+        if (accumulate) {
+            for (std::size_t r = 0u; r < rows_out; ++r) {
+                dsts[r][i] = static_cast<uint8_t>(dsts[r][i] ^ out[r]);
+            }
+        } else {
+            for (std::size_t r = 0u; r < rows_out; ++r) {
+                dsts[r][i] = out[r];
+            }
+        }
+    }
+}
+
 LYNX_NOINLINE void clay_r6_flat_e2_twist_add_scalar(
     const uint8_t* d0,
     const uint8_t* d1,

@@ -96,7 +96,7 @@ FORBIDDEN_ARM64_MNEM_RE = re.compile(
     r"bfdot|bfmmla|bfmlal[bt]|bfcvtn?2?|"
     r"ptrue|pfalse|whilel[teos]|whilewr|whilerw|"
     r"cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|sqinc[bhwdp]|uqinc[bhwdp]|sqdec[bhwdp]|uqdec[bhwdp]|"
-    r"rdvl|addvl|rdsvl|addsvl|rdspl|addspl|smstart|smstop|ctermeq|ctermne|"
+    r"rdvl|addvl|addpl|rdsvl|addsvl|rdspl|addspl|setffr|rdffr|wrffr|smstart|smstop|ctermeq|ctermne|"
     r"frint32[xz]|frint64[xz]|wfet|wfit|sb|ld64b|st64b|st64bv0?|"
     r"cpyf?[pme][a-z]*|setg?[pme][a-z]*|"
     r"reta[ab]|bra[ab]z?|blra[ab]z?|ereta[ab]|ldra[ab]|"
@@ -1574,6 +1574,10 @@ def run_self_test() -> int:
         ("bc.eq", "0x40"),
         ("mrs", "x0, rndr"),
         ("mrs", "x0, rndrrs"),
+        ("setffr", ""),
+        ("rdffr", "p0.b"),
+        ("wrffr", "p0.b"),
+        ("addpl", "x1, x2, #4"),
     ):
         if check_arm64_neon_instruction(bad_m, bad_ops) is None:
             failures.append(f"Non-ARMv8.0-A instruction '{bad_m} {bad_ops}' unexpectedly passed")
@@ -1615,7 +1619,7 @@ def run_self_test() -> int:
     if find_arm64_objdump() is not None:
         import struct
         with tempfile.TemporaryDirectory() as td_arm:
-            text_bytes = struct.pack("<IIII", 0x04215820, 0x04BF5820, 0x1EE70000, 0x1E68C020)
+            text_bytes = struct.pack("<IIIIII", 0x04215820, 0x04BF5820, 0x1EE70000, 0x1E68C020, 0x252C9000, 0x04625081)
             shstrtab = b"\x00.text\x00.shstrtab\x00.symtab\x00.strtab\x00"
             shstrtab_padded = shstrtab + (b"\x00" * ((8 - (len(shstrtab) % 8)) % 8))
             strtab = b"\x00bad_post_v80\x00"
@@ -1646,9 +1650,9 @@ def run_self_test() -> int:
             elf_p.write_bytes(ehdr + text_bytes + shstrtab_padded + strtab_padded + symtab + shdrs)
             arm_errs: List[str] = []
             arm_insns, arm_bad = audit_arm64_object(elf_p, arm_errs, False)
-            if arm_insns != 4 or arm_bad != 4:
+            if arm_insns != 6 or arm_bad != 6:
                 failures.append(
-                    f"ARM64 encoded ELF negative fixture expected (4 insns, 4 violations), "
+                    f"ARM64 encoded ELF negative fixture expected (6 insns, 6 violations), "
                     f"got ({arm_insns}, {arm_bad}), errs={arm_errs}"
                 )
 

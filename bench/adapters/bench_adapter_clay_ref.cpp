@@ -367,7 +367,7 @@ struct ClayRefCode {
                 const uint8x16_t va = vld1q_u8(a_in + i);
                 const uint8x16_t vb = vld1q_u8(b_in + i);
                 const uint8x16_t vs = veorq_u8(va, vb);
-                const uint8x16_t m = vreinterpretq_u8_s8(vcltzq_s8(vreinterpretq_s8_u8(vs)));
+                const uint8x16_t m = vcltzq_s8(vreinterpretq_s8_u8(vs));
                 const uint8x16_t vt = veorq_u8(vaddq_u8(vs, vs), vandq_u8(m, k1d));
                 vst1q_u8(a_out + i, veorq_u8(va, vt));
                 vst1q_u8(b_out + i, veorq_u8(vb, vt));
@@ -434,7 +434,7 @@ struct ClayRefCode {
                 const uint8x16_t va = vld1q_u8(a_in + i);
                 const uint8x16_t vb = vld1q_u8(b_in + i);
                 const uint8x16_t vs = veorq_u8(va, vb);
-                const uint8x16_t m = vreinterpretq_u8_s8(vcltzq_s8(vreinterpretq_s8_u8(vs)));
+                const uint8x16_t m = vcltzq_s8(vreinterpretq_s8_u8(vs));
                 const uint8x16_t vt = veorq_u8(vaddq_u8(vs, vs), vandq_u8(m, k1d));
                 vst1q_u8(dst + i, veorq_u8(va, vt));
             }
