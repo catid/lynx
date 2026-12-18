@@ -2457,18 +2457,14 @@ LynxResult execute_repair_core(
     /* Atomic A3 leaf verification for LRC or strict wanted subset BEFORE committing outputs! */
     if (run_rc == LYNX_SUCCESS && exec->auth != nullptr &&
         (plan->family == LYNX_CODE_LRC || strict_subset)) {
-        lynx_range_t target_ranges[LYNX_MAX_NODES];
-        lynx_ro_t    staged_ro[LYNX_MAX_NODES];
+        // The immutable schedule already holds the canonical whole-shard ranges.
+        lynx_ro_t staged_ro[LYNX_MAX_NODES];
         for (uint32_t i = 0u; i < want_cnt; ++i) {
-            target_ranges[i].node = schedule->wanted_nodes[i];
-            target_ranges[i].role = LYNX_STORED;
-            target_ranges[i].off  = 0u;
-            target_ranges[i].len  = plan->shard_bytes;
             staged_ro[i].data     = want_ptrs[i];
             staged_ro[i].bytes    = shard_bytes;
         }
         run_rc = lynx_internal::integrity::verify_leaf_digests(
-            plan->info.wire_hash, exec->auth, target_ranges, staged_ro, want_cnt);
+            plan->info.wire_hash, exec->auth, schedule->info.outputs, staged_ro, want_cnt);
     }
 
     if (run_rc == LYNX_SUCCESS) {
@@ -2603,11 +2599,6 @@ LynxResult execute_ec_core(
         rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), arena, &lrc_plan);
         if (rc != LYNX_SUCCESS) return rc;
 
-        lynx_rw_t lrc_shards[LYNX_MAX_NODES];
-        for (uint32_t i = 0u; i < n; ++i) {
-            lrc_shards[i].data  = staged_ptrs[i];
-            lrc_shards[i].bytes = shard_bytes;
-        }
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
@@ -2642,25 +2633,19 @@ LynxResult execute_ec_core(
             if (mt_rc != LYNX_SUCCESS) {
                 return mt_rc;
             }
-            const uint8_t* ro_ptrs[LYNX_MAX_NODES];
-            for (uint32_t i = 0u; i < n; ++i) {
-                ro_ptrs[i] = staged_ptrs[i];
-            }
             const LynxResult vrc = lynx_internal::lrc::lrc_verify_mt(
-                lrc_plan, plan->kt, ro_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
+                lrc_plan, plan->kt, staged_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
             if (vrc == LYNX_SUCCESS) {
                 if (apply_correction && direct_caller_rw) {
                     lynx_ro_t staged_ro[LYNX_MAX_NODES];
-                    lynx_rw_t lrc_direct_rw[LYNX_MAX_NODES];
                     for (uint32_t i = 0u; i < n; ++i) {
-                        staged_ro[i]     = {staged_ptrs[i], shard_bytes};
-                        lrc_direct_rw[i] = out_view->buffers[i];
+                        staged_ro[i] = {staged_ptrs[i], shard_bytes};
                     }
                     const ApiPreverifiedParityCtx pctx{0x4C524330u};
                     const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
                     rc = lynx_internal::integrity::verify_and_commit_stripe(
                         ec->mode, plan->info.wire_hash, exec->auth, (erased_cnt == 0u),
-                        plan->k, n, shard_bytes, staged_ro, ec->erased, lrc_direct_rw,
+                        plan->k, n, shard_bytes, staged_ro, ec->erased, out_view->buffers,
                         &api_preverified_parity_ok_cb, pctx_ro);
                     if (rc != LYNX_SUCCESS) {
                         return rc;
@@ -2698,6 +2683,11 @@ LynxResult execute_ec_core(
             }
         }
 
+        lynx_rw_t lrc_shards[LYNX_MAX_NODES];
+        for (uint32_t i = 0u; i < n; ++i) {
+            lrc_shards[i].data  = staged_ptrs[i];
+            lrc_shards[i].bytes = shard_bytes;
+        }
         rc = lynx_internal::lrc::lrc_locate_and_correct(
             lrc_plan,
             plan->kt,

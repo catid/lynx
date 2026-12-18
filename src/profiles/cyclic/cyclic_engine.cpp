@@ -84,7 +84,7 @@ bool plan_valid(const CyclicEnginePlan& plan) noexcept {
         plan.alpha == 0u) {
         return false;
     }
-    return is_t16_profile(plan.profile);
+    return is_t16_profile(plan.profile) && plan.n == kT16N && plan.r == kT16R && plan.alpha == kT16Alpha;
 }
 
 bool checked_add_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
@@ -613,7 +613,7 @@ LynxResult compute_plan_repair_ws_layout(const CyclicEnginePlan&        plan,
 }
 
 // Atomic A3 leaf VTC commit helper for 1..R target shards.
-// Kept noinline so its [kMaxParity] hash buffers do not stack onto callers in Clang -O2!
+// Flat-T16 has at most 16 targets, including for authenticated repair.
 LYNX_NOINLINE LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
                                    const uint32_t*         targets,
                                    uint32_t                target_count,
@@ -631,7 +631,7 @@ LYNX_NOINLINE LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
     }
 
     // Sort targets into strict canonical ascending node order required by verify_and_commit_leaves().
-    uint32_t order[kMaxParity];
+    uint32_t order[kT16R];
     for (uint32_t i = 0u; i < target_count; ++i) {
         order[i] = i;
     }
@@ -646,9 +646,9 @@ LYNX_NOINLINE LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
         order[j] = idx;
     }
 
-    lynx_range_t ranges[kMaxParity];
-    lynx_ro_t    staged_ro[kMaxParity];
-    lynx_rw_t    caller_rw[kMaxParity];
+    lynx_range_t ranges[kT16R];
+    lynx_ro_t    staged_ro[kT16R];
+    lynx_rw_t    caller_rw[kT16R];
     for (uint32_t i = 0u; i < target_count; ++i) {
         const uint32_t orig = order[i];
         ranges[i].node = targets[orig];
@@ -2046,8 +2046,8 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
         return sz_rc;
     }
 
-    uint32_t targets_local[kMaxParity];
-    uint8_t  is_target[kMaxNodes];
+    uint32_t targets_local[kT16R];
+    uint8_t  is_target[kT16N];
     const LynxResult t_rc = validate_distinct_targets(
         plan, targets, target_count, targets_local, is_target);
     if (t_rc != LYNX_SUCCESS) {
@@ -2154,7 +2154,7 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
     }
 
     uint8_t* ws_u8 = static_cast<uint8_t*>(workspace);
-    uint8_t* staged[kMaxParity];
+    uint8_t* staged[kT16R];
     // Write directly to caller's target_outs on infallible sub-K paths when auth == nullptr
     // and !verify_witness (all preflight/overlap/pointer validation has already succeeded!).
     uint16_t t16_dist_gmask = 0u;

@@ -1809,8 +1809,7 @@ OptStatus optimize_joint_exact(
 
     /* Group consecutive multi-span groups by node (node_cnt <= LYNX_MAX_NODES). */
     uint32_t    node_ids[LYNX_MAX_NODES];
-    std::size_t node_g_lo[LYNX_MAX_NODES];
-    std::size_t node_g_hi[LYNX_MAX_NODES];
+    std::size_t node_group_offsets[LYNX_MAX_NODES + 1u];
     std::size_t node_s_cap[LYNX_MAX_NODES];
     std::size_t node_curve_off[LYNX_MAX_NODES];
     std::size_t node_cnt = 0u;
@@ -1825,13 +1824,13 @@ OptStatus optimize_joint_exact(
         }
         const uint32_t nd = st->grp_nodes[g];
         node_ids[node_cnt]   = nd;
-        node_g_lo[node_cnt]  = g;
-        node_g_hi[node_cnt]  = g2;
+        node_group_offsets[node_cnt] = g;
         node_s_cap[node_cnt] = static_cast<std::size_t>(
             min_u64(node_possible[nd], static_cast<uint64_t>(s_target)));
         ++node_cnt;
         g = g2;
     }
+    node_group_offsets[node_cnt] = grp_cnt;
 
     /* Up-front scratch-pool feasibility check (guarantees 100% transactionality!). */
     std::size_t curves_end = 0u;
@@ -1859,7 +1858,7 @@ OptStatus optimize_joint_exact(
 
     for (std::size_t ni = 0u; ni < node_cnt; ++ni) {
         const std::size_t s_ni = node_s_cap[ni];
-        const std::size_t g_ni = node_g_hi[ni] - node_g_lo[ni];
+        const std::size_t g_ni = node_group_offsets[ni + 1u] - node_group_offsets[ni];
         std::size_t ni_stride = 0u;
         std::size_t ni_two = 0u;
         std::size_t ni_u32 = 0u;
@@ -1869,7 +1868,7 @@ OptStatus optimize_joint_exact(
             ni_u32 > st->opt_cells) {
             return OPT_FALLBACK;
         }
-        for (std::size_t g = node_g_lo[ni]; g < node_g_hi[ni]; ++g) {
+        for (std::size_t g = node_group_offsets[ni]; g < node_group_offsets[ni + 1u]; ++g) {
             const std::size_t m = st->grp_lens[g];
             const std::size_t s_g = ((m - 1u) < s_ni) ? (m - 1u) : s_ni;
             std::size_t g_stride = 0u;
@@ -1892,7 +1891,8 @@ OptStatus optimize_joint_exact(
     }
 
     const uint64_t g_budget = remaining_global_gap_budget(st);
-    uint64_t node_h_budget[LYNX_MAX_NODES];
+    // node_s_cap now contains all required counts. Reuse their storage for budgets.
+    auto& node_h_budget = node_possible;
 
     /* Phase 1A: Build each node's exact min-gap curve node_curve[0..node_s_cap[ni]]. */
     for (std::size_t ni = 0u; ni < node_cnt; ++ni) {
@@ -1914,7 +1914,7 @@ OptStatus optimize_joint_exact(
         }
         cur_curve[0] = 0u;
 
-        for (std::size_t g = node_g_lo[ni]; g < node_g_hi[ni]; ++g) {
+        for (std::size_t g = node_group_offsets[ni]; g < node_group_offsets[ni + 1u]; ++g) {
             const std::size_t m = st->grp_lens[g];
             const std::size_t s_g = ((m - 1u) < s_ni) ? (m - 1u) : s_ni;
             uint64_t* grp_curve = next_curve + (s_ni + 1u);
@@ -2035,8 +2035,8 @@ OptStatus optimize_joint_exact(
     for (std::size_t ni = 0u; ni < node_cnt; ++ni) {
         const uint32_t ns_req = node_save[ni];
         if (ns_req == 0u) continue;
-        const std::size_t g_lo = node_g_lo[ni];
-        const std::size_t g_hi = node_g_hi[ni];
+        const std::size_t g_lo = node_group_offsets[ni];
+        const std::size_t g_hi = node_group_offsets[ni + 1u];
         const std::size_t g_ni = g_hi - g_lo;
         if (g_ni == 1u) {
             st->grp_save[g_lo] = ns_req;
@@ -2102,7 +2102,7 @@ OptStatus optimize_joint_exact(
     for (std::size_t ni = 0u; ni < node_cnt; ++ni) {
         const std::size_t s_ni = node_s_cap[ni];
         const uint64_t h_budget = node_h_budget[ni];
-        for (std::size_t g = node_g_lo[ni]; g < node_g_hi[ni]; ++g) {
+        for (std::size_t g = node_group_offsets[ni]; g < node_group_offsets[ni + 1u]; ++g) {
             const uint32_t gs = st->grp_save[g];
             if (gs == 0u) continue;
             const std::size_t m = st->grp_lens[g];
@@ -4446,9 +4446,8 @@ LynxResult coalesce_io_ranges(
         res_merged_count = merge_sorted_ranges(res_buf, resident_count);
     }
 
-    bool node_whole_read[LYNX_MAX_NODES];
+    lynx_mask_t node_whole_read{};
     bool node_fully_cached[LYNX_MAX_NODES];
-    std::memset(node_whole_read, 0, sizeof(node_whole_read));
     std::memset(node_fully_cached, 0, sizeof(node_fully_cached));
     if ((req->request_flags & LYNX_WHOLE_HELPERS) != 0u) {
         for (uint32_t nd = 0u; nd < LYNX_MAX_NODES; ++nd) {
@@ -4456,7 +4455,7 @@ LynxResult coalesce_io_ranges(
             if (node_fully_resident(res_buf, res_merged_count, nd, req->shard_bytes)) {
                 node_fully_cached[nd] = true;
             } else {
-                node_whole_read[nd] = true;
+                mask_set(&node_whole_read, nd);
             }
         }
     }
@@ -4493,7 +4492,7 @@ LynxResult coalesce_io_ranges(
         const uint64_t ex_lo = ex.off;
         const uint64_t ex_hi = ex.off + ex.len;
 
-        if (node_whole_read[ex.node]) {
+        if (mask_test(&node_whole_read, ex.node)) {
             const LynxResult rc = emit_need_read_interval(
                 &emit_ctx, static_cast<uint32_t>(e), ex.node, 0u, ex_lo, ex_hi);
             if (rc != LYNX_SUCCESS) return rc;
@@ -4541,7 +4540,7 @@ LynxResult coalesce_io_ranges(
     std::size_t span_count = 0u;
     for (std::size_t i = 0u; i < read_frag_count; ++i) {
         const ReadFragment& f = read_frags[i];
-        if (node_whole_read[f.node]) {
+        if (mask_test(&node_whole_read, f.node)) {
             continue;
         }
         const uint64_t al_lo = round_down_pow2_u64(f.dev_lo, f.align);
@@ -4570,7 +4569,7 @@ LynxResult coalesce_io_ranges(
 
     if ((req->request_flags & LYNX_WHOLE_HELPERS) != 0u) {
         for (uint32_t nd = 0u; nd < LYNX_MAX_NODES; ++nd) {
-            if (!node_whole_read[nd]) continue;
+            if (!mask_test(&node_whole_read, nd)) continue;
             if (region_count == 0u) {
                 uint64_t al_hi = 0u;
                 if (!round_up_pow2_u64(req->shard_bytes, base_align, &al_hi)) {

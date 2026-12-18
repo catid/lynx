@@ -217,20 +217,15 @@ LYNX_NOINLINE void neon_gf8_tile_4x2_impl(
     }
 }
 
-inline void neon_gf8_tile_small(
+// Keep the nibble tables for partial tiles in registers. With runtime row
+// counts the compiler indexes a stack array in the inner loop.
+template <std::size_t rb, std::size_t cb>
+LYNX_NOINLINE void neon_gf8_tile_small(
     uint8_t* const*       outs,
-    std::size_t           rb,
     const uint8_t* const* srcs,
-    std::size_t           cb,
     const uint8_t         cm[4][2],
     std::size_t           len,
     bool                  acc) noexcept {
-    if (rb == 0u || cb == 0u || len == 0u) return;
-    if (rb == 4u && cb == 2u) {
-        if (acc) neon_gf8_tile_4x2_impl<true>(outs, srcs, cm, len);
-        else     neon_gf8_tile_4x2_impl<false>(outs, srcs, cm, len);
-        return;
-    }
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     const uint8_t* const s0 = srcs[0];
     const uint8_t* const s1 = (cb > 1u) ? srcs[1] : nullptr;
@@ -265,6 +260,30 @@ inline void neon_gf8_tile_small(
             if (cb > 1u) v = static_cast<uint8_t>(v ^ neon_gf8_scalar_byte(cm[r][1], b1));
             outs[r][i] = acc ? static_cast<uint8_t>(outs[r][i] ^ v) : v;
         }
+    }
+}
+
+template <std::size_t cb>
+inline void neon_gf8_tile(
+    uint8_t* const*       outs,
+    std::size_t           rb,
+    const uint8_t* const* srcs,
+    const uint8_t         cm[4][2],
+    std::size_t           len,
+    bool                  acc) noexcept {
+    switch (rb) {
+        case 1: neon_gf8_tile_small<1, cb>(outs, srcs, cm, len, acc); break;
+        case 2: neon_gf8_tile_small<2, cb>(outs, srcs, cm, len, acc); break;
+        case 3: neon_gf8_tile_small<3, cb>(outs, srcs, cm, len, acc); break;
+        case 4:
+            if constexpr (cb == 1u) {
+                neon_gf8_tile_small<4, 1>(outs, srcs, cm, len, acc);
+            } else if (acc) {
+                neon_gf8_tile_4x2_impl<true>(outs, srcs, cm, len);
+            } else {
+                neon_gf8_tile_4x2_impl<false>(outs, srcs, cm, len);
+            }
+            break;
     }
 }
 
@@ -576,6 +595,30 @@ LYNX_NOINLINE void xor_multi_region_neon(
         xor_diff_neon(srcs[0], srcs[1], dst, bytes);
         return;
     }
+    // Local repair groups use five or six helpers. Keep their pointers live
+    // across the shard and reduce two vectors at a time without a source loop.
+    if (!accumulate && (src_count == 5u || src_count == 6u)) {
+        const uint8_t* const s0 = srcs[0];
+        const uint8_t* const s1 = srcs[1];
+        const uint8_t* const s2 = srcs[2];
+        const uint8_t* const s3 = srcs[3];
+        const uint8_t* const s4 = srcs[4];
+        const uint8_t* const s5 = src_count == 6u ? srcs[5] : nullptr;
+        std::size_t i = 0u;
+        for (; bytes - i >= 32u; i += 32u) {
+            for (std::size_t j = i; j < i + 32u; j += 16u) {
+                const uint8x16_t a = veorq_u8(vld1q_u8(s0 + j), vld1q_u8(s1 + j));
+                const uint8x16_t b = veorq_u8(vld1q_u8(s2 + j), vld1q_u8(s3 + j));
+                uint8x16_t c = vld1q_u8(s4 + j);
+                if (s5) c = veorq_u8(c, vld1q_u8(s5 + j));
+                vst1q_u8(dst + j, veorq_u8(veorq_u8(a, b), c));
+            }
+        }
+        for (; i < bytes; ++i) {
+            dst[i] = static_cast<uint8_t>(s0[i] ^ s1[i] ^ s2[i] ^ s3[i] ^ s4[i] ^ (s5 ? s5[i] : 0u));
+        }
+        return;
+    }
     for (std::size_t off = 0u; off < bytes; off += kNeonStripBytes) {
         const std::size_t rem = bytes - off;
         const std::size_t len = (rem < kNeonStripBytes) ? rem : kNeonStripBytes;
@@ -672,13 +715,13 @@ LYNX_NOINLINE void gf8_mul_add_batch_neon(
                 srcs[cb] = inputs[c] + off;
                 ++cb;
                 if (cb == 2u) {
-                    neon_gf8_tile_small(outs, rb, srcs, 2u, cm, len, acc);
+                    neon_gf8_tile<2>(outs, rb, srcs, cm, len, acc);
                     acc = true;
                     cb = 0u;
                 }
             }
             if (cb > 0u) {
-                neon_gf8_tile_small(outs, rb, srcs, cb, cm, len, acc);
+                neon_gf8_tile<1>(outs, rb, srcs, cm, len, acc);
                 acc = true;
             }
             if (!acc) {
