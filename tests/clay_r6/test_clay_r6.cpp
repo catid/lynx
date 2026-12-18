@@ -281,6 +281,63 @@ void test_wire_and_validation() {
         lynx_plan_destroy(plan);
     }
 
+    /* Literal wire construction-tag roundtrip & stale-tag rejection across EVERY width boundary (R3-B1): */
+    {
+        struct WireBoundaryExpect {
+            LynxProfile prof;
+            uint32_t    k;
+            uint32_t    alpha;
+            uint32_t    ring_param;
+            uint32_t    generator_tag;
+            uint32_t    group_tag;
+            uint32_t    stale_bad_ring;
+        };
+        const WireBoundaryExpect kBounds[] = {
+            {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6),  6u, 16u, 0x00000020u, 0x00060001u,        16u, 0x0000002Bu},
+            {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 10u, 16u, 0x00000020u, 0x00060001u,        16u, 0x0000002Bu},
+            {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 11u, 16u, 0x0000002Bu, 0x00060002u,        20u, 0x00000020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 14u, 16u, 0x0000002Bu, 0x00060002u,        20u, 0x00000020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 15u, 16u, 0x0000002Bu, 0x00060002u,        24u, 0x00000020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 18u, 16u, 0x0000002Bu, 0x00060002u,        24u, 0x00000020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),    6u, 10u, 0x00200020u, 0x00000A01u, 0x00060004u, 0x0060002Bu},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   10u, 10u, 0x00200020u, 0x00000A01u, 0x00060004u, 0x0060002Bu},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   11u, 10u, 0x0060002Bu, 0x00001002u, 0x00060004u, 0x00270020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   12u, 10u, 0x0060002Bu, 0x00001002u, 0x00060004u, 0x00270020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   15u, 10u, 0x0060002Bu, 0x00001002u, 0x00060004u, 0x00230020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   16u, 10u, 0x0060002Bu, 0x00001002u, 0x00060004u, 0x00270020u},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   17u, 10u, 0x00040006u, 0x00001802u, 0x00060004u, 0x0060002Bu},
+            {static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6),   24u, 10u, 0x00040006u, 0x00001802u, 0x00060004u, 0x0060002Bu},
+        };
+        for (const auto& wb : kBounds) {
+            const lynx_config_t wcfg = (wb.prof == LYNX_PROFILE_SHARED16_R6)
+                                           ? lynx::make_shared16_r6_config(wb.k, 32768u)
+                                           : lynx::make_flat64_r6_config(wb.k, 32768u);
+            lynx_info_t winfo = lynx::zero_init<lynx_info_t>();
+            REQUIRE(lynx_describe(&wcfg, nullptr, LYNX_ISA_AUTO, &winfo) == LYNX_SUCCESS);
+            lynx_wire_header_t wh{};
+            REQUIRE(lynx_wire_unpack(&winfo.wire, &wh) == LYNX_SUCCESS);
+            REQUIRE(wh.profile == static_cast<uint16_t>(wb.prof));
+            REQUIRE(wh.k == wb.k && wh.r == 6u && wh.l == 0u);
+            REQUIRE(wh.alpha == wb.alpha);
+            REQUIRE(wh.field_tag == 0x0000011Du);
+            REQUIRE(wh.ring_param == wb.ring_param);
+            REQUIRE(wh.generator_tag == wb.generator_tag);
+            REQUIRE(wh.group_tag == wb.group_tag);
+
+            lynx_wire_descriptor_t rep{};
+            REQUIRE(lynx_wire_pack(&wh, &rep) == LYNX_SUCCESS);
+            REQUIRE(std::memcmp(rep.bytes, winfo.wire.bytes, LYNX_WIRE_DESCRIPTOR_BYTES) == 0);
+
+            /* Mismatched / stale ring_param or generator_tag MUST fail closed with LYNX_WIRE_MISMATCH: */
+            lynx_wire_header_t bad_wh = wh;
+            bad_wh.ring_param = wb.stale_bad_ring;
+            REQUIRE(lynx_wire_pack(&bad_wh, &rep) == LYNX_WIRE_MISMATCH);
+            bad_wh = wh;
+            bad_wh.generator_tag ^= 0x3u;
+            REQUIRE(lynx_wire_pack(&bad_wh, &rep) == LYNX_WIRE_MISMATCH);
+        }
+    }
+
     /* Negative geometry & shard_bytes boundaries (incl. S = 3072 Frobenius gap on FLAT64_R6!): */
     {
         lynx_info_t info = lynx::zero_init<lynx_info_t>();
@@ -301,7 +358,80 @@ void test_wire_and_validation() {
 /* 2. Cross-ISA Bit-Exact Differential Equivalence (All Supported Live ISAs)  */
 /* ========================================================================== */
 
+void test_asr_rs_tail_and_prefetch_bounds() {
+    /*
+     * R3-B4: Exact-sized heap buffers (incl. 129, 191, 192, 193 B) under ASan redzones
+     * verify zero out-of-bounds prefetch pointer formation and exact scalar differential
+     * parity across all specialized ASR-RS SIMD implementations (5-row & 6-row, accum & overwrite).
+     */
+    const LynxCpuIsa isas[] = {
+        LYNX_ISA_SCALAR,
+        LYNX_ISA_AVX512,
+        LYNX_ISA_AVX512_GFNI,
+        LYNX_ISA_NEON
+    };
+    const std::size_t kTailSizes[] = {1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 191u, 192u, 193u, 255u, 256u, 257u, 385u};
+    const lynx_config_t cfg16 = lynx::make_flat64_r6_config(16u, 4096u);
+    lynx_info_t info16 = lynx::zero_init<lynx_info_t>();
+    REQUIRE(lynx_describe(&cfg16, nullptr, LYNX_ISA_SCALAR, &info16) == LYNX_SUCCESS);
+    lynx_clay_r6::ClayR6EnginePlan ep16{};
+    REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg16, LYNX_ISA_SCALAR, info16.wire_hash, &ep16) == LYNX_SUCCESS);
+    uint8_t G_flat[6 * 16]{};
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            G_flat[r * 16u + c] = ep16.G[r][c];
+        }
+    }
+
+    XorShift64 rng(UINT64_C(0xA5A2B41291911923));
+    for (std::size_t sz : kTailSizes) {
+        std::vector<std::vector<uint8_t>> cols_buf(16u);
+        const uint8_t* srcs[16]{};
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            if (c == 5u) {
+                srcs[c] = nullptr; /* Exercise nullptr zero-column skip as well */
+            } else {
+                cols_buf[c].resize(sz);
+                rng.fill(cols_buf[c].data(), sz);
+                srcs[c] = cols_buf[c].data();
+            }
+        }
+        for (std::size_t rows_out : {std::size_t(5u), std::size_t(6u)}) {
+            for (bool accum : {false, true}) {
+                std::vector<std::vector<uint8_t>> ref_out(rows_out, std::vector<uint8_t>(sz));
+                uint8_t* ref_ptrs[6]{};
+                for (std::size_t r = 0u; r < rows_out; ++r) {
+                    for (std::size_t b = 0u; b < sz; ++b) {
+                        ref_out[r][b] = static_cast<uint8_t>((r * 53u + b * 17u) & 0xFFu);
+                    }
+                    ref_ptrs[r] = ref_out[r].data();
+                }
+                lynx_clay_r6::clay_r6_asr_rs_encode_scalar(srcs, 16u, ref_ptrs, rows_out, G_flat, sz, accum, false);
+
+                for (LynxCpuIsa isa : isas) {
+                    if (!lynx_internal::isa_is_supported(isa)) continue;
+                    const lynx_clay_r6::ClayR6AsrRsEncodeFn fn = lynx_clay_r6::clay_r6_asr_rs_for_isa(isa);
+                    REQUIRE(fn != nullptr);
+                    std::vector<std::vector<uint8_t>> got_out(rows_out, std::vector<uint8_t>(sz));
+                    uint8_t* got_ptrs[6]{};
+                    for (std::size_t r = 0u; r < rows_out; ++r) {
+                        for (std::size_t b = 0u; b < sz; ++b) {
+                            got_out[r][b] = static_cast<uint8_t>((r * 53u + b * 17u) & 0xFFu);
+                        }
+                        got_ptrs[r] = got_out[r].data();
+                    }
+                    fn(srcs, 16u, got_ptrs, rows_out, G_flat, sz, accum, false);
+                    for (std::size_t r = 0u; r < rows_out; ++r) {
+                        REQUIRE(got_out[r] == ref_out[r]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void test_cross_isa_equivalence() {
+    test_asr_rs_tail_and_prefetch_bounds();
     const LynxCpuIsa isas[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
@@ -2820,11 +2950,130 @@ void test_exhaustive_all_mothers_mds_certificate() {
         REQUIRE(!cert_check_flat64_pattern_vsys(V_cau, 16u, 2u, 0x20u, 0x20u, E_bad, &d6, &d4));
     }
     /*
-     * Negative controls C & D + real-payload 6-loss recovery locks on ASR-RS (k > 10):
-     *   - Under ASR-RS on SHARED16 18+6, naive a0 = 0x20 is singular at E = {0, 3, 5, 13, 18, 22},
-     *     whereas production a0 = 0x2B is nonsingular and recovers bit-for-bit on real payloads.
-     *   - Under ASR-RS on FLAT64 16+6, naive a0_4 = 0x23 is singular at E = {0, 5, 9, 10, 14, 20},
-     *     whereas production a0_4 = 0x27 is nonsingular and recovers bit-for-bit on real payloads.
+     * Helper: End-to-end public-API encode + poisoned lynx_plan_repair / lynx_repair_from_slices
+     * AND direct engine nullptr-poisoned clay_r6_engine_decode_mt payload recovery check!
+     */
+    auto verify_end_to_end_payload_recovery = [](LynxProfile prof, uint32_t k, const uint32_t* erased, uint32_t e_cnt) {
+        const uint64_t sb_u64 = 4096u;
+        const std::size_t sb = static_cast<std::size_t>(sb_u64);
+        const lynx_config_t cfg = (prof == LYNX_PROFILE_SHARED16_R6)
+                                      ? lynx::make_shared16_r6_config(k, sb_u64)
+                                      : lynx::make_flat64_r6_config(k, sb_u64);
+        const uint32_t n = k + 6u;
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        AlignedMem plan_mem(static_cast<std::size_t>(info.plan_bytes));
+        LynxPlan* plan = nullptr;
+        REQUIRE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.size, &plan) == LYNX_SUCCESS);
+
+        XorShift64 rng(UINT64_C(0xC0DEC74F00000000) ^ (static_cast<uint64_t>(prof) << 16u) ^ (k * 257u + erased[0]));
+        std::vector<AlignedMem> ref(n);
+        std::vector<lynx_ro_t> d_ro(k);
+        std::vector<lynx_rw_t> p_rw(6u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            ref[i].reset(sb);
+            if (i < k) {
+                rng.fill(ref[i].ptr, sb);
+                d_ro[i] = {ref[i].ptr, sb};
+            } else {
+                p_rw[i - k] = {ref[i].ptr, sb};
+            }
+        }
+        lynx_need_t eneed = lynx::zero_init<lynx_need_t>();
+        REQUIRE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &eneed) == LYNX_SUCCESS);
+        AlignedMem ews(eneed.workspace_bytes);
+        lynx_in_t ein = lynx::zero_init<lynx_in_t>();
+        ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro.data(); ein.count = k;
+        lynx_out_t eout = lynx::zero_init<lynx_out_t>();
+        eout.buffers = p_rw.data(); eout.count = 6u;
+        lynx_exec_t eex = lynx::zero_init<lynx_exec_t>();
+        eex.workers = 1u; eex.workspace = {ews.ptr, ews.size};
+        REQUIRE(lynx_encode(plan, &ein, &eout, &eex) == LYNX_SUCCESS);
+
+        /* 1. Public-API lynx_plan_repair + lynx_repair_from_slices */
+        lynx_repair_request_t req = lynx::zero_init<lynx_repair_request_t>();
+        req.objective = LYNX_MIN_BYTES;
+        req.trust     = LYNX_TRUST_INPUTS;
+        req.route     = LYNX_DIRECT;
+        for (uint32_t i = 0u; i < e_cnt; ++i) {
+            const uint32_t nd = erased[i];
+            req.unavailable.words[nd >> 6u] |= (1ULL << (nd & 63u));
+            req.wanted.words[nd >> 6u]      |= (1ULL << (nd & 63u));
+        }
+        lynx_build_t b = lynx::zero_init<lynx_build_t>();
+        b.mode = LYNX_BOUND;
+        REQUIRE(lynx_plan_repair(plan, &req, nullptr, &b) == LYNX_SUCCESS);
+        AlignedMem sc(b.scratch_bytes ? b.scratch_bytes : 64u);
+        b.mode = LYNX_MEASURE; b.scratch = {sc.ptr, b.scratch_bytes};
+        REQUIRE(lynx_plan_repair(plan, &req, nullptr, &b) == LYNX_SUCCESS);
+        AlignedMem st_mem(b.storage_bytes);
+        b.mode = LYNX_BUILD; b.storage = {st_mem.ptr, b.storage_bytes};
+        REQUIRE(lynx_plan_repair(plan, &req, nullptr, &b) == LYNX_SUCCESS);
+        lynx_io_plan_t* sched = b.plan;
+        REQUIRE(sched != nullptr);
+
+        lynx_io_info_t io = lynx::zero_init<lynx_io_info_t>();
+        REQUIRE(lynx_io_plan_info(sched, &io) == LYNX_SUCCESS);
+        REQUIRE(io.output_count == e_cnt);
+        std::vector<lynx_ro_t> s_ro(io.source_count);
+        for (std::size_t s = 0u; s < io.source_count; ++s) {
+            const lynx_source_t& src = io.sources[s];
+            for (uint32_t i = 0u; i < e_cnt; ++i) REQUIRE(src.node != erased[i]);
+            REQUIRE(src.off + src.len <= sb_u64);
+            s_ro[s] = {ref[src.node].ptr + src.off, static_cast<std::size_t>(src.len)};
+        }
+        std::vector<AlignedMem> out_bufs(e_cnt);
+        std::vector<lynx_rw_t> out_rw(e_cnt);
+        for (uint32_t i = 0u; i < e_cnt; ++i) {
+            out_bufs[i].reset(sb);
+            std::memset(out_bufs[i].ptr, 0xEE, sb);
+            out_rw[i] = {out_bufs[i].ptr, sb};
+        }
+        lynx_need_t rneed = lynx::zero_init<lynx_need_t>();
+        REQUIRE(lynx_requirements(plan, LYNX_OP_REPAIR, sched, nullptr, 1u, io.source_count + e_cnt, &rneed) == LYNX_SUCCESS);
+        AlignedMem rws(rneed.workspace_bytes ? rneed.workspace_bytes : 64u);
+        lynx_in_t rin = lynx::zero_init<lynx_in_t>();
+        rin.space = LYNX_SOURCE_SLOTS; rin.buffers = s_ro.data(); rin.count = s_ro.size(); rin.binding = &io.binding_hash;
+        lynx_out_t rout = lynx::zero_init<lynx_out_t>();
+        rout.buffers = out_rw.data(); rout.count = e_cnt;
+        lynx_exec_t rex = lynx::zero_init<lynx_exec_t>();
+        rex.workers = 1u; rex.workspace = {rws.ptr, rws.size};
+        REQUIRE(lynx_repair_from_slices(plan, sched, &rin, &rout, &rex) == LYNX_SUCCESS);
+        for (uint32_t i = 0u; i < e_cnt; ++i) {
+            const uint32_t target_nd = io.outputs[i].node;
+            REQUIRE(std::memcmp(out_bufs[i].ptr, ref[target_nd].ptr, sb) == 0);
+        }
+        lynx_io_plan_destroy(sched);
+
+        /* 2. Direct engine nullptr-poisoned clay_r6_engine_decode_mt */
+        lynx_clay_r6::ClayR6EnginePlan reng{};
+        REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg, LYNX_ISA_AUTO, info.wire_hash, &reng) == LYNX_SUCCESS);
+        const std::size_t dws_b = lynx_clay_r6::clay_r6_engine_workspace_bytes(
+            &reng, lynx_clay_r6::CLAY_R6_OP_DECODE, e_cnt, 1u);
+        AlignedMem dws(dws_b ? dws_b : 64u);
+        const uint8_t* surv[30]{};
+        for (uint32_t i = 0u; i < n; ++i) surv[i] = ref[i].ptr;
+        uint8_t* rec_ptrs[6]{};
+        for (uint32_t i = 0u; i < e_cnt; ++i) {
+            surv[erased[i]] = nullptr;
+            std::memset(out_bufs[i].ptr, 0xDD, sb);
+            rec_ptrs[i] = out_bufs[i].ptr;
+        }
+        REQUIRE(lynx_clay_r6::clay_r6_engine_decode_mt(&reng, erased, e_cnt, surv, rec_ptrs, nullptr, dws.ptr, dws.size) == LYNX_SUCCESS);
+        for (uint32_t i = 0u; i < e_cnt; ++i) {
+            REQUIRE(std::memcmp(rec_ptrs[i], ref[erased[i]].ptr, sb) == 0);
+        }
+        lynx_plan_destroy(plan);
+    };
+
+    /*
+     * Negative controls C & D + real-payload 6-loss & 5-loss recovery locks on ASR-RS (k > 10):
+     *   - Control C (SHARED16 18+6): naive a0 = 0x20 is singular at {0,3,5,13,18,22} and {3,7,10,13,17,20},
+     *     whereas production a0 = 0x2B (inv = 0x4A) is nonsingular and recovers bit-for-bit on real payloads.
+     *   - Control D (FLAT64 k=11..16): naive (0x20, 0x23) is singular at 16+6 {0,5,9,10,14,20}, and
+     *     (0x20, 0x27) is singular across 11 intermediate-width k=12..15 supports, whereas production
+     *     (0x2B, 0x60) (inv = 0x4A, 0x24) is nonsingular across ALL 225,709 supports and recovers
+     *     bit-for-bit on all 11 6-erasure supports + both 5-erasure implicit-completion cases!
      */
     {
         const lynx_config_t cfg18 = lynx::make_shared16_r6_config(18u, 32768u);
@@ -2832,24 +3081,66 @@ void test_exhaustive_all_mothers_mds_certificate() {
         REQUIRE(lynx_describe(&cfg18, nullptr, LYNX_ISA_AUTO, &info18) == LYNX_SUCCESS);
         lynx_clay_r6::ClayR6EnginePlan ep18{};
         REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg18, LYNX_ISA_AUTO, info18.wire_hash, &ep18) == LYNX_SUCCESS);
-        REQUIRE(ep18.a0_6 == 0x2Bu);
-        const uint32_t E_sh_col[6] = {0u, 3u, 5u, 13u, 18u, 22u};
-        REQUIRE(cert_check_shared16_pattern(ep18, E_sh_col) != 0u);
+        REQUIRE(ep18.a0_6 == 0x2Bu && ep18.inv_a0_6 == 0x4Au);
+        const uint32_t E_sh_cols[2][6] = {
+            {0u, 3u, 5u, 13u, 18u, 22u},
+            {3u, 7u, 10u, 13u, 17u, 20u},
+        };
         lynx_clay_r6::ClayR6EnginePlan ep18_bad = ep18;
         ep18_bad.a0_6 = 0x20u;
         ep18_bad.inv_a0_6 = cert_gf8_inv(0x20u);
-        REQUIRE(cert_check_shared16_pattern(ep18_bad, E_sh_col) == 0u);
+        REQUIRE(ep18_bad.inv_a0_6 == 0x6Cu);
+        for (const auto& E_sh : E_sh_cols) {
+            REQUIRE(cert_check_shared16_pattern(ep18, E_sh) != 0u);
+            REQUIRE(cert_check_shared16_pattern(ep18_bad, E_sh) == 0u);
+            verify_end_to_end_payload_recovery(static_cast<LynxProfile>(LYNX_PROFILE_SHARED16_R6), 18u, E_sh, 6u);
+        }
 
         const lynx_config_t cfg16 = lynx::make_flat64_r6_config(16u, 32768u);
         lynx_info_t info16 = lynx::zero_init<lynx_info_t>();
         REQUIRE(lynx_describe(&cfg16, nullptr, LYNX_ISA_AUTO, &info16) == LYNX_SUCCESS);
         lynx_clay_r6::ClayR6EnginePlan ep16{};
         REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg16, LYNX_ISA_AUTO, info16.wire_hash, &ep16) == LYNX_SUCCESS);
-        REQUIRE(ep16.a0_6 == 0x20u && ep16.a0_4 == 0x27u);
+        REQUIRE(ep16.a0_6 == 0x2Bu && ep16.a0_4 == 0x60u);
+        REQUIRE(ep16.inv_a0_6 == 0x4Au && ep16.inv_a0_4 == 0x24u);
         const uint32_t E_fl_col[6] = {0u, 5u, 9u, 10u, 14u, 20u};
         uint32_t d6 = 0u, d4 = 0u;
-        REQUIRE(cert_check_flat64_pattern_vsys(ep16.V_sys, 16u, 2u, 0x20u, 0x27u, E_fl_col, &d6, &d4));
+        REQUIRE(cert_check_flat64_pattern_vsys(ep16.V_sys, 16u, 2u, 0x2Bu, 0x60u, E_fl_col, &d6, &d4));
         REQUIRE(!cert_check_flat64_pattern_vsys(ep16.V_sys, 16u, 2u, 0x20u, 0x23u, E_fl_col, &d6, &d4));
+        verify_end_to_end_payload_recovery(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6), 16u, E_fl_col, 6u);
+
+        /* All 11 R3-B1 intermediate-width k=12..15 6-erasure counterexamples: */
+        struct Flat64RegCase { uint32_t k; uint32_t E[6]; };
+        const Flat64RegCase kR3B1SixLoss[11] = {
+            {12u, {3u, 4u, 5u, 6u, 7u, 12u}},
+            {13u, {0u, 2u, 3u, 11u, 14u, 18u}},
+            {13u, {2u, 5u, 10u, 12u, 15u, 16u}},
+            {13u, {3u, 8u, 9u, 11u, 13u, 14u}},
+            {14u, {0u, 2u, 3u, 4u, 8u, 18u}},
+            {14u, {1u, 4u, 5u, 9u, 12u, 18u}},
+            {14u, {1u, 4u, 8u, 9u, 12u, 13u}},
+            {14u, {5u, 7u, 10u, 14u, 17u, 19u}},
+            {15u, {0u, 4u, 6u, 9u, 11u, 14u}},
+            {15u, {2u, 3u, 4u, 6u, 11u, 16u}},
+            {15u, {3u, 6u, 11u, 13u, 18u, 19u}},
+        };
+        for (const auto& tc : kR3B1SixLoss) {
+            const lynx_config_t kcfg = lynx::make_flat64_r6_config(tc.k, 32768u);
+            lynx_info_t kinfo = lynx::zero_init<lynx_info_t>();
+            REQUIRE(lynx_describe(&kcfg, nullptr, LYNX_ISA_AUTO, &kinfo) == LYNX_SUCCESS);
+            lynx_clay_r6::ClayR6EnginePlan kep{};
+            REQUIRE(lynx_clay_r6::clay_r6_engine_init(&kcfg, LYNX_ISA_AUTO, kinfo.wire_hash, &kep) == LYNX_SUCCESS);
+            REQUIRE(kep.a0_6 == 0x2Bu && kep.a0_4 == 0x60u);
+            REQUIRE(!cert_check_flat64_pattern_vsys(kep.V_sys, tc.k, 2u, 0x20u, 0x27u, tc.E, &d6, &d4));
+            REQUIRE(cert_check_flat64_pattern_vsys(kep.V_sys, tc.k, 2u, 0x2Bu, 0x60u, tc.E, &d6, &d4));
+            verify_end_to_end_payload_recovery(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6), tc.k, tc.E, 6u);
+        }
+
+        /* Both R3-B2 5-erasure implicit-completion cases: */
+        const uint32_t kFive13[5] = {0u, 2u, 3u, 11u, 14u};
+        const uint32_t kFive14[5] = {5u, 7u, 10u, 14u, 17u};
+        verify_end_to_end_payload_recovery(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6), 13u, kFive13, 5u);
+        verify_end_to_end_payload_recovery(static_cast<LynxProfile>(LYNX_PROFILE_FLAT64_R6), 14u, kFive14, 5u);
     }
 
     struct MotherSpec {
@@ -2983,10 +3274,98 @@ void test_exhaustive_all_mothers_mds_certificate() {
         std::snprintf(&ghex[2u * b_i], 3u, "%02x", gmd[b_i]);
     }
     static constexpr const char* kExpectedGlobalMdsCertSha256 =
-        "79d0f4d4f7d8a47c3bebed8ff0b4f8a580c74cfab83ceff1fa31671496854a08";
+        "80e0033c969e65e19d3ba1e3bbd2c6dcc7256da8643ee93b87c2101c22ef6a82";
     std::printf("  [MDS-CERT] ALL 6 MOTHERS VERIFIED (%zu total, %zu wide >10+6) | cert_sha256=%s\n",
                 grand_total, wide_841744, ghex);
     REQUIRE(std::strcmp(ghex, kExpectedGlobalMdsCertSha256) == 0);
+
+    /*
+     * R3-B2: Exhaustive all-width FLAT64_R6 k = 6..16 certification (244,365 / 244,365 patterns,
+     * including all 225,709 / 225,709 ASR-RS k = 11..16 patterns with 0 singular supports).
+     */
+    lynx_internal::integrity::Sha256Ctx allw_sha{};
+    lynx_internal::integrity::sha256_init(&allw_sha);
+    std::size_t allw_total = 0u;
+    std::size_t allw_11_16 = 0u;
+    const std::size_t kExpectedFlat64ByK[11] = {
+        924u, 1716u, 3003u, 5005u, 8008u, 12376u, 18564u, 27132u, 38760u, 54264u, 74613u
+    };
+    for (uint32_t k = 6u; k <= 16u; ++k) {
+        const uint32_t n = k + 6u;
+        const lynx_config_t cfg = lynx::make_flat64_r6_config(k, 32768u);
+        lynx_info_t info = lynx::zero_init<lynx_info_t>();
+        REQUIRE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS);
+        lynx_clay_r6::ClayR6EnginePlan eplan{};
+        REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg, LYNX_ISA_AUTO, info.wire_hash, &eplan) == LYNX_SUCCESS);
+
+        std::vector<uint32_t> pats;
+        pats.reserve(kExpectedFlat64ByK[k - 6u] * 6u);
+        for (uint32_t e0 = 0u; e0 + 5u < n; ++e0)
+        for (uint32_t e1 = e0 + 1u; e1 + 4u < n; ++e1)
+        for (uint32_t e2 = e1 + 1u; e2 + 3u < n; ++e2)
+        for (uint32_t e3 = e2 + 1u; e3 + 2u < n; ++e3)
+        for (uint32_t e4 = e3 + 1u; e4 + 1u < n; ++e4)
+        for (uint32_t e5 = e4 + 1u; e5 < n; ++e5) {
+            pats.push_back(e0); pats.push_back(e1); pats.push_back(e2);
+            pats.push_back(e3); pats.push_back(e4); pats.push_back(e5);
+        }
+        const std::size_t total = pats.size() / 6u;
+        REQUIRE(total == kExpectedFlat64ByK[k - 6u]);
+
+        std::vector<uint64_t> witnesses(total, 0ULL);
+        std::atomic<bool> all_ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(nth);
+        for (uint32_t tid = 0u; tid < nth; ++tid) {
+            workers.emplace_back([&, tid]() {
+                const std::size_t b = (static_cast<std::size_t>(tid) * total) / nth;
+                const std::size_t e = (static_cast<std::size_t>(tid + 1u) * total) / nth;
+                for (std::size_t idx = b; idx < e; ++idx) {
+                    const uint32_t* E_ptr = &pats[idx * 6u];
+                    uint32_t d6 = 0u, d4 = 0u;
+                    if (!cert_check_flat64_pattern_vsys(
+                            eplan.V_sys, eplan.k, eplan.symbol_bytes,
+                            eplan.a0_6, eplan.a0_4, E_ptr, &d6, &d4) ||
+                        d6 == 0u || d4 == 0u) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    witnesses[idx] = (static_cast<uint64_t>(d6) << 32u) | static_cast<uint64_t>(d4);
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        REQUIRE(all_ok.load(std::memory_order_relaxed));
+
+        for (std::size_t idx = 0u; idx < total; ++idx) {
+            const uint32_t* E_ptr = &pats[idx * 6u];
+            uint8_t rec[16];
+            rec[0] = static_cast<uint8_t>(k);
+            for (uint32_t j = 0u; j < 6u; ++j) rec[1u + j] = static_cast<uint8_t>(E_ptr[j]);
+            rec[7] = static_cast<uint8_t>(eplan.symbol_bytes);
+            const uint64_t w = witnesses[idx];
+            for (uint32_t b_i = 0u; b_i < 8u; ++b_i) {
+                rec[8u + b_i] = static_cast<uint8_t>((w >> (8u * b_i)) & 0xFFu);
+            }
+            lynx_internal::integrity::sha256_update(&allw_sha, rec, sizeof(rec));
+        }
+        allw_total += total;
+        if (k >= 11u) allw_11_16 += total;
+    }
+    REQUIRE(allw_11_16 == 225709u);
+    REQUIRE(allw_total == 244365u);
+
+    uint8_t amd[32]{};
+    lynx_internal::integrity::sha256_final(&allw_sha, amd);
+    char ahex[65]{};
+    for (uint32_t b_i = 0u; b_i < 32u; ++b_i) {
+        std::snprintf(&ahex[2u * b_i], 3u, "%02x", amd[b_i]);
+    }
+    static constexpr const char* kExpectedAllWidthFlat64CertSha256 =
+        "19b8c31bfdd7be0f9237df10432ddfbf490cf1d7d8966b262781ecee56a7dcff";
+    std::printf("  [MDS-CERT] FLAT64 ALL-WIDTH k=6..16 VERIFIED (%zu total, %zu k=11..16) | cert_sha256=%s\n",
+                allw_total, allw_11_16, ahex);
+    REQUIRE(std::strcmp(ahex, kExpectedAllWidthFlat64CertSha256) == 0);
 }
 
 } // namespace

@@ -372,12 +372,15 @@ LYNX_NOINLINE void avx512_asr_rs_encode_impl(
         __m512i p4a = _mm512_setzero_si512(), p4b = _mm512_setzero_si512();
         __m512i aa  = _mm512_setzero_si512(), ab  = _mm512_setzero_si512();
 
-        if (i + 128u < bytes) {
+        if (bytes - i > 128u) {
+            const bool pf_second = (bytes - i > 192u);
             for (std::size_t c = 0u; c < cols; ++c) {
                 const uint8_t* sp = srcs[c];
                 if (sp != nullptr) {
                     _mm_prefetch(reinterpret_cast<const char*>(sp + i + 128u), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(sp + i + 192u), _MM_HINT_T0);
+                    if (pf_second) {
+                        _mm_prefetch(reinterpret_cast<const char*>(sp + i + 192u), _MM_HINT_T0);
+                    }
                 }
             }
         }

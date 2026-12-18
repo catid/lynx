@@ -141,9 +141,15 @@ def build_less_official(
 
     ec_dir = less_src / "src" / "ec-library"
     isal_inc = isal_root / "include"
-    isal_lib = isal_root / "lib" / "libisal.a"
-    if not isal_lib.is_file():
-        isal_lib = isal_root / "lib" / "libisal.so"
+    isal_lib = next(
+        (
+            isal_root / sub / fn
+            for sub in ("lib", "lib64")
+            for fn in ("libisal.a", "libisal.so")
+            if (isal_root / sub / fn).is_file()
+        ),
+        isal_root / "lib" / "libisal.a",
+    )
     gf_inc = prefix_dir / "include"
     gf_lib = prefix_dir / "lib" / "libgf_complete.a"
 
@@ -230,10 +236,21 @@ def main() -> int:
     bench_dir = Path(__file__).resolve().parent.parent
     work_dir = Path(args.work_dir).resolve()
     if args.only in ("all", "less"):
-        if not args.isal_root or not (Path(args.isal_root).resolve() / "include").is_dir():
+        cand_root = Path(args.isal_root).resolve() if args.isal_root else None
+        cand_inc = (cand_root / "include") if cand_root is not None else None
+        has_hdr = cand_inc is not None and (
+            (cand_inc / "isa-l" / "erasure_code.h").is_file() or (cand_inc / "erasure_code.h").is_file()
+        )
+        has_lib = cand_root is not None and any(
+            (cand_root / sub / fn).is_file()
+            for sub in ("lib", "lib64")
+            for fn in ("libisal.a", "libisal.so")
+        )
+        if not has_hdr or not has_lib:
             raise SystemExit(
                 "ERROR: --isal-root <prefix> (or $LYNX_ISAL_ROOT) pointing to a valid Intel ISA-L install "
-                "(<prefix>/include) is required when building official LESS."
+                "(requiring <prefix>/include/[isa-l/]erasure_code.h and <prefix>/lib[64]/libisal.{a,so}) "
+                "is required when building official LESS."
             )
     isal_root = Path(args.isal_root).resolve() if args.isal_root else work_dir
     work_dir.mkdir(parents=True, exist_ok=True)

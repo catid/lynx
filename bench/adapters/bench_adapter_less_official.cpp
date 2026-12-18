@@ -13,7 +13,7 @@
 #endif
 #include "LESS.hh"
 
-#if LYNX_HAS_LESS_PATCH4 && (LYNX_LESS_PATCH4_PUBLIC != 0)
+#if defined(LYNX_LESS_PATCH4_PUBLIC) && (LYNX_LESS_PATCH4_PUBLIC != 0)
 #define LYNX_HAS_LESS_PATCH4 1
 #else
 #define LYNX_HAS_LESS_PATCH4 0
@@ -196,6 +196,13 @@ struct OfficialLessRunner {
             cr.valid = true;
         }
 #endif
+    }
+
+    int32_t target_group_for(uint32_t target) const noexcept {
+        if (target < cached_rep.size()) {
+            return static_cast<int32_t>(cached_rep[target].group_id);
+        }
+        return static_cast<int32_t>(target / std::max<uint32_t>(1U, r));
     }
 
     const char* schema_field_id() const noexcept {
@@ -676,7 +683,7 @@ int main(int argc, char** argv) {
                         ck.failure_mask = fmask;
                         ck.failure_class = "single";
                         ck.target_node = static_cast<int32_t>(target);
-                        ck.target_group = static_cast<int32_t>(target / std::max<uint32_t>(1U, runner.r));
+                        ck.target_group = runner.target_group_for(target);
                         ck.evidence_kind = "MEASURED";
                         char tail[256];
                         std::snprintf(
@@ -733,7 +740,7 @@ int main(int argc, char** argv) {
                         ck.failure_mask = "0x1";
                         ck.failure_class = "single";
                         ck.target_node = 0;
-                        ck.target_group = 0;
+                        ck.target_group = runner.target_group_for(0U);
                         ck.evidence_kind = "MEASURED";
                         char tail[256];
                         std::snprintf(

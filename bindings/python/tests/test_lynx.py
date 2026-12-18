@@ -341,21 +341,63 @@ class TestLynxBindings(unittest.TestCase):
                 plan.plan_repair((256,), (0,))
             self.assertEqual(c_mask_hi.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
+            # Plan-scoped node masks must also reject indices >= plan.n (e.g. 16 and 255 on a 16-node plan)
+            for oob_node in (plan.n, 255):
+                with self.assertRaises(lynx.LynxError) as c_oob1:
+                    plan.plan_repair((oob_node,), (0,))
+                self.assertEqual(c_oob1.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as c_oob2:
+                    plan.locate(lynx.EcMode.BOUNDED_DISTANCE, [make_shard(i, 4096) for i in range(plan.n)], erased=(oob_node,), ws=ws)
+                self.assertEqual(c_oob2.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as c_oob3:
+                    plan.correct(lynx.EcMode.BOUNDED_DISTANCE, [make_shard(i, 4096) for i in range(plan.n)], erased=(oob_node,), ws=ws)
+                self.assertEqual(c_oob3.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
+            # Reject 2**32 / 2**32+1 narrowing on ISA (describe, Plan, Plan.from_wire) and repair/locate/correct modes!
+            wire_bytes = lynx.describe(cfg).wire
+            for bad_enum in (1 << 32, (1 << 32) + 1, -1):
+                with self.assertRaises(lynx.LynxError) as e_d:
+                    lynx.describe(cfg, isa=bad_enum)  # type: ignore[arg-type]
+                self.assertEqual(e_d.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as e_p:
+                    lynx.Plan(cfg, isa=bad_enum)  # type: ignore[arg-type]
+                self.assertEqual(e_p.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as e_w:
+                    lynx.Plan.from_wire(wire_bytes, isa=bad_enum)  # type: ignore[arg-type]
+                self.assertEqual(e_w.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as e_rm:
+                    plan.plan_repair((0,), (0,), mode=bad_enum)  # type: ignore[arg-type]
+                self.assertEqual(e_rm.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as e_lm:
+                    plan.locate(bad_enum, [make_shard(i, 4096) for i in range(plan.n)], ws=ws)  # type: ignore[arg-type]
+                self.assertEqual(e_lm.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+                with self.assertRaises(lynx.LynxError) as e_cm:
+                    plan.correct(bad_enum, [make_shard(i, 4096) for i in range(plan.n)], ws=ws)  # type: ignore[arg-type]
+                self.assertEqual(e_cm.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
+
             with self.assertRaises(lynx.LynxError):
                 lynx.StripeAuth(1 << 64, 1, b"\x00" * 32)._to_c()
 
-            # Failed Plan.correct() must immediately release writable ctypes buffer exports even while exception lives!
+            # Failed Plan.correct() must immediately release writable ctypes buffer exports on ALL shards (0..n-1)
+            # even while the exception and its __traceback__ remain retained!
             bad_shards = [make_shard(i + 1, 2048) for i in range(plan.n)]  # wrong shard size -> LYNX_INVALID_SIZE
             caught: lynx.LynxError | None = None
+            retained_tb = None
             try:
                 plan.correct(lynx.EcMode.BOUNDED_DISTANCE, bad_shards, ws=ws)
             except lynx.LynxError as exc:
                 caught = exc
-                bad_shards[0].append(0x7F)  # must NOT raise BufferError!
+                retained_tb = exc.__traceback__
+                for idx in range(plan.n):
+                    bad_shards[idx].append(0x7F)  # EVERY shard 0..n-1 (incl. final shard 15) must resize without BufferError!
             self.assertIsNotNone(caught)
-            self.assertEqual(len(bad_shards[0]), 2049)
+            self.assertIsNotNone(retained_tb)
+            for idx in range(plan.n):
+                self.assertEqual(len(bad_shards[idx]), 2049)
+            retained_tb = None
+            caught = None
 
-            # Linux os.fork() safety smoke (Lynx spawns zero background threads)
+            # Quiescent Linux os.fork() safety smoke (Lynx spawns zero background threads; callers must only fork when idle)
             if hasattr(os, "fork"):
                 data = [make_shard(i + 9, 4096) for i in range(plan.k)]
                 expected_par = [bytes(p) for p in plan.encode(data, ws=ws)]

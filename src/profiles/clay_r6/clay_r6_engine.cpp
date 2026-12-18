@@ -5185,9 +5185,9 @@ LynxResult clay_r6_engine_init(
         } else if (cfg->k <= 16u) {
             p_start        = 16u;
             p.symbol_bytes = 2u;
-            p.a0_6         = 0x20u;
-            /* a0_4 = 0x27 achieves 74,613 / 74,613 full-rank under ASR-RS (avoiding 0x23's 1/74,613 collision). */
-            p.a0_4         = 0x27u;
+            /* (a0_6, a0_4) = (0x2B, 0x60) achieves 225,709 / 225,709 full-rank across ALL k in [11, 16] under ASR-RS. */
+            p.a0_6         = 0x2Bu;
+            p.a0_4         = 0x60u;
         } else {
             p_start        = 24u;
             p.symbol_bytes = 4u;

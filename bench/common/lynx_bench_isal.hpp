@@ -211,7 +211,16 @@ public:
     }
 
     void init_tables(uint32_t k_in, uint32_t rows_out, const uint8_t* mat, std::vector<uint8_t>& gftbls_out) const {
-        gftbls_out.assign(static_cast<size_t>(32U) * k_in * rows_out, 0U);
+        if (k_in > kMaxStackInputs || rows_out > kMaxStackOutputs ||
+            (k_in > 0U && rows_out > 0U && mat == nullptr)) {
+            std::fprintf(
+                stderr,
+                "FATAL [lynx_bench_isal]: invalid init_tables(k_in=%u, rows_out=%u, mat=%p)\n",
+                k_in, rows_out, static_cast<const void*>(mat));
+            std::abort();
+        }
+        const uint64_t tbl_bytes = static_cast<uint64_t>(32U) * static_cast<uint64_t>(k_in) * static_cast<uint64_t>(rows_out);
+        gftbls_out.assign(static_cast<size_t>(tbl_bytes), 0U);
         if (available_ && k_in > 0U && rows_out > 0U) {
             init_tables_fn_(
                 static_cast<int>(k_in),

@@ -95,12 +95,13 @@ def _check_u64(op: str, val: int) -> int:
     return val
 
 
-def _mask_from_nodes(op: str, nodes: Sequence[int]) -> _ffi.LynxMask:
+def _mask_from_nodes(op: str, nodes: Sequence[int], max_nodes: int = _ffi.LYNX_MAX_NODES) -> _ffi.LynxMask:
+    limit = min(_ffi.LYNX_MAX_NODES, max_nodes)
     m = _ffi.LynxMask()
     for n in nodes:
         if isinstance(n, bool) or not isinstance(n, int):
             raise TypeError(f"lynx.{op}: node index must be int, got {type(n).__name__}")
-        if n < 0 or n >= _ffi.LYNX_MAX_NODES:
+        if n < 0 or n >= limit:
             raise LynxError(op, _ffi.LYNX_INVALID_ARGUMENT)
         m.words[n >> 6] |= 1 << (n & 63)
     return m
@@ -279,11 +280,12 @@ def _info_from_c(raw: _ffi.LynxInfo) -> PlanInfo:
 
 
 def describe(cfg: Config, isa: Isa = Isa.AUTO) -> PlanInfo:
+    isa_u32 = _check_u32("describe.isa", isa)
     lib = _ffi.load_lib()
     c_cfg = cfg._to_c()
     raw = _ffi.LynxInfo()
     raw.struct_size = ctypes.sizeof(_ffi.LynxInfo)
-    _check("describe", lib.lynx_describe(ctypes.byref(c_cfg), None, int(isa), ctypes.byref(raw)))
+    _check("describe", lib.lynx_describe(ctypes.byref(c_cfg), None, isa_u32, ctypes.byref(raw)))
     return _info_from_c(raw)
 
 
@@ -346,6 +348,9 @@ class Workspace:
     def __reduce__(self) -> object:
         raise TypeError("cannot pickle lynx.Workspace")
 
+    def __reduce_ex__(self, _protocol: int) -> object:
+        raise TypeError("cannot pickle lynx.Workspace")
+
     def ensure(self, needed: int) -> None:
         if isinstance(needed, bool) or not isinstance(needed, int):
             raise TypeError(f"lynx.Workspace.ensure: expected int, got {type(needed).__name__}")
@@ -401,6 +406,9 @@ class RepairSchedule:
         raise TypeError("cannot deepcopy lynx.RepairSchedule")
 
     def __reduce__(self) -> object:
+        raise TypeError("cannot pickle lynx.RepairSchedule")
+
+    def __reduce_ex__(self, _protocol: int) -> object:
         raise TypeError("cannot pickle lynx.RepairSchedule")
 
     @contextlib.contextmanager
@@ -503,6 +511,7 @@ class Plan:
         self._ptr: int | None = None
         self._arena: int | None = None
 
+        isa_u32 = _check_u32("Plan.__init__.isa", isa)
         info = describe(cfg, isa)
         arena = self._lib.lynx_alloc_aligned(info.plan_bytes)
         if not arena:
@@ -510,7 +519,7 @@ class Plan:
         c_cfg = cfg._to_c()
         out_plan = ctypes.c_void_p()
         rc = self._lib.lynx_plan_create(
-            ctypes.byref(c_cfg), None, int(isa), arena, info.plan_bytes, ctypes.byref(out_plan)
+            ctypes.byref(c_cfg), None, isa_u32, arena, info.plan_bytes, ctypes.byref(out_plan)
         )
         if rc != _ffi.LYNX_SUCCESS or not out_plan.value:
             self._lib.lynx_free_aligned(arena)
@@ -525,6 +534,7 @@ class Plan:
 
     @classmethod
     def from_wire(cls, wire: bytes, isa: Isa = Isa.AUTO) -> Plan:
+        isa_u32 = _check_u32("Plan.from_wire.isa", isa)
         cfg = inspect_wire(wire)
         obj = cls.__new__(cls)
         obj._lock = threading.Lock()
@@ -538,7 +548,7 @@ class Plan:
         ctypes.memmove(c_wire.bytes, wire, _ffi.LYNX_WIRE_DESCRIPTOR_BYTES)
         raw_info = _ffi.LynxInfo()
         raw_info.struct_size = ctypes.sizeof(_ffi.LynxInfo)
-        _check("Plan.from_wire", obj._lib.lynx_describe(None, ctypes.byref(c_wire), int(isa), ctypes.byref(raw_info)))
+        _check("Plan.from_wire", obj._lib.lynx_describe(None, ctypes.byref(c_wire), isa_u32, ctypes.byref(raw_info)))
         info = _info_from_c(raw_info)
 
         arena = obj._lib.lynx_alloc_aligned(info.plan_bytes)
@@ -546,7 +556,7 @@ class Plan:
             raise LynxError("Plan.from_wire", _ffi.LYNX_OUT_OF_MEMORY)
         out_plan = ctypes.c_void_p()
         rc = obj._lib.lynx_plan_create(
-            None, ctypes.byref(c_wire), int(isa), arena, info.plan_bytes, ctypes.byref(out_plan)
+            None, ctypes.byref(c_wire), isa_u32, arena, info.plan_bytes, ctypes.byref(out_plan)
         )
         if rc != _ffi.LYNX_SUCCESS or not out_plan.value:
             obj._lib.lynx_free_aligned(arena)
@@ -567,6 +577,9 @@ class Plan:
         raise TypeError("cannot deepcopy lynx.Plan")
 
     def __reduce__(self) -> object:
+        raise TypeError("cannot pickle lynx.Plan")
+
+    def __reduce_ex__(self, _protocol: int) -> object:
         raise TypeError("cannot pickle lynx.Plan")
 
     @contextlib.contextmanager
@@ -729,13 +742,14 @@ class Plan:
         sector_bytes: int = 0,
     ) -> RepairSchedule:
         sector_bytes = _check_u32("Plan.plan_repair.sector_bytes", sector_bytes)
+        mode_u32 = _check_u32("Plan.plan_repair.mode", mode)
         with self._pin() as ptr:
             req = _ffi.LynxRepairRequest()
             req.struct_size = ctypes.sizeof(_ffi.LynxRepairRequest)
-            req.method = int(mode)
+            req.method = mode_u32
             req.objective = _ffi.LYNX_MIN_BYTES
-            req.unavailable = _mask_from_nodes("Plan.plan_repair", unavailable)
-            req.wanted = _mask_from_nodes("Plan.plan_repair", wanted)
+            req.unavailable = _mask_from_nodes("Plan.plan_repair", unavailable, self.n)
+            req.wanted = _mask_from_nodes("Plan.plan_repair", wanted, self.n)
             req.trust = _ffi.LYNX_TRUST_INPUTS
             req.route = _ffi.LYNX_DIRECT
 
@@ -760,6 +774,7 @@ class Plan:
             if build.scratch_bytes and not scratch:
                 raise LynxError("Plan.plan_repair", _ffi.LYNX_OUT_OF_MEMORY)
             storage = None
+            built_plan_ptr = 0
             try:
                 build.mode = _ffi.LYNX_MEASURE
                 build.scratch = _ffi.LynxRw(scratch, build.scratch_bytes)
@@ -779,7 +794,9 @@ class Plan:
                 )
                 if not build.plan:
                     raise LynxError("Plan.plan_repair", _ffi.LYNX_INTERNAL_ERROR)
-                sched = RepairSchedule(self, int(build.plan), storage)
+                built_plan_ptr = int(build.plan)
+                sched = RepairSchedule(self, built_plan_ptr, storage)
+                built_plan_ptr = 0
                 storage = None
                 with self._lock:
                     self._active_schedules += 1
@@ -788,6 +805,8 @@ class Plan:
             finally:
                 if scratch:
                     self._lib.lynx_free_aligned(scratch)
+                if built_plan_ptr:
+                    self._lib.lynx_io_plan_destroy(built_plan_ptr)
                 if storage:
                     self._lib.lynx_free_aligned(storage)
 
@@ -942,7 +961,8 @@ class Plan:
             for i, buf in enumerate(in_keep):
                 in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
 
-            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), int(mode), 0, 0, _mask_from_nodes("Plan.ec", erased))
+            mode_u32 = _check_u32("Plan.ec.mode", mode)
+            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), mode_u32, 0, 0, _mask_from_nodes("Plan.ec", erased, self.n))
             with self._borrow_ws(ptr, _ffi.LYNX_OP_LOCATE, None, ctypes.byref(ec), self.n, ws) as use_ws:
                 in_v = _ffi.LynxIn(ctypes.sizeof(_ffi.LynxIn), _ffi.LYNX_EXACT_SLOTS, in_arr, self.n, None, 0, None)
                 c_auth = auth._to_c() if auth is not None else None
@@ -982,16 +1002,19 @@ class Plan:
         with self._pin() as ptr:
             if len(shards) != self.n:
                 raise LynxError("Plan.correct", _ffi.LYNX_INVALID_SIZE)
-            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), int(mode), 0, 0, _mask_from_nodes("Plan.ec", erased))
+            mode_u32 = _check_u32("Plan.ec.mode", mode)
+            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), mode_u32, 0, 0, _mask_from_nodes("Plan.ec", erased, self.n))
             c_auth = auth._to_c() if auth is not None else None
             out_views: list[ctypes.Array[ctypes.c_uint8]] | None = None
             out_arr = None
             out_v = None
+            buf = None
             try:
                 out_views = [(ctypes.c_uint8 * len(b)).from_buffer(b) for b in shards]
                 out_arr = (_ffi.LynxRw * self.n)()
                 for i, buf in enumerate(out_views):
                     out_arr[i] = _ffi.LynxRw(ctypes.addressof(buf), len(buf))
+                buf = None
                 with self._borrow_ws(ptr, _ffi.LYNX_OP_CORRECT, None, ctypes.byref(ec), self.n, ws) as use_ws:
                     out_v = _ffi.LynxOut(ctypes.sizeof(_ffi.LynxOut), 0, out_arr, self.n, None, 0)
                     ex = _ffi.LynxExec(
@@ -1009,6 +1032,7 @@ class Plan:
                         ptr, ctypes.byref(ec), ctypes.byref(out_v), ctypes.byref(rep), ctypes.byref(ex)
                     )
             finally:
+                buf = None
                 out_v = None
                 out_arr = None
                 if out_views is not None:

@@ -6,15 +6,22 @@
  * Canonical 64-Byte Persistent Wire Construction Tags (offsets 0x28..0x37):
  *   0x28 field_tag     : Base finite-field polynomial (0x0000011D for all v1.0 profiles)
  *   0x2C ring_param    : 0 for F_8 non-ring profiles; 0x00000020 for F_16 tower (300);
+ *                        SHARED16_R6 (105): E_2 a0 = 0x00000020 (k <= 10) or 0x0000002B (11 <= k <= 18);
+ *                        FLAT64_R6 (106): (a0_4 << 16) | a0_6 = 0x00200020 (k <= 10),
+ *                        0x0060002B (11 <= k <= 16), or (deg << 16) | c0 = 0x00040006 (17 <= k <= 24);
  *                        m = 15 for GROUPED_DFT (201/202); p in {255, 257, 4369} for
  *                        F2_EXP5 (211..213); a = 16 for Flat T16 (230); 4 for SHIFT4 (309)
  *   0x30 generator_tag : c = 0x02 (Clay 100); c = 0x07 (SHARED16 101);
+ *                        SHARED16_R6 (105): 0x00060001 (k <= 10 Vandermonde) or 0x00060002 (k > 10 ASR-RS);
+ *                        FLAT64_R6 (106): (p_start << 8) | recipe = 0x00000A01 (k <= 10),
+ *                        0x00001002 (11 <= k <= 16 ASR-RS), or 0x00001802 (17 <= k <= 24 ASR-RS);
  *                        (eta_8 << 16) | gamma_8 = 0x00980002 (201/202 & 300 F_8 Q=16);
  *                        (eta_16 << 16) | gamma_16 = 0x00980104 (300 F_16 Q=16);
  *                        (gamma_8 << 16) | gamma_16 = 0x00020104 (300 F_16 Q=256 wide);
  *                        0x0002 / 0xA40F / 0x63F3 (211/212/213); 0x00060002 (230);
  *                        1 (301 Cauchy); 305 / 308 / 309 (certified recipes)
  *   0x34 group_tag     : Mother K_0 = R * (t - 1) for Clay (100 & 101);
+ *                        Mother N_0 = 4 * t for SHARED16_R6 (105); 0x00060004 for FLAT64_R6 (106);
  *                        Castagnoli CRC32C (poly 0x82F63B78, init/xorout 0xFFFFFFFF)
  *                        over the little-endian uint32_t balanced partition sizes:
  *                          - LRC (300/301/305/308/309): l sizes partitioning K data nodes
@@ -454,7 +461,7 @@ LynxResult resolve_profile(
             out.min_shard_bytes = 4096u;
             out.plan_bytes      = 8192u;
             out.field_tag       = 0x0000011Du;
-            out.ring_param      = (cfg.k <= 10u) ? 0x00200020u : ((cfg.k <= 16u) ? 0x00270020u : 0x00040006u);
+            out.ring_param      = (cfg.k <= 10u) ? 0x00200020u : ((cfg.k <= 16u) ? 0x0060002Bu : 0x00040006u);
             out.generator_tag   = (cfg.k <= 10u) ? ((p_start << 8u) | 1u) : ((p_start << 8u) | 2u);
             out.group_tag       = 0x00060004u;
             break;
