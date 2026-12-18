@@ -1637,10 +1637,11 @@ LYNX_NOINLINE void gfni_flat_rep2_pair10_run(
     std::size_t                                  end) noexcept {
     constexpr int kSc = flat_sib_count<kA, kM>();
     const uint64_t* LYNX_RESTRICT kmat = job->kmat;
-    uint8_t* LYNX_RESTRICT scratch = job->scratch;
+    uint8_t* LYNX_RESTRICT scratch_off  = job->scratch[0];
+    uint8_t* LYNX_RESTRICT scratch_diag = job->scratch[1];
 
     for (std::size_t i = begin; i + 128u <= end; i += 128u) {
-        if (i + 128u < end) {
+        if (end - i >= 256u) {
             const std::size_t pf = i + 128u;
             _mm_prefetch(reinterpret_cast<const char*>(job->data_q0[0] + pf), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(job->data_q0[0] + pf + 64u), _MM_HINT_T0);
@@ -1734,26 +1735,26 @@ LYNX_NOINLINE void gfni_flat_rep2_pair10_run(
             }
         }
 
-        /* Four 14-ZMM-peak pruned XorSym halves into L1D-hot 2 KiB scratch (0 ZMM spills on GCC & Clang): */
-        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q0, job->par_q0, i,       kmat, scratch + 0u,   scratch + 1024u);
+        /* Four 14-ZMM-peak pruned XorSym halves into L1D-hot 2x1 KiB scratch rows (0 ZMM spills on GCC & Clang): */
+        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q0, job->par_q0, i,       kmat, scratch_off + 0u,   scratch_diag + 0u);
         LYNX_COMPILER_BARRIER();
-        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q0, job->par_q0, i + 64u, kmat, scratch + 64u,  scratch + 1088u);
+        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q0, job->par_q0, i + 64u, kmat, scratch_off + 64u,  scratch_diag + 64u);
         LYNX_COMPILER_BARRIER();
-        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q1, job->par_q1, i,       kmat, scratch + 512u, scratch + 1536u);
+        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q1, job->par_q1, i,       kmat, scratch_off + 512u, scratch_diag + 512u);
         LYNX_COMPILER_BARRIER();
-        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q1, job->par_q1, i + 64u, kmat, scratch + 576u, scratch + 1600u);
+        gfni_flat_xorsym_half_to_scratch<kA, kM>(job->data_q1, job->par_q1, i + 64u, kmat, scratch_off + 576u, scratch_diag + 576u);
         LYNX_COMPILER_BARRIER();
 
-        /* Assemble 4 diagonal RHS pairs from L1D scratch (folding diagonal sibling twists): */
-        GfniPair128 r0 = gfni_load128(scratch + 1024u);
-        GfniPair128 r1 = gfni_load128(scratch + 1152u);
-        GfniPair128 r2 = gfni_load128(scratch + 1536u);
-        GfniPair128 r3 = gfni_load128(scratch + 1664u);
+        /* Assemble 4 diagonal RHS pairs from L1D scratch_diag (folding diagonal sibling twists): */
+        GfniPair128 r0 = gfni_load128(scratch_diag + 0u);
+        GfniPair128 r1 = gfni_load128(scratch_diag + 128u);
+        GfniPair128 r2 = gfni_load128(scratch_diag + 512u);
+        GfniPair128 r3 = gfni_load128(scratch_diag + 640u);
         if constexpr (kSc > 0) {
-            r0 = gfni_pair_xor(r0, gfni_e2_twist_bcst<15>(gfni_load128(scratch + 1280u), kmat));
-            r2 = gfni_pair_xor(r2, gfni_e2_twist_bcst<15>(gfni_load128(scratch + 1408u), kmat));
-            r1 = gfni_pair_xor(r1, gfni_e2_twist_bcst<15>(gfni_load128(scratch + 1792u), kmat));
-            r3 = gfni_pair_xor(r3, gfni_e2_twist_bcst<15>(gfni_load128(scratch + 1920u), kmat));
+            r0 = gfni_pair_xor(r0, gfni_e2_twist_bcst<15>(gfni_load128(scratch_diag + 256u), kmat));
+            r2 = gfni_pair_xor(r2, gfni_e2_twist_bcst<15>(gfni_load128(scratch_diag + 384u), kmat));
+            r1 = gfni_pair_xor(r1, gfni_e2_twist_bcst<15>(gfni_load128(scratch_diag + 768u), kmat));
+            r3 = gfni_pair_xor(r3, gfni_e2_twist_bcst<15>(gfni_load128(scratch_diag + 896u), kmat));
         }
 
         /* 19-GFNI symmetric 4x4 E_2 diagonal solve: */
@@ -1776,8 +1777,8 @@ LYNX_NOINLINE void gfni_flat_rep2_pair10_run(
                                     _mm512_xor_si512(c1.hi, gfni_mul_bcst27<24>(v.hi, kmat))};
             const GfniPair128 g3 = {_mm512_xor_si512(c1.lo, gfni_mul_bcst27<24>(u.lo, kmat)),
                                     _mm512_xor_si512(c1.hi, gfni_mul_bcst27<24>(u.hi, kmat))};
-            gfni_flat_peel_store<kStream, kSc>(scratch + 0u,   g2, job->sib1_off[0], i, kmat, job->dst1[2]);
-            gfni_flat_peel_store<kStream, kSc>(scratch + 128u, g3, job->sib1_off[1], i, kmat, job->dst1[3]);
+            gfni_flat_peel_store<kStream, kSc>(scratch_off + 0u,   g2, job->sib1_off[0], i, kmat, job->dst1[2]);
+            gfni_flat_peel_store<kStream, kSc>(scratch_off + 128u, g3, job->sib1_off[1], i, kmat, job->dst1[3]);
             if constexpr (kA == 6) {
                 const GfniPair128 c2 = (kM == 0)
                     ? c1
@@ -1786,8 +1787,8 @@ LYNX_NOINLINE void gfni_flat_rep2_pair10_run(
                                         _mm512_xor_si512(c2.hi, gfni_mul_bcst27<26>(v.hi, kmat))};
                 const GfniPair128 g5 = {_mm512_xor_si512(c2.lo, gfni_mul_bcst27<26>(u.lo, kmat)),
                                         _mm512_xor_si512(c2.hi, gfni_mul_bcst27<26>(u.hi, kmat))};
-                gfni_flat_peel_store<kStream, kSc>(scratch + 256u, g4, job->sib1_off[2], i, kmat, job->dst1[4]);
-                gfni_flat_peel_store<kStream, kSc>(scratch + 384u, g5, job->sib1_off[3], i, kmat, job->dst1[5]);
+                gfni_flat_peel_store<kStream, kSc>(scratch_off + 256u, g4, job->sib1_off[2], i, kmat, job->dst1[4]);
+                gfni_flat_peel_store<kStream, kSc>(scratch_off + 384u, g5, job->sib1_off[3], i, kmat, job->dst1[5]);
             }
         }
 
@@ -1799,8 +1800,8 @@ LYNX_NOINLINE void gfni_flat_rep2_pair10_run(
                                     _mm512_xor_si512(c1.hi, gfni_mul_bcst27<24>(t.hi, kmat))};
             const GfniPair128 g3 = {_mm512_xor_si512(c1.lo, gfni_mul_bcst27<24>(w.lo, kmat)),
                                     _mm512_xor_si512(c1.hi, gfni_mul_bcst27<24>(w.hi, kmat))};
-            gfni_flat_peel_store<kStream, kSc>(scratch + 512u, g2, job->sib2_off[0], i, kmat, job->dst2[2]);
-            gfni_flat_peel_store<kStream, kSc>(scratch + 640u, g3, job->sib2_off[1], i, kmat, job->dst2[3]);
+            gfni_flat_peel_store<kStream, kSc>(scratch_off + 512u, g2, job->sib2_off[0], i, kmat, job->dst2[2]);
+            gfni_flat_peel_store<kStream, kSc>(scratch_off + 640u, g3, job->sib2_off[1], i, kmat, job->dst2[3]);
             if constexpr (kA == 6) {
                 const GfniPair128 c2 = (kM == 0)
                     ? c1
@@ -1809,8 +1810,8 @@ LYNX_NOINLINE void gfni_flat_rep2_pair10_run(
                                         _mm512_xor_si512(c2.hi, gfni_mul_bcst27<26>(t.hi, kmat))};
                 const GfniPair128 g5 = {_mm512_xor_si512(c2.lo, gfni_mul_bcst27<26>(w.lo, kmat)),
                                         _mm512_xor_si512(c2.hi, gfni_mul_bcst27<26>(w.hi, kmat))};
-                gfni_flat_peel_store<kStream, kSc>(scratch + 768u, g4, job->sib2_off[2], i, kmat, job->dst2[4]);
-                gfni_flat_peel_store<kStream, kSc>(scratch + 896u, g5, job->sib2_off[3], i, kmat, job->dst2[5]);
+                gfni_flat_peel_store<kStream, kSc>(scratch_off + 768u, g4, job->sib2_off[2], i, kmat, job->dst2[4]);
+                gfni_flat_peel_store<kStream, kSc>(scratch_off + 896u, g5, job->sib2_off[3], i, kmat, job->dst2[5]);
             }
         }
     }

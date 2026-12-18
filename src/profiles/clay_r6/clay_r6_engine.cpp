@@ -1944,8 +1944,9 @@ void flat64_repair2_comp_range(
                 job.sib2_off[o][s] = node_plane_ptrs[static_cast<uint32_t>(cp.pair10_sib2[s]) * plan->alpha + p_slot_base + p];
             }
         }
+        static_assert(kFlatDecTileBytes == 1024u, "ClayR6FlatRep2Pair10Job::scratch expects 1024 B rows");
         job.kmat    = cp.pair10_kmat;
-        job.scratch = ws->rhs1[0];
+        job.scratch = ws->rhs1;
         job.alpha   = a;
         job.pair_m  = cp.pair10_m;
         job.sc      = cp.pair10_sc;

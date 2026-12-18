@@ -3383,7 +3383,7 @@ void test_flat64_rep2_fused_and_e2_edge_kats() {
 
     /* A. All 5 XOR-symmetric pairs {0,1}..{8,9}, non-pair E_2 {0,2}, and mixed fallback {0,6}
      * at NT-active S=32768 and non-4K S=4608 across ALL supported ISAs, aligned + unaligned (+1B),
-     * partial wanted (dst1==nullptr / dst2==nullptr), and 8T cached MT! */
+     * partial wanted ({f1} / {f2} via public API discard buffers), and 8T cached MT! */
     const uint32_t pairs10[7][2] = {
         {0u, 1u}, {2u, 3u}, {4u, 5u}, {6u, 7u}, {8u, 9u}, {0u, 2u}, {0u, 6u}
     };

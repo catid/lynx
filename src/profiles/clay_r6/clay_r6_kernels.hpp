@@ -86,7 +86,7 @@ struct ClayR6FlatRep2Pair10Job {
     uint8_t*        dst1[6];
     uint8_t*        dst2[6];
     const uint64_t* kmat;
-    uint8_t*        scratch;
+    uint8_t       (*scratch)[1024];
     uint32_t        alpha;
     uint32_t        pair_m;
     uint32_t        sc;

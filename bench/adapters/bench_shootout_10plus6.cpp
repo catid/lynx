@@ -89,18 +89,34 @@ struct ShootoutCli {
     std::vector<size_t> sizes = {32768U, 65536U, 262144U, 1048576U};
 };
 
+constexpr uint64_t kMaxShootoutShardBytes = 256ULL * 1024ULL * 1024ULL;
+
+bool mul_checked_size(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0U && b > std::numeric_limits<size_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
 bool parse_sizes_arg(const char* s, std::vector<size_t>& out) {
     out.clear();
     if (!s || !*s) return false;
     const char* p = s;
     while (*p) {
+        if (*p < '0' || *p > '9') return false;
         errno = 0;
         char* end = nullptr;
         const unsigned long long v = std::strtoull(p, &end, 10);
-        if (errno == ERANGE || end == p || v < 64ULL || (v % 64ULL) != 0ULL) return false;
+        if (errno == ERANGE || end == p || v < 64ULL || (v % 64ULL) != 0ULL ||
+            v > static_cast<unsigned long long>(kMaxShootoutShardBytes) ||
+            v > static_cast<unsigned long long>(std::numeric_limits<size_t>::max())) {
+            return false;
+        }
         out.push_back(static_cast<size_t>(v));
         if (*end == ',') {
             p = end + 1;
+            if (*p == '\0') return false;
         } else if (*end == '\0') {
             break;
         } else {
@@ -663,21 +679,41 @@ int main(int argc, char** argv) {
 
     for (const std::string& cmode : cache_modes) {
         for (size_t S : cli.sizes) {
-            const size_t stripe_b = static_cast<size_t>(kN) * S;
-            const size_t rot = (cmode == "warm")
-                                   ? size_t{1U}
-                                   : std::max<size_t>(
-                                         size_t{2U},
-                                         static_cast<size_t>((cli.cold_ring_bytes + stripe_b - 1U) / stripe_b));
+            size_t stripe_b = 0U;
+            size_t out_stripe_b = 0U;
+            if (!mul_checked_size(static_cast<size_t>(kN), S, stripe_b) ||
+                !mul_checked_size(static_cast<size_t>(kRTotal), S, out_stripe_b) || stripe_b == 0U) {
+                std::fprintf(stderr, "[shootout] Shard size %zu overflows stripe accounting\n", S);
+                return 2;
+            }
+            size_t rot = 1U;
+            if (cmode != "warm") {
+                const uint64_t cold_slots =
+                    (cli.cold_ring_bytes == 0U)
+                        ? 2ULL
+                        : (1ULL + (cli.cold_ring_bytes - 1ULL) / static_cast<uint64_t>(stripe_b));
+                if (cold_slots > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                    std::fprintf(stderr, "[shootout] Cold ring slot count overflow for S=%zu\n", S);
+                    return 2;
+                }
+                rot = std::max<size_t>(size_t{2U}, static_cast<size_t>(cold_slots));
+            }
+            size_t shard_ring_bytes = 0U;
+            size_t out_ring_bytes = 0U;
+            if (!mul_checked_size(rot, stripe_b, shard_ring_bytes) ||
+                !mul_checked_size(rot, out_stripe_b, out_ring_bytes)) {
+                std::fprintf(stderr, "[shootout] Ring buffer size overflow for S=%zu rot=%zu\n", S, rot);
+                return 2;
+            }
             const uint32_t iters_per_rep =
                 cli.smoke ? 1U : ((S <= 65536U && cmode == "warm") ? 8U : ((S <= 262144U && cmode == "warm") ? 4U : 1U));
 
             AlignedBuffer shard_ring;
             AlignedBuffer out_ring;
-            if (!shard_ring.allocate(rot * kN * S, 64U) || !out_ring.allocate(rot * kRTotal * S, 64U)) {
+            if (!shard_ring.allocate(shard_ring_bytes, 64U) || !out_ring.allocate(out_ring_bytes, 64U)) {
                 return 1;
             }
-            std::memset(out_ring.data(), 0x5A, rot * kRTotal * S);
+            std::memset(out_ring.data(), 0x5A, out_ring.size());
             for (uint32_t d = 0U; d < kK; ++d) {
                 fill_deterministic_payload(
                     shard_ring.data() + static_cast<size_t>(d) * S, S, kMasterSeed, kStreamPayloadFill, d);

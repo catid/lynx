@@ -413,6 +413,8 @@ def collect_all_metrics(
     m["c1_rep_16_lynx"], m["c1_ns_16_lynx"] = pos_float(r2_16_lynx, "cpu_goodput_target_gbs_p50"), pos_float(r2_16_lynx, "p50")
     m["c1_rep_16_isal"], m["c1_ns_16_isal"] = pos_float(r2_16_isal, "cpu_goodput_target_gbs_p50"), pos_float(r2_16_isal, "p50")
     m["c1_rep_16_less"], m["c1_ns_16_less"] = pos_float(r2_16_less, "cpu_goodput_target_gbs_p50"), pos_float(r2_16_less, "p50")
+    m["c1_isa_10_isal"] = norm_isa(r2_10_isal.get("isa_actual", ""))
+    m["c1_isa_16_isal"] = norm_isa(r2_16_isal.get("isa_actual", ""))
     m["c1_isa_10_ceph"] = norm_isa(r2_10_ceph.get("isa_actual", ""))
     m["c1_isa_16_less"] = norm_isa(r2_16_less.get("isa_actual", ""))
 
@@ -504,10 +506,53 @@ def collect_all_metrics(
     return m
 
 
+def _competitor_isa_label(isa_actual: str, host_primary_isa: str) -> str:
+    """Map actual CSV `isa_actual` to a truthful label tied to the verified host runtime tier."""
+    isa_n = norm_isa(isa_actual)
+    if isa_n == "ISAL_AUTO":
+        if host_primary_isa in ("AVX512", "AVX512_GFNI"):
+            return "512-bit ISA-L"
+        if host_primary_isa in ("AVX2", "AVX2_GFNI"):
+            return "256-bit ISA-L"
+        return "ISA-L SIMD"
+    if isa_n == "SCALAR_REF":
+        return "scalar ref"
+    return ISA_DISPLAY.get(isa_n, isa_n)
+
+
+def _competitor_bar_tag(name: str, isa_actual: str) -> str:
+    """Per-bar short tag driven strictly by that bar's own CSV `isa_actual` (never collapsed across bars)."""
+    isa_n = norm_isa(isa_actual)
+    if isa_n == "ISAL_AUTO":
+        return f"{name} ISA-L"
+    if isa_n == "SCALAR_REF":
+        return f"{name} scalar"
+    return f"{name} {ISA_DISPLAY.get(isa_n, isa_n)}"
+
+
 def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out_path: str) -> None:
-    """Chart 1: Clay101 Shared16 vs Intel ISA-L RS & 512-bit ISA-L Ceph-CLAY / LESS-5Grp (S = 256 KiB, 1T)."""
+    """Chart 1: Clay101 Shared16 vs Intel ISA-L RS & Ceph-CLAY / LESS-5Grp (S = 256 KiB, 1T)."""
     isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
-    is_isal_ref = (m.get("c1_isa_10_ceph") == "ISAL_AUTO" and m.get("c1_isa_16_less") == "ISAL_AUTO")
+    isa_isal_10 = norm_isa(m.get("c1_isa_10_isal", "ISAL_AUTO"))
+    isa_isal_16 = norm_isa(m.get("c1_isa_16_isal", "ISAL_AUTO"))
+    isa_ceph = norm_isa(m.get("c1_isa_10_ceph", ""))
+    isa_less = norm_isa(m.get("c1_isa_16_less", ""))
+
+    lbl_isal_10 = _competitor_isa_label(isa_isal_10, primary_isa)
+    lbl_isal_16 = _competitor_isa_label(isa_isal_16, primary_isa)
+    lbl_ceph = _competitor_isa_label(isa_ceph, primary_isa)
+    lbl_less = _competitor_isa_label(isa_less, primary_isa)
+
+    isal_legend = (
+        f"Intel ISA-L RS ({lbl_isal_10})"
+        if lbl_isal_10 == lbl_isal_16
+        else f"Intel ISA-L RS ({lbl_isal_10} / {lbl_isal_16})"
+    )
+    ref_legend = (
+        f"Ceph-CLAY / 5-Grp LESS ({lbl_ceph})"
+        if lbl_ceph == lbl_less
+        else f"Ceph-CLAY ({lbl_ceph}) / 5-Grp LESS ({lbl_less})"
+    )
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(14.4, 5.5), constrained_layout=True)
 
     # Left panel: Single-Disk Repair Throughput (GB/s, warm_cache, S = 256 KiB)
@@ -520,13 +565,8 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     ns_lynx = [m["c1_ns_10_lynx"], m["c1_ns_16_lynx"]]
     ns_isal = [m["c1_ns_10_isal"], m["c1_ns_16_isal"]]
 
-    ref_legend = (
-        "Ceph-CLAY / 5-Grp LESS (512-bit ISA-L)"
-        if is_isal_ref
-        else "Ceph-style / LESS-style (in-tree scalar ref)"
-    )
     b1 = ax_l.bar(x - w - 0.02, v_lynx, width=w, color=NAVY, label=f"Lynx Clay101 ({isa_disp})")
-    b2 = ax_l.bar(x, v_isal, width=w, color=AMBER, edgecolor="#9A5400", linewidth=0.65, label="Intel ISA-L RS (512-bit SIMD)")
+    b2 = ax_l.bar(x, v_isal, width=w, color=AMBER, edgecolor="#9A5400", linewidth=0.65, label=isal_legend)
     b3 = ax_l.bar(x + w + 0.02, v_ref, width=w, color=CRIMSON, label=ref_legend)
 
     ymax_l = max(v_lynx + v_isal + v_ref) * 1.34
@@ -554,7 +594,7 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
             xytext=(0, 4), textcoords="offset points",
             ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#9A5400",
         )
-    ref_tags = ["Ceph ISA-L", "LESS ISA-L"] if is_isal_ref else ["Ceph ref", "LESS ref"]
+    ref_tags = [_competitor_bar_tag("Ceph", isa_ceph), _competitor_bar_tag("LESS", isa_less)]
     for i, bar in enumerate(b3):
         h = bar.get_height()
         ax_l.annotate(
@@ -572,9 +612,9 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
 
     rb1 = ax_r.bar(x - w - 0.02, c_lynx, width=w, color=NAVY, label=f"Lynx Clay101 (≤ {m['c1_ext_lynx_max']} extents/helper)")
     rb2_label = (
-        "Ceph-CLAY (10+4) / 5-Grp LESS (16+4) (ISA-L)"
-        if is_isal_ref
-        else "Ceph-style (10+4) / LESS-style (16+4) ref"
+        f"Ceph-CLAY (10+4) / 5-Grp LESS (16+4) ({lbl_ceph})"
+        if lbl_ceph == lbl_less
+        else f"Ceph-CLAY ({lbl_ceph}) / LESS ({lbl_less})"
     )
     rb2 = ax_r.bar(x, c_ref, width=w, color=TEAL, label=rb2_label)
     rb3 = ax_r.bar(x + w + 0.02, c_rs, width=w, color=LIGHT_GRAY, edgecolor="#475569", linewidth=0.65, label="Standard SIMD RS (α = 1, 1.00× analytical)")
@@ -610,28 +650,23 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     sp_isal_lo = min(m["c1_ns_10_isal"] / m["c1_ns_10_lynx"], m["c1_ns_16_isal"] / m["c1_ns_16_lynx"])
     sp_isal_hi = max(m["c1_ns_10_isal"] / m["c1_ns_10_lynx"], m["c1_ns_16_isal"] / m["c1_ns_16_lynx"])
 
-    if is_isal_ref:
-        if sp_ref_lo >= 1.0 and sp_isal_lo >= 1.0:
-            title = (
-                f"Clay101 Shared16: {sp_isal_lo:.2f}×–{sp_isal_hi:.2f}× vs ISA-L RS "
-                f"& {sp_ref_lo:.2f}×–{sp_ref_hi:.2f}× vs 512-Bit ISA-L Ceph-CLAY/LESS"
-            )
-        else:
-            title = (
-                f"Clay101 Shared16 ({isa_disp}) vs ISA-L RS ({sp_isal_lo:.2f}×–{sp_isal_hi:.2f}×) "
-                f"& 512-Bit ISA-L Ceph-CLAY/LESS ({sp_ref_lo:.2f}×–{sp_ref_hi:.2f}×)"
-            )
+    ref_desc = (
+        f"{lbl_ceph} Ceph-CLAY/LESS"
+        if lbl_ceph == lbl_less
+        else f"Ceph-CLAY ({lbl_ceph}) / LESS ({lbl_less})"
+    )
+    both_scalar = (isa_ceph == "SCALAR_REF" and isa_less == "SCALAR_REF")
+    ref_ratio = f"{sp_ref_lo:.0f}×–{sp_ref_hi:.0f}×" if both_scalar else f"{sp_ref_lo:.2f}×–{sp_ref_hi:.2f}×"
+    if sp_ref_lo >= 1.0 and sp_isal_lo >= 1.0:
+        title = (
+            f"Clay101 Shared16: {sp_isal_lo:.2f}×–{sp_isal_hi:.2f}× vs ISA-L RS "
+            f"& {ref_ratio} vs {ref_desc}"
+        )
     else:
-        if sp_ref_lo >= 1.0 and sp_isal_lo >= 1.0:
-            title = (
-                f"Clay101 Shared16: {sp_isal_lo:.2f}×–{sp_isal_hi:.2f}× Faster Repair Than ISA-L RS "
-                f"& {sp_ref_lo:.0f}×–{sp_ref_hi:.0f}× vs Scalar Refs"
-            )
-        else:
-            title = (
-                f"Clay101 Shared16 ({isa_disp}) vs ISA-L RS ({sp_isal_lo:.2f}×–{sp_isal_hi:.2f}×) "
-                f"& Scalar Refs ({sp_ref_lo:.2f}×–{sp_ref_hi:.2f}×)"
-            )
+        title = (
+            f"Clay101 Shared16 ({isa_disp}) vs ISA-L RS ({sp_isal_lo:.2f}×–{sp_isal_hi:.2f}×) "
+            f"& {ref_desc} ({ref_ratio})"
+        )
     fig.suptitle(title, fontsize=12.1, fontweight="bold", color="#0F172A")
     fig.text(
         0.5, -0.028,

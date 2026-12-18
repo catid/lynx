@@ -230,9 +230,47 @@ LEGACY_RS_UNSUPPORTED_STUBS: FrozenSet[Tuple[str, str]] = frozenset({
     ("isal_rs", "isal_cauchy_gf256"),
     ("leopard2", "leopard2_auto"),
 })
+# Exact 21-column legacy axis5 NONE/UNSUPPORTED stub keys -> exact mapped live unified summary/ replacement
+# scenario (codec_id, adapter_variant, geometry, s_requested_bytes, cache_regime, threads).
+# Strictly restricted to unified summary/ inventories (NEVER split inventories with rs_competitors_summary/).
+LEGACY_RS_UNSUPPORTED_STUB_REPLACEMENTS: Dict[Tuple[str, ...], Tuple[str, str, str, str, str, str]] = {
+    (
+        "5", "16+4_s262144", "16+4", "16", "20", "262144", "262144",
+        "cheetah_rs_ec", "cheetah_auto", "rs_alpha1", "linear", "AUTO", "NONE",
+        "1", "warm_cache", "encode", "encode", "MEASURED", "", "encode_ns", "SELF",
+    ): ("cheetah_rs_ec", "cheetah_auto_Regime0DirectGF256", "16+4", "1048576", "cold_dram", "1"),
+    (
+        "5", "16+4_s262144", "16+4", "16", "20", "262144", "262144",
+        "isal_rs", "isal_cauchy_gf256", "rs_alpha1", "linear", "AUTO", "NONE",
+        "1", "warm_cache", "encode", "encode", "MEASURED", "", "encode_ns", "SELF",
+    ): ("isal_rs", "isal_cauchy_gf256", "16+4", "262144", "warm_cache", "1"),
+    (
+        "5", "16+4_s262144", "16+4", "16", "20", "262144", "262144",
+        "leopard2", "leopard2_auto", "rs_alpha1", "linear", "AUTO", "NONE",
+        "1", "warm_cache", "encode", "encode", "MEASURED", "", "encode_ns", "SELF",
+    ): ("leopard2", "leopard2_auto_data_only", "16+4", "1048576", "cold_dram", "1"),
+}
 ALLOWED_ADDITIVE_COMPETITOR_VARIANTS: FrozenSet[Tuple[str, str]] = frozenset({
     ("ceph_lrc", "ceph_lrc_d_h_plus_1_0x11d"),
 })
+# Exact Ceph LRC adapter geometry set matching bench/common/lynx_bench_ceph_lrc.hpp (+ (64,8,8)).
+ALLOWED_CEPH_LRC_GEOMS: FrozenSet[Tuple[str, str, str]] = frozenset({
+    ("(12,2,2)", "12", "16"),
+    ("(16,2,4)", "16", "22"),
+    ("(32,4,4)", "32", "40"),
+    ("(64,8,8)", "64", "80"),
+})
+# All 18 non-(evidence_kind, model_id, metric_name) key columns that MUST match identically between
+# an Axis-2 DERIVED companion row and its MEASURED total_cpu_ns companion.
+_DERIVED_COMPANION_EXACT_COLS: Tuple[str, ...] = tuple(
+    c for c in SUMMARY_MATCH_KEY_COLS
+    if c not in ("evidence_kind", "model_id", "metric_name")
+)
+# Non-degenerate 512-bit ISAL_AUTO throughput sanity floors for additive ceph_lrc reference rows.
+CEPH_LRC_ISAL_MIN_AXIS2_GBS: float = 3.0
+CEPH_LRC_ISAL_MIN_AXIS5_GBS: float = 5.0
+CEPH_LRC_ISAL_MIN_PEER_RATIO: float = 0.35
+
 _KEY_IDX_CODEC_ID: int = SUMMARY_MATCH_KEY_COLS.index("codec_id")
 _KEY_IDX_ADAPTER_VAR: int = SUMMARY_MATCH_KEY_COLS.index("adapter_variant")
 _KEY_IDX_ISA_ACTUAL: int = SUMMARY_MATCH_KEY_COLS.index("isa_actual")
@@ -2558,25 +2596,44 @@ def _downgrade_isal_auto_key(key: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
     return None
 
 
-def _is_legacy_rs_unsupported_stub_key(axis_fn: str, status: str, key: Tuple[str, ...]) -> bool:
-    """True iff `key` is one of the 3 legacy axis5 NONE/UNSUPPORTED stubs for unlinked RS adapters."""
-    return (
-        axis_fn == "axis5_encode_memory_summary.csv"
-        and status == "UNSUPPORTED"
-        and key[_KEY_IDX_ISA_ACTUAL] == "NONE"
-        and (key[_KEY_IDX_CODEC_ID], key[_KEY_IDX_ADAPTER_VAR]) in LEGACY_RS_UNSUPPORTED_STUBS
-    )
-
-
-def _has_live_rs_ok_for_codec(
-    axis_rows: Dict[Tuple[str, ...], Dict[str, str]],
-    codec_id: str,
+def _has_exact_unified_rs_replacement(
+    axis_fn: str,
+    status: str,
+    key: Tuple[str, ...],
+    summary_axis_rows: Dict[Tuple[str, ...], Dict[str, str]],
+    has_rs_dir: bool,
 ) -> bool:
+    """
+    True iff:
+      1. `has_rs_dir` is False (UNIFIED summary/ inventory ONLY — split inventories NEVER exempt stubs),
+      2. `axis_fn == "axis5_encode_memory_summary.csv"` and `status == "UNSUPPORTED"`,
+      3. `key` is strictly one of the exact 3 superseded 21-column legacy NONE/UNSUPPORTED stub keys, AND
+      4. `summary_axis_rows` (summary/ itself) contains the exact explicitly mapped live
+         (codec_id, adapter_variant, geometry, s_requested_bytes, s_effective_bytes, cache_regime, threads,
+          operation='encode', failure_class='encode', evidence_kind='MEASURED', metric_name='encode_ns')
+         OK replacement row with a live SIMD ISA.
+    """
+    if has_rs_dir or axis_fn != "axis5_encode_memory_summary.csv" or status != "UNSUPPORTED":
+        return False
+    expected = LEGACY_RS_UNSUPPORTED_STUB_REPLACEMENTS.get(key)
+    if expected is None:
+        return False
+    exp_cid, exp_av, exp_geom, exp_sreq, exp_creg, exp_thr = expected
     return any(
         r.get("status") == "OK"
-        and r.get("codec_id") == codec_id
-        and r.get("isa_actual", "") not in ("", "NONE")
-        for r in axis_rows.values()
+        and r.get("codec_id") == exp_cid
+        and r.get("adapter_variant") == exp_av
+        and r.get("geometry") == exp_geom
+        and r.get("s_requested_bytes") == exp_sreq
+        and r.get("s_effective_bytes") == exp_sreq
+        and r.get("cache_regime") == exp_creg
+        and r.get("threads") == exp_thr
+        and r.get("operation") == "encode"
+        and r.get("failure_class") == "encode"
+        and r.get("evidence_kind") == "MEASURED"
+        and r.get("metric_name") == "encode_ns"
+        and r.get("isa_actual", "") not in ("", "NONE", "SCALAR_REF")
+        for r in summary_axis_rows.values()
     )
 
 
@@ -2584,32 +2641,184 @@ def _is_additive_isal_derived_companion(
     row: Dict[str, str],
     axis_fn: str,
     cand_axis_rows: Dict[Tuple[str, ...], Dict[str, str]],
+    allowed_codecs: Optional[FrozenSet[str]] = None,
 ) -> bool:
-    """Allow additive Axis-2 DERIVED model row emitted alongside an upgraded ISAL_AUTO MEASURED competitor row."""
+    """
+    Allow additive Axis-2 DERIVED model row emitted alongside an ISAL_AUTO MEASURED competitor row
+    ONLY when ALL 18 non-(evidence_kind, model_id, metric_name) identity columns (including
+    s_effective_bytes, cell_id, k, n, profile_id, layout_id, isa_requested, baseline_config_id)
+    match an OK MEASURED total_cpu_ns companion row identically.
+    """
     if axis_fn != "axis2_rebuild_walltime_summary.csv":
         return False
+    codecs = UPGRADED_ISAL_COMPETITOR_CODECS if allowed_codecs is None else allowed_codecs
     if (
-        row.get("codec_id", "") not in UPGRADED_ISAL_COMPETITOR_CODECS
+        row.get("codec_id", "") not in codecs
         or row.get("isa_actual") != "ISAL_AUTO"
         or row.get("evidence_kind") != "DERIVED"
         or row.get("model_id") != "nvme_gen4_25g_star"
         or row.get("metric_name") != "model_wall_pipe_us"
     ):
         return False
+    target_sig = tuple(row.get(c, "") for c in _DERIVED_COMPANION_EXACT_COLS)
     return any(
         r.get("status") == "OK"
         and r.get("evidence_kind") == "MEASURED"
-        and r.get("codec_id") == row.get("codec_id")
-        and r.get("adapter_variant") == row.get("adapter_variant")
-        and r.get("isa_actual") == "ISAL_AUTO"
-        and r.get("geometry") == row.get("geometry")
-        and r.get("s_requested_bytes") == row.get("s_requested_bytes")
-        and r.get("threads") == row.get("threads")
-        and r.get("cache_regime") == row.get("cache_regime")
-        and r.get("operation") == row.get("operation")
-        and r.get("failure_class") == row.get("failure_class")
+        and r.get("model_id", "") == ""
+        and r.get("metric_name") == "total_cpu_ns"
+        and tuple(r.get(c, "") for c in _DERIVED_COMPANION_EXACT_COLS) == target_sig
         for r in cand_axis_rows.values()
     )
+
+
+def _validate_additive_ceph_lrc_row(
+    crow: Dict[str, str],
+    axis_fn: str,
+    anchored_geoms: Set[str],
+    cand_axis_rows: Dict[Tuple[str, ...], Dict[str, str]],
+    baseline_ok_rows: List[Dict[str, str]],
+    red_cells: List[str],
+) -> bool:
+    """
+    Validate an additive 512-bit ISAL_AUTO ceph_lrc competitor reference row.
+    Returns True iff the row is handled as an additive ceph_lrc candidate (whether accepted or rejected
+    into `red_cells`); returns False only if `crow` is NOT an ALLOWED_ADDITIVE_COMPETITOR_VARIANTS row.
+    """
+    c_pair = (crow.get("codec_id", ""), crow.get("adapter_variant", ""))
+    if c_pair not in ALLOWED_ADDITIVE_COMPETITOR_VARIANTS:
+        return False
+    lbl = _format_cell_label(crow, axis_fn)
+    if crow.get("isa_actual") != "ISAL_AUTO":
+        # Non-ISAL_AUTO ceph_lrc is NOT exempted; fall back to standard new-engine incumbent enforcement.
+        return False
+
+    geom = crow.get("geometry", "")
+    k_s = crow.get("k", "")
+    n_s = crow.get("n", "")
+    if (geom, k_s, n_s) not in ALLOWED_CEPH_LRC_GEOMS:
+        red_cells.append(
+            f"{lbl} | Additive ceph_lrc geometry ({geom}, k={k_s}, n={n_s}) outside allowed "
+            f"lynx_bench_ceph_lrc.hpp set {sorted(g[0] for g in ALLOWED_CEPH_LRC_GEOMS)}"
+        )
+        return True
+    if geom not in anchored_geoms:
+        red_cells.append(
+            f"{lbl} | Additive ceph_lrc geometry {geom!r} is not anchored in baseline on {axis_fn}"
+        )
+        return True
+    if crow.get("s_requested_bytes", "") != crow.get("s_effective_bytes", ""):
+        red_cells.append(
+            f"{lbl} | Additive ceph_lrc s_effective_bytes={crow.get('s_effective_bytes')!r} "
+            f"!= s_requested_bytes={crow.get('s_requested_bytes')!r}"
+        )
+        return True
+
+    op = crow.get("operation", "")
+    fcls = crow.get("failure_class", "")
+    ev = crow.get("evidence_kind", "")
+    mname = crow.get("metric_name", "")
+    creg = crow.get("cache_regime", "")
+    s_req = crow.get("s_requested_bytes", "")
+    thr = crow.get("threads", "")
+
+    if axis_fn == "axis1_io_extents_summary.csv":
+        if op != "repair_io" or fcls != "single" or ev != "MEASURED":
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc invalid Axis-1 scenario (op={op!r}, fc={fcls!r}, ev={ev!r})"
+            )
+            return True
+        ext_p50 = _parse_float(crow, "max_helper_extents_p50")
+        if ext_p50 is None or abs(ext_p50 - 1.0) > FLOAT_EPS:
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc Axis-1 max_helper_extents_p50={crow.get('max_helper_extents_p50')!r} != 1"
+            )
+        return True
+
+    if axis_fn == "axis2_rebuild_walltime_summary.csv":
+        if op != "repair_single" or fcls != "single" or creg not in ("warm_cache", "cold_dram"):
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc invalid Axis-2 scenario (op={op!r}, fc={fcls!r}, cache={creg!r})"
+            )
+            return True
+        if ev == "DERIVED":
+            if not _is_additive_isal_derived_companion(
+                crow, axis_fn, cand_axis_rows, allowed_codecs=frozenset({"ceph_lrc"})
+            ):
+                red_cells.append(
+                    f"{lbl} | Additive ceph_lrc Axis-2 DERIVED row missing exact 18-col MEASURED companion"
+                )
+            return True
+        if ev != "MEASURED" or mname != "total_cpu_ns" or crow.get("model_id", "") != "":
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc invalid Axis-2 MEASURED fields (ev={ev!r}, metric={mname!r}, model={crow.get('model_id')!r})"
+            )
+            return True
+        c_gbs = _parse_float(crow, "cpu_goodput_target_gbs_p50")
+        if c_gbs is None or c_gbs < CEPH_LRC_ISAL_MIN_AXIS2_GBS:
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc ISAL_AUTO cpu_goodput_target_gbs_p50={c_gbs} "
+                f"< minimum sane 512-bit ISA-L floor {CEPH_LRC_ISAL_MIN_AXIS2_GBS:.1f} GB/s"
+            )
+            return True
+        peer_gbs = [
+            v for r in baseline_ok_rows
+            if r.get("geometry") == geom
+            and r.get("s_requested_bytes") == s_req
+            and r.get("threads") == thr
+            and r.get("cache_regime") == creg
+            and r.get("operation") == op
+            and r.get("failure_class") == fcls
+            and r.get("evidence_kind") == "MEASURED"
+            and r.get("metric_name") == mname
+            and (v := _parse_float(r, "cpu_goodput_target_gbs_p50")) is not None
+            and v > 0.0
+        ]
+        if peer_gbs:
+            max_peer = max(peer_gbs)
+            if c_gbs + 1e-9 < CEPH_LRC_ISAL_MIN_PEER_RATIO * max_peer:
+                red_cells.append(
+                    f"{lbl} | Additive ceph_lrc ISAL_AUTO cpu_goodput_target_gbs_p50={c_gbs:.4f} "
+                    f"< {CEPH_LRC_ISAL_MIN_PEER_RATIO:.2f}x baseline peer {max_peer:.4f} ({c_gbs / max_peer:.3f}x)"
+                )
+        return True
+
+    if axis_fn == "axis5_encode_memory_summary.csv":
+        if op != "encode" or fcls != "encode" or ev != "MEASURED" or mname != "encode_ns" or creg not in ("warm_cache", "cold_dram"):
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc invalid Axis-5 scenario (op={op!r}, fc={fcls!r}, ev={ev!r}, metric={mname!r})"
+            )
+            return True
+        c_gbs = _parse_float(crow, "encode_goodput_gbs_p50")
+        if c_gbs is None or c_gbs < CEPH_LRC_ISAL_MIN_AXIS5_GBS:
+            red_cells.append(
+                f"{lbl} | Additive ceph_lrc ISAL_AUTO encode_goodput_gbs_p50={c_gbs} "
+                f"< minimum sane 512-bit ISA-L floor {CEPH_LRC_ISAL_MIN_AXIS5_GBS:.1f} GB/s"
+            )
+            return True
+        peer_gbs = [
+            v for r in baseline_ok_rows
+            if r.get("geometry") == geom
+            and r.get("s_requested_bytes") == s_req
+            and r.get("threads") == thr
+            and r.get("cache_regime") == creg
+            and r.get("operation") == op
+            and r.get("failure_class") == fcls
+            and r.get("evidence_kind") == "MEASURED"
+            and r.get("metric_name") == mname
+            and (v := _parse_float(r, "encode_goodput_gbs_p50")) is not None
+            and v > 0.0
+        ]
+        if peer_gbs:
+            max_peer = max(peer_gbs)
+            if c_gbs + 1e-9 < CEPH_LRC_ISAL_MIN_PEER_RATIO * max_peer:
+                red_cells.append(
+                    f"{lbl} | Additive ceph_lrc ISAL_AUTO encode_goodput_gbs_p50={c_gbs:.4f} "
+                    f"< {CEPH_LRC_ISAL_MIN_PEER_RATIO:.2f}x baseline peer {max_peer:.4f} ({c_gbs / max_peer:.3f}x)"
+                )
+        return True
+
+    red_cells.append(f"{lbl} | Additive ceph_lrc prohibited on {axis_fn}")
+    return True
 
 
 def _get_pinned_main_scenarios() -> List[Tuple[str, ...]]:
@@ -2783,22 +2992,46 @@ def compare_results_dirs(
     pinned_scenarios = _get_pinned_main_scenarios()
     missing_pinned: List[str] = []
     demoted_pinned: List[str] = []
+    pinned_used_base_keys: Dict[str, Set[Tuple[str, ...]]] = {
+        fn: set() for fn in SUMMARY_AXIS_TAIL_COLS
+    }
+    pinned_unmatched: List[Tuple[str, ...]] = []
+    # Pass 1: exact pinned key matches first (consumes matched baseline keys strictly 1-to-1).
     for item in pinned_scenarios:
         p_sub, p_axis_fn, p_status = item[0], item[1], item[2]
         p_key = item[3:]
         if p_key[_KEY_IDX_CODEC_ID] == "lynx":
             brow = base_summary_tables.get(p_axis_fn, {}).get(p_key)
         else:
+            brow = base_merged.get(p_axis_fn, {}).get(p_key)
+        if brow is not None:
+            pinned_used_base_keys[p_axis_fn].add(p_key)
+            if p_status == "OK" and brow.get("status") != "OK":
+                demoted_pinned.append(
+                    f"{p_sub}/{p_axis_fn}:{p_key[1]}:{p_key[7]}:{p_key[8]}:{p_key[15]} (OK -> {brow.get('status')!r})"
+                )
+        else:
+            pinned_unmatched.append(item)
+
+    # Pass 2: unmatched pinned non-Lynx keys — strict unified RS stub replacement or 1-to-1 SCALAR_REF -> ISAL_AUTO.
+    for item in pinned_unmatched:
+        p_sub, p_axis_fn, p_status = item[0], item[1], item[2]
+        p_key = item[3:]
+        brow = None
+        if p_key[_KEY_IDX_CODEC_ID] != "lynx":
             b_axis = base_merged.get(p_axis_fn, {})
-            brow = b_axis.get(p_key)
-            if brow is None:
-                if _is_legacy_rs_unsupported_stub_key(p_axis_fn, p_status, p_key) and _has_live_rs_ok_for_codec(
-                    b_axis, p_key[_KEY_IDX_CODEC_ID]
-                ):
-                    continue
-                up_key = _upgrade_scalar_ref_key(p_key)
-                if up_key is not None:
-                    brow = b_axis.get(up_key)
+            if _has_exact_unified_rs_replacement(
+                p_axis_fn, p_status, p_key, base_summary_tables.get(p_axis_fn, {}), has_base_rs_dir
+            ):
+                continue
+            up_key = _upgrade_scalar_ref_key(p_key)
+            if (
+                up_key is not None
+                and up_key in b_axis
+                and up_key not in pinned_used_base_keys[p_axis_fn]
+            ):
+                pinned_used_base_keys[p_axis_fn].add(up_key)
+                brow = b_axis[up_key]
         if brow is None:
             missing_pinned.append(f"{p_sub}/{p_axis_fn}:{p_key[1]}:{p_key[7]}:{p_key[8]}:{p_key[15]}")
         elif p_status == "OK" and brow.get("status") != "OK":
@@ -2956,46 +3189,32 @@ def compare_results_dirs(
         )
 
         # Every non-archived baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion.
-        # Strict 1:1 matching on ALL Lynx rows; one-way SCALAR_REF -> ISAL_AUTO upgrade strictly on c68531e
-        # upgraded non-Lynx competitors; legacy NONE/UNSUPPORTED RS stubs superseded only by live RS OK rows.
+        # Pass 1: Match all exact candidate keys first and mark them consumed (strict 1-to-1).
+        # Pass 2: Allow one-way SCALAR_REF -> ISAL_AUTO upgrade ONLY against unused candidate keys not
+        # already present in baseline (never many-to-one!), and allow legacy NONE/UNSUPPORTED RS stub
+        # supersession ONLY in unified summary/ inventories with the exact mapped live RS OK row.
         matched_cand_keys: Set[Tuple[str, ...]] = set()
+        unmatched_base_items: List[Tuple[Tuple[str, ...], Dict[str, str]]] = []
         for key, brow in b_rows.items():
             if _is_archived_arena_row(brow):
                 continue
-            bst = brow.get("status", "")
-            cand_key = key
             crow = c_rows.get(key)
-            if crow is None and bst == "OK":
-                up_key = _upgrade_scalar_ref_key(key)
-                if up_key is not None and up_key in c_rows:
-                    cand_key = up_key
-                    crow = c_rows[up_key]
+            if crow is None:
+                unmatched_base_items.append((key, brow))
+                continue
+            matched_cand_keys.add(key)
+            bst = brow.get("status", "")
             if bst == "OK":
-                if crow is None:
-                    red_cells.append(
-                        f"{_format_cell_label(brow, axis_fn)} | MISSING baseline OK cell in candidate"
-                    )
-                    continue
                 if crow.get("status") != "OK":
                     red_cells.append(
                         f"{_format_cell_label(brow, axis_fn)} | status regressed OK -> {crow.get('status')!r}"
                     )
                     continue
-                matched_cand_keys.add(cand_key)
                 _compare_matched_row(brow, crow, axis_fn, max_noise_pct, red_cells)
                 compared_cells += 1
                 axis_compared += 1
             elif bst == "UNSUPPORTED":
-                if crow is None:
-                    if _is_legacy_rs_unsupported_stub_key(axis_fn, bst, key) and _has_live_rs_ok_for_codec(
-                        c_rows, brow.get("codec_id", "")
-                    ):
-                        continue
-                    red_cells.append(
-                        f"{_format_cell_label(brow, axis_fn)} | MISSING baseline UNSUPPORTED cell in candidate"
-                    )
-                elif crow.get("status") == "OK":
-                    matched_cand_keys.add(cand_key)
+                if crow.get("status") == "OK":
                     # D5-P0-02: UNSUPPORTED -> OK promotion has no comparable baseline OK measurement,
                     # so enforce >= 1.00x max(incumbents) just like a candidate-only new engine!
                     _check_new_engine_vs_incumbents(
@@ -3009,8 +3228,38 @@ def compare_results_dirs(
                     red_cells.append(
                         f"{_format_cell_label(brow, axis_fn)} | invalid status UNSUPPORTED -> {crow.get('status')!r}"
                     )
+
+        for key, brow in unmatched_base_items:
+            bst = brow.get("status", "")
+            if bst == "OK":
+                up_key = _upgrade_scalar_ref_key(key)
+                if up_key is not None and up_key in c_rows:
+                    if up_key in matched_cand_keys or up_key in b_rows:
+                        red_cells.append(
+                            f"{_format_cell_label(brow, axis_fn)} | MISSING baseline OK cell in candidate "
+                            f"(ambiguous many-to-one SCALAR_REF -> ISAL_AUTO collision on already-matched key)"
+                        )
+                        continue
+                    crow = c_rows[up_key]
+                    matched_cand_keys.add(up_key)
+                    if crow.get("status") != "OK":
+                        red_cells.append(
+                            f"{_format_cell_label(brow, axis_fn)} | status regressed OK -> {crow.get('status')!r}"
+                        )
+                        continue
+                    _compare_matched_row(brow, crow, axis_fn, max_noise_pct, red_cells)
+                    compared_cells += 1
+                    axis_compared += 1
                 else:
-                    matched_cand_keys.add(cand_key)
+                    red_cells.append(
+                        f"{_format_cell_label(brow, axis_fn)} | MISSING baseline OK cell in candidate"
+                    )
+            elif bst == "UNSUPPORTED":
+                if _has_exact_unified_rs_replacement(axis_fn, bst, key, c_sum, has_cand_rs_dir):
+                    continue
+                red_cells.append(
+                    f"{_format_cell_label(brow, axis_fn)} | MISSING baseline UNSUPPORTED cell in candidate"
+                )
 
         b_vops = {
             (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("operation", ""))
@@ -3034,16 +3283,13 @@ def compare_results_dirs(
             if crow.get("status") != "OK" or key in matched_cand_keys:
                 continue
             c_pair = (crow.get("codec_id", ""), crow.get("adapter_variant", ""))
-            if (
-                c_pair in ALLOWED_ADDITIVE_COMPETITOR_VARIANTS
-                and crow.get("isa_actual") == "ISAL_AUTO"
-                and crow.get("geometry", "") in anchored_geoms
+            if _validate_additive_ceph_lrc_row(
+                crow, axis_fn, anchored_geoms, c_rows, baseline_ok_by_axis[axis_fn], red_cells
             ):
-                # Additive c68531e 512-bit ISA-L reference competitor (ceph_lrc) on an anchored geometry;
-                # completeness, KAT, and finite-positive invariants were already enforced above.
                 continue
             if _is_additive_isal_derived_companion(crow, axis_fn, c_rows):
-                # Additive Axis-2 DERIVED model row emitted alongside an upgraded ISAL_AUTO competitor.
+                # Additive Axis-2 DERIVED model row emitted alongside an upgraded ISAL_AUTO competitor
+                # with exact 18-column MEASURED companion key identity (incl. s_effective_bytes).
                 continue
             c_vop = (c_pair[0], c_pair[1], crow.get("operation", ""))
             c_vgeom = (c_pair[0], c_pair[1], crow.get("geometry", ""))
@@ -5019,7 +5265,7 @@ def run_self_test() -> int:
             base_no_lrc + [ceph_lrc_line.replace('"(12,2,2)",12,16,', "99+9,99,108,")]
         ) + "\n"
         errs_14e2, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14e2)
-        _expect(any("0 baseline incumbent reference rows" in e for e in errs_14e2), "14e2 ceph_lrc unanchored geom rejected", errs_14e2[:5])
+        _expect(any("outside allowed lynx_bench_ceph_lrc.hpp set" in e for e in errs_14e2), "14e2 ceph_lrc unanchored geom rejected", errs_14e2[:5])
 
         # 14f: Unified candidate omitting rs_competitors_summary/ AND dropping cheetah_rs_ec -> FAIL
         vfs_14f = dict(vfs_14a)
@@ -5050,6 +5296,123 @@ def run_self_test() -> int:
             mutated_14g and any("0%-tol I/O/invariant max_helper_extents_p50" in e for e in errs_14g),
             "14g upgraded ISAL_AUTO competitor +1 extent fails 0%-tol",
             errs_14g[:5],
+        )
+
+        # 14h1 (P0-1): Deleting the 3 legacy RS NONE/UNSUPPORTED stubs from a SPLIT candidate -> FAIL
+        vfs_14h1 = dict(vfs)
+        ax5_split = vfs[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"].splitlines()
+        vfs_14h1[f"{cand_dir}/summary/axis5_encode_memory_summary.csv"] = "\n".join(
+            ln for ln in ax5_split if ",NONE,1,warm_cache,encode,encode,MEASURED,,UNSUPPORTED," not in ln
+        ) + "\n"
+        errs_14h1, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_14h1)
+        _expect(
+            sum("MISSING baseline UNSUPPORTED cell in candidate" in e for e in errs_14h1) == 3,
+            "14h1 P0-1 split candidate stub deletion rejected (3 missing)",
+            errs_14h1[:5],
+        )
+
+        # 14h2 (P0-1): Bilateral deletion of the 3 legacy RS stubs from BOTH split baseline and split candidate -> FAIL
+        vfs_14h2 = dict(vfs_14h1)
+        ax5_base_split = vfs[f"{base_dir}/summary/axis5_encode_memory_summary.csv"].splitlines()
+        vfs_14h2[f"{base_dir}/summary/axis5_encode_memory_summary.csv"] = "\n".join(
+            ln for ln in ax5_base_split if ",NONE,1,warm_cache,encode,encode,MEASURED,,UNSUPPORTED," not in ln
+        ) + "\n"
+        errs_14h2, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_14h2)
+        _expect(
+            any("Incomplete baseline scenario matrix" in e for e in errs_14h2),
+            "14h2 P0-1 bilateral split stub deletion rejected",
+            errs_14h2[:5],
+        )
+
+        # 14h3 (P0-1): Unified candidate missing exact mapped cheetah 16+4_s1048576 replacement (leaving 10+4 intact) -> FAIL
+        vfs_14h3 = dict(vfs_14a)
+        ax5_uni = vfs_14a[f"{uni_cand}/summary/axis5_encode_memory_summary.csv"].splitlines()
+        vfs_14h3[f"{uni_cand}/summary/axis5_encode_memory_summary.csv"] = "\n".join(
+            ln for ln in ax5_uni if not (",16+4_s1048576," in ln and ",cheetah_rs_ec," in ln)
+        ) + "\n"
+        errs_14h3, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14h3)
+        _expect(
+            any("cheetah_rs_ec" in e and "MISSING baseline UNSUPPORTED cell" in e for e in errs_14h3),
+            "14h3 P0-1 unified arbitrary-geometry RS stub substitution rejected",
+            errs_14h3[:5],
+        )
+
+        # 14i (P0-2): Baseline containing BOTH SCALAR_REF and ISAL_AUTO LESS rows vs candidate with ONLY ISAL_AUTO -> FAIL
+        vfs_14i = dict(vfs)
+        ax2_b_14i = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        ax2_c_14i = vfs[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        less_sc_line = [ln for ln in ax2_b_14i if ",less_fast26," in ln and ",SCALAR_REF," in ln][0]
+        less_isal_line = less_sc_line.replace(",SCALAR_REF,", ",ISAL_AUTO,", 1)
+        vfs_14i[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            ax2_b_14i + [less_isal_line]
+        ) + "\n"
+        vfs_14i[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            [ln for ln in ax2_c_14i if ln != less_sc_line] + [less_isal_line]
+        ) + "\n"
+        errs_14i, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_14i)
+        _expect(
+            any("many-to-one SCALAR_REF -> ISAL_AUTO collision" in e for e in errs_14i),
+            "14i P0-2 many-to-one SCALAR_REF -> ISAL_AUTO upgrade rejected",
+            errs_14i[:5],
+        )
+
+        # 14j1 (P0-3): Degenerate additive ceph_lrc at 1.0 GB/s (0.048x incumbent) -> FAIL
+        vfs_14j1 = dict(vfs_14a)
+        vfs_14j1[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            base_no_lrc + [ceph_lrc_line.replace(",15.0000,", ",1.0000,", 1)]
+        ) + "\n"
+        errs_14j1, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14j1)
+        _expect(
+            any("minimum sane 512-bit ISA-L floor" in e for e in errs_14j1),
+            "14j1 P0-3 degenerate 1.0 GB/s additive ceph_lrc rejected",
+            errs_14j1[:5],
+        )
+
+        # 14j2 (P0-3): Sub-peer additive ceph_lrc at 5.0 GB/s (0.20x vs 25.0 GB/s peer) -> FAIL
+        vfs_14j2p = dict(vfs_14a)
+        vfs_14j2p[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            base_no_lrc + [ceph_lrc_line.replace(",15.0000,", ",5.0000,", 1)]
+        ) + "\n"
+        errs_14j2p, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14j2p)
+        _expect(
+            any("baseline peer" in e for e in errs_14j2p),
+            "14j2p P0-3 sub-0.35x peer additive ceph_lrc rejected",
+            errs_14j2p[:5],
+        )
+
+        # 14j3 (P0-3): Additive ceph_lrc on non-adapter anchored geometry 10+4 -> FAIL
+        vfs_14j3 = dict(vfs_14a)
+        vfs_14j3[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            base_no_lrc + [ceph_lrc_line.replace('"(12,2,2)",12,16,', "10+4,10,14,", 1)]
+        ) + "\n"
+        errs_14j3, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14j3)
+        _expect(
+            any("outside allowed lynx_bench_ceph_lrc.hpp set" in e for e in errs_14j3),
+            "14j3 P0-3 non-adapter ceph_lrc geometry 10+4 rejected",
+            errs_14j3[:5],
+        )
+
+        # 14j4 (P0-3): Derived less_fast26 Axis-2 companion with 2x mismatched s_effective_bytes -> FAIL
+        vfs_14j4 = dict(vfs_14a)
+        ax2_14j4 = []
+        mutated_14j4 = False
+        for ln in ax2_14a_lines:
+            if not mutated_14j4 and ",less_fast26," in ln and ",DERIVED," in ln:
+                arr_j4 = next(csv.reader([ln]))
+                eff_i = cols_ax2.index("s_effective_bytes")
+                arr_j4[eff_i] = str(int(arr_j4[eff_i]) * 2)
+                b_j4 = io.StringIO()
+                csv.writer(b_j4, lineterminator="").writerow(arr_j4)
+                ax2_14j4.append(b_j4.getvalue())
+                mutated_14j4 = True
+            else:
+                ax2_14j4.append(ln)
+        vfs_14j4[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_14j4) + "\n"
+        errs_14j4, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14j4)
+        _expect(
+            mutated_14j4 and any("Unanchored candidate OK cell" in e for e in errs_14j4),
+            "14j4 P0-3 derived LESS 2x mismatched s_effective_bytes rejected",
+            errs_14j4[:5],
         )
     except _SelfTestFailure as exc:
         print(str(exc), file=sys.stderr)

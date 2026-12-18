@@ -46,19 +46,19 @@ Measured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `GCC 13.3 
 
 | `10+6` Operation (`1 MiB`, Cold DRAM) | Lynx `FLAT64_R6` | Lynx `SHARED16_R6` | Intel ISA-L RS | Cheetah RS |
 | :--- | :---: | :---: | :---: | :---: |
-| **`1T` Encode** | 15.33 GB/s | 13.63 GB/s | 11.90 GB/s | **18.80 GB/s** |
-| **`1T` 1-Drive Rebuild (Data)** | **55.74 GB/s** (`-66%` I/O) | 41.02 GB/s (`-65%` I/O) | 19.16 GB/s | 23.66 GB/s |
-| **`1T` 1-Drive Rebuild (Parity)** | 16.28 GB/s | **41.31 GB/s** (`-65%` I/O) | 19.16 GB/s | 23.66 GB/s |
-| **`1T` 2-Drive Rebuild** | **22.44 GB/s** (`-40%` I/O) | 15.94 GB/s (`-40%` I/O) | 19.44 GB/s | 16.95 GB/s |
-| **`1T` `25 GbE` Rebuild (1L / 2L)** | **798 / 842 MB/s** | 733 / 785 MB/s | 269 / 538 MB/s | 276 / 528 MB/s |
-| **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,233 / 2,155 MB/s** | 1,909 / 1,806 MB/s | 756 / 1,521 MB/s | 818 / 1,439 MB/s |
-| **`8T` Encode** | **35.60 GB/s** | 20.29 GB/s | 23.70 GB/s | 18.99 GB/s |
-| **`8T` 1-Drive Rebuild (Data / Par)** | **120.30** / 45.03 GB/s | 106.35 / **108.66 GB/s** | 44.07 GB/s | 24.30 GB/s |
-| **`8T` 2-Drive Rebuild** | **59.58 GB/s** | 46.16 GB/s | 37.19 GB/s | 17.50 GB/s |
+| **`1T` Encode** | 15.11 GB/s | 13.59 GB/s | 11.67 GB/s | **18.44 GB/s** |
+| **`1T` 1-Drive Rebuild (Data)** | **54.09 GB/s** (`-66%` I/O) | 40.18 GB/s (`-65%` I/O) | 18.96 GB/s | 23.51 GB/s |
+| **`1T` 1-Drive Rebuild (Parity)** | 16.79 GB/s | **40.63 GB/s** (`-65%` I/O) | 18.96 GB/s | 23.51 GB/s |
+| **`1T` 2-Drive Rebuild** | **39.26 GB/s** (`-40%` I/O) | 36.62 GB/s (`-40%` I/O) | 18.49 GB/s | 16.09 GB/s |
+| **`1T` `25 GbE` Rebuild (1L / 2L)** | **795 / 915 MB/s** | 731 / 912 MB/s | 268 / 535 MB/s | 276 / 523 MB/s |
+| **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,206 / 2,713 MB/s** | 1,891 / 2,656 MB/s | 753 / 1,492 MB/s | 816 / 1,407 MB/s |
+| **`8T` Encode** | **75.32 GB/s** | 71.32 GB/s | 49.17 GB/s | 18.79 GB/s |
+| **`8T` 1-Drive Rebuild (Data / Par)** | **299.05** / 98.25 GB/s | 249.88 / **244.17 GB/s** | 152.18 GB/s | 23.54 GB/s |
+| **`8T` 2-Drive Rebuild** | 135.87 GB/s | **166.03 GB/s** | 124.45 GB/s | 16.41 GB/s |
 
 ![Lynx r = 6 Pipelined Network Rebuild and Multi-Geometry Scaling](docs/charts/lynx_r6_network_and_multigeom.png)
 
-Full `32 KiB–1 MiB`, `16+4`, `24+6` (`150.4 GB/s` `8T`), `64+16`, `LRC`, and multi-ISA matrices live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Full `32 KiB–1 MiB`, `16+4`, `24+6` (`394.2 GB/s` `8T`), `64+16`, `LRC`, 512-bit ISA-L `Ceph-CLAY`/`LESS`/`Ceph-LRC`, and multi-ISA matrices live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ---
 
