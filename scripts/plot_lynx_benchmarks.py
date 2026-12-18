@@ -83,6 +83,10 @@ def norm_isa(raw: str) -> str:
         "AVX512GFNI": "AVX512_GFNI",
         "NEON": "NEON",
         "ISALAUTO": "ISAL_AUTO",
+        "ISALAVX512GFNI": "ISAL_AVX512_GFNI",
+        "ISALAVX512": "ISAL_AVX512",
+        "ISALAVX2GFNI": "ISAL_AVX2_GFNI",
+        "ISALAVX2": "ISAL_AVX2",
         "SCALARREF": "SCALAR_REF",
     }
     return aliases.get(s, raw.strip().upper())
@@ -506,14 +510,14 @@ def collect_all_metrics(
     return m
 
 
-def _competitor_isa_label(isa_actual: str, host_primary_isa: str) -> str:
-    """Map actual CSV `isa_actual` to a truthful label tied to the verified host runtime tier."""
+def _competitor_isa_label(isa_actual: str) -> str:
+    """Map actual CSV `isa_actual` strictly from the CSV tier (never inferred from `--primary-isa`)."""
     isa_n = norm_isa(isa_actual)
+    if isa_n in ("ISAL_AVX512_GFNI", "ISAL_AVX512"):
+        return "512-bit ISA-L"
+    if isa_n in ("ISAL_AVX2_GFNI", "ISAL_AVX2"):
+        return "256-bit ISA-L"
     if isa_n == "ISAL_AUTO":
-        if host_primary_isa in ("AVX512", "AVX512_GFNI"):
-            return "512-bit ISA-L"
-        if host_primary_isa in ("AVX2", "AVX2_GFNI"):
-            return "256-bit ISA-L"
         return "ISA-L SIMD"
     if isa_n == "SCALAR_REF":
         return "scalar ref"
@@ -538,10 +542,10 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     isa_ceph = norm_isa(m.get("c1_isa_10_ceph", ""))
     isa_less = norm_isa(m.get("c1_isa_16_less", ""))
 
-    lbl_isal_10 = _competitor_isa_label(isa_isal_10, primary_isa)
-    lbl_isal_16 = _competitor_isa_label(isa_isal_16, primary_isa)
-    lbl_ceph = _competitor_isa_label(isa_ceph, primary_isa)
-    lbl_less = _competitor_isa_label(isa_less, primary_isa)
+    lbl_isal_10 = _competitor_isa_label(isa_isal_10)
+    lbl_isal_16 = _competitor_isa_label(isa_isal_16)
+    lbl_ceph = _competitor_isa_label(isa_ceph)
+    lbl_less = _competitor_isa_label(isa_less)
 
     isal_legend = (
         f"Intel ISA-L RS ({lbl_isal_10})"
@@ -1204,7 +1208,7 @@ def plot_chart6_r6_network_and_multigeom(
     r1 = ax_r.bar(f1_xs, f_1l, width=wr, color=NAVY, label="FLAT64_R6 1-Loss (Data)", zorder=3)
     s_xs = [float(xi) for i, xi in enumerate(xr) if not math.isnan(s_1l[i])]
     s_vs = [v for v in s_1l if not math.isnan(v)]
-    r2 = ax_r.bar(s_xs, s_vs, width=wr, color=TEAL, label="SHARED16_R6 1-Loss (Data & Par)", zorder=3)
+    r2 = ax_r.bar(s_xs, s_vs, width=wr, color=TEAL, label="Shared16 (Data)", zorder=3)
     r3 = ax_r.bar(f2_xs, f_2l, width=wr, color=SKY, label="FLAT64_R6 2-Loss Repair", zorder=3)
     ax_r.set_ylim(0, max(f_1l + s_vs + f_2l) * 1.25)
     ax_r.set_xticks(xr)

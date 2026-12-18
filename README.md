@@ -1,6 +1,6 @@
 # <img src="docs/logo.svg" alt="Lynx logo" width="64" height="64" align="absmiddle">&nbsp; Lynx — Reed–Solomon Fault Tolerance with Up to 3×–7× Less Rebuild I/O
 
-When **1 drive fails** in a standard `16+4` Reed–Solomon storage cluster, you have to read **16 full drives** over the network just to rebuild that 1 lost drive. **Lynx (`LYNX_1.0`)** reads **~6 drives (`5.95` drives — `2.69×` less disk and network traffic)** while keeping the **exact same 4-drive fault tolerance** and **exact same storage space**. On `10+6` clusters (6 parity drives), Lynx reads **`3.4–3.5` drives instead of `10`** when 1 drive fails (**`65%–66%` less I/O**) and **`6.0` drives instead of `10`** when 2 drives fail at once (**`40%` less I/O**).
+When **1 drive fails** in a standard `16+4` Reed–Solomon storage cluster, you have to read **16 full drives** over the network just to rebuild that 1 lost drive. **Lynx (`LYNX_1.0`)** reads **~6 drives (`5.95` drives — `2.69×` less disk and network traffic)** while keeping the **exact same 4-drive fault tolerance** and **exact same storage space**. On `10+6` clusters (6 parity drives), Lynx reads **`3.4–3.5` drives instead of `10`** when 1 drive fails (**`65%–66%` less I/O**) and **`6.0` drives instead of `10`** on typical paired 2-drive failures (**`40%` less I/O**; `6.33` drives mean across all `120` `Shared16` pairs).
 
 ### Is This Just Splitting Drives into Smaller Reed–Solomon Groups?
 
@@ -17,10 +17,11 @@ All rows below keep **exact Reed–Solomon fault tolerance** (100% of failure pa
 | **`16+4`** *(any 4 losses)* | **1 drive down** | `16` drives | **`5.95` drives** (`<= 2` reads/drive) | **`2.69×` less (`-63%`)** |
 | **`16+4`** *(any 4 losses)* | **2, 3, or 4 drives down** | `16` drives | **`16` drives** | Same as RS *(any 2–4 lost drives)* |
 | **`10+6`** *(any 6 losses)* | **1 drive down** | `10` drives | **`3.4–3.5` drives** (`859–896` `4K` sectors)\* | **`2.86×–2.98×` less (`-65%..-66%`)** |
-| **`10+6`** *(any 6 losses)* | **2 drives down** | `10` drives | **`6.0` drives** (`1,536–1,544` `4K` sectors) | **`1.66×` less (`-40%`)** |
+| **`10+6`** *(any 6 losses)* | **2 drives down** | `10` drives | **`6.0` drives** (`1,536–1,544` `4K` sectors)† | **`1.66×` less (`-40%`)**† |
 | **`10+6`** *(any 6 losses)* | **3 to 6 drives down** | `10` drives | **`10` drives** (`2,560` `4K` sectors) | Same as RS *(any 3–6 lost drives)* |
 
-*\*On `10+6`, `SHARED16_R6` reads `3.50` drives (`896` sectors, `-65%`) for both data and parity 1-drive rebuilds; `FLAT64_R6` reads `3.36` drives (`859` sectors, `-66%`) for data rebuilds at higher CPU speed and `10` drives for a single parity drive.*
+*\*On `10+6`, `SHARED16_R6` reads `3.50` drives (`896` sectors, `-65%`) for both data and parity 1-drive rebuilds; `FLAT64_R6` reads `3.36` drives (`859` sectors, `-66%`) for data rebuilds at higher CPU speed and `10` drives for a single parity drive.*  
+*†For `10+6` 2-drive failures (`1 MiB`), `SHARED16_R6` reads `6.0` drives (`1,536` sectors, `-40%`) on `48/120` paired erasures (e.g. `{0,1}`), `6.125` drives (`1,568` sectors) on `64/120` cross-pair erasures, and `10.0` drives (`2,560` sectors) on `8/120` same-partner erasures (all-pair mean `6.33` drives); `FLAT64_R6` reads `6.03` drives (`1,544` sectors, `-40%`) on distinct-group pairs `{0,1}` and falls back to full-component decode on same-group pairs (e.g. `{0,6}`).*
 
 **Tiny `4 KiB` objects:** Lynx also offers optional **Local Repair (`LRC`)** modes (`(12,2,2)`, `(16,2,4)`, `(32,4,4)`) for `1`-piece neighbor reads (`2×–4×` less I/O) down to `4 KiB` shards, trading a small fraction of worst-case multi-drive failure combinations for local parity groups.
 
@@ -31,7 +32,7 @@ All rows below keep **exact Reed–Solomon fault tolerance** (100% of failure pa
 | Cluster & Goal | Lynx Mode | Stripes | 1-Drive Rebuild I/O | Fault Tolerance |
 | :--- | :--- | :---: | :---: | :--- |
 | **6-parity, fastest CPU & network** | `LYNX_PROFILE_FLAT64_R6` | `6+6..24+6` | **`-66%..-69%`** data (`-40%..-44%` 2L) | Survives **any 6** losses |
-| **6-parity, low parity-drive I/O too** | `LYNX_PROFILE_SHARED16_R6` | `6+6..18+6` | **`-65%..-69%`** data & parity (`-40%` `10+6` 2L) | Survives **any 6** losses |
+| **6-parity, low parity-drive I/O too** | `LYNX_PROFILE_SHARED16_R6` | `6+6..18+6` | **`-64%..-69%`** data & parity (`-40%` `10+6` paired 2L) | Survives **any 6** losses |
 | **4-parity (`10+4`, `16+4`, `20+4`)** | `LYNX_CLAY_SHARED16` | `6+4..20+4` | **`2.11×–2.76×` less** (`<= 2` reads/drive) | Survives **any 4** losses |
 | **Wide archive (`1.25×` storage)** | `LYNX_PROFILE_TRANSPOSE_FLAT_T16` | `64+16` | **`7.37×` less** (`8.69` vs. `64` drives, `1` read) | Survives **any 16** losses |
 | **Tiny `4 KiB+` objects / local groups** | `LYNX_LRC_MR_SUMRANK` / `LRC_CAUCHY_OPT` | `(12,2,2)..(32,4,4)` | **`2.0×–4.0×` less** (`1` read/drive) | Local group + global parities |
@@ -48,13 +49,15 @@ Measured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `GCC 13.3 
 | :--- | :---: | :---: | :---: | :---: |
 | **`1T` Encode** | 15.11 GB/s | 13.59 GB/s | 11.67 GB/s | **18.44 GB/s** |
 | **`1T` 1-Drive Rebuild (Data)** | **54.09 GB/s** (`-66%` I/O) | 40.18 GB/s (`-65%` I/O) | 18.96 GB/s | 23.51 GB/s |
-| **`1T` 1-Drive Rebuild (Parity)** | 16.79 GB/s | **40.63 GB/s** (`-65%` I/O) | 18.96 GB/s | 23.51 GB/s |
+| **`1T` 1-Drive Rebuild (Parity)** | 16.79 GB/s | **40.63 GB/s** (`-65%` I/O) | 18.96 GB/s‡ | 23.51 GB/s‡ |
 | **`1T` 2-Drive Rebuild** | **39.26 GB/s** (`-40%` I/O) | 36.62 GB/s (`-40%` I/O) | 18.49 GB/s | 16.09 GB/s |
 | **`1T` `25 GbE` Rebuild (1L / 2L)** | **795 / 915 MB/s** | 731 / 912 MB/s | 268 / 535 MB/s | 276 / 523 MB/s |
 | **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,206 / 2,713 MB/s** | 1,891 / 2,656 MB/s | 753 / 1,492 MB/s | 816 / 1,407 MB/s |
 | **`8T` Encode** | **75.32 GB/s** | 71.32 GB/s | 49.17 GB/s | 18.79 GB/s |
-| **`8T` 1-Drive Rebuild (Data / Par)** | **299.05** / 98.25 GB/s | 249.88 / **244.17 GB/s** | 152.18 GB/s | 23.54 GB/s |
+| **`8T` 1-Drive Rebuild (Data / Par)** | **299.05** / 98.25 GB/s | 249.88 / **244.17 GB/s** | 152.18 GB/s‡ | 23.54 GB/s‡ |
 | **`8T` 2-Drive Rebuild** | 135.87 GB/s | **166.03 GB/s** | 124.45 GB/s | 16.41 GB/s |
+
+*‡Symmetric MDS Reed–Solomon (`Intel ISA-L`, `Cheetah RS`) reads all `k = 10` surviving shards identically for any single data or parity failure; these cells show the measured symmetric `1-Loss` RS rate (`repair_1loss_data`) from the shootout CSVs.*
 
 ![Lynx r = 6 Pipelined Network Rebuild and Multi-Geometry Scaling](docs/charts/lynx_r6_network_and_multigeom.png)
 

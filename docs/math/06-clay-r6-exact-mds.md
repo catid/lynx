@@ -125,7 +125,7 @@ Mother nodes $`m \in [0, 4t - 1]`$ ($`t = \max(4, \lceil (k+6)/4 \rceil) \le 6`$
 - **`Shared-Rotate` Physical Plane Maps (`Layout-64K+` & `Layout-32K`):**
   - For $`L_{16} = S / 16 \ge 4096\text{ B}`$ ($`S \ge 64\text{ KiB}`$), `kUw64` rotates the `16` logical planes per node via $`(x, y) = (u \oplus v, w \oplus v)`$ (even $`g`$) or $`(w \oplus v, u \oplus v)`$ (odd $`g`$) so every single-node repair reads **`<= 2` contiguous extents per helper** with `0` sector overread (`56 / 224 / 896` sectors at `64K / 256K / 1M`).
   - For $`S = 32\text{ KiB}`$ ($`L_{16} = 2\text{ KiB}`$, two planes per `4 KiB` sector), `kAw32` packs cross-axis repair pairs into adjacent `2 KiB` halves of the same `4 KiB` sector, eliminating cross-axis overread (`36` sectors vs `80` RS, **`-55.0%`** even at `32 KiB`).
-- **Centralized Two-Node Partial-Read Repair:** Solving any two failed nodes reads only the union of the planes required to close their coupled cycles, cutting `10+6` dual-loss reads from `10.0 S` (`2,560` sectors) to **`6.00 S`** (**`1,536` sectors**, **`-40.0%`**).
+- **Centralized Two-Node Repair:** Reads the plane union closing both coupled cycles; on `10+6` (`1 MiB`), `48/120` paired erasures read **`6.00 S`** (`1,536` sectors, **`-40.0%`**), `64/120` cross-pair read `6.125 S` (`1,568`), and `8/120` same-partner read `10.0 S` (`2,560`; all-pair mean **`6.33 S`**).
 
 ---
 

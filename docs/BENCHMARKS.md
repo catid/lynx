@@ -20,17 +20,19 @@ Sources: [`results/lynx_10plus6_shootout_9980x_r6.csv`](../results/lynx_10plus6_
 | **Encode `64K`** | 15.25 GB/s | 13.36 GB/s | 11.85 GB/s | **17.70 GB/s** | `160 / 160 / 160` |
 | **Encode `256K`** | 14.51 GB/s | 13.50 GB/s | 11.75 GB/s | **18.25 GB/s** | `640 / 640 / 640` |
 | **Encode `1M`** | 15.11 GB/s | 13.59 GB/s | 11.67 GB/s | **18.44 GB/s** | `2,560 / 2,560 / 2,560` |
-| **1-Loss Data `32K`** | **41.73 GB/s** | 37.39 GB/s | 20.87 GB/s | 22.00 GB/s | **`35` / `36`** / `80` (`-56%`) |
-| **1-Loss Data `64K`** | **46.34 GB/s** | 38.84 GB/s | 19.60 GB/s | 23.39 GB/s | **`59` / `56`** / `160` (`-65%`) |
-| **1-Loss Data `256K`** | **52.21 GB/s** | 39.81 GB/s | 19.29 GB/s | 23.05 GB/s | **`219` / `224`** / `640` (`-66%`) |
-| **1-Loss Data `1M`** | **54.09 GB/s** | 40.18 GB/s | 18.96 GB/s | 23.51 GB/s | **`859` / `896`** / `2,560` (`-66%`) |
-| **1-Loss Par `64K`** | 16.21 GB/s | **38.54 GB/s** | 19.60 GB/s | 23.39 GB/s | `160` / **`56`** / `160` (`-65%`) |
-| **1-Loss Par `256K`** | 16.81 GB/s | **39.76 GB/s** | 19.29 GB/s | 23.05 GB/s | `640` / **`224`** / `640` (`-65%`) |
-| **1-Loss Par `1M`** | 16.79 GB/s | **40.63 GB/s** | 18.96 GB/s | 23.51 GB/s | `2,560` / **`896`** / `2,560` (`-65%`) |
-| **2-Loss `32K`** | **32.75 GB/s** | 31.19 GB/s | 20.62 GB/s | 16.34 GB/s | `52` / **`48`** / `80` (`-40%`) |
-| **2-Loss `64K`** | **33.23 GB/s** | 32.28 GB/s | 19.86 GB/s | 16.39 GB/s | `104` / **`96`** / `160` (`-40%`) |
-| **2-Loss `256K`** | **37.47 GB/s** | 35.40 GB/s | 19.25 GB/s | 16.35 GB/s | `392` / **`384`** / `640` (`-40%`) |
+| **1-Loss Data `32K`** | **41.73 GB/s** | 37.39 GB/s | 20.87 GB/s | 22.00 GB/s | **`35` / `36`** / `80` (`-56%` / `-55%`) |
+| **1-Loss Data `64K`** | **46.34 GB/s** | 38.84 GB/s | 19.60 GB/s | 23.39 GB/s | **`59` / `56`** / `160` (`-63%` / `-65%`) |
+| **1-Loss Data `256K`** | **52.21 GB/s** | 39.81 GB/s | 19.29 GB/s | 23.05 GB/s | **`219` / `224`** / `640` (`-66%` / `-65%`) |
+| **1-Loss Data `1M`** | **54.09 GB/s** | 40.18 GB/s | 18.96 GB/s | 23.51 GB/s | **`859` / `896`** / `2,560` (`-66%` / `-65%`) |
+| **1-Loss Par `64K`** | 16.21 GB/s | **38.54 GB/s** | 19.60 GB/s\* | 23.39 GB/s\* | `160` / **`56`** / `160` (`-65%`) |
+| **1-Loss Par `256K`** | 16.81 GB/s | **39.76 GB/s** | 19.29 GB/s\* | 23.05 GB/s\* | `640` / **`224`** / `640` (`-65%`) |
+| **1-Loss Par `1M`** | 16.79 GB/s | **40.63 GB/s** | 18.96 GB/s\* | 23.51 GB/s\* | `2,560` / **`896`** / `2,560` (`-65%`) |
+| **2-Loss `32K`** | **32.75 GB/s** | 31.19 GB/s | 20.62 GB/s | 16.34 GB/s | `52` / **`48`** / `80` (`-35%` / `-40%`) |
+| **2-Loss `64K`** | **33.23 GB/s** | 32.28 GB/s | 19.86 GB/s | 16.39 GB/s | `104` / **`96`** / `160` (`-35%` / `-40%`) |
+| **2-Loss `256K`** | **37.47 GB/s** | 35.40 GB/s | 19.25 GB/s | 16.35 GB/s | `392` / **`384`** / `640` (`-39%` / `-40%`) |
 | **2-Loss `1M`** | **39.26 GB/s** | 36.62 GB/s | 18.49 GB/s | 16.09 GB/s | `1,544` / **`1,536`** / `2,560` (`-40%`) |
+
+*\*Symmetric MDS Reed–Solomon (`Intel ISA-L`, `Cheetah RS`) reads all `k = 10` surviving shards identically for any single data or parity failure; `1-Loss Par` RS cells show the measured symmetric `1-Loss` (`repair_1loss_data`) RS reference rate. Dual-loss (`2-Loss`) measurements use paired erasure `{0,1}` (`SHARED16_R6` reads `1,536` sectors on `48/120` paired erasures, `1,568` on `64/120` cross-pair, and `2,560` on `8/120` same-partner; mean `6.33 S` across all `120` pairs).*
 
 ### 1.2 Pipelined `25 GbE` / `100 GbE` Rebuild (`1T` Cold) & `8T` Cold DRAM Scaling (`10+6`)
 
@@ -41,14 +43,14 @@ Sources: [`results/lynx_10plus6_shootout_9980x_r6.csv`](../results/lynx_10plus6_
 | **1-Loss Data `64K`** | 716.5 / **726.0** / 269.5 | **1,957.8** / 1,860.5 / 763.3 | 70.06 / **75.30** / 69.69 |
 | **1-Loss Data `256K`** | **777.3** / 729.3 / 268.9 | **2,149.3** / 1,882.6 / 758.5 | **183.18** / 166.08 / 105.50 |
 | **1-Loss Data `1M`** | **794.5** / 730.5 / 268.3 | **2,206.0** / 1,890.7 / 753.4 | **299.05** / 249.88 / 152.18 |
-| **1-Loss Par `1M`** | 263.4 / **732.0** / 268.3 | 716.5 / **1,900.6** / 753.4 | 98.25 / **244.17** / 152.18 |
+| **1-Loss Par `1M`** | 263.4 / **732.0** / 268.3\* | 716.5 / **1,900.6** / 753.4\* | 98.25 / **244.17** / 152.18\* |
 | **2-Loss `32K`** | 838.5 / **892.6** / 542.7 | 2,423.3 / **2,498.1** / 1,556.4 | 47.35 / 45.70 / **56.22** |
 | **2-Loss `64K`** | 840.0 / **897.0** / 540.0 | 2,436.4 / **2,532.4** / 1,534.3 | **69.99** / 62.62 / 68.88 |
 | **2-Loss `256K`** | 898.1 / **908.1** / 537.7 | **2,642.4** / 2,623.0 / 1,515.7 | **120.24** / 109.20 / 102.65 |
 | **2-Loss `1M`** | **915.5** / 912.0 / 534.6 | **2,712.9** / 2,655.9 / 1,491.6 | 135.87 / **166.03** / 124.45 |
 | **6-Loss Split `1M`** | — | — | 36.84 / 32.60 / **49.94** |
 
-*Key `r = 6` summary:* Both `FLAT64_R6` (`32.75–39.26 GB/s`, `1.59×–2.12×` ISA-L) and `SHARED16_R6` (`31.19–36.62 GB/s`, `1.51×–1.98×` ISA-L) beat `512`-bit Intel ISA-L on `100%` of `1T` cold encode, 1-loss data, and 2-loss cells across `32K–1M` (`0/384` gate violations), while cutting physical `4 KiB` NVMe sectors by `-65%..-66%` (`1-loss`) and `-40%` (`2-loss`).
+*Key `r = 6` summary:* Both `FLAT64_R6` (`32.75–39.26 GB/s`, `1.59×–2.12×` ISA-L) and `SHARED16_R6` (`31.19–36.62 GB/s`, `1.51×–1.98×` ISA-L) beat `512`-bit Intel ISA-L on `100%` of `1T` cold encode, 1-loss data, and 2-loss cells across `32K–1M` (`0/384` gate violations), cutting physical `4 KiB` NVMe sectors by `-65%..-66%` (`1-loss`) and `-39%..-40%` (`2-loss` paired) at `256 KiB–1 MiB` (`-63%..-65%` / `-35%..-40%` at `64 KiB`, and `-56%` / `-35%` Flat64, `-55%` / `-40%` Shared16 at `32 KiB`). In `8T` cold scaling, tiny `32 KiB` stripes are thread-dispatch-bound (`44–49 GB/s` vs ISA-L `56–59 GB/s`), whereas `256 KiB–1 MiB` scales strongly ahead of ISA-L up to **`299 GB/s`** (`10+6`) and **`394 GB/s`** (`24+6`). (\*ISA-L `1-Loss Par` columns reuse the measured symmetric `1-Loss` RS reference rate.)
 
 ---
 
@@ -96,8 +98,8 @@ Sources: unified [`results/summary/`](../results/summary/) (`ISAL_AUTO` `512`-bi
 | **5-Grp LESS** (`less_5group_incidence_gf256`) | `16+4` / `20+4` | `512`-bit ISA-L | `8.15 / 8.97 GB/s` | **`9.69 GB/s`** (`16+4`, `1.19×`) |
 | **Ceph LRC** (`ceph_lrc_d_h_plus_1_0x11d`) | `(12,2,2)` / `(16,2,4)` / `(32,4,4)` | `512`-bit ISA-L | `19.19 / 13.83 / 12.42 GB/s` | **`20.97 / 16.40 / 16.22 GB/s`** (`1.09×–1.31×`) |
 | **Official `adslabcuhk/less`** (`upstream / cached`) | `10+4` `α=4 w=8` · `16+4` `α=2 w=8` | `512`-bit ISA-L | `10.47 / 11.51` · `9.76 / 10.71 GB/s` | **`13.41`** (`10+4`) · **`9.69`** (`16+4`, `2.69×` cut) |
-| **Official `adslabcuhk/less`** (`upstream / cached`) | `16+4` `α=4 w=16` · `20+4` `α=4 w=16` | `AVX2` (`gf-complete`) | `0.65 / 0.66` · `0.52 / 0.52 GB/s` | **`9.69 GB/s`** (`16+4`, `14.7×`) |
-| **Official `spool-labs/clay`** (`clay-codes 0.3.0`) | `10+4` / `16+4` / `10+6` MSR (`256K`) | `AVX-512+GFNI` | `4.58 / 2.89 / 6.19 GB/s` | **`13.41 / 9.69`** · **`40.18–54.09`** (`10+6` cold!) |
+| **Official `adslabcuhk/less`** (`upstream / cached`) | `16+4` `α=4 w=16` · `20+4` `α=4 w=16` | `AVX2` (`gf-complete`) | `0.65 / 0.66` · `0.52 / 0.52 GB/s` | **`9.69 GB/s`** (`16+4`, `14.8×`) |
+| **Official `spool-labs/clay`** (`clay-codes 0.3.0`) | `10+4` / `16+4` / `10+6` MSR (`256K`) | `AVX-512+GFNI` | `4.58 / 2.89 / 6.19 GB/s` | **`13.41 / 9.69`** · **`170.91–191.72`** warm / **`39.81–52.21`** cold (`10+6` `256K`) |
 
 ![Clay101 Shared16 vs Intel ISA-L RS and 512-Bit ISA-L Ceph-CLAY and LESS](charts/lynx_clay101_vs_competitors.png)
 
