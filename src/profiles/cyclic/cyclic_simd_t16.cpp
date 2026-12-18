@@ -281,7 +281,7 @@ constinit const T16T4Table kT16T4 = make_t16_t4_table();
 
 // Y1: 145-product additive-FFT 16x64 Cauchy evaluator across all 7 ISAs:
 //   - On AVX512_GFNI / AVX512 / AVX2_GFNI: single-pass L1d-skewed in-register A1 leaf (kt.t16_cauchy145).
-//   - On AVX2 / SSSE3 / NEON / SCALAR: 256B-strip KernelTable butterfly (145 vs 360 muls = 2.48x fewer!).
+//   - On AVX2 / SSSE3 / NEON / SCALAR: 32B-strip KernelTable butterfly (145 vs 360 muls = 2.48x fewer!).
 struct T16AffTwFallback {
     uint8_t s0[8];
     uint8_t s1[4];
@@ -1323,7 +1323,7 @@ LYNX_NOINLINE LynxResult t16_verify_compact_stack(const lynx_internal::KernelTab
                                                   const uint8_t* const*             shards,
                                                   size_t                            subpacket_bytes,
                                                   size_t                            num_stripes) noexcept {
-    static constexpr size_t kStkTileBytes = kT16VerStackStripes * kT16SymbolBytes; // 256 B/row across 35 stack buffers = 8,960 B total
+    static constexpr size_t kStkTileBytes = kT16VerStackStripes * kT16SymbolBytes; // 64 B/row across 35 stack buffers = 2,240 B total
     alignas(64) uint8_t y0_buf[16u * kStkTileBytes];
     alignas(64) uint8_t dx_buf[16u * kStkTileBytes];
     alignas(64) uint8_t tmp_aos[kStkTileBytes];
@@ -1625,7 +1625,7 @@ LYNX_NOINLINE LynxResult t16_repair_two_cross_group_planes_core(
     size_t rem_core = ws_bytes;
     uint8_t* ptr = align_ptr64(ws, &rem_core);
     if (ptr == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-    auto*    sc       = reinterpret_cast<T16CrossPairWsScratch*>(ptr);
+    auto*    sc       = static_cast<T16CrossPairWsScratch*>(memmove(ptr, ptr, sizeof(T16CrossPairWsScratch)));
     ptr += align64(sizeof(T16CrossPairWsScratch));
     uint8_t* inv4_64  = ptr; ptr += align64(64u * 64u);
     uint8_t* rhs1_buf = ptr; ptr += align64(16u * kTileBytes);
@@ -1906,7 +1906,7 @@ LYNX_NOINLINE LynxResult t16_repair_two_same_group_planes_core(
     size_t rem_core = ws_bytes;
     uint8_t* ptr = align_ptr64(ws, &rem_core);
     if (ptr == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-    auto*    sc        = reinterpret_cast<T16SameGroupPairWsScratch*>(ptr);
+    auto*    sc        = static_cast<T16SameGroupPairWsScratch*>(memmove(ptr, ptr, sizeof(T16SameGroupPairWsScratch)));
     ptr += align64(sizeof(T16SameGroupPairWsScratch));
     uint8_t* X_fa      = ptr; ptr += align64(13u * kTileBytes);
     uint8_t* X_fb      = ptr; ptr += align64(13u * kTileBytes);
@@ -2445,7 +2445,7 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     uint8_t* O_mat      = ptr; ptr += 16u * 256u;  // 4,096 B
     uint8_t* M_kron     = ptr; ptr += 256u * 16u;  // 4,096 B
     uint8_t* T_kron     = ptr; ptr += 65536u;      // 65,536 B
-    uint8_t** t_ptrs    = reinterpret_cast<uint8_t**>(ptr);
+    uint8_t** t_ptrs    = static_cast<uint8_t**>(memmove(ptr, ptr, 256u * sizeof(uint8_t*)));
     ptr += 256u * sizeof(uint8_t*); // 89,664 B used; >= 8,640 B remaining in setup_tmp (>= 98,304 B)
 
     struct NormRecScratch {
@@ -2468,7 +2468,7 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     };
     static_assert(89664u + sizeof(NormRecScratch) <= 98304u,
                   "NormRecScratch must fit inside existing 98,304 B setup_tmp");
-    NormRecScratch& nr = *reinterpret_cast<NormRecScratch*>(ptr);
+    NormRecScratch& nr = *static_cast<NormRecScratch*>(memmove(ptr, ptr, sizeof(NormRecScratch)));
     memset(&nr, 0, sizeof(nr));
     int32_t (&piv_map)[256] = nr.piv_map;
     uint8_t (&row)[320]     = nr.row;
@@ -3266,7 +3266,7 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
     }
 
     uint8_t* base = static_cast<uint8_t*>(ws);
-    auto* dp_ptr = reinterpret_cast<T16ErasureDecodePlan*>(base);
+    auto* dp_ptr = static_cast<T16ErasureDecodePlan*>(memmove(base, base, sizeof(T16ErasureDecodePlan)));
     const size_t plan_off = align64(sizeof(T16ErasureDecodePlan));
     // Partial-plane Y3 repair only reads planes G_E, so allow_idle_rows = false!
     if (!build_t16_erasure_decode_plan(plan, kt, targets_ext, target_count,
@@ -3617,7 +3617,7 @@ LYNX_NOINLINE LynxResult t16_decode_general_ycat_core(
     uint8_t* ptr = static_cast<uint8_t*>(ws);
     const T16ErasureDecodePlan* dp_p = pre_plan;
     if (dp_p == nullptr) {
-        auto* local_dp = reinterpret_cast<T16ErasureDecodePlan*>(ptr);
+        auto* local_dp = static_cast<T16ErasureDecodePlan*>(memmove(ptr, ptr, sizeof(T16ErasureDecodePlan)));
         const size_t plan_sz = align64(sizeof(T16ErasureDecodePlan));
         ptr += plan_sz;
         if (!build_t16_erasure_decode_plan(plan, kt, erasure_pos_ext, erasure_count,

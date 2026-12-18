@@ -140,8 +140,12 @@ ARM64_FP_SIMD_REG_RE = re.compile(
     r"|\b(?:fpcr|fpsr)\b)"
 )
 ARM64_Q_VEC_REG_RE = re.compile(
-    r"(?:\bq(?:[0-9]|[12][0-9]|3[01])\b"
-    r"|\bv(?:[0-9]|[12][0-9]|3[01])\.(?:16b|8h|4s|2d|1q)\b)"
+    r"(?:\b[qd](?:[0-9]|[12][0-9]|3[01])\b"
+    r"|\bv(?:[0-9]|[12][0-9]|3[01])\.(?:16b|8h|4s|2d|1q|8b|4h|2s|1d|b|h|s|d|q)\b"
+    r"|\bv(?:[0-9]|[12][0-9]|3[01])\b)"
+)
+ARM64_RELOC_LINE_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+):\s+(R_AARCH64_[A-Za-z0-9_]+)\s+(\S.*)$"
 )
 ARM64_NEON_ANY_VEC_RE = re.compile(
     r"(?:\b[qv](?:[0-9]|[12][0-9]|3[01])\b"
@@ -920,33 +924,112 @@ def parse_arm64_branch_target(mnem: str, raw_operands: str) -> Optional[int]:
     return None
 
 
+def _find_cyclic_sccs(adj: Sequence[Sequence[int]]) -> List[List[int]]:
+    """Iterative Tarjan SCC returning all cyclic strongly connected components."""
+    n = len(adj)
+    indices = [-1] * n
+    lowlink = [0] * n
+    onstack = [False] * n
+    tarjan_stack: List[int] = []
+    call_stack: List[Tuple[int, int]] = []
+    cur_index = 0
+    cyclic: List[List[int]] = []
+
+    for start in range(n):
+        if indices[start] != -1:
+            continue
+        indices[start] = lowlink[start] = cur_index
+        cur_index += 1
+        tarjan_stack.append(start)
+        onstack[start] = True
+        call_stack.append((start, 0))
+
+        while call_stack:
+            v, ei = call_stack[-1]
+            nbrs = adj[v]
+            if ei < len(nbrs):
+                call_stack[-1] = (v, ei + 1)
+                w = nbrs[ei]
+                if indices[w] == -1:
+                    indices[w] = lowlink[w] = cur_index
+                    cur_index += 1
+                    tarjan_stack.append(w)
+                    onstack[w] = True
+                    call_stack.append((w, 0))
+                elif onstack[w]:
+                    if indices[w] < lowlink[v]:
+                        lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: List[int] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        onstack[w] = False
+                        comp.append(w)
+                        if w == v:
+                            break
+                    if len(comp) > 1 or (len(comp) == 1 and comp[0] in adj[comp[0]]):
+                        comp.sort()
+                        cyclic.append(comp)
+    cyclic.sort(key=lambda c: c[0])
+    return cyclic
+
+
+_CALLER_CLOBBERED_ARM64_GPRS = frozenset(f"x{r}" for r in range(19))
+_NORETURN_CALLEE_SUBSTRS = ("__stack_chk_fail", "__cxa_throw", "abort")
+_ARM64_GPR_NO_WRITE_PREFIXES = (
+    "str", "stp", "stur", "stlr", "st1", "st2", "st3", "st4",
+    "cmp", "cmn", "tst", "ccmp", "ccmn", "cbz", "cbnz", "tbz", "tbnz", "prfm",
+)
+
+
+def _norm_arm64_gpr(tok: str) -> Optional[str]:
+    t = tok.strip().lower()
+    if t == "sp":
+        return "sp"
+    if t in ("fp", "x29", "w29"):
+        return "x29"
+    m = re.match(r"^[wx]([0-9]|[12][0-9]|30)$", t)
+    return f"x{m.group(1)}" if m else None
+
+
 def scan_arm64_hot_loop_q_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str]]]],
 ) -> List[Tuple[str, str]]:
-    """Detect 128-bit Q/V-register stack spills/reloads ([sp...]/[x29...]) inside innermost NEON back-edge loops."""
+    """Detect Q/V/D vector stack spills/reloads (direct sp/x29 or SP-derived GPR aliases) across all cyclic NEON loops."""
     spills: List[Tuple[str, str]] = []
     for fn_name, insns in func_insns:
-        if not insns:
+        n = len(insns)
+        if n == 0:
             continue
-        fn_lo = insns[0][0]
-        fn_hi = insns[-1][0]
-        addr_set = {ins[0] for ins in insns}
-        loops: List[Tuple[int, int]] = []
-        for addr, mnem, _ops, raw_ops, _orig in insns:
-            tgt = parse_arm64_branch_target(mnem, raw_ops)
-            if tgt is not None and fn_lo <= tgt <= addr <= fn_hi and tgt in addr_set:
-                loops.append((tgt, addr))
-        if not loops:
+        addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
+        adj: List[List[int]] = [[] for _ in range(n)]
+
+        for idx, (addr, mnem, _ops, raw_ops, _orig) in enumerate(insns):
+            ml = mnem.lower().strip()
+            if ml in ("ret", "udf", "brk", "hlt", "eret"):
+                continue
+            if ml == "bl" and any(nr in raw_ops for nr in _NORETURN_CALLEE_SUBSTRS):
+                continue
+            if ml == "b" and "<reloc:R_AARCH64_JUMP26:" in raw_ops and "<reloc:R_AARCH64_JUMP26:.text" not in raw_ops:
+                # External tail-call in ET_REL object
+                continue
+            tgt = parse_arm64_branch_target(ml, raw_ops)
+            if tgt is not None and tgt in addr_to_idx:
+                if not (ml == "b" and tgt == addr and "<reloc:" in raw_ops):
+                    adj[idx].append(addr_to_idx[tgt])
+            if ml != "b" and idx + 1 < n:
+                adj[idx].append(idx + 1)
+
+        cyclic_sccs = _find_cyclic_sccs(adj)
+        if not cyclic_sccs:
             continue
-        max_hi_by_hdr: Dict[int, int] = {}
-        for lo, hi in loops:
-            if lo not in max_hi_by_hdr or hi > max_hi_by_hdr[lo]:
-                max_hi_by_hdr[lo] = hi
-        natural_loops = sorted(max_hi_by_hdr.items())
-        innermost: List[Tuple[int, int]] = []
-        for lo, hi in natural_loops:
-            if not any((lo < lo2 and hi2 <= hi) for lo2, hi2 in natural_loops):
-                innermost.append((lo, hi))
+
         has_fp_frame = any(
             (
                 (ins[1].lower() == "mov" and re.match(r"^(?:x29|fp)\s*,\s*sp\s*$", ins[2].lower()))
@@ -954,30 +1037,70 @@ def scan_arm64_hot_loop_q_spills(
             )
             for ins in insns[:24]
         )
-        seen_addrs: Set[int] = set()
-        for lo, hi in innermost:
-            body = [ins for ins in insns if lo <= ins[0] <= hi]
-            if any(ins[1].lower() in ("bl", "blr") for ins in body):
+        base_sp: Set[str] = {"sp"} | ({"x29"} if has_fp_frame else set())
+
+        # Forward may-alias dataflow tracking SP-derived GPRs (e.g. mov x8, sp; add x4, sp, #0xa0).
+        in_sets: List[Set[str]] = [set() for _ in range(n)]
+        in_sets[0] = set(base_sp)
+        changed = True
+        while changed:
+            changed = False
+            for idx, (_addr, mnem, ops, _raw_ops, _orig) in enumerate(insns):
+                cur = set(in_sets[idx]) | base_sp
+                ml = mnem.lower().strip()
+                if ml in ("bl", "blr"):
+                    cur -= (_CALLER_CLOBBERED_ARM64_GPRS - base_sp)
+                else:
+                    clean_ops = re.sub(r"\{[^}]*\}", "VEC_LIST", ops.lower())
+                    parts = [p.strip() for p in clean_ops.split(",") if p.strip()]
+                    if ml == "ldp" and len(parts) >= 2:
+                        for p0 in parts[:2]:
+                            rd = _norm_arm64_gpr(p0)
+                            if rd is not None and rd not in base_sp:
+                                cur.discard(rd)
+                    elif parts and not ml.startswith(_ARM64_GPR_NO_WRITE_PREFIXES):
+                        rd = _norm_arm64_gpr(parts[0])
+                        if rd is not None and rd not in base_sp:
+                            src_reg = _norm_arm64_gpr(parts[1]) if len(parts) >= 2 else None
+                            is_sp_alias = (
+                                (ml == "mov" and len(parts) == 2 and src_reg in cur)
+                                or (
+                                    ml in ("add", "sub")
+                                    and len(parts) >= 2
+                                    and src_reg in cur
+                                    and all(_norm_arm64_gpr(px) is None for px in parts[2:])
+                                )
+                            )
+                            if is_sp_alias:
+                                cur.add(rd)
+                            else:
+                                cur.discard(rd)
+                for w in adj[idx]:
+                    before = len(in_sets[w])
+                    in_sets[w] |= cur
+                    if len(in_sets[w]) != before:
+                        changed = True
+
+        seen_idxs: Set[int] = set()
+        for comp in cyclic_sccs:
+            if not any(ARM64_Q_VEC_REG_RE.search(insns[idx][2].lower()) for idx in comp):
                 continue
-            vec_compute_ops = sum(
-                1
-                for ins in body
-                if (
-                    ARM64_NEON_ANY_VEC_RE.search(ins[2].lower())
-                    and not ARM64_STACK_MOVE_MNEM_RE.match(ins[1].lower())
-                )
-            )
-            if vec_compute_ops < 2:
-                continue
-            for addr, _mnem, ops, _raw_ops, orig in body:
-                if addr in seen_addrs:
+            for idx in comp:
+                if idx in seen_idxs:
                     continue
+                _addr, _mnem, ops, _raw_ops, orig = insns[idx]
                 lops = ops.lower()
-                is_stack_op = bool(ARM64_SP_OPERAND_RE.search(lops)) or (
-                    has_fp_frame and bool(ARM64_X29_OPERAND_RE.search(lops))
-                )
-                if is_stack_op and ARM64_Q_VEC_REG_RE.search(lops):
-                    seen_addrs.add(addr)
+                if "[" not in lops or not ARM64_Q_VEC_REG_RE.search(lops):
+                    continue
+                is_stack_mem = False
+                for mb in re.finditer(r"\[([^\]]+)\]", lops):
+                    base_tok = mb.group(1).split(",")[0].strip()
+                    norm_base = _norm_arm64_gpr(base_tok)
+                    if norm_base is not None and norm_base in in_sets[idx]:
+                        is_stack_mem = True
+                        break
+                if is_stack_mem:
+                    seen_idxs.add(idx)
                     spills.append((fn_name, orig))
     return spills
 
@@ -1068,7 +1191,7 @@ def audit_arm64_tu_object(
         errors.append(f"{label} ({tier}): no ARM64 disassembler (llvm-objdump / aarch64-linux-gnu-objdump) found")
         return 0, 1
 
-    dis = run_cmd([dis_tool, "-d", "-C", str(obj_path)])
+    dis = run_cmd([dis_tool, "-dr", "-C", str(obj_path)])
     insn_count = 0
     bad_count = 0
     func_insns: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
@@ -1084,6 +1207,19 @@ def audit_arm64_tu_object(
                 func_insns.append((cur_func, cur_list))
             cur_func = sym_name
             cur_list = []
+            continue
+        mr = ARM64_RELOC_LINE_RE.match(line)
+        if mr and cur_list:
+            r_addr = int(mr.group(1), 16)
+            last_addr, last_m, last_ops, last_raw, last_orig = cur_list[-1]
+            if r_addr == last_addr:
+                cur_list[-1] = (
+                    last_addr,
+                    last_m,
+                    last_ops,
+                    f"{last_raw} <reloc:{mr.group(2)}:{mr.group(3).strip()}>",
+                    last_orig,
+                )
             continue
         m = ARM64_INSN_RE.match(line)
         if not m:
@@ -2034,36 +2170,85 @@ def run_self_test() -> int:
             "neon_t16_fwd_strip_spilling",
             [
                 (0x4178, "mov", "x29, sp", "x29, sp", "4178: fp_setup"),
-                (0x4180, "eor", "v0.16b, v1.16b, v2.16b", "v0.16b, v1.16b, v2.16b", "4180: xor0"),
-                (0x4184, "tbl", "v3.16b, {v4.16b}, v5.16b", "v3.16b, {v4.16b}, v5.16b", "4184: tbl0"),
+                (0x4180, "eor", "v0.16b, v1.16b, v2.16b", "v0.16b, v1.16b, v2.16b", "4180: xor0_single_op"),
                 (0x43FC, "stp", "q26, q24, [sp, #368]", "q26, q24, [sp, #368]", "43fc: stp_q_sp"),
                 (0x4454, "ldr", "q13, [sp, #368]", "q13, [sp, #368]", "4454: ldr_q13_sp"),
                 (0x4480, "str", "q13, [x17, x0]", "q13, [x17, x0]", "4480: heap_store_ok"),
                 (0x448C, "ldr", "q8, [x29, #384]", "q8, [x29, #384]", "448c: ldr_q8_fp"),
+                (0x4490, "str", "d8, [sp, #96]", "d8, [sp, #96]", "4490: str_d8_sp"),
                 (0x4500, "b.lo", "4180", "4180 <neon_t16_fwd_strip_spilling+0x8>", "4500: backedge"),
+            ],
+        ),
+        (
+            "r4_p0_1_gf16_outer_loop_sp_alias_ld1",
+            [
+                (0x9DF0, "movi", "v0.4s, #0x0", "v0.4s, #0x0", "9df0: outer_hdr"),
+                (0x9E00, "eor", "v1.16b, v2.16b, v3.16b", "v1.16b, v2.16b, v3.16b", "9e00: inner_c"),
+                (0x9E04, "b.ne", "0x9e00", "0x9e00 <r4_p0_1+0x10>", "9e04: inner_backedge"),
+                (0x9FB0, "add", "x4, sp, #0xa0", "x4, sp, #0xa0", "9fb0: sp_alias_x4"),
+                (0x9FE0, "stp", "q4, q0, [sp, #160]", "q4, q0, [sp, #160]", "9fe0: outer_stp_sp"),
+                (0x9FE4, "ld1", "{v0.16b, v1.16b}, [x4]", "{v0.16b, v1.16b}, [x4]", "9fe4: outer_ld1_x4"),
+                (0xA024, "b.ne", "0x9df0", "0x9df0 <r4_p0_1>", "a024: outer_backedge"),
+            ],
+        ),
+        (
+            "r4_p0_2_loop_with_bl_call_spill",
+            [
+                (0x1EC0, "eor", "v6.16b, v6.16b, v7.16b", "v6.16b, v6.16b, v7.16b", "1ec0: couple"),
+                (0x1F80, "str", "q7, [sp, #48]", "q7, [sp, #48]", "1f80: spill_before_bl"),
+                (0x1FC4, "bl", "0x720", "0x720 <neon_plane_rc4>", "1fc4: outlined_bl"),
+                (0x1FCC, "ldr", "q1, [sp, #48]", "q1, [sp, #48]", "1fcc: reload_after_bl"),
+                (0x2084, "b.hs", "0x1ec0", "0x1ec0 <r4_p0_2>", "2084: loop_backedge"),
+            ],
+        ),
+        (
+            "r4_p0_3_sp_alias_postinc_vec_array",
+            [
+                (0x1FC8, "mov", "x11, sp", "x11, sp", "1fc8: alias_x11_sp"),
+                (0x1FE0, "mov", "x8, x11", "x8, x11", "1fe0: alias_x8_x11"),
+                (0x1FF8, "ldr", "q0, [x3, x5]", "q0, [x3, x5]", "1ff8: heap_ld_ok"),
+                (0x1FFC, "str", "q0, [x8], #16", "q0, [x8], #16", "1ffc: stack_arr_postinc"),
+                (0x2004, "b.ne", "0x1ff8", "0x1ff8 <r4_p0_3+0x30>", "2004: copy_loop"),
+                (0x2010, "ldr", "q2, [x11, #32]", "q2, [x11, #32]", "2010: outer_alias_ld"),
+                (0x2020, "b.lo", "0x1fe0", "0x1fe0 <r4_p0_3+0x18>", "2020: strip_backedge"),
             ],
         ),
         (
             "neon_clean_no_spill",
             [
-                (0x100, "ldr", "x29, [sp, #16]", "x29, [sp, #16]", "100: x29_data_ptr"),
-                (0x110, "ldr", "q0, [sp, #64]", "q0, [sp, #64]", "110: outer_reload_ok"),
+                (0x0F0, "stp", "d8, d9, [sp, #96]", "d8, d9, [sp, #96]", "0f0: prologue_d_save_ok"),
+                (0x0F8, "b", "0x110", "0x110 <neon_clean_no_spill+0x20>", "0f8: jump_past_shared_epilogue"),
+                (0x100, "ldp", "d8, d9, [sp, #96]", "d8, d9, [sp, #96]", "100: shared_epilogue_d_restore_ok"),
+                (0x104, "ret", "", "", "104: shared_epilogue_ret"),
+                (0x110, "ldr", "x29, [sp, #16]", "x29, [sp, #16]", "110: x29_data_ptr"),
+                (0x114, "add", "x4, sp, #0x40", "x4, sp, #0x40", "114: dead_sp_alias"),
+                (0x118, "ldr", "x4, [x0]", "x4, [x0]", "118: x4_redefined_heap"),
                 (0x120, "eor", "v1.16b, v2.16b, v3.16b", "v1.16b, v2.16b, v3.16b", "120: inner0"),
-                (0x124, "eor", "v4.16b, v5.16b, v6.16b", "v4.16b, v5.16b, v6.16b", "124: inner1"),
-                (0x128, "ldr", "q7, [x29, #32]", "q7, [x29, #32]", "128: non_fp_x29_ok"),
-                (0x12C, "ldp", "d8, d9, [sp, #96]", "d8, d9, [sp, #96]", "12c: aapcs64_d_save_ok"),
-                (0x130, "b.ne", "0x120", "0x120 <neon_clean_no_spill+0x20>", "130: inner_backedge"),
-                (0x134, "cbnz", "x5, 110", "x5, 110 <neon_clean_no_spill+0x10>", "134: outer_backedge"),
+                (0x124, "ldr", "q7, [x29, #32]", "q7, [x29, #32]", "124: non_fp_x29_ok"),
+                (0x128, "ldr", "q6, [x4]", "q6, [x4]", "128: killed_alias_x4_ok"),
+                (0x12C, "b.ls", "0x100", "0x100 <neon_clean_no_spill+0x10>", "12c: backward_exit_to_ret_ok"),
+                (0x130, "b.ne", "0x120", "0x120 <neon_clean_no_spill+0x30>", "130: inner_backedge"),
+                (0x134, "b", "0x100", "0x100 <neon_clean_no_spill+0x10>", "134: tail_to_shared_ret"),
             ],
         ),
     ]
     arm_q_hits = scan_arm64_hot_loop_q_spills(arm64_q_spill_fixture)
-    if len(arm_q_hits) != 3 or [h[1].split(": ")[1] for h in arm_q_hits] != [
+    expected_arm_q_tags = [
         "stp_q_sp",
         "ldr_q13_sp",
         "ldr_q8_fp",
-    ]:
-        failures.append(f"Expected exact 3 ARM64 hot-loop Q-spill hits, got {arm_q_hits}")
+        "str_d8_sp",
+        "outer_stp_sp",
+        "outer_ld1_x4",
+        "spill_before_bl",
+        "reload_after_bl",
+        "stack_arr_postinc",
+        "outer_alias_ld",
+    ]
+    if [h[1].split(": ")[1] for h in arm_q_hits] != expected_arm_q_tags:
+        failures.append(
+            f"Expected exact {len(expected_arm_q_tags)} ARM64 hot-loop Q/D-spill hits {expected_arm_q_tags}, got {arm_q_hits}"
+        )
 
     if find_arm64_objdump() is not None:
         import struct

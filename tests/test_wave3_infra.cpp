@@ -2517,6 +2517,28 @@ bool stack128k_all_families_body(void*) noexcept {
 }
 #endif
 
+void LYNX_CALL r5_inline_caller_parallel_for(
+    void*       /*ctx*/,
+    uint32_t    workers,
+    std::size_t count,
+    void (*task)(void*, uint32_t, std::size_t, std::size_t),
+    void*       task_ctx) {
+    if (task == nullptr || count == 0u) {
+        return;
+    }
+    const uint32_t eff = (workers == 0u) ? 1u : workers;
+    const std::size_t base = count / eff;
+    const std::size_t rem  = count % eff;
+    std::size_t cur = 0u;
+    for (uint32_t w = 0u; w < eff; ++w) {
+        const std::size_t step = base + ((w < rem) ? 1u : 0u);
+        if (step > 0u) {
+            task(task_ctx, w, cur, cur + step);
+            cur += step;
+        }
+    }
+}
+
 bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
     using namespace lynx_internal::lrc;
     using namespace lynx_internal::integrity;
@@ -3250,7 +3272,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             }
         }
 
-        /* R4 P0-B: Synchronous Wide230(64,16) same-group {0, 16} direct & sub-K repair on SCALAR, AVX2_GFNI, and AUTO! */
+        /* R4 P0-B + R4-Nit-5: Synchronous Wide230(64,16) same-group {0, 16} direct AND split-piece assembled repair across SCALAR, AVX2_GFNI, and AUTO! */
         {
             lynx_config_t wcfg{};
             wcfg.struct_size = sizeof(wcfg);
@@ -3322,10 +3344,288 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 lynx_in_t wrin{sizeof(wrin), LYNX_SOURCE_SLOTS, wsro.data(), wsro.size(), nullptr, 0u, &wio.binding_hash};
                 lynx_out_t wrout{sizeof(wrout), 0u, wrrw, 2u, nullptr, 0u};
                 CHECK_TRUE(lynx_repair_from_slices(wpl, wb.plan, &wrin, &wrout, &wrex) == LYNX_SUCCESS,
-                           "R4 Wide230 sync {0,16} repair");
-                CHECK_TRUE(wrec0 == wsh[0] && wrec16 == wsh[16], "R4 Wide230 sync {0,16} parity");
+                           "R4 Wide230 sync {0,16} direct repair");
+                CHECK_TRUE(wrec0 == wsh[0] && wrec16 == wsh[16], "R4 Wide230 sync {0,16} direct parity");
                 lynx_io_plan_destroy(wb.plan);
+
+                /* R4-Nit-5: Force split-piece assembled route (max_transfer = 128 B < 256 B subpacket -> map_count > exact_count)! */
+                lynx_io_limits_t wlim{};
+                wlim.struct_size  = sizeof(wlim);
+                wlim.sector_bytes = 64u;
+                wlim.max_transfer = 128u;
+                lynx_build_t wba{}; wba.struct_size = sizeof(wba); wba.mode = LYNX_BOUND;
+                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS, "R5 Wide230 assembled bound");
+                AlignedBuf wsca(wba.scratch_bytes ? wba.scratch_bytes : 64u);
+                wba.mode = LYNX_MEASURE; wba.scratch = {wsca.ptr, wsca.bytes};
+                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS, "R5 Wide230 assembled measure");
+                AlignedBuf wsta(wba.storage_bytes ? wba.storage_bytes : 64u);
+                wba.mode = LYNX_BUILD; wba.storage = {wsta.ptr, wsta.bytes};
+                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS && wba.plan != nullptr,
+                           "R5 Wide230 assembled build");
+                lynx_io_info_t wioa{}; wioa.struct_size = sizeof(wioa);
+                CHECK_TRUE(lynx_io_plan_info(wba.plan, &wioa) == LYNX_SUCCESS, "R5 Wide230 assembled io_info");
+                CHECK_TRUE(wioa.map_count > wioa.exact_count,
+                           "R5 Wide230 max_transfer=128 forces multi-piece assembled path (fast_all_direct == false)");
+                std::vector<lynx_ro_t> wsroa(wioa.source_count);
+                for (std::size_t si = 0u; si < wioa.source_count; ++si) {
+                    wsroa[si] = {wsh[wioa.sources[si].node].data() + wioa.sources[si].off,
+                                 static_cast<std::size_t>(wioa.sources[si].len)};
+                }
+                std::fill(wrec0.begin(), wrec0.end(), 0xEEu);
+                std::fill(wrec16.begin(), wrec16.end(), 0xFFu);
+                lynx_need_t wrna{}; wrna.struct_size = sizeof(wrna);
+                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_REPAIR, wba.plan, nullptr, 1u,
+                                             wioa.source_count + 2u, &wrna) == LYNX_SUCCESS, "R5 Wide230 assembled req");
+                AlignedBuf wrwsa(wrna.workspace_bytes ? wrna.workspace_bytes : 64u);
+                std::memset(wrwsa.ptr, 0x5A, wrwsa.bytes);
+                lynx_exec_t wrexa{}; wrexa.struct_size = sizeof(wrexa); wrexa.workers = 1u;
+                wrexa.workspace = {wrwsa.ptr, wrwsa.bytes};
+                lynx_in_t wrina{sizeof(wrina), LYNX_SOURCE_SLOTS, wsroa.data(), wsroa.size(), nullptr, 0u, &wioa.binding_hash};
+                lynx_out_t wrouta{sizeof(wrouta), 0u, wrrw, 2u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(wpl, wba.plan, &wrina, &wrouta, &wrexa) == LYNX_SUCCESS,
+                           "R5 Wide230 sync {0,16} assembled repair");
+                CHECK_TRUE(wrec0 == wsh[0] && wrec16 == wsh[16], "R5 Wide230 sync {0,16} assembled parity");
+                lynx_io_plan_destroy(wba.plan);
                 lynx_plan_destroy(wpl);
+            }
+        }
+
+        /* R5 (R4-P0-5): Synchronous Cyclic 256 B MT-fallback 8-distinct-group {0..6, 23} on 2 workers! */
+        {
+            static constexpr std::size_t kS256 = 256u;
+            const uint32_t tgts8[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 23u};
+            for (LynxCpuIsa cisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AUTO}) {
+                lynx_config_t ccfg{};
+                ccfg.struct_size = sizeof(ccfg);
+                ccfg.family      = LYNX_CODE_WIDE;
+                ccfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+                ccfg.layout      = LYNX_LAYOUT_LINEAR;
+                ccfg.k           = 64u;
+                ccfg.r           = 16u;
+                lynx::cyclic::CyclicEnginePlan ceng{};
+                const LynxResult irc = lynx::cyclic::cyclic_engine_init(&ceng, &ccfg, cisa);
+                if (cisa != LYNX_ISA_AUTO && cisa != LYNX_ISA_SCALAR && irc == LYNX_PLATFORM_UNSUPPORTED) {
+                    continue;
+                }
+                CHECK_TRUE(irc == LYNX_SUCCESS, "R5 P0-5 cyclic_engine_init");
+                std::size_t ws_e_b = 0u, ws_r_b = 0u;
+                CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(ceng, lynx::cyclic::CYCLIC_OP_ENCODE, kS256, &ws_e_b) == LYNX_SUCCESS &&
+                           lynx::cyclic::cyclic_engine_workspace_bytes_mt(ceng, lynx::cyclic::CYCLIC_OP_REPAIR, kS256, 2u, &ws_r_b) == LYNX_SUCCESS,
+                           "R5 P0-5 ws query");
+                AlignedBuf ws_e(ws_e_b ? ws_e_b : 64u), ws_r(ws_r_b ? ws_r_b : 64u);
+                std::vector<AlignedBuf> sh(80u), rec(8u);
+                const uint8_t* d_in[64];
+                uint8_t* p_out[16];
+                const uint8_t* rep_in[80];
+                uint8_t* rep_out[8];
+                for (uint32_t i = 0u; i < 80u; ++i) {
+                    CHECK_TRUE(sh[i].alloc(kS256), "R5 P0-5 alloc sh");
+                    if (i < 64u) { fill_prng(sh[i].ptr, kS256, 0x9500ULL + i); d_in[i] = sh[i].ptr; }
+                    else { p_out[i - 64u] = sh[i].ptr; }
+                    rep_in[i] = sh[i].ptr;
+                }
+                CHECK_TRUE(lynx::cyclic::cyclic_engine_encode(ceng, d_in, p_out, kS256, ws_e.ptr, ws_e.bytes) == LYNX_SUCCESS,
+                           "R5 P0-5 encode 256 B");
+                for (uint32_t u = 0u; u < 8u; ++u) {
+                    CHECK_TRUE(rec[u].alloc(kS256), "R5 P0-5 alloc rec");
+                    std::memset(rec[u].ptr, 0xCCu, kS256);
+                    rep_out[u] = rec[u].ptr;
+                    rep_in[tgts8[u]] = nullptr;
+                }
+                lynx_exec_t ex2{};
+                ex2.struct_size  = sizeof(ex2);
+                ex2.workers      = 2u;
+                ex2.workspace    = {ws_r.ptr, ws_r.bytes};
+                ex2.parallel_for = &r5_inline_caller_parallel_for;
+                uint64_t bytes_rd = 0u;
+                lynx_bench::alloc_audit_begin();
+                const LynxResult rrc = lynx::cyclic::cyclic_engine_repair_mt(
+                    ceng, tgts8, 8u, rep_in, rep_out, kS256, false, nullptr,
+                    &ex2, ws_r.ptr, ws_r.bytes, &bytes_rd);
+                const auto ac = lynx_bench::alloc_audit_end();
+                CHECK_TRUE(rrc == LYNX_SUCCESS, "R5 P0-5 256 B 2-worker repair_mt fallback");
+                CHECK_TRUE(check_zero_hot_alloc(ac, "R5 P0-5 zero alloc"), "R5 P0-5 zero alloc");
+                for (uint32_t u = 0u; u < 8u; ++u) {
+                    CHECK_TRUE(std::memcmp(rec[u].ptr, sh[tgts8[u]].ptr, kS256) == 0,
+                               "R5 P0-5 256 B 8-distinct-group parity");
+                }
+            }
+        }
+
+        /* R5 (R4-P0-6): Caller-executed inline parallel_for on Wide230(64,16) 65,536 B {0..6,23}, {0,16}, and {0,16,32,48}! */
+        {
+            static constexpr std::size_t kS64K = 65536u;
+            lynx_config_t icfg{};
+            icfg.struct_size = sizeof(icfg);
+            icfg.family      = LYNX_CODE_WIDE;
+            icfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
+            icfg.layout      = LYNX_LAYOUT_LINEAR;
+            icfg.k = 64u; icfg.r = 16u; icfg.l = 0u; icfg.shard_bytes = kS64K;
+            lynx_info_t iinfo{}; iinfo.struct_size = sizeof(iinfo);
+            CHECK_TRUE(lynx_describe(&icfg, nullptr, LYNX_ISA_AUTO, &iinfo) == LYNX_SUCCESS, "R5 P0-6 describe");
+            AlignedBuf ipm(iinfo.plan_bytes);
+            LynxPlan* ipl = nullptr;
+            CHECK_TRUE(lynx_plan_create(&icfg, nullptr, LYNX_ISA_AUTO, ipm.ptr, ipm.bytes, &ipl) == LYNX_SUCCESS,
+                       "R5 P0-6 plan_create");
+            std::vector<AlignedBuf> ish(80u);
+            std::vector<lynx_ro_t> idro(64u);
+            std::vector<lynx_rw_t> iprw(16u);
+            for (uint32_t i = 0u; i < 80u; ++i) {
+                CHECK_TRUE(ish[i].alloc(kS64K), "R5 P0-6 alloc");
+                if (i < 64u) { fill_prng(ish[i].ptr, kS64K, 0x9600ULL + i); idro[i] = {ish[i].ptr, kS64K}; }
+                else { iprw[i - 64u] = {ish[i].ptr, kS64K}; }
+            }
+            lynx_need_t ien{}; ien.struct_size = sizeof(ien);
+            CHECK_TRUE(lynx_requirements(ipl, LYNX_OP_ENCODE, nullptr, nullptr, 2u, 80u, &ien) == LYNX_SUCCESS,
+                       "R5 P0-6 enc req");
+            AlignedBuf iews(ien.workspace_bytes ? ien.workspace_bytes : 64u);
+            lynx_exec_t ieex{}; ieex.struct_size = sizeof(ieex); ieex.workers = 2u;
+            ieex.parallel_for = &r5_inline_caller_parallel_for;
+            ieex.workspace    = {iews.ptr, iews.bytes};
+            lynx_in_t iein{sizeof(iein), LYNX_EXACT_SLOTS, idro.data(), 64u, nullptr, 0u, nullptr};
+            lynx_out_t ieout{sizeof(ieout), 0u, iprw.data(), 16u, nullptr, 0u};
+            CHECK_TRUE(lynx_encode(ipl, &iein, &ieout, &ieex) == LYNX_SUCCESS, "R5 P0-6 inline encode");
+
+            const std::vector<std::vector<uint32_t>> icases = {
+                {0u, 1u, 2u, 3u, 4u, 5u, 6u, 23u},
+                {0u, 16u},
+                {0u, 16u, 32u, 48u}
+            };
+            for (const auto& tgts : icases) {
+                lynx_repair_request_t irq{};
+                irq.struct_size = sizeof(irq);
+                irq.objective   = LYNX_MIN_BYTES;
+                irq.trust       = LYNX_TRUST_INPUTS;
+                irq.route       = LYNX_DIRECT;
+                for (uint32_t t : tgts) {
+                    irq.unavailable.words[t / 64u] |= (1ULL << (t % 64u));
+                }
+                irq.wanted = irq.unavailable;
+                lynx_build_t ib{}; ib.struct_size = sizeof(ib); ib.mode = LYNX_BOUND;
+                CHECK_TRUE(lynx_plan_repair(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS, "R5 P0-6 bound");
+                AlignedBuf isc(ib.scratch_bytes ? ib.scratch_bytes : 64u);
+                ib.mode = LYNX_MEASURE; ib.scratch = {isc.ptr, isc.bytes};
+                CHECK_TRUE(lynx_plan_repair(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS, "R5 P0-6 measure");
+                AlignedBuf ist(ib.storage_bytes ? ib.storage_bytes : 64u);
+                ib.mode = LYNX_BUILD; ib.storage = {ist.ptr, ist.bytes};
+                CHECK_TRUE(lynx_plan_repair(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS && ib.plan != nullptr,
+                           "R5 P0-6 build");
+                lynx_io_info_t iio{}; iio.struct_size = sizeof(iio);
+                CHECK_TRUE(lynx_io_plan_info(ib.plan, &iio) == LYNX_SUCCESS, "R5 P0-6 io_info");
+                std::vector<lynx_ro_t> isro(iio.source_count);
+                for (std::size_t si = 0u; si < iio.source_count; ++si) {
+                    isro[si] = {ish[iio.sources[si].node].ptr + iio.sources[si].off,
+                                static_cast<std::size_t>(iio.sources[si].len)};
+                }
+                std::vector<AlignedBuf> irec(tgts.size());
+                std::vector<lynx_rw_t> irrw(tgts.size());
+                for (std::size_t ui = 0u; ui < tgts.size(); ++ui) {
+                    CHECK_TRUE(irec[ui].alloc(kS64K), "R5 P0-6 rec alloc");
+                    std::memset(irec[ui].ptr, 0xA7u, kS64K);
+                    irrw[ui] = {irec[ui].ptr, kS64K};
+                }
+                lynx_need_t irn{}; irn.struct_size = sizeof(irn);
+                CHECK_TRUE(lynx_requirements(ipl, LYNX_OP_REPAIR, ib.plan, nullptr, 2u,
+                                             iio.source_count + tgts.size(), &irn) == LYNX_SUCCESS, "R5 P0-6 req");
+                AlignedBuf irws(irn.workspace_bytes ? irn.workspace_bytes : 64u);
+                lynx_exec_t irex{}; irex.struct_size = sizeof(irex); irex.workers = 2u;
+                irex.parallel_for = &r5_inline_caller_parallel_for;
+                irex.workspace    = {irws.ptr, irws.bytes};
+                lynx_in_t irin{sizeof(irin), LYNX_SOURCE_SLOTS, isro.data(), isro.size(), nullptr, 0u, &iio.binding_hash};
+                lynx_out_t irout{sizeof(irout), 0u, irrw.data(), irrw.size(), nullptr, 0u};
+                lynx_bench::alloc_audit_begin();
+                const LynxResult rrc = lynx_repair_from_slices(ipl, ib.plan, &irin, &irout, &irex);
+                const auto ac = lynx_bench::alloc_audit_end();
+                CHECK_TRUE(rrc == LYNX_SUCCESS, "R5 P0-6 inline parallel_for repair_from_slices");
+                CHECK_TRUE(check_zero_hot_alloc(ac, "R5 P0-6 zero alloc"), "R5 P0-6 zero alloc");
+                for (std::size_t ui = 0u; ui < tgts.size(); ++ui) {
+                    CHECK_TRUE(std::memcmp(irec[ui].ptr, ish[tgts[ui]].ptr, kS64K) == 0,
+                               "R5 P0-6 inline parallel_for parity");
+                }
+                lynx_io_plan_destroy(ib.plan);
+            }
+            lynx_plan_destroy(ipl);
+        }
+
+        /* R5 (R4-P0-7 + R4-P2-2): Synchronous & inline-MT LRC300(80,4,1) & LRC300(80,4,2) {0,1} 16 KiB decode + Stage-2 capacity check! */
+        for (uint32_t r_glob : {1u, 2u}) {
+            lynx_internal::lrc::LrcPlan lpl{};
+            CHECK_TRUE(lynx_internal::lrc::lrc_plan_init(
+                           lynx_internal::lrc::LRC_VAR_P300_SUMRANK, 80u, 4u, r_glob, nullptr, &lpl) == LYNX_SUCCESS,
+                       "R5 P0-7 LRC300(80,4,r) init");
+            static constexpr std::size_t kS16K = 16384u;
+            const uint32_t n_tot = 80u + 4u + r_glob;
+            std::vector<AlignedBuf> lsh(n_tot);
+            const uint8_t* ldp[80];
+            uint8_t* llp[4];
+            uint8_t* lgp[2] = {nullptr, nullptr};
+            for (uint32_t i = 0u; i < n_tot; ++i) {
+                CHECK_TRUE(lsh[i].alloc(kS16K), "R5 P0-7 alloc");
+                if (i < 80u) { fill_prng(lsh[i].ptr, kS16K, 0x9700ULL + i); ldp[i] = lsh[i].ptr; }
+                else if (i < 84u) { llp[i - 80u] = lsh[i].ptr; }
+                else { lgp[i - 84u] = lsh[i].ptr; }
+            }
+            AlignedBuf lws_e(lynx_internal::lrc::lrc_workspace_bytes(&lpl, lynx_internal::lrc::LRC_OP_ENCODE, kS16K));
+            CHECK_TRUE(lynx_internal::lrc::lrc_encode(&lpl, nullptr, ldp, llp, lgp, kS16K, lws_e.ptr, lws_e.bytes) == LYNX_SUCCESS,
+                       "R5 P0-7 encode");
+
+            const uint32_t er2[2] = {0u, 1u};
+            const uint8_t* in_ptrs[88]{};
+            for (uint32_t i = 0u; i < n_tot; ++i) {
+                in_ptrs[i] = (i == 0u || i == 1u) ? nullptr : lsh[i].ptr;
+            }
+            AlignedBuf rec0(kS16K), rec1(kS16K);
+            uint8_t* out2[2] = {rec0.ptr, rec1.ptr};
+
+            /* R4-P2-2: Undersized Stage-2 workspace (8,768 B metadata only, 0 B Stage-2 strip space) MUST return LYNX_WORKSPACE_TOO_SMALL! */
+            {
+                AlignedBuf tiny_ws(8768u);
+                std::memset(rec0.ptr, 0x5Eu, kS16K);
+                std::memset(rec1.ptr, 0x5Eu, kS16K);
+                const auto* kt_auto = lynx_internal::kernel_table_for_isa(LYNX_ISA_AUTO);
+                CHECK_TRUE(kt_auto != nullptr, "R5 P2-2 kt_auto");
+                const LynxResult trc = lynx_internal::lrc::repair_active_subpackets_compact(
+                    &lpl, *kt_auto, er2, 2u, 0xFFu, in_ptrs, out2, kS16K, tiny_ws.ptr, tiny_ws.bytes);
+                CHECK_TRUE(trc == LYNX_WORKSPACE_TOO_SMALL,
+                           "R5 P2-2 decode_scalar_erased rejects metadata-only workspace lacking Stage-2 strip capacity");
+                for (std::size_t b = 0u; b < kS16K; ++b) {
+                    if (rec0.ptr[b] != 0x5Eu || rec1.ptr[b] != 0x5Eu) {
+                        CHECK_TRUE(false, "R5 P2-2 failed capacity check mutated 0 output bytes");
+                        break;
+                    }
+                }
+            }
+
+            for (LynxCpuIsa lisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512_GFNI, LYNX_ISA_NEON}) {
+                const auto* kt = lynx_internal::kernel_table_for_isa(lisa);
+                if (kt == nullptr) continue;
+
+                /* Synchronous 1T via lrc_decode_erased_mt (workers = 1 -> lrc_decode_erased) */
+                AlignedBuf lws_d1(lynx_internal::lrc::lrc_workspace_bytes(&lpl, lynx_internal::lrc::LRC_OP_DECODE, kS16K));
+                std::memset(rec0.ptr, 0xCCu, kS16K);
+                std::memset(rec1.ptr, 0xDDu, kS16K);
+                lynx_exec_t lex1{}; lex1.struct_size = sizeof(lex1); lex1.workers = 1u;
+                lex1.workspace = {lws_d1.ptr, lws_d1.bytes};
+                CHECK_TRUE(lynx_internal::lrc::lrc_decode_erased_mt(
+                               &lpl, kt, er2, 2u, in_ptrs, out2, kS16K, &lex1, lws_d1.ptr, lws_d1.bytes) == LYNX_SUCCESS,
+                           "R5 P0-7 sync 1T lrc_decode_erased_mt");
+                CHECK_TRUE(std::memcmp(rec0.ptr, lsh[0].ptr, kS16K) == 0 &&
+                           std::memcmp(rec1.ptr, lsh[1].ptr, kS16K) == 0,
+                           "R5 P0-7 sync 1T lrc_decode_erased_mt parity");
+
+                /* Inline-caller 2T via lrc_decode_erased_mt */
+                AlignedBuf lws_d2(lynx_internal::lrc::lrc_workspace_bytes_mt(&lpl, lynx_internal::lrc::LRC_OP_DECODE, kS16K, 2u));
+                std::memset(rec0.ptr, 0x11u, kS16K);
+                std::memset(rec1.ptr, 0x22u, kS16K);
+                lynx_exec_t lex2{}; lex2.struct_size = sizeof(lex2); lex2.workers = 2u;
+                lex2.parallel_for = &r5_inline_caller_parallel_for;
+                lex2.workspace    = {lws_d2.ptr, lws_d2.bytes};
+                CHECK_TRUE(lynx_internal::lrc::lrc_decode_erased_mt(
+                               &lpl, kt, er2, 2u, in_ptrs, out2, kS16K, &lex2, lws_d2.ptr, lws_d2.bytes) == LYNX_SUCCESS,
+                           "R5 P0-7 inline-2T lrc_decode_erased_mt");
+                CHECK_TRUE(std::memcmp(rec0.ptr, lsh[0].ptr, kS16K) == 0 &&
+                           std::memcmp(rec1.ptr, lsh[1].ptr, kS16K) == 0,
+                           "R5 P0-7 inline-2T lrc_decode_erased_mt parity");
             }
         }
     }

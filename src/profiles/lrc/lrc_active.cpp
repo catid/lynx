@@ -1096,6 +1096,24 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
         if (!scalar_solve_reduced_matrix(ctx)) {
             return LYNX_UNCORRECTABLE;
         }
+        std::size_t s2_strip_b = 0u;
+        if (plan->base_field_bits == 8u) {
+            s2_strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
+        } else {
+            const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
+            const bool single_gf16_stream = (ctx.m == 1u &&
+                                             (kt.isa != LYNX_ISA_AVX512_GFNI || shard_bytes <= 8192u));
+            s2_strip_b = single_gf16_stream
+                ? 1048576u
+                : (is_gfni ? ((plan->k <= 16u) ? 32768u : 16384u)
+                           : ((plan->k <= 16u) ? 16384u : 8192u));
+        }
+        const std::size_t s2_stride = round_up_64((shard_bytes < s2_strip_b) ? shard_bytes : s2_strip_b);
+        const std::size_t rem_ws    = avail - sizeof(ScalarDecodeScratch);
+        if (ctx.multi_grp_cnt > 0u &&
+            (s2_stride == 0u || rem_ws / static_cast<std::size_t>(ctx.multi_grp_cnt) < s2_stride)) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
     }
 
     /* Stage 1 (L6 local-first peeling): Recover singleton-erased groups BEFORE global matvec!
@@ -1483,7 +1501,7 @@ LYNX_NOINLINE void encode_active_gf16_strip_small(
     }
 }
 
-/* Chunked no-workspace fallback for wide GF(2^16) LRC (k > 64): <= 752 B stack frame (GCC-13 -O3: 752 B). */
+/* Chunked no-workspace fallback for wide GF(2^16) LRC (k > 64): <= 768 B stack frame (GCC-13 x86-64: 752 B, ARM64: 752..768 B). */
 LYNX_NOINLINE void encode_active_gf16_strip_wide(
     const LrcPlan*        plan,
     const KernelTable&    kt,
