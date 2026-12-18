@@ -579,7 +579,46 @@ LYNX_NOINLINE void apply_verified_scalar_support(
     }
 }
 
+/*
+ * Compact Schur-complement erasure projector: eliminates ANY `1 <= s < l + r <= 132`
+ * full-rank erased columns using 1 local pivot per erased group + <= 4x4 global elimination
+ * so `P * H_S == 0` and any vector `v` maps into `m_proj = m_rows - s` coordinates (2.1 KiB!).
+ */
+struct ErasureProjector {
+    uint32_t m_rows;
+    uint32_t l;
+    uint32_t r;
+    uint32_t s;
+    uint32_t s_ex;
+    uint32_t m_proj;
+    uint32_t bits;
+    uint32_t num_intact_loc;
+    uint32_t num_er_loc;
+    uint32_t num_rem_glob;
+    uint8_t  intact_loc_rows[kMaxScalarGroups];
+    uint8_t  er_loc_rows[kMaxScalarGroups];
+    uint16_t loc_elim[kMaxScalarGroups][4];
+    uint32_t g_piv_row[4];
+    uint32_t rem_glob_rows[4];
+    uint16_t g_elim[4][4];
+};
+
+// These buffers span nested candidate searches and SIMD replay. They
+// remain disjoint until the search finishes and verification reuses sub_ws.
+struct alignas(64) SearchScratch {
+    uint8_t tmp[2048];
+    const uint8_t* sources[kMaxScalarSynRows];
+    const uint8_t* strip[kMaxScalarSynRows];
+    uint8_t rhs[4][kMaxScalarSynRows];
+    uint8_t ex[4][kMaxScalarSynRows];
+    uint8_t res[4][kMaxScalarSynRows];
+    uint16_t basis[kMaxBasisDim][kMaxScalarSynRows];
+    ErasureProjector projector;
+};
+static_assert(sizeof(SearchScratch) <= kLrcSearchBytes);
+
 LYNX_NOINLINE bool verify_and_solve_support_simd8(
+    SearchScratch&     scratch,
     const LrcPlan*     plan,
     const KernelTable& kt,
     uint8_t* const*    syn_rows,
@@ -624,7 +663,7 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
     if (n_srcs > kMaxScalarSynRows) {
         return false;
     }
-    const uint8_t* syn_srcs_base[kMaxScalarSynRows];
+    auto& syn_srcs_base = scratch.sources;
     for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
         syn_srcs_base[ai] = syn_row_at(act_g[ai]);
     }
@@ -632,7 +671,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         syn_srcs_base[act_cnt + j] = syn_row_at(plan->l + j);
     }
 
-    uint8_t g_rhs_c[4][kMaxScalarSynRows]{};
+    auto& g_rhs_c = scratch.rhs;
+    std::memset(g_rhs_c, 0, sizeof(g_rhs_c));
     for (uint32_t j = 0u; j < plan->r; ++j) {
         for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
             g_rhs_c[j][ai] = static_cast<uint8_t>(h_entry(plan, plan->l + j, act_piv_node[ai]));
@@ -640,7 +680,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         g_rhs_c[j][act_cnt + j] = 1u;
     }
 
-    uint8_t ex_c[4][kMaxScalarSynRows]{};
+    auto& ex_c = scratch.ex;
+    std::memset(ex_c, 0, sizeof(ex_c));
     for (uint32_t k = 0u; k < ex_cnt; ++k) {
         for (uint32_t a = 0u; a < ex_cnt; ++a) {
             const uint8_t cf = static_cast<uint8_t>(inv_ex[k * ex_cnt + a]);
@@ -654,7 +695,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         }
     }
 
-    uint8_t res_c[4][kMaxScalarSynRows]{};
+    auto& res_c = scratch.res;
+    std::memset(res_c, 0, sizeof(res_c));
     uint32_t res_cnt = 0u;
     for (uint32_t j = 0u; j < plan->r; ++j) {
         bool any_c = false;
@@ -674,9 +716,9 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         }
     }
 
-    static constexpr std::size_t kStrip = 2048u;
-    alignas(64) uint8_t tmp_buf[kStrip];
-    const uint8_t* strip_ptrs[kMaxScalarSynRows];
+    static constexpr std::size_t kStrip = sizeof(scratch.tmp);
+    auto& tmp_buf = scratch.tmp;
+    auto& strip_ptrs = scratch.strip;
 
     /* 2. Pass 1: Verify zero global residual across all strips BEFORE mutating staged_bufs */
     if (res_cnt > 0u) {
@@ -776,6 +818,7 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
 }
 
 bool verify_and_solve_support(
+    SearchScratch&  scratch,
     const LrcPlan*  plan,
     const uint32_t* cand,
     uint32_t        m,
@@ -1005,7 +1048,7 @@ bool verify_and_solve_support(
 
     if (bits == 8u && kt != nullptr && shard_bytes > 0u) {
         return verify_and_solve_support_simd8(
-            plan, *kt, syn_rows, staged_bufs, ws_base, ws_stride, shard_bytes,
+            scratch, plan, *kt, syn_rows, staged_bufs, ws_base, ws_stride, shard_bytes,
             apply_to_staged, inact_g, inact_cnt, act_g, act_piv_node, act_cnt,
             ex_node, ex_act_idx, ex_cnt, a_red, sel_g, inv_ex,
             is_erased, out_nz_err_nodes, out_nz_err_cnt);
@@ -1245,30 +1288,6 @@ bool lane_pair_matches(
     }
     return false;
 }
-
-/*
- * Compact Schur-complement erasure projector: eliminates ANY `1 <= s < l + r <= 132`
- * full-rank erased columns using 1 local pivot per erased group + <= 4x4 global elimination
- * so `P * H_S == 0` and any vector `v` maps into `m_proj = m_rows - s` coordinates (2.1 KiB!).
- */
-struct ErasureProjector {
-    uint32_t m_rows;
-    uint32_t l;
-    uint32_t r;
-    uint32_t s;
-    uint32_t s_ex;
-    uint32_t m_proj;
-    uint32_t bits;
-    uint32_t num_intact_loc;
-    uint32_t num_er_loc;
-    uint32_t num_rem_glob;
-    uint8_t  intact_loc_rows[kMaxScalarGroups];
-    uint8_t  er_loc_rows[kMaxScalarGroups];
-    uint16_t loc_elim[kMaxScalarGroups][4];
-    uint32_t g_piv_row[4];
-    uint32_t rem_glob_rows[4];
-    uint16_t g_elim[4][4];
-};
 
 bool init_erasure_projector(
     const LrcPlan*    plan,
@@ -1639,6 +1658,7 @@ bool locate_inv_frobenius_300(
 /* ========================================================================== */
 
 struct ScalarSearchCtx {
+    SearchScratch* scratch;
     static constexpr uint32_t kMaxRejectedSupports = 64u;
 
     const LrcPlan*          plan;
@@ -1853,7 +1873,7 @@ bool try_accept_scalar_candidate(
     uint32_t nz_nodes[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     uint32_t actual_w    = 0u;
     if (!verify_and_solve_support(
-            plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true,
+            *ctx->scratch, plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true,
             ctx->syn_basis, ctx->basis_dim, ctx->is_erased, nz_nodes, &actual_w,
             ctx->ws_base, ctx->ws_stride, ctx->kt)) {
         return false;
@@ -3008,7 +3028,7 @@ LYNX_NOINLINE bool find_scalar_error_support_no_erasure(
     ScalarSearchCtx* ctx,
     uint32_t         out_err_nodes[8],
     uint32_t*        out_err_cnt) noexcept {
-    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
+    auto& syn_basis = ctx->scratch->basis;
     uint32_t basis_dim = 0u;
     bool has_mk = false;
     uint32_t mk_errs[8];
@@ -3169,8 +3189,8 @@ LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
         return false;
     }
 
-    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-    ErasureProjector proj;
+    auto& syn_basis = ctx->scratch->basis;
+    auto& proj = ctx->scratch->projector;
     uint32_t proj_dim = 0u;
     bool has_mk = false;
     uint32_t mk_errs[8];
@@ -3434,8 +3454,15 @@ LYNX_NOINLINE bool stage_and_compute_scalar_syndromes_ws(
     const lynx_rw_t*   caller_shards,
     std::size_t        shard_bytes,
     uint8_t*           ws,
-    std::size_t        stride) noexcept {
-    const uint8_t* staged_const[kLrcMaxNodes];
+    std::size_t        stride,
+    uint8_t*           sub_ws) noexcept {
+    struct StageScratch {
+        const uint8_t* staged[kLrcMaxNodes];
+        uint8_t* rows[kMaxScalarSynRows];
+    };
+    static_assert(sizeof(StageScratch) <= kLrcSearchBytes);
+    auto* stage = static_cast<StageScratch*>(std::memmove(sub_ws, sub_ws, sizeof(StageScratch)));
+    auto& staged_const = stage->staged;
     for (uint32_t i = 0u; i < plan->n; ++i) {
         uint8_t* dst = ws + static_cast<std::size_t>(i) * stride;
         if (is_erased[i]) {
@@ -3445,7 +3472,7 @@ LYNX_NOINLINE bool stage_and_compute_scalar_syndromes_ws(
         }
         staged_const[i] = dst;
     }
-    uint8_t* syn_rows[kMaxScalarSynRows];
+    auto& syn_rows = stage->rows;
     const uint32_t m_rows = plan->l + plan->r;
     for (uint32_t r = 0u; r < m_rows; ++r) {
         syn_rows[r] = ws + static_cast<std::size_t>(plan->n + r) * stride;
@@ -3511,8 +3538,9 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
         sub_ws       = ws + sub_off;
         sub_ws_bytes = (ws_avail > sub_off) ? (ws_avail - sub_off) : 0u;
 
+        if (sub_ws_bytes < kLrcSearchBytes) return LYNX_WORKSPACE_TOO_SMALL;
         const bool syn_zero = stage_and_compute_scalar_syndromes_ws(
-            plan, kref, is_erased, caller_shards, shard_bytes, ws, stride);
+            plan, kref, is_erased, caller_shards, shard_bytes, ws, stride, sub_ws);
         syndrome_is_zero = (syn_zero && er_cnt == 0u);
 
         if (!syndrome_is_zero) {
@@ -3523,6 +3551,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
                 return LYNX_UNCORRECTABLE;
             }
             ScalarSearchCtx sctx{};
+            sctx.scratch = static_cast<SearchScratch*>(std::memmove(sub_ws, sub_ws, sizeof(SearchScratch)));
             sctx.plan                   = plan;
             sctx.kt                     = &kref;
             sctx.mode                   = static_cast<LynxEcMode>(ec->mode);

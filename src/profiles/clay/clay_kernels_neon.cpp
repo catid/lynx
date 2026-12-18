@@ -10,10 +10,13 @@
 #include "core/lynx_internal.hpp"
 #include "profiles/clay/clay_kernels.hpp"
 
-#include <arm_neon.h>
+#include "kernels/neon_xor.hpp"
 #include <cstring>
 
 namespace lynx_clay {
+#if defined(LYNX_ARM_SHA3_LEAF)
+namespace arm_sha3 {
+#endif
 
 namespace {
 
@@ -301,10 +304,8 @@ inline uint8x16_t neon_muladd_nibs(
     if (w == 1u) {
         return veorq_u8(acc, x);
     }
-    const uint8x16_t p = veorq_u8(
-        vqtbl1q_u8(neon_load_lo(w), x_lo),
-        vqtbl1q_u8(neon_load_hi(w), x_hi));
-    return veorq_u8(acc, p);
+    return neon_xor3(acc, vqtbl1q_u8(neon_load_lo(w), x_lo),
+                          vqtbl1q_u8(neon_load_hi(w), x_hi));
 }
 
 inline uint8_t neon_gf_inv(uint8_t x) noexcept {
@@ -389,8 +390,8 @@ inline void neon_project5_plane(
     const uint8x16_t cu = neon_mul_vec(u, lo_C, hi_C, mask_0f);
     const uint8x16_t w  = veorq_u8(veorq_u8(bv, cu), ds);
     uint8x16_t y0 = veorq_u8(x0, veorq_u8(veorq_u8(p, q), w));
-    uint8x16_t y1 = veorq_u8(x1, veorq_u8(p, w));
-    uint8x16_t y2 = veorq_u8(x2, veorq_u8(q, w));
+    uint8x16_t y1 = neon_xor3(x1, p, w);
+    uint8x16_t y2 = neon_xor3(x2, q, w);
     uint8x16_t y3 = veorq_u8(x3, w);
     if (accum) {
         y0 = veorq_u8(y0, vld1q_u8(bp_u + 0u * len + i));
@@ -404,6 +405,9 @@ inline void neon_project5_plane(
     vst1q_u8(bp_u + 3u * len + i, y3);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
 inline void neon_plane_rc4(
     uint8_t* bp_u, std::size_t len, std::size_t i, bool accum,
     uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3,
@@ -430,12 +434,13 @@ inline void neon_plane_rc4(
 
 } // namespace
 
-LYNX_NOINLINE void clay_encode_group_q4_neon(
-    const ClayEncodeGroupQ4Args* args) noexcept {
-    if (!args || args->len == 0u || args->real_cnt == 0u || args->real_cnt > 4u ||
-        args->alpha < 4u || args->dim_stride == 0u) {
-        return;
-    }
+namespace {
+
+// Specialize once per group so the generic matrix loop never carries the
+// fourteen projection and column-scale tables across the loop back edge.
+template <bool use_xc, bool xc_col>
+LYNX_NOINLINE void encode_group(const ClayEncodeGroupQ4Args* args,
+                                const uint8_t cs_v[4], const uint8_t cs_d[4]) noexcept {
     const std::size_t len      = args->len;
     const std::size_t sub_b    = args->subpacket_bytes;
     const uint32_t    alpha    = args->alpha;
@@ -459,20 +464,21 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
         (has_perm ? static_cast<uint32_t>(args->slot_perm[3]) : 3u) * s
     };
 
-    const bool xc1 = (real_cnt == 4u) && neon_is_xor_conv1(args->h_grp);
-    uint8_t cs_v[4]{}, cs_d[4]{};
-    const bool xc_col = (!xc1 && real_cnt == 4u) && neon_is_col_scaled_xorconv1(args->h_grp, cs_v, cs_d);
-    const bool use_xc = xc1 || xc_col;
     const uint8_t b_c = xc_col ? static_cast<uint8_t>(cs_v[1] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
     const uint8_t c_c = xc_col ? static_cast<uint8_t>(cs_v[2] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
     const uint8_t d_c = xc_col ? cs_v[3] : args->h_grp[0][3];
-    const uint8x16_t lo_B = use_xc ? neon_load_lo(b_c) : zero, hi_B = use_xc ? neon_load_hi(b_c) : zero;
-    const uint8x16_t lo_C = use_xc ? neon_load_lo(c_c) : zero, hi_C = use_xc ? neon_load_hi(c_c) : zero;
-    const uint8x16_t lo_D = use_xc ? neon_load_lo(d_c) : zero, hi_D = use_xc ? neon_load_hi(d_c) : zero;
-    const uint8x16_t lo_d0 = xc_col ? neon_load_lo(cs_d[0]) : zero, hi_d0 = xc_col ? neon_load_hi(cs_d[0]) : zero;
-    const uint8x16_t lo_d1 = xc_col ? neon_load_lo(cs_d[1]) : zero, hi_d1 = xc_col ? neon_load_hi(cs_d[1]) : zero;
-    const uint8x16_t lo_d2 = xc_col ? neon_load_lo(cs_d[2]) : zero, hi_d2 = xc_col ? neon_load_hi(cs_d[2]) : zero;
-    const uint8x16_t lo_d3 = xc_col ? neon_load_lo(cs_d[3]) : zero, hi_d3 = xc_col ? neon_load_hi(cs_d[3]) : zero;
+    // Keep the six reused projection tables resident. Load the column
+    // scales only when their inputs are ready, limiting peak register pressure.
+    const auto scale = [&](uint8x16_t x, unsigned col) noexcept {
+        const auto* tables = &lynx_internal::kGf8Tables;
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        __asm__ volatile("" : "+r"(tables) : "w"(x));
+#endif
+        const auto idx = cs_d[col];
+        auto scaled = neon_mul_vec(x, vld1q_u8(tables->lo[idx]), vld1q_u8(tables->hi[idx]), mask_0f);
+        LYNX_FORCE_VEC_REG(scaled);
+        return scaled;
+    };
 
     const uint32_t n_fib_tot  = alpha >> 2u;
     const uint32_t fib_beg    = args->fiber_begin;
@@ -505,6 +511,13 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
             std::size_t i = 0u;
             if (real_cnt == 4u) {
                 for (; len - i >= 16u; i += 16u) {
+                    const auto* projection = &lynx_internal::kGf8Tables;
+#if defined(__clang__) && defined(__aarch64__)
+                    if constexpr (xc_col) __asm__ volatile("" : "+r"(projection));
+#endif
+                    const uint8x16_t lo_B = use_xc ? vld1q_u8(projection->lo[b_c]) : zero, hi_B = use_xc ? vld1q_u8(projection->hi[b_c]) : zero;
+                    const uint8x16_t lo_C = use_xc ? vld1q_u8(projection->lo[c_c]) : zero, hi_C = use_xc ? vld1q_u8(projection->hi[c_c]) : zero;
+                    const uint8x16_t lo_D = use_xc ? vld1q_u8(projection->lo[d_c]) : zero, hi_D = use_xc ? vld1q_u8(projection->hi[d_c]) : zero;
                     /* C5: Fused single-pass triangular couple + project5/rc4 (eliminates fb[12] temp array). */
                     uint8x16_t u10, u01, u20, u02, u30, u03;
                     neon_couple_pair_vecs(vld1q_u8(in_p[1][0] + i), vld1q_u8(in_p[0][1] + i), c, poly, lo_c, hi_c, mask_0f, u10, u01);
@@ -512,13 +525,13 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
                     neon_couple_pair_vecs(vld1q_u8(in_p[3][0] + i), vld1q_u8(in_p[0][3] + i), c, poly, lo_c, hi_c, mask_0f, u30, u03);
                     uint8x16_t d00 = vld1q_u8(in_p[0][0] + i);
                     if (xc_col) {
-                        d00 = neon_mul_vec(d00, lo_d0, hi_d0, mask_0f);
-                        u10 = neon_mul_vec(u10, lo_d0, hi_d0, mask_0f);
-                        u20 = neon_mul_vec(u20, lo_d0, hi_d0, mask_0f);
-                        u30 = neon_mul_vec(u30, lo_d0, hi_d0, mask_0f);
-                        u01 = neon_mul_vec(u01, lo_d1, hi_d1, mask_0f);
-                        u02 = neon_mul_vec(u02, lo_d2, hi_d2, mask_0f);
-                        u03 = neon_mul_vec(u03, lo_d3, hi_d3, mask_0f);
+                        d00 = scale(d00, 0);
+                        u10 = scale(u10, 0);
+                        u20 = scale(u20, 0);
+                        u30 = scale(u30, 0);
+                        u01 = scale(u01, 1);
+                        u02 = scale(u02, 2);
+                        u03 = scale(u03, 3);
                     }
                     if (use_xc) {
                         neon_project5_plane(bp_u[0], len, i, accum, d00, u01, u02, u03, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
@@ -531,11 +544,11 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
                     neon_couple_pair_vecs(vld1q_u8(in_p[3][1] + i), vld1q_u8(in_p[1][3] + i), c, poly, lo_c, hi_c, mask_0f, u31, u13);
                     uint8x16_t d11 = vld1q_u8(in_p[1][1] + i);
                     if (xc_col) {
-                        d11 = neon_mul_vec(d11, lo_d1, hi_d1, mask_0f);
-                        u21 = neon_mul_vec(u21, lo_d1, hi_d1, mask_0f);
-                        u31 = neon_mul_vec(u31, lo_d1, hi_d1, mask_0f);
-                        u12 = neon_mul_vec(u12, lo_d2, hi_d2, mask_0f);
-                        u13 = neon_mul_vec(u13, lo_d3, hi_d3, mask_0f);
+                        d11 = scale(d11, 1);
+                        u21 = scale(u21, 1);
+                        u31 = scale(u31, 1);
+                        u12 = scale(u12, 2);
+                        u13 = scale(u13, 3);
                     }
                     if (use_xc) {
                         neon_project5_plane(bp_u[1], len, i, accum, u10, d11, u12, u13, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
@@ -548,10 +561,10 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
                     uint8x16_t d22 = vld1q_u8(in_p[2][2] + i);
                     uint8x16_t d33 = vld1q_u8(in_p[3][3] + i);
                     if (xc_col) {
-                        d22 = neon_mul_vec(d22, lo_d2, hi_d2, mask_0f);
-                        u32 = neon_mul_vec(u32, lo_d2, hi_d2, mask_0f);
-                        u23 = neon_mul_vec(u23, lo_d3, hi_d3, mask_0f);
-                        d33 = neon_mul_vec(d33, lo_d3, hi_d3, mask_0f);
+                        d22 = scale(d22, 2);
+                        u32 = scale(u32, 2);
+                        u23 = scale(u23, 3);
+                        d33 = scale(d33, 3);
                     }
                     if (use_xc) {
                         neon_project5_plane(bp_u[2], len, i, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
@@ -650,6 +663,23 @@ LYNX_NOINLINE void clay_encode_group_q4_neon(
             }
         }
     }
+}
+
+} // namespace
+
+LYNX_NOINLINE void clay_encode_group_q4_neon(
+    const ClayEncodeGroupQ4Args* args) noexcept {
+    if (!args || args->len == 0u || args->real_cnt == 0u || args->real_cnt > 4u ||
+        args->alpha < 4u || args->dim_stride == 0u) {
+        return;
+    }
+    const uint32_t real_cnt = args->real_cnt;
+    const bool xc1 = (real_cnt == 4u) && neon_is_xor_conv1(args->h_grp);
+    uint8_t cs_v[4]{}, cs_d[4]{};
+    const bool xc_col = (!xc1 && real_cnt == 4u) && neon_is_col_scaled_xorconv1(args->h_grp, cs_v, cs_d);
+    if (xc_col) encode_group<true, true>(args, cs_v, cs_d);
+    else if (xc1) encode_group<true, false>(args, cs_v, cs_d);
+    else encode_group<false, false>(args, cs_v, cs_d);
 }
 
 LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
@@ -806,7 +836,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
                 lg.reserved0    = static_cast<uint8_t>(lg.reserved0 | 1u);
                 lg.fiber_begin  = fidx;
                 lg.fiber_end    = fidx + 1u;
-                clay_encode_group_q4_neon(&lg);
+                (clay_encode_group_q4_neon)(&lg);
             }
             if (fargs->uncouple != nullptr) {
                 ClayUncoupleParityQ4Args lu = *fargs->uncouple;
@@ -819,20 +849,14 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
                 lu.reserved[0]   = static_cast<uint8_t>(lu.reserved[0] | 1u);
                 lu.fiber_begin   = fidx;
                 lu.fiber_end     = fidx + 1u;
-                clay_uncouple_parity_q4_neon(&lu);
+                (clay_uncouple_parity_q4_neon)(&lu);
             } else if (fargs->verify_nonzero != nullptr) {
-                uint64_t nz = 0u;
-                const std::size_t tot = 16u * slen;
-                std::size_t k = 0u;
-                for (; tot - k >= 8u; k += 8u) {
-                    uint64_t v = 0u;
-                    std::memcpy(&v, fbuf + k, 8u);
-                    nz |= v;
+                // Four planes by four rows, exactly slen full vectors.
+                uint8x16_t nz = vdupq_n_u8(0u);
+                for (std::size_t k = 0; k < slen; ++k) {
+                    nz = vorrq_u8(nz, vld1q_u8(fbuf + 16u * k));
                 }
-                for (; k < tot; ++k) {
-                    nz |= fbuf[k];
-                }
-                if (nz != 0u) {
+                if (vmaxvq_u8(nz) != 0u) {
                     *fargs->verify_nonzero = 1u;
                     return;
                 }
@@ -1175,4 +1199,7 @@ LYNX_NOINLINE void clay_uncouple_pair_q4_neon(
     }
 }
 
+#if defined(LYNX_ARM_SHA3_LEAF)
+} // namespace arm_sha3
+#endif
 } // namespace lynx_clay

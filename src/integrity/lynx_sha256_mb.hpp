@@ -38,6 +38,11 @@ void sha256_compress_x16_avx512(
     std::size_t          num_blocks) noexcept;
 #endif
 
+#if defined(LYNX_HAS_ARM_SHA2)
+void sha256_arm_sha2(uint32_t state[8], const uint8_t* data, std::size_t count) noexcept;
+void sha256_x4_arm_sha2(uint32_t* state, const uint8_t* const data[], std::size_t count) noexcept;
+#endif
+
 #if defined(LYNX_HAS_NEON_KERNELS)
 void sha256_compress_x4_neon(
     uint32_t             state[8][4],

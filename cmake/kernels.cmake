@@ -47,6 +47,19 @@ if(LYNX_ARCH_ARM64)
         src/kernels/kernels_neon.cpp
         src/integrity/lynx_sha256_neon.cpp
     )
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        lynx_add_sources(ISA ARM_SHA2 src/integrity/lynx_sha256_arm_sha2.cpp)
+        lynx_add_sources(ISA ARM_SHA3
+            src/kernels/kernels_arm_sha3.cpp
+            src/profiles/clay/clay_kernels_arm_sha3.cpp
+            src/profiles/clay_r6/clay_r6_kernels_arm_sha3.cpp
+        )
+        foreach(_target IN ITEMS lynx lynx_shared)
+            if(TARGET ${_target})
+                target_compile_definitions(${_target} PRIVATE LYNX_HAS_ARM_SHA2=1 LYNX_HAS_ARM_SHA3=1)
+            endif()
+        endforeach()
+    endif()
     target_compile_definitions(lynx PRIVATE LYNX_HAS_NEON_KERNELS=1)
     if(TARGET lynx_shared)
         target_compile_definitions(lynx_shared PRIVATE LYNX_HAS_NEON_KERNELS=1)

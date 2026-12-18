@@ -2,11 +2,15 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 
-"""Zero-dependency ELF x86-64 ISA purity, scalar purity, COMDAT/init_array,
+"""Zero-dependency ELF x86-64 and AArch64 ISA purity, scalar purity, COMDAT/init_array,
 Hooks-OFF & C11 ABI auditor for Lynx.
 
-Verifies Lynx x86-64 ELF build artifacts against strict zero-SIGILL per-TU ISA
+Verifies Lynx x86-64 and AArch64 ELF build artifacts against strict zero-SIGILL per-TU ISA
 isolation and 47-symbol C11 ABI export contracts:
+
+AArch64 requires general registers in baseline and scalar code, ARMv8-A
+AdvSIMD in NEON, and allows SHA-256 or EOR3/BCAX only in their respective
+optional leaves. The object audit checks innermost loops for Q spills.
 
 1. Repo-relative manifest classification of every library object under
    ``CMakeFiles/{lynx,lynx_shared}.dir`` using ``lynx_add_sources(ISA ...)``
@@ -46,7 +50,7 @@ isolation and 47-symbol C11 ABI export contracts:
    - Zero C++ exception / RTTI / ``atomic_wait`` / static-guard dynamic imports.
 7. Section-aware linked-ELF verification (``--check-linked-elfs`` / additive
    ``--linked-elf`` which auto-enables linked auditing):
-   - Requires every linked binary to be x86-64 ``ET_EXEC`` or ``ET_DYN`` (rejects ``ET_REL``).
+   - Requires every linked binary to match the build architecture and be ``ET_EXEC`` or ``ET_DYN`` (rejects ``ET_REL``).
    - Tracks ALL library symbols (including ``BASELINE`` and ``SCALAR``) with
      stepwise right-to-left nearest-parent clone resolution.
 8. Built-in ``--self-test`` validating real assembler-derived instruction encodings,
@@ -268,7 +272,7 @@ READELF_VERSYM_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(.*)$")
 READELF_VERSYM_ENTRY_RE = re.compile(r"(\d+)(h?)\s*\(([^)]+)\)")
 
 VALID_TIERS = frozenset({
-    "BASELINE", "SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON",
+    "BASELINE", "SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON", "ARM_SHA2", "ARM_SHA3",
 })
 
 CRT_TEXT_SKIP_SYMS = frozenset({
@@ -656,18 +660,7 @@ def object_source_relpath(obj_path: Path, target_root: Path) -> str:
     return rel
 
 
-def audit_object(
-    obj_path: Path,
-    target_name: str,
-    tier: str,
-    errors: List[str],
-    verbose: bool,
-) -> Tuple[int, int]:
-    rel_label = f"{target_name}/{obj_path.name}"
-    if not verify_x86_64_elf(obj_path):
-        errors.append(f"{rel_label}: expected x86-64 ELF object")
-        return 0, 0
-
+def audit_sections(obj_path: Path, rel_label: str, tier: str, errors: List[str]) -> None:
     sec = run_cmd(["readelf", "-SW", str(obj_path)])
     if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
         errors.append(f"{rel_label} ({tier}): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
@@ -688,6 +681,20 @@ def audit_object(
             errors.append(f"{rel_label} ({tier}): weak/unique FUNC symbol: {line.strip()}")
             break
 
+
+def audit_object(
+    obj_path: Path,
+    target_name: str,
+    tier: str,
+    errors: List[str],
+    verbose: bool,
+) -> Tuple[int, int]:
+    rel_label = f"{target_name}/{obj_path.name}"
+    if not verify_x86_64_elf(obj_path):
+        errors.append(f"{rel_label}: expected x86-64 ELF object")
+        return 0, 0
+
+    audit_sections(obj_path, rel_label, tier, errors)
     dis = run_cmd(["objdump", "-d", "--show-raw-insn", "--insn-width=16", str(obj_path)])
     insn_count = 0
     bad_count = 0
@@ -811,26 +818,28 @@ def scan_avx512_hot_loop_zmm_spills(
     return spills
 
 
-def verify_arm64_rel_elf(path: Path) -> bool:
+def verify_arm64_elf(path: Path, linked: bool = False) -> bool:
     if not path.is_file():
         return False
-    hdr = path.read_bytes()[:20]
+    with path.open("rb") as f:
+        hdr = f.read(20)
     if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
         return False
     ei_class = hdr[4]
     ei_data = hdr[5]
     e_type = int.from_bytes(hdr[16:18], "little")
     e_machine = int.from_bytes(hdr[18:20], "little")
-    return ei_class == 2 and ei_data == 1 and e_type == 1 and e_machine == 183
+    return ei_class == 2 and ei_data == 1 and e_type in ((2, 3) if linked else (1,)) and e_machine == 183
 
 
 def find_arm64_objdump() -> Optional[str]:
     for cand in (
+        "aarch64-linux-gnu-objdump",
         "llvm-objdump-20",
         "llvm-objdump",
         "llvm-objdump-19",
         "llvm-objdump-18",
-        "aarch64-linux-gnu-objdump",
+        "objdump",  # Native binutils without a target-prefixed alias
     ):
         found = shutil.which(cand)
         if found is not None:
@@ -869,61 +878,145 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
     return None
 
 
-def audit_arm64_object(obj_path: Path, errors: List[str], verbose: bool) -> Tuple[int, int]:
+ARM_TIERS = {"NEON", "ARM_SHA2", "ARM_SHA3"}
+ARM_VECTOR = re.compile(r"\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b")
+ARM_Q_STACK = re.compile(r"^(?:ld|st)(?:p|r|ur|np)\s+q\d+,.*?\[(sp|x29)\b")
+
+
+def check_arm_instruction(tier: str, mnem: str, ops: str) -> Optional[str]:
+    if tier in ("BASELINE", "SCALAR") and (ARM_VECTOR.search(ops) or re.search(r"\b(?:fpcr|fpsr)\b", ops)):
+        return "FP/AdvSIMD in general-register-only TU"
+    if not FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
+        if tier == "ARM_SHA2" and mnem in ("sha256h", "sha256h2", "sha256su0", "sha256su1"):
+            return None
+        if tier == "ARM_SHA3" and mnem in ("eor3", "bcax"):
+            return None
+    return check_arm64_neon_instruction(mnem, ops)
+
+
+def arm_loop_spills(code: Dict[int, str]) -> List[str]:
+    """Find direct Q stack accesses in innermost natural loops of one function."""
+    if not code:
+        return []
+    # Build basic blocks first. A backward jump to an epilogue is not a loop.
+    start = min(code)
+    heads = {start}
+    edges: Dict[int, List[int]] = {}
+    for pc, ins in code.items():
+        branch = re.match(r"^(b(?:\.\w+)?|[ct]bn?z)\s+.*?\b(?:0x)?([0-9a-f]+)$", ins)
+        if branch:
+            targets = [int(branch[2], 16)]
+            if branch[1] != "b":
+                targets.append(pc + 4)
+        elif ins.split()[0] in ("ret", "br"):
+            targets = []
+        else:
+            continue
+        edges[pc] = [t for t in targets if t in code]
+        heads.update(edges[pc])
+        if pc + 4 in code:
+            heads.add(pc + 4)
+    pred: Dict[int, Set[int]] = {h: set() for h in heads}
+    stack: Dict[int, List[str]] = {}
+    frame = any(re.match(r"(?:mov|add)\s+x29, sp", ins) for ins in code.values())
+    for pc, ins in code.items():
+        if pc in heads:
+            block = pc
+        for t in edges.get(pc, [pc + 4]):
+            if t in heads:
+                pred[t].add(block)
+        access = ARM_Q_STACK.match(ins)
+        if access and (access[1] == "sp" or frame):
+            stack.setdefault(block, []).append(f"{pc:x}: {ins}")
+    if not stack:
+        return []
+    dom = {h: ({h} if h == start else set(heads)) for h in heads}
+    changed = True
+    while changed:
+        changed = False
+        for h in sorted(heads - {start}):
+            new = {h}
+            if pred[h]:
+                new.update(set.intersection(*(dom[t] for t in pred[h])))
+            if new != dom[h]:
+                dom[h] = new
+                changed = True
+    loops = []
+    for h in heads:
+        for tail in pred[h]:
+            if h not in dom[tail]:
+                continue
+            body = {h}
+            todo = [tail]
+            while todo:
+                block = todo.pop()
+                if block not in body:
+                    body.add(block)
+                    todo.extend(pred[block])
+            loops.append(body)
+    return [line for loop in loops if not any(other < loop for other in loops)
+            for block in sorted(loop) for line in stack.get(block, [])]
+
+
+def audit_arm_disassembly(label: str, dis: str, default: str, errors: List[str],
+                          symbols: Optional[Dict[str, str]] = None) -> Tuple[int, int]:
+    normalized = {normalize_clone_name(k): v for k, v in (symbols or {}).items()}
+    count = bad = 0
+    tier = default
+    name = "<unnamed>"
+    code: Dict[int, str] = {}
+    for line in dis.splitlines() + ["0 <end>:"]:
+        sym = SYM_HDR_RE.match(line)
+        if sym:
+            if symbols is None and tier in ARM_TIERS:
+                for spill in arm_loop_spills(code):
+                    bad += 1
+                    if bad <= 5:
+                        errors.append(f"{label} ({tier}): inner-loop Q stack access in {name}: {spill}")
+            code = {}
+            name = sym[1].split("@@")[0]
+            if symbols is not None:
+                tier = resolve_symbol_tier(name, symbols, normalized, set(), default)
+            continue
+        m = ARM64_INSN_RE.match(line)
+        if not m:
+            continue
+        mnemonic = m[2]
+        ops = (m[3] or "").split("//")[0].split("<")[0].strip()
+        code[int(m[1], 16)] = f"{mnemonic} {ops}"
+        count += 1
+        # Hex branch targets and literal addresses can look like d0 or b12.
+        operands = re.sub(r"(?:^|,\s*)(?:0x)?[0-9a-f]+$", "", ops) if "<" in line else ops
+        reason = check_arm_instruction(tier, mnemonic, operands)
+        if reason:
+            bad += 1
+            if bad <= 5:
+                errors.append(f"{label} ({tier}): {reason} in {name}: {line.strip()}")
+    if not count:
+        errors.append(f"{label}: decoded 0 ARM64 instructions")
+    return count, bad
+
+
+def audit_arm64_object(obj_path: Path, errors: List[str], verbose: bool, tier: str = "NEON") -> Tuple[int, int]:
     label = f"arm64/{obj_path.name}"
     if not obj_path.is_file():
         errors.append(f"{label}: --arm64-obj file does not exist: {obj_path}")
         return 0, 1
-    if not verify_arm64_rel_elf(obj_path):
+    if not verify_arm64_elf(obj_path):
         errors.append(f"{label}: expected EM_AARCH64 (183) 64-bit little-endian ET_REL ELF object")
         return 0, 1
 
-    sec = run_cmd(["readelf", "-SW", str(obj_path)])
-    if re.search(r"\.(?:gnu\.lto_|llvm\.lto)\S*", sec):
-        errors.append(f"{label} (NEON): contains LTO bitcode section (.gnu.lto_/.llvm.lto)")
-    if re.search(r"\.(?:init_array|preinit_array|ctors)\b|\b(?:INIT_ARRAY|PREINIT_ARRAY)\b", sec):
-        errors.append(f"{label} (NEON): contains static constructor (.init_array/SHT_INIT_ARRAY/.ctors)")
-
-    grp = run_cmd(["readelf", "-gW", str(obj_path)])
-    for line in grp.splitlines():
-        if ".text" in line:
-            errors.append(f"{label} (NEON): executable .text COMDAT group: {line.strip()}")
-            break
-    syms = run_cmd(["readelf", "-Ws", str(obj_path)])
-    for line in syms.splitlines():
-        parts = line.split()
-        if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
-            errors.append(f"{label} (NEON): weak/unique FUNC symbol: {line.strip()}")
-            break
-
+    audit_sections(obj_path, label, tier, errors)
     dis_tool = find_arm64_objdump()
     if dis_tool is None:
-        errors.append(f"{label} (NEON): no ARM64 disassembler (llvm-objdump / aarch64-linux-gnu-objdump) found")
+        errors.append(f"{label} ({tier}): no ARM64 disassembler (llvm-objdump / aarch64-linux-gnu-objdump) found")
         return 0, 1
 
     dis = run_cmd([dis_tool, "-d", str(obj_path)])
-    insn_count = 0
-    bad_count = 0
-    for line in dis.splitlines():
-        m = ARM64_INSN_RE.match(line)
-        if not m:
-            continue
-        mnem = m.group(2)
-        operands = (m.group(3) or "").split("//")[0].split("<")[0].strip()
-        insn_count += 1
-        reason = check_arm64_neon_instruction(mnem, operands)
-        if reason is not None:
-            bad_count += 1
-            if bad_count <= 5:
-                errors.append(f"{label} (NEON): {reason}: {line.strip()}")
-
-    if insn_count == 0:
-        errors.append(f"{label} (NEON): decoded 0 ARM64 instructions")
-        bad_count += 1
-
+    count, bad = audit_arm_disassembly(label, dis, tier, errors)
     if verbose:
-        print(f"  [{'NEON':11s}] {label:42s} insns={insn_count:7d} violations={bad_count}")
-    return insn_count, bad_count
+        print(f"  [{tier:11s}] {label:42s} insns={count:7d} violations={bad}")
+    return count, bad
 
 
 def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int:
@@ -944,6 +1037,7 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int
 def parse_shared_readelf(
     dynsym_text: str,
     version_text: str,
+    arm64: bool = False,
 ) -> Tuple[List[str], List[str], List[str], bool, List[str]]:
     """Fail-closed ELF dynamic export & GNU symbol-version parser using readelf --dyn-syms -W and -V -W."""
     ver_section = ""
@@ -1029,6 +1123,10 @@ def parse_shared_readelf(
                 bad_undef.append(undef_base)
             continue
 
+        # AArch64 GNU ld includes local section descriptors in .dynsym.
+        if arm64 and bind == "LOCAL" and sym_type == "SECTION" and ndx.isdigit():
+            continue
+
         # Ignore linker-generated data markers ONLY for NOTYPE/OBJECT and unversioned names.
         if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
             continue
@@ -1105,7 +1203,7 @@ def audit_shared_library(
     dynsym_text = run_cmd(["readelf", "--dyn-syms", "-W", str(so_path)])
     version_text = run_cmd(["readelf", "-V", "-W", str(so_path)])
     defined_lynx, non_lynx, bad_undef, has_valid_verdef, ver_errors = parse_shared_readelf(
-        dynsym_text, version_text
+        dynsym_text, version_text, arm64=verify_arm64_elf(so_path, linked=True)
     )
 
     if not has_valid_verdef:
@@ -1235,7 +1333,15 @@ def audit_linked_elf(
     errors: List[str],
     verbose: bool,
     is_library_so: bool,
+    arm: bool = False,
 ) -> int:
+    if arm:
+        if not verify_arm64_elf(elf_path, linked=True):
+            errors.append(f"{elf_path}: expected AArch64 ET_EXEC or ET_DYN")
+            return 0
+        dis = run_cmd([find_arm64_objdump() or "objdump", "-d", "-C", str(elf_path)])
+        default = "BASELINE" if is_library_so else "HOST_BASELINE"
+        return audit_arm_disassembly(elf_path.name, dis, default, errors, sym_to_tier)[0]
     elf_err = verify_x86_64_linked_elf(elf_path)
     if elf_err is not None:
         errors.append(f"{elf_path.name}: {elf_err}")
@@ -1257,6 +1363,29 @@ def audit_linked_elf(
 
 def run_self_test() -> int:
     failures: List[str] = []
+
+    for tier, mnemonic, ops, legal in (
+        ("BASELINE", "ldr", "d31, [sp]", False),
+        ("BASELINE", "mrs", "x0, fpcr", False),
+        ("SCALAR", "ptrue", "p1.b", False),
+        ("ARM_SHA2", "aese", "v1.16b, v2.16b", False),
+        ("SCALAR", "add", "v1.4s, v2.4s, v3.4s", False),
+        ("ARM_SHA2", "sha256h", "q1, q2, v0.4s", True),
+        ("ARM_SHA2", "eor3", "v1.16b, v2.16b, v3.16b, v4.16b", False),
+        ("ARM_SHA3", "eor3", "v1.16b, v2.16b, v3.16b, v4.16b", True),
+        ("ARM_SHA3", "sha256su0", "v1.4s, v2.4s", False),
+        ("ARM_SHA3", "eor3", "z1.d, z1.d, z2.d, z3.d", False),
+    ):
+        if (check_arm_instruction(tier, mnemonic, ops) is None) != legal:
+            failures.append(f"{tier} ARM instruction check: {mnemonic}")
+    if not arm_loop_spills({0: "ldr q1, [sp]", 4: "cbnz x0, 0"}):
+        failures.append("missed ARM Q spill")
+    if not arm_loop_spills({0: "mov x29, sp", 4: "stp q0, q1, [x29, #32]", 8: "b.ne 4"}):
+        failures.append("missed ARM frame-pointer Q spill")
+    if arm_loop_spills({0: "mov x29, x0", 4: "ldp q0, q1, [x29]", 8: "b.ne 4"}):
+        failures.append("ARM general register x29 mistaken for a frame pointer")
+    if arm_loop_spills({0: "str q1, [sp]", 4: "add x0, x0, x1", 8: "b.ne 4"}):
+        failures.append("ARM prologue outside loop")
 
     def expect_ok(tier: str, raw: List[int], mnem: str, code: str, label: str) -> None:
         res = check_instruction(tier, raw, mnem, code)
@@ -1697,7 +1826,7 @@ def run_self_test() -> int:
         return 1
 
     print(
-        "PASS: audit_isa.py --self-test clean (all 7 ISA tiers, strict 0-SIMD BASELINE/SCALAR, "
+        "PASS: audit_isa.py --self-test clean (x86-64 and AArch64 tiers, strict 0-SIMD BASELINE/SCALAR, "
         "AVX-512CD/ER/PF/4FMAPS/4VNNIW/FP16-suffixes/AMD-XOP/AMX-tilecfg/emms, stepwise nested clone tiers, "
         "readelf --dyn-syms/-V LYNX_1.0 checks, and config consistency verified)."
     )
@@ -1739,6 +1868,15 @@ def run_audit(args: argparse.Namespace) -> int:
             return 2
 
     build_dir_arg = args.build_dir or args.build_dir_pos
+    if build_dir_arg is None and args.arm64_obj and not (
+            args.config or args.hooks_off or args.require_shared or args.check_linked_elfs):
+        problems: List[str] = []
+        count = sum(audit_arm64_object(o, problems, args.verbose)[0] for o in args.arm64_obj)
+        if problems:
+            print("\n".join(problems), file=sys.stderr)
+            return 1
+        print(f"PASS: {len(args.arm64_obj)} NEON objects, {count} ARMv8.0-A instructions")
+        return 0
     if build_dir_arg is None:
         print("ERROR: specify build directory via --build-dir <DIR> or positional <DIR>", file=sys.stderr)
         return 2
@@ -1751,7 +1889,7 @@ def run_audit(args: argparse.Namespace) -> int:
     manifest = parse_tu_manifest(source_dir)
     expected_baseline = sorted(k for k, v in manifest.items() if v == "BASELINE")
     expected_scalar = sorted(k for k, v in manifest.items() if v == "SCALAR")
-    expected_x86_simd = sorted(k for k, v in manifest.items() if v not in ("BASELINE", "SCALAR", "NEON"))
+    expected_x86_simd = sorted(k for k, v in manifest.items() if v not in ARM_TIERS | {"BASELINE", "SCALAR"})
     if len(expected_baseline) < 5:
         print(
             f"ERROR: expected >=5 baseline TUs in CMake manifest, parsed {len(expected_baseline)}: {expected_baseline}",
@@ -1791,6 +1929,9 @@ def run_audit(args: argparse.Namespace) -> int:
     if "lynx" not in objs_by_target:
         errors.append(f"Missing required static object directory CMakeFiles/lynx.dir under {build_dir}")
 
+    arm = verify_arm64_elf(next(obj for _, objs in objs_by_target.values() for obj in objs))
+    arch = "AArch64" if arm else "x86-64"
+    expected_simd = sorted(k for k, v in manifest.items() if v in ARM_TIERS) if arm else expected_x86_simd
     for target_name, (target_root, objs) in sorted(objs_by_target.items()):
         seen_relpaths: Set[str] = set()
         seen_baseline: Set[str] = set()
@@ -1807,10 +1948,13 @@ def run_audit(args: argparse.Namespace) -> int:
             if tier is None:
                 errors.append(f"Unclassified library object file ({target_name}, rel='{rel_src}'): {obj}")
                 continue
-            if tier == "NEON":
-                errors.append(f"Unexpected NEON object in x86-64 build ({target_name}): {obj}")
+            if tier not in ("BASELINE", "SCALAR") and (tier in ARM_TIERS) != arm:
+                errors.append(f"Unexpected {tier} object in {arch} build ({target_name}): {obj}")
                 continue
-            insns, _ = audit_object(obj, target_name, tier, errors, args.verbose)
+            if arm:
+                insns, _ = audit_arm64_object(obj, errors, args.verbose, tier)
+            else:
+                insns, _ = audit_object(obj, target_name, tier, errors, args.verbose)
             total_insns += insns
             objs_by_tier.setdefault(tier, []).append(obj)
             if tier == "BASELINE":
@@ -1829,9 +1973,9 @@ def run_audit(args: argparse.Namespace) -> int:
         missing_scalar = sorted(set(expected_scalar) - seen_scalar)
         if missing_scalar:
             errors.append(f"Missing expected SCALAR TUs in target '{target_name}': {missing_scalar}")
-        missing_simd = sorted(set(expected_x86_simd) - seen_simd)
+        missing_simd = sorted(set(expected_simd) - seen_simd)
         if missing_simd:
-            errors.append(f"Missing expected x86-64 SIMD leaf TUs in target '{target_name}': {missing_simd}")
+            errors.append(f"Missing expected {arch} SIMD leaf TUs in target '{target_name}': {missing_simd}")
 
     # Mandatory static archive liblynx.a presence, 1-to-1 membership & byte-for-byte SHA-256 parity.
     a_path = find_artifact(build_dir, "liblynx.a", resolved_cfg)
@@ -1919,7 +2063,7 @@ def run_audit(args: argparse.Namespace) -> int:
                 continue
             add_linked_target(elf, False)
         for elf, is_lib_so in linked_targets:
-            audit_linked_elf(elf, sym_to_tier, errors, args.verbose, is_lib_so)
+            audit_linked_elf(elf, sym_to_tier, errors, args.verbose, is_lib_so, arm)
             linked_elfs_checked += 1
         if linked_elfs_checked == 0:
             errors.append(
@@ -1948,13 +2092,13 @@ def run_audit(args: argparse.Namespace) -> int:
     )
     targets_msg = ",".join(sorted(objs_by_target.keys()))
     print(
-        f"PASS: Lynx x86-64 ELF ISA audit clean ({build_dir}, targets=[{targets_msg}], liblynx.a=verified) — "
+        f"PASS: Lynx {arch} ELF ISA audit clean ({build_dir}, targets=[{targets_msg}], liblynx.a=verified) — "
         f"baseline_TUs={len(expected_baseline)}/{len(expected_baseline)} "
-        f"({baseline_obj_count} objs, strict 0 XMM/MMX/SIMD/tzcnt/popcnt), "
+        f"({baseline_obj_count} objs, strict 0 SIMD), "
         f"scalar_TUs={len(expected_scalar)}/{len(expected_scalar)} "
-        f"({scalar_obj_count} objs, strict 0 XMM/MMX/SIMD), "
-        f"simd_leaves={len(expected_x86_simd)}/{len(expected_x86_simd)} "
-        f"({simd_obj_count} objs, 0 AVX-512CD/ER/PF/FP16/vpermb/vaes/popcnt, 0 hot-loop %zmm spills)"
+        f"({scalar_obj_count} objs, strict 0 SIMD), "
+        f"simd_leaves={len(expected_simd)}/{len(expected_simd)} "
+        f"({simd_obj_count} objs, 0 forbidden instructions or hot-loop spills)"
         f"{arm64_msg}, "
         f"0 .text COMDAT & 0 weak FUNC across all TUs, 0 .init_array, "
         f"{hooks_msg}, {abi_msg}, {linked_msg}, {total_insns:,} insns scanned."
@@ -1964,7 +2108,7 @@ def run_audit(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit Lynx x86-64 ELF baseline/scalar/SIMD ISA purity, Hooks-OFF hygiene & C11 ABI."
+        description="Audit Lynx x86-64/AArch64 ELF baseline/scalar/SIMD ISA purity, Hooks-OFF hygiene & C11 ABI."
     )
     parser.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     parser.add_argument("--build-dir", type=Path, default=None, help="CMake build directory to audit.")

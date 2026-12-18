@@ -8,6 +8,11 @@
 
 #include <cstdint>
 #include <cstdio>
+#if defined(__linux__) && defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#include <cstdlib>
+#endif
 
 namespace {
 
@@ -62,6 +67,19 @@ bool expect_mask(uint32_t got, uint32_t want, const char* label) {
 } // namespace
 
 int main() {
+#if defined(__linux__) && defined(__aarch64__)
+    const auto caps = getauxval(AT_HWCAP);
+    const bool neon = (caps & HWCAP_ASIMD) != 0;
+    if (lynx_internal::isa_is_supported(LYNX_ISA_NEON) != neon) return 1;
+#ifdef HWCAP_SHA2
+    if (lynx_internal::arm_has_sha2() != (neon && (caps & HWCAP_SHA2))) return 1;
+#endif
+#ifdef HWCAP_SHA3
+    if (lynx_internal::arm_has_sha3() != (neon && (caps & HWCAP_SHA3))) return 1;
+#endif
+    if (std::getenv("LYNX_TEST_BASE_NEON") &&
+        (lynx_internal::arm_has_sha2() || lynx_internal::arm_has_sha3())) return 1;
+#endif
     const uint32_t all_l1_gnu =
         kSse3 | kPclmul | kSsse3 | kFma | kSse41 | kSse42 | kOsxsave | kAvx | kF16c;
     const uint32_t all_l1_msvc = all_l1_gnu | kMovbe | kPopcnt;

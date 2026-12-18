@@ -188,6 +188,13 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
                                            LynxResult*                       out_preverified_parity_rc  = nullptr,
                                            const T16ErasureDecodePlan*       pre_plan                   = nullptr) noexcept;
 
+// For callers that already validated the full repair workspace and carved
+// the 80 x 16 helper grid out of it. Each core checks its own remaining size.
+decltype(t16_repair_single_planes_simd) t16_repair_single_planes_core;
+decltype(t16_repair_two_cross_group_planes_simd) t16_repair_two_cross_group_planes_core;
+decltype(t16_repair_two_same_group_planes_simd) t16_repair_two_same_group_planes_core;
+decltype(t16_repair_distinct_groups_planes_simd) t16_repair_distinct_groups_planes_core;
+
 } // namespace detail
 } // namespace cyclic
 } // namespace lynx

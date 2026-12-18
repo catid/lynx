@@ -211,7 +211,8 @@ std::size_t lrc_workspace_bytes_geom(
             if (ver_need == 0u || dec_need == 0u) {
                 return 0u;
             }
-            const std::size_t sub_need = (ver_need > dec_need) ? ver_need : dec_need;
+            const std::size_t verify_decode = (ver_need > dec_need) ? ver_need : dec_need;
+            const std::size_t sub_need = verify_decode < kLrcSearchBytes ? kLrcSearchBytes : verify_decode;
             std::size_t stage_and_syn = 0u;
             if (!safe_mul_size(static_cast<std::size_t>(geom.n + geom.l + geom.r + 2u), stride, &stage_and_syn) ||
                 !safe_add_size(stage_and_syn, sub_need, &need)) {

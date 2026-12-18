@@ -109,6 +109,8 @@ else()
         list(APPEND LYNX_COMMON_CXX_FLAGS -Werror)
         list(APPEND LYNX_COMMON_C_FLAGS -Werror)
     endif()
+    # Keep general code and benchmark drivers at the measured -O2 baseline.
+    # On ARM64 the SIMD leaves override this per source in lynx_add_sources.
     list(APPEND LYNX_COMMON_CXX_FLAGS $<$<NOT:$<CONFIG:Debug>>:-O2>)
     list(APPEND LYNX_COMMON_C_FLAGS $<$<NOT:$<CONFIG:Debug>>:-O2>)
 
@@ -526,10 +528,18 @@ function(lynx_add_sources)
         set(_flags ${LYNX_AVX512_FLAGS})
     elseif(ARG_ISA STREQUAL "AVX512_GFNI")
         set(_flags ${LYNX_AVX512_GFNI_FLAGS})
+    elseif(ARG_ISA STREQUAL "ARM_SHA2")
+        set(_flags -mcpu=generic -march=armv8-a+sha2)
+    elseif(ARG_ISA STREQUAL "ARM_SHA3")
+        set(_flags -mcpu=generic -march=armv8-a+sha3)
     elseif(ARG_ISA STREQUAL "NEON")
         set(_flags ${LYNX_NEON_FLAGS})
     else()
         message(FATAL_ERROR "Unknown LYNX ISA tier: ${ARG_ISA}")
+    endif()
+
+    if(NOT MSVC AND ARG_ISA MATCHES "^(NEON|ARM_SHA2|ARM_SHA3)$")
+        list(APPEND _flags $<$<CONFIG:Release>:-O3>)
     endif()
 
     foreach(_src IN LISTS ARG_UNPARSED_ARGUMENTS)
@@ -801,6 +811,21 @@ if(LYNX_BUILD_TESTS)
         target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=0)
     endif()
     add_test(NAME test_wave3_infra COMMAND test_wave3_infra)
+
+    if(LYNX_ARCH_ARM64 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_NEON_KERNELS=1 LYNX_HAS_ARM_SHA2=1)
+        # Mask optional hardware only in the test executable. A fresh process
+        # exercises the first CPU probe and the production dispatch caches.
+        foreach(_test IN ITEMS test_a0_cpu test_a1_kernels test_a3_integrity test_clay_b1
+                               test_clay_r6 test_cyclic_c1 test_lrc_d0)
+            if(TARGET ${_test})
+                target_sources(${_test} PRIVATE tests/arm_hwcap.cpp)
+                target_link_options(${_test} PRIVATE -Wl,--wrap=getauxval)
+                add_test(NAME ${_test}_base_neon COMMAND ${_test})
+                set_tests_properties(${_test}_base_neon PROPERTIES ENVIRONMENT "LYNX_TEST_BASE_NEON=1")
+            endif()
+        endforeach()
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------

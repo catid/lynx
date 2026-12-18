@@ -8,6 +8,12 @@
 
 namespace lynx_internal {
 
+#if defined(LYNX_HAS_ARM_SHA3)
+namespace arm_sha3 {
+extern const KernelTable kTable;
+} // namespace arm_sha3
+#endif
+
 namespace {
 
 consteval uint8_t dispatch_gf8_mul_const(uint8_t a, uint8_t b) noexcept {
@@ -299,6 +305,9 @@ const KernelTable* kernel_table_for_isa(LynxCpuIsa isa) noexcept {
 #endif
 #if defined(LYNX_HAS_NEON_KERNELS)
         case LYNX_ISA_NEON:
+#if defined(LYNX_HAS_ARM_SHA3)
+            if (lynx_internal::arm_has_sha3()) return &arm_sha3::kTable;
+#endif
             return &kKernelTableNeon;
 #endif
         default:

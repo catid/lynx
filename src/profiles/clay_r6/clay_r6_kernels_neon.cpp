@@ -11,10 +11,13 @@
 #include "core/lynx_internal.hpp"
 #include "profiles/clay_r6/clay_r6_kernels.hpp"
 
-#include <arm_neon.h>
+#include "kernels/neon_xor.hpp"
 #include <cstring>
 
 namespace lynx_clay_r6 {
+#if defined(LYNX_ARM_SHA3_LEAF)
+namespace arm_sha3 {
+#endif
 
 namespace {
 
@@ -41,76 +44,31 @@ inline uint8x16_t neon_mul128_tbl(uint8x16_t x, uint8x16_t tlo, uint8x16_t thi, 
 }
 
 inline uint8x16_t neon_madd128_nib(uint8x16_t acc, uint8x16_t x_lo, uint8x16_t x_hi, uint8x16_t tlo, uint8x16_t thi) noexcept {
-    return veorq_u8(acc, veorq_u8(vqtbl1q_u8(tlo, x_lo), vqtbl1q_u8(thi, x_hi)));
+    return neon_xor3(acc, vqtbl1q_u8(tlo, x_lo), vqtbl1q_u8(thi, x_hi));
 }
 
-} // namespace
-
-namespace {
-
-LYNX_NOINLINE void neon_xorsym_canon_pair(
-    const uint8_t* const srcs[10],
-    uint8_t*             out_u,
-    uint8_t*             out_v,
-    std::size_t          bytes,
-    uint8_t              c0,
-    uint8_t              c1,
-    uint8_t              c2,
-    uint8_t              c3,
-    uint8_t              c4,
-    uint8_t              clam,
-    uint32_t             pick_idx) noexcept {
-    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    std::size_t i = 0u;
-    if (bytes >= 16u) {
-        const uint8x16_t lo0 = vld1q_u8(lynx_internal::kGf8Tables.lo[c0]),   hi0 = vld1q_u8(lynx_internal::kGf8Tables.hi[c0]);
-        const uint8x16_t lo1 = vld1q_u8(lynx_internal::kGf8Tables.lo[c1]),   hi1 = vld1q_u8(lynx_internal::kGf8Tables.hi[c1]);
-        const uint8x16_t lo2 = vld1q_u8(lynx_internal::kGf8Tables.lo[c2]),   hi2 = vld1q_u8(lynx_internal::kGf8Tables.hi[c2]);
-        const uint8x16_t lol = vld1q_u8(lynx_internal::kGf8Tables.lo[clam]), hil = vld1q_u8(lynx_internal::kGf8Tables.hi[clam]);
-
-        for (; i + 16u <= bytes; i += 16u) {
-            const uint8x16_t y0 = vld1q_u8(srcs[1] + i);
-            const uint8x16_t s0 = veorq_u8(vld1q_u8(srcs[0] + i), y0);
-            const uint8x16_t y1 = vld1q_u8(srcs[3] + i);
-            const uint8x16_t s1 = veorq_u8(vld1q_u8(srcs[2] + i), y1);
-            const uint8x16_t y2 = vld1q_u8(srcs[5] + i);
-            const uint8x16_t s2 = veorq_u8(vld1q_u8(srcs[4] + i), y2);
-            const uint8x16_t y3 = vld1q_u8(srcs[7] + i);
-            const uint8x16_t s3 = veorq_u8(vld1q_u8(srcs[6] + i), y3);
-
-            const uint8x16_t Y  = veorq_u8(veorq_u8(y0, y1), veorq_u8(y2, y3));
-            const uint8x16_t W  = veorq_u8(veorq_u8(s0, s1), veorq_u8(s2, s3));
-            const uint8x16_t yp = (pick_idx == 1u) ? y1 : ((pick_idx == 2u) ? y2 : y3);
-            const uint8x16_t sp = (pick_idx == 1u) ? s1 : ((pick_idx == 2u) ? s2 : s3);
-
-            uint8x16_t acc = veorq_u8(neon_mul128_tbl(s0, lo0, hi0, m0f), neon_mul128_tbl(s1, lo1, hi1, m0f));
-            acc = veorq_u8(acc, veorq_u8(neon_mul128_tbl(s2, lo2, hi2, m0f), neon_mul128_tbl(s3, vld1q_u8(lynx_internal::kGf8Tables.lo[c3]), vld1q_u8(lynx_internal::kGf8Tables.hi[c3]), m0f)));
-
-            const uint8x16_t y4 = vld1q_u8(srcs[9] + i);
-            const uint8x16_t s4 = veorq_u8(vld1q_u8(srcs[8] + i), y4);
-            acc = veorq_u8(acc, veorq_u8(neon_mul128_tbl(s4, vld1q_u8(lynx_internal::kGf8Tables.lo[c4]), vld1q_u8(lynx_internal::kGf8Tables.hi[c4]), m0f), neon_mul128_tbl(Y, lol, hil, m0f)));
-            const uint8x16_t u = veorq_u8(acc, veorq_u8(y0, veorq_u8(y4, yp)));
-            const uint8x16_t v = veorq_u8(u, veorq_u8(neon_mul128_tbl(W, lol, hil, m0f), veorq_u8(s0, veorq_u8(s4, sp))));
-            vst1q_u8(out_u + i, u);
-            vst1q_u8(out_v + i, v);
-        }
+// Accumulate one source into three Vandermonde rows. Keep only the
+// current column's tables live alongside the ten input vectors.
+template <unsigned A, unsigned B, unsigned C>
+inline void madd_column(uint8x16_t x, uint8x16_t& a, uint8x16_t& b, uint8x16_t& c) noexcept {
+    const auto lo = vandq_u8(x, vdupq_n_u8(15));
+    const auto hi = vshrq_n_u8(x, 4);
+    const auto* t = &lynx_internal::kGf8Tables;
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("" : "+r"(t) : "w"(x));
+#endif
+    a = neon_madd128_nib(a, lo, hi, vld1q_u8(t->lo[A]), vld1q_u8(t->hi[A]));
+    if constexpr (B == C) {
+        const auto term = neon_mul128_tbl(x, vld1q_u8(t->lo[B]), vld1q_u8(t->hi[B]), vdupq_n_u8(15));
+        b = veorq_u8(b, term);
+        c = veorq_u8(c, term);
+    } else {
+        b = neon_madd128_nib(b, lo, hi, vld1q_u8(t->lo[B]), vld1q_u8(t->hi[B]));
+        c = neon_madd128_nib(c, lo, hi, vld1q_u8(t->lo[C]), vld1q_u8(t->hi[C]));
     }
-    for (; i < bytes; ++i) {
-        const uint8_t y0 = srcs[1][i], s0 = static_cast<uint8_t>(srcs[0][i] ^ y0);
-        const uint8_t y1 = srcs[3][i], s1 = static_cast<uint8_t>(srcs[2][i] ^ y1);
-        const uint8_t y2 = srcs[5][i], s2 = static_cast<uint8_t>(srcs[4][i] ^ y2);
-        const uint8_t y3 = srcs[7][i], s3 = static_cast<uint8_t>(srcs[6][i] ^ y3);
-        const uint8_t y4 = srcs[9][i], s4 = static_cast<uint8_t>(srcs[8][i] ^ y4);
-        const uint8_t Y  = static_cast<uint8_t>(y0 ^ y1 ^ y2 ^ y3);
-        const uint8_t W  = static_cast<uint8_t>(s0 ^ s1 ^ s2 ^ s3);
-        const uint8_t yp = (pick_idx == 1u) ? y1 : ((pick_idx == 2u) ? y2 : y3);
-        const uint8_t sp = (pick_idx == 1u) ? s1 : ((pick_idx == 2u) ? s2 : s3);
-        const uint8_t u  = static_cast<uint8_t>(
-            neon_mul_b(c0, s0) ^ neon_mul_b(c1, s1) ^ neon_mul_b(c2, s2) ^
-            neon_mul_b(c3, s3) ^ neon_mul_b(c4, s4) ^ neon_mul_b(clam, Y) ^ y0 ^ y4 ^ yp);
-        out_u[i] = u;
-        out_v[i] = static_cast<uint8_t>(u ^ neon_mul_b(clam, W) ^ s0 ^ s4 ^ sp);
-    }
+    LYNX_FORCE_VEC_REG(a);
+    LYNX_FORCE_VEC_REG(b);
+    LYNX_FORCE_VEC_REG(c);
 }
 
 } // namespace
@@ -120,9 +78,48 @@ LYNX_NOINLINE void clay_r6_xorsym_20mul_10to6_neon(
     uint8_t* const       dsts[6],
     std::size_t          bytes,
     bool                 /*stream_out*/) noexcept {
-    neon_xorsym_canon_pair(srcs, dsts[0], dsts[1], bytes, 129u, 175u, 210u, 254u, 3u, 22u,  1u);
-    neon_xorsym_canon_pair(srcs, dsts[2], dsts[3], bytes, 191u,  98u,   6u, 223u, 5u, 104u, 2u);
-    neon_xorsym_canon_pair(srcs, dsts[4], dsts[5], bytes, 191u,  76u,  85u, 160u, 7u, 126u, 3u);
+    std::size_t i = 0;
+    for (; bytes - i >= 16; i += 16) {
+        const auto y0 = vld1q_u8(srcs[1] + i);
+        const auto y1 = vld1q_u8(srcs[3] + i);
+        const auto y2 = vld1q_u8(srcs[5] + i);
+        const auto y3 = vld1q_u8(srcs[7] + i);
+        const auto y4 = vld1q_u8(srcs[9] + i);
+        const auto s0 = veorq_u8(y0, vld1q_u8(srcs[0] + i));
+        const auto s1 = veorq_u8(y1, vld1q_u8(srcs[2] + i));
+        const auto s2 = veorq_u8(y2, vld1q_u8(srcs[4] + i));
+        const auto s3 = veorq_u8(y3, vld1q_u8(srcs[6] + i));
+        const auto s4 = veorq_u8(y4, vld1q_u8(srcs[8] + i));
+        const auto Y = veorq_u8(veorq_u8(y0, y1), veorq_u8(y2, y3));
+        const auto W = veorq_u8(veorq_u8(s0, s1), veorq_u8(s2, s3));
+
+        const auto y04 = veorq_u8(y0, y4);
+        auto a = veorq_u8(y04, y1), b = veorq_u8(y04, y2), c = veorq_u8(y04, y3);
+        madd_column<129, 191, 191>(s0, a, b, c);
+        madd_column<175,  98,  76>(s1, a, b, c);
+        madd_column<210,   6,  85>(s2, a, b, c);
+        madd_column<254, 223, 160>(s3, a, b, c);
+        madd_column<  3,   5,   7>(s4, a, b, c);
+        madd_column< 22, 104, 126>(Y, a, b, c);
+        vst1q_u8(dsts[0] + i, a);
+        vst1q_u8(dsts[2] + i, b);
+        vst1q_u8(dsts[4] + i, c);
+        const auto s04 = veorq_u8(s0, s4);
+        a = neon_xor3(a, s04, s1);
+        b = neon_xor3(b, s04, s2);
+        c = neon_xor3(c, s04, s3);
+        madd_column<22, 104, 126>(W, a, b, c);
+        vst1q_u8(dsts[1] + i, a);
+        vst1q_u8(dsts[3] + i, b);
+        vst1q_u8(dsts[5] + i, c);
+    }
+    if (i != bytes) {
+        const uint8_t* in[10];
+        uint8_t* out[6];
+        for (unsigned j = 0; j < 10; ++j) in[j] = srcs[j] + i;
+        for (unsigned j = 0; j < 6; ++j) out[j] = dsts[j] + i;
+        clay_r6_xorsym_20mul_10to6_scalar(in, out, bytes - i, false);
+    }
 }
 
 LYNX_NOINLINE void clay_r6_xorsym_pair_10in_neon(
@@ -136,8 +133,19 @@ LYNX_NOINLINE void clay_r6_xorsym_pair_10in_neon(
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
     const uint8_t a0 = desc->a_ord[0], a1 = desc->a_ord[1], a2 = desc->a_ord[2];
     const uint8_t a3 = desc->a_ord[3], a4 = desc->a_ord[4], lam = desc->lam;
-    std::size_t i = 0u;
-    for (; i + 16u <= bytes; i += 16u) {
+    const auto lo_a0 = vld1q_u8(lynx_internal::kGf8Tables.lo[a0]);
+    const auto hi_a0 = vld1q_u8(lynx_internal::kGf8Tables.hi[a0]);
+    const auto lo_a1 = vld1q_u8(lynx_internal::kGf8Tables.lo[a1]);
+    const auto hi_a1 = vld1q_u8(lynx_internal::kGf8Tables.hi[a1]);
+    const auto lo_a2 = vld1q_u8(lynx_internal::kGf8Tables.lo[a2]);
+    const auto hi_a2 = vld1q_u8(lynx_internal::kGf8Tables.hi[a2]);
+    const auto lo_a3 = vld1q_u8(lynx_internal::kGf8Tables.lo[a3]);
+    const auto hi_a3 = vld1q_u8(lynx_internal::kGf8Tables.hi[a3]);
+    const auto lo_a4 = vld1q_u8(lynx_internal::kGf8Tables.lo[a4]);
+    const auto hi_a4 = vld1q_u8(lynx_internal::kGf8Tables.hi[a4]);
+    const auto lo_lam = vld1q_u8(lynx_internal::kGf8Tables.lo[lam]);
+    const auto hi_lam = vld1q_u8(lynx_internal::kGf8Tables.hi[lam]);
+    auto step = [&](std::size_t i) noexcept LYNX_NEON_ALWAYS_INLINE {
         const uint8x16_t y0 = vld1q_u8(p_ord[1] + i);
         const uint8x16_t s0 = veorq_u8(vld1q_u8(p_ord[0] + i), y0);
         const uint8x16_t y1 = vld1q_u8(p_ord[3] + i);
@@ -151,17 +159,28 @@ LYNX_NOINLINE void clay_r6_xorsym_pair_10in_neon(
 
         const uint8x16_t Y = veorq_u8(veorq_u8(y1, y2), veorq_u8(y3, y4));
         const uint8x16_t W = veorq_u8(veorq_u8(s1, s2), veorq_u8(s3, s4));
-        uint8x16_t as = veorq_u8(neon_mul128(s0, a0, m0f), neon_mul128(s1, a1, m0f));
-        as = veorq_u8(as, veorq_u8(neon_mul128(s2, a2, m0f), neon_mul128(s3, a3, m0f)));
-        as = veorq_u8(as, neon_mul128(s4, a4, m0f));
-        uint8x16_t u = veorq_u8(as, veorq_u8(neon_mul128(Y, lam, m0f), veorq_u8(y0, veorq_u8(y3, y4))));
-        uint8x16_t v = veorq_u8(u,  veorq_u8(neon_mul128(W, lam, m0f), veorq_u8(s0, veorq_u8(s3, s4))));
+        uint8x16_t as = veorq_u8(neon_mul128_tbl(s0, lo_a0, hi_a0, m0f), neon_mul128_tbl(s1, lo_a1, hi_a1, m0f));
+        as = veorq_u8(as, veorq_u8(neon_mul128_tbl(s2, lo_a2, hi_a2, m0f), neon_mul128_tbl(s3, lo_a3, hi_a3, m0f)));
+        as = veorq_u8(as, neon_mul128_tbl(s4, lo_a4, hi_a4, m0f));
+        LYNX_FORCE_VEC_REG(as);
+        uint8x16_t u = veorq_u8(as, veorq_u8(neon_mul128_tbl(Y, lo_lam, hi_lam, m0f), neon_xor3(y0, y3, y4)));
+        uint8x16_t v = veorq_u8(u,  veorq_u8(neon_mul128_tbl(W, lo_lam, hi_lam, m0f), neon_xor3(s0, s3, s4)));
         if (accumulate) {
             u = veorq_u8(u, vld1q_u8(out_u + i));
             v = veorq_u8(v, vld1q_u8(out_v + i));
         }
         vst1q_u8(out_u + i, u);
         vst1q_u8(out_v + i, v);
+    };
+    std::size_t i = 0;
+    for (; bytes - i >= 32; i += 32) {
+        step(i);
+        LYNX_COMPILER_BARRIER();
+        step(i + 16);
+    }
+    if (bytes - i >= 16) {
+        step(i);
+        i += 16;
     }
     for (; i < bytes; ++i) {
         const uint8_t y0 = p_ord[1][i], s0 = static_cast<uint8_t>(p_ord[0][i] ^ y0);
@@ -737,7 +756,7 @@ LYNX_NOINLINE void clay_r6_shared16_peel_offdiag_tz_neon(
             const uint8x16_t dl = veorq_u8(vld1q_u8(c_known + blk + k),       pl);
             const uint8x16_t dh = veorq_u8(vld1q_u8(c_known + blk + 64u + k), ph);
             const uint8x16_t t  = neon_mul128_tbl(dl, tlo, thi, m0f);
-            vst1q_u8(dst + blk + k,       veorq_u8(pl, veorq_u8(t, dh)));
+            vst1q_u8(dst + blk + k,       neon_xor3(pl, t, dh));
             vst1q_u8(dst + blk + 64u + k, veorq_u8(ph, t));
         }
     }
@@ -762,4 +781,7 @@ LYNX_NOINLINE void clay_r6_copy_stream_neon(
     }
 }
 
+#if defined(LYNX_ARM_SHA3_LEAF)
+} // namespace arm_sha3
+#endif
 } // namespace lynx_clay_r6

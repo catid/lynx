@@ -17,6 +17,8 @@ namespace lynx_internal {
 namespace lrc {
 
 constexpr uint32_t kLrcPlanMagic  = 0x4C524331u; /* "LRC1" */
+// Search and final parity verification are sequential and reuse the same arena.
+constexpr std::size_t kLrcSearchBytes = 12288u;
 constexpr uint32_t kLrcMaxNodes   = 256u;
 constexpr uint32_t kLrcMaxGroups  = 254u; /* Matches lynx_wire.cpp wide 300/301 l <= 254/251 */
 constexpr uint32_t kLrcMaxGlobalR = 8u;

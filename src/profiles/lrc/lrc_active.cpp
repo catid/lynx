@@ -912,13 +912,14 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
         const bool is_wide_strip = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX512 ||
                                     kt.isa == LYNX_ISA_AVX2_GFNI);
         const std::size_t strip_b = is_wide_strip ? 32768u : 4096u;
-        const uint8_t* in_s[kLrcMaxNodes];
         uint8_t*       out_s[kLrcMaxGlobalR];
         for (std::size_t off = 0u; off < ctx.shard_bytes; off += strip_b) {
             const std::size_t len = (ctx.shard_bytes - off < strip_b) ? (ctx.shard_bytes - off) : strip_b;
-            for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = data_ptrs[d] + off;
+            if (off != 0u) {
+                for (uint32_t d = 0u; d < plan->k; ++d) data_ptrs[d] += strip_b;
+            }
             for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) out_s[ge] = g_outs[ge] + off;
-            kt.gf8_matvec(gmat.m8, ctx.glob_ecnt, plan->k, in_s, out_s, len, false);
+            kt.gf8_matvec(gmat.m8, ctx.glob_ecnt, plan->k, data_ptrs, out_s, len, false);
         }
     } else {
         gmat.m16[0] = 0u;
@@ -933,13 +934,14 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
             const std::size_t strip_b = is_gfni
                 ? ((plan->k <= 16u) ? 32768u : 65536u)
                 : ((plan->k <= 16u) ? 16384u : 8192u);
-            const uint8_t* in_s[kLrcMaxNodes];
             uint8_t*       out_s[kLrcMaxGlobalR];
             for (std::size_t off = 0u; off < ctx.shard_bytes; off += strip_b) {
                 const std::size_t len = (ctx.shard_bytes - off < strip_b) ? (ctx.shard_bytes - off) : strip_b;
-                for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = data_ptrs[d] + off;
+                if (off != 0u) {
+                    for (uint32_t d = 0u; d < plan->k; ++d) data_ptrs[d] += strip_b;
+                }
                 for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) out_s[ge] = g_outs[ge] + off;
-                kt.gf16_mul_add_batch(gmat.m16, ctx.glob_ecnt, plan->k, in_s, out_s, len, false);
+                kt.gf16_mul_add_batch(gmat.m16, ctx.glob_ecnt, plan->k, data_ptrs, out_s, len, false);
             }
         }
     }

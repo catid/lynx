@@ -2,12 +2,13 @@
  * lynx_sha256_neon.cpp — Isolated ARMv8.0-A Pure AdvSIMD/NEON 4-Lane
  * Multi-Buffer FIPS 180-4 SHA-256 Block Compressor.
  *
- * Strictly ARMv8.0-A baseline AdvSIMD clean (2-insn SHL+SRI rotate, cyclic
- * register-renamed unroll with post-round state reload, 0 EOR3/SHA3,
+ * Strictly ARMv8.0-A baseline AdvSIMD clean (2-insn SHL+SRI rotate, rolling
+ * 16-word schedule with post-round state reload, 0 EOR3/SHA3,
  * 0 ARMv8 Crypto/SHA2, 0 COMDATs, 0 .init_array).
  */
 
 #include "integrity/lynx_sha256_mb.hpp"
+#include "integrity/lynx_sha256_constants.hpp"
 
 #include <arm_neon.h>
 
@@ -122,12 +123,12 @@ void sha256_compress_x4_neon(
     const uint8_t* p3 = blocks[3];
 
     for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
-        uint32x4_t w0, w1, w2, w3, w4, w5, w6, w7;
-        uint32x4_t w8, w9, w10, w11, w12, w13, w14, w15;
-        neon_sha_load_transpose_4x4(p0 + 0u,  p1 + 0u,  p2 + 0u,  p3 + 0u,  w0,  w1,  w2,  w3);
-        neon_sha_load_transpose_4x4(p0 + 16u, p1 + 16u, p2 + 16u, p3 + 16u, w4,  w5,  w6,  w7);
-        neon_sha_load_transpose_4x4(p0 + 32u, p1 + 32u, p2 + 32u, p3 + 32u, w8,  w9,  w10, w11);
-        neon_sha_load_transpose_4x4(p0 + 48u, p1 + 48u, p2 + 48u, p3 + 48u, w12, w13, w14, w15);
+        uint32x4_t w[16];
+        for (unsigned i = 0; i < 16; i += 4) {
+            const unsigned off = i * 4;
+            neon_sha_load_transpose_4x4(p0 + off, p1 + off, p2 + off, p3 + off,
+                                        w[i], w[i + 1], w[i + 2], w[i + 3]);
+        }
         p0 += 64u; p1 += 64u; p2 += 64u; p3 += 64u;
 
         uint32x4_t a = vld1q_u32(state[0]);
@@ -139,59 +140,20 @@ void sha256_compress_x4_neon(
         uint32x4_t g = vld1q_u32(state[6]);
         uint32x4_t h = vld1q_u32(state[7]);
 
-        neon_sha_rnd0(a, b, c, d, e, f, g, h, w0,  0x428A2F98u);
-        neon_sha_rnd0(h, a, b, c, d, e, f, g, w1,  0x71374491u);
-        neon_sha_rnd0(g, h, a, b, c, d, e, f, w2,  0xB5C0FBCFu);
-        neon_sha_rnd0(f, g, h, a, b, c, d, e, w3,  0xE9B5DBA5u);
-        neon_sha_rnd0(e, f, g, h, a, b, c, d, w4,  0x3956C25Bu);
-        neon_sha_rnd0(d, e, f, g, h, a, b, c, w5,  0x59F111F1u);
-        neon_sha_rnd0(c, d, e, f, g, h, a, b, w6,  0x923F82A4u);
-        neon_sha_rnd0(b, c, d, e, f, g, h, a, w7,  0xAB1C5ED5u);
-
-        neon_sha_rnd0(a, b, c, d, e, f, g, h, w8,  0xD807AA98u);
-        neon_sha_rnd0(h, a, b, c, d, e, f, g, w9,  0x12835B01u);
-        neon_sha_rnd0(g, h, a, b, c, d, e, f, w10, 0x243185BEu);
-        neon_sha_rnd0(f, g, h, a, b, c, d, e, w11, 0x550C7DC3u);
-        neon_sha_rnd0(e, f, g, h, a, b, c, d, w12, 0x72BE5D74u);
-        neon_sha_rnd0(d, e, f, g, h, a, b, c, w13, 0x80DEB1FEu);
-        neon_sha_rnd0(c, d, e, f, g, h, a, b, w14, 0x9BDC06A7u);
-        neon_sha_rnd0(b, c, d, e, f, g, h, a, w15, 0xC19BF174u);
-
-#define LYNX_NEON_SHA_BLK16(k0,k1,k2,k3,k4,k5,k6,k7,k8,k9,k10,k11,k12,k13,k14,k15) \
-        neon_sha_rnd(a, b, c, d, e, f, g, h, w0,  w1,  w9,  w14, k0);  \
-        neon_sha_rnd(h, a, b, c, d, e, f, g, w1,  w2,  w10, w15, k1);  \
-        neon_sha_rnd(g, h, a, b, c, d, e, f, w2,  w3,  w11, w0,  k2);  \
-        neon_sha_rnd(f, g, h, a, b, c, d, e, w3,  w4,  w12, w1,  k3);  \
-        neon_sha_rnd(e, f, g, h, a, b, c, d, w4,  w5,  w13, w2,  k4);  \
-        neon_sha_rnd(d, e, f, g, h, a, b, c, w5,  w6,  w14, w3,  k5);  \
-        neon_sha_rnd(c, d, e, f, g, h, a, b, w6,  w7,  w15, w4,  k6);  \
-        neon_sha_rnd(b, c, d, e, f, g, h, a, w7,  w8,  w0,  w5,  k7);  \
-        neon_sha_rnd(a, b, c, d, e, f, g, h, w8,  w9,  w1,  w6,  k8);  \
-        neon_sha_rnd(h, a, b, c, d, e, f, g, w9,  w10, w2,  w7,  k9);  \
-        neon_sha_rnd(g, h, a, b, c, d, e, f, w10, w11, w3,  w8,  k10); \
-        neon_sha_rnd(f, g, h, a, b, c, d, e, w11, w12, w4,  w9,  k11); \
-        neon_sha_rnd(e, f, g, h, a, b, c, d, w12, w13, w5,  w10, k12); \
-        neon_sha_rnd(d, e, f, g, h, a, b, c, w13, w14, w6,  w11, k13); \
-        neon_sha_rnd(c, d, e, f, g, h, a, b, w14, w15, w7,  w12, k14); \
-        neon_sha_rnd(b, c, d, e, f, g, h, a, w15, w0,  w8,  w13, k15)
-
-        LYNX_NEON_SHA_BLK16(
-            0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu,
-            0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
-            0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u,
-            0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u);
-        LYNX_NEON_SHA_BLK16(
-            0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u,
-            0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
-            0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u,
-            0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u);
-        LYNX_NEON_SHA_BLK16(
-            0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u,
-            0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
-            0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u,
-            0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u);
-
-#undef LYNX_NEON_SHA_BLK16
+        // Keep the state in registers and index a rolling message schedule.
+        // Full unrolling forces both compilers to spill the live state.
+        for (unsigned i = 0; i < 64; ++i) {
+            const unsigned j = i & 15u;
+            if (i < 16) {
+                neon_sha_rnd0(a, b, c, d, e, f, g, h, w[j], kSha256K[i]);
+            } else {
+                neon_sha_rnd(a, b, c, d, e, f, g, h, w[j], w[(j + 1) & 15],
+                             w[(j + 9) & 15], w[(j + 14) & 15], kSha256K[i]);
+            }
+            const auto next = h;
+            h = g; g = f; f = e; e = d;
+            d = c; c = b; b = a; a = next;
+        }
 
         vst1q_u32(state[0], vaddq_u32(vld1q_u32(state[0]), a));
         vst1q_u32(state[1], vaddq_u32(vld1q_u32(state[1]), b));

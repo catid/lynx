@@ -12,6 +12,12 @@
 
 namespace lynx_clay {
 
+#if defined(LYNX_HAS_ARM_SHA3)
+namespace arm_sha3 {
+extern const ClayKernelTable kTable;
+} // namespace arm_sha3
+#endif
+
 namespace {
 
 constexpr ClayKernelTable kClayKernelTableScalar = {
@@ -151,6 +157,9 @@ const ClayKernelTable* clay_kernel_table_for_isa(LynxCpuIsa isa) noexcept {
 #endif
 #if defined(LYNX_HAS_NEON_KERNELS)
         case LYNX_ISA_NEON:
+#if defined(LYNX_HAS_ARM_SHA3)
+            if (lynx_internal::arm_has_sha3()) return &arm_sha3::kTable;
+#endif
             return &kClayKernelTableNeon;
 #endif
         default:

@@ -7,10 +7,13 @@
 
 #include "core/lynx_internal.hpp"
 
-#include <arm_neon.h>
+#include "kernels/neon_xor.hpp"
 #include <cstring>
 
 namespace lynx_internal {
+#if defined(LYNX_ARM_SHA3_LEAF)
+namespace arm_sha3 {
+#endif
 
 namespace {
 
@@ -106,48 +109,65 @@ inline void neon_gf16_tail(
 
 constexpr std::size_t kNeonStripBytes = 4096u;
 
-inline void neon_xor_multi_chunk(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    std::size_t           cnt,
-    std::size_t           len,
-    bool                  acc) noexcept {
-    std::size_t i = 0u;
-    if (cnt == 8u) {
-        const uint8_t* const s0 = srcs[0]; const uint8_t* const s1 = srcs[1];
-        const uint8_t* const s2 = srcs[2]; const uint8_t* const s3 = srcs[3];
-        const uint8_t* const s4 = srcs[4]; const uint8_t* const s5 = srcs[5];
-        const uint8_t* const s6 = srcs[6]; const uint8_t* const s7 = srcs[7];
-        for (; i + 32u <= len; i += 32u) {
-            uint8x16_t v0 = veorq_u8(vld1q_u8(s0 + i), vld1q_u8(s1 + i));
-            uint8x16_t v1 = veorq_u8(vld1q_u8(s0 + i + 16u), vld1q_u8(s1 + i + 16u));
-            v0 = veorq_u8(v0, veorq_u8(vld1q_u8(s2 + i), vld1q_u8(s3 + i)));
-            v1 = veorq_u8(v1, veorq_u8(vld1q_u8(s2 + i + 16u), vld1q_u8(s3 + i + 16u)));
-            v0 = veorq_u8(v0, veorq_u8(vld1q_u8(s4 + i), vld1q_u8(s5 + i)));
-            v1 = veorq_u8(v1, veorq_u8(vld1q_u8(s4 + i + 16u), vld1q_u8(s5 + i + 16u)));
-            v0 = veorq_u8(v0, veorq_u8(vld1q_u8(s6 + i), vld1q_u8(s7 + i)));
-            v1 = veorq_u8(v1, veorq_u8(vld1q_u8(s6 + i + 16u), vld1q_u8(s7 + i + 16u)));
-            if (acc) {
-                v0 = veorq_u8(v0, vld1q_u8(dst + i));
-                v1 = veorq_u8(v1, vld1q_u8(dst + i + 16u));
+// Local repairs commonly use six or eight helpers, Flat-T16 uses five.
+// Resolve the fan-in once per region so pointer loads and the reduction tree
+// are independent of the byte loop. A scalar tail never reads past len.
+template <unsigned N>
+LYNX_NOINLINE void neon_xor_fixed(uint8_t* dst, const uint8_t* const* srcs,
+                                  std::size_t len, bool acc, std::size_t off) noexcept {
+    const uint8_t* p[N];
+    for (unsigned j = 0; j < N; ++j) p[j] = srcs[j] + off;
+    auto step = [&](std::size_t i) noexcept LYNX_NEON_ALWAYS_INLINE {
+        auto x = veorq_u8(vld1q_u8(p[0] + i), vld1q_u8(p[1] + i));
+        if constexpr (N >= 3) x = veorq_u8(x, vld1q_u8(p[2] + i));
+        if constexpr (N == 4) x = veorq_u8(x, vld1q_u8(p[3] + i));
+        if constexpr (N == 5) x = neon_xor3(x, vld1q_u8(p[3] + i), vld1q_u8(p[4] + i));
+        if constexpr (N >= 6) {
+            const auto y = neon_xor3(vld1q_u8(p[3] + i), vld1q_u8(p[4] + i), vld1q_u8(p[5] + i));
+            if constexpr (N == 6) x = veorq_u8(x, y);
+            if constexpr (N == 7) x = neon_xor3(x, y, vld1q_u8(p[6] + i));
+            if constexpr (N == 8) {
+                const auto z = veorq_u8(vld1q_u8(p[6] + i), vld1q_u8(p[7] + i));
+                x = neon_xor3(x, y, z);
             }
-            vst1q_u8(dst + i, v0);
-            vst1q_u8(dst + i + 16u, v1);
         }
+        if (acc) x = veorq_u8(x, vld1q_u8(dst + i));
+        vst1q_u8(dst + i, x);
+    };
+    std::size_t i = 0;
+    for (; len - i >= 64; i += 64) {
+        step(i);
+        step(i + 16);
+        step(i + 32);
+        step(i + 48);
     }
-    for (; i + 16u <= len; i += 16u) {
-        uint8x16_t v = acc ? vld1q_u8(dst + i) : vld1q_u8(srcs[0] + i);
-        for (std::size_t k = acc ? 0u : 1u; k < cnt; ++k) {
-            v = veorq_u8(v, vld1q_u8(srcs[k] + i));
-        }
-        vst1q_u8(dst + i, v);
-    }
+    for (; len - i >= 16; i += 16) step(i);
     for (; i < len; ++i) {
-        uint8_t v = acc ? dst[i] : srcs[0][i];
-        for (std::size_t k = acc ? 0u : 1u; k < cnt; ++k) {
-            v = static_cast<uint8_t>(v ^ srcs[k][i]);
-        }
+        uint8_t v = acc ? dst[i] : 0;
+        for (unsigned j = 0; j < N; ++j) v ^= p[j][i];
         dst[i] = v;
+    }
+}
+
+template <bool AllowEight>
+inline void neon_xor_multi_chunk(uint8_t* dst, const uint8_t* const* srcs,
+                                 std::size_t cnt, std::size_t len, bool acc, std::size_t off = 0) noexcept {
+    if constexpr (AllowEight) {
+        switch (cnt) {
+            case 8: return neon_xor_fixed<8>(dst, srcs, len, acc, off);
+            case 7: return neon_xor_fixed<7>(dst, srcs, len, acc, off);
+            case 6: return neon_xor_fixed<6>(dst, srcs, len, acc, off);
+            case 5: return neon_xor_fixed<5>(dst, srcs, len, acc, off);
+        }
+    }
+    switch (cnt) {
+        case 4: return neon_xor_fixed<4>(dst, srcs, len, acc, off);
+        case 3: return neon_xor_fixed<3>(dst, srcs, len, acc, off);
+        case 2: return neon_xor_fixed<2>(dst, srcs, len, acc, off);
+        case 1:
+            if (acc) xor_neon(dst, srcs[0] + off, len);
+            else if (dst != srcs[0] + off) std::memmove(dst, srcs[0] + off, len);
+            break;
     }
 }
 
@@ -175,29 +195,47 @@ LYNX_NOINLINE void neon_gf8_tile_4x2_impl(
     uint8_t* const o3 = outs[3];
 
     std::size_t i = 0u;
-    for (; i + 16u <= len; i += 16u) {
-        const uint8x16_t x0  = vld1q_u8(s0 + i);
+    auto step = [&](std::size_t pos) noexcept LYNX_NEON_ALWAYS_INLINE {
+        const uint8x16_t x0  = vld1q_u8(s0 + pos);
         const uint8x16_t x0l = vandq_u8(x0, mask_0f);
         const uint8x16_t x0h = vshrq_n_u8(x0, 4);
-        const uint8x16_t x1  = vld1q_u8(s1 + i);
+        const uint8x16_t x1  = vld1q_u8(s1 + pos);
         const uint8x16_t x1l = vandq_u8(x1, mask_0f);
         const uint8x16_t x1h = vshrq_n_u8(x1, 4);
 
-        uint8x16_t a0 = veorq_u8(neon_gf8_mul_nib(x0l, x0h, l00, h00), neon_gf8_mul_nib(x1l, x1h, l01, h01));
-        if (Acc) a0 = veorq_u8(a0, vld1q_u8(o0 + i));
-        vst1q_u8(o0 + i, a0);
+        auto a0 = neon_gf8_mul_nib(x0l, x0h, l00, h00);
+        if (Acc) a0 = veorq_u8(a0, vld1q_u8(o0 + pos));
+        a0 = neon_xor3(a0, vqtbl1q_u8(l01, x1l), vqtbl1q_u8(h01, x1h));
+        LYNX_FORCE_VEC_REG(a0);
+        vst1q_u8(o0 + pos, a0);
 
-        uint8x16_t a1 = veorq_u8(neon_gf8_mul_nib(x0l, x0h, l10, h10), neon_gf8_mul_nib(x1l, x1h, l11, h11));
-        if (Acc) a1 = veorq_u8(a1, vld1q_u8(o1 + i));
-        vst1q_u8(o1 + i, a1);
+        auto a1 = neon_gf8_mul_nib(x0l, x0h, l10, h10);
+        if (Acc) a1 = veorq_u8(a1, vld1q_u8(o1 + pos));
+        a1 = neon_xor3(a1, vqtbl1q_u8(l11, x1l), vqtbl1q_u8(h11, x1h));
+        LYNX_FORCE_VEC_REG(a1);
+        vst1q_u8(o1 + pos, a1);
 
-        uint8x16_t a2 = veorq_u8(neon_gf8_mul_nib(x0l, x0h, l20, h20), neon_gf8_mul_nib(x1l, x1h, l21, h21));
-        if (Acc) a2 = veorq_u8(a2, vld1q_u8(o2 + i));
-        vst1q_u8(o2 + i, a2);
+        LYNX_COMPILER_BARRIER();
+        auto a2 = neon_gf8_mul_nib(x0l, x0h, l20, h20);
+        if (Acc) a2 = veorq_u8(a2, vld1q_u8(o2 + pos));
+        a2 = neon_xor3(a2, vqtbl1q_u8(l21, x1l), vqtbl1q_u8(h21, x1h));
+        LYNX_FORCE_VEC_REG(a2);
+        vst1q_u8(o2 + pos, a2);
 
-        uint8x16_t a3 = veorq_u8(neon_gf8_mul_nib(x0l, x0h, l30, h30), neon_gf8_mul_nib(x1l, x1h, l31, h31));
-        if (Acc) a3 = veorq_u8(a3, vld1q_u8(o3 + i));
-        vst1q_u8(o3 + i, a3);
+        auto a3 = neon_gf8_mul_nib(x0l, x0h, l30, h30);
+        if (Acc) a3 = veorq_u8(a3, vld1q_u8(o3 + pos));
+        a3 = neon_xor3(a3, vqtbl1q_u8(l31, x1l), vqtbl1q_u8(h31, x1h));
+        LYNX_FORCE_VEC_REG(a3);
+        vst1q_u8(o3 + pos, a3);
+    };
+    for (; len - i >= 32; i += 32) {
+        step(i);
+        LYNX_COMPILER_BARRIER();
+        step(i + 16);
+    }
+    if (len - i >= 16) {
+        step(i);
+        i += 16;
     }
     for (; i < len; ++i) {
         const uint8_t b0 = s0[i];
@@ -280,7 +318,7 @@ inline void neon_gf8_lincomb_chunk(
         if (cf[k] != 1u) { all_ones = false; break; }
     }
     if (all_ones) {
-        neon_xor_multi_chunk(dst, srcs, cnt, len, acc);
+        neon_xor_multi_chunk<false>(dst, srcs, cnt, len, acc);
         return;
     }
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
@@ -334,8 +372,8 @@ LYNX_NEON_FORCEINLINE void neon_gf16_acc_vec(
     const uint8x16_t t0 = neon_gf8_mul_vec(x0, neon_load_lo(k0), neon_load_hi(k0), mask_0f);
     const uint8x16_t t1 = neon_gf8_mul_vec(x1, neon_load_lo(k1b), neon_load_hi(k1b), mask_0f);
     const uint8x16_t t2 = neon_gf8_mul_vec(x01, neon_load_lo(k01), neon_load_hi(k01), mask_0f);
-    acc_lo = veorq_u8(acc_lo, veorq_u8(t0, t1));
-    acc_hi = veorq_u8(acc_hi, veorq_u8(t2, t0));
+    acc_lo = neon_xor3(acc_lo, t0, t1);
+    acc_hi = neon_xor3(acc_hi, t2, t0);
 }
 
 
@@ -576,6 +614,9 @@ LYNX_NOINLINE void xor_multi_region_neon(
         xor_diff_neon(srcs[0], srcs[1], dst, bytes);
         return;
     }
+    if (src_count <= 8) {
+        return neon_xor_multi_chunk<true>(dst, srcs, src_count, bytes, accumulate);
+    }
     for (std::size_t off = 0u; off < bytes; off += kNeonStripBytes) {
         const std::size_t rem = bytes - off;
         const std::size_t len = (rem < kNeonStripBytes) ? rem : kNeonStripBytes;
@@ -583,9 +624,7 @@ LYNX_NOINLINE void xor_multi_region_neon(
         std::size_t k = 0u;
         while (k < src_count) {
             const std::size_t cnt = (src_count - k >= 8u) ? 8u : (src_count - k);
-            const uint8_t* ptrs[8];
-            for (std::size_t j = 0u; j < cnt; ++j) ptrs[j] = srcs[k + j] + off;
-            neon_xor_multi_chunk(dst + off, ptrs, cnt, len, acc);
+            neon_xor_multi_chunk<true>(dst + off, srcs + k, cnt, len, acc, off);
             acc = true;
             k += cnt;
         }
@@ -1002,28 +1041,14 @@ LYNX_NOINLINE void soa16_to_aos16_neon(
 
 namespace {
 
-template <bool kFull>
-inline uint8x16_t neon_t16_ld_tail(const uint8_t* p, std::size_t rem) noexcept {
-    if constexpr (kFull) {
-        (void)rem;
-        return vld1q_u8(p);
-    } else {
-        alignas(16) uint8_t tmp[16] = {};
-        std::memcpy(tmp, p, rem);
-        return vld1q_u8(tmp);
-    }
-}
-
-template <bool kFull>
-inline void neon_t16_st_tail(uint8_t* p, std::size_t rem, uint8x16_t v) noexcept {
-    if constexpr (kFull) {
-        (void)rem;
-        vst1q_u8(p, v);
-    } else {
-        alignas(16) uint8_t tmp[16];
-        vst1q_u8(tmp, v);
-        std::memcpy(p, tmp, rem);
-    }
+// The complete transform uses 16 live vectors and 30 table vectors.
+// Tie each lookup to its butterfly to keep the tables out of the loop preheader.
+inline uint8x16_t butterfly_mul(uint8x16_t v, uint8_t c, uint8x16_t mask) noexcept {
+    const auto* tables = &kGf8Tables;
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("" : "+r"(tables) : "w"(v));
+#endif
+    return neon_gf8_mul_vec(v, vld1q_u8(tables->lo[c]), vld1q_u8(tables->hi[c]), mask);
 }
 
 struct T16AffTwiddlesNeon {
@@ -1040,22 +1065,22 @@ constexpr T16AffTwiddlesNeon kT16DataTwNeon[4] = {
     {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xb3u, 0xb5u, 0xafu, 0xa9u}, {0xb7u, 0xa1u}, 0x21u},
 };
 
-template <bool kFull, bool kFirstGroup>
+template <bool kFirstGroup>
 LYNX_NOINLINE void neon_t16_inv_group_strip(
     const uint8_t* const*    LYNX_RESTRICT dm,
     uint8_t* const*          LYNX_RESTRICT acc,
     uint8_t* const*          LYNX_RESTRICT dx_acc,
     const T16AffTwiddlesNeon&              tw,
     std::size_t                            base_off,
-    std::size_t                            strip_len,
-    std::size_t                            tail_rem) noexcept {
+    std::size_t                            strip_len) noexcept {
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    #define LYNX_T16_LD(PTR) (((PTR) == nullptr) ? vdupq_n_u8(0u) : neon_t16_ld_tail<kFull>((PTR) + off, tail_rem))
-    #define LYNX_T16_LDU_NN(PTR) neon_t16_ld_tail<kFull>((PTR) + off, tail_rem)
-    #define LYNX_T16_STU(PTR, V) neon_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
+    #define LYNX_T16_LD(PTR) (((PTR) == nullptr) ? vdupq_n_u8(0u) : vld1q_u8((PTR) + off))
+    #define LYNX_T16_LDU_NN(PTR) vld1q_u8((PTR) + off)
+    #define LYNX_T16_STU(PTR, V) vst1q_u8((PTR) + off, (V))
     #define LYNX_AFF_INV_BF(A, B, C_U8) do { \
         (B) = veorq_u8((A), (B)); \
-        (A) = veorq_u8((A), neon_gf8_mul_vec((B), neon_load_lo(C_U8), neon_load_hi(C_U8), m0f)); \
+        (A) = veorq_u8((A), butterfly_mul((B), (C_U8), m0f)); \
+        LYNX_FORCE_VEC_REG(A); \
     } while (0)
 
     for (std::size_t s = 0u; s < strip_len; s += 16u) {
@@ -1095,19 +1120,18 @@ LYNX_NOINLINE void neon_t16_inv_group_strip(
     #undef LYNX_T16_LD
 }
 
-template <bool kFull>
 LYNX_NOINLINE void neon_t16_fwd_strip(
     uint8_t* const*       LYNX_RESTRICT y_out,
     const uint8_t* const* LYNX_RESTRICT dx_acc,
     bool                               xor_diag_into_y,
     std::size_t                        base_off,
-    std::size_t                        strip_len,
-    std::size_t                        tail_rem) noexcept {
+    std::size_t                        strip_len) noexcept {
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    #define LYNX_T16_LDU_NN(PTR) neon_t16_ld_tail<kFull>((PTR) + off, tail_rem)
-    #define LYNX_T16_STU(PTR, V) neon_t16_st_tail<kFull>((PTR) + off, tail_rem, (V))
+    #define LYNX_T16_LDU_NN(PTR) vld1q_u8((PTR) + off)
+    #define LYNX_T16_STU(PTR, V) vst1q_u8((PTR) + off, (V))
     #define LYNX_AFF_FWD_BF(A, B, C_U8) do { \
-        (A) = veorq_u8((A), neon_gf8_mul_vec((B), neon_load_lo(C_U8), neon_load_hi(C_U8), m0f)); \
+        (A) = veorq_u8((A), butterfly_mul((B), (C_U8), m0f)); \
+        LYNX_FORCE_VEC_REG(A); \
         (B) = veorq_u8((A), (B)); \
     } while (0)
     #define LYNX_AFF_FWD_BF0(A, B) do { (B) = veorq_u8((A), (B)); } while (0)
@@ -1156,6 +1180,30 @@ LYNX_NOINLINE void t16_cauchy145_neon(
     std::size_t          bytes) noexcept;
 
 namespace {
+// Pad a partial symbol once. This keeps the full transform free of
+// per-butterfly temporary buffers and avoids reading beyond any input.
+LYNX_NOINLINE void neon_t16_tail(const uint8_t* const data[64], uint8_t* const y[16],
+                                 uint8_t* const dx[16], bool diag, std::size_t off,
+                                 std::size_t rem) noexcept {
+    alignas(16) uint8_t pad[96][16]{};
+    const uint8_t* in[64];
+    uint8_t* out[16];
+    uint8_t* parity[16];
+    for (unsigned i = 0; i < 64; ++i) {
+        in[i] = pad[i];
+        if (data[i]) std::memcpy(pad[i], data[i] + off, rem);
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        out[i] = pad[64 + i];
+        parity[i] = pad[80 + i];
+    }
+    t16_cauchy145_neon(in, out, parity, diag, 16);
+    for (unsigned i = 0; i < 16; ++i) {
+        std::memcpy(y[i] + off, out[i], rem);
+        if (dx) std::memcpy(dx[i] + off, parity[i], rem);
+    }
+}
+
 LYNX_NOINLINE void neon_t16_cauchy145_diag_nodx(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
@@ -1167,7 +1215,13 @@ LYNX_NOINLINE void neon_t16_cauchy145_diag_nodx(
     uint8_t* y_sub[16];
     for (std::size_t off = 0u; off < bytes; off += 256u) {
         const std::size_t chunk = (bytes - off < 256u) ? (bytes - off) : 256u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
         for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
+#endif
         for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
         t16_cauchy145_neon(dm_sub, y_sub, dx_p, true, chunk);
     }
@@ -1191,20 +1245,14 @@ LYNX_NOINLINE void t16_cauchy145_neon(
         const std::size_t tile_len = (bytes - off < kGroupTile) ? (bytes - off) : kGroupTile;
         const std::size_t full_len = (tile_len / 16u) * 16u;
         if (full_len > 0u) {
-            neon_t16_inv_group_strip<true, true>(data_in + 0u,  y_out, dxor_out, kT16DataTwNeon[0], off, full_len, 16u);
-            neon_t16_inv_group_strip<true, false>(data_in + 16u, y_out, dxor_out, kT16DataTwNeon[1], off, full_len, 16u);
-            neon_t16_inv_group_strip<true, false>(data_in + 32u, y_out, dxor_out, kT16DataTwNeon[2], off, full_len, 16u);
-            neon_t16_inv_group_strip<true, false>(data_in + 48u, y_out, dxor_out, kT16DataTwNeon[3], off, full_len, 16u);
-            neon_t16_fwd_strip<true>(y_out, dx_ro, xor_diag_into_y, off, full_len, 16u);
+            neon_t16_inv_group_strip<true>(data_in + 0u,  y_out, dxor_out, kT16DataTwNeon[0], off, full_len);
+            neon_t16_inv_group_strip<false>(data_in + 16u, y_out, dxor_out, kT16DataTwNeon[1], off, full_len);
+            neon_t16_inv_group_strip<false>(data_in + 32u, y_out, dxor_out, kT16DataTwNeon[2], off, full_len);
+            neon_t16_inv_group_strip<false>(data_in + 48u, y_out, dxor_out, kT16DataTwNeon[3], off, full_len);
+            neon_t16_fwd_strip(y_out, dx_ro, xor_diag_into_y, off, full_len);
         }
         if (full_len < tile_len) {
-            const std::size_t rem = tile_len - full_len;
-            const std::size_t toff = off + full_len;
-            neon_t16_inv_group_strip<false, true>(data_in + 0u,  y_out, dxor_out, kT16DataTwNeon[0], toff, 16u, rem);
-            neon_t16_inv_group_strip<false, false>(data_in + 16u, y_out, dxor_out, kT16DataTwNeon[1], toff, 16u, rem);
-            neon_t16_inv_group_strip<false, false>(data_in + 32u, y_out, dxor_out, kT16DataTwNeon[2], toff, 16u, rem);
-            neon_t16_inv_group_strip<false, false>(data_in + 48u, y_out, dxor_out, kT16DataTwNeon[3], toff, 16u, rem);
-            neon_t16_fwd_strip<false>(y_out, dx_ro, xor_diag_into_y, toff, 16u, rem);
+            neon_t16_tail(data_in, y_out, dxor_out, xor_diag_into_y, off + full_len, tile_len - full_len);
         }
     }
 }
@@ -1340,7 +1388,7 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_neon(
 
 namespace {
 
-inline void neon_wire16_transpose_in(const uint8_t* src, uint8_t* dst, std::size_t pitch) noexcept {
+LYNX_NOINLINE void neon_wire16_transpose_in(const uint8_t* src, uint8_t* dst, std::size_t pitch) noexcept {
     static constexpr uint8_t kRev4[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
     uint8x16_t x[16];
     for (int j = 0; j < 16; ++j) x[j] = vld1q_u8(src + j * 16);
@@ -1367,7 +1415,7 @@ inline void neon_wire16_transpose_in(const uint8_t* src, uint8_t* dst, std::size
     for (int h = 0; h < 16; ++h) vst1q_u8(dst + static_cast<std::size_t>(h) * pitch, x[kRev4[h]]);
 }
 
-inline void neon_wire16_transpose_out(const uint8_t* src, uint8_t* dst, std::size_t pitch) noexcept {
+LYNX_NOINLINE void neon_wire16_transpose_out(const uint8_t* src, uint8_t* dst, std::size_t pitch) noexcept {
     static constexpr uint8_t kRev4[16] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
     uint8x16_t x[16];
     for (int h = 0; h < 16; ++h) x[h] = vld1q_u8(src + static_cast<std::size_t>(h) * pitch);
@@ -1534,14 +1582,14 @@ LYNX_NOINLINE void neon_wire16_dense(
             const uint8_t m5 = mat[static_cast<std::size_t>(r + 5u) * dim2 + c];
             const uint8_t m6 = mat[static_cast<std::size_t>(r + 6u) * dim2 + c];
             const uint8_t m7 = mat[static_cast<std::size_t>(r + 7u) * dim2 + c];
-            if (m0) y0 = veorq_u8(y0, veorq_u8(vqtbl1q_u8(neon_load_lo(m0), xl), vqtbl1q_u8(neon_load_hi(m0), xh)));
-            if (m1) y1 = veorq_u8(y1, veorq_u8(vqtbl1q_u8(neon_load_lo(m1), xl), vqtbl1q_u8(neon_load_hi(m1), xh)));
-            if (m2) y2 = veorq_u8(y2, veorq_u8(vqtbl1q_u8(neon_load_lo(m2), xl), vqtbl1q_u8(neon_load_hi(m2), xh)));
-            if (m3) y3 = veorq_u8(y3, veorq_u8(vqtbl1q_u8(neon_load_lo(m3), xl), vqtbl1q_u8(neon_load_hi(m3), xh)));
-            if (m4) y4 = veorq_u8(y4, veorq_u8(vqtbl1q_u8(neon_load_lo(m4), xl), vqtbl1q_u8(neon_load_hi(m4), xh)));
-            if (m5) y5 = veorq_u8(y5, veorq_u8(vqtbl1q_u8(neon_load_lo(m5), xl), vqtbl1q_u8(neon_load_hi(m5), xh)));
-            if (m6) y6 = veorq_u8(y6, veorq_u8(vqtbl1q_u8(neon_load_lo(m6), xl), vqtbl1q_u8(neon_load_hi(m6), xh)));
-            if (m7) y7 = veorq_u8(y7, veorq_u8(vqtbl1q_u8(neon_load_lo(m7), xl), vqtbl1q_u8(neon_load_hi(m7), xh)));
+            if (m0) y0 = neon_xor3(y0, vqtbl1q_u8(neon_load_lo(m0), xl), vqtbl1q_u8(neon_load_hi(m0), xh));
+            if (m1) y1 = neon_xor3(y1, vqtbl1q_u8(neon_load_lo(m1), xl), vqtbl1q_u8(neon_load_hi(m1), xh));
+            if (m2) y2 = neon_xor3(y2, vqtbl1q_u8(neon_load_lo(m2), xl), vqtbl1q_u8(neon_load_hi(m2), xh));
+            if (m3) y3 = neon_xor3(y3, vqtbl1q_u8(neon_load_lo(m3), xl), vqtbl1q_u8(neon_load_hi(m3), xh));
+            if (m4) y4 = neon_xor3(y4, vqtbl1q_u8(neon_load_lo(m4), xl), vqtbl1q_u8(neon_load_hi(m4), xh));
+            if (m5) y5 = neon_xor3(y5, vqtbl1q_u8(neon_load_lo(m5), xl), vqtbl1q_u8(neon_load_hi(m5), xh));
+            if (m6) y6 = neon_xor3(y6, vqtbl1q_u8(neon_load_lo(m6), xl), vqtbl1q_u8(neon_load_hi(m6), xh));
+            if (m7) y7 = neon_xor3(y7, vqtbl1q_u8(neon_load_lo(m7), xl), vqtbl1q_u8(neon_load_hi(m7), xh));
         }
         vst1q_u8(out + static_cast<std::size_t>(r) * 16u, y0);
         vst1q_u8(out + static_cast<std::size_t>(r + 1u) * 16u, y1);
@@ -1671,4 +1719,7 @@ LYNX_NOINLINE void t16_wire_reciprocal_neon(
     }
 }
 
+#if defined(LYNX_ARM_SHA3_LEAF)
+} // namespace arm_sha3
+#endif
 } // namespace lynx_internal

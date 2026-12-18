@@ -296,16 +296,17 @@ constexpr T16AffTwFallback kT16AffTwFb[4] = {
     {{0x40u, 0x42u, 0x44u, 0x46u, 0x48u, 0x4au, 0x4cu, 0x4eu}, {0xb3u, 0xb5u, 0xafu, 0xa9u}, {0xb7u, 0xa1u}, 0x21u},
 };
 
+template <size_t kStrip>
 LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& kt,
                                              const uint8_t* const              data_in[64],
                                              uint8_t* const                    y_out[16],
                                              uint8_t* const                    dxor_out[16],
                                              bool                              xor_diag_into_y,
                                              size_t                            bytes) noexcept {
-    static constexpr size_t kStrip = 256u;
     alignas(64) uint8_t x[16][kStrip];
-    alignas(64) uint8_t dx_local[16][kStrip];
-    const bool need_dx = (dxor_out != nullptr) || xor_diag_into_y;
+    // Every engine caller asking for a diagonal also supplies its output.
+    // Accumulate it directly there to avoid a second 4 KiB strip.
+    const bool need_dx = (dxor_out != nullptr);
 
     auto inv_bf = [&](uint8_t* a, uint8_t* b, uint8_t c, size_t len) noexcept {
         kt.xor_acc(b, a, len);
@@ -322,7 +323,7 @@ LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& k
         const size_t len = (bytes - off < kStrip) ? (bytes - off) : kStrip;
         uint8_t* dx_p[16];
         for (uint32_t j = 0u; j < 16u; ++j) {
-            dx_p[j] = (dxor_out != nullptr) ? (dxor_out[j] + off) : dx_local[j];
+            dx_p[j] = (dxor_out != nullptr) ? (dxor_out[j] + off) : nullptr;
         }
         for (uint32_t m = 0u; m < 4u; ++m) {
             const uint8_t* const* dm = data_in + m * 16u;
@@ -367,12 +368,17 @@ LYNX_NOINLINE void t16_cauchy145_kt_fallback(const lynx_internal::KernelTable& k
             fwd_bf(yo[4u * g + 1u], yo[4u * g + 3u], kFwdS1[g], len);
         }
         for (uint32_t i = 0u; i < 8u; ++i) fwd_bf(yo[2u * i], yo[2u * i + 1u], static_cast<uint8_t>(2u * i), len);
-        if (xor_diag_into_y) {
+        if (xor_diag_into_y && need_dx) {
             for (uint32_t j = 0u; j < 16u; ++j) kt.xor_acc(yo[j], dx_p[j], len);
+        } else if (xor_diag_into_y) {
+            for (uint32_t i = 0; i < 64; ++i) {
+                if (data_in[i]) kt.xor_acc(yo[i % 16], data_in[i] + off, len);
+            }
         }
     }
 }
 
+template <size_t Strip = 256u>
 inline void t16_run_cauchy145(const lynx_internal::KernelTable& kt,
                               const uint8_t* const              data_in[64],
                               uint8_t* const                    y_out[16],
@@ -382,7 +388,7 @@ inline void t16_run_cauchy145(const lynx_internal::KernelTable& kt,
     if (kt.t16_cauchy145 != nullptr) {
         kt.t16_cauchy145(data_in, y_out, dxor_out, xor_diag_into_y, bytes);
     } else {
-        t16_cauchy145_kt_fallback(kt, data_in, y_out, dxor_out, xor_diag_into_y, bytes);
+        t16_cauchy145_kt_fallback<Strip>(kt, data_in, y_out, dxor_out, xor_diag_into_y, bytes);
     }
 }
 
@@ -1298,7 +1304,7 @@ LYNX_NOINLINE LynxResult t16_verify_compact_stack(const lynx_internal::KernelTab
                                                   const uint8_t* const*             shards,
                                                   size_t                            subpacket_bytes,
                                                   size_t                            num_stripes) noexcept {
-    static constexpr size_t kStkTileBytes = kT16VerStackStripes * kT16SymbolBytes; // 256 B/row across 35 stack buffers = 8,960 B total
+    static constexpr size_t kStkTileBytes = kT16VerStackStripes * kT16SymbolBytes; // 64 B/row across 35 buffers
     alignas(64) uint8_t y0_buf[16u * kStkTileBytes];
     alignas(64) uint8_t dx_buf[16u * kStkTileBytes];
     alignas(64) uint8_t tmp_aos[kStkTileBytes];
@@ -1323,7 +1329,7 @@ LYNX_NOINLINE LynxResult t16_verify_compact_stack(const lynx_internal::KernelTab
             for (uint32_t d = 0u; d < kT16K; ++d) {
                 data_in[d] = shards[d] + t_off;
             }
-            t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
+            t16_run_cauchy145<kStkTileBytes>(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
 
             for (uint32_t p = 0u; p < kT16Alpha; ++p) {
                 const uint8_t* par_p = shards[kT16K + p] + t_off;
@@ -2427,7 +2433,21 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
         powers[i * dim + i] = 1u;
     }
 
-    int32_t piv_map[256];
+    // The pointer table ends at byte 89,664 on LP64. Reuse the tail
+    // of the 96 KiB setup buffer for polynomial and elimination scratch.
+    struct NormScratch {
+        T16NormPoly l, tmp_f, p2, p3, p6, p12, w_pre, w, n_poly, ni, b_poly, r_poly;
+        uint8_t even_m[256], odd_m[256];
+        int32_t piv_map[256];
+        uint8_t row[320];
+    };
+    static_assert(89664u + sizeof(NormScratch) + 15u <= 98304u);
+    auto* tail = reinterpret_cast<uint8_t*>(t_ptrs + 256);
+    tail += (0u - reinterpret_cast<uintptr_t>(tail)) & 15u;
+    auto* scratch = static_cast<NormScratch*>(memmove(tail, tail, sizeof(NormScratch)));
+    memset(scratch, 0, sizeof(NormScratch));
+    auto& [l, tmp_f, p2, p3, p6, p12, w_pre, w, n_poly, ni, b_poly, r_poly,
+           even_m, odd_m, piv_map, row] = *scratch;
     for (uint32_t i = 0u; i < dim2; ++i) piv_map[i] = -1;
     uint32_t basis_cnt = 0u;
     uint32_t d = 0u;
@@ -2435,7 +2455,7 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     bool found_minpoly = false;
 
     for (d = 0u; d <= dim; ++d) {
-        uint8_t row[320] = {};
+        memset(row, 0, sizeof(row));
         memcpy(row, powers + static_cast<size_t>(d) * 256u, dim2);
         row[dim2 + d] = 1u;
         bool extended = false;
@@ -2470,7 +2490,6 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     }
     if (!found_minpoly || d == 0u) return false;
 
-    T16NormPoly l{};
     uint8_t t_elem[16] = {};
     uint8_t t_tmp[16]  = {};
     t_elem[0] = 1u;
@@ -2491,7 +2510,6 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
         l.c[0][i] = static_cast<uint8_t>(l.c[0][i] ^ gf8_mul(f[0], f[i]));
     }
 
-    T16NormPoly tmp_f{}, p2{}, p3{}, p6{}, p12{}, w_pre{}, w{}, n_poly{};
     t16_norm_frobenius(kt, l, 1u, tmp_f);
     t16_norm_poly_product(kt, l, tmp_f, f, d, false, p2);
     t16_norm_frobenius(kt, l, 2u, tmp_f);
@@ -2539,14 +2557,12 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
         if (!t16_norm_solve_byte_mod(a_byte, h_q, f, d, v_inv)) return false;
     }
 
-    T16NormPoly ni{}, b_poly{}, r_poly{};
     memcpy(ni.c[0], v_inv, d);
     t16_norm_poly_product(kt, ni, w, f, d, true, b_poly);
     for (uint32_t i = 0u; i < d; ++i) {
         t16_norm_poly_shift(b_poly, f, d);
     }
 
-    uint8_t even_m[256] = {}, odd_m[256] = {};
     for (uint32_t j = 0u; j < d; ++j) {
         t16_norm_poly_shift(r_poly, f, d);
         if (j == 0u) r_poly.c[0][0] = static_cast<uint8_t>(r_poly.c[0][0] ^ 1u);

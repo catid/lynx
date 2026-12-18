@@ -6,6 +6,7 @@
 
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
+#include "integrity/lynx_sha256_mb.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -926,9 +927,69 @@ bool test_r2_and_r3_a3_regressions() {
     return true;
 }
 
+bool test_four_leaves() {
+    constexpr std::size_t bytes = 257;
+    uint8_t src[4][bytes + 4], dst[4][bytes + 4];
+    const uint8_t* ptrs[4];
+    lynx_range_t ranges[4]{};
+    lynx_ro_t staged[4]{};
+    lynx_rw_t outputs[4]{};
+    lynx_leaf_t leaves[4]{};
+    lynx_hash_t wire{};
+    lynx_integrity_t auth{};
+    auth.struct_size = sizeof(auth);
+    auth.scheme = LYNX_LEAF_SHA256;
+    auth.leaves = leaves;
+    auth.leaf_count = 4;
+    for (uint32_t i = 0; i < 4; ++i) {
+        ptrs[i] = src[i] + i + 1;
+        for (std::size_t j = 0; j < bytes; ++j)
+            src[i][j + i + 1] = static_cast<uint8_t>(j * 17 + i);
+        ranges[i] = {i, LYNX_STORED, 0, bytes};
+        staged[i] = {ptrs[i], bytes};
+        outputs[i] = {dst[i] + 1, bytes};
+        if (integ::compute_leaf_digest(wire, 0, 0, ranges[i], ptrs[i], bytes,
+                                       &leaves[i].digest) != LYNX_SUCCESS) return false;
+    }
+    std::memset(dst, 0xcd, sizeof(dst));
+    for (auto& leaf : leaves) {
+        leaf.digest.bytes[31] ^= 1u;
+        if (integ::verify_and_commit_leaves(wire, &auth, ranges, staged, outputs, 4)
+            != LYNX_INTEGRITY_FAILURE) return false;
+        for (const auto& row : dst)
+            for (auto value : row) if (value != 0xcd) return false;
+        leaf.digest.bytes[31] ^= 1u;
+    }
+    if (integ::verify_and_commit_leaves(wire, &auth, ranges, staged, outputs, 4)
+        != LYNX_SUCCESS) return false;
+    for (unsigned i = 0; i < 4; ++i)
+        if (std::memcmp(ptrs[i], dst[i] + 1, bytes) != 0) return false;
+
+#if defined(LYNX_HAS_ARM_SHA2)
+    if (lynx_internal::arm_has_sha2()) {
+        for (unsigned blocks : {0u, 1u, 3u, 4u}) {
+            uint32_t sw[8][4], hw[32];
+            for (unsigned j = 0; j < 32; ++j)
+                sw[j / 4][j % 4] = hw[j] = 0x1020304u * (j + 1);
+            integ::sha256_compress_x4_neon(sw, ptrs, blocks);
+            integ::sha256_x4_arm_sha2(hw, ptrs, blocks);
+            if (std::memcmp(sw, hw, sizeof(sw)) != 0) return false;
+            for (unsigned i = 0; i < 4; ++i) {
+                uint32_t single[8];
+                for (unsigned j = 0; j < 8; ++j) single[j] = 0x1020304u * (4 * j + i + 1);
+                integ::sha256_arm_sha2(single, ptrs[i], blocks);
+                for (unsigned j = 0; j < 8; ++j) if (single[j] != sw[j][i]) return false;
+            }
+        }
+    }
+#endif
+    return true;
+}
+
 } // namespace
 
 int main() {
+    if (!test_four_leaves()) return 5;
     if (!test_nist_sha256_kats()) return 1;
     if (!test_golden_leaf_and_stripe_domains()) return 2;
     if (!test_preread_auth_and_vtc_atomicity()) return 3;

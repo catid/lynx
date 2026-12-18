@@ -12,6 +12,13 @@
 
 namespace lynx_clay_r6 {
 
+#if defined(LYNX_HAS_ARM_SHA3)
+namespace arm_sha3 {
+extern const ClayR6KernelTable kTable;
+decltype(clay_r6_asr_rs_encode_neon) clay_r6_asr_rs_encode_neon;
+} // namespace arm_sha3
+#endif
+
 namespace {
 
 #define LYNX_CLAY_R6_DEFINE_TABLE(ENUM_VAL, SUFFIX) \
@@ -100,6 +107,9 @@ const ClayR6KernelTable* clay_r6_kernel_table_for_isa(LynxCpuIsa isa) noexcept {
 #endif
 #if defined(LYNX_HAS_NEON_KERNELS)
         case LYNX_ISA_NEON:
+#if defined(LYNX_HAS_ARM_SHA3)
+            if (lynx_internal::arm_has_sha3()) return &arm_sha3::kTable;
+#endif
             return &kClayR6KernelTableNeon;
 #endif
         default:
@@ -126,6 +136,9 @@ ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(LynxCpuIsa isa) noexcept {
 #endif
 #if defined(LYNX_HAS_NEON_KERNELS)
         case LYNX_ISA_NEON:
+#if defined(LYNX_HAS_ARM_SHA3)
+            if (lynx_internal::arm_has_sha3()) return &arm_sha3::clay_r6_asr_rs_encode_neon;
+#endif
             return &clay_r6_asr_rs_encode_neon;
 #endif
         default:
