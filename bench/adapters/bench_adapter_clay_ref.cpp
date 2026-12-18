@@ -1316,7 +1316,7 @@ int main(int argc, char** argv) {
                 ck.failure_mask = "0";
                 ck.failure_class = "encode";
                 ck.evidence_kind = "MEASURED";
-                ck.model_id = "in_tree_isal_pft_t2_cauchy_model";
+                ck.model_id = "";
                 char tail[256];
                 std::snprintf(
                     tail, sizeof(tail),
@@ -1459,7 +1459,7 @@ int main(int argc, char** argv) {
                         ck.target_node = static_cast<int32_t>(target);
                         ck.target_group = g_star;
                         ck.evidence_kind = "MEASURED";
-                ck.model_id = "in_tree_isal_pft_t2_cauchy_model";
+                        ck.model_id = "";
                         char tail[256];
                         std::snprintf(
                             tail, sizeof(tail),
@@ -1510,7 +1510,7 @@ int main(int argc, char** argv) {
                     ck.target_node = 0;
                     ck.target_group = 0;
                     ck.evidence_kind = "MEASURED";
-                ck.model_id = "in_tree_isal_pft_t2_cauchy_model";
+                    ck.model_id = "";
                     const uint64_t dist_b = io.logical_bytes + s_eff;
                     char tail[256];
                     std::snprintf(

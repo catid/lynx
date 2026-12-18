@@ -50,7 +50,7 @@ import os
 import re
 import sys
 import zlib
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # Canonical Summary CSV Schema & 29 Lynx Arena Contenders
@@ -209,6 +209,33 @@ REQUIRED_EXTERNAL_COMPETITOR_CODECS: Tuple[str, ...] = (
     "cheetah_rs_ec",
     "leopard2",
 )
+
+# Ratchet-only c68531e non-Lynx competitor upgrade definitions (NEVER applies to codec_id == "lynx"):
+# - UPGRADED_ISAL_COMPETITOR_CODECS: one-way SCALAR_REF -> ISAL_AUTO upgrade (downgrade rejected).
+# - UNIFIED_RS_COMPETITOR_CODECS / LEGACY_RS_UNSUPPORTED_STUBS: RS competitors merged from
+#   rs_competitors_summary/ into unified summary/ when compiled in (superseding legacy NONE stubs).
+# - ALLOWED_ADDITIVE_COMPETITOR_VARIANTS: 512-bit ISA-L Ceph LRC competitor reference on anchored geoms.
+UPGRADED_ISAL_COMPETITOR_CODECS: FrozenSet[str] = frozenset({
+    "ceph_clay",
+    "clay_ref",
+    "less_fast26",
+})
+UNIFIED_RS_COMPETITOR_CODECS: FrozenSet[str] = frozenset({
+    "cheetah_rs_ec",
+    "isal_rs",
+    "leopard2",
+})
+LEGACY_RS_UNSUPPORTED_STUBS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("cheetah_rs_ec", "cheetah_auto"),
+    ("isal_rs", "isal_cauchy_gf256"),
+    ("leopard2", "leopard2_auto"),
+})
+ALLOWED_ADDITIVE_COMPETITOR_VARIANTS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("ceph_lrc", "ceph_lrc_d_h_plus_1_0x11d"),
+})
+_KEY_IDX_CODEC_ID: int = SUMMARY_MATCH_KEY_COLS.index("codec_id")
+_KEY_IDX_ADAPTER_VAR: int = SUMMARY_MATCH_KEY_COLS.index("adapter_variant")
+_KEY_IDX_ISA_ACTUAL: int = SUMMARY_MATCH_KEY_COLS.index("isa_actual")
 
 ARCHIVED_ARENA_VARIANTS: Set[str] = {
     "lynx_clay100_minimax",
@@ -2511,6 +2538,80 @@ def _is_archived_arena_row(row: Dict[str, str]) -> bool:
     return row.get("codec_id") == "lynx" and row.get("adapter_variant", "") in ARCHIVED_ARENA_VARIANTS
 
 
+def _upgrade_scalar_ref_key(key: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+    """One-way ratchet mapping SCALAR_REF -> ISAL_AUTO strictly for upgraded non-Lynx competitors."""
+    if (
+        key[_KEY_IDX_CODEC_ID] in UPGRADED_ISAL_COMPETITOR_CODECS
+        and key[_KEY_IDX_ISA_ACTUAL] == "SCALAR_REF"
+    ):
+        return key[:_KEY_IDX_ISA_ACTUAL] + ("ISAL_AUTO",) + key[_KEY_IDX_ISA_ACTUAL + 1:]
+    return None
+
+
+def _downgrade_isal_auto_key(key: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+    """Reverse lookup helper used ONLY to locate a legacy SCALAR_REF baseline for an ISAL_AUTO candidate."""
+    if (
+        key[_KEY_IDX_CODEC_ID] in UPGRADED_ISAL_COMPETITOR_CODECS
+        and key[_KEY_IDX_ISA_ACTUAL] == "ISAL_AUTO"
+    ):
+        return key[:_KEY_IDX_ISA_ACTUAL] + ("SCALAR_REF",) + key[_KEY_IDX_ISA_ACTUAL + 1:]
+    return None
+
+
+def _is_legacy_rs_unsupported_stub_key(axis_fn: str, status: str, key: Tuple[str, ...]) -> bool:
+    """True iff `key` is one of the 3 legacy axis5 NONE/UNSUPPORTED stubs for unlinked RS adapters."""
+    return (
+        axis_fn == "axis5_encode_memory_summary.csv"
+        and status == "UNSUPPORTED"
+        and key[_KEY_IDX_ISA_ACTUAL] == "NONE"
+        and (key[_KEY_IDX_CODEC_ID], key[_KEY_IDX_ADAPTER_VAR]) in LEGACY_RS_UNSUPPORTED_STUBS
+    )
+
+
+def _has_live_rs_ok_for_codec(
+    axis_rows: Dict[Tuple[str, ...], Dict[str, str]],
+    codec_id: str,
+) -> bool:
+    return any(
+        r.get("status") == "OK"
+        and r.get("codec_id") == codec_id
+        and r.get("isa_actual", "") not in ("", "NONE")
+        for r in axis_rows.values()
+    )
+
+
+def _is_additive_isal_derived_companion(
+    row: Dict[str, str],
+    axis_fn: str,
+    cand_axis_rows: Dict[Tuple[str, ...], Dict[str, str]],
+) -> bool:
+    """Allow additive Axis-2 DERIVED model row emitted alongside an upgraded ISAL_AUTO MEASURED competitor row."""
+    if axis_fn != "axis2_rebuild_walltime_summary.csv":
+        return False
+    if (
+        row.get("codec_id", "") not in UPGRADED_ISAL_COMPETITOR_CODECS
+        or row.get("isa_actual") != "ISAL_AUTO"
+        or row.get("evidence_kind") != "DERIVED"
+        or row.get("model_id") != "nvme_gen4_25g_star"
+        or row.get("metric_name") != "model_wall_pipe_us"
+    ):
+        return False
+    return any(
+        r.get("status") == "OK"
+        and r.get("evidence_kind") == "MEASURED"
+        and r.get("codec_id") == row.get("codec_id")
+        and r.get("adapter_variant") == row.get("adapter_variant")
+        and r.get("isa_actual") == "ISAL_AUTO"
+        and r.get("geometry") == row.get("geometry")
+        and r.get("s_requested_bytes") == row.get("s_requested_bytes")
+        and r.get("threads") == row.get("threads")
+        and r.get("cache_regime") == row.get("cache_regime")
+        and r.get("operation") == row.get("operation")
+        and r.get("failure_class") == row.get("failure_class")
+        for r in cand_axis_rows.values()
+    )
+
+
 def _get_pinned_main_scenarios() -> List[Tuple[str, ...]]:
     global _CACHED_PINNED_MAIN_SCENARIOS
     if _CACHED_PINNED_MAIN_SCENARIOS is not None:
@@ -2593,42 +2694,111 @@ def compare_results_dirs(
     if has_base_manifest and not has_cand_manifest:
         errors.append("[candidate] Missing provenance_manifest.json present in baseline")
 
-    # Unconditionally require BOTH summary/ and rs_competitors_summary/ 5-axis CSV inventories on BOTH sides (D5-P0-01).
-    subdirs: Tuple[str, ...] = ("summary", "rs_competitors_summary")
+    # summary/ is ALWAYS mandatory on BOTH sides. rs_competitors_summary/ is mandatory whenever present on disk
+    # (preserving D5-P0-01 partial-deletion detection); if absent, the side MUST be a unified summary/ run
+    # containing live OK rows for all 3 external RS competitors (cheetah_rs_ec, isal_rs, leopard2).
+    has_base_rs_dir = _vfs_isdir(f"{base_norm}/rs_competitors_summary", vfs)
+    has_cand_rs_dir = _vfs_isdir(f"{cand_norm}/rs_competitors_summary", vfs)
 
-    # Preload all rows across subdirs & axes so baseline-anchored incumbent pools & variant registries are global.
-    base_tables: Dict[Tuple[str, str], Dict[Tuple[str, ...], Dict[str, str]]] = {}
-    cand_tables: Dict[Tuple[str, str], Dict[Tuple[str, ...], Dict[str, str]]] = {}
+    base_summary_tables: Dict[str, Dict[Tuple[str, ...], Dict[str, str]]] = {}
+    cand_summary_tables: Dict[str, Dict[Tuple[str, ...], Dict[str, str]]] = {}
+    base_rs_tables: Dict[str, Dict[Tuple[str, ...], Dict[str, str]]] = {}
+    cand_rs_tables: Dict[str, Dict[Tuple[str, ...], Dict[str, str]]] = {}
+    base_merged: Dict[str, Dict[Tuple[str, ...], Dict[str, str]]] = {}
+    cand_merged: Dict[str, Dict[Tuple[str, ...], Dict[str, str]]] = {}
     known_baseline_variants: Set[Tuple[str, str]] = set()
     incumbents_by_axis: Dict[str, List[Dict[str, str]]] = {fn: [] for fn in SUMMARY_AXIS_TAIL_COLS}
     baseline_ok_by_axis: Dict[str, List[Dict[str, str]]] = {fn: [] for fn in SUMMARY_AXIS_TAIL_COLS}
 
-    for sub in subdirs:
-        for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
-            b_path = f"{base_norm}/{sub}/{axis_fn}"
-            c_path = f"{cand_norm}/{sub}/{axis_fn}"
-            b_rows = _load_summary_csv(b_path, axis_fn, errors, f"baseline/{sub}", vfs=vfs)
-            c_rows = _load_summary_csv(c_path, axis_fn, errors, f"candidate/{sub}", vfs=vfs)
-            base_tables[(sub, axis_fn)] = b_rows
-            cand_tables[(sub, axis_fn)] = c_rows
-            for r in b_rows.values():
-                if _is_archived_arena_row(r):
-                    continue
-                if r.get("status") == "OK":
-                    known_baseline_variants.add((r.get("codec_id", ""), r.get("adapter_variant", "")))
-                    baseline_ok_by_axis[axis_fn].append(r)
-                    if r.get("codec_id") != "lynx":
-                        incumbents_by_axis[axis_fn].append(r)
+    def _merge_side_axis(
+        side_label: str,
+        axis_fn: str,
+        sum_rows: Dict[Tuple[str, ...], Dict[str, str]],
+        rs_rows: Dict[Tuple[str, ...], Dict[str, str]],
+    ) -> Dict[Tuple[str, ...], Dict[str, str]]:
+        merged = dict(sum_rows)
+        for k_rs, r_rs in rs_rows.items():
+            if r_rs.get("codec_id") == "lynx":
+                errors.append(
+                    f"[{side_label}/rs_competitors_summary/{axis_fn}] Lynx row prohibited outside summary/: "
+                    f"{_format_cell_label(r_rs, axis_fn)}"
+                )
+            elif k_rs in merged:
+                errors.append(
+                    f"[{side_label}/{axis_fn}] Duplicate scenario key across summary/ and rs_competitors_summary/: {k_rs}"
+                )
+            else:
+                merged[k_rs] = r_rs
+        return merged
+
+    for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
+        b_sum_rows = _load_summary_csv(
+            f"{base_norm}/summary/{axis_fn}", axis_fn, errors, "baseline/summary", vfs=vfs
+        )
+        c_sum_rows = _load_summary_csv(
+            f"{cand_norm}/summary/{axis_fn}", axis_fn, errors, "candidate/summary", vfs=vfs
+        )
+        b_rs_rows = (
+            _load_summary_csv(
+                f"{base_norm}/rs_competitors_summary/{axis_fn}",
+                axis_fn,
+                errors,
+                "baseline/rs_competitors_summary",
+                vfs=vfs,
+            )
+            if has_base_rs_dir
+            else {}
+        )
+        c_rs_rows = (
+            _load_summary_csv(
+                f"{cand_norm}/rs_competitors_summary/{axis_fn}",
+                axis_fn,
+                errors,
+                "candidate/rs_competitors_summary",
+                vfs=vfs,
+            )
+            if has_cand_rs_dir
+            else {}
+        )
+        base_summary_tables[axis_fn] = b_sum_rows
+        cand_summary_tables[axis_fn] = c_sum_rows
+        base_rs_tables[axis_fn] = b_rs_rows
+        cand_rs_tables[axis_fn] = c_rs_rows
+        b_all = _merge_side_axis("baseline", axis_fn, b_sum_rows, b_rs_rows)
+        c_all = _merge_side_axis("candidate", axis_fn, c_sum_rows, c_rs_rows)
+        base_merged[axis_fn] = b_all
+        cand_merged[axis_fn] = c_all
+        for r in b_all.values():
+            if _is_archived_arena_row(r):
+                continue
+            if r.get("status") == "OK":
+                known_baseline_variants.add((r.get("codec_id", ""), r.get("adapter_variant", "")))
+                baseline_ok_by_axis[axis_fn].append(r)
+                if r.get("codec_id") != "lynx":
+                    incumbents_by_axis[axis_fn].append(r)
 
     # Independently validate baseline scenario completeness against the full 6,589-row pinned 4-winner +
-    # 6-external-competitor scenario inventory across all 10 CSVs (D5-P0-01).
+    # 6-external-competitor scenario inventory (strictly exact on Lynx; supports unified summary/ and
+    # one-way SCALAR_REF -> ISAL_AUTO upgrade on upgraded non-Lynx competitors).
     pinned_scenarios = _get_pinned_main_scenarios()
     missing_pinned: List[str] = []
     demoted_pinned: List[str] = []
     for item in pinned_scenarios:
         p_sub, p_axis_fn, p_status = item[0], item[1], item[2]
         p_key = item[3:]
-        brow = base_tables.get((p_sub, p_axis_fn), {}).get(p_key)
+        if p_key[_KEY_IDX_CODEC_ID] == "lynx":
+            brow = base_summary_tables.get(p_axis_fn, {}).get(p_key)
+        else:
+            b_axis = base_merged.get(p_axis_fn, {})
+            brow = b_axis.get(p_key)
+            if brow is None:
+                if _is_legacy_rs_unsupported_stub_key(p_axis_fn, p_status, p_key) and _has_live_rs_ok_for_codec(
+                    b_axis, p_key[_KEY_IDX_CODEC_ID]
+                ):
+                    continue
+                up_key = _upgrade_scalar_ref_key(p_key)
+                if up_key is not None:
+                    brow = b_axis.get(up_key)
         if brow is None:
             missing_pinned.append(f"{p_sub}/{p_axis_fn}:{p_key[1]}:{p_key[7]}:{p_key[8]}:{p_key[15]}")
         elif p_status == "OK" and brow.get("status") != "OK":
@@ -2650,13 +2820,13 @@ def compare_results_dirs(
     # to have OK rows in BOTH baseline and candidate.
     base_ext_codecs = {
         r.get("codec_id", "")
-        for tbl in base_tables.values()
+        for tbl in base_merged.values()
         for r in tbl.values()
         if r.get("status") == "OK" and r.get("codec_id") != "lynx"
     }
     cand_ext_codecs = {
         r.get("codec_id", "")
-        for tbl in cand_tables.values()
+        for tbl in cand_merged.values()
         for r in tbl.values()
         if r.get("status") == "OK" and r.get("codec_id") != "lynx"
     }
@@ -2667,29 +2837,29 @@ def compare_results_dirs(
                 f"[{side_lbl}] Missing mandatory external OSS competitor OK rows: {', '.join(miss_ext)}"
             )
 
-    # Admit candidate non-Lynx rows into the incumbent pool ONLY when their exact corresponding
-    # baseline scenario `key` in `(sub, axis_fn)` was ALREADY `OK` (never let a promoted
-    # `UNSUPPORTED -> OK` external adapter row self-match or suppress baseline fallback — D6-P0-01!).
-    for sub in subdirs:
-        for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
-            b_rows_for_inc = base_tables.get((sub, axis_fn), {})
-            for key, r in cand_tables.get((sub, axis_fn), {}).items():
-                brow_match = b_rows_for_inc.get(key)
-                if (
-                    r.get("status") == "OK"
-                    and r.get("codec_id") != "lynx"
-                    and brow_match is not None
-                    and brow_match.get("status") == "OK"
-                ):
-                    incumbents_by_axis[axis_fn].append(r)
+    # Admit candidate non-Lynx rows into the incumbent pool ONLY when their corresponding baseline scenario
+    # (exact key, or legacy SCALAR_REF baseline for an upgraded ISAL_AUTO competitor) was ALREADY `OK`
+    # (never let a promoted `UNSUPPORTED -> OK` external adapter row self-match or suppress baseline fallback — D6-P0-01!).
+    for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
+        b_rows_for_inc = base_merged.get(axis_fn, {})
+        for key, r in cand_merged.get(axis_fn, {}).items():
+            if r.get("status") != "OK" or r.get("codec_id") == "lynx":
+                continue
+            brow_match = b_rows_for_inc.get(key)
+            if brow_match is None:
+                down_key = _downgrade_isal_auto_key(key)
+                if down_key is not None:
+                    brow_match = b_rows_for_inc.get(down_key)
+            if brow_match is not None and brow_match.get("status") == "OK":
+                incumbents_by_axis[axis_fn].append(r)
 
     compared_cells = 0
     red_cells: List[str] = []
 
     for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
         axis_compared = 0
-        b_sum = base_tables.get(("summary", axis_fn), {})
-        c_sum = cand_tables.get(("summary", axis_fn), {})
+        b_sum = base_summary_tables.get(axis_fn, {})
+        c_sum = cand_summary_tables.get(axis_fn, {})
 
         # Independently enforce all 8/8 canonical 4-winner contenders on EVERY axis in BOTH baseline and candidate!
         base_axis_contenders = {
@@ -2729,123 +2899,160 @@ def compare_results_dirs(
                 if needed_creg not in c_cregs:
                     errors.append(f"[candidate/summary/{axis_fn}] Missing mandatory {needed_creg!r} OK rows")
 
-        # Require mandatory non-Lynx incumbent presence in BOTH summary/ AND rs_competitors_summary/ on Axes 1, 2, 5.
+        # Require mandatory non-Lynx incumbent presence (both in-tree Clay/LESS/LRC and RS competitors) on Axes 1, 2, 5.
         if axis_fn in (
             "axis1_io_extents_summary.csv",
             "axis2_rebuild_walltime_summary.csv",
             "axis5_encode_memory_summary.csv",
         ):
-            for req_sub in ("summary", "rs_competitors_summary"):
-                b_inc = sum(
-                    1 for r in base_tables.get((req_sub, axis_fn), {}).values()
-                    if r.get("status") == "OK" and r.get("codec_id") != "lynx"
-                )
-                c_inc = sum(
-                    1 for r in cand_tables.get((req_sub, axis_fn), {}).values()
-                    if r.get("status") == "OK" and r.get("codec_id") != "lynx"
-                )
-                if b_inc == 0 or c_inc == 0:
-                    errors.append(
-                        f"[{req_sub}/{axis_fn}] Missing mandatory non-Lynx incumbent OK rows "
-                        f"(baseline_incumbents={b_inc}, candidate_incumbents={c_inc})"
+            for side_lbl, has_rs, s_tbl, r_tbl, m_tbl in (
+                ("baseline", has_base_rs_dir, b_sum, base_rs_tables.get(axis_fn, {}), base_merged[axis_fn]),
+                ("candidate", has_cand_rs_dir, c_sum, cand_rs_tables.get(axis_fn, {}), cand_merged[axis_fn]),
+            ):
+                if has_rs:
+                    s_inc = sum(1 for r in s_tbl.values() if r.get("status") == "OK" and r.get("codec_id") != "lynx")
+                    r_inc = sum(1 for r in r_tbl.values() if r.get("status") == "OK" and r.get("codec_id") != "lynx")
+                    if s_inc == 0:
+                        errors.append(
+                            f"[summary/{axis_fn}] Missing mandatory non-Lynx incumbent OK rows ({side_lbl}_incumbents=0)"
+                        )
+                    if r_inc == 0:
+                        errors.append(
+                            f"[rs_competitors_summary/{axis_fn}] Missing mandatory non-Lynx incumbent OK rows ({side_lbl}_incumbents=0)"
+                        )
+                else:
+                    non_rs_inc = sum(
+                        1 for r in m_tbl.values()
+                        if r.get("status") == "OK"
+                        and r.get("codec_id") != "lynx"
+                        and r.get("codec_id") not in UNIFIED_RS_COMPETITOR_CODECS
                     )
-
-        for sub in subdirs:
-            b_rows = base_tables[(sub, axis_fn)]
-            c_rows = cand_tables[(sub, axis_fn)]
-
-            for brow in b_rows.values():
-                if not _is_archived_arena_row(brow):
-                    _validate_row_completeness_and_invariants(brow, axis_fn, f"baseline/{sub}", red_cells)
-            for crow in c_rows.values():
-                if not (_is_archived_arena_row(crow) and tuple(crow[c] for c in SUMMARY_MATCH_KEY_COLS) in b_rows):
-                    _validate_row_completeness_and_invariants(crow, axis_fn, f"candidate/{sub}", red_cells)
-
-            # Enforce cross-loss L99 >= 0.70 * L10 cliff check on candidate OK rows (D4GK-P0-03 & D5-P0-03).
-            _check_cross_loss_cliffs(
-                (r for r in c_rows.values() if r.get("status") == "OK" and not _is_archived_arena_row(r)),
-                axis_fn,
-                red_cells,
-            )
-
-            # Every non-archived baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion.
-            for key, brow in b_rows.items():
-                if _is_archived_arena_row(brow):
-                    continue
-                bst = brow.get("status", "")
-                crow = c_rows.get(key)
-                if bst == "OK":
-                    if crow is None:
-                        red_cells.append(
-                            f"{_format_cell_label(brow, axis_fn)} | MISSING baseline OK cell in candidate/{sub}"
+                    rs_inc = sum(
+                        1 for r in m_tbl.values()
+                        if r.get("status") == "OK"
+                        and r.get("codec_id") in UNIFIED_RS_COMPETITOR_CODECS
+                    )
+                    if non_rs_inc == 0 or rs_inc == 0:
+                        errors.append(
+                            f"[{side_lbl}/summary/{axis_fn}] Unified summary missing mandatory non-Lynx incumbent OK rows "
+                            f"(non_rs={non_rs_inc}, rs={rs_inc})"
                         )
+
+        b_rows = base_merged[axis_fn]
+        c_rows = cand_merged[axis_fn]
+
+        for brow in b_rows.values():
+            if not _is_archived_arena_row(brow):
+                _validate_row_completeness_and_invariants(brow, axis_fn, "baseline", red_cells)
+        for crow in c_rows.values():
+            if not (_is_archived_arena_row(crow) and tuple(crow[c] for c in SUMMARY_MATCH_KEY_COLS) in b_rows):
+                _validate_row_completeness_and_invariants(crow, axis_fn, "candidate", red_cells)
+
+        # Enforce cross-loss L99 >= 0.70 * L10 cliff check on candidate OK rows (D4GK-P0-03 & D5-P0-03).
+        _check_cross_loss_cliffs(
+            (r for r in c_rows.values() if r.get("status") == "OK" and not _is_archived_arena_row(r)),
+            axis_fn,
+            red_cells,
+        )
+
+        # Every non-archived baseline row (OK or UNSUPPORTED) must be accounted for without silent deletion.
+        # Strict 1:1 matching on ALL Lynx rows; one-way SCALAR_REF -> ISAL_AUTO upgrade strictly on c68531e
+        # upgraded non-Lynx competitors; legacy NONE/UNSUPPORTED RS stubs superseded only by live RS OK rows.
+        matched_cand_keys: Set[Tuple[str, ...]] = set()
+        for key, brow in b_rows.items():
+            if _is_archived_arena_row(brow):
+                continue
+            bst = brow.get("status", "")
+            cand_key = key
+            crow = c_rows.get(key)
+            if crow is None and bst == "OK":
+                up_key = _upgrade_scalar_ref_key(key)
+                if up_key is not None and up_key in c_rows:
+                    cand_key = up_key
+                    crow = c_rows[up_key]
+            if bst == "OK":
+                if crow is None:
+                    red_cells.append(
+                        f"{_format_cell_label(brow, axis_fn)} | MISSING baseline OK cell in candidate"
+                    )
+                    continue
+                if crow.get("status") != "OK":
+                    red_cells.append(
+                        f"{_format_cell_label(brow, axis_fn)} | status regressed OK -> {crow.get('status')!r}"
+                    )
+                    continue
+                matched_cand_keys.add(cand_key)
+                _compare_matched_row(brow, crow, axis_fn, max_noise_pct, red_cells)
+                compared_cells += 1
+                axis_compared += 1
+            elif bst == "UNSUPPORTED":
+                if crow is None:
+                    if _is_legacy_rs_unsupported_stub_key(axis_fn, bst, key) and _has_live_rs_ok_for_codec(
+                        c_rows, brow.get("codec_id", "")
+                    ):
                         continue
-                    if crow.get("status") != "OK":
-                        red_cells.append(
-                            f"{_format_cell_label(brow, axis_fn)} | status regressed OK -> {crow.get('status')!r}"
-                        )
-                        continue
-                    _compare_matched_row(brow, crow, axis_fn, max_noise_pct, red_cells)
-                    compared_cells += 1
-                    axis_compared += 1
-                elif bst == "UNSUPPORTED":
-                    if crow is None:
-                        red_cells.append(
-                            f"{_format_cell_label(brow, axis_fn)} | MISSING baseline UNSUPPORTED cell in candidate/{sub}"
-                        )
-                    elif crow.get("status") == "OK":
-                        # D5-P0-02: UNSUPPORTED -> OK promotion has no comparable baseline OK measurement,
-                        # so enforce >= 1.00x max(incumbents) just like a candidate-only new engine!
-                        _check_new_engine_vs_incumbents(
-                            crow,
-                            axis_fn,
-                            incumbents_by_axis[axis_fn],
-                            baseline_ok_by_axis[axis_fn],
-                            red_cells,
-                        )
-                    elif crow.get("status") != "UNSUPPORTED":
-                        red_cells.append(
-                            f"{_format_cell_label(brow, axis_fn)} | invalid status UNSUPPORTED -> {crow.get('status')!r}"
-                        )
+                    red_cells.append(
+                        f"{_format_cell_label(brow, axis_fn)} | MISSING baseline UNSUPPORTED cell in candidate"
+                    )
+                elif crow.get("status") == "OK":
+                    matched_cand_keys.add(cand_key)
+                    # D5-P0-02: UNSUPPORTED -> OK promotion has no comparable baseline OK measurement,
+                    # so enforce >= 1.00x max(incumbents) just like a candidate-only new engine!
+                    _check_new_engine_vs_incumbents(
+                        crow,
+                        axis_fn,
+                        incumbents_by_axis[axis_fn],
+                        baseline_ok_by_axis[axis_fn],
+                        red_cells,
+                    )
+                elif crow.get("status") != "UNSUPPORTED":
+                    red_cells.append(
+                        f"{_format_cell_label(brow, axis_fn)} | invalid status UNSUPPORTED -> {crow.get('status')!r}"
+                    )
+                else:
+                    matched_cand_keys.add(cand_key)
 
-            b_vops = {
-                (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("operation", ""))
-                for r in b_rows.values()
-                if not _is_archived_arena_row(r)
-            }
-            b_ok_vgeoms = {
-                (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("geometry", ""))
-                for r in b_rows.values()
-                if r.get("status") == "OK" and not _is_archived_arena_row(r)
-            }
-            for key, crow in c_rows.items():
-                if _is_archived_arena_row(crow):
-                    if key not in b_rows:
-                        red_cells.append(
-                            f"{_format_cell_label(crow, axis_fn)} | Archived Arena challenger "
-                            f"{crow.get('adapter_variant')!r} prohibited on pruned main (lives on archive/lynx-29-arena)"
-                        )
-                    continue
-                if crow.get("status") != "OK" or key in b_rows:
-                    continue
-                c_pair = (crow.get("codec_id", ""), crow.get("adapter_variant", ""))
-                c_vop = (c_pair[0], c_pair[1], crow.get("operation", ""))
-                c_vgeom = (c_pair[0], c_pair[1], crow.get("geometry", ""))
-                if c_pair in known_baseline_variants:
-                    if c_vop in b_vops or c_vgeom not in b_ok_vgeoms:
-                        red_cells.append(
-                            f"{_format_cell_label(crow, axis_fn)} | Unanchored candidate OK cell for existing "
-                            f"variant {c_pair} (baseline row deleted or geometry mutated)"
-                        )
-                    else:
-                        _check_new_engine_vs_incumbents(
-                            crow,
-                            axis_fn,
-                            incumbents_by_axis[axis_fn],
-                            baseline_ok_by_axis[axis_fn],
-                            red_cells,
-                            allow_unanchored_new_op=True,
-                        )
+        b_vops = {
+            (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("operation", ""))
+            for r in b_rows.values()
+            if not _is_archived_arena_row(r)
+        }
+        b_ok_vgeoms = {
+            (r.get("codec_id", ""), r.get("adapter_variant", ""), r.get("geometry", ""))
+            for r in b_rows.values()
+            if r.get("status") == "OK" and not _is_archived_arena_row(r)
+        }
+        anchored_geoms = {r.get("geometry", "") for r in baseline_ok_by_axis[axis_fn]}
+        for key, crow in c_rows.items():
+            if _is_archived_arena_row(crow):
+                if key not in b_rows:
+                    red_cells.append(
+                        f"{_format_cell_label(crow, axis_fn)} | Archived Arena challenger "
+                        f"{crow.get('adapter_variant')!r} prohibited on pruned main (lives on archive/lynx-29-arena)"
+                    )
+                continue
+            if crow.get("status") != "OK" or key in matched_cand_keys:
+                continue
+            c_pair = (crow.get("codec_id", ""), crow.get("adapter_variant", ""))
+            if (
+                c_pair in ALLOWED_ADDITIVE_COMPETITOR_VARIANTS
+                and crow.get("isa_actual") == "ISAL_AUTO"
+                and crow.get("geometry", "") in anchored_geoms
+            ):
+                # Additive c68531e 512-bit ISA-L reference competitor (ceph_lrc) on an anchored geometry;
+                # completeness, KAT, and finite-positive invariants were already enforced above.
+                continue
+            if _is_additive_isal_derived_companion(crow, axis_fn, c_rows):
+                # Additive Axis-2 DERIVED model row emitted alongside an upgraded ISAL_AUTO competitor.
+                continue
+            c_vop = (c_pair[0], c_pair[1], crow.get("operation", ""))
+            c_vgeom = (c_pair[0], c_pair[1], crow.get("geometry", ""))
+            if c_pair in known_baseline_variants:
+                if c_vop in b_vops or c_vgeom not in b_ok_vgeoms:
+                    red_cells.append(
+                        f"{_format_cell_label(crow, axis_fn)} | Unanchored candidate OK cell for existing "
+                        f"variant {c_pair} (baseline row deleted or geometry mutated)"
+                    )
                 else:
                     _check_new_engine_vs_incumbents(
                         crow,
@@ -2853,8 +3060,17 @@ def compare_results_dirs(
                         incumbents_by_axis[axis_fn],
                         baseline_ok_by_axis[axis_fn],
                         red_cells,
-                        allow_unanchored_new_op=False,
+                        allow_unanchored_new_op=True,
                     )
+            else:
+                _check_new_engine_vs_incumbents(
+                    crow,
+                    axis_fn,
+                    incumbents_by_axis[axis_fn],
+                    baseline_ok_by_axis[axis_fn],
+                    red_cells,
+                    allow_unanchored_new_op=False,
+                )
 
         if axis_compared < len(CANONICAL_8_CONTENDERS):
             errors.append(
@@ -4678,6 +4894,163 @@ def run_self_test() -> int:
         )
         errs_psok, _ = compare_shootout_10plus6_csv("/vfs/shootout/partial_sec_ok.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
         _expect(not errs_psok, "13z8 valid partial-sector logical accounting passes", errs_psok)
+
+        # 14a..14g: Independent QA c68531e 512-bit ISA-L competitor upgrade + unified summary/ self-tests (ratchet-only).
+        def _make_unified_isal_vfs(src_vfs: VirtualFS, src_root: str, dst_root: str) -> VirtualFS:
+            out_v = dict(src_vfs)
+            for fn in SUMMARY_AXIS_TAIL_COLS:
+                s_lines = src_vfs[f"{src_root}/summary/{fn}"].splitlines()
+                r_lines = src_vfs[f"{src_root}/rs_competitors_summary/{fn}"].splitlines()
+                hdr = s_lines[0]
+                cols_fn = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS[fn]
+                cid_idx = cols_fn.index("codec_id")
+                av_idx = cols_fn.index("adapter_variant")
+                isa_idx = cols_fn.index("isa_actual")
+                st_idx = cols_fn.index("status")
+                merged_lines = [hdr]
+                for ln in s_lines[1:]:
+                    arr = next(csv.reader([ln]))
+                    if (
+                        fn == "axis5_encode_memory_summary.csv"
+                        and arr[st_idx] == "UNSUPPORTED"
+                        and arr[isa_idx] == "NONE"
+                        and (arr[cid_idx], arr[av_idx]) in LEGACY_RS_UNSUPPORTED_STUBS
+                    ):
+                        continue
+                    if arr[cid_idx] in UPGRADED_ISAL_COMPETITOR_CODECS and arr[isa_idx] == "SCALAR_REF":
+                        arr[isa_idx] = "ISAL_AUTO"
+                    b_io = io.StringIO()
+                    csv.writer(b_io, lineterminator="").writerow(arr)
+                    merged_lines.append(b_io.getvalue())
+                for ln in r_lines[1:]:
+                    merged_lines.append(ln)
+                if fn == "axis2_rebuild_walltime_summary.csv":
+                    # Add additive ceph_lrc ISAL_AUTO row on anchored (12,2,2) + less_fast26 DERIVED companion.
+                    sample_lrc = [
+                        ln for ln in s_lines[1:]
+                        if '"(12,2,2)"' in ln and ",MEASURED," in ln and ",repair_single," in ln
+                    ][0]
+                    arr_lrc = next(csv.reader([sample_lrc]))
+                    arr_lrc[cid_idx] = "ceph_lrc"
+                    arr_lrc[av_idx] = "ceph_lrc_d_h_plus_1_0x11d"
+                    arr_lrc[isa_idx] = "ISAL_AUTO"
+                    arr_lrc[cols_fn.index("cpu_goodput_target_gbs_p50")] = "15.0000"
+                    b_lrc = io.StringIO()
+                    csv.writer(b_lrc, lineterminator="").writerow(arr_lrc)
+                    merged_lines.append(b_lrc.getvalue())
+
+                    sample_less = [ln for ln in merged_lines[1:] if ",less_fast26," in ln and ",MEASURED," in ln][0]
+                    arr_ld = next(csv.reader([sample_less]))
+                    arr_ld[cols_fn.index("evidence_kind")] = "DERIVED"
+                    arr_ld[cols_fn.index("model_id")] = "nvme_gen4_25g_star"
+                    arr_ld[cols_fn.index("metric_name")] = "model_wall_pipe_us"
+                    arr_ld[cols_fn.index("cpu_goodput_target_gbs_p50")] = ""
+                    arr_ld[cols_fn.index("kat_pass_count")] = ""
+                    arr_ld[cols_fn.index("kat_total_count")] = ""
+                    arr_ld[cols_fn.index("nvme_gen4_25g_pipe_ms_p50")] = "0.800"
+                    arr_ld[cols_fn.index("nvme_gen5_100g_pipe_ms_p50")] = "0.250"
+                    b_ld = io.StringIO()
+                    csv.writer(b_ld, lineterminator="").writerow(arr_ld)
+                    merged_lines.append(b_ld.getvalue())
+                out_v[f"{dst_root}/summary/{fn}"] = "\n".join(merged_lines) + "\n"
+            return out_v
+
+        # 14a: Legacy split SCALAR_REF baseline -> Unified c68531e ISAL_AUTO + ceph_lrc candidate -> PASS
+        uni_cand = "/vfs/uni_cand"
+        vfs_14a = _make_unified_isal_vfs(vfs, base_dir, uni_cand)
+        errs_14a, cnt_14a = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14a)
+        _expect(not errs_14a and cnt_14a == 6586, "14a legacy split -> unified ISAL_AUTO+ceph_lrc passes", (errs_14a[:5], cnt_14a))
+
+        # 14b: Unified ISAL_AUTO baseline -> Unified ISAL_AUTO candidate -> PASS
+        uni_base = "/vfs/uni_base"
+        vfs_14b = _make_unified_isal_vfs(vfs_14a, base_dir, uni_base)
+        errs_14b, cnt_14b = compare_results_dirs(uni_base, uni_cand, max_noise_pct=5.0, vfs=vfs_14b)
+        _expect(not errs_14b and cnt_14b == 6588, "14b unified ISAL_AUTO -> unified ISAL_AUTO passes", (errs_14b[:5], cnt_14b))
+
+        # 14c: Ratchet-only check: ISAL_AUTO baseline -> downgraded SCALAR_REF candidate -> FAIL
+        vfs_14c = dict(vfs_14b)
+        ax2_14b_lines = vfs_14b[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        cols_ax2 = SUMMARY_PREFIX_COLS + SUMMARY_PAIRED_COLS + SUMMARY_AXIS_TAIL_COLS["axis2_rebuild_walltime_summary.csv"]
+        ax2_14c_lines: List[str] = [ax2_14b_lines[0]]
+        mutated_14c = False
+        for ln in ax2_14b_lines[1:]:
+            arr = next(csv.reader([ln]))
+            if not mutated_14c and arr[cols_ax2.index("codec_id")] == "ceph_clay" and arr[cols_ax2.index("isa_actual")] == "ISAL_AUTO":
+                arr[cols_ax2.index("isa_actual")] = "SCALAR_REF"
+                mutated_14c = True
+            b_io = io.StringIO()
+            csv.writer(b_io, lineterminator="").writerow(arr)
+            ax2_14c_lines.append(b_io.getvalue())
+        vfs_14c[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_14c_lines) + "\n"
+        errs_14c, _ = compare_results_dirs(uni_base, uni_cand, max_noise_pct=5.0, vfs=vfs_14c)
+        _expect(mutated_14c and any("MISSING baseline OK cell" in e for e in errs_14c), "14c ISAL_AUTO -> SCALAR_REF downgrade fails", errs_14c[:5])
+
+        # 14d: Lynx ISA mutation can NEVER use competitor upgrade bypass -> FAIL
+        vfs_14d = dict(vfs_14a)
+        ax2_14a_orig = vfs_14a[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        ax2_14d_lines: List[str] = [ax2_14a_orig[0]]
+        mutated_14d = False
+        for ln in ax2_14a_orig[1:]:
+            arr = next(csv.reader([ln]))
+            if not mutated_14d and arr[cols_ax2.index("codec_id")] == "lynx" and arr[cols_ax2.index("isa_actual")] == "SCALAR":
+                arr[cols_ax2.index("isa_actual")] = "ISAL_AUTO"
+                mutated_14d = True
+            b_io = io.StringIO()
+            csv.writer(b_io, lineterminator="").writerow(arr)
+            ax2_14d_lines.append(b_io.getvalue())
+        vfs_14d[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(ax2_14d_lines) + "\n"
+        errs_14d, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14d)
+        _expect(mutated_14d and any("MISSING baseline OK cell" in e for e in errs_14d), "14d Lynx SCALAR->ISAL_AUTO mutation fails", errs_14d[:5])
+
+        # 14e: ceph_lrc with SCALAR_REF or on unanchored geometry 99+9 -> FAIL
+        ax2_14a_lines = vfs_14a[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
+        ceph_lrc_line = [ln for ln in ax2_14a_lines if ",ceph_lrc," in ln][0]
+        base_no_lrc = [ln for ln in ax2_14a_lines if ",ceph_lrc," not in ln]
+
+        vfs_14e1 = dict(vfs_14a)
+        vfs_14e1[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            base_no_lrc + [ceph_lrc_line.replace(",ISAL_AUTO,", ",SCALAR_REF,")]
+        ) + "\n"
+        errs_14e1, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14e1)
+        _expect(any("max(incumbents)" in e for e in errs_14e1), "14e1 ceph_lrc SCALAR_REF rejected", errs_14e1[:5])
+
+        vfs_14e2 = dict(vfs_14a)
+        vfs_14e2[f"{uni_cand}/summary/axis2_rebuild_walltime_summary.csv"] = "\n".join(
+            base_no_lrc + [ceph_lrc_line.replace('"(12,2,2)",12,16,', "99+9,99,108,")]
+        ) + "\n"
+        errs_14e2, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14e2)
+        _expect(any("0 baseline incumbent reference rows" in e for e in errs_14e2), "14e2 ceph_lrc unanchored geom rejected", errs_14e2[:5])
+
+        # 14f: Unified candidate omitting rs_competitors_summary/ AND dropping cheetah_rs_ec -> FAIL
+        vfs_14f = dict(vfs_14a)
+        for fn in SUMMARY_AXIS_TAIL_COLS:
+            k_p = f"{uni_cand}/summary/{fn}"
+            vfs_14f[k_p] = "\n".join(ln for ln in vfs_14f[k_p].splitlines() if ",cheetah_rs_ec," not in ln) + "\n"
+        errs_14f, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14f)
+        _expect(
+            any("Missing mandatory external OSS competitor OK rows: cheetah_rs_ec" in e for e in errs_14f),
+            "14f unified missing cheetah_rs_ec fails",
+            errs_14f[:5],
+        )
+
+        # 14g: Upgraded ceph_clay (SCALAR_REF -> ISAL_AUTO) with +1 Axis-1 extent inflation -> 0%-tol FAIL
+        vfs_14g = dict(vfs_14a)
+        ax1_14a = vfs_14a[f"{uni_cand}/summary/axis1_io_extents_summary.csv"].splitlines()
+        ax1_14g = []
+        mutated_14g = False
+        for ln in ax1_14a:
+            if not mutated_14g and ",ceph_clay,ceph_clay_is_repair_msb," in ln:
+                ax1_14g.append(ln.replace(",1.0000,1,1", ",1.0000,2,2", 1))
+                mutated_14g = True
+            else:
+                ax1_14g.append(ln)
+        vfs_14g[f"{uni_cand}/summary/axis1_io_extents_summary.csv"] = "\n".join(ax1_14g) + "\n"
+        errs_14g, _ = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14g)
+        _expect(
+            mutated_14g and any("0%-tol I/O/invariant max_helper_extents_p50" in e for e in errs_14g),
+            "14g upgraded ISAL_AUTO competitor +1 extent fails 0%-tol",
+            errs_14g[:5],
+        )
     except _SelfTestFailure as exc:
         print(str(exc), file=sys.stderr)
         return 1

@@ -3,7 +3,7 @@
 
 Reads strictly from verified Lynx summary CSV directories (zero hardcoded metrics)
 and produces 4 crisp 200-DPI PNG charts:
-  1. lynx_clay101_vs_competitors.png - Clay101 Shared16 (10+4, 16+4) vs Intel ISA-L RS & in-tree scalar refs
+  1. lynx_clay101_vs_competitors.png - Clay101 Shared16 (10+4, 16+4) vs Intel ISA-L RS & 512-bit ISA-L Ceph-CLAY / LESS-5Grp
   2. lynx_wide64_vs_rs.png           - Wide-Stripe 64+16 (Cyc230 Flat-T16) vs Cheetah RS & Leopard2 (AVX2, data-only)
   3. lynx_lrc_performance.png        - Selected LRC Geometries (LRC300 & LRC301) Encode, Local Repair & Multi-Erasure
   4. lynx_isa_scaling.png            - Multi-ISA Scaling across 6 x86-64 ISAs (uniform S = 256 KiB)
@@ -398,7 +398,7 @@ def collect_all_metrics(
     """Validate and extract every single chart datum upfront before writing any PNG."""
     m: dict[str, Any] = {}
 
-    # Chart 1: Clay101 Shared16 vs Intel ISA-L RS & in-tree scalar refs (S = 256 KiB, 1T, warm_cache)
+    # Chart 1: Clay101 Shared16 vs Intel ISA-L RS & 512-bit ISA-L Ceph-CLAY / LESS-5Grp (S = 256 KiB, 1T, warm_cache)
     r2_10_lynx = find_row(a2, axis="axis2", codec_id="lynx", profile_id="101", geometry="10+4", s_bytes=262144, operation="repair_single", cache_regime="warm_cache", isa_actual=primary_isa, metric_name="total_cpu_ns")
     r2_10_isal = find_row(a2, axis="axis2", codec_id="isal_rs", geometry="10+4", s_bytes=262144, operation="repair_single", cache_regime="warm_cache", isa_actual="ISAL_AUTO", metric_name="total_cpu_ns")
     r2_10_ceph = find_row(a2, axis="axis2", codec_id="ceph_clay", adapter_variant="ceph_clay_is_repair_msb", geometry="10+4", s_bytes=262144, operation="repair_single", cache_regime="warm_cache", metric_name="total_cpu_ns")
@@ -413,6 +413,8 @@ def collect_all_metrics(
     m["c1_rep_16_lynx"], m["c1_ns_16_lynx"] = pos_float(r2_16_lynx, "cpu_goodput_target_gbs_p50"), pos_float(r2_16_lynx, "p50")
     m["c1_rep_16_isal"], m["c1_ns_16_isal"] = pos_float(r2_16_isal, "cpu_goodput_target_gbs_p50"), pos_float(r2_16_isal, "p50")
     m["c1_rep_16_less"], m["c1_ns_16_less"] = pos_float(r2_16_less, "cpu_goodput_target_gbs_p50"), pos_float(r2_16_less, "p50")
+    m["c1_isa_10_ceph"] = norm_isa(r2_10_ceph.get("isa_actual", ""))
+    m["c1_isa_16_less"] = norm_isa(r2_16_less.get("isa_actual", ""))
 
     # Axis 1 planned 4 KiB I/O at uniform S = 256 KiB
     r1_10_lynx = find_row(a1, axis="axis1", codec_id="lynx", profile_id="101", geometry="10+4", s_bytes=262144, operation="repair_io", failure_class="single", metric_name="sector_4k_bytes")
@@ -503,8 +505,9 @@ def collect_all_metrics(
 
 
 def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out_path: str) -> None:
-    """Chart 1: Clay101 Shared16 vs Intel ISA-L RS & in-tree scalar refs (S = 256 KiB, 1T)."""
+    """Chart 1: Clay101 Shared16 vs Intel ISA-L RS & 512-bit ISA-L Ceph-CLAY / LESS-5Grp (S = 256 KiB, 1T)."""
     isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
+    is_isal_ref = (m.get("c1_isa_10_ceph") == "ISAL_AUTO" and m.get("c1_isa_16_less") == "ISAL_AUTO")
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(14.4, 5.5), constrained_layout=True)
 
     # Left panel: Single-Disk Repair Throughput (GB/s, warm_cache, S = 256 KiB)
@@ -517,17 +520,22 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     ns_lynx = [m["c1_ns_10_lynx"], m["c1_ns_16_lynx"]]
     ns_isal = [m["c1_ns_10_isal"], m["c1_ns_16_isal"]]
 
+    ref_legend = (
+        "Ceph-CLAY / 5-Grp LESS (512-bit ISA-L)"
+        if is_isal_ref
+        else "Ceph-style / LESS-style (in-tree scalar ref)"
+    )
     b1 = ax_l.bar(x - w - 0.02, v_lynx, width=w, color=NAVY, label=f"Lynx Clay101 ({isa_disp})")
-    b2 = ax_l.bar(x, v_isal, width=w, color=AMBER, edgecolor="#9A5400", linewidth=0.65, label="Intel ISA-L RS (SIMD)")
-    b3 = ax_l.bar(x + w + 0.02, v_ref, width=w, color=CRIMSON, label="Ceph-style / LESS-style (in-tree scalar ref)")
+    b2 = ax_l.bar(x, v_isal, width=w, color=AMBER, edgecolor="#9A5400", linewidth=0.65, label="Intel ISA-L RS (512-bit SIMD)")
+    b3 = ax_l.bar(x + w + 0.02, v_ref, width=w, color=CRIMSON, label=ref_legend)
 
-    ymax_l = max(v_lynx + v_isal + v_ref) * 1.28
+    ymax_l = max(v_lynx + v_isal + v_ref) * 1.34
     ax_l.set_ylim(0.0, ymax_l)
     ax_l.set_xticks(x)
     ax_l.set_xticklabels(["10+4 Stripe\n(S = 256 KiB)", "16+4 Stripe\n(S = 256 KiB)"], fontsize=9.8)
     ax_l.set_ylabel("Single-Disk Repair Throughput (GB/s)")
     ax_l.set_title("Single-Disk Repair CPU Speed (Warm Cache, 1T)", pad=10, color=SLATE)
-    ax_l.legend(loc="upper right", fontsize=8.4)
+    ax_l.legend(loc="upper right", fontsize=8.3)
 
     for i, bar in enumerate(b1):
         h = bar.get_height()
@@ -536,7 +544,7 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
             f"{fmt_gbs(h)}\n({sp_isal:.2f}× vs ISA-L)",
             (bar.get_x() + bar.get_width() / 2.0, h),
             xytext=(0, 4), textcoords="offset points",
-            ha="center", va="bottom", fontsize=8.2, fontweight="bold", color=NAVY,
+            ha="center", va="bottom", fontsize=8.1, fontweight="bold", color=NAVY,
         )
     for bar in b2:
         h = bar.get_height()
@@ -544,16 +552,16 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
             fmt_gbs(h),
             (bar.get_x() + bar.get_width() / 2.0, h),
             xytext=(0, 4), textcoords="offset points",
-            ha="center", va="bottom", fontsize=8.4, fontweight="bold", color="#9A5400",
+            ha="center", va="bottom", fontsize=8.3, fontweight="bold", color="#9A5400",
         )
-    ref_tags = ["Ceph ref", "LESS ref"]
+    ref_tags = ["Ceph ISA-L", "LESS ISA-L"] if is_isal_ref else ["Ceph ref", "LESS ref"]
     for i, bar in enumerate(b3):
         h = bar.get_height()
         ax_l.annotate(
             f"{fmt_gbs(h)}\n({ref_tags[i]})",
             (bar.get_x() + bar.get_width() / 2.0, h),
             xytext=(3, 4), textcoords="offset points",
-            ha="center", va="bottom", fontsize=7.9, fontweight="bold", color=CRIMSON,
+            ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=CRIMSON,
         )
 
     # Right panel: Planned Physical 4 KiB Repair I/O Cut (Higher = Less Disk/Network Read)
@@ -563,7 +571,12 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     c_rs = [m["c1_cut_10_rs"], m["c1_cut_16_rs"]]
 
     rb1 = ax_r.bar(x - w - 0.02, c_lynx, width=w, color=NAVY, label=f"Lynx Clay101 (≤ {m['c1_ext_lynx_max']} extents/helper)")
-    rb2 = ax_r.bar(x, c_ref, width=w, color=TEAL, label="Ceph-style (10+4) / LESS-style (16+4) ref")
+    rb2_label = (
+        "Ceph-CLAY (10+4) / 5-Grp LESS (16+4) (ISA-L)"
+        if is_isal_ref
+        else "Ceph-style (10+4) / LESS-style (16+4) ref"
+    )
+    rb2 = ax_r.bar(x, c_ref, width=w, color=TEAL, label=rb2_label)
     rb3 = ax_r.bar(x + w + 0.02, c_rs, width=w, color=LIGHT_GRAY, edgecolor="#475569", linewidth=0.65, label="Standard SIMD RS (α = 1, 1.00× analytical)")
 
     ymax_r = max(c_lynx + c_ref + c_rs) * 1.30
@@ -572,7 +585,7 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     ax_r.set_xticklabels(["10+4 Stripe\n(S = 256 KiB)", "16+4 Stripe\n(S = 256 KiB)"], fontsize=9.8)
     ax_r.set_ylabel("Planned 4 KiB Repair I/O Cut (× Less Read vs. RS)")
     ax_r.set_title("Planned 4 KiB Repair I/O Reduction (All-Target Mean)", pad=10, color=SLATE)
-    ax_r.legend(loc="upper left", fontsize=8.4)
+    ax_r.legend(loc="upper left", fontsize=8.3)
 
     for bar in rb1:
         h = bar.get_height()
@@ -597,16 +610,28 @@ def plot_chart1_clay101(m: dict[str, Any], primary_isa: str, cpu_label: str, out
     sp_isal_lo = min(m["c1_ns_10_isal"] / m["c1_ns_10_lynx"], m["c1_ns_16_isal"] / m["c1_ns_16_lynx"])
     sp_isal_hi = max(m["c1_ns_10_isal"] / m["c1_ns_10_lynx"], m["c1_ns_16_isal"] / m["c1_ns_16_lynx"])
 
-    if sp_ref_lo >= 1.0 and sp_isal_lo >= 1.0:
-        title = (
-            f"Clay101 Shared16: {sp_isal_lo:.2f}×–{sp_isal_hi:.2f}× Faster Repair Than ISA-L RS "
-            f"& {sp_ref_lo:.0f}×–{sp_ref_hi:.0f}× vs Scalar Refs"
-        )
+    if is_isal_ref:
+        if sp_ref_lo >= 1.0 and sp_isal_lo >= 1.0:
+            title = (
+                f"Clay101 Shared16: {sp_isal_lo:.2f}×–{sp_isal_hi:.2f}× vs ISA-L RS "
+                f"& {sp_ref_lo:.2f}×–{sp_ref_hi:.2f}× vs 512-Bit ISA-L Ceph-CLAY/LESS"
+            )
+        else:
+            title = (
+                f"Clay101 Shared16 ({isa_disp}) vs ISA-L RS ({sp_isal_lo:.2f}×–{sp_isal_hi:.2f}×) "
+                f"& 512-Bit ISA-L Ceph-CLAY/LESS ({sp_ref_lo:.2f}×–{sp_ref_hi:.2f}×)"
+            )
     else:
-        title = (
-            f"Clay101 Shared16 ({isa_disp}) vs ISA-L RS ({sp_isal_lo:.2f}×–{sp_isal_hi:.2f}×) "
-            f"& Scalar Refs ({sp_ref_lo:.2f}×–{sp_ref_hi:.2f}×)"
-        )
+        if sp_ref_lo >= 1.0 and sp_isal_lo >= 1.0:
+            title = (
+                f"Clay101 Shared16: {sp_isal_lo:.2f}×–{sp_isal_hi:.2f}× Faster Repair Than ISA-L RS "
+                f"& {sp_ref_lo:.0f}×–{sp_ref_hi:.0f}× vs Scalar Refs"
+            )
+        else:
+            title = (
+                f"Clay101 Shared16 ({isa_disp}) vs ISA-L RS ({sp_isal_lo:.2f}×–{sp_isal_hi:.2f}×) "
+                f"& Scalar Refs ({sp_ref_lo:.2f}×–{sp_ref_hi:.2f}×)"
+            )
     fig.suptitle(title, fontsize=12.1, fontweight="bold", color="#0F172A")
     fig.text(
         0.5, -0.028,
