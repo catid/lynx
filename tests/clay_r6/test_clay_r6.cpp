@@ -396,7 +396,7 @@ void test_asr_rs_tail_and_prefetch_bounds() {
                 srcs[c] = cols_buf[c].data();
             }
         }
-        for (std::size_t rows_out : {std::size_t(5u), std::size_t(6u)}) {
+        for (std::size_t rows_out : {std::size_t(4u), std::size_t(5u), std::size_t(6u)}) {
             for (bool accum : {false, true}) {
                 std::vector<std::vector<uint8_t>> ref_out(rows_out, std::vector<uint8_t>(sz));
                 uint8_t* ref_ptrs[6]{};

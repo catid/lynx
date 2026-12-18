@@ -66,11 +66,15 @@ class EcMode(IntEnum):
 
 class LynxError(RuntimeError):
     def __init__(self, op: str, code: int) -> None:
-        lib = _ffi.load_lib()
-        raw = lib.lynx_result_string(code)
+        icode = int(code)
+        if -0x80000000 <= icode <= 0x7FFFFFFF:
+            raw = _ffi.load_lib().lynx_result_string(icode)
+            status_name = raw.decode("ascii", errors="replace") if raw else "LYNX_UNKNOWN"
+        else:
+            status_name = "LYNX_UNKNOWN"
         self.op = op
-        self.code = int(code)
-        self.status_name = raw.decode("ascii", errors="replace") if raw else "LYNX_UNKNOWN"
+        self.code = icode
+        self.status_name = status_name
         super().__init__(f"lynx.{op}: {self.status_name} ({self.code})")
 
 

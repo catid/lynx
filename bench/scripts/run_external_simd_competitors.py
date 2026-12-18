@@ -239,7 +239,8 @@ def main() -> int:
         cand_root = Path(args.isal_root).resolve() if args.isal_root else None
         cand_inc = (cand_root / "include") if cand_root is not None else None
         has_hdr = cand_inc is not None and (
-            (cand_inc / "isa-l" / "erasure_code.h").is_file() or (cand_inc / "erasure_code.h").is_file()
+            ((cand_inc / "isa-l" / "erasure_code.h").is_file() and (cand_inc / "isa-l" / "raid.h").is_file())
+            or ((cand_inc / "erasure_code.h").is_file() and (cand_inc / "raid.h").is_file())
         )
         has_lib = cand_root is not None and any(
             (cand_root / sub / fn).is_file()
@@ -249,7 +250,7 @@ def main() -> int:
         if not has_hdr or not has_lib:
             raise SystemExit(
                 "ERROR: --isal-root <prefix> (or $LYNX_ISAL_ROOT) pointing to a valid Intel ISA-L install "
-                "(requiring <prefix>/include/[isa-l/]erasure_code.h and <prefix>/lib[64]/libisal.{a,so}) "
+                "(requiring <prefix>/include/[isa-l/]{erasure_code.h,raid.h} and <prefix>/lib[64]/libisal.{a,so}) "
                 "is required when building official LESS."
             )
     isal_root = Path(args.isal_root).resolve() if args.isal_root else work_dir
