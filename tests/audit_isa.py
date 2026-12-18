@@ -64,7 +64,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 INSN_RE = re.compile(
     r"^\s*[0-9a-fA-F]+:\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$"
@@ -1143,7 +1143,259 @@ def _resolve_x86_exact_slot(
     return None
 
 
-def _is_small_const_bounded_x86_loop(
+def _diff_norm(v: int, mask32: bool) -> int:
+    return (v & 0xFFFFFFFF) if mask32 else v
+
+
+def _diff_get(
+    d: Dict[Tuple[Tuple, Tuple], int],
+    a: Tuple,
+    b: Tuple,
+    mask32: bool = False,
+) -> Optional[int]:
+    """Return known `a - b` from a transitively closed pairwise difference map, or None."""
+    if a == b:
+        return 0
+    if a < b:
+        return d.get((a, b))
+    v = d.get((b, a))
+    if v is None:
+        return None
+    return ((-v) & 0xFFFFFFFF) if mask32 else -v
+
+
+def _diff_kill(d: Dict[Tuple[Tuple, Tuple], int], x: Tuple) -> None:
+    """Remove all difference relations mentioning node `x` (preserves transitivity)."""
+    for k in [k for k in d if k[0] == x or k[1] == x]:
+        del d[k]
+
+
+def _diff_kill_slots(d: Dict[Tuple[Tuple, Tuple], int]) -> None:
+    """Remove all stack-slot nodes (`('s', ...)`) from difference map `d`."""
+    for k in [k for k in d if k[0][0] == "s" or k[1][0] == "s"]:
+        del d[k]
+
+
+def _diff_shift(
+    d: Dict[Tuple[Tuple, Tuple], int],
+    x: Tuple,
+    delta: int,
+    mask32: bool = False,
+) -> None:
+    """Apply `x := x + delta` in-place while preserving transitive closure."""
+    if delta == 0:
+        return
+    for k in list(d.keys()):
+        a, b = k
+        if a == x:
+            nv = _diff_norm(d[k] + delta, mask32)
+            if not mask32 and abs(nv) > (1 << 50):
+                del d[k]
+            else:
+                d[k] = nv
+        elif b == x:
+            nv = _diff_norm(d[k] - delta, mask32)
+            if not mask32 and abs(nv) > (1 << 50):
+                del d[k]
+            else:
+                d[k] = nv
+
+
+def _diff_set_rel(
+    d: Dict[Tuple[Tuple, Tuple], int],
+    dst: Tuple,
+    src: Tuple,
+    delta: int,
+    mask32: bool = False,
+) -> None:
+    """Apply `dst := src + delta` while maintaining full transitive closure."""
+    if dst == src:
+        _diff_shift(d, dst, delta, mask32)
+        return
+    if dst[0] == "s":
+        slot_nodes = {n for k in d for n in k if n[0] == "s"}
+        if dst not in slot_nodes and len(slot_nodes) >= 24:
+            return
+    src_rels: List[Tuple[Tuple, int]] = [(src, 0)]
+    for (a, b), v in d.items():
+        if a == src and b != dst:
+            src_rels.append((b, v))
+        elif b == src and a != dst:
+            src_rels.append((a, ((-v) & 0xFFFFFFFF) if mask32 else -v))
+    _diff_kill(d, dst)
+    for other, src_minus_other in src_rels:
+        dst_minus_other = _diff_norm(src_minus_other + delta, mask32)
+        if not mask32 and abs(dst_minus_other) > (1 << 50):
+            continue
+        if dst < other:
+            d[(dst, other)] = dst_minus_other
+        else:
+            d[(other, dst)] = ((-dst_minus_other) & 0xFFFFFFFF) if mask32 else -dst_minus_other
+
+
+def _diff_merge_eq(
+    d: Dict[Tuple[Tuple, Tuple], int],
+    n1: Tuple,
+    n2: Tuple,
+    mask32: bool = False,
+) -> Dict[Tuple[Tuple, Tuple], int]:
+    """Return a copy of `d` enriched with equality `n1 == n2` (ZF==1 branch edge)."""
+    if n1 == n2 or _diff_get(d, n1, n2, mask32) is not None:
+        return d
+    nd = dict(d)
+    c1: List[Tuple[Tuple, int]] = [(n1, 0)]
+    c2: List[Tuple[Tuple, int]] = [(n2, 0)]
+    for (a, b), v in d.items():
+        if a == n1:
+            c1.append((b, v))
+        elif b == n1:
+            c1.append((a, ((-v) & 0xFFFFFFFF) if mask32 else -v))
+        if a == n2:
+            c2.append((b, v))
+        elif b == n2:
+            c2.append((a, ((-v) & 0xFFFFFFFF) if mask32 else -v))
+    for k1, d1 in c1:
+        for k2, d2 in c2:
+            if k1 == k2:
+                continue
+            k1_minus_k2 = _diff_norm(d2 - d1, mask32)
+            if not mask32 and abs(k1_minus_k2) > (1 << 50):
+                continue
+            if k1 < k2:
+                nd[(k1, k2)] = k1_minus_k2
+            else:
+                nd[(k2, k1)] = ((-k1_minus_k2) & 0xFFFFFFFF) if mask32 else -k1_minus_k2
+    return nd
+
+
+def _diff_meet(
+    d1: Dict[Tuple[Tuple, Tuple], int],
+    d2: Dict[Tuple[Tuple, Tuple], int],
+) -> Dict[Tuple[Tuple, Tuple], int]:
+    """Intersection meet of two transitively closed difference maps (preserves transitivity)."""
+    if len(d1) <= len(d2):
+        return {k: v for k, v in d1.items() if d2.get(k) == v}
+    return {k: v for k, v in d2.items() if d1.get(k) == v}
+
+
+_X86_JCC_INVERT = {
+    "je": "jne", "jz": "jnz", "jne": "je", "jnz": "jz",
+    "jb": "jae", "jnae": "jae", "jc": "jnc", "jae": "jb", "jnb": "jb", "jnc": "jc",
+    "jbe": "ja", "jna": "ja", "ja": "jbe", "jnbe": "jbe",
+    "jl": "jge", "jnge": "jge", "jge": "jl", "jnl": "jl",
+    "jle": "jg", "jng": "jg", "jg": "jle", "jnle": "jle",
+    "js": "jns", "jns": "js",
+}
+_X86_JCC_FLIP_OPERANDS = {
+    "jb": "ja", "jnae": "ja", "jc": "ja",
+    "ja": "jb", "jnbe": "jb",
+    "jbe": "jae", "jna": "jae",
+    "jae": "jbe", "jnb": "jbe", "jnc": "jbe",
+    "jl": "jg", "jnge": "jg",
+    "jg": "jl", "jnle": "jl",
+    "jle": "jge", "jng": "jge",
+    "jge": "jle", "jnl": "jle",
+    "jne": "jne", "jnz": "jnz",
+    "je": "je", "jz": "jz",
+    "jns": "jns", "js": "js",
+}
+
+
+def _x86_op_bitwidth(mnem: str, op: str) -> int:
+    """Return operand bitwidth (64, 32, 16, 8, or -8 for high-8-bit %ah..%dh)."""
+    tok = op.strip().lower()
+    if tok in ("%ah", "%bh", "%ch", "%dh"):
+        return -8
+    if tok in (
+        "%al", "%bl", "%cl", "%dl", "%sil", "%dil", "%bpl", "%spl",
+        "%r8b", "%r9b", "%r10b", "%r11b", "%r12b", "%r13b", "%r14b", "%r15b",
+    ):
+        return 8
+    if tok in (
+        "%ax", "%bx", "%cx", "%dx", "%si", "%di", "%bp", "%sp",
+        "%r8w", "%r9w", "%r10w", "%r11w", "%r12w", "%r13w", "%r14w", "%r15w",
+    ):
+        return 16
+    if tok in (
+        "%eax", "%ebx", "%ecx", "%edx", "%esi", "%edi", "%ebp", "%esp",
+        "%r8d", "%r9d", "%r10d", "%r11d", "%r12d", "%r13d", "%r14d", "%r15d",
+    ):
+        return 32
+    if tok in (
+        "%rax", "%rbx", "%rcx", "%rdx", "%rsi", "%rdi", "%rbp", "%rsp",
+        "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15",
+    ):
+        return 64
+    ml = mnem.lower().strip()
+    if ml.endswith("b") and ml not in ("jb", "jnb", "sub"):
+        return 8
+    if ml.endswith("w"):
+        return 16
+    if ml.endswith("l"):
+        return 32
+    return 64
+
+
+def _compute_x86_trips(
+    dist: int,
+    step: int,
+    continue_jmnem: str,
+    ind_is_dst: bool,
+    pre_step_cmp: bool = False,
+) -> Optional[int]:
+    """Compute exact trip count `T >= 1` for a constant-step x86 induction loop, or `None`."""
+    if step == 0:
+        return None
+    jm = continue_jmnem
+    if not ind_is_dst:
+        jm = _X86_JCC_FLIP_OPERANDS.get(jm, jm)
+    if step > 0:
+        k = step
+        if jm in ("jne", "jnz"):
+            if pre_step_cmp:
+                return (dist // k) + 1 if dist >= 0 and (dist % k) == 0 else None
+            return (dist // k) if dist > 0 and (dist % k) == 0 else None
+        if jm in ("jb", "jnae", "jc", "jl", "jnge"):
+            if pre_step_cmp:
+                if dist < 0:
+                    return None
+                return 1 if dist == 0 else ((dist + k - 1) // k) + 1
+            return ((dist + k - 1) // k) if dist > 0 else None
+        if jm in ("jbe", "jna", "jle", "jng"):
+            if dist < 0:
+                return None
+            return (dist // k) + (2 if pre_step_cmp else 1)
+        return None
+    k = -step
+    rdist = -dist
+    if jm in ("jne", "jnz"):
+        if pre_step_cmp:
+            return (rdist // k) + 1 if rdist >= 0 and (rdist % k) == 0 else None
+        return (rdist // k) if rdist > 0 and (rdist % k) == 0 else None
+    if jm in ("ja", "jnbe", "jg", "jnle"):
+        if pre_step_cmp:
+            if rdist < 0:
+                return None
+            return 1 if rdist == 0 else ((rdist + k - 1) // k) + 1
+        return ((rdist + k - 1) // k) if rdist > 0 else None
+    if jm in ("jae", "jnb", "jnc", "jge", "jnl", "jns"):
+        if rdist < 0:
+            return None
+        return (rdist // k) + (2 if pre_step_cmp else 1)
+    return None
+
+
+def _is_valid_x86_loop_jcc(step: int, continue_jmnem: str, ind_is_dst: bool) -> bool:
+    """Return True if `continue_jmnem` is a valid bounded continuation test for `step`."""
+    if step == 0:
+        return False
+    jm = continue_jmnem if ind_is_dst else _X86_JCC_FLIP_OPERANDS.get(continue_jmnem, continue_jmnem)
+    if step > 0:
+        return jm in ("jne", "jnz", "jb", "jnae", "jc", "jl", "jnge", "jbe", "jna", "jle", "jng")
+    return jm in ("jne", "jnz", "ja", "jnbe", "jg", "jnle", "jae", "jnb", "jnc", "jge", "jnl", "jns")
+
+
+def _classify_x86_inner_simd_loop(
     lnodes: Set[int],
     insns: Sequence[Tuple[int, str, str, str, str]],
     adj: Sequence[Sequence[int]],
@@ -1151,20 +1403,22 @@ def _is_small_const_bounded_x86_loop(
     const_out: Sequence[Dict[str, Optional[int]]],
     reachable: Sequence[bool],
     written_gprs: Sequence[Optional[str]],
-    aff_out: Optional[Sequence[Dict[str, Tuple[str, int]]]] = None,
-    aff_slots_out: Optional[Sequence[Dict[Tuple[str, int], Tuple[str, int]]]] = None,
-    exact_in: Optional[Sequence[Dict[str, Optional[Tuple[str, int]]]]] = None,
-    const_in: Optional[Sequence[Dict[str, Optional[int]]]] = None,
-) -> bool:
-    """Return True if the loop has an explicit small-constant induction bound (<= 16),
-    including:
-    - `cmp $imm; jcc` (`0 < imm <= 16`) and register-held loop-invariant small bounds,
-    - scaled byte-offset constant bounds (`init = C0`, `step = +-S`, `cmp $B` with `|B - C0| / S <= 16`),
-    - fixed-distance pointer-equality / pointer-comparison loops (`lea -0x100(%rbx), %rax; ...;
-      add $0x40, %rax; cmp %rax, %rbx; jne`, or symmetric/count-down/stack-saved end pointers),
-    - constant-initialized `dec`/`sub`/`inc`/`add`/`lea`+`test` countdown/countup loops across any
-      number of flag-preserving instructions (incl. 32-bit negative count-up from `mov $-4, %ecx`),
-    - hardware `loop`/`loope`/`loopne` loops."""
+    diff64_out: Sequence[Optional[Dict[Tuple[Tuple, Tuple], int]]],
+    diff32_out: Sequence[Optional[Dict[Tuple[Tuple, Tuple], int]]],
+    orig_out: Sequence[Optional[Dict[str, Optional[FrozenSet[str]]]]],
+    orig_slots_out: Sequence[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]],
+    orig_first_out: Sequence[Optional[Dict[str, Optional[FrozenSet[str]]]]],
+    orig_first_slots_out: Sequence[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]],
+    exact_in: Sequence[Dict[str, Optional[Tuple[str, int]]]],
+    const_in: Sequence[Dict[str, Optional[int]]],
+    in_sets: Sequence[Set[str]],
+) -> str:
+    """3-valued fail-closed classifier for an inner x86 SIMD loop:
+    - 'SHORT'     : proven <= 16 trips (MUST NEVER suppress enclosing outer loop)
+    - 'LONG'      : explicitly proven > 16 constant trips (e.g. 17-trip or 64-trip 4 KiB L1D strip)
+    - 'RUNTIME'   : explicitly proven induction loop bounded by a genuinely runtime-sourced bound
+    - 'UNCERTAIN' : unproven trip count (FAIL-CLOSED: MUST NOT suppress real enclosing loops!)
+    """
     entry_hdrs = [bi for bi in lnodes if any((p not in lnodes and reachable[p]) for p in radj[bi])]
     outside_preds: List[int] = []
     for h in entry_hdrs:
@@ -1172,89 +1426,166 @@ def _is_small_const_bounded_x86_loop(
             if p not in lnodes and reachable[p] and p not in outside_preds:
                 outside_preds.append(p)
 
-    def _dist_trips_small(dist: int, step: int, jmnem: str) -> bool:
-        if step == 0:
-            return False
-        if step > 0:
-            k = step
-            if jmnem in ("jne", "jnz"):
-                return dist > 0 and (dist % k) == 0 and (dist // k) <= 16
-            if jmnem in ("jbe", "jle", "jae", "jge"):
-                return dist >= 0 and (dist // k) + 1 <= 16
-            return dist > 0 and ((dist + k - 1) // k) <= 16
-        k = -step
-        rdist = -dist
-        if jmnem in ("jns", "jge", "jae", "jbe", "jle"):
-            return rdist >= 0 and (rdist // k) + 1 <= 16
-        if jmnem in ("jne", "jnz"):
-            return rdist > 0 and (rdist % k) == 0 and (rdist // k) <= 16
-        return rdist > 0 and ((rdist + k - 1) // k) <= 16
-
-    def _trips_small(
+    def _eval_branch_class(
         creg: str,
         step: int,
-        jmnem: str,
-        is_32bit: bool = False,
-        cmp_target: Tuple = ("CONST", 0),
-    ) -> bool:
-        if not outside_preds or step == 0:
-            return False
+        continue_jmnem: str,
+        use_32: bool,
+        cmp_target: Tuple,
+        ind_is_dst: bool,
+        pre_step_cmp: bool = False,
+        op_bits: int = 64,
+        allow_multi_writer: bool = False,
+    ) -> str:
+        if not outside_preds or step == 0 or op_bits == -8:
+            return "UNCERTAIN"
+        # Guard against multi-step unrolled loops (e.g. `add $0x40; add $0x40; cmp $0x800`):
+        # sum exact constant steps on straight-line single-block loops, otherwise fail-closed.
+        if not allow_multi_writer:
+            c_writers = [bi for bi in lnodes if written_gprs[bi] == creg]
+            if len(c_writers) > 1:
+                if not all(sum(1 for w in adj[bi] if w in lnodes) <= 1 for bi in lnodes):
+                    return "UNCERTAIN"
+                total_step = 0
+                for wi in c_writers:
+                    wm = insns[wi][1].lower().strip()
+                    wparts = _split_att_operands(insns[wi][2][len(insns[wi][1]):].strip())
+                    wsi = _extract_const_step(wm, wparts, creg, creg)
+                    if wsi is None:
+                        return "UNCERTAIN"
+                    sv, s32, sbits = wsi
+                    if (sv > 0) != (step > 0) or sbits in (-8, 8, 16):
+                        return "UNCERTAIN"
+                    use_32 = use_32 or s32
+                    total_step += sv
+                if total_step == 0:
+                    return "UNCERTAIN"
+                step = total_step
         tkind = cmp_target[0]
+        p_classes: List[str] = []
         for p in outside_preds:
+            trips: Optional[int] = None
+            if op_bits in (8, 16):
+                if tkind == "CONST":
+                    bound = cmp_target[1]
+                    init_v = const_out[p].get(creg)
+                    if init_v is not None:
+                        bmask = (1 << op_bits) - 1
+                        if step > 0:
+                            dist = (bound - init_v) & bmask
+                        else:
+                            dist = -((init_v - bound) & bmask)
+                        trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                if trips is not None:
+                    p_classes.append("SHORT" if trips <= 16 else "LONG")
+                else:
+                    p_classes.append("UNCERTAIN")
+                continue
             if tkind == "CONST":
                 bound = cmp_target[1]
                 init_v = const_out[p].get(creg)
-                if init_v is None:
-                    return False
-                if step > 0:
-                    if is_32bit:
-                        dist = (bound - init_v) & 0xFFFFFFFF
+                if init_v is not None:
+                    if step > 0:
+                        dist = ((bound - init_v) & 0xFFFFFFFF) if use_32 else (bound - init_v)
                     else:
-                        dist = bound - init_v
-                else:
-                    if is_32bit:
-                        rdist = (init_v - bound) & 0xFFFFFFFF
-                        dist = -rdist
-                    else:
-                        dist = bound - init_v
-                if not _dist_trips_small(dist, step, jmnem):
-                    return False
+                        dist = -(((init_v - bound) & 0xFFFFFFFF) if use_32 else (init_v - bound))
+                    trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
             elif tkind == "REG":
                 inv_reg = cmp_target[1]
-                # 1. Constant-to-constant comparison when both init and bound are known constants
                 init_c = const_out[p].get(creg)
                 end_c = const_out[p].get(inv_reg)
                 if init_c is not None and end_c is not None:
                     if step > 0:
-                        dist = ((end_c - init_c) & 0xFFFFFFFF) if is_32bit else (end_c - init_c)
+                        dist = ((end_c - init_c) & 0xFFFFFFFF) if use_32 else (end_c - init_c)
                     else:
-                        dist = -(((init_c - end_c) & 0xFFFFFFFF) if is_32bit else (init_c - end_c))
-                    if _dist_trips_small(dist, step, jmnem):
-                        continue
-                # 2. Fixed-distance symbolic affine pointer comparison (`a_ind` & `a_end` share anchor)
-                if aff_out is None:
-                    return False
-                a_ind = aff_out[p].get(creg)
-                a_end = aff_out[p].get(inv_reg)
-                if a_ind is None or a_end is None or a_ind[0] != a_end[0]:
-                    return False
-                dist = a_end[1] - a_ind[1]
-                if not _dist_trips_small(dist, step, jmnem):
-                    return False
+                        dist = -(((init_c - end_c) & 0xFFFFFFFF) if use_32 else (init_c - end_c))
+                    trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                if trips is None:
+                    dmap = diff32_out[p] if use_32 else diff64_out[p]
+                    if dmap is not None:
+                        d_ei = _diff_get(dmap, ("r", inv_reg), ("r", creg), use_32)
+                        if d_ei is not None:
+                            if step > 0:
+                                dist = d_ei
+                            else:
+                                rdist = ((-d_ei) & 0xFFFFFFFF) if use_32 else (-d_ei)
+                                dist = -rdist
+                            trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
             elif tkind == "SLOT":
                 skey = cmp_target[1]
-                if aff_out is None or aff_slots_out is None:
-                    return False
-                a_ind = aff_out[p].get(creg)
-                a_end = aff_slots_out[p].get(skey)
-                if a_ind is None or a_end is None or a_ind[0] != a_end[0]:
-                    return False
-                dist = a_end[1] - a_ind[1]
-                if not _dist_trips_small(dist, step, jmnem):
-                    return False
+                dmap = diff32_out[p] if use_32 else diff64_out[p]
+                if dmap is not None:
+                    d_ei = _diff_get(dmap, ("s", skey[0], skey[1]), ("r", creg), use_32)
+                    if d_ei is not None:
+                        if step > 0:
+                            dist = d_ei
+                        else:
+                            rdist = ((-d_ei) & 0xFFFFFFFF) if use_32 else (-d_ei)
+                            dist = -rdist
+                        trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+
+            if trips is not None:
+                p_classes.append("SHORT" if trips <= 16 else "LONG")
+                continue
+
+            if not _is_valid_x86_loop_jcc(step, continue_jmnem, ind_is_dst):
+                p_classes.append("UNCERTAIN")
+                continue
+
+            omap = orig_out[p]
+            if omap is None:
+                p_classes.append("UNCERTAIN")
+                continue
+            o_ind = omap.get(creg)
+            ofmap = orig_first_out[p]
+            if tkind == "CONST":
+                bound = cmp_target[1]
+                if bound > 0 and step > 0 and (bound // step) <= 16:
+                    p_classes.append("SHORT")
+                elif bound == 0 and step < 0 and o_ind is not None and bool(o_ind):
+                    p_classes.append("RUNTIME")
+                else:
+                    p_classes.append("UNCERTAIN")
+            elif tkind == "REG":
+                inv_reg = cmp_target[1]
+                o_end = omap.get(inv_reg)
+                if o_ind is not None and o_end is not None and bool(o_ind ^ o_end):
+                    p_classes.append("RUNTIME")
+                elif o_end is not None and bool(o_end) and o_ind is None and ofmap is not None:
+                    f_ind = ofmap.get(creg)
+                    f_end = ofmap.get(inv_reg)
+                    p_classes.append(
+                        "RUNTIME" if (f_ind is not None and f_end is not None and bool(f_end - f_ind)) else "UNCERTAIN"
+                    )
+                else:
+                    p_classes.append("UNCERTAIN")
+            elif tkind == "SLOT":
+                skey = cmp_target[1]
+                osmap = orig_slots_out[p]
+                o_end = osmap.get(skey) if osmap is not None else None
+                if o_ind is not None and o_end is not None and bool(o_ind ^ o_end):
+                    p_classes.append("RUNTIME")
+                elif o_end is not None and bool(o_end) and o_ind is None and ofmap is not None:
+                    f_ind = ofmap.get(creg)
+                    ofsmap = orig_first_slots_out[p]
+                    f_end = ofsmap.get(skey) if ofsmap is not None else None
+                    p_classes.append(
+                        "RUNTIME" if (f_ind is not None and f_end is not None and bool(f_end - f_ind)) else "UNCERTAIN"
+                    )
+                else:
+                    p_classes.append("UNCERTAIN")
+            elif tkind == "MEM":
+                p_classes.append("RUNTIME")
             else:
-                return False
-        return True
+                p_classes.append("UNCERTAIN")
+
+        if any(c == "SHORT" for c in p_classes):
+            return "SHORT"
+        if p_classes and all(c == "LONG" for c in p_classes):
+            return "LONG"
+        if p_classes and all(c in ("LONG", "RUNTIME") for c in p_classes):
+            return "RUNTIME"
+        return "UNCERTAIN"
 
     def _is_loop_const_bound(reg: str) -> Optional[int]:
         if not outside_preds:
@@ -1268,9 +1599,7 @@ def _is_small_const_bounded_x86_loop(
                 return None
             vals.add(cv)
         if len(vals) == 1:
-            v = next(iter(vals))
-            if 0 < v <= 16:
-                return v
+            return next(iter(vals))
         return None
 
     def _extract_const_step(
@@ -1278,55 +1607,60 @@ def _is_small_const_bounded_x86_loop(
         cparts: Sequence[str],
         target_reg: str,
         orig_r: str,
-    ) -> Optional[Tuple[int, bool]]:
+    ) -> Optional[Tuple[int, bool, int]]:
         """If instruction `(cm, cparts)` updates `target_reg` as `orig_r + const_step`,
-        return `(step, is_32bit)`."""
+        return `(step, is_32bit, op_bits)`."""
         if cm in ("lea", "leal", "leaq") and len(cparts) == 2:
             if _norm_x86_gpr(cparts[1]) == target_reg:
                 m_src = _parse_x86_mem_operand(cparts[0])
                 if m_src is not None:
                     md, mb, mi, ms = m_src
-                    is_32 = _is_x86_32bit_op(cm, cparts[1])
+                    ob = _x86_op_bitwidth(cm, cparts[1])
+                    is_32 = ob == 32
                     if is_32 and (1 << 31) <= md < (1 << 32):
                         md -= (1 << 32)
                     if mb == orig_r and mi is None and md != 0:
-                        return (md, is_32)
+                        return (md, is_32, ob)
                     if mi == orig_r and ms == 1 and mb is None and md != 0:
-                        return (md, is_32)
+                        return (md, is_32, ob)
             return None
         if cm in ("dec", "decb", "decw", "decl", "decq") and len(cparts) == 1:
             r = _norm_x86_gpr(cparts[0])
             if r == target_reg and r == orig_r:
-                return (-1, _is_x86_32bit_op(cm, cparts[0]))
+                ob = _x86_op_bitwidth(cm, cparts[0])
+                return (-1, ob == 32, ob)
             return None
         if cm in ("inc", "incb", "incw", "incl", "incq") and len(cparts) == 1:
             r = _norm_x86_gpr(cparts[0])
             if r == target_reg and r == orig_r:
-                return (1, _is_x86_32bit_op(cm, cparts[0]))
+                ob = _x86_op_bitwidth(cm, cparts[0])
+                return (1, ob == 32, ob)
             return None
         if cm in ("sub", "subb", "subw", "subl", "subq") and len(cparts) == 2:
             r = _norm_x86_gpr(cparts[1])
             if r == target_reg and r == orig_r:
                 imm = _parse_x86_imm(cparts[0])
-                if imm is not None and (1 << 31) <= imm < (1 << 32):
-                    imm -= (1 << 32)
-                if imm is not None and imm != 0:
-                    return (-imm, _is_x86_32bit_op(cm, cparts[1]))
+                if imm is not None:
+                    ob = _x86_op_bitwidth(cm, cparts[1])
+                    is_32 = ob == 32
+                    imm = _to_s32(imm) if is_32 else _to_s64(imm)
+                    if imm != 0:
+                        return (-imm, is_32, ob)
             return None
         if cm in ("add", "addb", "addw", "addl", "addq") and len(cparts) == 2:
             r = _norm_x86_gpr(cparts[1])
             if r == target_reg and r == orig_r:
                 imm = _parse_x86_imm(cparts[0])
-                if imm is not None and (1 << 31) <= imm < (1 << 32):
-                    imm -= (1 << 32)
-                if imm is not None and imm != 0:
-                    return (imm, _is_x86_32bit_op(cm, cparts[1]))
+                if imm is not None:
+                    ob = _x86_op_bitwidth(cm, cparts[1])
+                    is_32 = ob == 32
+                    imm = _to_s32(imm) if is_32 else _to_s64(imm)
+                    if imm != 0:
+                        return (imm, is_32, ob)
             return None
         return None
 
     def _slot_written_in_loop(skey: Tuple[str, int]) -> bool:
-        if exact_in is None or const_in is None:
-            return True
         for bi in lnodes:
             bm = insns[bi][1].lower().strip()
             if bm in ("mov", "movq", "movl", "add", "addq", "sub", "subq"):
@@ -1337,12 +1671,16 @@ def _is_small_const_bounded_x86_loop(
                         return True
         return False
 
+    branch_classes: List[str] = []
+
     for u in lnodes:
         _addr, mnem, code, _rc, _orig = insns[u]
         ml = mnem.lower().strip()
         if ml.startswith("loop"):
-            if _trips_small("rcx", -1, "jne", is_32bit=ml.endswith("l"), cmp_target=("CONST", 0)):
-                return True
+            bcls = _eval_branch_class("rcx", -1, "jne", ml.endswith("l"), ("CONST", 0), True, False)
+            if bcls == "SHORT":
+                return "SHORT"
+            branch_classes.append(bcls)
             continue
         if not ml.startswith("j") or ml in ("jmp", "jmpq"):
             continue
@@ -1352,15 +1690,22 @@ def _is_small_const_bounded_x86_loop(
         if not is_loop_branch:
             continue
 
-        # Walk backward inside `lnodes` across straight-line predecessors (NO fixed 6-insn cap!):
-        # - Before seeing `test`/`cmp`, skip any flag-preserving insn (e.g. 6+ `vpaddd`).
-        # - After seeing `test %r,%r` or `cmp $B,%r` or `cmp %inv,%ind` or `cmp slot,%ind`,
-        #   track `tested_reg` (`orig_reg`) and `cmp_target` across any insn not writing
-        #   `tested_reg` until we reach its constant-step induction update (`add`/`sub`/`inc`/`dec`/`lea`).
+        tgt_ws = [w for w in adj[u] if w != u + 1]
+        if tgt_ws and tgt_ws[0] not in lnodes and (u + 1) in lnodes:
+            continue_jmnem = _X86_JCC_INVERT.get(ml, ml)
+        else:
+            continue_jmnem = ml
+
         tested_reg: Optional[str] = None
         orig_reg: Optional[str] = None
         cmp_target: Tuple = ("CONST", 0)
+        cmp_is_32 = False
+        cmp_bits = 64
+        ind_is_dst = True
+        pre_step_cmp = False
+        small_imm_fallback = False
         found_ind_update = False
+        step_seen_in_walk: Dict[str, Tuple[int, bool, int, int]] = {}
         visited_back: Set[int] = {u}
         cur = u
         while True:
@@ -1378,21 +1723,34 @@ def _is_small_const_bounded_x86_loop(
             if tested_reg is None:
                 if cm in ("cmp", "cmpb", "cmpw", "cmpl", "cmpq"):
                     if len(cparts) == 2:
+                        cb0 = _x86_op_bitwidth(cm, cparts[0]) if _norm_x86_gpr(cparts[0]) is not None else 64
+                        cb1 = _x86_op_bitwidth(cm, cparts[1]) if _norm_x86_gpr(cparts[1]) is not None else 64
+                        if cm == "cmpb" or cb0 in (-8, 8) or cb1 in (-8, 8):
+                            cmp_bits = -8 if (cb0 == -8 or cb1 == -8) else 8
+                        elif cm == "cmpw" or cb0 == 16 or cb1 == 16:
+                            cmp_bits = 16
+                        elif cm == "cmpl" or cb0 == 32 or cb1 == 32:
+                            cmp_bits = 32
+                        else:
+                            cmp_bits = 64
+                        cmp_is_32 = cmp_bits == 32
                         imm = _parse_x86_imm(cparts[0])
                         r1 = _norm_x86_gpr(cparts[1])
                         if imm is not None:
-                            if 0 < imm <= 16:
-                                return True
                             if r1 is not None:
                                 tested_reg = r1
                                 orig_reg = r1
                                 cmp_target = ("CONST", imm)
+                                ind_is_dst = True
+                                small_imm_fallback = 0 < imm <= 16
                                 continue
+                            if 0 < imm <= 16:
+                                return "SHORT"
                         r0 = _norm_x86_gpr(cparts[0])
-                        if (r0 is not None and _is_loop_const_bound(r0) is not None) or (
-                            r1 is not None and _is_loop_const_bound(r1) is not None
-                        ):
-                            return True
+                        r0_cb = _is_loop_const_bound(r0) if r0 is not None else None
+                        r1_cb = _is_loop_const_bound(r1) if r1 is not None else None
+                        if (r0_cb is not None and 0 < r0_cb <= 16) or (r1_cb is not None and 0 < r1_cb <= 16):
+                            return "SHORT"
                         if r0 is not None and r1 is not None and r0 != r1:
                             r0_w = any(written_gprs[bi] == r0 for bi in lnodes)
                             r1_w = any(written_gprs[bi] == r1 for bi in lnodes)
@@ -1400,26 +1758,38 @@ def _is_small_const_bounded_x86_loop(
                                 tested_reg = r0
                                 orig_reg = r0
                                 cmp_target = ("REG", r1)
+                                ind_is_dst = False
                                 continue
                             if r1_w and not r0_w:
                                 tested_reg = r1
                                 orig_reg = r1
                                 cmp_target = ("REG", r0)
+                                ind_is_dst = True
                                 continue
-                        # Also handle stack-saved invariant end pointer (`cmp disp(%rsp/%rbp), %ind`)
-                        if exact_in is not None and const_in is not None:
-                            for mem_tok, reg_cand in ((cparts[0], r1), (cparts[1], r0)):
-                                if reg_cand is not None:
-                                    m_op = _parse_x86_mem_operand(mem_tok)
-                                    if m_op is not None:
-                                        skey = _resolve_x86_exact_slot(m_op, exact_in[ci], const_in[ci])
-                                        if skey is not None and not _slot_written_in_loop(skey):
-                                            tested_reg = reg_cand
-                                            orig_reg = reg_cand
-                                            cmp_target = ("SLOT", skey)
-                                            break
-                            if tested_reg is not None:
-                                continue
+                        for mem_tok, reg_cand, reg_is_dst in ((cparts[0], r1, True), (cparts[1], r0, False)):
+                            if reg_cand is not None:
+                                m_op = _parse_x86_mem_operand(mem_tok)
+                                if m_op is not None:
+                                    skey = _resolve_x86_exact_slot(m_op, exact_in[ci], const_in[ci])
+                                    if skey is not None and not _slot_written_in_loop(skey):
+                                        tested_reg = reg_cand
+                                        orig_reg = reg_cand
+                                        cmp_target = ("SLOT", skey)
+                                        ind_is_dst = reg_is_dst
+                                        break
+                                    if (
+                                        skey is None
+                                        and m_op[1] != "rip"
+                                        and (m_op[1] is None or m_op[1] not in in_sets[ci])
+                                        and (m_op[2] is None or m_op[2] not in in_sets[ci])
+                                    ):
+                                        tested_reg = reg_cand
+                                        orig_reg = reg_cand
+                                        cmp_target = ("MEM", ci)
+                                        ind_is_dst = reg_is_dst
+                                        break
+                        if tested_reg is not None:
+                            continue
                     break
                 if cm in ("test", "testb", "testw", "testl", "testq"):
                     if len(cparts) == 2:
@@ -1429,41 +1799,54 @@ def _is_small_const_bounded_x86_loop(
                             tested_reg = r0
                             orig_reg = r0
                             cmp_target = ("CONST", 0)
+                            cmp_bits = _x86_op_bitwidth(cm, cparts[0])
+                            cmp_is_32 = cmp_bits == 32
+                            ind_is_dst = True
                             continue
                     break
                 if cm in ("dec", "decb", "decw", "decl", "decq") and len(cparts) == 1:
                     r = _norm_x86_gpr(cparts[0])
                     if r is not None:
-                        is_32 = _is_x86_32bit_op(cm, cparts[0])
-                        if _trips_small(r, -1, ml, is_32bit=is_32, cmp_target=("CONST", 0)):
-                            return True
+                        ob = _x86_op_bitwidth(cm, cparts[0])
+                        bcls = _eval_branch_class(r, -1, continue_jmnem, ob == 32, ("CONST", 0), True, False, ob)
+                        if bcls == "SHORT":
+                            return "SHORT"
+                        branch_classes.append(bcls)
                     break
                 if cm in ("inc", "incb", "incw", "incl", "incq") and len(cparts) == 1:
                     r = _norm_x86_gpr(cparts[0])
                     if r is not None:
-                        is_32 = _is_x86_32bit_op(cm, cparts[0])
-                        if _trips_small(r, 1, ml, is_32bit=is_32, cmp_target=("CONST", 0)):
-                            return True
+                        ob = _x86_op_bitwidth(cm, cparts[0])
+                        bcls = _eval_branch_class(r, 1, continue_jmnem, ob == 32, ("CONST", 0), True, False, ob)
+                        if bcls == "SHORT":
+                            return "SHORT"
+                        branch_classes.append(bcls)
                     break
                 if cm in ("sub", "subb", "subw", "subl", "subq") and len(cparts) == 2:
                     imm = _parse_x86_imm(cparts[0])
                     r = _norm_x86_gpr(cparts[1])
-                    if imm is not None and (1 << 31) <= imm < (1 << 32):
-                        imm -= (1 << 32)
-                    if imm is not None and imm != 0 and r is not None:
-                        is_32 = _is_x86_32bit_op(cm, cparts[1])
-                        if _trips_small(r, -imm, ml, is_32bit=is_32, cmp_target=("CONST", 0)):
-                            return True
+                    if imm is not None and r is not None:
+                        ob = _x86_op_bitwidth(cm, cparts[1])
+                        is_32 = ob == 32
+                        imm = _to_s32(imm) if is_32 else _to_s64(imm)
+                        if imm != 0:
+                            bcls = _eval_branch_class(r, -imm, continue_jmnem, is_32, ("CONST", 0), True, False, ob)
+                            if bcls == "SHORT":
+                                return "SHORT"
+                            branch_classes.append(bcls)
                     break
                 if cm in ("add", "addb", "addw", "addl", "addq") and len(cparts) == 2:
                     imm = _parse_x86_imm(cparts[0])
                     r = _norm_x86_gpr(cparts[1])
-                    if imm is not None and (1 << 31) <= imm < (1 << 32):
-                        imm -= (1 << 32)
-                    if imm is not None and imm != 0 and r is not None:
-                        is_32 = _is_x86_32bit_op(cm, cparts[1])
-                        if _trips_small(r, imm, ml, is_32bit=is_32, cmp_target=("CONST", 0)):
-                            return True
+                    if imm is not None and r is not None:
+                        ob = _x86_op_bitwidth(cm, cparts[1])
+                        is_32 = ob == 32
+                        imm = _to_s32(imm) if is_32 else _to_s64(imm)
+                        if imm != 0:
+                            bcls = _eval_branch_class(r, imm, continue_jmnem, is_32, ("CONST", 0), True, False, ob)
+                            if bcls == "SHORT":
+                                return "SHORT"
+                            branch_classes.append(bcls)
                     break
                 if _is_x86_flag_preserving(cm):
                     continue
@@ -1477,29 +1860,81 @@ def _is_small_const_bounded_x86_loop(
                 step_info = _extract_const_step(cm, cparts, tested_reg, orig_reg)
                 if step_info is not None:
                     found_ind_update = True
-                    st_val, is_32 = step_info
-                    if _trips_small(orig_reg, st_val, ml, is_32bit=is_32, cmp_target=cmp_target):
-                        return True
+                    st_val, is_32, st_bits = step_info
+                    eff_bits = -8 if (st_bits == -8 or cmp_bits == -8) else min(st_bits, cmp_bits)
+                    bcls = _eval_branch_class(
+                        orig_reg, st_val, continue_jmnem, is_32 or cmp_is_32, cmp_target, ind_is_dst, pre_step_cmp, eff_bits
+                    )
+                    if bcls == "SHORT":
+                        return "SHORT"
+                    branch_classes.append(bcls)
                     break
+                # 2-register recurrence: `lea disp(%mb), %tested_reg; ...; mov %tested_reg, %mb`
+                if cm in ("lea", "leal", "leaq") and len(cparts) == 2 and _norm_x86_gpr(cparts[1]) == tested_reg:
+                    m_src = _parse_x86_mem_operand(cparts[0])
+                    if m_src is not None:
+                        md, mb, mi, ms = m_src
+                        ob = _x86_op_bitwidth(cm, cparts[1])
+                        is_32 = ob == 32
+                        if is_32 and (1 << 31) <= md < (1 << 32):
+                            md -= (1 << 32)
+                        base_c = mb if (mb is not None and mi is None) else (mi if (mi is not None and ms == 1 and mb is None) else None)
+                        if base_c is not None and base_c != tested_reg and md != 0:
+                            mb_writers = [bi for bi in lnodes if written_gprs[bi] == base_c]
+                            if len(mb_writers) == 1:
+                                mwm = insns[mb_writers[0]][1].lower().strip()
+                                mwp = _split_att_operands(insns[mb_writers[0]][2][len(insns[mb_writers[0]][1]):].strip())
+                                if mwm in ("mov", "movl", "movq") and len(mwp) == 2 and _norm_x86_gpr(mwp[0]) == tested_reg:
+                                    found_ind_update = True
+                                    eff_bits = -8 if (ob == -8 or cmp_bits == -8) else min(ob, cmp_bits)
+                                    bcls = _eval_branch_class(
+                                        base_c, md, continue_jmnem, is_32 or cmp_is_32, cmp_target, ind_is_dst, False, eff_bits, True
+                                    )
+                                    if bcls == "SHORT":
+                                        return "SHORT"
+                                    branch_classes.append(bcls)
+                                    break
                 if cm in ("mov", "movl", "movq") and len(cparts) == 2:
                     rd = _norm_x86_gpr(cparts[1])
                     if rd == tested_reg:
                         rs = _norm_x86_gpr(cparts[0])
                         if rs is not None:
-                            tested_reg = rs
+                            if rs != tested_reg and orig_reg == tested_reg:
+                                tested_reg = rs
+                                orig_reg = rs
+                                if rs in step_seen_in_walk:
+                                    st_val, st_32, st_bits, _wi = step_seen_in_walk[rs]
+                                    found_ind_update = True
+                                    eff_bits = -8 if (st_bits == -8 or cmp_bits == -8) else min(st_bits, cmp_bits)
+                                    bcls = _eval_branch_class(
+                                        orig_reg, st_val, continue_jmnem, st_32 or cmp_is_32, cmp_target, ind_is_dst, True, eff_bits
+                                    )
+                                    if bcls == "SHORT":
+                                        return "SHORT"
+                                    branch_classes.append(bcls)
+                                    break
+                            else:
+                                tested_reg = rs
                             continue
                         break
                     continue
-                if cm.startswith("xchg") and any(_norm_x86_gpr(op) == tested_reg for op in cparts):
-                    break
+                if cm.startswith("xchg"):
+                    if len(cparts) == 2 and _norm_x86_gpr(cparts[0]) is not None and _norm_x86_gpr(cparts[0]) == _norm_x86_gpr(cparts[1]):
+                        continue
+                    if any(_norm_x86_gpr(op) == tested_reg for op in cparts):
+                        break
+                    continue
                 if cm in ("mul", "mull", "mulq", "div", "divl", "divq", "idiv", "idivl", "idivq") and tested_reg in ("rax", "rdx"):
                     break
-                if written_gprs[ci] == tested_reg:
+                wreg = written_gprs[ci]
+                if wreg == tested_reg:
                     break
+                if wreg is not None and wreg not in step_seen_in_walk:
+                    w_step = _extract_const_step(cm, cparts, wreg, wreg)
+                    if w_step is not None:
+                        step_seen_in_walk[wreg] = (w_step[0], w_step[1], w_step[2], ci)
                 continue
 
-        # Fallback for multi-block inner loops (e.g., an internal `if/else` diamond between
-        # the unique induction update of `orig_reg` and `cmp`/`test; jcc`):
         if tested_reg is not None and orig_reg is not None and not found_ind_update:
             has_clobber_call = (orig_reg in _X86_CALLER_SAVED_GPRS) and any(
                 insns[bi][1].lower().strip() in ("call", "callq") for bi in lnodes
@@ -1512,10 +1947,30 @@ def _is_small_const_bounded_x86_loop(
                     wparts = _split_att_operands(insns[wi][2][len(insns[wi][1]):].strip())
                     step_info = _extract_const_step(wm, wparts, orig_reg, orig_reg)
                     if step_info is not None:
-                        st_val, is_32 = step_info
-                        if _trips_small(orig_reg, st_val, ml, is_32bit=is_32, cmp_target=cmp_target):
-                            return True
-    return False
+                        found_ind_update = True
+                        st_val, is_32, st_bits = step_info
+                        eff_bits = -8 if (st_bits == -8 or cmp_bits == -8) else min(st_bits, cmp_bits)
+                        bcls = _eval_branch_class(
+                            orig_reg,
+                            st_val,
+                            continue_jmnem,
+                            is_32 or cmp_is_32,
+                            cmp_target,
+                            ind_is_dst,
+                            pre_step_cmp or (wi in visited_back),
+                            eff_bits,
+                        )
+                        if bcls == "SHORT":
+                            return "SHORT"
+                        branch_classes.append(bcls)
+            if not found_ind_update and small_imm_fallback:
+                return "SHORT"
+
+    if any(c == "LONG" for c in branch_classes):
+        return "LONG"
+    if any(c == "RUNTIME" for c in branch_classes):
+        return "RUNTIME"
+    return "UNCERTAIN"
 
 
 def scan_avx512_hot_loop_zmm_spills(
@@ -1529,7 +1984,7 @@ def scan_avx512_hot_loop_zmm_spills(
     spills: List[Tuple[str, str]] = []
     for fn_name, insns in func_insns:
         n = len(insns)
-        if n == 0:
+        if n == 0 or not any("%zmm" in ins[2] for ins in insns):
             continue
         addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
         adj: List[List[int]] = [[] for _ in range(n)]
@@ -1954,33 +2409,427 @@ def scan_avx512_hot_loop_zmm_spills(
                             pure_bcast_in[w] = new_inter
                             pb_changed = True
 
-        # Function-level symbolic affine-pointer dataflow with phi-anchors at loop/CFG joins:
-        # Preserves exact fixed relative offsets (`lea -0x100(%rbx), %rax` -> `rbx - rax == 0x100`)
-        # even when `%rbx` itself is an outer-loop induction variable (`in += 5`), plus stack-saved
-        # pointer relations (`aff_slots_out`) for spilled end pointers.
+        # Function-level transitive intersection-meet pairwise difference dataflow
+        # (`diff64` + `diff32`) & MUST-have-runtime-origin dataflow (`orig` + `orig_slots`):
+        # - `diff64`/`diff32` preserve exact synchronized pointer/index invariants across outer
+        #   loops (e.g. `rbx - rcx == 0x100` when both advance by `+0x100`, 32-bit `lea -4(%rbx),%eax`,
+        #   and ZF==1 post-loop exit equalities), with strictly monotone intersection meet.
+        # - `orig`/`orig_slots` distinguish genuinely runtime-bounded inner SIMD loops (e.g.
+        #   `end = ptr + bytes` where `orig(end) != orig(ind)`) from unproven constant/fixed-offset
+        #   inner loops so enclosing-loop suppression is strictly FAIL-CLOSED.
+        def _orig_join(
+            a: Optional[FrozenSet[str]],
+            b: Optional[FrozenSet[str]],
+        ) -> Optional[FrozenSet[str]]:
+            if a is None or b is None:
+                return None
+            if a == b:
+                return a
+            inter = a & b
+            if inter:
+                return inter
+            if a and b:
+                merged = a | b
+                if len(merged) <= 4 and not any(t.startswith("rt:") for t in merged):
+                    return frozenset({f"rt:{'|'.join(sorted(merged))}"})
+            return None
+
+        def _orig_union(
+            a: Optional[FrozenSet[str]], b: Optional[FrozenSet[str]]
+        ) -> Optional[FrozenSet[str]]:
+            if a is None or b is None:
+                return None
+            u = a | b
+            return u if len(u) <= 8 else None
+
         aff_gprs = tuple(dict.fromkeys(_X86_GPR_NORM_MAP.values()))
-        aff_in: List[Dict[str, Tuple[str, int]]] = [{} for _ in range(n)]
-        aff_out: List[Dict[str, Tuple[str, int]]] = [{} for _ in range(n)]
-        aff_slots_in: List[Dict[Tuple[str, int], Tuple[str, int]]] = [{} for _ in range(n)]
-        aff_slots_out: List[Dict[Tuple[str, int], Tuple[str, int]]] = [{} for _ in range(n)]
-        aff_in[0] = {g: (f"arg:{g}", 0) for g in aff_gprs}
-        aff_widened: Set[Tuple[int, str]] = set()
-        aff_changed = True
-        aff_iters = 0
-        while aff_changed and aff_iters < 32:
-            aff_changed = False
-            aff_iters += 1
-            for idx, (_addr, mnem, code, _rc, _orig) in enumerate(insns):
-                if not visited_fn[idx] or not aff_in[idx]:
+        diff64_in: List[Optional[Dict[Tuple[Tuple, Tuple], int]]] = [None] * n
+        diff64_out: List[Optional[Dict[Tuple[Tuple, Tuple], int]]] = [None] * n
+        diff32_in: List[Optional[Dict[Tuple[Tuple, Tuple], int]]] = [None] * n
+        diff32_out: List[Optional[Dict[Tuple[Tuple, Tuple], int]]] = [None] * n
+        orig_in: List[Optional[Dict[str, Optional[FrozenSet[str]]]]] = [None] * n
+        orig_out: List[Optional[Dict[str, Optional[FrozenSet[str]]]]] = [None] * n
+        orig_slots_in: List[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]] = [None] * n
+        orig_slots_out: List[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]] = [None] * n
+        orig_first_out: List[Optional[Dict[str, Optional[FrozenSet[str]]]]] = [None] * n
+        orig_first_slots_out: List[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]] = [None] * n
+        ub_in: List[Optional[Dict[str, int]]] = [None] * n
+
+        diff64_in[0] = {}
+        diff32_in[0] = {}
+        orig_in[0] = {g: (frozenset() if g == "rsp" else frozenset({f"arg:{g}"})) for g in aff_gprs}
+        orig_slots_in[0] = {}
+        ub_in[0] = {}
+
+        # Compute exact CFG dominators via integer bitmasks so natural loops use true
+        # dominating back-edges (`h dom u`) rather than crude address comparisons (which
+        # misclassify GCC out-of-line cold-block merge jumps `jmp merge` as fake loops).
+        all_vis_mask = 0
+        for i in range(n):
+            if visited_fn[i]:
+                all_vis_mask |= 1 << i
+        dom_mask: List[int] = [all_vis_mask if visited_fn[i] else 0 for i in range(n)]
+        dom_mask[0] = 1
+        dom_changed = True
+        while dom_changed:
+            dom_changed = False
+            for i in range(1, n):
+                if not visited_fn[i]:
                     continue
-                cur_a = dict(aff_in[idx])
-                cur_as = dict(aff_slots_in[idx])
+                m_in = all_vis_mask
+                has_p = False
+                for p in radj[i]:
+                    if visited_fn[p]:
+                        m_in &= dom_mask[p]
+                        has_p = True
+                nd = (m_in if has_p else 0) | (1 << i)
+                if nd != dom_mask[i]:
+                    dom_mask[i] = nd
+                    dom_changed = True
+
+        # Extract natural loops within each cyclic SCC via dominating back-edges; if any
+        # nodes in `cset` lie outside the union of reducible loops (an irreducible outer cycle
+        # such as GCC peeled zero-trip bypass `if (m==0) goto mid`), include `cset` itself.
+        nat_loops: List[Set[int]] = []
+        scc_by_node: Dict[int, Set[int]] = {}
+        inner_simd_nodes_by_scc: Dict[int, Set[int]] = {}
+        outer_hdrs_by_scc: Dict[int, Set[int]] = {}
+        for scc_i, comp in enumerate(cyclic_sccs):
+            cset = set(comp)
+            for u in cset:
+                scc_by_node[u] = cset
+            back_by_hdr: Dict[int, List[int]] = {}
+            for u in comp:
+                for h in adj[u]:
+                    if h in cset and ((dom_mask[u] >> h) & 1):
+                        back_by_hdr.setdefault(h, []).append(u)
+            outer_hdrs: Set[int] = {
+                h for h in cset if any(p not in cset and visited_fn[p] for p in radj[h])
+            }
+            extracted: List[Set[int]] = []
+            for h, srcs in back_by_hdr.items():
+                lnodes: Set[int] = {h}
+                queue = [u for u in srcs if u != h]
+                lnodes.update(queue)
+                while queue:
+                    x = queue.pop()
+                    for p_idx in radj[x]:
+                        if p_idx in cset and p_idx not in lnodes:
+                            lnodes.add(p_idx)
+                            queue.append(p_idx)
+                if lnodes not in extracted:
+                    extracted.append(lnodes)
+                if lnodes == cset:
+                    outer_hdrs.add(h)
+            covered: Set[int] = set()
+            for lset in extracted:
+                covered |= lset
+            if covered != cset and cset not in extracted:
+                extracted.append(cset)
+            inner_simd_set: Set[int] = set()
+            for lnodes in extracted:
+                if lnodes not in nat_loops:
+                    nat_loops.append(lnodes)
+                if lnodes != cset and any(
+                    "%zmm" in insns[bi][2]
+                    and not ZMM_STACK_MOVE_RE.match(insns[bi][1])
+                    and not SCALAR_BROADCAST_MNEM_RE.match(insns[bi][1])
+                    and not X86_QWORD_PTR_SETUP_MNEM_RE.match(insns[bi][1].lower())
+                    for bi in lnodes
+                ):
+                    inner_simd_set |= lnodes
+            inner_simd_nodes_by_scc[scc_i] = inner_simd_set
+            outer_hdrs_by_scc[scc_i] = outer_hdrs
+        scc_id_by_node: Dict[int, int] = {}
+        for scc_i, comp in enumerate(cyclic_sccs):
+            for u in comp:
+                scc_id_by_node[u] = scc_i
+
+        def _is_inloop_simd_dispatch(br_idx: int, sb_succ: int, tgt_s: int, fall_s: int) -> bool:
+            """Return True if `br_idx` is an in-loop split (e.g. Clang `cmpl $4, m; jae main_4x`)
+            where the complementary branch stays inside the same cyclic SCC and reaches an
+            inner SIMD loop in the same iteration (without wrapping through an outer SCC header)."""
+            sid = scc_id_by_node.get(br_idx)
+            if sid is None:
+                return False
+            other_s = fall_s if sb_succ == tgt_s else tgt_s
+            if other_s < 0 or scc_id_by_node.get(other_s) != sid:
+                return False
+            inner_nodes = inner_simd_nodes_by_scc.get(sid)
+            if not inner_nodes:
+                return False
+            cset = scc_by_node[br_idx]
+            stop_hdrs = outer_hdrs_by_scc.get(sid, set())
+            if other_s in stop_hdrs:
+                return False
+            seen_bfs: Set[int] = {br_idx, other_s} | stop_hdrs
+            q_bfs = [other_s]
+            while q_bfs:
+                cur_n = q_bfs.pop()
+                if cur_n in inner_nodes:
+                    return True
+                for nxt in adj[cur_n]:
+                    if nxt in cset and nxt not in seen_bfs:
+                        seen_bfs.add(nxt)
+                        q_bfs.append(nxt)
+            return False
+
+        # Precompute ZF==1 equality constraints (`cmp A, B; je/jne`) and small upper-bound
+        # edge constraints (`cmp $C, op; ja/jbe/je/jne`, `test $mask, op; je/jne`,
+        # `shr $1..4, op; je/jne`, `and $mask, op; je/jne` where value is constrained <= 16).
+        eq_edge_info: Dict[int, Tuple[int, Tuple, Tuple, bool]] = {}
+        small_bound_edge_info: Dict[int, List[Tuple[int, Tuple, bool, int]]] = {}
+        for idx in range(n):
+            ml = insns[idx][1].lower().strip()
+            if not ml.startswith("j") or ml in ("jmp", "jmpq"):
+                continue
+            tgt_ws = [w for w in adj[idx] if w != idx + 1]
+            if not tgt_ws:
+                continue
+            tgt_succ = tgt_ws[0]
+            fall_succ = (idx + 1) if (idx + 1) in adj[idx] else -1
+            eq_succ = tgt_succ if ml in ("je", "jz") else (fall_succ if ml in ("jne", "jnz") else -1)
+            ci = idx
+            written_between: Set[str] = set()
+            seen_b: Set[int] = {idx}
+            while len(radj[ci]) == 1:
+                pi = radj[ci][0]
+                if pi in seen_b:
+                    break
+                seen_b.add(pi)
+                ci = pi
+                cm = insns[ci][1].lower().strip()
+                cp = _split_att_operands(insns[ci][2][len(insns[ci][1]):].strip())
+
+                def _resolve_edge_node(tok: str) -> Optional[Tuple]:
+                    rr = _norm_x86_gpr(tok)
+                    if rr is not None:
+                        return ("r", rr) if rr not in written_between else None
+                    sk = _resolve_x86_exact_slot(_parse_x86_mem_operand(tok), exact_in[ci], const_in[ci])
+                    return ("s", sk[0], sk[1]) if sk is not None else None
+
+                def _add_cmp_small_bound(jcc_m: str, node: Tuple, imm_v: int, c32: bool) -> None:
+                    imm_u = (imm_v & 0xFFFFFFFF) if c32 else (imm_v & 0xFFFFFFFFFFFFFFFF)
+                    imm_s = _to_s32(imm_v) if c32 else _to_s64(imm_v)
+                    if jcc_m in ("ja", "jnbe") and fall_succ >= 0 and 1 <= imm_u <= 16:
+                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
+                    elif jcc_m in ("jae", "jnb", "jnc") and fall_succ >= 0 and 2 <= imm_u <= 17:
+                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u - 1))
+                    elif jcc_m in ("jg", "jnle") and fall_succ >= 0 and 1 <= imm_s <= 16:
+                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s))
+                    elif jcc_m in ("jge", "jnl") and fall_succ >= 0 and 2 <= imm_s <= 17:
+                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s - 1))
+                    elif jcc_m in ("jbe", "jna") and 1 <= imm_u <= 16:
+                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
+                    elif jcc_m in ("jb", "jnae", "jc") and 2 <= imm_u <= 17:
+                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u - 1))
+                    elif jcc_m in ("jle", "jng") and 1 <= imm_s <= 16:
+                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s))
+                    elif jcc_m in ("jl", "jnge") and 2 <= imm_s <= 17:
+                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s - 1))
+                    elif jcc_m in ("je", "jz") and 1 <= imm_u <= 16:
+                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
+                    elif jcc_m in ("jne", "jnz") and fall_succ >= 0 and 1 <= imm_u <= 16:
+                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
+
+                if cm in ("cmp", "cmpl", "cmpq") and len(cp) == 2:
+                    c32 = cm == "cmpl" or _is_x86_32bit_op(cm, cp[0]) or _is_x86_32bit_op(cm, cp[1])
+                    imm0 = _parse_x86_imm(cp[0])
+                    if imm0 is not None:
+                        n1 = _resolve_edge_node(cp[1])
+                        if n1 is not None:
+                            _add_cmp_small_bound(ml, n1, imm0, c32)
+                    else:
+                        n0 = _resolve_edge_node(cp[0])
+                        n1 = _resolve_edge_node(cp[1])
+                        if eq_succ >= 0 and n0 is not None and n1 is not None and n0 != n1:
+                            eq_edge_info[idx] = (eq_succ, n0, n1, c32)
+                        r0 = _norm_x86_gpr(cp[0])
+                        r1 = _norm_x86_gpr(cp[1])
+                        c0 = const_in[ci].get(r0) if r0 is not None else None
+                        c1 = const_in[ci].get(r1) if r1 is not None else None
+                        if c0 is not None and n1 is not None:
+                            _add_cmp_small_bound(ml, n1, c0, c32)
+                        elif c1 is not None and n0 is not None:
+                            _add_cmp_small_bound(_X86_JCC_FLIP_OPERANDS.get(ml, ml), n0, c1, c32)
+                    break
+                if cm in ("test", "testl", "testq", "testb") and len(cp) == 2 and eq_succ >= 0:
+                    c32 = cm == "testl" or _is_x86_32bit_op(cm, cp[0]) or _is_x86_32bit_op(cm, cp[1])
+                    imm0 = _parse_x86_imm(cp[0])
+                    if imm0 is not None:
+                        n1 = _resolve_edge_node(cp[1])
+                        if n1 is not None:
+                            wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
+                            unmasked = (~imm0) & wmask
+                            if 1 <= unmasked <= 16:
+                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
+                    break
+                if cm in ("or", "orb", "orl", "orq") and len(cp) == 2 and eq_succ >= 0:
+                    # Handle Clang's fused boolean guard: `cmp $5, %r8d; setae %al; test %edx,%edx; sete %cl; orb %cl,%al; jne exit`
+                    # On `eq_succ`, BOTH operands of `or` are zero (`al == 0` AND `cl == 0`).
+                    zero_regs: Set[str] = set()
+                    for op_z in cp:
+                        rz = _norm_x86_gpr(op_z)
+                        if rz is not None:
+                            zero_regs.add(rz)
+                    if zero_regs:
+                        si_b = ci
+                        steps_b = 0
+                        wb_b: Set[str] = set()
+                        while len(radj[si_b]) == 1 and steps_b < 12 and zero_regs:
+                            si_b = radj[si_b][0]
+                            steps_b += 1
+                            sm = insns[si_b][1].lower().strip()
+                            sp_ops = _split_att_operands(insns[si_b][2][len(insns[si_b][1]):].strip())
+                            if sm in (
+                                "seta", "setnbe", "setae", "setnb", "setnc",
+                                "setg", "setnle", "setge", "setnl", "setne", "setnz",
+                            ) and len(sp_ops) == 1:
+                                sreg = _norm_x86_gpr(sp_ops[0])
+                                if sreg is not None and sreg in zero_regs:
+                                    zero_regs.discard(sreg)
+                                    # Find the preceding `cmp`/`test`/`and`/`shr` setting flags for this `setcc`
+                                    cj = si_b
+                                    csteps = 0
+                                    while len(radj[cj]) == 1 and csteps < 6:
+                                        cj = radj[cj][0]
+                                        csteps += 1
+                                        cjm = insns[cj][1].lower().strip()
+                                        if cjm in ("cmp", "cmpl", "cmpq", "test", "testl", "testq", "and", "andl", "andq", "shr", "shrl", "shrq"):
+                                            cjp = _split_att_operands(insns[cj][2][len(insns[cj][1]):].strip())
+                                            if len(cjp) == 2:
+                                                cj_imm = _parse_x86_imm(cjp[0])
+                                                cj32 = cjm.endswith("l") or _is_x86_32bit_op(cjm, cjp[1])
+                                                if cj_imm is not None:
+                                                    cj_r = _norm_x86_gpr(cjp[1])
+                                                    cj_node: Optional[Tuple] = None
+                                                    if cj_r is not None and cj_r not in wb_b and cj_r not in written_between:
+                                                        cj_node = ("r", cj_r)
+                                                    elif cj_r is None:
+                                                        sk_c = _resolve_x86_exact_slot(_parse_x86_mem_operand(cjp[1]), exact_in[cj], const_in[cj])
+                                                        if sk_c is not None:
+                                                            cj_node = ("s", sk_c[0], sk_c[1])
+                                                    if cj_node is not None:
+                                                        im_u = (cj_imm & 0xFFFFFFFF) if cj32 else (cj_imm & 0xFFFFFFFFFFFFFFFF)
+                                                        im_s = _to_s32(cj_imm) if cj32 else _to_s64(cj_imm)
+                                                        if cjm.startswith("cmp"):
+                                                            if sm in ("seta", "setnbe", "setne", "setnz") and 1 <= im_u <= 16:
+                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u))
+                                                            elif sm in ("setae", "setnb", "setnc") and 2 <= im_u <= 17:
+                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u - 1))
+                                                            elif sm in ("setg", "setnle") and 1 <= im_s <= 16:
+                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s))
+                                                            elif sm in ("setge", "setnl") and 2 <= im_s <= 17:
+                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s - 1))
+                                                        elif cjm.startswith(("test", "and")) and sm in ("setne", "setnz"):
+                                                            wmask_c = 0xFFFFFFFF if cj32 else 0xFFFFFFFFFFFFFFFF
+                                                            unm_c = (~cj_imm) & wmask_c
+                                                            if 1 <= unm_c <= 16:
+                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, unm_c))
+                                                        elif cjm.startswith("shr") and sm in ("setne", "setnz") and 1 <= cj_imm <= 4:
+                                                            small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, (1 << cj_imm) - 1))
+                                            break
+                                        if not _is_x86_flag_preserving(cjm):
+                                            break
+                            elif sm in ("or", "orb", "orl", "orq") and len(sp_ops) == 2:
+                                dr_o = _norm_x86_gpr(sp_ops[1])
+                                sr_o = _norm_x86_gpr(sp_ops[0])
+                                if dr_o in zero_regs and sr_o is not None:
+                                    zero_regs.add(sr_o)
+                            else:
+                                wg_b = written_gprs[si_b]
+                                if wg_b is not None:
+                                    zero_regs.discard(wg_b)
+                                    wb_b.add(wg_b)
+                    break
+                if cm in ("and", "andl", "andq") and len(cp) == 2 and eq_succ >= 0:
+                    c32 = cm == "andl" or _is_x86_32bit_op(cm, cp[1])
+                    imm0 = _parse_x86_imm(cp[0])
+                    if imm0 is not None:
+                        n1 = _resolve_edge_node(cp[1])
+                        if n1 is not None:
+                            wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
+                            unmasked = (~imm0) & wmask
+                            if 1 <= unmasked <= 16:
+                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
+                    break
+                if cm in ("shr", "shrl", "shrq") and len(cp) == 2 and eq_succ >= 0:
+                    c32 = cm == "shrl" or _is_x86_32bit_op(cm, cp[1])
+                    sh0 = _parse_x86_imm(cp[0])
+                    if sh0 is not None and 1 <= sh0 <= 4:
+                        n1 = _resolve_edge_node(cp[1])
+                        if n1 is not None:
+                            small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, (1 << sh0) - 1))
+                    break
+                if _is_x86_flag_preserving(cm):
+                    wg = written_gprs[ci]
+                    if wg is not None:
+                        written_between.add(wg)
+                    continue
+                break
+
+        # Filter out in-loop unroll dispatches (e.g. Clang `cmpl $4, m; jae main_4x_loop`)
+        # where the complementary >=C branch stays inside the same outer SCC and enters an
+        # inner SIMD loop directly, so the <C tail edge cannot pollute the outer loop header.
+        for br_idx in list(small_bound_edge_info.keys()):
+            tgt_ws_f = [w for w in adj[br_idx] if w != br_idx + 1]
+            tgt_s_f = tgt_ws_f[0] if tgt_ws_f else -1
+            fall_s_f = (br_idx + 1) if (br_idx + 1) in adj[br_idx] else -1
+            kept_sb = [
+                ent for ent in small_bound_edge_info[br_idx]
+                if not _is_inloop_simd_dispatch(br_idx, ent[0], tgt_s_f, fall_s_f)
+            ]
+            if kept_sb:
+                small_bound_edge_info[br_idx] = kept_sb
+            else:
+                del small_bound_edge_info[br_idx]
+
+        dirty_d = [False] * n
+        dirty_d[0] = True
+        d_iters = 0
+        while any(dirty_d) and d_iters < 40:
+            d_iters += 1
+            for idx in range(n):
+                if not dirty_d[idx] or not visited_fn[idx] or diff64_in[idx] is None:
+                    continue
+                dirty_d[idx] = False
+                cur_d64 = dict(diff64_in[idx])
+                cur_d32 = dict(diff32_in[idx])  # type: ignore[arg-type]
+                cur_o = dict(orig_in[idx])  # type: ignore[arg-type]
+                cur_os = dict(orig_slots_in[idx])  # type: ignore[arg-type]
+                cur_ub = dict(ub_in[idx])  # type: ignore[arg-type]
+
+                _addr, mnem, code, _rc, _orig = insns[idx]
                 ml = mnem.lower().strip()
                 if ml in ("call", "callq"):
                     for cg in _X86_CALLER_SAVED_GPRS:
-                        cur_a[cg] = (f"call@{idx}:{cg}", 0)
+                        _diff_kill(cur_d64, ("r", cg))
+                        _diff_kill(cur_d32, ("r", cg))
+                        cur_o[cg] = None
+                        cur_ub.pop(cg, None)
                 elif ml.startswith("loop"):
-                    cur_a["rcx"] = (f"def@{idx}:rcx", 0)
+                    _diff_shift(cur_d64, ("r", "rcx"), -1, False)
+                    _diff_shift(cur_d32, ("r", "rcx"), -1, True)
+                elif ml in ("cltq", "cdqe"):
+                    _diff_kill(cur_d64, ("r", "rax"))
+                elif ml in ("cdq", "cqo", "cqto"):
+                    _diff_kill(cur_d64, ("r", "rdx"))
+                    _diff_kill(cur_d32, ("r", "rdx"))
+                    cur_o["rdx"] = cur_o.get("rax")
+                elif ml.startswith("xchg"):
+                    xp = _split_att_operands(code[len(mnem):].strip())
+                    if not (len(xp) == 2 and _norm_x86_gpr(xp[0]) is not None and _norm_x86_gpr(xp[0]) == _norm_x86_gpr(xp[1])):
+                        for op in xp:
+                            rg = _norm_x86_gpr(op)
+                            if rg is not None:
+                                _diff_kill(cur_d64, ("r", rg))
+                                _diff_kill(cur_d32, ("r", rg))
+                                cur_o[rg] = None
+                elif ml in ("mul", "mull", "mulq", "div", "divl", "divq", "idiv", "idivl", "idivq"):
+                    for rg in ("rax", "rdx"):
+                        _diff_kill(cur_d64, ("r", rg))
+                        _diff_kill(cur_d32, ("r", rg))
+                        cur_o[rg] = None
                 else:
                     ops_s = code[len(mnem):].strip()
                     parts = _split_att_operands(ops_s)
@@ -1988,177 +2837,507 @@ def scan_avx512_hot_loop_zmm_spills(
                     raw_dst = _norm_x86_gpr(parts[-1]) if parts else None
                     if ml in ("push", "pushq") and len(parts) == 1:
                         sr = _norm_x86_gpr(parts[0])
-                        cur_a["rsp"] = (cur_a["rsp"][0], cur_a["rsp"][1] - 8)
+                        _diff_shift(cur_d64, ("r", "rsp"), -8, False)
+                        _diff_shift(cur_d32, ("r", "rsp"), -8, True)
                         rsp_ex = exact_in[idx].get("rsp")
                         if rsp_ex is not None:
                             ns = (rsp_ex[0], rsp_ex[1] - 8)
-                            if sr is not None and sr in cur_a:
-                                if len(cur_as) < 64 or ns in cur_as:
-                                    cur_as[ns] = cur_a[sr]
+                            sn = ("s", ns[0], ns[1])
+                            if sr is not None:
+                                _diff_set_rel(cur_d64, sn, ("r", sr), 0, False)
+                                _diff_set_rel(cur_d32, sn, ("r", sr), 0, True)
+                                if len(cur_os) < 64 or ns in cur_os:
+                                    cur_os[ns] = cur_o.get(sr)
                             else:
-                                cur_as.pop(ns, None)
+                                _diff_kill(cur_d64, sn)
+                                _diff_kill(cur_d32, sn)
+                                cur_os.pop(ns, None)
                     elif ml in ("pop", "popq") and len(parts) == 1:
                         rsp_ex = exact_in[idx].get("rsp")
-                        cur_a["rsp"] = (cur_a["rsp"][0], cur_a["rsp"][1] + 8)
+                        _diff_shift(cur_d64, ("r", "rsp"), 8, False)
+                        _diff_shift(cur_d32, ("r", "rsp"), 8, True)
                         if dst is not None:
-                            if rsp_ex is not None and rsp_ex in cur_as:
-                                cur_a[dst] = cur_as[rsp_ex]
+                            if rsp_ex is not None:
+                                sn = ("s", rsp_ex[0], rsp_ex[1])
+                                _diff_set_rel(cur_d64, ("r", dst), sn, 0, False)
+                                _diff_set_rel(cur_d32, ("r", dst), sn, 0, True)
+                                cur_o[dst] = cur_os.get(rsp_ex)
                             else:
-                                cur_a[dst] = (f"def@{idx}:{dst}", 0)
+                                _diff_kill(cur_d64, ("r", dst))
+                                _diff_kill(cur_d32, ("r", dst))
+                                cur_o[dst] = None
                     elif ml in ("leave", "leaveq"):
                         rbp_ex = exact_in[idx].get("rbp")
-                        cur_a["rsp"] = (cur_a["rbp"][0], cur_a["rbp"][1] + 8)
-                        if rbp_ex is not None and rbp_ex in cur_as:
-                            cur_a["rbp"] = cur_as[rbp_ex]
+                        _diff_set_rel(cur_d64, ("r", "rsp"), ("r", "rbp"), 8, False)
+                        _diff_set_rel(cur_d32, ("r", "rsp"), ("r", "rbp"), 8, True)
+                        if rbp_ex is not None:
+                            sn = ("s", rbp_ex[0], rbp_ex[1])
+                            _diff_set_rel(cur_d64, ("r", "rbp"), sn, 0, False)
+                            _diff_set_rel(cur_d32, ("r", "rbp"), sn, 0, True)
+                            cur_o["rbp"] = cur_os.get(rbp_ex)
                         else:
-                            cur_a["rbp"] = (f"def@{idx}:rbp", 0)
+                            _diff_kill(cur_d64, ("r", "rbp"))
+                            _diff_kill(cur_d32, ("r", "rbp"))
+                            cur_o["rbp"] = None
                     elif raw_dst == "rsp" and not ml.startswith(("cmp", "test", "j", "set", "v", "loop")):
                         if ml in ("sub", "subq") and len(parts) == 2:
                             si = _parse_x86_imm(parts[0])
-                            cur_a["rsp"] = (cur_a["rsp"][0], cur_a["rsp"][1] - si) if si is not None else (f"def@{idx}:rsp", 0)
+                            if si is not None:
+                                _diff_shift(cur_d64, ("r", "rsp"), -si, False)
+                                _diff_shift(cur_d32, ("r", "rsp"), -si, True)
+                            else:
+                                _diff_kill(cur_d64, ("r", "rsp"))
+                                _diff_kill(cur_d32, ("r", "rsp"))
                         elif ml in ("add", "addq") and len(parts) == 2:
                             si = _parse_x86_imm(parts[0])
-                            cur_a["rsp"] = (cur_a["rsp"][0], cur_a["rsp"][1] + si) if si is not None else (f"def@{idx}:rsp", 0)
+                            if si is not None:
+                                _diff_shift(cur_d64, ("r", "rsp"), si, False)
+                                _diff_shift(cur_d32, ("r", "rsp"), si, True)
+                            else:
+                                _diff_kill(cur_d64, ("r", "rsp"))
+                                _diff_kill(cur_d32, ("r", "rsp"))
                         elif ml in ("mov", "movq") and len(parts) == 2:
                             sr = _norm_x86_gpr(parts[0])
-                            cur_a["rsp"] = cur_a[sr] if (sr is not None and sr in cur_a) else (f"def@{idx}:rsp", 0)
-                        else:
-                            cur_a["rsp"] = (f"def@{idx}:rsp", 0)
-                    elif ml in ("mov", "movq") and len(parts) == 2 and dst is None:
-                        skey = _resolve_x86_exact_slot(_parse_x86_mem_operand(parts[1]), exact_in[idx], const_in[idx])
-                        if skey is not None:
-                            sr = _norm_x86_gpr(parts[0])
-                            if sr is not None and sr in cur_a:
-                                if len(cur_as) < 64 or skey in cur_as:
-                                    cur_as[skey] = cur_a[sr]
+                            if sr is not None:
+                                _diff_set_rel(cur_d64, ("r", "rsp"), ("r", sr), 0, False)
+                                _diff_set_rel(cur_d32, ("r", "rsp"), ("r", sr), 0, True)
                             else:
-                                cur_as.pop(skey, None)
+                                _diff_kill(cur_d64, ("r", "rsp"))
+                                _diff_kill(cur_d32, ("r", "rsp"))
+                        else:
+                            _diff_kill(cur_d64, ("r", "rsp"))
+                            _diff_kill(cur_d32, ("r", "rsp"))
+                    elif ml in ("mov", "movq", "movl") and len(parts) == 2 and dst is None:
+                        m_dst = _parse_x86_mem_operand(parts[1])
+                        if m_dst is not None:
+                            skey = _resolve_x86_exact_slot(m_dst, exact_in[idx], const_in[idx])
+                            is_32_st = ml == "movl" or _is_x86_32bit_op(ml, parts[0])
+                            if skey is not None:
+                                sn = ("s", skey[0], skey[1])
+                                sr = _norm_x86_gpr(parts[0])
+                                si_st = _parse_x86_imm(parts[0])
+                                if sr is not None:
+                                    if not is_32_st:
+                                        _diff_set_rel(cur_d64, sn, ("r", sr), 0, False)
+                                    else:
+                                        _diff_kill(cur_d64, sn)
+                                    _diff_set_rel(cur_d32, sn, ("r", sr), 0, True)
+                                    if len(cur_os) < 64 or skey in cur_os:
+                                        cur_os[skey] = cur_o.get(sr)
+                                elif si_st is not None:
+                                    _diff_kill(cur_d64, sn)
+                                    _diff_kill(cur_d32, sn)
+                                    if len(cur_os) < 64 or skey in cur_os:
+                                        cur_os[skey] = frozenset()
+                                else:
+                                    _diff_kill(cur_d64, sn)
+                                    _diff_kill(cur_d32, sn)
+                                    cur_os[skey] = None
                     elif dst is not None:
                         is_32 = _is_x86_32bit_op(ml, parts[-1] if parts else None)
-                        new_a: Tuple[str, int] = (f"def@{idx}:{dst}", 0)
-                        if not is_32:
-                            if ml in ("mov", "movq") and len(parts) == 2:
-                                sr = _norm_x86_gpr(parts[0])
-                                if sr is not None and sr in cur_a:
-                                    new_a = cur_a[sr]
+                        dn = ("r", dst)
+                        old_dst_ub = cur_ub.pop(dst, None)
+                        if ml in ("mov", "movq", "movl", "movabs", "movabsq") and len(parts) == 2:
+                            sr = _norm_x86_gpr(parts[0])
+                            si = _parse_x86_imm(parts[0])
+                            if sr is not None:
+                                if not is_32:
+                                    _diff_set_rel(cur_d64, dn, ("r", sr), 0, False)
                                 else:
-                                    skey = _resolve_x86_exact_slot(_parse_x86_mem_operand(parts[0]), exact_in[idx], const_in[idx])
-                                    if skey is not None and skey in cur_as:
-                                        new_a = cur_as[skey]
-                            elif ml in ("lea", "leaq") and len(parts) == 2:
+                                    _diff_kill(cur_d64, dn)
+                                _diff_set_rel(cur_d32, dn, ("r", sr), 0, True)
+                                cur_o[dst] = cur_o.get(sr)
+                                if sr in cur_ub:
+                                    cur_ub[dst] = cur_ub[sr]
+                                elif sr == dst and old_dst_ub is not None:
+                                    cur_ub[dst] = old_dst_ub
+                            elif si is not None:
+                                _diff_kill(cur_d64, dn)
+                                _diff_kill(cur_d32, dn)
+                                cur_o[dst] = frozenset()
+                                if 0 <= si <= 0xFFFF:
+                                    cur_ub[dst] = si
+                            else:
                                 m_src = _parse_x86_mem_operand(parts[0])
-                                if m_src is not None:
-                                    md, mb, mi, ms = m_src
-                                    if mb is not None and mb in cur_a:
-                                        if mi is None:
-                                            new_a = (cur_a[mb][0], cur_a[mb][1] + md)
+                                skey = _resolve_x86_exact_slot(m_src, exact_in[idx], const_in[idx])
+                                if skey is not None:
+                                    sn = ("s", skey[0], skey[1])
+                                    if not is_32:
+                                        _diff_set_rel(cur_d64, dn, sn, 0, False)
+                                    else:
+                                        _diff_kill(cur_d64, dn)
+                                    _diff_set_rel(cur_d32, dn, sn, 0, True)
+                                    if skey in cur_os:
+                                        cur_o[dst] = cur_os[skey]
+                                    elif skey[0] == "frame" and skey[1] > 0:
+                                        cur_o[dst] = frozenset({f"sarg:{skey[1]}"})
+                                    else:
+                                        cur_o[dst] = None
+                                else:
+                                    _diff_kill(cur_d64, dn)
+                                    _diff_kill(cur_d32, dn)
+                                    if m_src is not None and m_src[1] != "rip" and (
+                                        (m_src[1] is None or m_src[1] not in in_sets[idx])
+                                        and (m_src[2] is None or m_src[2] not in in_sets[idx])
+                                    ):
+                                        cur_o[dst] = frozenset({f"mem@{idx}"})
+                                    else:
+                                        cur_o[dst] = None
+                        elif ml in ("movslq", "movsxd", "movzlq", "movzbl", "movzbq", "movzwl", "movzwq", "movsbl", "movsbq", "movswl", "movswq") and len(parts) == 2:
+                            sr = _norm_x86_gpr(parts[0])
+                            _diff_kill(cur_d64, dn)
+                            if sr is not None and ml in ("movslq", "movsxd", "movzlq"):
+                                _diff_set_rel(cur_d32, dn, ("r", sr), 0, True)
+                            else:
+                                _diff_kill(cur_d32, dn)
+                            if ml in ("movzbl", "movzbq", "movsbl", "movsbq"):
+                                cur_o[dst] = None
+                                if ml in ("movzbl", "movzbq"):
+                                    cur_ub[dst] = 0xFF
+                            else:
+                                if ml in ("movzwl", "movzwq"):
+                                    cur_ub[dst] = 0xFFFF
+                                if sr is not None:
+                                    cur_o[dst] = cur_o.get(sr)
+                                else:
+                                    m_src = _parse_x86_mem_operand(parts[0])
+                                    skey = _resolve_x86_exact_slot(m_src, exact_in[idx], const_in[idx])
+                                    if skey is not None:
+                                        if skey in cur_os:
+                                            cur_o[dst] = cur_os[skey]
+                                        elif skey[0] == "frame" and skey[1] > 0:
+                                            cur_o[dst] = frozenset({f"sarg:{skey[1]}"})
                                         else:
-                                            ci_v = const_in[idx].get(mi)
-                                            if ci_v is not None:
-                                                new_a = (cur_a[mb][0], cur_a[mb][1] + md + ci_v * ms)
-                                    elif mi is not None and ms == 1 and mi in cur_a:
-                                        if mb is None:
-                                            new_a = (cur_a[mi][0], cur_a[mi][1] + md)
+                                            cur_o[dst] = None
+                                    elif m_src is not None and m_src[1] != "rip" and (
+                                        (m_src[1] is None or m_src[1] not in in_sets[idx])
+                                        and (m_src[2] is None or m_src[2] not in in_sets[idx])
+                                    ):
+                                        cur_o[dst] = frozenset({f"mem@{idx}"})
+                                    else:
+                                        cur_o[dst] = None
+                        elif ml in ("lea", "leaq", "leal") and len(parts) == 2:
+                            m_src = _parse_x86_mem_operand(parts[0])
+                            set_rel = False
+                            if m_src is not None:
+                                md, mb, mi, ms = m_src
+                                if mb is not None and mi is None:
+                                    if not is_32:
+                                        _diff_set_rel(cur_d64, dn, ("r", mb), md, False)
+                                    else:
+                                        _diff_kill(cur_d64, dn)
+                                    _diff_set_rel(cur_d32, dn, ("r", mb), md, True)
+                                    set_rel = True
+                                elif mb is not None and mi is not None:
+                                    ci_v = const_in[idx].get(mi)
+                                    cb_v = const_in[idx].get(mb)
+                                    if ci_v is not None:
+                                        if not is_32:
+                                            _diff_set_rel(cur_d64, dn, ("r", mb), md + ci_v * ms, False)
                                         else:
-                                            cb_v = const_in[idx].get(mb)
-                                            if cb_v is not None:
-                                                new_a = (cur_a[mi][0], cur_a[mi][1] + md + cb_v)
-                            elif ml in ("add", "addq") and len(parts) == 2:
-                                sr = _norm_x86_gpr(parts[0])
-                                si = _parse_x86_imm(parts[0])
+                                            _diff_kill(cur_d64, dn)
+                                        _diff_set_rel(cur_d32, dn, ("r", mb), md + ci_v * ms, True)
+                                        set_rel = True
+                                    elif ms == 1 and cb_v is not None:
+                                        if not is_32:
+                                            _diff_set_rel(cur_d64, dn, ("r", mi), md + cb_v, False)
+                                        else:
+                                            _diff_kill(cur_d64, dn)
+                                        _diff_set_rel(cur_d32, dn, ("r", mi), md + cb_v, True)
+                                        set_rel = True
+                                elif mi is not None and ms == 1:
+                                    if not is_32:
+                                        _diff_set_rel(cur_d64, dn, ("r", mi), md, False)
+                                    else:
+                                        _diff_kill(cur_d64, dn)
+                                    _diff_set_rel(cur_d32, dn, ("r", mi), md, True)
+                                    set_rel = True
+                                u_o: Optional[FrozenSet[str]] = frozenset()
+                                if mb is not None:
+                                    u_o = _orig_union(u_o, cur_o.get(mb))
+                                if mi is not None:
+                                    u_o = _orig_union(u_o, cur_o.get(mi))
+                                cur_o[dst] = u_o
+                            else:
+                                cur_o[dst] = None
+                            if not set_rel:
+                                _diff_kill(cur_d64, dn)
+                                _diff_kill(cur_d32, dn)
+                        elif ml in ("add", "addq", "addl") and len(parts) == 2:
+                            sr = _norm_x86_gpr(parts[0])
+                            si = _parse_x86_imm(parts[0])
+                            delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
+                            if delta is not None:
+                                if not is_32:
+                                    _diff_shift(cur_d64, dn, delta, False)
+                                else:
+                                    _diff_kill(cur_d64, dn)
+                                _diff_shift(cur_d32, dn, delta, True)
+                            elif sr is not None and const_in[idx].get(dst) is not None:
+                                dc_v = const_in[idx][dst]
+                                assert dc_v is not None
+                                if not is_32:
+                                    _diff_set_rel(cur_d64, dn, ("r", sr), dc_v, False)
+                                else:
+                                    _diff_kill(cur_d64, dn)
+                                _diff_set_rel(cur_d32, dn, ("r", sr), dc_v, True)
+                            else:
+                                _diff_kill(cur_d64, dn)
+                                _diff_kill(cur_d32, dn)
+                            if sr is not None:
+                                cur_o[dst] = _orig_union(cur_o.get(dst), cur_o.get(sr))
+                            elif si is None:
+                                cur_o[dst] = None
+                        elif ml in ("sub", "subq", "subl") and len(parts) == 2:
+                            sr = _norm_x86_gpr(parts[0])
+                            si = _parse_x86_imm(parts[0])
+                            if sr == dst:
+                                _diff_kill(cur_d64, dn)
+                                _diff_kill(cur_d32, dn)
+                                cur_o[dst] = frozenset()
+                            else:
                                 delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
-                                if delta is not None and dst in cur_a:
-                                    new_a = (cur_a[dst][0], cur_a[dst][1] + delta)
-                                elif sr is not None and sr in cur_a:
-                                    dc_v = const_in[idx].get(dst)
-                                    if dc_v is not None:
-                                        new_a = (cur_a[sr][0], cur_a[sr][1] + dc_v)
-                            elif ml in ("sub", "subq") and len(parts) == 2:
+                                known_diff = (
+                                    sr is not None
+                                    and (
+                                        (_diff_get(cur_d64, dn, ("r", sr), False) is not None and not is_32)
+                                        or _diff_get(cur_d32, dn, ("r", sr), True) is not None
+                                    )
+                                )
+                                if delta is not None:
+                                    if not is_32:
+                                        _diff_shift(cur_d64, dn, -delta, False)
+                                    else:
+                                        _diff_kill(cur_d64, dn)
+                                    _diff_shift(cur_d32, dn, -delta, True)
+                                else:
+                                    _diff_kill(cur_d64, dn)
+                                    _diff_kill(cur_d32, dn)
+                                if known_diff:
+                                    cur_o[dst] = frozenset()
+                                elif sr is not None:
+                                    o_d = cur_o.get(dst)
+                                    o_s = cur_o.get(sr)
+                                    if o_d is None or o_s is None:
+                                        cur_o[dst] = None
+                                    elif o_s:
+                                        if not o_d and const_in[idx].get(dst) != 0:
+                                            cur_o[dst] = None
+                                        else:
+                                            sym_d = o_d ^ o_s
+                                            cur_o[dst] = sym_d if sym_d else None
+                                    else:
+                                        cur_o[dst] = o_d
+                                elif si is None:
+                                    cur_o[dst] = None
+                        elif ml in ("inc", "incq", "incl", "dec", "decq", "decl"):
+                            delta = 1 if ml.startswith("inc") else -1
+                            if not is_32:
+                                _diff_shift(cur_d64, dn, delta, False)
+                            else:
+                                _diff_kill(cur_d64, dn)
+                            _diff_shift(cur_d32, dn, delta, True)
+                        elif ml in ("xor", "xorl", "xorq") and len(parts) == 2 and _norm_x86_gpr(parts[0]) == dst:
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            cur_o[dst] = frozenset()
+                        elif ml in ("shl", "shlq", "shll", "shlw", "sal", "salq", "sall", "shr", "shrq", "shrl", "shrw", "shrb", "sar", "sarq", "sarl", "sarw", "sarb"):
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            sh_imm = _parse_x86_imm(parts[0]) if len(parts) == 2 else 1
+                            dst_bits = _x86_op_bitwidth(ml, parts[-1] if parts else "")
+                            if ml.startswith(("shr", "sar")):
+                                if sh_imm is None or sh_imm >= 16:
+                                    cur_o[dst] = None
+                                else:
+                                    if dst_bits == 8:
+                                        nb: Optional[int] = 0xFF >> sh_imm
+                                    elif dst_bits == 16:
+                                        nb = 0xFFFF >> sh_imm
+                                    elif old_dst_ub is not None:
+                                        nb = old_dst_ub >> sh_imm
+                                    elif is_32:
+                                        nb = 0xFFFFFFFF >> sh_imm
+                                    else:
+                                        nb = None
+                                    if nb is not None and nb <= 16:
+                                        cur_o[dst] = None
+                                    if nb is not None and nb <= 0xFFFF:
+                                        cur_ub[dst] = nb
+                            elif len(parts) == 2 and sh_imm is None:
+                                cur_o[dst] = None
+                        elif ml in ("and", "andq", "andl", "andw", "andb") and len(parts) == 2:
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            si = _parse_x86_imm(parts[0])
+                            if si is not None:
+                                si_s = _to_s32(si) if is_32 else _to_s64(si)
+                                if 0 <= si_s <= 1024:
+                                    cur_o[dst] = None
+                                if 0 <= si_s <= 0xFFFF:
+                                    cur_ub[dst] = min(old_dst_ub, si_s) if old_dst_ub is not None else si_s
+                            else:
+                                cur_o[dst] = None
+                        elif ml in ("imul", "imulq", "imull"):
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            if len(parts) == 3:
+                                si_m = _parse_x86_imm(parts[0])
+                                sr = _norm_x86_gpr(parts[1])
+                                if si_m is not None and abs(_to_s64(si_m)) > 65536:
+                                    cur_o[dst] = None
+                                else:
+                                    cur_o[dst] = cur_o.get(sr) if sr is not None else None
+                            elif len(parts) == 2:
                                 sr = _norm_x86_gpr(parts[0])
-                                si = _parse_x86_imm(parts[0])
-                                delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
-                                if delta is not None and dst in cur_a and sr != dst:
-                                    new_a = (cur_a[dst][0], cur_a[dst][1] - delta)
-                            elif ml in ("inc", "incq", "dec", "decq") and dst in cur_a:
-                                delta = 1 if ml.startswith("inc") else -1
-                                new_a = (cur_a[dst][0], cur_a[dst][1] + delta)
-                        cur_a[dst] = new_a
+                                si_m = _parse_x86_imm(parts[0])
+                                if sr is not None:
+                                    sr_c = const_in[idx].get(sr)
+                                    dst_c = const_in[idx].get(dst)
+                                    if (sr_c is not None and abs(_to_s64(sr_c)) > 65536) or (
+                                        dst_c is not None and abs(_to_s64(dst_c)) > 65536
+                                    ):
+                                        cur_o[dst] = None
+                                    else:
+                                        cur_o[dst] = _orig_union(cur_o.get(dst), cur_o.get(sr))
+                                elif si_m is None or abs(_to_s64(si_m)) > 65536:
+                                    cur_o[dst] = None
+                        elif ml in ("neg", "negq", "negl"):
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                        elif ml in ("not", "notq", "notl"):
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            cur_o[dst] = None
+                        elif ml.startswith("cmov") and len(parts) == 2:
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            sr = _norm_x86_gpr(parts[0])
+                            cur_o[dst] = _orig_join(cur_o.get(dst), cur_o.get(sr)) if sr is not None else None
+                        else:
+                            _diff_kill(cur_d64, dn)
+                            _diff_kill(cur_d32, dn)
+                            cur_o[dst] = None
 
-                aff_out[idx] = cur_a
-                aff_slots_out[idx] = cur_as
+                diff64_out[idx] = cur_d64
+                diff32_out[idx] = cur_d32
+                orig_out[idx] = cur_o
+                orig_slots_out[idx] = cur_os
+                if orig_first_out[idx] is None:
+                    orig_first_out[idx] = dict(cur_o)
+                    orig_first_slots_out[idx] = dict(cur_os)
 
+                eq_info = eq_edge_info.get(idx)
+                sb_list = small_bound_edge_info.get(idx)
                 for w in adj[idx]:
                     if not visited_fn[w]:
                         continue
-                    vis_preds = [p for p in radj[w] if visited_fn[p] and aff_out[p]]
-                    if not vis_preds:
-                        continue
-                    if len(vis_preds) == 1:
-                        p0 = vis_preds[0]
-                        if aff_in[w] != aff_out[p0]:
-                            aff_in[w] = dict(aff_out[p0])
-                            aff_changed = True
-                        if aff_slots_in[w] != aff_slots_out[p0]:
-                            aff_slots_in[w] = dict(aff_slots_out[p0])
-                            aff_changed = True
+                    e_d64 = cur_d64
+                    e_d32 = cur_d32
+                    e_o = cur_o
+                    e_os = cur_os
+                    e_ub = cur_ub
+                    if eq_info is not None and eq_info[0] == w:
+                        _, en0, en1, ec32 = eq_info
+                        if not ec32:
+                            e_d64 = _diff_merge_eq(cur_d64, en0, en1, False)
+                        e_d32 = _diff_merge_eq(cur_d32, en0, en1, True)
+                    if sb_list is not None:
+                        matched_sb = [(sn, sc32, sub_v) for sw, sn, sc32, sub_v in sb_list if sw == w]
+                        if matched_sb:
+                            e_o = dict(cur_o)
+                            e_os = dict(cur_os)
+                            clamped_nodes: Set[Tuple] = set()
+                            clamped_tokens: Set[str] = set()
+                            for snode, sc32, sub_v in matched_sb:
+                                clamped_nodes.add(snode)
+                                dmap_sb = e_d32 if sc32 else e_d64
+                                for (da, db), dv in dmap_sb.items():
+                                    if db == snode:
+                                        d_s = _to_s32(dv) if sc32 else dv
+                                        if 0 <= d_s <= (16 - sub_v):
+                                            clamped_nodes.add(da)
+                                    elif da == snode:
+                                        d_s = _to_s32(-dv) if sc32 else -dv
+                                        if 0 <= d_s <= (16 - sub_v):
+                                            clamped_nodes.add(db)
+                            for cn in clamped_nodes:
+                                ov = e_o.get(cn[1]) if cn[0] == "r" else e_os.get((cn[1], cn[2]))
+                                if ov is not None and len(ov) == 1:
+                                    tok = next(iter(ov))
+                                    if not tok.startswith("rt:"):
+                                        clamped_tokens.add(tok)
+                            for g in aff_gprs:
+                                if ("r", g) in clamped_nodes:
+                                    e_o[g] = None
+                                elif clamped_tokens:
+                                    gv = e_o.get(g)
+                                    if gv is not None and (gv & clamped_tokens):
+                                        rem = gv - clamped_tokens
+                                        e_o[g] = rem if rem else None
+                            for sk in list(e_os.keys()):
+                                if ("s", sk[0], sk[1]) in clamped_nodes:
+                                    e_os[sk] = None
+                                elif clamped_tokens:
+                                    sv = e_os[sk]
+                                    if sv is not None and (sv & clamped_tokens):
+                                        rem = sv - clamped_tokens
+                                        e_os[sk] = rem if rem else None
+                    w_changed = False
+                    if diff64_in[w] is None:
+                        diff64_in[w] = dict(e_d64)
+                        diff32_in[w] = dict(e_d32)
+                        orig_in[w] = dict(e_o)
+                        orig_slots_in[w] = dict(e_os)
+                        ub_in[w] = dict(e_ub)
+                        w_changed = True
                     else:
-                        new_win: Dict[str, Tuple[str, int]] = {}
+                        m64 = _diff_meet(diff64_in[w], e_d64)
+                        if m64 != diff64_in[w]:
+                            diff64_in[w] = m64
+                            w_changed = True
+                        m32 = _diff_meet(diff32_in[w], e_d32)  # type: ignore[arg-type]
+                        if m32 != diff32_in[w]:
+                            diff32_in[w] = m32
+                            w_changed = True
+                        wo = orig_in[w]
+                        assert wo is not None
                         for g in aff_gprs:
-                            if (w, g) in aff_widened:
-                                new_win[g] = (f"phi@{w}:{g}", 0)
+                            nv = _orig_join(wo.get(g), e_o.get(g))
+                            if nv != wo.get(g):
+                                wo[g] = nv
+                                w_changed = True
+                        wos = orig_slots_in[w]
+                        assert wos is not None
+                        for sk in list(wos.keys()):
+                            if sk not in e_os:
+                                del wos[sk]
+                                w_changed = True
                             else:
-                                vals_g = {aff_out[p][g] for p in vis_preds if g in aff_out[p]}
-                                if len(vals_g) == 1 and len(vis_preds) == sum(1 for p in radj[w] if visited_fn[p]):
-                                    new_win[g] = next(iter(vals_g))
-                                elif len(vals_g) == 1:
-                                    new_win[g] = next(iter(vals_g))
-                                else:
-                                    aff_widened.add((w, g))
-                                    new_win[g] = (f"phi@{w}:{g}", 0)
-                        if aff_in[w] != new_win:
-                            aff_in[w] = new_win
-                            aff_changed = True
-                        common_keys = set(aff_slots_out[vis_preds[0]].keys())
-                        for p in vis_preds[1:]:
-                            common_keys &= set(aff_slots_out[p].keys())
-                        new_slin: Dict[Tuple[str, int], Tuple[str, int]] = {}
-                        for sk in common_keys:
-                            svals = {aff_slots_out[p][sk] for p in vis_preds}
-                            if len(svals) == 1:
-                                new_slin[sk] = next(iter(svals))
-                        if aff_slots_in[w] != new_slin:
-                            aff_slots_in[w] = new_slin
-                            aff_changed = True
+                                nvs = _orig_join(wos[sk], e_os[sk])
+                                if nvs != wos[sk]:
+                                    wos[sk] = nvs
+                                    w_changed = True
+                        wub = ub_in[w]
+                        assert wub is not None
+                        for g in list(wub.keys()):
+                            if g not in e_ub:
+                                del wub[g]
+                                w_changed = True
+                            else:
+                                nub = max(wub[g], e_ub[g])
+                                if nub != wub[g]:
+                                    wub[g] = nub
+                                    w_changed = True
+                    if w_changed:
+                        dirty_d[w] = True
 
-        # Extract natural loops within each cyclic SCC via reverse-CFG reachability.
-        nat_loops: List[Set[int]] = []
-        for comp in cyclic_sccs:
-            cset = set(comp)
-            back_by_hdr: Dict[int, List[int]] = {}
-            for u in comp:
-                for h in adj[u]:
-                    if h in cset and insns[u][0] >= insns[h][0]:
-                        back_by_hdr.setdefault(h, []).append(u)
-            if not back_by_hdr:
-                nat_loops.append(cset)
-            else:
-                for h, srcs in back_by_hdr.items():
-                    lnodes: Set[int] = {h}
-                    queue = [u for u in srcs if u != h]
-                    lnodes.update(queue)
-                    while queue:
-                        x = queue.pop()
-                        for p_idx in radj[x]:
-                            if p_idx in cset and p_idx not in lnodes:
-                                lnodes.add(p_idx)
-                                queue.append(p_idx)
-                    if lnodes not in nat_loops:
-                        nat_loops.append(lnodes)
-
-        # Classify which natural loops are unbounded inner hot SIMD payload loops.
-        # Nested scalar loops and small constant-bounded (<= 16) inner row/plane loops
-        # MUST NOT suppress inspection of their enclosing payload loop.
-        loop_is_unbounded_inner_simd: List[bool] = []
+        # Fail-closed 3-valued inner SIMD loop classification:
+        # An inner SIMD loop suppresses inspection of an enclosing outer loop ONLY when
+        # explicitly proven 'LONG' (> 16 constant trips) or 'RUNTIME' (runtime-sourced bound).
+        # 'SHORT' (<= 16) and 'UNCERTAIN' (unproven) loops NEVER suppress real enclosing loops!
+        loop_class: List[str] = []
+        loop_is_synthetic_stub: List[bool] = []
         for lnodes in nat_loops:
             p_ops = sum(
                 1
@@ -2170,7 +3349,11 @@ def scan_avx512_hot_loop_zmm_spills(
                     and not X86_QWORD_PTR_SETUP_MNEM_RE.match(insns[i][1].lower())
                 )
             )
-            is_small_const = _is_small_const_bounded_x86_loop(
+            if p_ops < 1:
+                loop_class.append("NO_SIMD")
+                loop_is_synthetic_stub.append(False)
+                continue
+            cls = _classify_x86_inner_simd_loop(
                 lnodes,
                 insns,
                 adj,
@@ -2178,21 +3361,85 @@ def scan_avx512_hot_loop_zmm_spills(
                 const_out,
                 visited_fn,
                 written_gprs,
-                aff_out,
-                aff_slots_out,
+                diff64_out,
+                diff32_out,
+                orig_out,
+                orig_slots_out,
+                orig_first_out,
+                orig_first_slots_out,
                 exact_in,
                 const_in,
+                in_sets,
             )
-            loop_is_unbounded_inner_simd.append(p_ops >= 1 and not is_small_const)
+            loop_class.append(cls)
+            has_any_non_stub_op = any(
+                (
+                    not insns[i][1].lower().strip().startswith(("j", "nop", "endbr"))
+                    and not (
+                        "%zmm" in insns[i][2]
+                        and not ZMM_STACK_MOVE_RE.match(insns[i][1])
+                        and not insns[i][1].lower().strip().startswith(("vpcmp", "vptest", "vtest", "vcomis", "vucomis"))
+                    )
+                )
+                for i in lnodes
+            )
+            loop_is_synthetic_stub.append(cls == "UNCERTAIN" and p_ops >= 4 and not has_any_non_stub_op)
+
+        def _outer_is_reload_only_no_call(lnodes: Set[int]) -> bool:
+            for i in lnodes:
+                ml = insns[i][1].lower().strip()
+                if ml in ("call", "callq"):
+                    return False
+                if ZMM_STACK_MOVE_RE.match(insns[i][1]) and "%zmm" in insns[i][2]:
+                    ops_s = insns[i][2][len(insns[i][1]):].strip()
+                    pts = _split_att_operands(ops_s)
+                    if len(pts) == 2 and _parse_x86_mem_operand(pts[1]) is not None:
+                        return False
+            return True
 
         candidate_loops = [
             lnodes
             for li, lnodes in enumerate(nat_loops)
             if not any(
-                (oi != li and nat_loops[oi].issubset(lnodes) and loop_is_unbounded_inner_simd[oi])
+                (
+                    oi != li
+                    and nat_loops[oi].issubset(lnodes)
+                    and (
+                        loop_class[oi] in ("LONG", "RUNTIME")
+                        or (loop_is_synthetic_stub[oi] and _outer_is_reload_only_no_call(lnodes))
+                    )
+                )
                 for oi in range(len(nat_loops))
             )
         ]
+
+        # Precompute function-wide canonical stack slots read/written by `%zmm` instructions
+        # (used strictly for fail-closed verification of contractual write-only callee L1D
+        # scratch buffers and peeled element-[0] reads of stepped L1D scratch buffers).
+        fn_zmm_write_slots: Set[Tuple[str, int]] = set()
+        fn_zmm_read_slots: Set[Tuple[str, int]] = set()
+        fn_zmm_stores_by_slot: Dict[Tuple[str, int], List[int]] = {}
+        for fidx, (_fa, fm, fc, _frc, _fo) in enumerate(insns):
+            if not visited_fn[fidx] or "%zmm" not in fc:
+                continue
+            if EVEX_SCALAR_BROADCAST_OP_RE.search(fc) or SCALAR_BROADCAST_MNEM_RE.match(fm):
+                continue
+            fparts = _split_att_operands(fc[len(fm):].strip())
+            if len(fparts) < 2:
+                continue
+            fm_dst = _parse_x86_mem_operand(fparts[-1])
+            if fm_dst is not None:
+                fsk = _resolve_x86_exact_slot(fm_dst, exact_in[fidx], const_in[fidx])
+                if fsk is not None:
+                    fn_zmm_write_slots.add(fsk)
+                    if ZMM_STACK_MOVE_RE.match(fm):
+                        fn_zmm_stores_by_slot.setdefault(fsk, []).append(fidx)
+            for fsrc in fparts[:-1]:
+                fm_src = _parse_x86_mem_operand(fsrc)
+                if fm_src is not None:
+                    fsk = _resolve_x86_exact_slot(fm_src, exact_in[fidx], const_in[fidx])
+                    if fsk is not None:
+                        fn_zmm_read_slots.add(fsk)
 
         seen_addrs: Set[int] = set()
         for lnodes in candidate_loops:
@@ -2684,7 +3931,8 @@ def scan_avx512_hot_loop_zmm_spills(
                         exempt_ptr_array_idxs.update(ptr_array_store_idxs & set(stored_by_idx.keys()))
 
                         # 2. Pure unmasked `vpbroadcast*` save/reloads verified by MUST reaching defs
-                        #    AND proven to feed ONLY `vpaddq` -> `ptr_array_store_idxs`
+                        #    AND proven to feed ONLY `vpaddq` -> `ptr_array_store_idxs` (including
+                        #    hoisted pure-broadcast saves immediately preceding the loop).
                         stores_by_slot: Dict[Tuple[str, int], List[int]] = {}
                         for bi, slot in stored_by_idx.items():
                             stores_by_slot.setdefault(slot, []).append(bi)
@@ -2692,19 +3940,23 @@ def scan_avx512_hot_loop_zmm_spills(
                         for bi, slot in reloaded_by_idx.items():
                             reloads_by_slot.setdefault(slot, []).append(bi)
 
-                        for slot, s_idxs in stores_by_slot.items():
-                            r_idxs = reloads_by_slot.get(slot, [])
-                            if not r_idxs:
+                        for slot, r_idxs in reloads_by_slot.items():
+                            s_idxs_loop = stores_by_slot.get(slot, [])
+                            s_idxs_all = sorted(set(s_idxs_loop) | set(fn_zmm_stores_by_slot.get(slot, [])))
+                            if not s_idxs_all:
                                 continue
                             s_root, s_off = slot
-                            # Reject if any other store overlaps this slot
+                            # Reject if any other store in loop or function overlaps this slot
                             if any(
-                                obi not in s_idxs and oroot == s_root and abs(ooff - s_off) < 64
+                                obi not in s_idxs_all and oroot == s_root and abs(ooff - s_off) < 64
                                 for obi, (oroot, ooff) in stored_by_idx.items()
+                            ) or any(
+                                (oroot, ooff) != slot and oroot == s_root and abs(ooff - s_off) < 64
+                                for oroot, ooff in fn_zmm_write_slots
                             ):
                                 continue
                             all_stores_pure_bcast = True
-                            for sbi in s_idxs:
+                            for sbi in s_idxs_all:
                                 _a, bm, bc, _brc, _bo = insns[sbi]
                                 if re.search(r"\{%k[0-7]\}", bc.lower()):
                                     all_stores_pure_bcast = False
@@ -2718,7 +3970,7 @@ def scan_avx512_hot_loop_zmm_spills(
                             if not all_stores_pure_bcast:
                                 continue
 
-                            s_set = set(s_idxs)
+                            s_set = set(s_idxs_all)
                             all_reloads_verified = True
                             for rbi in r_idxs:
                                 _a, bm, bc, _brc, _bo = insns[rbi]
@@ -2743,7 +3995,7 @@ def scan_avx512_hot_loop_zmm_spills(
                                     all_reloads_verified = False
                                     break
                             if all_reloads_verified:
-                                exempt_ptr_array_idxs.update(s_idxs)
+                                exempt_ptr_array_idxs.update(s_idxs_loop)
                                 exempt_ptr_array_idxs.update(r_idxs)
 
                         # 3. Read-only `vpaddq` base-pointer loads (slot NEVER written by `%zmm` in loop)
@@ -2758,6 +4010,125 @@ def scan_avx512_hot_loop_zmm_spills(
                                     dz = _zmm_regs_in(bparts[-1]) if len(bparts) >= 2 else []
                                     if len(dz) == 1 and _reaches_only_ptr_array_stores(bi, dz[0], set(), require_ptr_setup=False):
                                         exempt_ptr_array_idxs.add(bi)
+
+            # Contractual L1D scratch-buffer exemptions (strictly per-slot, fail-closed):
+            # (A) Unrolled write-only callee-passed L1D stack scratch buffers (>= 4 contiguous
+            #     64-byte slots starting at a base passed in %rdi..%r9 to a `call` in `lnodes`,
+            #     with ZERO overlapping `%zmm` reads anywhere in the function — e.g. Clang -O3
+            #     fully unrolling the 512 B Karatsuba lo/hi/xor buffers for `avx512_gf16_lane_mac`).
+            if has_returning_call:
+                call_arg_bases: Set[Tuple[str, int]] = set()
+                for bi in body_idxs:
+                    if insns[bi][1].lower() in ("call", "callq"):
+                        vi_c = val_in[bi]
+                        ex_c = exact_in[bi]
+                        for arg_r in _X86_SYSV_ARG_GPRS:
+                            vv = vi_c.get(arg_r)
+                            if vv is not None and vv[0] == "STACK_INV":
+                                call_arg_bases.add((vv[1], vv[2]))
+                            ev = ex_c.get(arg_r)
+                            if ev is not None:
+                                call_arg_bases.add(ev)
+                if call_arg_bases:
+                    loop_zmm_stores: Dict[int, Tuple[str, int]] = {}
+                    loop_zmm_reads: Set[Tuple[str, int]] = set()
+                    loop_has_unres_inv_read = False
+                    for bi in body_idxs:
+                        _a, bm, bc, _brc, _bo = insns[bi]
+                        if "%zmm" not in bc or EVEX_SCALAR_BROADCAST_OP_RE.search(bc) or SCALAR_BROADCAST_MNEM_RE.match(bm):
+                            continue
+                        bparts = _split_att_operands(bc[len(bm):].strip())
+                        if len(bparts) < 2:
+                            continue
+                        vi_h = val_in[bi]
+                        m_d = _parse_x86_mem_operand(bparts[-1])
+                        if m_d is not None and ZMM_STACK_MOVE_RE.match(bm) and not re.search(r"\{%k[0-7]\}", bc.lower()):
+                            sl = _resolve_x86_inv_stack_slot(m_d, vi_h)
+                            if sl is not None:
+                                loop_zmm_stores[bi] = sl
+                        for sop in bparts[:-1]:
+                            m_s = _parse_x86_mem_operand(sop)
+                            if m_s is None:
+                                continue
+                            sl = _resolve_x86_inv_stack_slot(m_s, vi_h)
+                            if sl is not None:
+                                loop_zmm_reads.add(sl)
+                            else:
+                                _md, mb, mi, _ms = m_s
+                                vb = vi_h.get(mb) if mb is not None else None
+                                vi_r = vi_h.get(mi) if mi is not None else None
+                                b_is = vb is not None and vb[0] in ("STACK_INV", "STACK_INV_SYM")
+                                i_is = vi_r is not None and vi_r[0] in ("STACK_INV", "STACK_INV_SYM")
+                                b_sc = (mb is None) or (vb is not None and vb[0] in ("SCALAR_CONST", "SCALAR_INV"))
+                                i_sc = (mi is None) or (vi_r is not None and vi_r[0] in ("SCALAR_CONST", "SCALAR_INV"))
+                                if (b_is and i_sc) or (i_is and b_sc):
+                                    loop_has_unres_inv_read = True
+                    if not loop_has_unres_inv_read and loop_zmm_stores:
+                        all_reads = fn_zmm_read_slots | loop_zmm_reads
+                        for ar, aoff in call_arg_bases:
+                            cand_by_off: Dict[int, List[int]] = {}
+                            for bi, (sr, soff) in loop_zmm_stores.items():
+                                if sr == ar and aoff <= soff < aoff + 2048 and ((soff - aoff) % 64) == 0:
+                                    cand_by_off.setdefault(soff, []).append(bi)
+                            contig = 0
+                            while (aoff + contig * 64) in cand_by_off:
+                                contig += 1
+                            if contig >= 4:
+                                span_hi = aoff + contig * 64
+                                if not any(rr == ar and (aoff - 63) <= roff < span_hi for rr, roff in all_reads):
+                                    for k_i in range(contig):
+                                        exempt_ptr_array_idxs.update(cand_by_off[aoff + k_i * 64])
+
+            # (B) GCC 2x-unrolled odd-vector peel of element [0] from a read-only stepped L1D
+            #     stack scratch buffer (ZERO overlapping `%zmm` stores anywhere in the function,
+            #     and an inner stepped `STACK_VAR` `%zmm` load loop immediately starting at
+            #     `(sr, soff + 64)` — e.g. `clay_encode_fused_pair_q4_avx512` OR-reduction).
+            peeled_l1d_read_slots: Set[Tuple[str, int]] = set()
+            for inner_l in nat_loops:
+                if inner_l == lnodes or not inner_l.issubset(lnodes):
+                    continue
+                inner_out_preds = [
+                    p for bi in inner_l for p in radj[bi]
+                    if p not in inner_l and p in lnodes and visited_fn[p]
+                ]
+                if not inner_out_preds:
+                    continue
+                stepped_regs: Set[str] = set()
+                for ii in inner_l:
+                    _ia, im, ic, _irc, _io = insns[ii]
+                    if "%zmm" not in ic or not ZMM_STACK_MOVE_RE.match(im):
+                        continue
+                    iparts = _split_att_operands(ic[len(im):].strip())
+                    if len(iparts) != 2 or _parse_x86_mem_operand(iparts[1]) is not None:
+                        continue
+                    im_src = _parse_x86_mem_operand(iparts[0])
+                    if im_src is not None and im_src[1] is not None and im_src[2] is None:
+                        vb = val_in[ii].get(im_src[1])
+                        if vb is not None and vb[0] == "STACK_VAR":
+                            stepped_regs.add(im_src[1])
+                for sreg in stepped_regs:
+                    for p in inner_out_preds:
+                        ex_p = exact_in[p].get(sreg)
+                        if ex_p is not None:
+                            peeled_l1d_read_slots.add((ex_p[0], ex_p[1] - 64))
+                        vv_p = val_in[p].get(sreg)
+                        if vv_p is not None and vv_p[0] == "STACK_INV":
+                            peeled_l1d_read_slots.add((vv_p[1], vv_p[2] - 64))
+            if peeled_l1d_read_slots:
+                for bi in body_idxs:
+                    if bi in exempt_ptr_array_idxs:
+                        continue
+                    _a, bm, bc, _brc, _bo = insns[bi]
+                    if "%zmm" not in bc or not ZMM_STACK_MOVE_RE.match(bm):
+                        continue
+                    bparts = _split_att_operands(bc[len(bm):].strip())
+                    if len(bparts) != 2 or _parse_x86_mem_operand(bparts[1]) is not None:
+                        continue
+                    sl = _resolve_x86_inv_stack_slot(_parse_x86_mem_operand(bparts[0]), val_in[bi])
+                    if sl is not None and sl in peeled_l1d_read_slots:
+                        sr, soff = sl
+                        if not any(wr == sr and abs(woff - soff) < 64 for wr, woff in fn_zmm_write_slots):
+                            exempt_ptr_array_idxs.add(bi)
 
             for i in body_idxs:
                 if i in exempt_ptr_array_idxs:
@@ -6248,6 +7619,264 @@ def run_self_test() -> int:
     ]
     if [h[1].split(": ")[1] for h in x86_r10_hits] != expected_x86_r10:
         failures.append(f"Expected exact {expected_x86_r10} on R10 x86 GCC-13 -O2 stride probes, got {x86_r10_hits}")
+
+    # R10-P1-1: Fail-closed 3-valued inner-loop suppression + transitive pairwise difference (`diff64`/`diff32`)
+    # + reverse copy-before-decrement (`rev_fixed8`):
+    #   (1) `sep4`: synchronized outer pointer pair (`rbx` & `r14` both advance by `+0x100`),
+    #   (2) `after16`: 16-trip synchronized outer pointer pair (`rbx - r13 == 0x400`, both advance by `+0x440`),
+    #   (3) `rev_fixed8`: reverse copy-before-decrement (`mov %rax,%rdx; sub $0x40,%rax; cmp %rdx,%rbx; jne`),
+    #   (4) `sliding4`: 32-bit derived index (`lea -0x4(%rbx),%eax; add $1,%eax; cmp %eax,%ebx; jne`),
+    #   (5) `fail_closed_uncertain`: opaque inner loop with non-trivial unrecognized bound (MUST NOT suppress outer!),
+    #   (6) `clean_17trip_control`: explicitly proven 17-trip inner loop (`0..0x440` step `0x40`) -> 0 hits,
+    #   (7) `clean_runtime_len_control`: explicitly proven runtime-length inner loop (`end = ptr + arg:rdx`) -> 0 hits.
+    x86_r11_adv_fixture = [
+        (
+            "r11_1_sep4_sync_outer_pair",
+            [
+                (0x10, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "10: fp"),
+                (0x18, "lea", "lea 0x100(%rdi),%r14", "lea 0x100(%rdi),%r14", "18: init_r14"),
+                (0x20, "mov", "mov %rdi,%rcx", "mov %rdi,%rcx", "20: init_rcx"),
+                (0x24, "mov", "mov %r14,%rbx", "mov %r14,%rbx", "24: init_rbx"),
+                (0x30, "vpaddd", "vpaddd (%rcx),%zmm0,%zmm0", "vpaddd (%rcx),%zmm0,%zmm0", "30: inner_hdr"),
+                (0x38, "add", "add $0x40,%rcx", "add $0x40,%rcx", "38: step_64"),
+                (0x3C, "cmp", "cmp %rcx,%rbx", "cmp %rcx,%rbx", "3c: ptr_cmp"),
+                (0x40, "jne", "jne 30", "jne 30 <r11_1+0x20>", "40: inner_be"),
+                (0x44, "add", "add $0x100,%rbx", "add $0x100,%rbx", "44: adv_rbx"),
+                (0x4C, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "4c: hit_r11_sep4_store"),
+                (0x54, "call", "call 900", "call 900 <sink>", "54: call_sink"),
+                (0x5C, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "5c: hit_r11_sep4_reload"),
+                (0x64, "mov", "mov %r14,%rcx", "mov %r14,%rcx", "64: reset_rcx"),
+                (0x68, "add", "add $0x100,%r14", "add $0x100,%r14", "68: adv_r14"),
+                (0x70, "dec", "dec %r15", "dec %r15", "70: outer_dec"),
+                (0x74, "jne", "jne 30", "jne 30 <r11_1+0x20>", "74: outer_be"),
+            ],
+        ),
+        (
+            "r11_2_after16_sync_pair",
+            [
+                (0x100, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "100: fp"),
+                (0x108, "mov", "mov %rdi,%r13", "mov %rdi,%r13", "108: init_r13"),
+                (0x110, "lea", "lea 0x400(%rdi),%rbx", "lea 0x400(%rdi),%rbx", "110: init_rbx"),
+                (0x120, "mov", "mov %r13,%rax", "mov %r13,%rax", "120: outer_hdr"),
+                (0x128, "vpaddd", "vpaddd (%rax),%zmm0,%zmm0", "vpaddd (%rax),%zmm0,%zmm0", "128: inner_hdr"),
+                (0x130, "add", "add $0x40,%rax", "add $0x40,%rax", "130: step_64"),
+                (0x134, "cmp", "cmp %rax,%rbx", "cmp %rax,%rbx", "134: ptr_cmp"),
+                (0x138, "jne", "jne 128", "jne 128 <r11_2+0x28>", "138: inner_be"),
+                (0x13C, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "13c: hit_r11_after16_store"),
+                (0x144, "call", "call 900", "call 900 <sink>", "144: call_sink"),
+                (0x14C, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "14c: hit_r11_after16_reload"),
+                (0x154, "add", "add $0x440,%r13", "add $0x440,%r13", "154: adv_r13"),
+                (0x15C, "add", "add $0x440,%rbx", "add $0x440,%rbx", "15c: adv_rbx"),
+                (0x164, "dec", "dec %r15", "dec %r15", "164: outer_dec"),
+                (0x168, "jne", "jne 120", "jne 120 <r11_2+0x20>", "168: outer_be"),
+            ],
+        ),
+        (
+            "r11_3_rev_fixed8_copy_before_dec",
+            [
+                (0x200, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "200: fp"),
+                (0x210, "lea", "lea 0x1c0(%rbx),%rax", "lea 0x1c0(%rbx),%rax", "210: outer_hdr"),
+                (0x218, "mov", "mov %rax,%rdx", "mov %rax,%rdx", "218: inner_hdr_copy"),
+                (0x21C, "sub", "sub $0x40,%rax", "sub $0x40,%rax", "21c: inner_sub64"),
+                (0x220, "vpaddd", "vpaddd (%rdx),%zmm0,%zmm0", "vpaddd (%rdx),%zmm0,%zmm0", "220: inner_vec"),
+                (0x228, "cmp", "cmp %rdx,%rbx", "cmp %rdx,%rbx", "228: pre_step_cmp"),
+                (0x22C, "jne", "jne 218", "jne 218 <r11_3+0x18>", "22c: inner_be"),
+                (0x230, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "230: hit_r11_rev8_store"),
+                (0x238, "call", "call 900", "call 900 <sink>", "238: call_sink"),
+                (0x240, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "240: hit_r11_rev8_reload"),
+                (0x248, "add", "add $0x200,%rbx", "add $0x200,%rbx", "248: outer_adv"),
+                (0x250, "dec", "dec %r15", "dec %r15", "250: outer_dec"),
+                (0x254, "jne", "jne 210", "jne 210 <r11_3+0x10>", "254: outer_be"),
+            ],
+        ),
+        (
+            "r11_4_sliding4_32bit_derived_idx",
+            [
+                (0x300, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "300: fp"),
+                (0x310, "lea", "lea -0x4(%rbx),%eax", "lea -0x4(%rbx),%eax", "310: outer_hdr"),
+                (0x318, "vpaddd", "vpaddd (%rsi,%rax,4),%zmm0,%zmm0", "vpaddd (%rsi,%rax,4),%zmm0,%zmm0", "318: inner_hdr"),
+                (0x320, "add", "add $0x1,%eax", "add $0x1,%eax", "320: step_1_32"),
+                (0x324, "cmp", "cmp %eax,%ebx", "cmp %eax,%ebx", "324: cmp_32"),
+                (0x328, "jne", "jne 318", "jne 318 <r11_4+0x18>", "328: inner_be"),
+                (0x32C, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "32c: hit_r11_sliding4_store"),
+                (0x334, "call", "call 900", "call 900 <sink>", "334: call_sink"),
+                (0x33C, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "33c: hit_r11_sliding4_reload"),
+                (0x344, "add", "add $0x1,%ebx", "add $0x1,%ebx", "344: outer_adv"),
+                (0x348, "dec", "dec %r15", "dec %r15", "348: outer_dec"),
+                (0x34C, "jne", "jne 310", "jne 310 <r11_4+0x10>", "34c: outer_be"),
+            ],
+        ),
+        (
+            "r11_5_fail_closed_uncertain_inner",
+            [
+                (0x400, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "400: fp"),
+                (0x410, "vpaddd", "vpaddd %zmm1,%zmm2,%zmm1", "vpaddd %zmm1,%zmm2,%zmm1", "410: outer_hdr"),
+                (0x414, "mov", "mov %rdi,%rax", "mov %rdi,%rax", "414: init_same_orig"),
+                (0x418, "mov", "mov %rdi,%rcx", "mov %rdi,%rcx", "418: end_same_orig"),
+                (0x41C, "xor", "xor $0x100,%rcx", "xor $0x100,%rcx", "41c: opaque_end_same_orig"),
+                (0x420, "vpaddd", "vpaddd (%rax),%zmm0,%zmm0", "vpaddd (%rax),%zmm0,%zmm0", "420: inner_hdr"),
+                (0x428, "add", "add $0x40,%rax", "add $0x40,%rax", "428: step_64"),
+                (0x42C, "cmp", "cmp %rcx,%rax", "cmp %rcx,%rax", "42c: cmp_uncertain"),
+                (0x430, "jne", "jne 420", "jne 420 <r11_5+0x20>", "430: inner_be"),
+                (0x434, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "434: hit_r11_uncertain_store"),
+                (0x43C, "call", "call 900", "call 900 <sink>", "43c: call_sink"),
+                (0x444, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "444: hit_r11_uncertain_reload"),
+                (0x44C, "jne", "jne 410", "jne 410 <r11_5+0x10>", "44c: outer_be"),
+            ],
+        ),
+        (
+            "r11_6_clean_17trip_control",
+            [
+                (0x500, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "500: fp"),
+                (0x510, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "510: outer_reload_ok"),
+                (0x518, "lea", "lea -0x440(%rbx),%rax", "lea -0x440(%rbx),%rax", "518: init_17trips"),
+                (0x520, "vpaddd", "vpaddd (%rax),%zmm1,%zmm0", "vpaddd (%rax),%zmm1,%zmm0", "520: inner_hdr"),
+                (0x528, "add", "add $0x40,%rax", "add $0x40,%rax", "528: step_64"),
+                (0x52C, "cmp", "cmp %rax,%rbx", "cmp %rax,%rbx", "52c: cmp_17"),
+                (0x530, "jne", "jne 520", "jne 520 <r11_6+0x20>", "530: inner_be"),
+                (0x534, "add", "add $0x440,%rbx", "add $0x440,%rbx", "534: outer_adv"),
+                (0x53C, "jne", "jne 510", "jne 510 <r11_6+0x10>", "53c: outer_be"),
+            ],
+        ),
+        (
+            "r11_7_clean_runtime_len_control",
+            [
+                (0x600, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "600: fp"),
+                (0x610, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "610: outer_reload_ok"),
+                (0x618, "mov", "mov %rdi,%rax", "mov %rdi,%rax", "618: cur_ptr"),
+                (0x61C, "lea", "lea (%rdi,%rdx,1),%rbx", "lea (%rdi,%rdx,1),%rbx", "61c: end_runtime_rdx"),
+                (0x61E, "xchg", "xchg %ax,%ax", "xchg %ax,%ax", "61e: align_nop"),
+                (0x620, "vpaddd", "vpaddd (%rax),%zmm1,%zmm0", "vpaddd (%rax),%zmm1,%zmm0", "620: inner_hdr"),
+                (0x628, "add", "add $0x40,%rax", "add $0x40,%rax", "628: step_64"),
+                (0x62C, "cmp", "cmp %rbx,%rax", "cmp %rbx,%rax", "62c: cmp_runtime"),
+                (0x630, "jne", "jne 620", "jne 620 <r11_7+0x20>", "630: inner_be"),
+                (0x634, "add", "add %rdx,%rdi", "add %rdx,%rdi", "634: outer_adv"),
+                (0x638, "jne", "jne 610", "jne 610 <r11_7+0x10>", "638: outer_be"),
+            ],
+        ),
+        (
+            "r11_8_irreducible_first_m_then_4",
+            [
+                (0x700, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "700: fp"),
+                (0x704, "test", "test %rcx,%rcx", "test %rcx,%rcx", "704: guard_m"),
+                (0x708, "je", "je 72c", "je 72c <r11_8+0x2c>", "708: skip_inner_entry2"),
+                (0x710, "xor", "xor %eax,%eax", "xor %eax,%eax", "710: outer_hdr_entry1"),
+                (0x714, "vpaddd", "vpaddd (%rdi,%rax,4),%zmm0,%zmm0", "vpaddd (%rdi,%rax,4),%zmm0,%zmm0", "714: inner_hdr"),
+                (0x71C, "add", "add $0x1,%rax", "add $0x1,%rax", "71c: step_1"),
+                (0x724, "cmp", "cmp %rcx,%rax", "cmp %rcx,%rax", "724: cmp_m_or_4"),
+                (0x728, "jb", "jb 714", "jb 714 <r11_8+0x14>", "728: inner_be"),
+                (0x72C, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "72c: hit_r11_irred_store"),
+                (0x734, "call", "call 900", "call 900 <sink>", "734: call_sink"),
+                (0x73C, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "73c: hit_r11_irred_reload"),
+                (0x744, "mov", "mov $0x4,%ecx", "mov $0x4,%ecx", "744: set_4_after_iter0"),
+                (0x74C, "dec", "dec %r15", "dec %r15", "74c: outer_dec"),
+                (0x750, "jne", "jne 710", "jne 710 <r11_8+0x10>", "750: outer_be"),
+            ],
+        ),
+        (
+            "r11_9_guarded_bound_le4_spill",
+            [
+                (0x800, "cmp", "cmp $0x4,%r8d", "cmp $0x4,%r8d", "800: guard_le4"),
+                (0x804, "ja", "ja 860", "ja 860 <r11_9+0x60>", "804: exit_gt4"),
+                (0x808, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "808: fp"),
+                (0x80C, "shl", "shl $0x6,%r8", "shl $0x6,%r8", "80c: scale_m"),
+                (0x810, "lea", "lea (%rcx,%r8,1),%r14", "lea (%rcx,%r8,1),%r14", "810: end_ptr"),
+                (0x814, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "814: outer_hdr"),
+                (0x81C, "mov", "mov %rcx,%rax", "mov %rcx,%rax", "81c: init_p"),
+                (0x820, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "820: inner_hdr"),
+                (0x828, "add", "add $0x40,%rax", "add $0x40,%rax", "828: step64"),
+                (0x82C, "cmp", "cmp %rax,%r14", "cmp %rax,%r14", "82c: cmp_end"),
+                (0x830, "jne", "jne 820", "jne 820 <r11_9+0x20>", "830: inner_be"),
+                (0x834, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "834: hit_r11_guard4_store"),
+                (0x83C, "call", "call 900", "call 900 <sink>", "83c: call_sink"),
+                (0x844, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "844: hit_r11_guard4_reload"),
+                (0x84C, "dec", "dec %r15", "dec %r15", "84c: outer_dec"),
+                (0x850, "jne", "jne 814", "jne 814 <r11_9+0x14>", "850: outer_be"),
+                (0x860, "ret", "ret", "ret", "860: ret"),
+            ],
+        ),
+        (
+            "r11_10_u16_shr12_nibble_spill",
+            [
+                (0x900, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "900: fp"),
+                (0x904, "movzwl", "movzwl %r8w,%eax", "movzwl %r8w,%eax", "904: u16_zext"),
+                (0x908, "shrl", "shrl $0xc,%eax", "shrl $0xc,%eax", "908: shr12_nibble"),
+                (0x90C, "shl", "shl $0x6,%rax", "shl $0x6,%rax", "90c: scale_m"),
+                (0x910, "lea", "lea (%rcx,%rax,1),%r14", "lea (%rcx,%rax,1),%r14", "910: end_ptr"),
+                (0x914, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "914: outer_hdr"),
+                (0x91C, "mov", "mov %rcx,%rax", "mov %rcx,%rax", "91c: init_p"),
+                (0x920, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "920: inner_hdr"),
+                (0x928, "add", "add $0x40,%rax", "add $0x40,%rax", "928: step64"),
+                (0x92C, "cmp", "cmp %rax,%r14", "cmp %rax,%r14", "92c: cmp_end"),
+                (0x930, "jne", "jne 920", "jne 920 <r11_10+0x20>", "930: inner_be"),
+                (0x934, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "934: hit_r11_nibble_store"),
+                (0x93C, "call", "call 9f0", "call 9f0 <sink>", "93c: call_sink"),
+                (0x944, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "944: hit_r11_nibble_reload"),
+                (0x94C, "dec", "dec %r15", "dec %r15", "94c: outer_dec"),
+                (0x950, "jne", "jne 914", "jne 914 <r11_10+0x14>", "950: outer_be"),
+            ],
+        ),
+        (
+            "r11_11_twostep_unrolled16_spill",
+            [
+                (0xA00, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "a00: fp"),
+                (0xA08, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "a08: outer_hdr"),
+                (0xA10, "xor", "xor %eax,%eax", "xor %eax,%eax", "a10: zero_rax"),
+                (0xA14, "vpshufb", "vpshufb (%rcx,%rax,1),%zmm0,%zmm0", "vpshufb (%rcx,%rax,1),%zmm0,%zmm0", "a14: inner_hdr"),
+                (0xA1C, "add", "add $0x40,%rax", "add $0x40,%rax", "a1c: step1"),
+                (0xA20, "vpaddd", "vpaddd (%rcx,%rax,1),%zmm0,%zmm0", "vpaddd (%rcx,%rax,1),%zmm0,%zmm0", "a20: body2"),
+                (0xA28, "add", "add $0x40,%rax", "add $0x40,%rax", "a28: step2"),
+                (0xA2C, "cmp", "cmp $0x800,%rax", "cmp $0x800,%rax", "a2c: cmp_16x128"),
+                (0xA30, "jne", "jne a14", "jne a14 <r11_11+0x14>", "a30: inner_be"),
+                (0xA34, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "a34: hit_r11_twostep_store"),
+                (0xA3C, "call", "call af0", "call af0 <sink>", "a3c: call_sink"),
+                (0xA44, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "a44: hit_r11_twostep_reload"),
+                (0xA4C, "dec", "dec %r15", "dec %r15", "a4c: outer_dec"),
+                (0xA50, "jne", "jne a08", "jne a08 <r11_11+0x8>", "a50: outer_be"),
+            ],
+        ),
+        (
+            "r11_12_bytecount_cl_spill",
+            [
+                (0xB00, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "b00: fp"),
+                (0xB08, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "b08: outer_hdr"),
+                (0xB10, "mov", "mov $0x104,%ecx", "mov $0x104,%ecx", "b10: load_0x104"),
+                (0xB18, "vpaddd", "vpaddd %zmm1,%zmm0,%zmm0", "vpaddd %zmm1,%zmm0,%zmm0", "b18: inner_hdr"),
+                (0xB20, "dec", "dec %cl", "dec %cl", "b20: dec_cl"),
+                (0xB24, "jne", "jne b18", "jne b18 <r11_12+0x18>", "b24: inner_be"),
+                (0xB28, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "b28: hit_r11_bytecount_store"),
+                (0xB30, "call", "call bf0", "call bf0 <sink>", "b30: call_sink"),
+                (0xB38, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "b38: hit_r11_bytecount_reload"),
+                (0xB40, "dec", "dec %r15", "dec %r15", "b40: outer_dec"),
+                (0xB44, "jne", "jne b08", "jne b08 <r11_12+0x8>", "b44: outer_be"),
+            ],
+        ),
+    ]
+    x86_r11_hits = scan_avx512_hot_loop_zmm_spills(x86_r11_adv_fixture)
+    expected_x86_r11 = [
+        "hit_r11_sep4_store",
+        "hit_r11_sep4_reload",
+        "hit_r11_after16_store",
+        "hit_r11_after16_reload",
+        "hit_r11_rev8_store",
+        "hit_r11_rev8_reload",
+        "hit_r11_sliding4_store",
+        "hit_r11_sliding4_reload",
+        "hit_r11_uncertain_store",
+        "hit_r11_uncertain_reload",
+        "hit_r11_irred_store",
+        "hit_r11_irred_reload",
+        "hit_r11_guard4_store",
+        "hit_r11_guard4_reload",
+        "hit_r11_nibble_store",
+        "hit_r11_nibble_reload",
+        "hit_r11_twostep_store",
+        "hit_r11_twostep_reload",
+        "hit_r11_bytecount_store",
+        "hit_r11_bytecount_reload",
+    ]
+    if [h[1].split(": ")[1] for h in x86_r11_hits] != expected_x86_r11:
+        failures.append(f"Expected exact {expected_x86_r11} on R11 fail-closed & diff64/32 probes, got {x86_r11_hits}")
 
     if failures:
         print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)
