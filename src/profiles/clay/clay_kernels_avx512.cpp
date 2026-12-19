@@ -838,6 +838,111 @@ inline void avx512_encode_rc4_loop(
     }
 }
 
+template <bool kFull64, bool kAccum>
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_project4_2col_plane(
+    uint8_t* bp_q, std::size_t len, std::size_t i, __mmask64 mask,
+    __m512i x0, __m512i x1,
+    uint8_t b_c, uint8_t c_c, uint8_t d_c, __m512i mask_0f) noexcept {
+    const __m512i s  = _mm512_xor_si512(x0, x1);
+    const __m512i sl = _mm512_and_si512(s, mask_0f);
+    const __m512i sh = _mm512_and_si512(_mm512_srli_epi16(s, 4), mask_0f);
+    const __m512i lo_B = avx512_load_lo512(b_c), hi_B = avx512_load_hi512(b_c);
+    const __m512i lo_C = avx512_load_lo512(c_c), hi_C = avx512_load_hi512(c_c);
+    const __m512i p  = _mm512_xor_si512(_mm512_shuffle_epi8(lo_B, sl), _mm512_shuffle_epi8(hi_B, sh));
+    const __m512i q  = _mm512_xor_si512(_mm512_shuffle_epi8(lo_C, sl), _mm512_shuffle_epi8(hi_C, sh));
+    const __m512i ds = _mm512_xor_si512(_mm512_shuffle_epi8(avx512_load_lo512(d_c), sl),
+                                        _mm512_shuffle_epi8(avx512_load_hi512(d_c), sh));
+    const __m512i cx1 = avx512_mul_vec512(x1, lo_C, hi_C, mask_0f);
+    const __m512i w   = _mm512_xor_si512(cx1, ds);
+    const __m512i pq  = _mm512_xor_si512(p, q);
+    __m512i y0 = _mm512_ternarylogic_epi32(x0, pq, w, 0x96);
+    __m512i y1 = _mm512_ternarylogic_epi32(x1, p,  w, 0x96);
+    __m512i y2 = _mm512_xor_si512(q, w);
+    __m512i y3 = w;
+    if constexpr (kAccum) {
+        y0 = _mm512_xor_si512(y0, avx512_ld_vec<kFull64>(bp_q, 0u * len + i, mask));
+        y1 = _mm512_xor_si512(y1, avx512_ld_vec<kFull64>(bp_q, 1u * len + i, mask));
+        y2 = _mm512_xor_si512(y2, avx512_ld_vec<kFull64>(bp_q, 2u * len + i, mask));
+        y3 = _mm512_xor_si512(y3, avx512_ld_vec<kFull64>(bp_q, 3u * len + i, mask));
+    }
+    avx512_st_vec<kFull64>(bp_q, 0u * len + i, mask, y0);
+    avx512_st_vec<kFull64>(bp_q, 1u * len + i, mask, y1);
+    avx512_st_vec<kFull64>(bp_q, 2u * len + i, mask, y2);
+    avx512_st_vec<kFull64>(bp_q, 3u * len + i, mask, y3);
+}
+
+template <bool kAccum>
+LYNX_NOINLINE void avx512_encode_rc2_xorconv1_loop(
+    const uint8_t* const in_p[4][4],
+    uint8_t* const       bp[4],
+    std::size_t          len,
+    uint8_t              c,
+    const uint8_t        xc_p[3]) noexcept {
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const __m512i lo_c    = avx512_load_lo512(c);
+    const __m512i hi_c    = avx512_load_hi512(c);
+    std::size_t i = 0u;
+    for (; len - i >= 64u; i += 64u) {
+        const __m512i va    = _mm512_loadu_si512(in_p[1][0] + i);
+        const __m512i vb    = _mm512_loadu_si512(in_p[0][1] + i);
+        const __m512i t     = avx512_mul_vec512(_mm512_xor_si512(va, vb), lo_c, hi_c, mask_0f);
+        const __m512i u10   = _mm512_xor_si512(va, t);
+        const __m512i u01   = _mm512_xor_si512(vb, t);
+        const __m512i v20   = _mm512_loadu_si512(in_p[2][0] + i);
+        const __m512i v30   = _mm512_loadu_si512(in_p[3][0] + i);
+        const __m512i c_v20 = avx512_mul_vec512(v20, lo_c, hi_c, mask_0f);
+        const __m512i c_v30 = avx512_mul_vec512(v30, lo_c, hi_c, mask_0f);
+        avx512_project5_plane<true, kAccum>(
+            bp[0], len, i, static_cast<__mmask64>(~0ULL),
+            _mm512_loadu_si512(in_p[0][0] + i), u01, c_v20, c_v30,
+            xc_p[0], xc_p[1], xc_p[2], mask_0f);
+        const __m512i x20   = _mm512_xor_si512(v20, c_v20);
+        const __m512i x30   = _mm512_xor_si512(v30, c_v30);
+        const __m512i v21   = _mm512_loadu_si512(in_p[2][1] + i);
+        const __m512i v31   = _mm512_loadu_si512(in_p[3][1] + i);
+        const __m512i c_v21 = avx512_mul_vec512(v21, lo_c, hi_c, mask_0f);
+        const __m512i c_v31 = avx512_mul_vec512(v31, lo_c, hi_c, mask_0f);
+        avx512_project5_plane<true, kAccum>(
+            bp[1], len, i, static_cast<__mmask64>(~0ULL),
+            u10, _mm512_loadu_si512(in_p[1][1] + i), c_v21, c_v31,
+            xc_p[0], xc_p[1], xc_p[2], mask_0f);
+        avx512_project4_2col_plane<true, kAccum>(
+            bp[2], len, i, static_cast<__mmask64>(~0ULL),
+            x20, _mm512_xor_si512(v21, c_v21), xc_p[0], xc_p[1], xc_p[2], mask_0f);
+        avx512_project4_2col_plane<true, kAccum>(
+            bp[3], len, i, static_cast<__mmask64>(~0ULL),
+            x30, _mm512_xor_si512(v31, c_v31), xc_p[0], xc_p[1], xc_p[2], mask_0f);
+    }
+    if (i < len) {
+        const __mmask64 m   = avx512_tail_mask(len - i);
+        const __m512i va    = _mm512_maskz_loadu_epi8(m, in_p[1][0] + i);
+        const __m512i vb    = _mm512_maskz_loadu_epi8(m, in_p[0][1] + i);
+        const __m512i t     = avx512_mul_vec512(_mm512_xor_si512(va, vb), lo_c, hi_c, mask_0f);
+        const __m512i u10   = _mm512_xor_si512(va, t);
+        const __m512i u01   = _mm512_xor_si512(vb, t);
+        const __m512i v20   = _mm512_maskz_loadu_epi8(m, in_p[2][0] + i);
+        const __m512i v30   = _mm512_maskz_loadu_epi8(m, in_p[3][0] + i);
+        const __m512i c_v20 = avx512_mul_vec512(v20, lo_c, hi_c, mask_0f);
+        const __m512i c_v30 = avx512_mul_vec512(v30, lo_c, hi_c, mask_0f);
+        avx512_project5_plane<false, kAccum>(
+            bp[0], len, i, m, _mm512_maskz_loadu_epi8(m, in_p[0][0] + i), u01, c_v20, c_v30,
+            xc_p[0], xc_p[1], xc_p[2], mask_0f);
+        const __m512i x20   = _mm512_xor_si512(v20, c_v20);
+        const __m512i x30   = _mm512_xor_si512(v30, c_v30);
+        const __m512i v21   = _mm512_maskz_loadu_epi8(m, in_p[2][1] + i);
+        const __m512i v31   = _mm512_maskz_loadu_epi8(m, in_p[3][1] + i);
+        const __m512i c_v21 = avx512_mul_vec512(v21, lo_c, hi_c, mask_0f);
+        const __m512i c_v31 = avx512_mul_vec512(v31, lo_c, hi_c, mask_0f);
+        avx512_project5_plane<false, kAccum>(
+            bp[1], len, i, m, u10, _mm512_maskz_loadu_epi8(m, in_p[1][1] + i), c_v21, c_v31,
+            xc_p[0], xc_p[1], xc_p[2], mask_0f);
+        avx512_project4_2col_plane<false, kAccum>(
+            bp[2], len, i, m, x20, _mm512_xor_si512(v21, c_v21), xc_p[0], xc_p[1], xc_p[2], mask_0f);
+        avx512_project4_2col_plane<false, kAccum>(
+            bp[3], len, i, m, x30, _mm512_xor_si512(v31, c_v31), xc_p[0], xc_p[1], xc_p[2], mask_0f);
+    }
+}
+
 template <bool kAccum>
 LYNX_NOINLINE void avx512_encode_short_loop(
     const ClayEncodeGroupQ4Args* args,
@@ -1017,6 +1122,25 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
     uint32_t row_mask = 0u;
     int      xc_mode  = 0;
     uint8_t  xc_p[7]{};
+    bool     rc2_xc1  = false;
+    if (real_cnt == 2u && avx512_is_xor_conv1(args->h_grp)) {
+        rc2_xc1 = true;
+        const uint8_t c1 = static_cast<uint8_t>(c ^ 1u);
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            if (args->h_grp_c[r][2]  != avx512_gf8_byte(c,  args->h_grp[r][2]) ||
+                args->h_grp_c[r][3]  != avx512_gf8_byte(c,  args->h_grp[r][3]) ||
+                args->h_grp_c1[r][0] != avx512_gf8_byte(c1, args->h_grp[r][0]) ||
+                args->h_grp_c1[r][1] != avx512_gf8_byte(c1, args->h_grp[r][1])) {
+                rc2_xc1 = false;
+                break;
+            }
+        }
+        if (rc2_xc1) {
+            xc_p[0] = static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
+            xc_p[1] = static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
+            xc_p[2] = args->h_grp[0][3];
+        }
+    }
     if (real_cnt == 4u) {
         for (uint32_t r = 0u; r < 4u; ++r) {
             if ((args->h_grp[r][0] | args->h_grp[r][1] | args->h_grp[r][2] | args->h_grp[r][3]) != 0u) {
@@ -1087,6 +1211,12 @@ LYNX_NOINLINE void clay_encode_group_q4_avx512(
                 avx512_encode_rc4_loop<true>(in_p, bp, len, c, row_mask, args->h_grp, xc_mode, xc_p);
             } else {
                 avx512_encode_rc4_loop<false>(in_p, bp, len, c, row_mask, args->h_grp, xc_mode, xc_p);
+            }
+        } else if (rc2_xc1) {
+            if (accum) {
+                avx512_encode_rc2_xorconv1_loop<true>(in_p, bp, len, c, xc_p);
+            } else {
+                avx512_encode_rc2_xorconv1_loop<false>(in_p, bp, len, c, xc_p);
             }
         } else {
             if (accum) {
