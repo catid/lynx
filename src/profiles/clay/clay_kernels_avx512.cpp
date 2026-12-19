@@ -20,9 +20,13 @@ namespace {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define LYNX_CLAY_AVX512_FORCEINLINE __attribute__((always_inline)) inline
-#define LYNX_CLAY_AVX512_FENCE(P) __asm__ volatile("" : "+r"(P))
 #else
 #define LYNX_CLAY_AVX512_FORCEINLINE inline
+#endif
+
+#if defined(__clang__)
+#define LYNX_CLAY_AVX512_FENCE(P) __asm__ volatile("" : "+r"(P))
+#else
 #define LYNX_CLAY_AVX512_FENCE(P) ((void)0)
 #endif
 

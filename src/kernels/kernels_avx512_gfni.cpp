@@ -2519,6 +2519,15 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_strip_batch(
     uint8_t* const*       global_out,
     std::size_t           n,
     std::size_t           kStrip16) noexcept {
+    if (n <= kStrip16) {
+        std::size_t col_off = 0u;
+        for (std::size_t g = 0u; g < num_groups; ++g) {
+            xor_multi_region_avx512_gfni(local_out[g], data_in + col_off, group_sizes[g], n, false);
+            col_off += group_sizes[g];
+        }
+        gf16_mul_add_batch_avx512_gfni(matrix, rows, total_k, data_in, global_out, n, false);
+        return;
+    }
     for (std::size_t off = 0u; off < n; off += kStrip16) {
         const std::size_t tile = (n - off < kStrip16) ? (n - off) : kStrip16;
         const uint8_t* d_tile[64];
@@ -2629,8 +2638,8 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
      *   chunks (<= 8 columns when group sizes <= 8, or one full group if a single group exceeds 8).
      * - For large spans (k <= 16 && n > 64 KiB, or n >= 512 KiB), strip-tile xor_multi_region +
      *   hoisted-ZMM gf16_mul_add_batch at kStrip16 (32/16/8 KiB) to avoid 1 MiB-stride L2 aliasing. */
-    const std::size_t direct_cap = (total_k <= 32u) ? 65536u : 32768u;
-    if (total_k <= 16u || n <= direct_cap || n >= 524288u) {
+    const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) && (n <= 32768u);
+    if (!single_pass_fused) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
         avx512_gfni_lrc_gf16_strip_batch(
             matrix, rows, total_k, num_groups, group_sizes, data_in, local_out, global_out, n, kStrip16);

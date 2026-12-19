@@ -1354,6 +1354,15 @@ LYNX_NOINLINE void encode_active_gf8_strip_small(
     for (uint32_t row = 0u; row < rows; ++row) {
         std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
     }
+    if (shard_bytes <= strip_b) {
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            kt.xor_multi_region(local_parities[g],
+                                data_shards + plan->group_starts[g],
+                                plan->group_sizes[g], shard_bytes, false);
+        }
+        kt.gf8_matvec(mat, rows, plan->k, data_shards, global_parities, shard_bytes, false);
+        return;
+    }
     for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
         const std::size_t rem = shard_bytes - off;
         const std::size_t len = (rem < strip_b) ? rem : strip_b;
@@ -1430,6 +1439,11 @@ LYNX_NOINLINE void encode_active_gf8_strip(
     std::size_t           strip_b,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
+    if (plan->k <= 64u && plan->r <= 4u) {
+        encode_active_gf8_strip_small(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
+        return;
+    }
+
     constexpr std::size_t kPtrBytes = kLrcMaxNodes * sizeof(const uint8_t*);
     constexpr std::size_t kMatBytes = 4u * 256u;
 
@@ -1520,6 +1534,49 @@ LYNX_NOINLINE void encode_active_gf16_strip_wide(
     }
 }
 
+LYNX_NOINLINE void encode_active_gf16_strip_k32(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    std::size_t           strip_b16) noexcept {
+    const uint8_t* in_strip[32];
+    uint8_t*       glob_strip[4];
+    uint16_t       mat[4u * 32u];
+    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
+    for (uint32_t row = 0u; row < rows; ++row) {
+        std::memcpy(&mat[row * plan->k], plan->c16[row],
+                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
+    }
+    if (shard_bytes <= strip_b16) {
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            kt.xor_multi_region(local_parities[g],
+                                data_shards + plan->group_starts[g],
+                                plan->group_sizes[g], shard_bytes, false);
+        }
+        kt.gf16_mul_add_batch(mat, rows, plan->k, data_shards, global_parities, shard_bytes, false);
+        return;
+    }
+    for (std::size_t off = 0u; off < shard_bytes; off += strip_b16) {
+        const std::size_t rem = shard_bytes - off;
+        const std::size_t len = (rem < strip_b16) ? rem : strip_b16;
+        for (uint32_t d = 0u; d < plan->k; ++d) {
+            in_strip[d] = data_shards[d] + off;
+        }
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            kt.xor_multi_region(local_parities[g] + off,
+                                in_strip + plan->group_starts[g],
+                                plan->group_sizes[g], len, false);
+        }
+        for (uint32_t row = 0u; row < rows; ++row) {
+            glob_strip[row] = global_parities[row] + off;
+        }
+        kt.gf16_mul_add_batch(mat, rows, plan->k, in_strip, glob_strip, len, false);
+    }
+}
+
 LYNX_NOINLINE void encode_active_gf16_strip(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -1530,6 +1587,10 @@ LYNX_NOINLINE void encode_active_gf16_strip(
     std::size_t           strip_b16,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
+    if (plan->k <= 32u && plan->r <= 4u) {
+        encode_active_gf16_strip_k32(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16);
+        return;
+    }
     constexpr std::size_t kPtrBytes = kLrcMaxNodes * sizeof(const uint8_t*);
     constexpr std::size_t kMatBytes = 4u * 256u * sizeof(uint16_t);
 
@@ -1602,19 +1663,21 @@ LynxResult encode_active(
             ((plan->r <= 2u && plan->k <= 32u) ||
              (plan->k == 16u && plan->l == 2u && shard_bytes <= 32768u) ||
              (plan->r <= 4u && plan->k > 16u && plan->k <= 64u && shard_bytes <= 65536u))) {
-            uint8_t mat64[4u * 64u];
-            for (uint32_t row = 0u; row < plan->r; ++row) {
-                std::memcpy(&mat64[row * plan->k], plan->c8[row], plan->k);
-            }
-            kt.gf8_lrc_fused_encode(
-                mat64, plan->r, plan->l, plan->group_sizes,
-                data_shards, local_parities, global_parities, shard_bytes, false);
+            ([&]() LYNX_NOINLINE {
+                uint8_t mat64[4u * 64u];
+                for (uint32_t row = 0u; row < plan->r; ++row) {
+                    std::memcpy(&mat64[row * plan->k], plan->c8[row], plan->k);
+                }
+                kt.gf8_lrc_fused_encode(
+                    mat64, plan->r, plan->l, plan->group_sizes,
+                    data_shards, local_parities, global_parities, shard_bytes, false);
+            })();
             return LYNX_SUCCESS;
         }
         encode_active_gf8_strip(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b, ws, ws_bytes);
     } else if (plan->base_field_bits == 16u) {
-        bool contiguous_groups = (plan->r >= 1u && plan->r <= 4u && plan->k <= 64u);
-        if (contiguous_groups) {
+        if (kt.isa == LYNX_ISA_AVX512_GFNI && plan->r >= 1u && plan->r <= 4u && plan->k <= 64u) {
+            bool contiguous_groups = true;
             uint32_t cur = 0u;
             for (uint32_t g = 0u; g < plan->l; ++g) {
                 if (plan->group_starts[g] != cur) {
@@ -1626,16 +1689,16 @@ LynxResult encode_active(
             if (cur != plan->k) {
                 contiguous_groups = false;
             }
-        }
-        if (contiguous_groups) {
-            uint16_t mat64[4u * 64u];
-            for (uint32_t row = 0u; row < plan->r; ++row) {
-                std::memcpy(&mat64[row * plan->k], plan->c16[row],
-                            static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
-            }
-            if (gf16_lrc_fused_encode_fast(
-                    kt.isa, mat64, plan->r, plan->l, plan->group_sizes,
-                    data_shards, local_parities, global_parities, shard_bytes, ws, ws_bytes)) {
+            if (contiguous_groups && ([&]() LYNX_NOINLINE -> bool {
+                    uint16_t mat64[4u * 64u];
+                    for (uint32_t row = 0u; row < plan->r; ++row) {
+                        std::memcpy(&mat64[row * plan->k], plan->c16[row],
+                                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
+                    }
+                    return gf16_lrc_fused_encode_fast(
+                        kt.isa, mat64, plan->r, plan->l, plan->group_sizes,
+                        data_shards, local_parities, global_parities, shard_bytes, ws, ws_bytes);
+                })()) {
                 return LYNX_SUCCESS;
             }
         }

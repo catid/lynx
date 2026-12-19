@@ -3251,9 +3251,8 @@ static constexpr std::size_t kRepairSingleQ4ScratchBytes =
 static_assert(16u * 2048u + kRepairSingleQ4ScratchBytes <= 1025u * 64u,
               "RepairSingleQ4Scratch must fit inside SHARED16 MT worker stride");
 
-LYNX_NOINLINE void repair_q4_same_axis_strip(
+LYNX_NOINLINE void repair_q4_same_axis_init(
     const ClayEnginePlan*  plan,
-    const ClayKernelTable* ckt,
     const uint8_t* const*  helper_subpackets,
     const uint8_t* const*  whole_shards,
     std::size_t            subpacket_bytes,
@@ -3267,10 +3266,8 @@ LYNX_NOINLINE void repair_q4_same_axis_strip(
     uint32_t               n_same,
     uint8_t                c,
     uint8_t                c1,
-    uint8_t*               b_failed_buf,
     RepairSingleQ4Scratch* sc,
-    std::size_t            off,
-    std::size_t            len) noexcept {
+    std::size_t            off_begin) noexcept {
     auto& same_s_ptrs = sc->same_s_ptrs;
     auto& same_s_w    = sc->same_s_w;
     auto& same_pa     = sc->same_pa;
@@ -3293,8 +3290,8 @@ LYNX_NOINLINE void repair_q4_same_axis_strip(
                 if (ext1 != UINT32_MAX) {
                     const uint32_t s1 = map_l2p(maps, ext1, z);
                     p1 = (helper_subpackets != nullptr)
-                             ? (helper_subpackets[static_cast<std::size_t>(ext1) * alpha + s1] + off)
-                             : (whole_shards[ext1] + static_cast<std::size_t>(s1) * subpacket_bytes + off);
+                             ? (helper_subpackets[static_cast<std::size_t>(ext1) * alpha + s1] + off_begin)
+                             : (whole_shards[ext1] + static_cast<std::size_t>(s1) * subpacket_bytes + off_begin);
                 }
                 if (j == zd) {
                     if (p1 != nullptr) {
@@ -3312,8 +3309,8 @@ LYNX_NOINLINE void repair_q4_same_axis_strip(
                     if (ext2 != UINT32_MAX) {
                         const uint32_t s2 = map_l2p(maps, ext2, zc);
                         p2 = (helper_subpackets != nullptr)
-                                 ? (helper_subpackets[static_cast<std::size_t>(ext2) * alpha + s2] + off)
-                                 : (whole_shards[ext2] + static_cast<std::size_t>(s2) * subpacket_bytes + off);
+                                 ? (helper_subpackets[static_cast<std::size_t>(ext2) * alpha + s2] + off_begin)
+                                 : (whole_shards[ext2] + static_cast<std::size_t>(s2) * subpacket_bytes + off_begin);
                     }
                     if (p1 != nullptr && p2 != nullptr) {
                         same_pa[zi][np] = p1;
@@ -3338,7 +3335,6 @@ LYNX_NOINLINE void repair_q4_same_axis_strip(
                 }
             }
         }
-        uint8_t* bf_base = b_failed_buf + static_cast<std::size_t>(zi) * 4u * len;
         ClayCoupleMatvecR4Args& job = same_jobs[zi];
         std::memset(&job, 0, sizeof(job));
         job.single_ptrs   = same_s_ptrs[zi];
@@ -3351,11 +3347,37 @@ LYNX_NOINLINE void repair_q4_same_axis_strip(
         job.n_rows        = 4u;
         job.coupling_c    = c;
         job.uncouple_mode = 0u;
-        job.out_ptrs[0]   = bf_base + 0u * len;
-        job.out_ptrs[1]   = bf_base + 1u * len;
-        job.out_ptrs[2]   = bf_base + 2u * len;
-        job.out_ptrs[3]   = bf_base + 3u * len;
-        job.len           = len;
+    }
+}
+
+inline void repair_q4_same_axis_run_strip(
+    const ClayKernelTable* ckt,
+    uint32_t               alpha_sub,
+    uint8_t*               b_failed_buf,
+    RepairSingleQ4Scratch* sc,
+    std::size_t            step,
+    std::size_t            len) noexcept {
+    auto& same_s_ptrs = sc->same_s_ptrs;
+    auto& same_pa     = sc->same_pa;
+    auto& same_pb     = sc->same_pb;
+    auto& same_jobs   = sc->same_jobs;
+    for (uint32_t zi = 0u; zi < alpha_sub; ++zi) {
+        ClayCoupleMatvecR4Args& job = same_jobs[zi];
+        if (step != 0u) {
+            for (std::size_t s = 0u; s < job.n_single; ++s) {
+                same_s_ptrs[zi][s] += step;
+            }
+            for (std::size_t p = 0u; p < job.n_pair; ++p) {
+                same_pa[zi][p] += step;
+                same_pb[zi][p] += step;
+            }
+        }
+        uint8_t* const bf_base = b_failed_buf + static_cast<std::size_t>(zi) * 4u * len;
+        job.out_ptrs[0] = bf_base + 0u * len;
+        job.out_ptrs[1] = bf_base + 1u * len;
+        job.out_ptrs[2] = bf_base + 2u * len;
+        job.out_ptrs[3] = bf_base + 3u * len;
+        job.len         = len;
     }
     ckt->couple_matvec_r4_batch(same_jobs, alpha_sub);
 }
@@ -3545,7 +3567,17 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
     const std::size_t range_bytes = (off_end > off_begin) ? (off_end - off_begin) : 0u;
     const std::size_t shard_bytes = subpacket_bytes * static_cast<std::size_t>(alpha);
 
+    if constexpr (AllowSameAxis) {
+        if (n_same > 0u) {
+            repair_q4_same_axis_init(
+                plan, helper_subpackets, whole_shards, subpacket_bytes,
+                maps, dual, mother_to_ext, helper_planes, alpha, alpha_sub,
+                same_grps, n_same, c, c1, sc, off_begin);
+        }
+    }
+
     /* Strip loop: 1x-DRAM-read Stage 1 into L1D/L2-hot b_failed_buf + Stage 2 uncouple. */
+    std::size_t prev_same_off = off_begin;
     for (std::size_t off = off_begin; off < off_end; off += rs_strip) {
         const std::size_t len = (off_end - off < rs_strip)
                                     ? (off_end - off)
@@ -3554,10 +3586,9 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
 
         if constexpr (AllowSameAxis) {
             if (n_same > 0u) {
-                repair_q4_same_axis_strip(
-                    plan, ckt, helper_subpackets, whole_shards, subpacket_bytes,
-                    maps, dual, mother_to_ext, helper_planes, alpha, alpha_sub,
-                    same_grps, n_same, c, c1, b_failed_buf, sc, off, len);
+                repair_q4_same_axis_run_strip(
+                    ckt, alpha_sub, b_failed_buf, sc, off - prev_same_off, len);
+                prev_same_off = off;
                 has_accum = true;
             }
         }
@@ -3683,8 +3714,7 @@ LYNX_NOINLINE void repair_single_q4_fast(
         }
         constexpr std::size_t kRepTileL1  = 2048u;
         constexpr std::size_t kRepTileMin = 512u;
-        const std::size_t range_bytes = off_end - off_begin;
-        if (has_scratch && data_cap >= 16u * kRepTileL1 && range_bytes <= 32768u) {
+        if (has_scratch && data_cap >= 16u * kRepTileL1) {
             auto* sc = static_cast<RepairSingleQ4Scratch*>(
                 std::memmove(b_failed_buf + 16u * kRepTileL1,
                              b_failed_buf + 16u * kRepTileL1,

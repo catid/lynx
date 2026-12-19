@@ -57,8 +57,8 @@ inline __m128i ssse3_deint_mask128() noexcept {
 
 constexpr std::size_t kSsse3StripBytes      = 4096u;
 constexpr std::size_t kSsse3XorStripBytes   = 4096u;
-constexpr std::size_t kSsse3Gf16Strip       = 1024u;
-constexpr std::size_t kSsse3Gf16AccStride   = 528u;  /* 33*16B -> 0 4K aliasing, 5.8 KiB stack */
+constexpr std::size_t kSsse3Gf16Strip       = 4096u;
+constexpr std::size_t kSsse3Gf16AccStride   = 2064u; /* 129*16B -> 0 4K aliasing, 4.1 KiB stack */
 constexpr std::size_t kSsse3Gf16R1Strip     = 8192u;
 constexpr std::size_t kSsse3Gf16R1Stride    = 4112u; /* 257*16B -> 0 4K aliasing */
 
@@ -968,11 +968,8 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
     std::size_t           n,
     bool                  accumulate) noexcept {
 
-    alignas(16) uint8_t acc_lo[4][kSsse3Gf16AccStride];
-    alignas(16) uint8_t acc_hi[4][kSsse3Gf16AccStride];
     alignas(16) uint8_t x_lo[kSsse3Gf16AccStride];
     alignas(16) uint8_t x_hi[kSsse3Gf16AccStride];
-    alignas(16) uint8_t x_01[kSsse3Gf16AccStride];
 
     for (std::size_t off = 0u; off < n; off += kSsse3Gf16Strip) {
         const std::size_t rem     = n - off;
@@ -984,58 +981,55 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
         while (r < rows) {
             const std::size_t rb = (rows - r >= 4u) ? 4u : (rows - r);
             if (lane_b > 0u) {
-                for (std::size_t j = 0u; j < rb; ++j) {
-                    std::memset(acc_lo[j], 0, lane_b);
-                    std::memset(acc_hi[j], 0, lane_b);
-                }
                 const __m128i mask_0f = _mm_set1_epi8(0x0F);
                 const __m128i deint   = ssse3_deint_mask128();
-                for (std::size_t c = 0u; c < cols; ++c) {
-                    uint16_t cf[4];
-                    uint16_t mask_nz = 0u;
-                    bool need_x01 = false;
-                    for (std::size_t j = 0u; j < rb; ++j) {
-                        cf[j]   = matrix[(r + j) * cols + c];
-                        mask_nz = static_cast<uint16_t>(mask_nz | cf[j]);
-                        if ((cf[j] >> 8u) != 0u) need_x01 = true;
-                    }
-                    if (mask_nz == 0u) continue;
-                    const uint8_t* const inp = inputs[c] + off;
-                    if (need_x01) {
+                for (std::size_t j = 0u; j < rb; ++j) {
+                    uint8_t* const out = outputs[r + j] + off;
+                    if (accumulate) {
                         for (std::size_t i = 0u, li = 0u; i < vec_end; i += 32u, li += 16u) {
-                            const __m128i a0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(inp + i)), deint);
-                            const __m128i a1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(inp + i + 16u)), deint);
-                            const __m128i xl = _mm_unpacklo_epi64(a0, a1);
-                            const __m128i xh = _mm_unpackhi_epi64(a0, a1);
-                            _mm_store_si128(reinterpret_cast<__m128i*>(x_lo + li), xl);
-                            _mm_store_si128(reinterpret_cast<__m128i*>(x_hi + li), xh);
-                            _mm_store_si128(reinterpret_cast<__m128i*>(x_01 + li), _mm_xor_si128(xl, xh));
-                        }
-                    } else {
-                        for (std::size_t i = 0u, li = 0u; i < vec_end; i += 32u, li += 16u) {
-                            const __m128i a0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(inp + i)), deint);
-                            const __m128i a1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(inp + i + 16u)), deint);
+                            const __m128i a0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i)), deint);
+                            const __m128i a1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i + 16u)), deint);
                             _mm_store_si128(reinterpret_cast<__m128i*>(x_lo + li), _mm_unpacklo_epi64(a0, a1));
                             _mm_store_si128(reinterpret_cast<__m128i*>(x_hi + li), _mm_unpackhi_epi64(a0, a1));
                         }
+                        std::memcpy(out,          x_lo, lane_b);
+                        std::memcpy(out + lane_b, x_hi, lane_b);
+                    } else {
+                        std::memset(out, 0, vec_end);
+                    }
+                }
+                for (std::size_t c = 0u; c < cols; ++c) {
+                    uint16_t cf[4];
+                    uint16_t mask_nz = 0u;
+                    for (std::size_t j = 0u; j < rb; ++j) {
+                        cf[j]   = matrix[(r + j) * cols + c];
+                        mask_nz = static_cast<uint16_t>(mask_nz | cf[j]);
+                    }
+                    if (mask_nz == 0u) continue;
+                    const uint8_t* const inp = inputs[c] + off;
+                    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 32u, li += 16u) {
+                        const __m128i a0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(inp + i)), deint);
+                        const __m128i a1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(inp + i + 16u)), deint);
+                        _mm_store_si128(reinterpret_cast<__m128i*>(x_lo + li), _mm_unpacklo_epi64(a0, a1));
+                        _mm_store_si128(reinterpret_cast<__m128i*>(x_hi + li), _mm_unpackhi_epi64(a0, a1));
                     }
                     for (std::size_t j = 0u; j < rb; ++j) {
                         const uint16_t cv = cf[j];
                         if (cv == 0u) continue;
-                        uint8_t* const alo = acc_lo[j];
-                        uint8_t* const ahi = acc_hi[j];
+                        uint8_t* const alo = outputs[r + j] + off;
+                        uint8_t* const ahi = alo + lane_b;
                         if (cv == 1u) {
                             for (std::size_t li = 0u; li < lane_b; li += 16u) {
-                                _mm_store_si128(reinterpret_cast<__m128i*>(alo + li), _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(alo + li)), _mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li))));
-                                _mm_store_si128(reinterpret_cast<__m128i*>(ahi + li), _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(ahi + li)), _mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li))));
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(alo + li), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(alo + li)), _mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li))));
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(ahi + li), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ahi + li)), _mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li))));
                             }
                         } else if ((cv >> 8u) == 0u) {
                             const uint8_t k0 = static_cast<uint8_t>(cv & 0xFFu);
                             const __m128i l0 = ssse3_load_lo128(k0);
                             const __m128i h0 = ssse3_load_hi128(k0);
                             for (std::size_t li = 0u; li < lane_b; li += 16u) {
-                                _mm_store_si128(reinterpret_cast<__m128i*>(alo + li), _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(alo + li)), ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li)), l0, h0, mask_0f)));
-                                _mm_store_si128(reinterpret_cast<__m128i*>(ahi + li), _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(ahi + li)), ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li)), l0, h0, mask_0f)));
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(alo + li), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(alo + li)), ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li)), l0, h0, mask_0f)));
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(ahi + li), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ahi + li)), ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li)), l0, h0, mask_0f)));
                             }
                         } else {
                             const uint8_t k0  = static_cast<uint8_t>(cv & 0xFFu);
@@ -1046,33 +1040,26 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
                             const __m128i l1b = ssse3_load_lo128(k1b); const __m128i h1b = ssse3_load_hi128(k1b);
                             const __m128i l01 = ssse3_load_lo128(k01); const __m128i h01 = ssse3_load_hi128(k01);
                             for (std::size_t li = 0u; li < lane_b; li += 16u) {
-                                const __m128i t0 = ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li)), l0, h0, mask_0f);
-                                const __m128i t1 = ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li)), l1b, h1b, mask_0f);
-                                const __m128i t2 = ssse3_gf8_mul_vec128(_mm_load_si128(reinterpret_cast<const __m128i*>(x_01 + li)), l01, h01, mask_0f);
-                                _mm_store_si128(reinterpret_cast<__m128i*>(alo + li), _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(alo + li)), _mm_xor_si128(t0, t1)));
-                                _mm_store_si128(reinterpret_cast<__m128i*>(ahi + li), _mm_xor_si128(_mm_load_si128(reinterpret_cast<const __m128i*>(ahi + li)), _mm_xor_si128(t2, t0)));
+                                const __m128i vx0 = _mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li));
+                                const __m128i vx1 = _mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li));
+                                const __m128i t0  = ssse3_gf8_mul_vec128(vx0, l0, h0, mask_0f);
+                                const __m128i t1  = ssse3_gf8_mul_vec128(vx1, l1b, h1b, mask_0f);
+                                const __m128i t2  = ssse3_gf8_mul_vec128(_mm_xor_si128(vx0, vx1), l01, h01, mask_0f);
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(alo + li), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(alo + li)), _mm_xor_si128(t0, t1)));
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(ahi + li), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ahi + li)), _mm_xor_si128(t2, t0)));
                             }
                         }
                     }
                 }
                 for (std::size_t j = 0u; j < rb; ++j) {
                     uint8_t* const out = outputs[r + j] + off;
-                    const uint8_t* const alo = acc_lo[j];
-                    const uint8_t* const ahi = acc_hi[j];
-                    if (accumulate) {
-                        for (std::size_t i = 0u, li = 0u; i < vec_end; i += 32u, li += 16u) {
-                            const __m128i y0 = _mm_load_si128(reinterpret_cast<const __m128i*>(alo + li));
-                            const __m128i y1 = _mm_load_si128(reinterpret_cast<const __m128i*>(ahi + li));
-                            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i)), _mm_unpacklo_epi8(y0, y1)));
-                            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 16u), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(out + i + 16u)), _mm_unpackhi_epi8(y0, y1)));
-                        }
-                    } else {
-                        for (std::size_t i = 0u, li = 0u; i < vec_end; i += 32u, li += 16u) {
-                            const __m128i y0 = _mm_load_si128(reinterpret_cast<const __m128i*>(alo + li));
-                            const __m128i y1 = _mm_load_si128(reinterpret_cast<const __m128i*>(ahi + li));
-                            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi8(y0, y1));
-                            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 16u), _mm_unpackhi_epi8(y0, y1));
-                        }
+                    std::memcpy(x_lo, out,          lane_b);
+                    std::memcpy(x_hi, out + lane_b, lane_b);
+                    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 32u, li += 16u) {
+                        const __m128i y0 = _mm_load_si128(reinterpret_cast<const __m128i*>(x_lo + li));
+                        const __m128i y1 = _mm_load_si128(reinterpret_cast<const __m128i*>(x_hi + li));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i),       _mm_unpacklo_epi8(y0, y1));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 16u), _mm_unpackhi_epi8(y0, y1));
                     }
                 }
             }
