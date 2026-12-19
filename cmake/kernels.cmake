@@ -38,8 +38,8 @@ if(LYNX_ARCH_X86_64)
     )
     include(CheckCXXSourceCompiles)
     set(_lynx_saved_req_flags_x86 "${CMAKE_REQUIRED_FLAGS}")
-    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_x86}")
-    list(APPEND CMAKE_REQUIRED_FLAGS ${LYNX_X86_SHANI_FLAGS})
+    string(JOIN " " _lynx_shani_req_flags ${LYNX_X86_SHANI_FLAGS})
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_x86} ${_lynx_shani_req_flags}")
     check_cxx_source_compiles("
         #include <immintrin.h>
         int main() {
@@ -66,8 +66,8 @@ if(LYNX_ARCH_ARM64)
     )
     include(CheckCXXSourceCompiles)
     set(_lynx_saved_req_flags_arm "${CMAKE_REQUIRED_FLAGS}")
-    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm}")
-    list(APPEND CMAKE_REQUIRED_FLAGS ${LYNX_ARM_SHA2_FLAGS})
+    string(JOIN " " _lynx_arm_sha2_req_flags ${LYNX_ARM_SHA2_FLAGS})
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm} ${_lynx_arm_sha2_req_flags}")
     check_cxx_source_compiles("
         #include <arm_neon.h>
         int main() {
@@ -76,8 +76,8 @@ if(LYNX_ARCH_ARM64)
             return static_cast<int>(vgetq_lane_u32(r, 0));
         }
     " LYNX_COMPILER_SUPPORTS_ARM_SHA2)
-    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm}")
-    list(APPEND CMAKE_REQUIRED_FLAGS ${LYNX_ARM_SHA3_FLAGS})
+    string(JOIN " " _lynx_arm_sha3_req_flags ${LYNX_ARM_SHA3_FLAGS})
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm} ${_lynx_arm_sha3_req_flags}")
     check_cxx_source_compiles("
         #include <arm_neon.h>
         int main() {
