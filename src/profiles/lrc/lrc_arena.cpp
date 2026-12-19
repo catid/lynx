@@ -219,12 +219,20 @@ std::size_t lrc_workspace_bytes_geom(
         }
 
         case LRC_OP_LOCATE_EC: {
+            /* Reserve 6,144 B 64B-aligned metadata (4,096 B staged_ro[256] + 2,048 B ptrs[256])
+             * ahead of verify_ws so commit_located / lrc_vtc_parity_cb / verify_only_located
+             * keep zero [kLrcMaxNodes] pointer arrays on caller/worker stacks. */
+            constexpr std::size_t kEcVerifyMetaBytes = 6144u;
             const std::size_t ver_need = lrc_workspace_bytes_geom(geom, LRC_OP_VERIFY, shard_bytes);
             const std::size_t dec_need = lrc_workspace_bytes_geom(geom, LRC_OP_DECODE, shard_bytes);
             if (ver_need == 0u || dec_need == 0u) {
                 return 0u;
             }
-            const std::size_t sub_need = (ver_need > dec_need) ? ver_need : dec_need;
+            std::size_t ver_ec_need = 0u;
+            if (!safe_add_size(ver_need, kEcVerifyMetaBytes, &ver_ec_need)) {
+                return 0u;
+            }
+            const std::size_t sub_need = (ver_ec_need > dec_need) ? ver_ec_need : dec_need;
             std::size_t stage_and_syn = 0u;
             if (!safe_mul_size(static_cast<std::size_t>(geom.n + geom.l + geom.r + 2u), stride, &stage_and_syn) ||
                 !safe_add_size(stage_and_syn, sub_need, &need)) {

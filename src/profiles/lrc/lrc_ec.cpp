@@ -117,35 +117,16 @@ LYNX_NOINLINE LynxResult verify_active_checked_ws(
     return verify_active_ec(plan, resolve_kt(kt), all_shards, shard_bytes, ws, ws_avail);
 }
 
-LYNX_NOINLINE LynxResult lrc_vtc_parity_cb_n64(
-    const LrcVtcParityCtx* pc,
-    const lynx_ro_t*       staged_shards,
-    std::size_t            n,
-    std::size_t            shard_bytes) noexcept {
-    const uint8_t* ptrs[64];
-    for (std::size_t i = 0u; i < n; ++i) {
-        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
-    }
-    return verify_active_checked_ws(pc->plan, pc->kt, ptrs, shard_bytes, pc->verify_ws, pc->verify_ws_bytes);
-}
-
-LYNX_NOINLINE LynxResult lrc_vtc_parity_cb_wide(
-    const LrcVtcParityCtx* pc,
-    const lynx_ro_t*       staged_shards,
-    std::size_t            n,
-    std::size_t            shard_bytes) noexcept {
-    const uint8_t* ptrs[kLrcMaxNodes];
-    for (std::size_t i = 0u; i < n; ++i) {
-        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
-    }
-    return verify_active_checked_ws(pc->plan, pc->kt, ptrs, shard_bytes, pc->verify_ws, pc->verify_ws_bytes);
-}
+constexpr std::size_t kEcStagedRoScratchBytes =
+    ((static_cast<std::size_t>(kLrcMaxNodes) * sizeof(lynx_ro_t) + 63u) & ~std::size_t{63u});
+constexpr std::size_t kEcShardPtrsScratchBytes =
+    ((static_cast<std::size_t>(kLrcMaxNodes) * sizeof(const uint8_t*) + 63u) & ~std::size_t{63u});
+static_assert(kEcStagedRoScratchBytes <= 4096u && (kEcStagedRoScratchBytes % 64u) == 0u,
+              "kEcStagedRoScratchBytes must fit within 4096 B and be 64B-aligned");
+static_assert(kEcShardPtrsScratchBytes <= 2048u && (kEcShardPtrsScratchBytes % 64u) == 0u,
+              "kEcShardPtrsScratchBytes must fit within 2048 B and be 64B-aligned");
+static_assert(kEcStagedRoScratchBytes + kEcShardPtrsScratchBytes <= 6144u,
+              "combined LRC EC verify metadata must fit within kEcVerifyMetaBytes (6144 B)");
 
 LynxResult lrc_vtc_parity_cb(
     const void*      ctx,
@@ -161,10 +142,21 @@ LynxResult lrc_vtc_parity_cb(
     if (!lrc_plan_valid(pc->plan) || pc->plan->k != k || pc->plan->n != n) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (n <= 64u) {
-        return lrc_vtc_parity_cb_n64(pc, staged_shards, n, shard_bytes);
+    if (pc->verify_ws == nullptr || pc->verify_ws_bytes < kEcShardPtrsScratchBytes) {
+        return LYNX_WORKSPACE_TOO_SMALL;
     }
-    return lrc_vtc_parity_cb_wide(pc, staged_shards, n, shard_bytes);
+    auto* ptrs = static_cast<const uint8_t**>(
+        std::memmove(pc->verify_ws, pc->verify_ws, kEcShardPtrsScratchBytes));
+    for (std::size_t i = 0u; i < n; ++i) {
+        if (staged_shards[i].data == nullptr || staged_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        ptrs[i] = static_cast<const uint8_t*>(staged_shards[i].data);
+    }
+    return verify_active_checked_ws(
+        pc->plan, pc->kt, ptrs, shard_bytes,
+        pc->verify_ws + kEcShardPtrsScratchBytes,
+        pc->verify_ws_bytes - kEcShardPtrsScratchBytes);
 }
 
 /* ========================================================================== */
@@ -277,19 +269,29 @@ inline bool is_zero_buf_u64(const uint8_t* p, std::size_t bytes) noexcept {
     return true;
 }
 
+struct StageSynScratch {
+    const uint8_t* staged_const[kLrcMaxNodes];
+    uint8_t*       syn_rows[kMaxScalarSynRows];
+    const uint8_t* in_s[kLrcMaxNodes];
+    uint8_t        mat8[4u * 256u];
+    uint16_t       mat16[4u * 256u];
+};
+static_assert(sizeof(StageSynScratch) <= 12288u, "StageSynScratch must fit inside LRC sub_ws headroom");
+
 bool compute_scalar_syndromes(
     const LrcPlan*        plan,
     const KernelTable&    kt,
     const uint8_t* const* shards,
     std::size_t           shard_bytes,
-    uint8_t* const*       syn_rows) noexcept {
+    uint8_t* const*       syn_rows,
+    StageSynScratch*      sc) noexcept {
     const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
-    const uint8_t* in_s[kLrcMaxNodes];
+    auto& in_s = sc->in_s;
     uint8_t* glob_s[4];
     bool all_zero = true;
 
     if (plan->base_field_bits == 8u) {
-        uint8_t mat[4 * 256];
+        auto& mat = sc->mat8;
         for (uint32_t j = 0u; j < plan->r; ++j) {
             std::memcpy(&mat[j * plan->k], plan->c8[j], plan->k);
         }
@@ -312,7 +314,7 @@ bool compute_scalar_syndromes(
             }
         }
     } else {
-        uint16_t mat[4 * 256];
+        auto& mat = sc->mat16;
         for (uint32_t j = 0u; j < plan->r; ++j) {
             std::memcpy(&mat[j * plan->k], plan->c16[j], static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
         }
@@ -579,29 +581,40 @@ LYNX_NOINLINE void apply_verified_scalar_support(
     }
 }
 
+struct ScalarSimd8Scratch {
+    static constexpr std::size_t kStrip = 2048u;
+    alignas(64) uint8_t tmp_buf[kStrip];
+    const uint8_t*      syn_srcs_base[kMaxScalarSynRows];
+    const uint8_t*      strip_ptrs[kMaxScalarSynRows];
+    uint8_t             g_rhs_c[4][kMaxScalarSynRows];
+    uint8_t             ex_c[4][kMaxScalarSynRows];
+    uint8_t             res_c[4][kMaxScalarSynRows];
+};
+
 LYNX_NOINLINE bool verify_and_solve_support_simd8(
-    const LrcPlan*     plan,
-    const KernelTable& kt,
-    uint8_t* const*    syn_rows,
-    uint8_t* const*    staged_bufs,
-    uint8_t*           ws_base,
-    std::size_t        ws_stride,
-    std::size_t        shard_bytes,
-    bool               apply_to_staged,
-    const uint8_t*     inact_g,
-    uint32_t           inact_cnt,
-    const uint8_t*     act_g,
-    const uint16_t*    act_piv_node,
-    uint32_t           act_cnt,
-    const uint32_t*    ex_node,
-    const uint32_t*    ex_act_idx,
-    uint32_t           ex_cnt,
-    const uint16_t     a_red[4][4],
-    const uint32_t     sel_g[4],
-    const uint16_t     inv_ex[16],
-    const bool*        is_erased,
-    uint32_t           out_nz_err_nodes[8],
-    uint32_t*          out_nz_err_cnt) noexcept {
+    const LrcPlan*      plan,
+    const KernelTable&  kt,
+    uint8_t* const*     syn_rows,
+    uint8_t* const*     staged_bufs,
+    uint8_t*            ws_base,
+    std::size_t         ws_stride,
+    std::size_t         shard_bytes,
+    bool                apply_to_staged,
+    const uint8_t*      inact_g,
+    uint32_t            inact_cnt,
+    const uint8_t*      act_g,
+    const uint16_t*     act_piv_node,
+    uint32_t            act_cnt,
+    const uint32_t*     ex_node,
+    const uint32_t*     ex_act_idx,
+    uint32_t            ex_cnt,
+    const uint16_t      a_red[4][4],
+    const uint32_t      sel_g[4],
+    const uint16_t      inv_ex[16],
+    const bool*         is_erased,
+    uint32_t            out_nz_err_nodes[8],
+    uint32_t*           out_nz_err_cnt,
+    ScalarSimd8Scratch* sc) noexcept {
     const auto syn_row_at = [&](uint32_t r) noexcept -> uint8_t* {
         return (syn_rows != nullptr)
             ? syn_rows[r]
@@ -621,10 +634,10 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
     }
 
     const uint32_t n_srcs = act_cnt + plan->r;
-    if (n_srcs > kMaxScalarSynRows) {
+    if (n_srcs > kMaxScalarSynRows || sc == nullptr) {
         return false;
     }
-    const uint8_t* syn_srcs_base[kMaxScalarSynRows];
+    auto& syn_srcs_base = sc->syn_srcs_base;
     for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
         syn_srcs_base[ai] = syn_row_at(act_g[ai]);
     }
@@ -632,7 +645,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         syn_srcs_base[act_cnt + j] = syn_row_at(plan->l + j);
     }
 
-    uint8_t g_rhs_c[4][kMaxScalarSynRows]{};
+    auto& g_rhs_c = sc->g_rhs_c;
+    std::memset(g_rhs_c, 0, sizeof(g_rhs_c));
     for (uint32_t j = 0u; j < plan->r; ++j) {
         for (uint32_t ai = 0u; ai < act_cnt; ++ai) {
             g_rhs_c[j][ai] = static_cast<uint8_t>(h_entry(plan, plan->l + j, act_piv_node[ai]));
@@ -640,7 +654,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         g_rhs_c[j][act_cnt + j] = 1u;
     }
 
-    uint8_t ex_c[4][kMaxScalarSynRows]{};
+    auto& ex_c = sc->ex_c;
+    std::memset(ex_c, 0, sizeof(ex_c));
     for (uint32_t k = 0u; k < ex_cnt; ++k) {
         for (uint32_t a = 0u; a < ex_cnt; ++a) {
             const uint8_t cf = static_cast<uint8_t>(inv_ex[k * ex_cnt + a]);
@@ -654,7 +669,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         }
     }
 
-    uint8_t res_c[4][kMaxScalarSynRows]{};
+    auto& res_c = sc->res_c;
+    std::memset(res_c, 0, sizeof(res_c));
     uint32_t res_cnt = 0u;
     for (uint32_t j = 0u; j < plan->r; ++j) {
         bool any_c = false;
@@ -674,9 +690,9 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
         }
     }
 
-    static constexpr std::size_t kStrip = 2048u;
-    alignas(64) uint8_t tmp_buf[kStrip];
-    const uint8_t* strip_ptrs[kMaxScalarSynRows];
+    static constexpr std::size_t kStrip = ScalarSimd8Scratch::kStrip;
+    auto& tmp_buf    = sc->tmp_buf;
+    auto& strip_ptrs = sc->strip_ptrs;
 
     /* 2. Pass 1: Verify zero global residual across all strips BEFORE mutating staged_bufs */
     if (res_cnt > 0u) {
@@ -788,9 +804,10 @@ bool verify_and_solve_support(
     const bool*     is_erased                       = nullptr,
     uint32_t        out_nz_err_nodes[8]             = nullptr,
     uint32_t*          out_nz_err_cnt               = nullptr,
-    uint8_t*           ws_base                      = nullptr,
-    std::size_t        ws_stride                    = 0u,
-    const KernelTable* kt                           = nullptr) noexcept {
+    uint8_t*            ws_base                      = nullptr,
+    std::size_t         ws_stride                    = 0u,
+    const KernelTable*  kt                           = nullptr,
+    ScalarSimd8Scratch* simd8_sc                     = nullptr) noexcept {
     const auto syn_row_at = [&](uint32_t r) noexcept -> uint8_t* {
         return (syn_rows != nullptr)
             ? syn_rows[r]
@@ -1003,12 +1020,12 @@ bool verify_and_solve_support(
         }
     }
 
-    if (bits == 8u && kt != nullptr && shard_bytes > 0u) {
+    if (bits == 8u && kt != nullptr && shard_bytes > 0u && simd8_sc != nullptr) {
         return verify_and_solve_support_simd8(
             plan, *kt, syn_rows, staged_bufs, ws_base, ws_stride, shard_bytes,
             apply_to_staged, inact_g, inact_cnt, act_g, act_piv_node, act_cnt,
             ex_node, ex_act_idx, ex_cnt, a_red, sel_g, inv_ex,
-            is_erased, out_nz_err_nodes, out_nz_err_cnt);
+            is_erased, out_nz_err_nodes, out_nz_err_cnt, simd8_sc);
     }
 
     const std::size_t num_syms = shard_bytes / plan->symbol_bytes;
@@ -1269,6 +1286,15 @@ struct ErasureProjector {
     uint32_t rem_glob_rows[4];
     uint16_t g_elim[4][4];
 };
+
+struct ScalarEcScratch {
+    ScalarSimd8Scratch simd8;
+    uint16_t           syn_basis[kMaxBasisDim][kMaxScalarSynRows];
+    ErasureProjector   proj;
+    uint32_t           er_list[kMaxScalarSynRows];
+    bool               is_erased[kLrcMaxNodes];
+};
+static_assert(sizeof(ScalarEcScratch) <= 12288u, "ScalarEcScratch must fit inside LRC sub_ws headroom");
 
 bool init_erasure_projector(
     const LrcPlan*    plan,
@@ -1667,6 +1693,7 @@ struct ScalarSearchCtx {
     uint32_t                stat_full_solves;
     uint32_t                stat_sha_calls;
     uint32_t                stat_rejected_cache_hits;
+    ScalarEcScratch*        ec_scratch;
 };
 
 inline uint8_t* sctx_staged_at(const ScalarSearchCtx* ctx, uint32_t nd) noexcept {
@@ -1855,7 +1882,8 @@ bool try_accept_scalar_candidate(
     if (!verify_and_solve_support(
             plan, cand, m, ctx->syn_rows, ctx->staged_bufs, ctx->shard_bytes, true,
             ctx->syn_basis, ctx->basis_dim, ctx->is_erased, nz_nodes, &actual_w,
-            ctx->ws_base, ctx->ws_stride, ctx->kt)) {
+            ctx->ws_base, ctx->ws_stride, ctx->kt,
+            (ctx->ec_scratch != nullptr) ? &ctx->ec_scratch->simd8 : nullptr)) {
         return false;
     }
     ++ctx->stat_full_solves;
@@ -3008,7 +3036,7 @@ LYNX_NOINLINE bool find_scalar_error_support_no_erasure(
     ScalarSearchCtx* ctx,
     uint32_t         out_err_nodes[8],
     uint32_t*        out_err_cnt) noexcept {
-    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
+    auto& syn_basis = ctx->ec_scratch->syn_basis;
     uint32_t basis_dim = 0u;
     bool has_mk = false;
     uint32_t mk_errs[8];
@@ -3169,8 +3197,8 @@ LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
         return false;
     }
 
-    uint16_t syn_basis[kMaxBasisDim][kMaxScalarSynRows];
-    ErasureProjector proj;
+    auto& syn_basis = ctx->ec_scratch->syn_basis;
+    auto& proj      = ctx->ec_scratch->proj;
     uint32_t proj_dim = 0u;
     bool has_mk = false;
     uint32_t mk_errs[8];
@@ -3300,33 +3328,13 @@ LynxResult validate_ec_buffers_and_overlaps(
 
 namespace {
 
-LYNX_NOINLINE LynxResult commit_located_n64(
-    const LrcPlan*          plan,
-    const KernelTable&      kref,
-    uint32_t                ec_mode,
-    const lynx_integrity_t* auth,
-    bool                    syndrome_is_zero,
-    uint8_t*                ws,
-    std::size_t             stride,
-    std::size_t             shard_bytes,
-    const lynx_mask_t&      commit_mask,
-    const lynx_rw_t*        caller_shards,
-    uint8_t*                sub_ws,
-    std::size_t             sub_ws_bytes) noexcept {
-    lynx_ro_t staged_ro[64];
-    for (uint32_t i = 0u; i < plan->n; ++i) {
-        staged_ro[i] = {ws + static_cast<std::size_t>(i) * stride, shard_bytes};
-    }
-    LrcVtcParityCtx pctx = {plan, &kref, sub_ws, sub_ws_bytes};
-    const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
-    return integrity::verify_and_commit_stripe(
-        ec_mode, plan->wire_hash, auth, syndrome_is_zero,
-        plan->k, plan->n, shard_bytes,
-        staged_ro, commit_mask, caller_shards,
-        &lrc_vtc_parity_cb, pctx_ro);
-}
+struct ScalarEcSearchBlock {
+    ScalarEcScratch ec;
+    ScalarSearchCtx sctx;
+};
+static_assert(sizeof(ScalarEcSearchBlock) <= 12288u, "ScalarEcSearchBlock must fit inside LRC sub_ws headroom");
 
-LYNX_NOINLINE LynxResult commit_located_wide(
+LYNX_NOINLINE LynxResult commit_located(
     const LrcPlan*          plan,
     const KernelTable&      kref,
     uint32_t                ec_mode,
@@ -3339,11 +3347,16 @@ LYNX_NOINLINE LynxResult commit_located_wide(
     const lynx_rw_t*        caller_shards,
     uint8_t*                sub_ws,
     std::size_t             sub_ws_bytes) noexcept {
-    lynx_ro_t staged_ro[kLrcMaxNodes];
+    if (sub_ws == nullptr || sub_ws_bytes < kEcStagedRoScratchBytes) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    auto* staged_ro = static_cast<lynx_ro_t*>(
+        std::memmove(sub_ws, sub_ws, kEcStagedRoScratchBytes));
     for (uint32_t i = 0u; i < plan->n; ++i) {
         staged_ro[i] = {ws + static_cast<std::size_t>(i) * stride, shard_bytes};
     }
-    LrcVtcParityCtx pctx = {plan, &kref, sub_ws, sub_ws_bytes};
+    LrcVtcParityCtx pctx = {
+        plan, &kref, sub_ws + kEcStagedRoScratchBytes, sub_ws_bytes - kEcStagedRoScratchBytes};
     const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
     return integrity::verify_and_commit_stripe(
         ec_mode, plan->wire_hash, auth, syndrome_is_zero,
@@ -3361,13 +3374,19 @@ LYNX_NOINLINE LynxResult verify_only_located(
     std::size_t             shard_bytes,
     uint8_t*                sub_ws,
     std::size_t             sub_ws_bytes) noexcept {
+    if (sub_ws == nullptr || sub_ws_bytes < kEcShardPtrsScratchBytes) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
     {
-        const uint8_t* staged_const[kLrcMaxNodes];
+        auto* staged_const = static_cast<const uint8_t**>(
+            std::memmove(sub_ws, sub_ws, kEcShardPtrsScratchBytes));
         for (uint32_t i = 0u; i < plan->n; ++i) {
             staged_const[i] = ws + static_cast<std::size_t>(i) * stride;
         }
         const LynxResult prc = verify_active_checked_ws(
-            plan, &kref, staged_const, shard_bytes, sub_ws, sub_ws_bytes);
+            plan, &kref, staged_const, shard_bytes,
+            sub_ws + kEcShardPtrsScratchBytes,
+            sub_ws_bytes - kEcShardPtrsScratchBytes);
         if (prc != LYNX_SUCCESS) {
             return prc;
         }
@@ -3430,31 +3449,31 @@ LYNX_NOINLINE LynxResult validate_ec_erased_inputs(
 LYNX_NOINLINE bool stage_and_compute_scalar_syndromes_ws(
     const LrcPlan*     plan,
     const KernelTable& kref,
-    const bool*        is_erased,
+    const lynx_mask_t& era_mask,
     const lynx_rw_t*   caller_shards,
     std::size_t        shard_bytes,
     uint8_t*           ws,
-    std::size_t        stride) noexcept {
-    const uint8_t* staged_const[kLrcMaxNodes];
+    std::size_t        stride,
+    StageSynScratch*   sc) noexcept {
+    auto& staged_const = sc->staged_const;
     for (uint32_t i = 0u; i < plan->n; ++i) {
         uint8_t* dst = ws + static_cast<std::size_t>(i) * stride;
-        if (is_erased[i]) {
+        if (mask_test_bit(era_mask, i)) {
             std::memset(dst, 0, shard_bytes);
         } else {
             std::memcpy(dst, caller_shards[i].data, shard_bytes);
         }
         staged_const[i] = dst;
     }
-    uint8_t* syn_rows[kMaxScalarSynRows];
+    auto& syn_rows = sc->syn_rows;
     const uint32_t m_rows = plan->l + plan->r;
     for (uint32_t r = 0u; r < m_rows; ++r) {
         syn_rows[r] = ws + static_cast<std::size_t>(plan->n + r) * stride;
     }
-    return compute_scalar_syndromes(plan, kref, staged_const, shard_bytes, syn_rows);
+    return compute_scalar_syndromes(plan, kref, staged_const, shard_bytes, syn_rows, sc);
 }
 
-template <uint32_t MaxNodesT, bool IsWide>
-LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
+LYNX_NOINLINE LynxResult locate_stage_and_search(
     const LrcPlan*          plan,
     const KernelTable&      kref,
     const lynx_ec_t*        ec,
@@ -3462,6 +3481,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
     bool                    is_p309_bdd,
     const uint32_t*         erased_nodes,
     uint32_t                erased_count,
+    uint32_t                er_cnt,
     const lynx_mask_t&      era_mask,
     const lynx_rw_t*        caller_shards,
     std::size_t             shard_bytes,
@@ -3474,31 +3494,6 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
     uint8_t**               out_sub_ws,
     std::size_t*            out_sub_ws_bytes,
     LrcLocateStats*         out_stats) noexcept {
-    constexpr uint32_t kMaxErList = IsWide ? kMaxScalarSynRows : MaxNodesT;
-    uint32_t er_list[kMaxErList];
-    uint32_t er_cnt = 0u;
-    bool is_erased[MaxNodesT]{};
-    if (erased_count > 0u) {
-        for (uint32_t i = 0u; i < erased_count; ++i) {
-            const uint32_t nd = erased_nodes[i];
-            is_erased[nd] = true;
-            if (er_cnt < kMaxErList) {
-                er_list[er_cnt] = nd;
-            }
-            ++er_cnt;
-        }
-    } else {
-        for (uint32_t nd = 0u; nd < plan->n; ++nd) {
-            if (mask_test_bit(era_mask, nd)) {
-                is_erased[nd] = true;
-                if (er_cnt < kMaxErList) {
-                    er_list[er_cnt] = nd;
-                }
-                ++er_cnt;
-            }
-        }
-    }
-
     uint32_t err_cnt = 0u;
     bool syndrome_is_zero = false;
     uint8_t* sub_ws = nullptr;
@@ -3510,9 +3505,13 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
         const std::size_t sub_off = static_cast<std::size_t>(plan->n + m_rows + 2u) * stride;
         sub_ws       = ws + sub_off;
         sub_ws_bytes = (ws_avail > sub_off) ? (ws_avail - sub_off) : 0u;
+        if (sub_ws_bytes < sizeof(StageSynScratch) || sub_ws_bytes < sizeof(ScalarEcSearchBlock)) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
+        auto* stage_sc = static_cast<StageSynScratch*>(std::memmove(sub_ws, sub_ws, sizeof(StageSynScratch)));
 
         const bool syn_zero = stage_and_compute_scalar_syndromes_ws(
-            plan, kref, is_erased, caller_shards, shard_bytes, ws, stride);
+            plan, kref, era_mask, caller_shards, shard_bytes, ws, stride, stage_sc);
         syndrome_is_zero = (syn_zero && er_cnt == 0u);
 
         if (!syndrome_is_zero) {
@@ -3522,15 +3521,41 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
             if (ec->mode == LYNX_EC_BOUNDED_DISTANCE && er_cnt > plan->distance - 1u) {
                 return LYNX_UNCORRECTABLE;
             }
-            ScalarSearchCtx sctx{};
+            auto* blk = static_cast<ScalarEcSearchBlock*>(
+                std::memmove(sub_ws, sub_ws, sizeof(ScalarEcSearchBlock)));
+            ScalarEcScratch* ec_sc = &blk->ec;
+            std::memset(ec_sc->is_erased, 0, static_cast<std::size_t>(plan->n) * sizeof(bool));
+            uint32_t list_cnt = 0u;
+            if (erased_count > 0u) {
+                for (uint32_t i = 0u; i < erased_count; ++i) {
+                    const uint32_t nd = erased_nodes[i];
+                    ec_sc->is_erased[nd] = true;
+                    if (list_cnt < kMaxScalarSynRows) {
+                        ec_sc->er_list[list_cnt] = nd;
+                    }
+                    ++list_cnt;
+                }
+            } else {
+                for (uint32_t nd = 0u; nd < plan->n; ++nd) {
+                    if (mask_test_bit(era_mask, nd)) {
+                        ec_sc->is_erased[nd] = true;
+                        if (list_cnt < kMaxScalarSynRows) {
+                            ec_sc->er_list[list_cnt] = nd;
+                        }
+                        ++list_cnt;
+                    }
+                }
+            }
+            ScalarSearchCtx& sctx = blk->sctx;
+            std::memset(&sctx, 0, sizeof(sctx));
             sctx.plan                   = plan;
             sctx.kt                     = &kref;
             sctx.mode                   = static_cast<LynxEcMode>(ec->mode);
             sctx.max_errors_cap         = ec->max_errors;
             sctx.auth                   = auth;
-            sctx.erased_nodes           = er_list;
+            sctx.erased_nodes           = ec_sc->er_list;
             sctx.erased_count           = er_cnt;
-            sctx.is_erased              = is_erased;
+            sctx.is_erased              = ec_sc->is_erased;
             sctx.caller_shards          = caller_shards;
             sctx.syn_rows               = nullptr;
             sctx.staged_bufs            = nullptr;
@@ -3540,6 +3565,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search_impl(
             sctx.shard_bytes            = shard_bytes;
             sctx.saw_digest_failure     = false;
             sctx.terminal_digest_reject = false;
+            sctx.ec_scratch             = ec_sc;
 
             const bool ok_find = (er_cnt == 0u)
                 ? find_scalar_error_support_no_erasure(&sctx, err_nodes, &err_cnt)
@@ -3683,15 +3709,10 @@ LynxResult lrc_locate_and_correct(
     uint8_t* sub_ws = nullptr;
     std::size_t sub_ws_bytes = 0u;
 
-    const LynxResult sr_rc = (plan->n <= 64u && (plan->l + plan->r) <= 24u)
-        ? locate_stage_and_search_impl<64u, false>(
-              plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, era_mask,
-              caller_shards, shard_bytes, ws, ws_avail, stride,
-              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats)
-        : locate_stage_and_search_impl<kLrcMaxNodes, true>(
-              plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, era_mask,
-              caller_shards, shard_bytes, ws, ws_avail, stride,
-              err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats);
+    const LynxResult sr_rc = locate_stage_and_search(
+        plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, er_cnt, era_mask,
+        caller_shards, shard_bytes, ws, ws_avail, stride,
+        err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats);
     if (sr_rc != LYNX_SUCCESS) {
         return sr_rc;
     }
@@ -3705,13 +3726,9 @@ LynxResult lrc_locate_and_correct(
     }
 
     const LynxResult cv_rc = apply_correction
-        ? ((plan->n <= 64u)
-               ? commit_located_n64(
-                     plan, kref, ec->mode, auth, syndrome_is_zero, ws, stride,
-                     shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes)
-               : commit_located_wide(
-                     plan, kref, ec->mode, auth, syndrome_is_zero, ws, stride,
-                     shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes))
+        ? commit_located(
+              plan, kref, ec->mode, auth, syndrome_is_zero, ws, stride,
+              shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes)
         : verify_only_located(
               plan, kref, auth, ws, stride, shard_bytes, sub_ws, sub_ws_bytes);
     if (cv_rc != LYNX_SUCCESS) {

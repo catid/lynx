@@ -189,11 +189,10 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf8_k64(
         for (uint32_t g = 0u; g < plan->l; ++g) {
             const uint32_t start = plan->group_starts[g];
             const uint32_t sz    = plan->group_sizes[g];
-            const uint8_t* srcs[64];
             for (uint32_t i = 0u; i < sz; ++i) {
-                srcs[i] = all_shards[start + i] + off;
+                in_strip[i] = all_shards[start + i] + off;
             }
-            kt.xor_multi_region(ws, srcs, sz, len, false);
+            kt.xor_multi_region(ws, in_strip, sz, len, false);
             if (std::memcmp(ws, all_shards[plan->k + g] + off, len) != 0) {
                 return LYNX_INTEGRITY_FAILURE;
             }
@@ -293,11 +292,10 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf16_k64(
         for (uint32_t g = 0u; g < plan->l; ++g) {
             const uint32_t start = plan->group_starts[g];
             const uint32_t sz    = plan->group_sizes[g];
-            const uint8_t* srcs[64];
             for (uint32_t i = 0u; i < sz; ++i) {
-                srcs[i] = all_shards[start + i] + off;
+                in_strip[i] = all_shards[start + i] + off;
             }
-            kt.xor_multi_region(ws, srcs, sz, len, false);
+            kt.xor_multi_region(ws, in_strip, sz, len, false);
             if (std::memcmp(ws, all_shards[plan->k + g] + off, len) != 0) {
                 return LYNX_INTEGRITY_FAILURE;
             }

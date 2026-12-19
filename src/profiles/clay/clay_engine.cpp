@@ -4544,7 +4544,22 @@ LynxResult precheck_leaf_auth(
  *     every surviving shard strictly 1x into L2-hot syn_buf[(z*4+r)*len] (2048 B strip!).
  *   - Stage 2 sorts left_inv rows by 64-bit column-support bitmask and executes
  *     compacted sparse 4-row tiles in 1 batched SIMD call per strip!
+ *   - Metadata scratch lives in the per-worker syn_buf tail (Shared16FastScratch) so
+ *     decode_shared16_fast + sparse_matvec_4row_batch stays strictly <= 12,288 B stack!
  */
+struct alignas(64) Shared16FastScratch {
+    ClayEncodeGroupQ4Args grp_args[kClayMaxQ4T];
+    uint32_t              grp_ext[kClayMaxQ4T][4];
+    uint8_t*              out_base[24][4];
+    uint8_t*              rec_plane_base[4][16];
+    const uint8_t*        wave_col_ptrs[128];
+    ClaySparse4RowTile    tiles[16];
+};
+static_assert((64u * kShared16DecStrip) % 64u == 0u, "Shared16 syn_buf must end on a 64B boundary");
+static constexpr std::size_t kShared16FastScratchBytes =
+    ((sizeof(Shared16FastScratch) + 63u) & ~std::size_t(63u));
+static_assert(kShared16FastScratchBytes >= 512u, "Shared16FastScratch must also cover 512B single-group skew");
+
 LYNX_NOINLINE void decode_shared16_fast(
     const ClayEnginePlan*           plan,
     const ClayFactoredStage2Plan16& s2,
@@ -4571,6 +4586,14 @@ LYNX_NOINLINE void decode_shared16_fast(
     const uint32_t         active_par_mask = s2.active_par_mask;
     const ClayKernelTable* ckt             = plan->ckt;
 
+    constexpr std::size_t kShared16L1Strip = kShared16DecStrip;
+    constexpr std::size_t kWaveColCap      = 128u;
+    constexpr std::size_t kWaveTileCap     = 16u;
+    auto* sc = static_cast<Shared16FastScratch*>(
+        std::memmove(syn_buf + 64u * kShared16L1Strip,
+                     syn_buf + 64u * kShared16L1Strip,
+                     sizeof(Shared16FastScratch)));
+
     /* 1. Order surviving groups by dim_stride so same-axis groups pair in L1d (B1). */
     const uint32_t s_axis0 = plan->base.dim_stride[0];
     uint32_t grp_order[kClayMaxQ4T];
@@ -4582,9 +4605,9 @@ LYNX_NOINLINE void decode_shared16_fast(
         if (plan->base.dim_stride[grp] != s_axis0) grp_order[go_cnt++] = grp;
     }
 
-    ClayEncodeGroupQ4Args grp_args[kClayMaxQ4T];
-    uint32_t              grp_ext[kClayMaxQ4T][4];
-    uint32_t              n_active_grps = 0u;
+    auto&    grp_args      = sc->grp_args;
+    auto&    grp_ext       = sc->grp_ext;
+    uint32_t n_active_grps = 0u;
     for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
         const uint32_t grp = grp_order[gi];
         ClayEncodeGroupQ4Args& ga = grp_args[n_active_grps];
@@ -4631,8 +4654,10 @@ LYNX_NOINLINE void decode_shared16_fast(
     }
 
     /* 2. Precompute physical base pointers for Stage-2 outputs & 4x16 recovered plane bases. */
-    uint8_t* out_base[24][4]{};
-    uint8_t* rec_plane_base[4][16]{};
+    auto& out_base       = sc->out_base;
+    auto& rec_plane_base = sc->rec_plane_base;
+    std::memset(out_base, 0, sizeof(out_base));
+    std::memset(rec_plane_base, 0, sizeof(rec_plane_base));
     for (std::size_t ti = 0u; ti < s2.tile_count; ++ti) {
         for (uint32_t d = 0u; d < s2.base_n_rows[ti]; ++d) {
             const uint32_t ei    = s2.out_ei[ti][d];
@@ -4652,12 +4677,9 @@ LYNX_NOINLINE void decode_shared16_fast(
         }
     }
 
-    /* 3. B1 L1d-hot 2048 B strip sweep + sub-chunked wave dispatch (< 6 KiB worker stack!). */
-    constexpr std::size_t kShared16L1Strip = 2048u;
-    constexpr std::size_t kWaveColCap      = 128u;
-    constexpr std::size_t kWaveTileCap     = 16u;
-    const uint8_t*     wave_col_ptrs[kWaveColCap];
-    ClaySparse4RowTile tiles[kWaveTileCap];
+    /* 3. B1 L1d-hot 2048 B strip sweep + sub-chunked wave dispatch (< 1 KiB frame!). */
+    auto& wave_col_ptrs = sc->wave_col_ptrs;
+    auto& tiles         = sc->tiles;
 
     for (std::size_t off = off_begin; off < off_end; off += kShared16L1Strip) {
         const std::size_t len = (off_end - off < kShared16L1Strip)
@@ -7412,8 +7434,8 @@ bool clay_mt_compute_geometry(
                 !checked_add_sz(shared_b, inv_a, &shared_b)) {
                 return false;
             }
-            /* Cover both decode_shared16_fast (64 * kShared16DecStrip) and single-group (+512 skew). */
-            w_stride = align64_checked(64u * kShared16DecStrip + 512u);
+            /* Cover both decode_shared16_fast (64 * kShared16DecStrip + Shared16FastScratch) and single-group (+512 skew). */
+            w_stride = align64_checked(64u * kShared16DecStrip + kShared16FastScratchBytes);
         } else {
             std::size_t ord_raw = 0u, flg_raw = 0u, ber_raw = 0u, bcur_raw = 0u, rhs_raw = 0u;
             if (!checked_mul_sz(alpha, sizeof(uint16_t), &ord_raw) ||
@@ -8784,7 +8806,7 @@ std::size_t clay_engine_workspace_bytes(
                     maps_b,
                     align64_checked(64u * 128u),
                     align64_checked(64u * 64u),
-                    align64_checked(64u * kShared16DecStrip),
+                    align64_checked(64u * kShared16DecStrip + kShared16FastScratchBytes),
                     128u
                 };
                 return sum_checked_parts(parts, 6u);
@@ -11415,7 +11437,7 @@ LynxResult clay_engine_decode_core(
     if (g.profile == LYNX_CLAY_SHARED16) {
         uint8_t* aug_buf  = arena_alloc_bytes(arena, 64u * 128u);
         uint8_t* left_inv = arena_alloc_bytes(arena, 64u * 64u);
-        uint8_t* syn_buf  = arena_alloc_bytes(arena, 64u * kShared16DecStrip);
+        uint8_t* syn_buf  = arena_alloc_bytes(arena, 64u * kShared16DecStrip + kShared16FastScratchBytes);
         if (!aug_buf || !left_inv || !syn_buf) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
