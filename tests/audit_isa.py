@@ -2530,8 +2530,22 @@ def scan_avx512_hot_loop_zmm_spills(
         _UB_MAX = 0x10000000
         ub_in: List[Optional[Dict[str, int]]] = [None] * n
         ub_out: List[Optional[Dict[str, int]]] = [None] * n
-        ub_slots_in: List[Optional[Dict[Tuple[str, int], int]]] = [None] * n
-        ub_slots_out: List[Optional[Dict[Tuple[str, int], int]]] = [None] * n
+        ub_slots_in: List[Optional[Dict[Tuple, int]]] = [None] * n
+        ub_slots_out: List[Optional[Dict[Tuple, int]]] = [None] * n
+        lb_in: List[Optional[Dict[str, int]]] = [None] * n
+        lb_out: List[Optional[Dict[str, int]]] = [None] * n
+        lb_slots_in: List[Optional[Dict[Tuple, int]]] = [None] * n
+        lb_slots_out: List[Optional[Dict[Tuple, int]]] = [None] * n
+        mult_in: List[Optional[Dict[str, int]]] = [None] * n
+        mult_out: List[Optional[Dict[str, int]]] = [None] * n
+        mult_slots_in: List[Optional[Dict[Tuple[str, int], int]]] = [None] * n
+        mult_slots_out: List[Optional[Dict[Tuple[str, int], int]]] = [None] * n
+        cub_in: List[Optional[Dict[str, Tuple[str, int, int]]]] = [None] * n
+        cub_out: List[Optional[Dict[str, Tuple[str, int, int]]]] = [None] * n
+        cub_slots_in: List[Optional[Dict[Tuple, Tuple[str, int, int]]]] = [None] * n
+        cub_slots_out: List[Optional[Dict[Tuple, Tuple[str, int, int]]]] = [None] * n
+        msrc_in: List[Optional[Dict[str, Tuple[str, int]]]] = [None] * n
+        msrc_out: List[Optional[Dict[str, Tuple[str, int]]]] = [None] * n
         span_in: List[Optional[Dict[str, Tuple[FrozenSet[str], int]]]] = [None] * n
         span_out: List[Optional[Dict[str, Tuple[FrozenSet[str], int]]]] = [None] * n
         span_slots_in: List[Optional[Dict[Tuple[str, int], Tuple[FrozenSet[str], int]]]] = [None] * n
@@ -2543,6 +2557,13 @@ def scan_avx512_hot_loop_zmm_spills(
         orig_slots_in[0] = {}
         ub_in[0] = {}
         ub_slots_in[0] = {}
+        lb_in[0] = {}
+        lb_slots_in[0] = {}
+        mult_in[0] = {}
+        mult_slots_in[0] = {}
+        cub_in[0] = {}
+        cub_slots_in[0] = {}
+        msrc_in[0] = {}
         span_in[0] = {}
         span_slots_in[0] = {}
 
@@ -2664,6 +2685,9 @@ def scan_avx512_hot_loop_zmm_spills(
         # `shr $1..4, op; je/jne`, `and $mask, op; je/jne` where value is constrained <= 16).
         eq_edge_info: Dict[int, Tuple[int, Tuple, Tuple, bool]] = {}
         small_bound_edge_info: Dict[int, List[Tuple[int, Tuple, bool, int]]] = {}
+        wrapped_range_edge_info: Dict[int, List[Tuple[int, Tuple, bool, int]]] = {}
+        lower_bound_edge_info: Dict[int, List[Tuple[int, Tuple, bool, int]]] = {}
+        nz_edge_info: Dict[int, List[Tuple[int, Tuple, bool]]] = {}
         for idx in range(n):
             ml = insns[idx][1].lower().strip()
             if not ml.startswith("j") or ml in ("jmp", "jmpq"):
@@ -2674,6 +2698,7 @@ def scan_avx512_hot_loop_zmm_spills(
             tgt_succ = tgt_ws[0]
             fall_succ = (idx + 1) if (idx + 1) in adj[idx] else -1
             eq_succ = tgt_succ if ml in ("je", "jz") else (fall_succ if ml in ("jne", "jnz") else -1)
+            nz_succ = tgt_succ if ml in ("jne", "jnz") else (fall_succ if ml in ("je", "jz") else -1)
             ci = idx
             written_between: Set[str] = set()
             seen_b: Set[int] = {idx}
@@ -2693,158 +2718,411 @@ def scan_avx512_hot_loop_zmm_spills(
                     sk = _resolve_x86_exact_slot(_parse_x86_mem_operand(tok), exact_in[ci], const_in[ci])
                     return ("s", sk[0], sk[1]) if sk is not None else None
 
-                def _add_cmp_small_bound(jcc_m: str, node: Tuple, imm_v: int, c32: bool) -> None:
-                    imm_u = (imm_v & 0xFFFFFFFF) if c32 else (imm_v & 0xFFFFFFFFFFFFFFFF)
-                    imm_s = _to_s32(imm_v) if c32 else _to_s64(imm_v)
-                    if jcc_m in ("ja", "jnbe") and fall_succ >= 0 and 1 <= imm_u <= _UB_MAX:
-                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
-                    elif jcc_m in ("jae", "jnb", "jnc") and fall_succ >= 0 and 2 <= imm_u <= (_UB_MAX + 1):
-                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u - 1))
-                    elif jcc_m in ("jg", "jnle") and fall_succ >= 0 and 1 <= imm_s <= _UB_MAX:
-                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s))
-                    elif jcc_m in ("jge", "jnl") and fall_succ >= 0 and 2 <= imm_s <= (_UB_MAX + 1):
-                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s - 1))
-                    elif jcc_m in ("jbe", "jna") and 1 <= imm_u <= _UB_MAX:
-                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
-                    elif jcc_m in ("jb", "jnae", "jc") and 2 <= imm_u <= (_UB_MAX + 1):
-                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u - 1))
-                    elif jcc_m in ("jle", "jng") and 1 <= imm_s <= _UB_MAX:
-                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s))
-                    elif jcc_m in ("jl", "jnge") and 2 <= imm_s <= (_UB_MAX + 1):
-                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s - 1))
-                    elif jcc_m in ("je", "jz") and 1 <= imm_u <= _UB_MAX:
-                        small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
-                    elif jcc_m in ("jne", "jnz") and fall_succ >= 0 and 1 <= imm_u <= _UB_MAX:
-                        small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
+                def _try_u16_shifted_ub(
+                    cmp_idx: int,
+                    cmp_reg: str,
+                    succ_w: int,
+                    ub_v: int,
+                    blocked: Set[str],
+                    direct_c16: bool = False,
+                ) -> None:
+                    # Match `lea -D(%base), %t; [movzwl %tw, %cmp_reg;] cmp $K, %cmp_reg` where
+                    # `(base - D) mod 2^16 <= ub_v` and `D + ub_v <= 0xFFFF` => `D <= (base mod 2^16) <= D + ub_v`.
+                    if not (0 <= ub_v <= 0xFFFE):
+                        return
+                    cur_i = cmp_idx
+                    steps_u = 0
+                    src_reg: Optional[str] = cmp_reg if direct_c16 else None
+                    while len(radj[cur_i]) == 1 and steps_u < 4:
+                        cur_i = radj[cur_i][0]
+                        steps_u += 1
+                        um = insns[cur_i][1].lower().strip()
+                        up = _split_att_operands(insns[cur_i][2][len(insns[cur_i][1]):].strip())
+                        if src_reg is None:
+                            if um in ("movzwl", "movzwq") and len(up) == 2 and _norm_x86_gpr(up[1]) == cmp_reg:
+                                src_reg = _norm_x86_gpr(up[0])
+                                if src_reg is None:
+                                    return
+                                continue
+                            if written_gprs[cur_i] == cmp_reg:
+                                return
+                        else:
+                            if um in ("lea", "leal", "leaq") and len(up) == 2 and _norm_x86_gpr(up[1]) == src_reg:
+                                mm = _parse_x86_mem_operand(up[0])
+                                if mm is not None and mm[1] is not None and mm[2] is None and mm[0] < 0:
+                                    d_neg = -mm[0]
+                                    if mm[1] not in blocked and 1 <= d_neg <= (0xFFFF - ub_v):
+                                        small_bound_edge_info.setdefault(idx, []).append(
+                                            (succ_w, ("r16", mm[1]), True, ub_v + d_neg)
+                                        )
+                                        lower_bound_edge_info.setdefault(idx, []).append(
+                                            (succ_w, ("r16", mm[1]), True, d_neg)
+                                        )
+                                return
+                            if written_gprs[cur_i] == src_reg:
+                                return
 
-                if cm in ("cmp", "cmpl", "cmpq") and len(cp) == 2:
-                    c32 = cm == "cmpl" or _is_x86_32bit_op(cm, cp[0]) or _is_x86_32bit_op(cm, cp[1])
+                def _try_u16_wrapped_range(
+                    cmp_idx: int,
+                    cmp_reg: str,
+                    succ_w: int,
+                    w_span16: int,
+                    blocked: Set[str],
+                    direct_c16: bool = False,
+                ) -> None:
+                    # Match `lea -D(%base), %t; [movzwl %tw, %cmp_reg;] cmp $(0x10000 - W), %cmp_reg`
+                    if not (1 <= w_span16 <= 0xFFFF):
+                        return
+                    cur_i = cmp_idx
+                    steps_u = 0
+                    src_reg: Optional[str] = cmp_reg if direct_c16 else None
+                    while len(radj[cur_i]) == 1 and steps_u < 4:
+                        cur_i = radj[cur_i][0]
+                        steps_u += 1
+                        um = insns[cur_i][1].lower().strip()
+                        up = _split_att_operands(insns[cur_i][2][len(insns[cur_i][1]):].strip())
+                        if src_reg is None:
+                            if um in ("movzwl", "movzwq") and len(up) == 2 and _norm_x86_gpr(up[1]) == cmp_reg:
+                                src_reg = _norm_x86_gpr(up[0])
+                                if src_reg is None:
+                                    return
+                                continue
+                            if written_gprs[cur_i] == cmp_reg:
+                                return
+                        else:
+                            if um in ("lea", "leal", "leaq") and len(up) == 2 and _norm_x86_gpr(up[1]) == src_reg:
+                                mm = _parse_x86_mem_operand(up[0])
+                                if mm is not None and mm[1] is not None and mm[2] is None and mm[0] < 0:
+                                    d_neg = -mm[0]
+                                    if mm[1] not in blocked and w_span16 <= d_neg <= 0xFFFF:
+                                        small_bound_edge_info.setdefault(idx, []).append(
+                                            (succ_w, ("r16", mm[1]), True, d_neg - 1)
+                                        )
+                                        if d_neg - w_span16 >= 1:
+                                            lower_bound_edge_info.setdefault(idx, []).append(
+                                                (succ_w, ("r16", mm[1]), True, d_neg - w_span16)
+                                            )
+                                return
+                            if written_gprs[cur_i] == src_reg:
+                                return
+
+                def _add_cmp_small_bound(jcc_m: str, node: Tuple, imm_v: int, c32: bool, c16: bool = False) -> None:
+                    orig_reg = node[1] if node[0] == "r" else None
+                    max_u = 0xFFFF if c16 else (0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF)
+                    imm_u = (imm_v & 0xFFFF) if c16 else ((imm_v & 0xFFFFFFFF) if c32 else (imm_v & 0xFFFFFFFFFFFFFFFF))
+                    imm_s = (((imm_v & 0xFFFF) ^ 0x8000) - 0x8000) if c16 else (_to_s32(imm_v) if c32 else _to_s64(imm_v))
+                    if c16:
+                        node = ("r16", node[1]) if node[0] == "r" else node
+                    if jcc_m in ("ja", "jnbe"):
+                        if fall_succ >= 0 and 1 <= imm_u <= _UB_MAX:
+                            small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
+                            if c32 and orig_reg is not None:
+                                _try_u16_shifted_ub(ci, orig_reg, fall_succ, imm_u, written_between, direct_c16=c16)
+                        if imm_u < max_u:
+                            lower_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, min(_UB_MAX, imm_u + 1)))
+                    elif jcc_m in ("jae", "jnb", "jnc"):
+                        if fall_succ >= 0 and 2 <= imm_u <= (_UB_MAX + 1):
+                            small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u - 1))
+                            if c32 and orig_reg is not None:
+                                _try_u16_shifted_ub(ci, orig_reg, fall_succ, imm_u - 1, written_between, direct_c16=c16)
+                        if imm_u >= 1:
+                            lower_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, min(_UB_MAX, imm_u)))
+                    elif jcc_m in ("jg", "jnle"):
+                        if fall_succ >= 0 and 1 <= imm_s <= _UB_MAX:
+                            small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s))
+                        if imm_s >= 0:
+                            lower_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, min(_UB_MAX, imm_s + 1)))
+                    elif jcc_m in ("jge", "jnl"):
+                        if fall_succ >= 0 and 2 <= imm_s <= (_UB_MAX + 1):
+                            small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s - 1))
+                        if imm_s >= 1:
+                            lower_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, min(_UB_MAX, imm_s)))
+                    elif jcc_m in ("jbe", "jna"):
+                        if 1 <= imm_u <= _UB_MAX:
+                            small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
+                            if c32 and orig_reg is not None:
+                                _try_u16_shifted_ub(ci, orig_reg, tgt_succ, imm_u, written_between, direct_c16=c16)
+                        if fall_succ >= 0 and imm_u < max_u:
+                            lower_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, min(_UB_MAX, imm_u + 1)))
+                    elif jcc_m in ("jb", "jnae", "jc"):
+                        if 2 <= imm_u <= (_UB_MAX + 1):
+                            small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u - 1))
+                            if c32 and orig_reg is not None:
+                                _try_u16_shifted_ub(ci, orig_reg, tgt_succ, imm_u - 1, written_between, direct_c16=c16)
+                        if fall_succ >= 0 and imm_u >= 1:
+                            lower_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, min(_UB_MAX, imm_u)))
+                    elif jcc_m in ("jle", "jng"):
+                        if 1 <= imm_s <= _UB_MAX:
+                            small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s))
+                        if fall_succ >= 0 and imm_s >= 0:
+                            lower_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, min(_UB_MAX, imm_s + 1)))
+                    elif jcc_m in ("jl", "jnge"):
+                        if 2 <= imm_s <= (_UB_MAX + 1):
+                            small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s - 1))
+                        if fall_succ >= 0 and imm_s >= 1:
+                            lower_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, min(_UB_MAX, imm_s)))
+                    elif jcc_m in ("je", "jz"):
+                        if 1 <= imm_u <= _UB_MAX:
+                            small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
+                        if imm_u >= 1:
+                            lower_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, min(_UB_MAX, imm_u)))
+                        elif imm_u == 0 and fall_succ >= 0:
+                            nz_edge_info.setdefault(idx, []).append((fall_succ, node, c32))
+                    elif jcc_m in ("jne", "jnz"):
+                        if fall_succ >= 0 and 1 <= imm_u <= _UB_MAX:
+                            small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
+                        if fall_succ >= 0 and imm_u >= 1:
+                            lower_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, min(_UB_MAX, imm_u)))
+                        elif imm_u == 0:
+                            nz_edge_info.setdefault(idx, []).append((tgt_succ, node, c32))
+                    # Wrapped unsigned range check: `lea -(K+1)(%r), %t; cmp $(2^32 - W), %t; jb/jae`
+                    # On the `t >= 2^32 - W` edge, `r = t + (K+1) in [K+1-W, K]`, so `ub[r] = K`.
+                    wmax = 0x100000000 if c32 else 0x10000000000000000
+                    w_span = wmax - imm_u
+                    if not c16 and 1 <= w_span <= _UB_MAX:
+                        if jcc_m in ("jb", "jnae", "jc") and fall_succ >= 0:
+                            wrapped_range_edge_info.setdefault(idx, []).append((fall_succ, node, c32, w_span))
+                        elif jcc_m in ("jbe", "jna") and fall_succ >= 0 and w_span > 1:
+                            wrapped_range_edge_info.setdefault(idx, []).append((fall_succ, node, c32, w_span - 1))
+                        elif jcc_m in ("jae", "jnb", "jnc"):
+                            wrapped_range_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, w_span))
+                        elif jcc_m in ("ja", "jnbe") and w_span > 1:
+                            wrapped_range_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, w_span - 1))
+                    if c32 and orig_reg is not None:
+                        w16 = 0x10000 - imm_u
+                        if 1 <= w16 <= 0xFFFF:
+                            if jcc_m in ("jb", "jnae", "jc") and fall_succ >= 0:
+                                _try_u16_wrapped_range(ci, orig_reg, fall_succ, w16, written_between, direct_c16=c16)
+                            elif jcc_m in ("jbe", "jna") and fall_succ >= 0 and w16 > 1:
+                                _try_u16_wrapped_range(ci, orig_reg, fall_succ, w16 - 1, written_between, direct_c16=c16)
+                            elif jcc_m in ("jae", "jnb", "jnc"):
+                                _try_u16_wrapped_range(ci, orig_reg, tgt_succ, w16, written_between, direct_c16=c16)
+                            elif jcc_m in ("ja", "jnbe") and w16 > 1:
+                                _try_u16_wrapped_range(ci, orig_reg, tgt_succ, w16 - 1, written_between, direct_c16=c16)
+
+                if cm in ("cmp", "cmpl", "cmpq", "cmpw") and len(cp) == 2:
+                    c16 = cm == "cmpw" or _x86_op_bitwidth(cm, cp[0]) == 16 or _x86_op_bitwidth(cm, cp[1]) == 16
+                    c32 = c16 or cm == "cmpl" or _is_x86_32bit_op(cm, cp[0]) or _is_x86_32bit_op(cm, cp[1])
                     imm0 = _parse_x86_imm(cp[0])
                     if imm0 is not None:
                         n1 = _resolve_edge_node(cp[1])
                         if n1 is not None:
-                            _add_cmp_small_bound(ml, n1, imm0, c32)
+                            _add_cmp_small_bound(ml, n1, imm0, c32, c16)
                     else:
                         n0 = _resolve_edge_node(cp[0])
                         n1 = _resolve_edge_node(cp[1])
-                        if eq_succ >= 0 and n0 is not None and n1 is not None and n0 != n1:
+                        if eq_succ >= 0 and not c16 and n0 is not None and n1 is not None and n0 != n1:
                             eq_edge_info[idx] = (eq_succ, n0, n1, c32)
                         r0 = _norm_x86_gpr(cp[0])
                         r1 = _norm_x86_gpr(cp[1])
                         c0 = const_in[ci].get(r0) if r0 is not None else None
                         c1 = const_in[ci].get(r1) if r1 is not None else None
                         if c0 is not None and n1 is not None:
-                            _add_cmp_small_bound(ml, n1, c0, c32)
+                            _add_cmp_small_bound(ml, n1, c0, c32, c16)
                         elif c1 is not None and n0 is not None:
-                            _add_cmp_small_bound(_X86_JCC_FLIP_OPERANDS.get(ml, ml), n0, c1, c32)
+                            _add_cmp_small_bound(_X86_JCC_FLIP_OPERANDS.get(ml, ml), n0, c1, c32, c16)
                     break
-                if cm in ("test", "testl", "testq", "testb") and len(cp) == 2 and eq_succ >= 0:
-                    c32 = cm == "testl" or _is_x86_32bit_op(cm, cp[0]) or _is_x86_32bit_op(cm, cp[1])
+                if cm in ("test", "testl", "testq", "testw", "testb") and len(cp) == 2 and (eq_succ >= 0 or nz_succ >= 0):
+                    c8 = cm == "testb" or _x86_op_bitwidth(cm, cp[0]) == 8 or _x86_op_bitwidth(cm, cp[1]) == 8
+                    c16 = cm == "testw" or _x86_op_bitwidth(cm, cp[0]) == 16 or _x86_op_bitwidth(cm, cp[1]) == 16
+                    c32 = c16 or cm == "testl" or _is_x86_32bit_op(cm, cp[0]) or _is_x86_32bit_op(cm, cp[1])
                     imm0 = _parse_x86_imm(cp[0])
                     if imm0 is not None:
                         n1 = _resolve_edge_node(cp[1])
                         if n1 is not None:
-                            wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
-                            unmasked = (~imm0) & wmask
-                            if 1 <= unmasked <= _UB_MAX:
-                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
+                            if eq_succ >= 0 and not c8 and not c16:
+                                wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
+                                unmasked = (~imm0) & wmask
+                                if 1 <= unmasked <= _UB_MAX:
+                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
+                            if nz_succ >= 0 and not c8:
+                                if c16 and n1[0] == "r":
+                                    m16 = (~imm0) & 0xFFFF
+                                    if m16 > 0 and ((m16 + 1) & m16) == 0:
+                                        lower_bound_edge_info.setdefault(idx, []).append((nz_succ, ("r16", n1[1]), True, m16 + 1))
+                                elif not c16:
+                                    ms_t = _to_s32(imm0) if c32 else _to_s64(imm0)
+                                    if ms_t < 0:
+                                        m_neg = -ms_t
+                                        if m_neg > 0 and (m_neg & (m_neg - 1)) == 0 and m_neg <= _UB_MAX:
+                                            lower_bound_edge_info.setdefault(idx, []).append((nz_succ, n1, c32, m_neg))
+                    elif nz_succ >= 0 and not c8:
+                        r0 = _norm_x86_gpr(cp[0])
+                        r1 = _norm_x86_gpr(cp[1])
+                        if r0 is not None and r0 == r1 and r0 not in written_between:
+                            t_node = ("r16", r0) if c16 else ("r", r0)
+                            nz_edge_info.setdefault(idx, []).append((nz_succ, t_node, c32))
                     break
-                if cm in ("or", "orb", "orl", "orq") and len(cp) == 2 and eq_succ >= 0:
-                    # Handle Clang's fused boolean guard: `cmp $5, %r8d; setae %al; test %edx,%edx; sete %cl; orb %cl,%al; jne exit`
-                    # On `eq_succ`, BOTH operands of `or` are zero (`al == 0` AND `cl == 0`).
-                    zero_regs: Set[str] = set()
-                    for op_z in cp:
-                        rz = _norm_x86_gpr(op_z)
-                        if rz is not None:
-                            zero_regs.add(rz)
-                    if zero_regs:
-                        si_b = ci
-                        steps_b = 0
-                        wb_b: Set[str] = set()
-                        while len(radj[si_b]) == 1 and steps_b < 12 and zero_regs:
-                            si_b = radj[si_b][0]
-                            steps_b += 1
-                            sm = insns[si_b][1].lower().strip()
-                            sp_ops = _split_att_operands(insns[si_b][2][len(insns[si_b][1]):].strip())
-                            if sm in (
-                                "seta", "setnbe", "setae", "setnb", "setnc",
-                                "setg", "setnle", "setge", "setnl", "setne", "setnz",
-                            ) and len(sp_ops) == 1:
-                                sreg = _norm_x86_gpr(sp_ops[0])
-                                if sreg is not None and sreg in zero_regs:
-                                    zero_regs.discard(sreg)
-                                    # Find the preceding `cmp`/`test`/`and`/`shr` setting flags for this `setcc`
-                                    cj = si_b
-                                    csteps = 0
-                                    while len(radj[cj]) == 1 and csteps < 6:
-                                        cj = radj[cj][0]
-                                        csteps += 1
-                                        cjm = insns[cj][1].lower().strip()
-                                        if cjm in ("cmp", "cmpl", "cmpq", "test", "testl", "testq", "and", "andl", "andq", "shr", "shrl", "shrq"):
-                                            cjp = _split_att_operands(insns[cj][2][len(insns[cj][1]):].strip())
-                                            if len(cjp) == 2:
-                                                cj_imm = _parse_x86_imm(cjp[0])
-                                                cj32 = cjm.endswith("l") or _is_x86_32bit_op(cjm, cjp[1])
-                                                if cj_imm is not None:
-                                                    cj_r = _norm_x86_gpr(cjp[1])
-                                                    cj_node: Optional[Tuple] = None
-                                                    if cj_r is not None and cj_r not in wb_b and cj_r not in written_between:
-                                                        cj_node = ("r", cj_r)
-                                                    elif cj_r is None:
-                                                        sk_c = _resolve_x86_exact_slot(_parse_x86_mem_operand(cjp[1]), exact_in[cj], const_in[cj])
-                                                        if sk_c is not None:
-                                                            cj_node = ("s", sk_c[0], sk_c[1])
-                                                    if cj_node is not None:
-                                                        im_u = (cj_imm & 0xFFFFFFFF) if cj32 else (cj_imm & 0xFFFFFFFFFFFFFFFF)
-                                                        im_s = _to_s32(cj_imm) if cj32 else _to_s64(cj_imm)
-                                                        if cjm.startswith("cmp"):
-                                                            if sm in ("seta", "setnbe", "setne", "setnz") and 1 <= im_u <= _UB_MAX:
-                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u))
-                                                            elif sm in ("setae", "setnb", "setnc") and 2 <= im_u <= (_UB_MAX + 1):
-                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u - 1))
-                                                            elif sm in ("setg", "setnle") and 1 <= im_s <= _UB_MAX:
-                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s))
-                                                            elif sm in ("setge", "setnl") and 2 <= im_s <= (_UB_MAX + 1):
-                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s - 1))
-                                                        elif cjm.startswith(("test", "and")) and sm in ("setne", "setnz"):
-                                                            wmask_c = 0xFFFFFFFF if cj32 else 0xFFFFFFFFFFFFFFFF
-                                                            unm_c = (~cj_imm) & wmask_c
-                                                            if 1 <= unm_c <= _UB_MAX:
-                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, unm_c))
-                                                        elif cjm.startswith("shr") and sm in ("setne", "setnz") and 1 <= cj_imm <= 24:
-                                                            small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, (1 << cj_imm) - 1))
-                                            break
-                                        if not _is_x86_flag_preserving(cjm):
-                                            break
-                            elif sm in ("or", "orb", "orl", "orq") and len(sp_ops) == 2:
-                                dr_o = _norm_x86_gpr(sp_ops[1])
-                                sr_o = _norm_x86_gpr(sp_ops[0])
-                                if dr_o in zero_regs and sr_o is not None:
-                                    zero_regs.add(sr_o)
-                            else:
-                                wg_b = written_gprs[si_b]
-                                if wg_b is not None:
-                                    zero_regs.discard(wg_b)
-                                    wb_b.add(wg_b)
+                if cm in ("or", "orb", "orl", "orq", "orw") and len(cp) == 2 and (eq_succ >= 0 or nz_succ >= 0):
+                    if nz_succ >= 0:
+                        r0_o = _norm_x86_gpr(cp[0])
+                        r1_o = _norm_x86_gpr(cp[1])
+                        c8_o = cm == "orb" or _x86_op_bitwidth(cm, cp[0]) == 8
+                        c16_o = cm == "orw" or _x86_op_bitwidth(cm, cp[0]) == 16
+                        c32_o = c16_o or cm == "orl" or _is_x86_32bit_op(cm, cp[0])
+                        if r0_o is not None and r0_o == r1_o and r0_o not in written_between and not c8_o:
+                            nz_edge_info.setdefault(idx, []).append((nz_succ, ("r16", r0_o) if c16_o else ("r", r0_o), c32_o))
+                    if eq_succ >= 0:
+                        # Handle Clang's fused boolean guard: `cmp $5, %r8d; setae %al; test %edx,%edx; sete %cl; orb %cl,%al; jne exit`
+                        # On `eq_succ`, BOTH operands of `or` are zero (`al == 0` AND `cl == 0`).
+                        zero_regs: Set[str] = set()
+                        for op_z in cp:
+                            rz = _norm_x86_gpr(op_z)
+                            if rz is not None:
+                                zero_regs.add(rz)
+                        if zero_regs:
+                            si_b = ci
+                            steps_b = 0
+                            wb_b: Set[str] = set()
+                            while len(radj[si_b]) == 1 and steps_b < 12 and zero_regs:
+                                si_b = radj[si_b][0]
+                                steps_b += 1
+                                sm = insns[si_b][1].lower().strip()
+                                sp_ops = _split_att_operands(insns[si_b][2][len(insns[si_b][1]):].strip())
+                                if sm in (
+                                    "seta", "setnbe", "setae", "setnb", "setnc",
+                                    "setb", "setnae", "setc", "setbe", "setna",
+                                    "setg", "setnle", "setge", "setnl", "setl", "setnge",
+                                    "setle", "setng", "setne", "setnz", "sete", "setz",
+                                ) and len(sp_ops) == 1:
+                                    sreg = _norm_x86_gpr(sp_ops[0])
+                                    if sreg is not None and sreg in zero_regs:
+                                        zero_regs.discard(sreg)
+                                        # Find the preceding `cmp`/`test`/`and`/`shr` setting flags for this `setcc`
+                                        cj = si_b
+                                        csteps = 0
+                                        while len(radj[cj]) == 1 and csteps < 6:
+                                            cj = radj[cj][0]
+                                            csteps += 1
+                                            cjm = insns[cj][1].lower().strip()
+                                            if cjm in (
+                                                "cmp", "cmpl", "cmpq", "cmpw",
+                                                "test", "testl", "testq", "testw",
+                                                "and", "andl", "andq", "shr", "shrl", "shrq",
+                                            ):
+                                                cjp = _split_att_operands(insns[cj][2][len(insns[cj][1]):].strip())
+                                                if len(cjp) == 2:
+                                                    cj_imm = _parse_x86_imm(cjp[0])
+                                                    cj8 = cjm in ("cmpb", "testb") or _x86_op_bitwidth(cjm, cjp[0]) == 8 or _x86_op_bitwidth(cjm, cjp[1]) == 8
+                                                    cj16 = cjm in ("cmpw", "testw") or _x86_op_bitwidth(cjm, cjp[0]) == 16 or _x86_op_bitwidth(cjm, cjp[1]) == 16
+                                                    cj32 = cj16 or cjm.endswith("l") or _is_x86_32bit_op(cjm, cjp[0]) or _is_x86_32bit_op(cjm, cjp[1])
+                                                    if cj_imm is not None and not cj8:
+                                                        cj_r = _norm_x86_gpr(cjp[1])
+                                                        cj_node: Optional[Tuple] = None
+                                                        if cj_r is not None and cj_r not in wb_b and cj_r not in written_between:
+                                                            cj_node = ("r16", cj_r) if cj16 else ("r", cj_r)
+                                                        elif cj_r is None and not cj16:
+                                                            sk_c = _resolve_x86_exact_slot(_parse_x86_mem_operand(cjp[1]), exact_in[cj], const_in[cj])
+                                                            if sk_c is not None:
+                                                                cj_node = ("s", sk_c[0], sk_c[1])
+                                                        if cj_node is not None:
+                                                            max_u_c = 0xFFFF if cj16 else (0xFFFFFFFF if cj32 else 0xFFFFFFFFFFFFFFFF)
+                                                            im_u = (cj_imm & 0xFFFF) if cj16 else ((cj_imm & 0xFFFFFFFF) if cj32 else (cj_imm & 0xFFFFFFFFFFFFFFFF))
+                                                            im_s = (((cj_imm & 0xFFFF) ^ 0x8000) - 0x8000) if cj16 else (_to_s32(cj_imm) if cj32 else _to_s64(cj_imm))
+                                                            if cjm.startswith("cmp"):
+                                                                if sm in ("seta", "setnbe", "setne", "setnz") and 1 <= im_u <= _UB_MAX:
+                                                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u))
+                                                                    if cj32 and cj_r is not None:
+                                                                        _try_u16_shifted_ub(cj, cj_r, eq_succ, im_u, wb_b | written_between, direct_c16=cj16)
+                                                                elif sm in ("setae", "setnb", "setnc") and 2 <= im_u <= (_UB_MAX + 1):
+                                                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u - 1))
+                                                                    if cj32 and cj_r is not None:
+                                                                        _try_u16_shifted_ub(cj, cj_r, eq_succ, im_u - 1, wb_b | written_between, direct_c16=cj16)
+                                                                elif sm in ("setg", "setnle") and 1 <= im_s <= _UB_MAX:
+                                                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s))
+                                                                elif sm in ("setge", "setnl") and 2 <= im_s <= (_UB_MAX + 1):
+                                                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s - 1))
+                                                                elif sm in ("setb", "setnae", "setc", "setbe", "setna"):
+                                                                    if sm in ("setb", "setnae", "setc") and im_u >= 1:
+                                                                        lower_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, min(_UB_MAX, im_u)))
+                                                                    elif sm in ("setbe", "setna") and im_u < max_u_c:
+                                                                        lower_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, min(_UB_MAX, im_u + 1)))
+                                                                    if not cj16:
+                                                                        wmax_c = 0x100000000 if cj32 else 0x10000000000000000
+                                                                        w_sp_c = wmax_c - im_u
+                                                                        if sm in ("setbe", "setna"):
+                                                                            w_sp_c -= 1
+                                                                        if 1 <= w_sp_c <= _UB_MAX:
+                                                                            wrapped_range_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, w_sp_c))
+                                                                        elif cj32 and cj_r is not None:
+                                                                            w16_c = 0x10000 - im_u - (1 if sm in ("setbe", "setna") else 0)
+                                                                            _try_u16_wrapped_range(cj, cj_r, eq_succ, w16_c, wb_b | written_between, direct_c16=False)
+                                                                    elif cj_r is not None:
+                                                                        w16_c = 0x10000 - im_u - (1 if sm in ("setbe", "setna") else 0)
+                                                                        _try_u16_wrapped_range(cj, cj_r, eq_succ, w16_c, wb_b | written_between, direct_c16=True)
+                                                                elif sm in ("setl", "setnge") and im_s >= 1:
+                                                                    lower_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, min(_UB_MAX, im_s)))
+                                                                elif sm in ("setle", "setng") and im_s >= 0:
+                                                                    lower_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, min(_UB_MAX, im_s + 1)))
+                                                                elif sm in ("sete", "setz") and im_u == 0:
+                                                                    nz_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32))
+                                                            elif cjm.startswith(("test", "and")) and sm in ("setne", "setnz") and not cj16:
+                                                                wmask_c = 0xFFFFFFFF if cj32 else 0xFFFFFFFFFFFFFFFF
+                                                                unm_c = (~cj_imm) & wmask_c
+                                                                if 1 <= unm_c <= _UB_MAX:
+                                                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, unm_c))
+                                                            elif cjm.startswith(("test", "and")) and sm in ("sete", "setz"):
+                                                                if cj16 and cj_r is not None:
+                                                                    m16_c = (~cj_imm) & 0xFFFF
+                                                                    if m16_c > 0 and ((m16_c + 1) & m16_c) == 0:
+                                                                        lower_bound_edge_info.setdefault(idx, []).append((eq_succ, ("r16", cj_r), True, m16_c + 1))
+                                                                elif not cj16:
+                                                                    ms_c = _to_s32(cj_imm) if cj32 else _to_s64(cj_imm)
+                                                                    if ms_c < 0:
+                                                                        mn_c = -ms_c
+                                                                        if mn_c > 0 and (mn_c & (mn_c - 1)) == 0 and mn_c <= _UB_MAX:
+                                                                            lower_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, mn_c))
+                                                            elif cjm.startswith("shr") and sm in ("setne", "setnz") and 1 <= cj_imm <= 24:
+                                                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, (1 << cj_imm) - 1))
+                                                    elif cj_imm is None and cjm.startswith("test") and sm in ("sete", "setz") and not cj8:
+                                                        tr0 = _norm_x86_gpr(cjp[0])
+                                                        tr1 = _norm_x86_gpr(cjp[1])
+                                                        if tr0 is not None and tr0 == tr1 and tr0 not in wb_b and tr0 not in written_between:
+                                                            nz_edge_info.setdefault(idx, []).append((eq_succ, ("r16", tr0) if cj16 else ("r", tr0), cj32))
+                                                break
+                                            if not _is_x86_flag_preserving(cjm):
+                                                break
+                                elif sm in ("or", "orb", "orl", "orq") and len(sp_ops) == 2:
+                                    dr_o = _norm_x86_gpr(sp_ops[1])
+                                    sr_o = _norm_x86_gpr(sp_ops[0])
+                                    if dr_o in zero_regs and sr_o is not None:
+                                        zero_regs.add(sr_o)
+                                else:
+                                    wg_b = written_gprs[si_b]
+                                    if wg_b is not None:
+                                        zero_regs.discard(wg_b)
+                                        wb_b.add(wg_b)
                     break
-                if cm in ("and", "andl", "andq") and len(cp) == 2 and eq_succ >= 0:
-                    c32 = cm == "andl" or _is_x86_32bit_op(cm, cp[1])
+                if cm in ("and", "andl", "andq", "andw") and len(cp) == 2 and (eq_succ >= 0 or nz_succ >= 0):
+                    c8 = cm == "andb" or _x86_op_bitwidth(cm, cp[1]) == 8
+                    c16 = cm == "andw" or _x86_op_bitwidth(cm, cp[1]) == 16
+                    c32 = c16 or cm == "andl" or _is_x86_32bit_op(cm, cp[1])
                     imm0 = _parse_x86_imm(cp[0])
-                    if imm0 is not None:
+                    if imm0 is not None and not c8:
                         n1 = _resolve_edge_node(cp[1])
                         if n1 is not None:
-                            wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
-                            unmasked = (~imm0) & wmask
-                            if 1 <= unmasked <= _UB_MAX:
-                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
+                            if eq_succ >= 0 and not c16:
+                                wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
+                                unmasked = (~imm0) & wmask
+                                if 1 <= unmasked <= _UB_MAX:
+                                    small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
+                            if nz_succ >= 0:
+                                nz_n1 = ("r16", n1[1]) if (c16 and n1[0] == "r") else n1
+                                nz_edge_info.setdefault(idx, []).append((nz_succ, nz_n1, c32))
                     break
-                if cm in ("shr", "shrl", "shrq") and len(cp) == 2 and eq_succ >= 0:
-                    c32 = cm == "shrl" or _is_x86_32bit_op(cm, cp[1])
+                if cm in ("shr", "shrl", "shrq", "shrw") and len(cp) == 2 and (eq_succ >= 0 or nz_succ >= 0):
+                    c8 = cm == "shrb" or _x86_op_bitwidth(cm, cp[1]) == 8
+                    c16 = cm == "shrw" or _x86_op_bitwidth(cm, cp[1]) == 16
+                    c32 = c16 or cm == "shrl" or _is_x86_32bit_op(cm, cp[1])
                     sh0 = _parse_x86_imm(cp[0])
-                    if sh0 is not None and 1 <= sh0 <= 24:
+                    if sh0 is not None and 1 <= sh0 <= 24 and not c8:
                         n1 = _resolve_edge_node(cp[1])
                         if n1 is not None:
-                            small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, (1 << sh0) - 1))
+                            nz_n1 = ("r16", n1[1]) if (c16 and n1[0] == "r") else n1
+                            if eq_succ >= 0 and (not c16 or sh0 < 16):
+                                small_bound_edge_info.setdefault(idx, []).append((eq_succ, nz_n1, c32, (1 << sh0) - 1))
+                            if nz_succ >= 0:
+                                nz_edge_info.setdefault(idx, []).append((nz_succ, nz_n1, c32))
                     break
                 if _is_x86_flag_preserving(cm):
                     wg = written_gprs[ci]
@@ -2868,6 +3146,18 @@ def scan_avx512_hot_loop_zmm_spills(
                 small_bound_edge_info[br_idx] = kept_sb
             else:
                 del small_bound_edge_info[br_idx]
+        for br_idx in list(wrapped_range_edge_info.keys()):
+            tgt_ws_f = [w for w in adj[br_idx] if w != br_idx + 1]
+            tgt_s_f = tgt_ws_f[0] if tgt_ws_f else -1
+            fall_s_f = (br_idx + 1) if (br_idx + 1) in adj[br_idx] else -1
+            kept_wr = [
+                ent for ent in wrapped_range_edge_info[br_idx]
+                if not _is_inloop_simd_dispatch(br_idx, ent[0], tgt_s_f, fall_s_f)
+            ]
+            if kept_wr:
+                wrapped_range_edge_info[br_idx] = kept_wr
+            else:
+                del wrapped_range_edge_info[br_idx]
 
         dirty_d = [False] * n
         dirty_d[0] = True
@@ -2884,8 +3174,55 @@ def scan_avx512_hot_loop_zmm_spills(
                 cur_os = dict(orig_slots_in[idx])  # type: ignore[arg-type]
                 cur_ub = dict(ub_in[idx])  # type: ignore[arg-type]
                 cur_ubs = dict(ub_slots_in[idx])  # type: ignore[arg-type]
+                cur_lb = dict(lb_in[idx])  # type: ignore[arg-type]
+                cur_lbs = dict(lb_slots_in[idx])  # type: ignore[arg-type]
+                cur_mu = dict(mult_in[idx])  # type: ignore[arg-type]
+                cur_mus = dict(mult_slots_in[idx])  # type: ignore[arg-type]
+                cur_cub = dict(cub_in[idx])  # type: ignore[arg-type]
+                cur_cubs = dict(cub_slots_in[idx])  # type: ignore[arg-type]
+                cur_msrc = dict(msrc_in[idx])  # type: ignore[arg-type]
                 cur_sp = dict(span_in[idx])  # type: ignore[arg-type]
                 cur_sps = dict(span_slots_in[idx])  # type: ignore[arg-type]
+
+                def _pop_ub_all(ubm: Dict[str, int], rnm: str) -> Tuple[Optional[int], Dict[int, int]]:
+                    fv = ubm.pop(rnm, None)
+                    pr = f"{rnm}:"
+                    subm: Dict[int, int] = {}
+                    for kk in [k for k in ubm if k.startswith(pr)]:
+                        subm[int(kk[len(pr):])] = ubm.pop(kk)
+                    return fv, subm
+
+                def _kill_cub_dep(rnm: str) -> None:
+                    pr = f"{rnm}:"
+                    for kk in [k for k, v in cur_cub.items() if v[0] == rnm or v[0].startswith(pr)]:
+                        del cur_cub[kk]
+                    for sk in [k for k, v in cur_cubs.items() if v[0] == rnm or v[0].startswith(pr)]:
+                        del cur_cubs[sk]
+                    for kk in [k for k, v in cur_msrc.items() if v[0] == rnm]:
+                        del cur_msrc[kk]
+
+                def _find_eq_gpr(rnm: str, use_32: bool) -> Optional[str]:
+                    dmap = cur_d32 if use_32 else cur_d64
+                    rn = ("r", rnm)
+                    for (da, db), dv in dmap.items():
+                        if dv != 0:
+                            continue
+                        if da == rn and db[0] == "r" and db[1] != rnm:
+                            return db[1]
+                        if db == rn and da[0] == "r" and da[1] != rnm:
+                            return da[1]
+                    return None
+
+                def _pop_cub_all(rnm: str) -> Tuple[Optional[Tuple[str, int, int]], Dict[int, Tuple[str, int, int]]]:
+                    fv = cur_cub.pop(rnm, None)
+                    pr = f"{rnm}:"
+                    subm: Dict[int, Tuple[str, int, int]] = {}
+                    for kk in [k for k in cur_cub if k.startswith(pr)]:
+                        subm[int(kk[len(pr):])] = cur_cub.pop(kk)
+                    return fv, subm
+
+                def _pow2_div(val: int) -> int:
+                    return 256 if val == 0 else min(256, abs(val) & -abs(val))
 
                 _addr, mnem, code, _rc, _orig = insns[idx]
                 ml = mnem.lower().strip()
@@ -2894,20 +3231,33 @@ def scan_avx512_hot_loop_zmm_spills(
                         _diff_kill(cur_d64, ("r", cg))
                         _diff_kill(cur_d32, ("r", cg))
                         cur_o[cg] = None
-                        cur_ub.pop(cg, None)
+                        _pop_ub_all(cur_ub, cg)
+                        _pop_ub_all(cur_lb, cg)
+                        _pop_cub_all(cg)
+                        _kill_cub_dep(cg)
+                        cur_mu.pop(cg, None)
                         cur_sp.pop(cg, None)
                 elif ml.startswith("loop"):
                     _diff_shift(cur_d64, ("r", "rcx"), -1, False)
                     _diff_shift(cur_d32, ("r", "rcx"), -1, True)
-                    cur_ub.pop("rcx", None)
+                    _pop_ub_all(cur_ub, "rcx")
+                    _pop_ub_all(cur_lb, "rcx")
+                    _pop_cub_all("rcx")
+                    _kill_cub_dep("rcx")
+                    cur_mu.pop("rcx", None)
                     cur_sp.pop("rcx", None)
                 elif ml in ("cltq", "cdqe"):
                     _diff_kill(cur_d64, ("r", "rax"))
+                    _kill_cub_dep("rax")
                 elif ml in ("cdq", "cqo", "cqto"):
                     _diff_kill(cur_d64, ("r", "rdx"))
                     _diff_kill(cur_d32, ("r", "rdx"))
                     cur_o["rdx"] = cur_o.get("rax")
-                    cur_ub.pop("rdx", None)
+                    _pop_ub_all(cur_ub, "rdx")
+                    _pop_ub_all(cur_lb, "rdx")
+                    _pop_cub_all("rdx")
+                    _kill_cub_dep("rdx")
+                    cur_mu.pop("rdx", None)
                     cur_sp.pop("rdx", None)
                 elif ml.startswith("xchg"):
                     xp = _split_att_operands(code[len(mnem):].strip())
@@ -2918,14 +3268,22 @@ def scan_avx512_hot_loop_zmm_spills(
                                 _diff_kill(cur_d64, ("r", rg))
                                 _diff_kill(cur_d32, ("r", rg))
                                 cur_o[rg] = None
-                                cur_ub.pop(rg, None)
+                                _pop_ub_all(cur_ub, rg)
+                                _pop_ub_all(cur_lb, rg)
+                                _pop_cub_all(rg)
+                                _kill_cub_dep(rg)
+                                cur_mu.pop(rg, None)
                                 cur_sp.pop(rg, None)
                 elif ml in ("mul", "mull", "mulq", "div", "divl", "divq", "idiv", "idivl", "idivq"):
                     for rg in ("rax", "rdx"):
                         _diff_kill(cur_d64, ("r", rg))
                         _diff_kill(cur_d32, ("r", rg))
                         cur_o[rg] = None
-                        cur_ub.pop(rg, None)
+                        _pop_ub_all(cur_ub, rg)
+                        _pop_ub_all(cur_lb, rg)
+                        _pop_cub_all(rg)
+                        _kill_cub_dep(rg)
+                        cur_mu.pop(rg, None)
                         cur_sp.pop(rg, None)
                 else:
                     ops_s = code[len(mnem):].strip()
@@ -2949,6 +3307,18 @@ def scan_avx512_hot_loop_zmm_spills(
                                     cur_ubs[ns] = cur_ub[sr]
                                 else:
                                     cur_ubs.pop(ns, None)
+                                if sr in cur_lb and (len(cur_lbs) < 64 or ns in cur_lbs):
+                                    cur_lbs[ns] = cur_lb[sr]
+                                else:
+                                    cur_lbs.pop(ns, None)
+                                if sr in cur_mu and (len(cur_mus) < 64 or ns in cur_mus):
+                                    cur_mus[ns] = cur_mu[sr]
+                                else:
+                                    cur_mus.pop(ns, None)
+                                if sr in cur_cub and (len(cur_cubs) < 64 or ns in cur_cubs):
+                                    cur_cubs[ns] = cur_cub[sr]
+                                else:
+                                    cur_cubs.pop(ns, None)
                                 if sr in cur_sp and (len(cur_sps) < 64 or ns in cur_sps):
                                     cur_sps[ns] = cur_sp[sr]
                                 else:
@@ -2958,13 +3328,20 @@ def scan_avx512_hot_loop_zmm_spills(
                                 _diff_kill(cur_d32, sn)
                                 cur_os.pop(ns, None)
                                 cur_ubs.pop(ns, None)
+                                cur_lbs.pop(ns, None)
+                                cur_mus.pop(ns, None)
+                                cur_cubs.pop(ns, None)
                                 cur_sps.pop(ns, None)
                     elif ml in ("pop", "popq") and len(parts) == 1:
                         rsp_ex = exact_in[idx].get("rsp")
                         _diff_shift(cur_d64, ("r", "rsp"), 8, False)
                         _diff_shift(cur_d32, ("r", "rsp"), 8, True)
                         if dst is not None:
-                            cur_ub.pop(dst, None)
+                            _pop_ub_all(cur_ub, dst)
+                            _pop_ub_all(cur_lb, dst)
+                            _pop_cub_all(dst)
+                            _kill_cub_dep(dst)
+                            cur_mu.pop(dst, None)
                             cur_sp.pop(dst, None)
                             if rsp_ex is not None:
                                 sn = ("s", rsp_ex[0], rsp_ex[1])
@@ -2973,6 +3350,12 @@ def scan_avx512_hot_loop_zmm_spills(
                                 cur_o[dst] = cur_os.get(rsp_ex)
                                 if rsp_ex in cur_ubs:
                                     cur_ub[dst] = cur_ubs[rsp_ex]
+                                if rsp_ex in cur_lbs:
+                                    cur_lb[dst] = cur_lbs[rsp_ex]
+                                if rsp_ex in cur_mus:
+                                    cur_mu[dst] = cur_mus[rsp_ex]
+                                if rsp_ex in cur_cubs:
+                                    cur_cub[dst] = cur_cubs[rsp_ex]
                                 if rsp_ex in cur_sps:
                                     cur_sp[dst] = cur_sps[rsp_ex]
                             else:
@@ -3020,16 +3403,57 @@ def scan_avx512_hot_loop_zmm_spills(
                         else:
                             _diff_kill(cur_d64, ("r", "rsp"))
                             _diff_kill(cur_d32, ("r", "rsp"))
-                    elif ml in ("mov", "movq", "movl") and len(parts) == 2 and dst is None:
+                    elif ml in ("mov", "movq", "movl", "movw") and len(parts) == 2 and dst is None:
                         m_dst = _parse_x86_mem_operand(parts[1])
                         if m_dst is not None:
                             skey = _resolve_x86_exact_slot(m_dst, exact_in[idx], const_in[idx])
+                            st_bits = _x86_op_bitwidth(ml, parts[0])
                             is_32_st = ml == "movl" or _is_x86_32bit_op(ml, parts[0])
                             if skey is not None:
                                 sn = ("s", skey[0], skey[1])
+                                sn16 = ("s16", skey[0], skey[1])
+                                skey16 = (skey[0], skey[1], 16)
                                 sr = _norm_x86_gpr(parts[0])
                                 si_st = _parse_x86_imm(parts[0])
-                                if sr is not None:
+                                if st_bits == 16:
+                                    _diff_kill(cur_d64, sn)
+                                    _diff_kill(cur_d32, sn)
+                                    if sr is not None:
+                                        _diff_set_rel(cur_d32, sn16, ("r", sr), 0, True)
+                                    else:
+                                        _diff_kill(cur_d32, sn16)
+                                    cur_os[skey] = None
+                                    cur_ubs.pop(skey, None)
+                                    cur_lbs.pop(skey, None)
+                                    cur_mus.pop(skey, None)
+                                    cur_cubs.pop(skey, None)
+                                    cur_cubs.pop(skey16, None)
+                                    cur_sps.pop(skey, None)
+                                    sr_ub16_st: Optional[int] = None
+                                    sr_lb16_st: Optional[int] = None
+                                    if sr is not None:
+                                        if f"{sr}:16" in cur_ub:
+                                            sr_ub16_st = cur_ub[f"{sr}:16"]
+                                        elif sr in cur_ub and cur_ub[sr] <= 0xFFFF:
+                                            sr_ub16_st = cur_ub[sr]
+                                        if f"{sr}:16" in cur_lb:
+                                            sr_lb16_st = cur_lb[f"{sr}:16"]
+                                        elif sr in cur_lb and sr in cur_ub and cur_ub[sr] <= 0xFFFF:
+                                            sr_lb16_st = cur_lb[sr]
+                                    elif si_st is not None:
+                                        sr_ub16_st = si_st & 0xFFFF
+                                        if (si_st & 0xFFFF) >= 1:
+                                            sr_lb16_st = si_st & 0xFFFF
+                                    if sr_ub16_st is not None and (len(cur_ubs) < 64 or skey16 in cur_ubs):
+                                        cur_ubs[skey16] = sr_ub16_st
+                                    else:
+                                        cur_ubs.pop(skey16, None)
+                                    if sr_lb16_st is not None and (len(cur_lbs) < 64 or skey16 in cur_lbs):
+                                        cur_lbs[skey16] = sr_lb16_st
+                                    else:
+                                        cur_lbs.pop(skey16, None)
+                                elif sr is not None:
+                                    _diff_kill(cur_d32, sn16)
                                     if not is_32_st:
                                         _diff_set_rel(cur_d64, sn, ("r", sr), 0, False)
                                     else:
@@ -3041,6 +3465,30 @@ def scan_avx512_hot_loop_zmm_spills(
                                         cur_ubs[skey] = cur_ub[sr]
                                     else:
                                         cur_ubs.pop(skey, None)
+                                    if f"{sr}:16" in cur_ub and (len(cur_ubs) < 64 or skey16 in cur_ubs):
+                                        cur_ubs[skey16] = cur_ub[f"{sr}:16"]
+                                    else:
+                                        cur_ubs.pop(skey16, None)
+                                    if sr in cur_lb and (len(cur_lbs) < 64 or skey in cur_lbs):
+                                        cur_lbs[skey] = cur_lb[sr]
+                                    else:
+                                        cur_lbs.pop(skey, None)
+                                    if f"{sr}:16" in cur_lb and (len(cur_lbs) < 64 or skey16 in cur_lbs):
+                                        cur_lbs[skey16] = cur_lb[f"{sr}:16"]
+                                    else:
+                                        cur_lbs.pop(skey16, None)
+                                    if sr in cur_mu and (len(cur_mus) < 64 or skey in cur_mus):
+                                        cur_mus[skey] = cur_mu[sr]
+                                    else:
+                                        cur_mus.pop(skey, None)
+                                    if sr in cur_cub and (len(cur_cubs) < 64 or skey in cur_cubs):
+                                        cur_cubs[skey] = cur_cub[sr]
+                                    else:
+                                        cur_cubs.pop(skey, None)
+                                    if f"{sr}:16" in cur_cub and (len(cur_cubs) < 64 or skey16 in cur_cubs):
+                                        cur_cubs[skey16] = cur_cub[f"{sr}:16"]
+                                    else:
+                                        cur_cubs.pop(skey16, None)
                                     if sr in cur_sp and (len(cur_sps) < 64 or skey in cur_sps):
                                         cur_sps[skey] = cur_sp[sr]
                                     else:
@@ -3048,28 +3496,96 @@ def scan_avx512_hot_loop_zmm_spills(
                                 elif si_st is not None:
                                     _diff_kill(cur_d64, sn)
                                     _diff_kill(cur_d32, sn)
+                                    _diff_kill(cur_d32, sn16)
                                     if len(cur_os) < 64 or skey in cur_os:
                                         cur_os[skey] = frozenset()
                                     if 0 <= si_st <= _UB_MAX and (len(cur_ubs) < 64 or skey in cur_ubs):
                                         cur_ubs[skey] = si_st
                                     else:
                                         cur_ubs.pop(skey, None)
+                                    if 1 <= si_st <= _UB_MAX and (len(cur_lbs) < 64 or skey in cur_lbs):
+                                        cur_lbs[skey] = si_st
+                                    else:
+                                        cur_lbs.pop(skey, None)
+                                    m_st = _pow2_div(si_st)
+                                    if m_st >= 2 and (len(cur_mus) < 64 or skey in cur_mus):
+                                        cur_mus[skey] = m_st
+                                    else:
+                                        cur_mus.pop(skey, None)
+                                    cur_ubs.pop(skey16, None)
+                                    cur_lbs.pop(skey16, None)
+                                    cur_cubs.pop(skey, None)
+                                    cur_cubs.pop(skey16, None)
                                     cur_sps.pop(skey, None)
                                 else:
                                     _diff_kill(cur_d64, sn)
                                     _diff_kill(cur_d32, sn)
+                                    _diff_kill(cur_d32, sn16)
                                     cur_os[skey] = None
                                     cur_ubs.pop(skey, None)
+                                    cur_ubs.pop(skey16, None)
+                                    cur_lbs.pop(skey, None)
+                                    cur_lbs.pop(skey16, None)
+                                    cur_mus.pop(skey, None)
+                                    cur_cubs.pop(skey, None)
+                                    cur_cubs.pop(skey16, None)
                                     cur_sps.pop(skey, None)
                     elif dst is not None:
                         is_32 = _is_x86_32bit_op(ml, parts[-1] if parts else None)
                         dn = ("r", dst)
-                        old_dst_ub = cur_ub.pop(dst, None)
+                        old_dst_ub, old_dst_ub_w = _pop_ub_all(cur_ub, dst)
+                        old_dst_ub16 = old_dst_ub_w.get(16)
+                        old_dst_lb, old_dst_lb_w = _pop_ub_all(cur_lb, dst)
+                        old_dst_lb16 = old_dst_lb_w.get(16)
+                        old_dst_cub, old_dst_cub_w = _pop_cub_all(dst)
+                        old_dst_msrc = cur_msrc.pop(dst, None)
+                        _kill_cub_dep(dst)
+                        old_dst_mu = cur_mu.pop(dst, 1)
                         old_dst_sp = cur_sp.pop(dst, None)
-                        if ml in ("mov", "movq", "movl", "movabs", "movabsq") and len(parts) == 2:
+                        if ml in ("mov", "movq", "movl", "movw", "movabs", "movabsq") and len(parts) == 2:
                             sr = _norm_x86_gpr(parts[0])
                             si = _parse_x86_imm(parts[0])
-                            if sr is not None:
+                            mov_bits = _x86_op_bitwidth(ml, parts[-1])
+                            if mov_bits == 16:
+                                _diff_kill(cur_d64, dn)
+                                _diff_kill(cur_d32, dn)
+                                if sr is not None:
+                                    sr_ub_f = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                    sr_ub16 = old_dst_ub16 if sr == dst else cur_ub.get(f"{sr}:16")
+                                    if sr_ub16 is None and sr_ub_f is not None and sr_ub_f <= 0xFFFF:
+                                        sr_ub16 = sr_ub_f
+                                    if sr_ub16 is not None:
+                                        cur_ub[f"{dst}:16"] = sr_ub16
+                                    sr_lb16 = old_dst_lb16 if sr == dst else cur_lb.get(f"{sr}:16")
+                                    if sr_lb16 is None and sr_ub_f is not None and sr_ub_f <= 0xFFFF:
+                                        sr_lb_f = old_dst_lb if sr == dst else cur_lb.get(sr)
+                                        if sr_lb_f is not None:
+                                            sr_lb16 = sr_lb_f
+                                    if sr_lb16 is not None:
+                                        cur_lb[f"{dst}:16"] = sr_lb16
+                                elif si is not None and 0 <= (si & 0xFFFF) <= 0xFFFF:
+                                    cur_ub[f"{dst}:16"] = si & 0xFFFF
+                                    if (si & 0xFFFF) >= 1:
+                                        cur_lb[f"{dst}:16"] = si & 0xFFFF
+                                else:
+                                    m_src16 = _parse_x86_mem_operand(parts[0])
+                                    skey16_r = _resolve_x86_exact_slot(m_src16, exact_in[idx], const_in[idx])
+                                    if skey16_r is not None:
+                                        c16_m = []
+                                        if (skey16_r[0], skey16_r[1], 16) in cur_ubs:
+                                            c16_m.append(cur_ubs[(skey16_r[0], skey16_r[1], 16)])
+                                        if skey16_r in cur_ubs and cur_ubs[skey16_r] <= 0xFFFF:
+                                            c16_m.append(cur_ubs[skey16_r])
+                                        if c16_m:
+                                            cur_ub[f"{dst}:16"] = min(c16_m)
+                                        c16_l = []
+                                        if (skey16_r[0], skey16_r[1], 16) in cur_lbs:
+                                            c16_l.append(cur_lbs[(skey16_r[0], skey16_r[1], 16)])
+                                        if skey16_r in cur_lbs and skey16_r in cur_ubs and cur_ubs[skey16_r] <= 0xFFFF:
+                                            c16_l.append(cur_lbs[skey16_r])
+                                        if c16_l:
+                                            cur_lb[f"{dst}:16"] = max(c16_l)
+                            elif sr is not None:
                                 if not is_32:
                                     _diff_set_rel(cur_d64, dn, ("r", sr), 0, False)
                                 else:
@@ -3080,6 +3596,47 @@ def scan_avx512_hot_loop_zmm_spills(
                                     cur_ub[dst] = cur_ub[sr]
                                 elif sr == dst and old_dst_ub is not None:
                                     cur_ub[dst] = old_dst_ub
+                                sr_w_map = old_dst_ub_w if sr == dst else {
+                                    int(kk[len(sr) + 1:]): vv
+                                    for kk, vv in cur_ub.items()
+                                    if kk.startswith(f"{sr}:")
+                                }
+                                sr_lw_map = old_dst_lb_w if sr == dst else {
+                                    int(kk[len(sr) + 1:]): vv
+                                    for kk, vv in cur_lb.items()
+                                    if kk.startswith(f"{sr}:")
+                                }
+                                if is_32 and 32 in sr_w_map and sr_w_map[32] <= _UB_MAX:
+                                    cur_ub[dst] = min(cur_ub[dst], sr_w_map[32]) if dst in cur_ub else sr_w_map[32]
+                                    if 32 in sr_lw_map and sr_lw_map[32] > 0:
+                                        cur_lb[dst] = max(cur_lb.get(dst, 0), sr_lw_map[32])
+                                for wb_k, wb_v in sr_w_map.items():
+                                    if not (is_32 and wb_k >= 32):
+                                        cur_ub[f"{dst}:{wb_k}"] = wb_v
+                                if sr in cur_lb:
+                                    cur_lb[dst] = max(cur_lb.get(dst, 0), cur_lb[sr])
+                                elif sr == dst and old_dst_lb is not None:
+                                    cur_lb[dst] = max(cur_lb.get(dst, 0), old_dst_lb)
+                                for wb_k, wb_v in sr_lw_map.items():
+                                    if not (is_32 and wb_k >= 32):
+                                        cur_lb[f"{dst}:{wb_k}"] = wb_v
+                                sr_mu_v = old_dst_mu if sr == dst else cur_mu.get(sr, 1)
+                                if sr_mu_v >= 2:
+                                    cur_mu[dst] = sr_mu_v
+                                sr_cub_v = old_dst_cub if sr == dst else cur_cub.get(sr)
+                                if sr_cub_v is not None and sr_cub_v[0] != dst and not sr_cub_v[0].startswith(f"{dst}:"):
+                                    cur_cub[dst] = sr_cub_v
+                                sr_msrc_v = old_dst_msrc if sr == dst else cur_msrc.get(sr)
+                                if sr_msrc_v is not None and sr_msrc_v[0] != dst:
+                                    cur_msrc[dst] = sr_msrc_v
+                                sr_cubw_v = old_dst_cub_w if sr == dst else {
+                                    int(kk[len(sr) + 1:]): vv
+                                    for kk, vv in cur_cub.items()
+                                    if kk.startswith(f"{sr}:")
+                                }
+                                for wb_k, wb_v in sr_cubw_v.items():
+                                    if wb_v[0] != dst and not wb_v[0].startswith(f"{dst}:") and not (is_32 and wb_k >= 32):
+                                        cur_cub[f"{dst}:{wb_k}"] = wb_v
                                 if sr in cur_sp:
                                     cur_sp[dst] = cur_sp[sr]
                                 elif sr == dst and old_dst_sp is not None:
@@ -3090,6 +3647,11 @@ def scan_avx512_hot_loop_zmm_spills(
                                 cur_o[dst] = frozenset()
                                 if 0 <= si <= _UB_MAX:
                                     cur_ub[dst] = si
+                                if 1 <= si <= _UB_MAX:
+                                    cur_lb[dst] = si
+                                m_imm = _pow2_div(si)
+                                if m_imm >= 2:
+                                    cur_mu[dst] = m_imm
                             else:
                                 m_src = _parse_x86_mem_operand(parts[0])
                                 skey = _resolve_x86_exact_slot(m_src, exact_in[idx], const_in[idx])
@@ -3108,6 +3670,22 @@ def scan_avx512_hot_loop_zmm_spills(
                                         cur_o[dst] = None
                                     if skey in cur_ubs:
                                         cur_ub[dst] = cur_ubs[skey]
+                                    if (skey[0], skey[1], 16) in cur_ubs:
+                                        cur_ub[f"{dst}:16"] = cur_ubs[(skey[0], skey[1], 16)]
+                                    if skey in cur_lbs:
+                                        cur_lb[dst] = cur_lbs[skey]
+                                    if (skey[0], skey[1], 16) in cur_lbs:
+                                        cur_lb[f"{dst}:16"] = cur_lbs[(skey[0], skey[1], 16)]
+                                    if skey in cur_mus:
+                                        cur_mu[dst] = cur_mus[skey]
+                                    if skey in cur_cubs:
+                                        scub = cur_cubs[skey]
+                                        if scub[0] != dst and not scub[0].startswith(f"{dst}:"):
+                                            cur_cub[dst] = scub
+                                    if (skey[0], skey[1], 16) in cur_cubs:
+                                        scub16 = cur_cubs[(skey[0], skey[1], 16)]
+                                        if scub16[0] != dst and not scub16[0].startswith(f"{dst}:"):
+                                            cur_cub[f"{dst}:16"] = scub16
                                     if skey in cur_sps:
                                         cur_sp[dst] = cur_sps[skey]
                                 else:
@@ -3130,16 +3708,80 @@ def scan_avx512_hot_loop_zmm_spills(
                             if ml in ("movzbl", "movzbq", "movsbl", "movsbq"):
                                 cur_o[dst] = None
                                 if ml in ("movzbl", "movzbq"):
-                                    cur_ub[dst] = 0xFF
+                                    if sr is not None:
+                                        s_ub8 = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                    else:
+                                        m_src8 = _parse_x86_mem_operand(parts[0])
+                                        skey8 = _resolve_x86_exact_slot(m_src8, exact_in[idx], const_in[idx])
+                                        s_ub8 = cur_ubs.get(skey8) if skey8 is not None else None
+                                    cur_ub[dst] = min(0xFF, s_ub8) if s_ub8 is not None else 0xFF
                             else:
                                 if ml in ("movzwl", "movzwq"):
-                                    cur_ub[dst] = 0xFFFF
+                                    cands16 = [0xFFFF]
+                                    cands16_lb: List[int] = []
+                                    if sr is not None:
+                                        s_ub_w = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                        s_ub16_w = old_dst_ub16 if sr == dst else cur_ub.get(f"{sr}:16")
+                                        s_lb_w = old_dst_lb if sr == dst else cur_lb.get(sr)
+                                        s_lb16_w = old_dst_lb16 if sr == dst else cur_lb.get(f"{sr}:16")
+                                        if s_ub_w is not None:
+                                            cands16.append(s_ub_w)
+                                        if s_ub16_w is not None:
+                                            cands16.append(s_ub16_w)
+                                        if s_lb16_w is not None:
+                                            cands16_lb.append(s_lb16_w)
+                                        if s_lb_w is not None and s_ub_w is not None and s_ub_w <= 0xFFFF:
+                                            cands16_lb.append(s_lb_w)
+                                        sr_w_zw = old_dst_ub_w if sr == dst else {
+                                            int(kk[len(sr) + 1:]): vv
+                                            for kk, vv in cur_ub.items()
+                                            if kk.startswith(f"{sr}:")
+                                        }
+                                        sr_lw_zw = old_dst_lb_w if sr == dst else {
+                                            int(kk[len(sr) + 1:]): vv
+                                            for kk, vv in cur_lb.items()
+                                            if kk.startswith(f"{sr}:")
+                                        }
+                                        for wb_k, wb_v in sr_w_zw.items():
+                                            if wb_k > 16 and wb_v <= 0xFFFF:
+                                                cands16.append(wb_v)
+                                                if wb_k in sr_lw_zw and sr_lw_zw[wb_k] > 0:
+                                                    cands16_lb.append(sr_lw_zw[wb_k])
+                                        sr_mu_w = old_dst_mu if sr == dst else cur_mu.get(sr, 1)
+                                        if sr_mu_w >= 2:
+                                            cur_mu[dst] = sr_mu_w
+                                    else:
+                                        m_src_w = _parse_x86_mem_operand(parts[0])
+                                        skey_w = _resolve_x86_exact_slot(m_src_w, exact_in[idx], const_in[idx])
+                                        if skey_w is not None:
+                                            if skey_w in cur_ubs:
+                                                cands16.append(cur_ubs[skey_w])
+                                            if (skey_w[0], skey_w[1], 16) in cur_ubs:
+                                                cands16.append(cur_ubs[(skey_w[0], skey_w[1], 16)])
+                                            if (skey_w[0], skey_w[1], 16) in cur_lbs:
+                                                cands16_lb.append(cur_lbs[(skey_w[0], skey_w[1], 16)])
+                                            if skey_w in cur_lbs and skey_w in cur_ubs and cur_ubs[skey_w] <= 0xFFFF:
+                                                cands16_lb.append(cur_lbs[skey_w])
+                                            if skey_w in cur_mus:
+                                                cur_mu[dst] = cur_mus[skey_w]
+                                    cur_ub[dst] = min(cands16)
+                                    if cands16_lb:
+                                        cur_lb[dst] = max(cands16_lb)
                                 if sr is not None:
                                     cur_o[dst] = cur_o.get(sr)
                                     if ml in ("movslq", "movsxd", "movzlq"):
                                         s_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                        s_lb = old_dst_lb if sr == dst else cur_lb.get(sr)
                                         if s_ub is not None:
                                             cur_ub[dst] = s_ub
+                                        if s_lb is not None and (ml == "movzlq" or (s_ub is not None and s_ub <= 0x7FFFFFFF)):
+                                            cur_lb[dst] = s_lb
+                                        sr_mu_e = old_dst_mu if sr == dst else cur_mu.get(sr, 1)
+                                        if sr_mu_e >= 2:
+                                            cur_mu[dst] = sr_mu_e
+                                        sr_cub_e = old_dst_cub if sr == dst else cur_cub.get(sr)
+                                        if sr_cub_e is not None and sr_cub_e[0] != dst and not sr_cub_e[0].startswith(f"{dst}:"):
+                                            cur_cub[dst] = sr_cub_e
                                 else:
                                     m_src = _parse_x86_mem_operand(parts[0])
                                     skey = _resolve_x86_exact_slot(m_src, exact_in[idx], const_in[idx])
@@ -3150,8 +3792,17 @@ def scan_avx512_hot_loop_zmm_spills(
                                             cur_o[dst] = frozenset({f"sarg:{skey[1]}"})
                                         else:
                                             cur_o[dst] = None
-                                        if ml in ("movslq", "movsxd", "movzlq") and skey in cur_ubs:
-                                            cur_ub[dst] = cur_ubs[skey]
+                                        if ml in ("movslq", "movsxd", "movzlq"):
+                                            if skey in cur_ubs:
+                                                cur_ub[dst] = cur_ubs[skey]
+                                            if skey in cur_lbs and (ml == "movzlq" or (skey in cur_ubs and cur_ubs[skey] <= 0x7FFFFFFF)):
+                                                cur_lb[dst] = cur_lbs[skey]
+                                            if skey in cur_mus:
+                                                cur_mu[dst] = cur_mus[skey]
+                                            if skey in cur_cubs:
+                                                scub_e = cur_cubs[skey]
+                                                if scub_e[0] != dst and not scub_e[0].startswith(f"{dst}:"):
+                                                    cur_cub[dst] = scub_e
                                     elif m_src is not None and m_src[1] != "rip" and (
                                         (m_src[1] is None or m_src[1] not in in_sets[idx])
                                         and (m_src[2] is None or m_src[2] not in in_sets[idx])
@@ -3203,12 +3854,74 @@ def scan_avx512_hot_loop_zmm_spills(
                                 cur_o[dst] = u_o
                                 mb_ub = old_dst_ub if mb == dst else (cur_ub.get(mb) if mb is not None else 0)
                                 mi_ub = old_dst_ub if mi == dst else (cur_ub.get(mi) if mi is not None else 0)
+                                mb_lb = old_dst_lb if mb == dst else (cur_lb.get(mb) if mb is not None else 0)
+                                mi_lb = old_dst_lb if mi == dst else (cur_lb.get(mi) if mi is not None else 0)
+                                mb_mu = old_dst_mu if mb == dst else (cur_mu.get(mb, 1) if mb is not None else 256)
+                                mi_mu = old_dst_mu if mi == dst else (cur_mu.get(mi, 1) if mi is not None else 256)
                                 mb_sp = old_dst_sp if mb == dst else (cur_sp.get(mb) if mb is not None else None)
+                                m_terms_l: List[int] = []
+                                if mb is not None:
+                                    m_terms_l.append(mb_mu)
+                                if mi is not None:
+                                    m_terms_l.append(min(256, mi_mu * ms))
+                                if md != 0:
+                                    m_terms_l.append(_pow2_div(md))
+                                if m_terms_l:
+                                    m_res_l = min(m_terms_l)
+                                    if m_res_l >= 2:
+                                        cur_mu[dst] = m_res_l
                                 if mb_ub is not None and mi_ub is not None and md >= 0:
                                     nv_ub = mb_ub + mi_ub * ms + md
                                     if 0 <= nv_ub <= _UB_MAX:
                                         cur_ub[dst] = nv_ub
+                                        nv_lb = (mb_lb or 0) + (mi_lb or 0) * ms + md
+                                        if nv_lb > 0:
+                                            cur_lb[dst] = min(_UB_MAX, nv_lb)
+                                elif (
+                                    mb is not None
+                                    and mb_ub is not None
+                                    and mi is None
+                                    and -64 <= md < 0
+                                    and mb_ub >= -md
+                                ):
+                                    if mb_lb is not None and mb_lb >= -md:
+                                        cur_ub[dst] = mb_ub + md
+                                        if mb_lb + md > 0:
+                                            cur_lb[dst] = mb_lb + md
+                                    elif mb != dst:
+                                        cur_cub[dst] = (mb, -md, mb_ub + md)
+                                elif mb is not None and mb_ub is None and mi is None and md >= 0:
+                                    mb_cub = old_dst_cub if mb == dst else cur_cub.get(mb)
+                                    if mb_cub is not None and mb_cub[0] != dst and not mb_cub[0].startswith(f"{dst}:") and mb_cub[2] + md <= _UB_MAX:
+                                        cur_cub[dst] = (mb_cub[0], mb_cub[1], mb_cub[2] + md)
+                                    mb_wmap = old_dst_ub_w if mb == dst else {
+                                        int(kk[len(mb) + 1:]): vv
+                                        for kk, vv in cur_ub.items()
+                                        if kk.startswith(f"{mb}:")
+                                    }
+                                    mb_lwmap = old_dst_lb_w if mb == dst else {
+                                        int(kk[len(mb) + 1:]): vv
+                                        for kk, vv in cur_lb.items()
+                                        if kk.startswith(f"{mb}:")
+                                    }
+                                    for wb_k, wb_v in mb_wmap.items():
+                                        nv = wb_v + md
+                                        if wb_k <= 24 and 0 <= nv < (1 << wb_k):
+                                            cur_ub[f"{dst}:{wb_k}"] = nv
+                                            nv_wlb = mb_lwmap.get(wb_k, 0) + md
+                                            if nv_wlb > 0:
+                                                cur_lb[f"{dst}:{wb_k}"] = nv_wlb
+                                    if mb_sp is not None and mb_sp[1] + md <= _UB_MAX:
+                                        cur_sp[dst] = (mb_sp[0], mb_sp[1] + md)
                                 elif mb is not None and mb_ub is None and mi is not None and mi_ub is not None and md >= 0:
+                                    mb_c_m = const_in[idx].get(mb)
+                                    if not is_32 and md == 0 and mb_c_m is not None and mb_c_m >= 0xFFFFFFC0 and mi_lb is not None:
+                                        k_ml = (mb_c_m + 64).bit_length() - 1
+                                        d_ml = (1 << k_ml) - mb_c_m
+                                        if 32 <= k_ml <= 44 and 1 <= d_ml <= 64 and mi_lb * ms >= d_ml and mi_ub * ms >= d_ml and (mi_ub * ms - d_ml) <= _UB_MAX:
+                                            cur_ub[f"{dst}:{k_ml}"] = mi_ub * ms - d_ml
+                                            if mi_lb * ms > d_ml:
+                                                cur_lb[f"{dst}:{k_ml}"] = mi_lb * ms - d_ml
                                     sp_v = mi_ub * ms + md
                                     if mb_sp is not None:
                                         if mb_sp[1] + sp_v <= _UB_MAX:
@@ -3225,71 +3938,225 @@ def scan_avx512_hot_loop_zmm_spills(
                                     bo = cur_o.get(mi)
                                     if bo is not None and bool(bo) and sp_v <= _UB_MAX:
                                         cur_sp[dst] = (bo, sp_v)
+                                elif mb is None and mi is not None and mi_ub is None and ms in (1, 2, 4, 8) and md >= 0:
+                                    sh_l = {1: 0, 2: 1, 4: 2, 8: 3}[ms]
+                                    mi_wmap = old_dst_ub_w if mi == dst else {
+                                        int(kk[len(mi) + 1:]): vv
+                                        for kk, vv in cur_ub.items()
+                                        if kk.startswith(f"{mi}:")
+                                    }
+                                    mi_lwmap = old_dst_lb_w if mi == dst else {
+                                        int(kk[len(mi) + 1:]): vv
+                                        for kk, vv in cur_lb.items()
+                                        if kk.startswith(f"{mi}:")
+                                    }
+                                    for wb_k, wb_v in mi_wmap.items():
+                                        nw = wb_k + sh_l
+                                        nv = wb_v * ms + md
+                                        if nw <= 24 and 0 <= nv < (1 << nw):
+                                            cur_ub[f"{dst}:{nw}"] = nv
+                                            nv_wlb = mi_lwmap.get(wb_k, 0) * ms + md
+                                            if nv_wlb > 0:
+                                                cur_lb[f"{dst}:{nw}"] = nv_wlb
+                                elif mi is None and mb is not None and mb_ub is None and md >= 0:
+                                    mb_wmap = old_dst_ub_w if mb == dst else {
+                                        int(kk[len(mb) + 1:]): vv
+                                        for kk, vv in cur_ub.items()
+                                        if kk.startswith(f"{mb}:")
+                                    }
+                                    mb_lwmap = old_dst_lb_w if mb == dst else {
+                                        int(kk[len(mb) + 1:]): vv
+                                        for kk, vv in cur_lb.items()
+                                        if kk.startswith(f"{mb}:")
+                                    }
+                                    for wb_k, wb_v in mb_wmap.items():
+                                        nv = wb_v + md
+                                        if wb_k <= 24 and 0 <= nv < (1 << wb_k):
+                                            cur_ub[f"{dst}:{wb_k}"] = nv
+                                            nv_wlb = mb_lwmap.get(wb_k, 0) + md
+                                            if nv_wlb > 0:
+                                                cur_lb[f"{dst}:{wb_k}"] = nv_wlb
+                                elif mi is None and mb is not None and mb_ub is None and -64 <= md < 0:
+                                    mb_wmap = old_dst_ub_w if mb == dst else {
+                                        int(kk[len(mb) + 1:]): vv
+                                        for kk, vv in cur_ub.items()
+                                        if kk.startswith(f"{mb}:")
+                                    }
+                                    mb_lwmap = old_dst_lb_w if mb == dst else {
+                                        int(kk[len(mb) + 1:]): vv
+                                        for kk, vv in cur_lb.items()
+                                        if kk.startswith(f"{mb}:")
+                                    }
+                                    for wb_k, wb_v in mb_wmap.items():
+                                        wb_lb = mb_lwmap.get(wb_k, 0)
+                                        if wb_lb >= -md and wb_v >= -md:
+                                            cur_ub[f"{dst}:{wb_k}"] = wb_v + md
+                                            if wb_lb + md > 0:
+                                                cur_lb[f"{dst}:{wb_k}"] = wb_lb + md
+                                        elif wb_k == 16 and mb != dst and wb_v >= -md:
+                                            cur_cub[f"{dst}:16"] = (f"{mb}:16", -md, wb_v + md)
                             else:
                                 cur_o[dst] = None
                             if not set_rel:
                                 _diff_kill(cur_d64, dn)
                                 _diff_kill(cur_d32, dn)
-                        elif ml in ("add", "addq", "addl") and len(parts) == 2:
+                        elif ml in ("add", "addq", "addl", "addw") and len(parts) == 2:
                             sr = _norm_x86_gpr(parts[0])
                             si = _parse_x86_imm(parts[0])
-                            delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
-                            if delta is not None:
-                                if not is_32:
-                                    _diff_shift(cur_d64, dn, delta, False)
-                                else:
-                                    _diff_kill(cur_d64, dn)
-                                _diff_shift(cur_d32, dn, delta, True)
-                            elif sr is not None and const_in[idx].get(dst) is not None:
-                                dc_v = const_in[idx][dst]
-                                assert dc_v is not None
-                                if not is_32:
-                                    _diff_set_rel(cur_d64, dn, ("r", sr), dc_v, False)
-                                else:
-                                    _diff_kill(cur_d64, dn)
-                                _diff_set_rel(cur_d32, dn, ("r", sr), dc_v, True)
-                            else:
+                            dst_bits_add = _x86_op_bitwidth(ml, parts[-1])
+                            if dst_bits_add == 16:
                                 _diff_kill(cur_d64, dn)
                                 _diff_kill(cur_d32, dn)
-                            old_dst_o = cur_o.get(dst)
-                            if sr is not None:
-                                cur_o[dst] = _orig_union(old_dst_o, cur_o.get(sr))
-                                sr_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
-                                if old_dst_ub is not None and sr_ub is not None:
-                                    if old_dst_ub + sr_ub <= _UB_MAX:
-                                        cur_ub[dst] = old_dst_ub + sr_ub
-                                elif old_dst_ub is not None and sr_ub is None:
-                                    sr_sp = cur_sp.get(sr)
-                                    if sr_sp is not None and sr_sp[1] + old_dst_ub <= _UB_MAX:
-                                        cur_sp[dst] = (sr_sp[0], sr_sp[1] + old_dst_ub)
-                                    else:
-                                        bo = cur_o.get(sr)
-                                        if bo is not None and bool(bo):
-                                            cur_sp[dst] = (bo, old_dst_ub)
-                                elif old_dst_ub is None and sr_ub is not None:
-                                    if old_dst_sp is not None and old_dst_sp[1] + sr_ub <= _UB_MAX:
-                                        cur_sp[dst] = (old_dst_sp[0], old_dst_sp[1] + sr_ub)
-                                    elif old_dst_o is not None and bool(old_dst_o):
-                                        cur_sp[dst] = (old_dst_o, sr_ub)
-                            elif si is not None:
-                                si_s = _to_s32(si) if is_32 else _to_s64(si)
-                                if old_dst_ub is not None:
-                                    if si_s >= 0 and old_dst_ub + si_s <= _UB_MAX:
-                                        cur_ub[dst] = old_dst_ub + si_s
-                                    elif -64 <= si_s < 0 and old_dst_ub + si_s >= 0:
-                                        cur_ub[dst] = old_dst_ub + si_s
-                                elif old_dst_sp is not None and si_s >= 0 and old_dst_sp[1] + si_s <= _UB_MAX:
-                                    cur_sp[dst] = (old_dst_sp[0], old_dst_sp[1] + si_s)
+                                if si is not None:
+                                    si_s16 = ((si & 0xFFFF) ^ 0x8000) - 0x8000
+                                    u16_a = old_dst_ub16 if old_dst_ub16 is not None else (
+                                        old_dst_ub if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else None
+                                    )
+                                    l16_a = old_dst_lb16 if old_dst_lb16 is not None else (
+                                        old_dst_lb if (old_dst_ub is not None and old_dst_ub <= 0xFFFF and old_dst_lb is not None) else 0
+                                    )
+                                    if u16_a is not None:
+                                        if si_s16 >= 0 and u16_a + si_s16 <= 0xFFFF:
+                                            cur_ub[f"{dst}:16"] = u16_a + si_s16
+                                            if l16_a + si_s16 > 0:
+                                                cur_lb[f"{dst}:16"] = l16_a + si_s16
+                                        elif -64 <= si_s16 < 0 and l16_a >= -si_s16 and u16_a + si_s16 >= 0:
+                                            cur_ub[f"{dst}:16"] = u16_a + si_s16
+                                            if l16_a + si_s16 > 0:
+                                                cur_lb[f"{dst}:16"] = l16_a + si_s16
+                                else:
+                                    cur_o[dst] = None
                             else:
-                                cur_o[dst] = None
-                        elif ml in ("sub", "subq", "subl") and len(parts) == 2:
+                                delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
+                                if delta is not None:
+                                    if not is_32:
+                                        _diff_shift(cur_d64, dn, delta, False)
+                                    else:
+                                        _diff_kill(cur_d64, dn)
+                                    _diff_shift(cur_d32, dn, delta, True)
+                                elif sr is not None and const_in[idx].get(dst) is not None:
+                                    dc_v = const_in[idx][dst]
+                                    assert dc_v is not None
+                                    if not is_32:
+                                        _diff_set_rel(cur_d64, dn, ("r", sr), dc_v, False)
+                                    else:
+                                        _diff_kill(cur_d64, dn)
+                                    _diff_set_rel(cur_d32, dn, ("r", sr), dc_v, True)
+                                else:
+                                    _diff_kill(cur_d64, dn)
+                                    _diff_kill(cur_d32, dn)
+                                old_dst_o = cur_o.get(dst)
+                                if sr is not None:
+                                    cur_o[dst] = _orig_union(old_dst_o, cur_o.get(sr))
+                                    sr_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                    sr_lb = old_dst_lb if sr == dst else cur_lb.get(sr)
+                                    sr_mu_a = old_dst_mu if sr == dst else cur_mu.get(sr, 1)
+                                    m_add_r = min(old_dst_mu, sr_mu_a)
+                                    if m_add_r >= 2:
+                                        cur_mu[dst] = m_add_r
+                                    if old_dst_ub is not None and sr_ub is not None:
+                                        if old_dst_ub + sr_ub <= _UB_MAX:
+                                            cur_ub[dst] = old_dst_ub + sr_ub
+                                            nlb_a = (old_dst_lb or 0) + (sr_lb or 0)
+                                            if nlb_a > 0:
+                                                cur_lb[dst] = min(_UB_MAX, nlb_a)
+                                    elif old_dst_ub is not None and sr_ub is None:
+                                        sr_c_m1 = const_in[idx].get(sr)
+                                        if not is_32 and sr_c_m1 is not None and sr_c_m1 >= 0xFFFFFFC0 and old_dst_lb is not None:
+                                            k_m1 = (sr_c_m1 + 64).bit_length() - 1
+                                            d_m1 = (1 << k_m1) - sr_c_m1
+                                            if 32 <= k_m1 <= 44 and 1 <= d_m1 <= 64 and old_dst_lb >= d_m1 and old_dst_ub >= d_m1:
+                                                cur_ub[f"{dst}:{k_m1}"] = old_dst_ub - d_m1
+                                                if old_dst_lb > d_m1:
+                                                    cur_lb[f"{dst}:{k_m1}"] = old_dst_lb - d_m1
+                                        sr_sp = cur_sp.get(sr)
+                                        if sr_sp is not None and sr_sp[1] + old_dst_ub <= _UB_MAX:
+                                            cur_sp[dst] = (sr_sp[0], sr_sp[1] + old_dst_ub)
+                                        else:
+                                            bo = cur_o.get(sr)
+                                            if bo is not None and bool(bo):
+                                                cur_sp[dst] = (bo, old_dst_ub)
+                                    elif old_dst_ub is None and sr_ub is not None:
+                                        dst_c_m1 = const_in[idx].get(dst)
+                                        if not is_32 and dst_c_m1 is not None and dst_c_m1 >= 0xFFFFFFC0 and sr_lb is not None:
+                                            k_m1 = (dst_c_m1 + 64).bit_length() - 1
+                                            d_m1 = (1 << k_m1) - dst_c_m1
+                                            if 32 <= k_m1 <= 44 and 1 <= d_m1 <= 64 and sr_lb >= d_m1 and sr_ub >= d_m1:
+                                                cur_ub[f"{dst}:{k_m1}"] = sr_ub - d_m1
+                                                if sr_lb > d_m1:
+                                                    cur_lb[f"{dst}:{k_m1}"] = sr_lb - d_m1
+                                        if old_dst_sp is not None and old_dst_sp[1] + sr_ub <= _UB_MAX:
+                                            cur_sp[dst] = (old_dst_sp[0], old_dst_sp[1] + sr_ub)
+                                        elif old_dst_o is not None and bool(old_dst_o):
+                                            cur_sp[dst] = (old_dst_o, sr_ub)
+                                elif si is not None:
+                                    si_s = _to_s32(si) if is_32 else _to_s64(si)
+                                    m_add_i = min(old_dst_mu, _pow2_div(si_s)) if si_s != 0 else old_dst_mu
+                                    if m_add_i >= 2:
+                                        cur_mu[dst] = m_add_i
+                                    if old_dst_ub is not None:
+                                        if si_s >= 0 and old_dst_ub + si_s <= _UB_MAX:
+                                            cur_ub[dst] = old_dst_ub + si_s
+                                            nlb_i = (old_dst_lb or 0) + si_s
+                                            if nlb_i > 0:
+                                                cur_lb[dst] = min(_UB_MAX, nlb_i)
+                                        elif -64 <= si_s < 0 and old_dst_ub + si_s >= 0:
+                                            if old_dst_lb is not None and old_dst_lb >= -si_s:
+                                                cur_ub[dst] = old_dst_ub + si_s
+                                                if old_dst_lb + si_s > 0:
+                                                    cur_lb[dst] = old_dst_lb + si_s
+                                            else:
+                                                eq_a = _find_eq_gpr(dst, is_32 or old_dst_ub <= 0xFFFFFFFF)
+                                                if eq_a is not None:
+                                                    cur_cub[dst] = (eq_a, -si_s, old_dst_ub + si_s)
+                                                elif old_dst_msrc is not None and old_dst_msrc[0] != dst and -si_s <= old_dst_msrc[1]:
+                                                    cur_cub[dst] = (old_dst_msrc[0], old_dst_msrc[1], old_dst_ub + si_s)
+                                    elif old_dst_sp is not None:
+                                        if si_s >= 0 and old_dst_sp[1] + si_s <= _UB_MAX:
+                                            cur_sp[dst] = (old_dst_sp[0], old_dst_sp[1] + si_s)
+                                        elif -4096 <= si_s < 0:
+                                            cur_sp[dst] = old_dst_sp
+                                    for wb_k, wb_v in old_dst_ub_w.items():
+                                        wb_lb = old_dst_lb_w.get(wb_k, 0)
+                                        if si_s >= 0 and wb_v + si_s < (1 << wb_k):
+                                            cur_ub[f"{dst}:{wb_k}"] = wb_v + si_s
+                                            if wb_lb + si_s > 0:
+                                                cur_lb[f"{dst}:{wb_k}"] = wb_lb + si_s
+                                        elif -64 <= si_s < 0 and wb_lb >= -si_s and wb_v + si_s >= 0:
+                                            cur_ub[f"{dst}:{wb_k}"] = wb_v + si_s
+                                            if wb_lb + si_s > 0:
+                                                cur_lb[f"{dst}:{wb_k}"] = wb_lb + si_s
+                                    if old_dst_cub is not None and si_s >= 0 and old_dst_cub[0] != dst and not old_dst_cub[0].startswith(f"{dst}:") and old_dst_cub[2] + si_s <= _UB_MAX:
+                                        cur_cub[dst] = (old_dst_cub[0], old_dst_cub[1], old_dst_cub[2] + si_s)
+                                else:
+                                    cur_o[dst] = None
+                        elif ml in ("sub", "subq", "subl", "subw") and len(parts) == 2:
                             sr = _norm_x86_gpr(parts[0])
                             si = _parse_x86_imm(parts[0])
-                            if sr == dst:
+                            dst_bits_sub = _x86_op_bitwidth(ml, parts[-1])
+                            if dst_bits_sub == 16:
+                                _diff_kill(cur_d64, dn)
+                                _diff_kill(cur_d32, dn)
+                                if si is not None:
+                                    si_s16 = ((si & 0xFFFF) ^ 0x8000) - 0x8000
+                                    u16_s = old_dst_ub16 if old_dst_ub16 is not None else (
+                                        old_dst_ub if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else None
+                                    )
+                                    l16_s = old_dst_lb16 if old_dst_lb16 is not None else (
+                                        old_dst_lb if (old_dst_ub is not None and old_dst_ub <= 0xFFFF and old_dst_lb is not None) else 0
+                                    )
+                                    if u16_s is not None and 0 <= si_s16 <= 64 and l16_s >= si_s16 and u16_s >= si_s16:
+                                        cur_ub[f"{dst}:16"] = u16_s - si_s16
+                                        if l16_s - si_s16 > 0:
+                                            cur_lb[f"{dst}:16"] = l16_s - si_s16
+                                else:
+                                    cur_o[dst] = None
+                            elif sr == dst:
                                 _diff_kill(cur_d64, dn)
                                 _diff_kill(cur_d32, dn)
                                 cur_o[dst] = frozenset()
                                 cur_ub[dst] = 0
+                                cur_mu[dst] = 256
                             else:
                                 delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
                                 known_diff = (
@@ -3323,69 +4190,308 @@ def scan_avx512_hot_loop_zmm_spills(
                                             cur_o[dst] = sym_d if sym_d else None
                                     else:
                                         cur_o[dst] = o_d
+                                    m_sub_r = min(old_dst_mu, cur_mu.get(sr, 1))
+                                    if m_sub_r >= 2:
+                                        cur_mu[dst] = m_sub_r
                                 elif si is None:
                                     cur_o[dst] = None
-                                elif old_dst_ub is not None:
+                                else:
                                     si_s = _to_s32(si) if is_32 else _to_s64(si)
-                                    if 0 <= si_s <= 64 and old_dst_ub >= si_s:
-                                        cur_ub[dst] = old_dst_ub - si_s
-                        elif ml in ("inc", "incq", "incl", "dec", "decq", "decl"):
+                                    m_sub_i = min(old_dst_mu, _pow2_div(si_s)) if si_s != 0 else old_dst_mu
+                                    if m_sub_i >= 2:
+                                        cur_mu[dst] = m_sub_i
+                                    if old_dst_ub is not None and 0 <= si_s <= 64 and old_dst_ub >= si_s:
+                                        if old_dst_lb is not None and old_dst_lb >= si_s:
+                                            cur_ub[dst] = old_dst_ub - si_s
+                                            if old_dst_lb - si_s > 0:
+                                                cur_lb[dst] = old_dst_lb - si_s
+                                        elif si_s > 0:
+                                            eq_s = _find_eq_gpr(dst, is_32 or old_dst_ub <= 0xFFFFFFFF)
+                                            if eq_s is not None:
+                                                cur_cub[dst] = (eq_s, si_s, old_dst_ub - si_s)
+                                            elif old_dst_msrc is not None and old_dst_msrc[0] != dst and si_s <= old_dst_msrc[1]:
+                                                cur_cub[dst] = (old_dst_msrc[0], old_dst_msrc[1], old_dst_ub - si_s)
+                                    for wb_k, wb_v in old_dst_ub_w.items():
+                                        wb_lb = old_dst_lb_w.get(wb_k, 0)
+                                        if 0 <= si_s <= 64 and wb_lb >= si_s and wb_v >= si_s:
+                                            cur_ub[f"{dst}:{wb_k}"] = wb_v - si_s
+                                            if wb_lb - si_s > 0:
+                                                cur_lb[f"{dst}:{wb_k}"] = wb_lb - si_s
+                                    if old_dst_sp is not None and 0 <= si_s <= 4096:
+                                        cur_sp[dst] = old_dst_sp
+                        elif ml in ("inc", "incq", "incl", "incw", "dec", "decq", "decl", "decw"):
                             delta = 1 if ml.startswith("inc") else -1
-                            if not is_32:
-                                _diff_shift(cur_d64, dn, delta, False)
-                            else:
+                            dst_bits_id = _x86_op_bitwidth(ml, parts[-1] if parts else "")
+                            if dst_bits_id == 16:
                                 _diff_kill(cur_d64, dn)
-                            _diff_shift(cur_d32, dn, delta, True)
-                            if old_dst_ub is not None:
-                                if delta == 1 and old_dst_ub + 1 <= _UB_MAX:
-                                    cur_ub[dst] = old_dst_ub + 1
-                                elif delta == -1 and old_dst_ub >= 1:
-                                    cur_ub[dst] = old_dst_ub - 1
+                                _diff_kill(cur_d32, dn)
+                                u16_i = old_dst_ub16 if old_dst_ub16 is not None else (
+                                    old_dst_ub if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else None
+                                )
+                                l16_i = old_dst_lb16 if old_dst_lb16 is not None else (
+                                    old_dst_lb if (old_dst_ub is not None and old_dst_ub <= 0xFFFF and old_dst_lb is not None) else 0
+                                )
+                                if u16_i is not None:
+                                    if delta == 1 and u16_i + 1 <= 0xFFFF:
+                                        cur_ub[f"{dst}:16"] = u16_i + 1
+                                        cur_lb[f"{dst}:16"] = l16_i + 1
+                                    elif delta == -1 and l16_i >= 1 and u16_i >= 1:
+                                        cur_ub[f"{dst}:16"] = u16_i - 1
+                                        if l16_i > 1:
+                                            cur_lb[f"{dst}:16"] = l16_i - 1
+                            else:
+                                eq_id = _find_eq_gpr(dst, is_32 or (old_dst_ub is not None and old_dst_ub <= 0xFFFFFFFF)) if delta == -1 else None
+                                if not is_32:
+                                    _diff_shift(cur_d64, dn, delta, False)
+                                else:
+                                    _diff_kill(cur_d64, dn)
+                                _diff_shift(cur_d32, dn, delta, True)
+                                if old_dst_ub is not None:
+                                    if delta == 1 and old_dst_ub + 1 <= _UB_MAX:
+                                        cur_ub[dst] = old_dst_ub + 1
+                                        cur_lb[dst] = min(_UB_MAX, (old_dst_lb or 0) + 1)
+                                    elif delta == -1 and old_dst_ub >= 1:
+                                        if old_dst_lb is not None and old_dst_lb >= 1:
+                                            cur_ub[dst] = old_dst_ub - 1
+                                            if old_dst_lb > 1:
+                                                cur_lb[dst] = old_dst_lb - 1
+                                        elif eq_id is not None:
+                                            cur_cub[dst] = (eq_id, 1, old_dst_ub - 1)
+                                        elif old_dst_msrc is not None and old_dst_msrc[0] != dst and 1 <= old_dst_msrc[1]:
+                                            cur_cub[dst] = (old_dst_msrc[0], old_dst_msrc[1], old_dst_ub - 1)
+                                for wb_k, wb_v in old_dst_ub_w.items():
+                                    wb_lb = old_dst_lb_w.get(wb_k, 0)
+                                    if delta == 1 and wb_v + 1 < (1 << wb_k):
+                                        cur_ub[f"{dst}:{wb_k}"] = wb_v + 1
+                                        cur_lb[f"{dst}:{wb_k}"] = wb_lb + 1
+                                    elif delta == -1 and wb_lb >= 1 and wb_v >= 1:
+                                        cur_ub[f"{dst}:{wb_k}"] = wb_v - 1
+                                        if wb_lb > 1:
+                                            cur_lb[f"{dst}:{wb_k}"] = wb_lb - 1
+                                if old_dst_cub is not None and delta == 1 and old_dst_cub[0] != dst and not old_dst_cub[0].startswith(f"{dst}:") and old_dst_cub[2] + 1 <= _UB_MAX:
+                                    cur_cub[dst] = (old_dst_cub[0], old_dst_cub[1], old_dst_cub[2] + 1)
                         elif ml in ("xor", "xorl", "xorq") and len(parts) == 2 and _norm_x86_gpr(parts[0]) == dst:
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
                             cur_o[dst] = frozenset()
                             cur_ub[dst] = 0
+                            cur_mu[dst] = 256
                         elif ml in ("shl", "shlq", "shll", "shlw", "sal", "salq", "sall", "shr", "shrq", "shrl", "shrw", "shrb", "sar", "sarq", "sarl", "sarw", "sarb"):
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
                             sh_imm = _parse_x86_imm(parts[0]) if len(parts) == 2 else 1
                             dst_bits = _x86_op_bitwidth(ml, parts[-1] if parts else "")
                             if ml.startswith(("shr", "sar")):
-                                if sh_imm is None or sh_imm >= 16:
+                                is_sar = ml.startswith("sar")
+                                if sh_imm is None:
                                     cur_o[dst] = None
                                 else:
+                                    if sh_imm >= 16:
+                                        cur_o[dst] = None
                                     if dst_bits == 8:
-                                        nb: Optional[int] = 0xFF >> sh_imm
+                                        if sh_imm < 8:
+                                            b8 = old_dst_ub if (old_dst_ub is not None and old_dst_ub <= 0xFF) else 0xFF
+                                            nb: Optional[int] = (b8 >> sh_imm) if (not is_sar or b8 <= 0x7F) else 0xFF
+                                        else:
+                                            nb = None
                                     elif dst_bits == 16:
-                                        nb = 0xFFFF >> sh_imm
+                                        if sh_imm < 16:
+                                            b16 = old_dst_ub16 if old_dst_ub16 is not None else (
+                                                old_dst_ub if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else 0xFFFF
+                                            )
+                                            nb = (b16 >> sh_imm) if (not is_sar or b16 <= 0x7FFF) else 0xFFFF
+                                            if not is_sar or b16 <= 0x7FFF:
+                                                l16_sh = old_dst_lb16 if old_dst_lb16 is not None else (
+                                                    old_dst_lb if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else None
+                                                )
+                                                if l16_sh is not None and (l16_sh >> sh_imm) > 0:
+                                                    cur_lb[f"{dst}:16"] = l16_sh >> sh_imm
+                                        else:
+                                            nb = None
                                     elif old_dst_ub is not None:
                                         nb = old_dst_ub >> sh_imm
-                                    elif is_32:
+                                        if (not is_sar or old_dst_ub <= 0x7FFFFFFF) and old_dst_lb is not None and (old_dst_lb >> sh_imm) > 0:
+                                            cur_lb[dst] = old_dst_lb >> sh_imm
+                                    elif is_32 and not is_sar and sh_imm < 32:
                                         nb = 0xFFFFFFFF >> sh_imm
+                                        if old_dst_lb is not None and (old_dst_lb >> sh_imm) > 0:
+                                            cur_lb[dst] = old_dst_lb >> sh_imm
                                     else:
                                         nb = None
+                                        if not is_sar and old_dst_lb is not None and (old_dst_lb >> sh_imm) > 0:
+                                            cur_lb[dst] = old_dst_lb >> sh_imm
+                                    if dst_bits != 8 and dst_bits != 16 and not is_sar and old_dst_ub_w:
+                                        max_k_sh = 32 if is_32 else 64
+                                        for wb_k, wb_v in old_dst_ub_w.items():
+                                            if wb_k <= max_k_sh and wb_k > sh_imm:
+                                                nw_sh = wb_k - sh_imm
+                                                nv_sh = wb_v >> sh_imm
+                                                wlb_sh = old_dst_lb_w.get(wb_k, 0) >> sh_imm
+                                                if is_32 and wb_k == 32:
+                                                    if nb is None or nv_sh < nb:
+                                                        nb = nv_sh
+                                                    if wlb_sh > 0:
+                                                        cur_lb[dst] = max(cur_lb.get(dst, 0), wlb_sh)
+                                                else:
+                                                    cur_ub[f"{dst}:{nw_sh}"] = nv_sh
+                                                    if wlb_sh > 0:
+                                                        cur_lb[f"{dst}:{nw_sh}"] = wlb_sh
+                                    if dst_bits != 8 and dst_bits != 16 and not is_sar and old_dst_cub is not None and old_dst_cub[0] != dst and not old_dst_cub[0].startswith(f"{dst}:"):
+                                        cur_cub[dst] = (old_dst_cub[0], old_dst_cub[1], old_dst_cub[2] >> sh_imm)
+                                    if dst_bits != 8 and dst_bits != 16 and (old_dst_mu >> sh_imm) >= 2:
+                                        cur_mu[dst] = old_dst_mu >> sh_imm
                                     if nb is not None and nb <= 16:
                                         cur_o[dst] = None
                                     if nb is not None and nb <= _UB_MAX:
-                                        cur_ub[dst] = nb
+                                        if dst_bits == 16:
+                                            cur_ub[f"{dst}:16"] = nb
+                                            if old_dst_ub is not None and old_dst_ub <= 0xFFFF:
+                                                cur_ub[dst] = nb
+                                                if f"{dst}:16" in cur_lb:
+                                                    cur_lb[dst] = cur_lb[f"{dst}:16"]
+                                        elif dst_bits == 8:
+                                            if old_dst_ub is not None and old_dst_ub <= 0xFF:
+                                                cur_ub[dst] = nb
+                                        else:
+                                            cur_ub[dst] = nb
                             elif sh_imm is not None and 1 <= sh_imm <= 24:
-                                if old_dst_ub is not None and (old_dst_ub << sh_imm) <= _UB_MAX:
+                                if dst_bits != 8 and dst_bits != 16:
+                                    cur_mu[dst] = min(256, old_dst_mu << sh_imm)
+                                if dst_bits == 16:
+                                    b16 = old_dst_ub16 if old_dst_ub16 is not None else (
+                                        old_dst_ub if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else None
+                                    )
+                                    l16_sl = old_dst_lb16 if old_dst_lb16 is not None else (
+                                        old_dst_lb if (old_dst_ub is not None and old_dst_ub <= 0xFFFF) else None
+                                    )
+                                    if b16 is not None and (b16 << sh_imm) <= 0xFFFF:
+                                        cur_ub[f"{dst}:16"] = b16 << sh_imm
+                                        if l16_sl is not None and (l16_sl << sh_imm) > 0:
+                                            cur_lb[f"{dst}:16"] = l16_sl << sh_imm
+                                        if old_dst_ub is not None and old_dst_ub <= 0xFFFF:
+                                            cur_ub[dst] = b16 << sh_imm
+                                            if l16_sl is not None and (l16_sl << sh_imm) > 0:
+                                                cur_lb[dst] = l16_sl << sh_imm
+                                elif old_dst_ub is not None and (old_dst_ub << sh_imm) <= _UB_MAX:
                                     cur_ub[dst] = old_dst_ub << sh_imm
+                                    if old_dst_lb is not None and (old_dst_lb << sh_imm) > 0:
+                                        cur_lb[dst] = min(_UB_MAX, old_dst_lb << sh_imm)
+                                elif old_dst_ub_w:
+                                    for wb_k, wb_v in old_dst_ub_w.items():
+                                        nw = wb_k + sh_imm
+                                        nv = wb_v << sh_imm
+                                        wlb_sl = old_dst_lb_w.get(wb_k, 0)
+                                        if is_32 and nw == 32 and nv <= _UB_MAX:
+                                            cur_ub[dst] = min(cur_ub[dst], nv) if dst in cur_ub else nv
+                                            if wlb_sl > 0:
+                                                cur_lb[dst] = max(cur_lb.get(dst, 0), min(_UB_MAX, wlb_sl << sh_imm))
+                                        elif nw <= (31 if is_32 else 44) and nv < (1 << nw):
+                                            cur_ub[f"{dst}:{nw}"] = nv
+                                            if wlb_sl > 0:
+                                                cur_lb[f"{dst}:{nw}"] = wlb_sl << sh_imm
+                                if dst_bits != 8 and dst_bits != 16 and old_dst_cub is not None and old_dst_cub[0] != dst and not old_dst_cub[0].startswith(f"{dst}:") and (old_dst_cub[2] << sh_imm) <= _UB_MAX:
+                                    cur_cub[dst] = (old_dst_cub[0], old_dst_cub[1], old_dst_cub[2] << sh_imm)
                             elif len(parts) == 2 and sh_imm is None:
                                 cur_o[dst] = None
                         elif ml in ("and", "andq", "andl", "andw", "andb") and len(parts) == 2:
+                            eq_and = _find_eq_gpr(dst, is_32 or (old_dst_ub is not None and old_dst_ub <= 0xFFFFFFFF))
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
                             si = _parse_x86_imm(parts[0])
+                            dst_bits_and = _x86_op_bitwidth(ml, parts[-1] if parts else "")
                             if si is not None:
                                 si_s = _to_s32(si) if is_32 else _to_s64(si)
                                 if 0 <= si_s <= 1024:
                                     cur_o[dst] = None
-                                if 0 <= si_s <= _UB_MAX:
-                                    cur_ub[dst] = min(old_dst_ub, si_s) if old_dst_ub is not None else si_s
-                                elif si_s < 0 and old_dst_ub is not None:
-                                    cur_ub[dst] = old_dst_ub
+                                if si_s >= 0:
+                                    eff_and_ub = old_dst_ub
+                                    eff_and_lb = old_dst_lb if (old_dst_ub is not None and old_dst_lb is not None) else 0
+                                    for wb_k, wb_v in old_dst_ub_w.items():
+                                        if si_s < (1 << wb_k):
+                                            eff_and_ub = wb_v if eff_and_ub is None else min(eff_and_ub, wb_v)
+                                            wlb_a = old_dst_lb_w.get(wb_k, 0)
+                                            if wlb_a > eff_and_lb:
+                                                eff_and_lb = wlb_a
+                                    if si_s <= _UB_MAX or (eff_and_ub is not None and min(eff_and_ub, si_s) <= _UB_MAX):
+                                        if dst_bits_and != 8 and dst_bits_and != 16:
+                                            m_and_p = _pow2_div(si_s) if si_s > 0 else 256
+                                            m_keep = old_dst_mu if (si_s & (old_dst_mu - 1)) == 0 else 1
+                                            m_new_a = max(m_keep, m_and_p)
+                                            if m_new_a >= 2:
+                                                cur_mu[dst] = m_new_a
+                                        and_nv = min(eff_and_ub, si_s) if eff_and_ub is not None else si_s
+                                        if and_nv <= 16:
+                                            cur_o[dst] = None
+                                        if dst_bits_and == 16:
+                                            cur_ub[f"{dst}:16"] = min(and_nv, 0xFFFF)
+                                            if old_dst_ub is not None and old_dst_ub <= 0xFFFF:
+                                                cur_ub[dst] = min(and_nv, 0xFFFF)
+                                        elif dst_bits_and != 8 or (old_dst_ub is not None and old_dst_ub <= 0xFF):
+                                            cur_ub[dst] = and_nv
+                                        if si_s > 0 and eff_and_ub is not None:
+                                            m_low = si_s & -si_s
+                                            hi_mask = si_s | (m_low - 1)
+                                            if ((hi_mask + 1) & hi_mask) == 0 and eff_and_ub <= hi_mask:
+                                                if dst_bits_and != 8 and dst_bits_and != 16 and eq_and is not None and m_low <= _UB_MAX:
+                                                    cur_msrc[dst] = (eq_and, m_low)
+                                                if eff_and_lb > 0:
+                                                    nlb_and = eff_and_lb & ~(m_low - 1)
+                                                    if nlb_and > 0:
+                                                        if dst_bits_and == 16:
+                                                            cur_lb[f"{dst}:16"] = min(nlb_and, 0xFFFF)
+                                                            if old_dst_ub is not None and old_dst_ub <= 0xFFFF:
+                                                                cur_lb[dst] = min(nlb_and, 0xFFFF)
+                                                        elif dst_bits_and != 8:
+                                                            cur_lb[dst] = nlb_and
+                                elif si_s < 0:
+                                    m_neg = -si_s
+                                    is_p2_neg = m_neg > 0 and (m_neg & (m_neg - 1)) == 0
+                                    if is_p2_neg and dst_bits_and != 8 and dst_bits_and != 16:
+                                        cur_mu[dst] = max(old_dst_mu, min(256, m_neg))
+                                        if eq_and is not None and m_neg <= _UB_MAX:
+                                            cur_msrc[dst] = (eq_and, m_neg)
+                                    if old_dst_ub is not None:
+                                        if is_p2_neg:
+                                            cur_ub[dst] = old_dst_ub & ~(m_neg - 1)
+                                            if old_dst_lb is not None:
+                                                nlb_n = old_dst_lb & ~(m_neg - 1)
+                                                if nlb_n > 0:
+                                                    cur_lb[dst] = nlb_n
+                                        else:
+                                            cur_ub[dst] = old_dst_ub
+                                    elif old_dst_ub_w:
+                                        for wb_k, wb_v in old_dst_ub_w.items():
+                                            if dst_bits_and == 16 and wb_k != 16:
+                                                continue
+                                            if is_32 and dst_bits_and == 32 and wb_k == 32 and wb_v <= _UB_MAX:
+                                                nv32 = (wb_v & ~(m_neg - 1)) if is_p2_neg else wb_v
+                                                cur_ub[dst] = nv32
+                                                if nv32 <= 16:
+                                                    cur_o[dst] = None
+                                                wlb_n32 = old_dst_lb_w.get(wb_k, 0)
+                                                if is_p2_neg:
+                                                    wlb_n32 &= ~(m_neg - 1)
+                                                if wlb_n32 > 0:
+                                                    cur_lb[dst] = wlb_n32
+                                                continue
+                                            if is_p2_neg and m_neg < (1 << wb_k):
+                                                cur_ub[f"{dst}:{wb_k}"] = wb_v & ~(m_neg - 1)
+                                                wlb_n = old_dst_lb_w.get(wb_k, 0) & ~(m_neg - 1)
+                                                if wlb_n > 0:
+                                                    cur_lb[f"{dst}:{wb_k}"] = wlb_n
+                                            else:
+                                                cur_ub[f"{dst}:{wb_k}"] = wb_v
+                                if dst_bits_and != 8 and dst_bits_and != 16 and old_dst_cub is not None and old_dst_cub[0] != dst and not old_dst_cub[0].startswith(f"{dst}:"):
+                                    if si_s >= 0:
+                                        nv_c = min(old_dst_cub[2], si_s)
+                                        if nv_c <= _UB_MAX:
+                                            cur_cub[dst] = (old_dst_cub[0], old_dst_cub[1], nv_c)
+                                    elif si_s < 0:
+                                        m_neg_c = -si_s
+                                        if m_neg_c > 0 and (m_neg_c & (m_neg_c - 1)) == 0:
+                                            cur_cub[dst] = (old_dst_cub[0], old_dst_cub[1], old_dst_cub[2] & ~(m_neg_c - 1))
+                                        else:
+                                            cur_cub[dst] = old_dst_cub
                             else:
                                 cur_o[dst] = None
                         elif ml in ("imul", "imulq", "imull"):
@@ -3400,8 +4506,15 @@ def scan_avx512_hot_loop_zmm_spills(
                                     cur_o[dst] = cur_o.get(sr) if sr is not None else None
                                     if si_m is not None and 0 <= si_m <= 4096 and sr is not None:
                                         sr_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                        sr_lb = old_dst_lb if sr == dst else cur_lb.get(sr)
+                                        sr_mu_m = old_dst_mu if sr == dst else cur_mu.get(sr, 1)
+                                        m_im = min(256, sr_mu_m * _pow2_div(si_m))
+                                        if m_im >= 2:
+                                            cur_mu[dst] = m_im
                                         if sr_ub is not None and sr_ub * si_m <= _UB_MAX:
                                             cur_ub[dst] = sr_ub * si_m
+                                            if sr_lb is not None and sr_lb * si_m > 0:
+                                                cur_lb[dst] = min(_UB_MAX, sr_lb * si_m)
                             elif len(parts) == 2:
                                 sr = _norm_x86_gpr(parts[0])
                                 si_m = _parse_x86_imm(parts[0])
@@ -3416,8 +4529,14 @@ def scan_avx512_hot_loop_zmm_spills(
                                         cur_o[dst] = _orig_union(cur_o.get(dst), cur_o.get(sr))
                                 elif si_m is None or abs(_to_s64(si_m)) > 65536:
                                     cur_o[dst] = None
-                                elif 0 <= si_m <= 4096 and old_dst_ub is not None and old_dst_ub * si_m <= _UB_MAX:
-                                    cur_ub[dst] = old_dst_ub * si_m
+                                elif 0 <= si_m <= 4096:
+                                    m_im2 = min(256, old_dst_mu * _pow2_div(si_m))
+                                    if m_im2 >= 2:
+                                        cur_mu[dst] = m_im2
+                                    if old_dst_ub is not None and old_dst_ub * si_m <= _UB_MAX:
+                                        cur_ub[dst] = old_dst_ub * si_m
+                                        if old_dst_lb is not None and old_dst_lb * si_m > 0:
+                                            cur_lb[dst] = min(_UB_MAX, old_dst_lb * si_m)
                         elif ml in ("neg", "negq", "negl"):
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
@@ -3431,10 +4550,17 @@ def scan_avx512_hot_loop_zmm_spills(
                             sr = _norm_x86_gpr(parts[0])
                             cur_o[dst] = _orig_join(cur_o.get(dst), cur_o.get(sr)) if sr is not None else None
                             sr_ub = cur_ub.get(sr) if sr is not None else None
+                            sr_lb = cur_lb.get(sr) if sr is not None else None
+                            if sr is not None:
+                                m_cm = min(old_dst_mu, cur_mu.get(sr, 1))
+                                if m_cm >= 2:
+                                    cur_mu[dst] = m_cm
                             if old_dst_ub is not None and sr_ub is not None:
                                 cur_ub[dst] = max(old_dst_ub, sr_ub)
                                 if cur_ub[dst] <= 16:
                                     cur_o[dst] = None
+                            if old_dst_lb is not None and sr_lb is not None:
+                                cur_lb[dst] = min(old_dst_lb, sr_lb)
                         else:
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
@@ -3446,6 +4572,13 @@ def scan_avx512_hot_loop_zmm_spills(
                 orig_slots_out[idx] = cur_os
                 ub_out[idx] = cur_ub
                 ub_slots_out[idx] = cur_ubs
+                lb_out[idx] = cur_lb
+                lb_slots_out[idx] = cur_lbs
+                mult_out[idx] = cur_mu
+                mult_slots_out[idx] = cur_mus
+                cub_out[idx] = cur_cub
+                cub_slots_out[idx] = cur_cubs
+                msrc_out[idx] = cur_msrc
                 span_out[idx] = cur_sp
                 span_slots_out[idx] = cur_sps
                 if orig_first_out[idx] is None:
@@ -3454,6 +4587,9 @@ def scan_avx512_hot_loop_zmm_spills(
 
                 eq_info = eq_edge_info.get(idx)
                 sb_list = small_bound_edge_info.get(idx)
+                wr_list = wrapped_range_edge_info.get(idx)
+                lb_list = lower_bound_edge_info.get(idx)
+                nz_list = nz_edge_info.get(idx)
                 for w in adj[idx]:
                     if not visited_fn[w]:
                         continue
@@ -3463,6 +4599,12 @@ def scan_avx512_hot_loop_zmm_spills(
                     e_os = cur_os
                     e_ub = cur_ub
                     e_ubs = cur_ubs
+                    e_lb = cur_lb
+                    e_lbs = cur_lbs
+                    e_mu = cur_mu
+                    e_mus = cur_mus
+                    e_cub = cur_cub
+                    e_cubs = cur_cubs
                     e_sp = cur_sp
                     e_sps = cur_sps
                     if eq_info is not None and eq_info[0] == w:
@@ -3470,66 +4612,209 @@ def scan_avx512_hot_loop_zmm_spills(
                         if not ec32:
                             e_d64 = _diff_merge_eq(cur_d64, en0, en1, False)
                         e_d32 = _diff_merge_eq(cur_d32, en0, en1, True)
-                    if sb_list is not None:
-                        matched_sb = [(sn, sc32, sub_v) for sw, sn, sc32, sub_v in sb_list if sw == w]
-                        if matched_sb:
-                            e_ub = dict(cur_ub)
-                            e_ubs = dict(cur_ubs)
-                            clamped_nodes: Set[Tuple] = set()
-                            for snode, sc32, sub_v in matched_sb:
-                                def _apply_node_ub(nd: Tuple, ubv: int) -> None:
-                                    if nd[0] == "r":
-                                        r_nm = nd[1]
-                                        prev_u = e_ub.get(r_nm)
-                                        nv = ubv if prev_u is None else min(prev_u, ubv)
-                                        e_ub[r_nm] = nv
-                                        if nv <= 16:
-                                            clamped_nodes.add(nd)
+                    matched_sb = [(sn, sc32, sub_v) for sw, sn, sc32, sub_v in sb_list if sw == w] if sb_list is not None else []
+                    matched_wr = [(sn, sc32, w_sp) for sw, sn, sc32, w_sp in wr_list if sw == w] if wr_list is not None else []
+                    matched_lb = [(sn, sc32, slb_v) for sw, sn, sc32, slb_v in lb_list if sw == w] if lb_list is not None else []
+                    matched_nz = [(sn, sc32) for sw, sn, sc32 in nz_list if sw == w] if nz_list is not None else []
+                    clamped_nodes: Set[Tuple] = set()
+                    if matched_sb or matched_wr or matched_lb or matched_nz:
+                        e_lb = dict(cur_lb)
+                        e_lbs = dict(cur_lbs)
+                        def _apply_node_lb(nd: Tuple, lbv: int) -> None:
+                            if lbv <= 0:
+                                return
+                            lbv = min(lbv, _UB_MAX)
+                            if nd[0] == "r":
+                                r_nm = nd[1]
+                                prev_l = e_lb.get(r_nm, 0)
+                                if lbv > prev_l:
+                                    e_lb[r_nm] = lbv
+                            elif nd[0] == "r16":
+                                r_nm16 = f"{nd[1]}:16"
+                                prev_l16 = e_lb.get(r_nm16, 0)
+                                if lbv > prev_l16:
+                                    e_lb[r_nm16] = min(lbv, 0xFFFF)
+                                prev_lf = e_lb.get(nd[1], 0)
+                                if lbv > prev_lf:
+                                    e_lb[nd[1]] = min(lbv, 0xFFFF)
+                            elif nd[0] == "s16":
+                                sk16 = (nd[1], nd[2], 16)
+                                prev_sl16 = e_lbs.get(sk16, 0)
+                                if lbv > prev_sl16 and (len(e_lbs) < 64 or sk16 in e_lbs):
+                                    e_lbs[sk16] = min(lbv, 0xFFFF)
+                            else:
+                                sk_nm = (nd[1], nd[2])
+                                prev_sl = e_lbs.get(sk_nm, 0)
+                                if lbv > prev_sl and (len(e_lbs) < 64 or sk_nm in e_lbs):
+                                    e_lbs[sk_nm] = lbv
+                    def _apply_node_ub(nd: Tuple, ubv: int) -> None:
+                        if nd[0] == "r":
+                            r_nm = nd[1]
+                            prev_u = e_ub.get(r_nm)
+                            nv = ubv if prev_u is None else min(prev_u, ubv)
+                            e_ub[r_nm] = nv
+                            if nv <= 16:
+                                clamped_nodes.add(nd)
+                        elif nd[0] == "r16":
+                            r_nm = f"{nd[1]}:16"
+                            prev_u = e_ub.get(r_nm)
+                            nv = ubv if prev_u is None else min(prev_u, ubv)
+                            e_ub[r_nm] = nv
+                        elif nd[0] == "s16":
+                            sk16 = (nd[1], nd[2], 16)
+                            prev_u = e_ubs.get(sk16)
+                            nv = ubv if prev_u is None else min(prev_u, ubv)
+                            if len(e_ubs) < 64 or sk16 in e_ubs:
+                                e_ubs[sk16] = nv
+                        else:
+                            sk_nm = (nd[1], nd[2])
+                            prev_u = e_ubs.get(sk_nm)
+                            nv = ubv if prev_u is None else min(prev_u, ubv)
+                            if len(e_ubs) < 64 or sk_nm in e_ubs:
+                                e_ubs[sk_nm] = nv
+                            if nv <= 16:
+                                clamped_nodes.add(nd)
+                    if matched_sb or matched_wr:
+                        e_ub = dict(cur_ub)
+                        e_ubs = dict(cur_ubs)
+                        for snode, sc32, sub_v in matched_sb:
+                            _apply_node_ub(snode, sub_v)
+                            dmap_sb = e_d32 if sc32 else e_d64
+                            is_r16_sb = snode[0] == "r16"
+                            cmp_sn = ("r", snode[1]) if is_r16_sb else snode
+                            for (da, db), dv in dmap_sb.items():
+                                other: Optional[Tuple] = None
+                                d_s = 0
+                                if db == cmp_sn:
+                                    other = da
+                                    d_s = _to_s32(dv) if sc32 else dv
+                                elif da == cmp_sn:
+                                    other = db
+                                    d_s = _to_s32(-dv) if sc32 else -dv
+                                if other is None or not (0 <= d_s <= (_UB_MAX - sub_v)):
+                                    continue
+                                if is_r16_sb:
+                                    if other[0] == "r" and sub_v + d_s <= 0xFFFF:
+                                        _apply_node_ub(("r16", other[1]), sub_v + d_s)
+                                        if d_s > 0:
+                                            _apply_node_lb(("r16", other[1]), d_s)
+                                    elif other[0] in ("s", "s16") and d_s == 0:
+                                        _apply_node_ub(("s16", other[1], other[2]), sub_v)
+                                else:
+                                    if other[0] == "s16":
+                                        if d_s == 0 and sub_v <= 0xFFFF:
+                                            _apply_node_ub(other, sub_v)
                                     else:
-                                        sk_nm = (nd[1], nd[2])
-                                        prev_u = e_ubs.get(sk_nm)
-                                        nv = ubv if prev_u is None else min(prev_u, ubv)
-                                        if len(e_ubs) < 64 or sk_nm in e_ubs:
-                                            e_ubs[sk_nm] = nv
-                                        if nv <= 16:
-                                            clamped_nodes.add(nd)
-                                _apply_node_ub(snode, sub_v)
-                                dmap_sb = e_d32 if sc32 else e_d64
-                                for (da, db), dv in dmap_sb.items():
-                                    if db == snode:
-                                        d_s = _to_s32(dv) if sc32 else dv
-                                        if 0 <= d_s <= (_UB_MAX - sub_v):
-                                            _apply_node_ub(da, sub_v + d_s)
-                                    elif da == snode:
-                                        d_s = _to_s32(-dv) if sc32 else -dv
-                                        if 0 <= d_s <= (_UB_MAX - sub_v):
-                                            _apply_node_ub(db, sub_v + d_s)
-                            if clamped_nodes:
-                                e_o = dict(cur_o)
-                                e_os = dict(cur_os)
-                                clamped_tokens: Set[str] = set()
-                                for cn in clamped_nodes:
-                                    ov = e_o.get(cn[1]) if cn[0] == "r" else e_os.get((cn[1], cn[2]))
-                                    if ov is not None and len(ov) == 1:
-                                        tok = next(iter(ov))
-                                        if not tok.startswith("rt:"):
-                                            clamped_tokens.add(tok)
-                                for g in aff_gprs:
-                                    if ("r", g) in clamped_nodes:
-                                        e_o[g] = None
-                                    elif clamped_tokens:
-                                        gv = e_o.get(g)
-                                        if gv is not None and (gv & clamped_tokens):
-                                            rem = gv - clamped_tokens
-                                            e_o[g] = rem if rem else None
-                                for sk in list(e_os.keys()):
-                                    if ("s", sk[0], sk[1]) in clamped_nodes:
-                                        e_os[sk] = None
-                                    elif clamped_tokens:
-                                        sv = e_os[sk]
-                                        if sv is not None and (sv & clamped_tokens):
-                                            rem = sv - clamped_tokens
-                                            e_os[sk] = rem if rem else None
+                                        _apply_node_ub(other, sub_v + d_s)
+                                        if d_s > 0:
+                                            _apply_node_lb(other, d_s)
+                        for snode, sc32, w_sp in matched_wr:
+                            dmap_wr = e_d32 if sc32 else e_d64
+                            for (da, db), dv in dmap_wr.items():
+                                if db == snode and da[0] != "s16":
+                                    c_s = _to_s32(dv) if sc32 else dv
+                                    if w_sp <= c_s <= (_UB_MAX + 1):
+                                        _apply_node_ub(da, c_s - 1)
+                                        if c_s - w_sp >= 1:
+                                            _apply_node_lb(da, c_s - w_sp)
+                                elif da == snode and db[0] != "s16":
+                                    c_s = _to_s32(-dv) if sc32 else -dv
+                                    if w_sp <= c_s <= (_UB_MAX + 1):
+                                        _apply_node_ub(db, c_s - 1)
+                                        if c_s - w_sp >= 1:
+                                            _apply_node_lb(db, c_s - w_sp)
+                    if matched_lb or matched_nz:
+                        for snode, sc32, slb_v in matched_lb:
+                            _apply_node_lb(snode, slb_v)
+                            dmap_lb = e_d32 if sc32 else e_d64
+                            is_r16_lb = snode[0] == "r16"
+                            cmp_sn_l = ("r", snode[1]) if is_r16_lb else snode
+                            for (da, db), dv in dmap_lb.items():
+                                if dv != 0:
+                                    continue
+                                other_l = da if db == cmp_sn_l else (db if da == cmp_sn_l else None)
+                                if other_l is None:
+                                    continue
+                                if is_r16_lb:
+                                    if other_l[0] == "r":
+                                        _apply_node_lb(("r16", other_l[1]), slb_v)
+                                    elif other_l[0] in ("s", "s16"):
+                                        _apply_node_lb(("s16", other_l[1], other_l[2]), slb_v)
+                                elif other_l[0] != "s16":
+                                    _apply_node_lb(other_l, slb_v)
+                        for snode, sc32 in matched_nz:
+                            if snode[0] in ("r", "r16"):
+                                mu_nz = cur_mu.get(snode[1], 1)
+                            elif snode[0] == "s":
+                                mu_nz = cur_mus.get((snode[1], snode[2]), 1)
+                            else:
+                                mu_nz = 1
+                            nz_lb = max(1, min(mu_nz, 0x8000) if snode[0] in ("r16", "s16") else mu_nz)
+                            _apply_node_lb(snode, nz_lb)
+                            dmap_nz = e_d32 if sc32 else e_d64
+                            is_r16_nz = snode[0] == "r16"
+                            cmp_sn_n = ("r", snode[1]) if is_r16_nz else snode
+                            for (da, db), dv in dmap_nz.items():
+                                if dv != 0:
+                                    continue
+                                other_n = da if db == cmp_sn_n else (db if da == cmp_sn_n else None)
+                                if other_n is None:
+                                    continue
+                                if is_r16_nz:
+                                    if other_n[0] == "r":
+                                        _apply_node_lb(("r16", other_n[1]), nz_lb)
+                                    elif other_n[0] in ("s", "s16"):
+                                        _apply_node_lb(("s16", other_n[1], other_n[2]), nz_lb)
+                                elif other_n[0] != "s16":
+                                    _apply_node_lb(other_n, nz_lb)
+                    if (cur_cub or cur_cubs) and (matched_sb or matched_wr or matched_lb or matched_nz):
+                        dis_r = [k for k, (ck, rlb, _cv) in cur_cub.items() if e_lb.get(ck, 0) >= rlb]
+                        dis_s = [sk for sk, (ck, rlb, _cv) in cur_cubs.items() if e_lb.get(ck, 0) >= rlb]
+                        if dis_r or dis_s:
+                            if e_ub is cur_ub:
+                                e_ub = dict(cur_ub)
+                            if e_ubs is cur_ubs:
+                                e_ubs = dict(cur_ubs)
+                            e_cub = dict(cur_cub)
+                            e_cubs = dict(cur_cubs)
+                            for dk in dis_r:
+                                _ck, _rlb, dcv = e_cub.pop(dk)
+                                if ":" not in dk:
+                                    _apply_node_ub(("r", dk), dcv)
+                                elif dk.endswith(":16"):
+                                    _apply_node_ub(("r16", dk[:-3]), dcv)
+                            for dsk in dis_s:
+                                _ck, _rlb, dcv = e_cubs.pop(dsk)
+                                if len(dsk) == 2:
+                                    _apply_node_ub(("s", dsk[0], dsk[1]), dcv)
+                                elif len(dsk) == 3 and dsk[2] == 16:
+                                    _apply_node_ub(("s16", dsk[0], dsk[1]), dcv)
+                    if clamped_nodes:
+                        e_o = dict(cur_o)
+                        e_os = dict(cur_os)
+                        clamped_tokens: Set[str] = set()
+                        for cn in clamped_nodes:
+                            ov = e_o.get(cn[1]) if cn[0] == "r" else e_os.get((cn[1], cn[2]))
+                            if ov is not None and len(ov) == 1:
+                                tok = next(iter(ov))
+                                if not tok.startswith("rt:"):
+                                    clamped_tokens.add(tok)
+                        for g in aff_gprs:
+                            if ("r", g) in clamped_nodes:
+                                e_o[g] = None
+                            elif clamped_tokens:
+                                gv = e_o.get(g)
+                                if gv is not None and (gv & clamped_tokens):
+                                    rem = gv - clamped_tokens
+                                    e_o[g] = rem if rem else None
+                        for sk in list(e_os.keys()):
+                            if ("s", sk[0], sk[1]) in clamped_nodes:
+                                e_os[sk] = None
+                            elif clamped_tokens:
+                                sv = e_os[sk]
+                                if sv is not None and (sv & clamped_tokens):
+                                    rem = sv - clamped_tokens
+                                    e_os[sk] = rem if rem else None
                     is_back_edge = ((dom_mask[idx] >> w) & 1) != 0
                     w_changed = False
                     if diff64_in[w] is None:
@@ -3539,6 +4824,13 @@ def scan_avx512_hot_loop_zmm_spills(
                         orig_slots_in[w] = dict(e_os)
                         ub_in[w] = dict(e_ub)
                         ub_slots_in[w] = dict(e_ubs)
+                        lb_in[w] = dict(e_lb)
+                        lb_slots_in[w] = dict(e_lbs)
+                        mult_in[w] = dict(e_mu)
+                        mult_slots_in[w] = dict(e_mus)
+                        cub_in[w] = dict(e_cub)
+                        cub_slots_in[w] = dict(e_cubs)
+                        msrc_in[w] = dict(cur_msrc)
                         span_in[w] = dict(e_sp)
                         span_slots_in[w] = dict(e_sps)
                         w_changed = True
@@ -3592,6 +4884,90 @@ def scan_avx512_hot_loop_zmm_spills(
                                     del wubs[sk]
                                 else:
                                     wubs[sk] = e_ubs[sk]
+                                w_changed = True
+                        wlb = lb_in[w]
+                        assert wlb is not None
+                        for g in list(wlb.keys()):
+                            if g not in e_lb:
+                                del wlb[g]
+                                w_changed = True
+                            elif e_lb[g] < wlb[g]:
+                                if is_back_edge:
+                                    del wlb[g]
+                                else:
+                                    wlb[g] = e_lb[g]
+                                w_changed = True
+                        wlbs = lb_slots_in[w]
+                        assert wlbs is not None
+                        for sk in list(wlbs.keys()):
+                            if sk not in e_lbs:
+                                del wlbs[sk]
+                                w_changed = True
+                            elif e_lbs[sk] < wlbs[sk]:
+                                if is_back_edge:
+                                    del wlbs[sk]
+                                else:
+                                    wlbs[sk] = e_lbs[sk]
+                                w_changed = True
+                        wmu = mult_in[w]
+                        assert wmu is not None
+                        for g in list(wmu.keys()):
+                            if g not in e_mu:
+                                del wmu[g]
+                                w_changed = True
+                            elif e_mu[g] < wmu[g]:
+                                wmu[g] = e_mu[g]
+                                w_changed = True
+                        wmus = mult_slots_in[w]
+                        assert wmus is not None
+                        for sk in list(wmus.keys()):
+                            if sk not in e_mus:
+                                del wmus[sk]
+                                w_changed = True
+                            elif e_mus[sk] < wmus[sk]:
+                                wmus[sk] = e_mus[sk]
+                                w_changed = True
+                        wcub = cub_in[w]
+                        assert wcub is not None
+                        for g in list(wcub.keys()):
+                            if g not in e_cub or e_cub[g][0] != wcub[g][0]:
+                                del wcub[g]
+                                w_changed = True
+                            else:
+                                n_rlb = max(wcub[g][1], e_cub[g][1])
+                                n_cv = max(wcub[g][2], e_cub[g][2])
+                                if n_rlb > wcub[g][1] or n_cv > wcub[g][2]:
+                                    if is_back_edge:
+                                        del wcub[g]
+                                    else:
+                                        wcub[g] = (wcub[g][0], n_rlb, n_cv)
+                                    w_changed = True
+                        wcubs = cub_slots_in[w]
+                        assert wcubs is not None
+                        for sk in list(wcubs.keys()):
+                            if sk not in e_cubs or e_cubs[sk][0] != wcubs[sk][0]:
+                                del wcubs[sk]
+                                w_changed = True
+                            else:
+                                n_rlb = max(wcubs[sk][1], e_cubs[sk][1])
+                                n_cv = max(wcubs[sk][2], e_cubs[sk][2])
+                                if n_rlb > wcubs[sk][1] or n_cv > wcubs[sk][2]:
+                                    if is_back_edge:
+                                        del wcubs[sk]
+                                    else:
+                                        wcubs[sk] = (wcubs[sk][0], n_rlb, n_cv)
+                                    w_changed = True
+                        wmsrc = msrc_in[w]
+                        assert wmsrc is not None
+                        for g in list(wmsrc.keys()):
+                            if g not in cur_msrc or cur_msrc[g][0] != wmsrc[g][0]:
+                                del wmsrc[g]
+                                w_changed = True
+                            elif cur_msrc[g][1] > wmsrc[g][1]:
+                                if is_back_edge:
+                                    del wmsrc[g]
+                                else:
+                                    wmsrc[g] = (wmsrc[g][0], cur_msrc[g][1])
                                 w_changed = True
                         wsp = span_in[w]
                         assert wsp is not None
@@ -8242,6 +9618,356 @@ def run_self_test() -> int:
                 (0xF60, "ret", "ret", "ret", "f60: ret"),
             ],
         ),
+        (
+            "r13_1_clang_setb_wrapped_range_spill",
+            [
+                (0x1000, "mov", "mov %r8d,%ebx", "mov %r8d,%ebx", "1000: copy_bytes"),
+                (0x1004, "mov", "mov %rcx,%r14", "mov %rcx,%r14", "1004: save_tbl"),
+                (0x1008, "lea", "lea -0x401(%rbx),%eax", "lea -0x401(%rbx),%eax", "1008: sub_1025"),
+                (0x100C, "cmp", "cmp $0xfffffc00,%eax", "cmp $0xfffffc00,%eax", "100c: cmp_neg1024"),
+                (0x1010, "setb", "setb %al", "setb %al", "1010: setb_oob"),
+                (0x1014, "test", "test %edx,%edx", "test %edx,%edx", "1014: test_n"),
+                (0x1018, "sete", "sete %cl", "sete %cl", "1018: sete_n0"),
+                (0x101C, "or", "or %al,%cl", "or %al,%cl", "101c: or_guard"),
+                (0x1020, "jne", "jne 1080", "jne 1080 <r13_1+0x80>", "1020: exit_oob"),
+                (0x1024, "add", "add $0x3f,%ebx", "add $0x3f,%ebx", "1024: plus_63"),
+                (0x1028, "and", "and $0xffffffc0,%ebx", "and $0xffffffc0,%ebx", "1028: align_64"),
+                (0x102C, "add", "add %r14,%rbx", "add %r14,%rbx", "102c: end_ptr"),
+                (0x1030, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1030: outer_hdr"),
+                (0x1034, "mov", "mov %r14,%rax", "mov %r14,%rax", "1034: init_p"),
+                (0x1038, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "1038: inner_hdr"),
+                (0x103C, "add", "add $0x200,%rax", "add $0x200,%rax", "103c: step512"),
+                (0x1040, "cmp", "cmp %rbx,%rax", "cmp %rbx,%rax", "1040: cmp_end"),
+                (0x1044, "jne", "jne 1038", "jne 1038 <r13_1+0x38>", "1044: inner_be"),
+                (0x1048, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1048: hit_r13_setb_store"),
+                (0x1050, "call", "call 10f0", "call 10f0 <sink>", "1050: call_sink"),
+                (0x1058, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1058: hit_r13_setb_reload"),
+                (0x1060, "dec", "dec %r15", "dec %r15", "1060: outer_dec"),
+                (0x1064, "jne", "jne 1030", "jne 1030 <r13_1+0x30>", "1064: outer_be"),
+                (0x1080, "ret", "ret", "ret", "1080: ret"),
+            ],
+        ),
+        (
+            "r13_2_clang_ptrrev_step_down_span_spill",
+            [
+                (0x1100, "cmp", "cmp $0x401,%r8d", "cmp $0x401,%r8d", "1100: guard_le1024"),
+                (0x1104, "jae", "jae 1180", "jae 1180 <r13_2+0x80>", "1104: exit_gt1024"),
+                (0x1108, "mov", "mov %rcx,%r14", "mov %rcx,%r14", "1108: save_tbl"),
+                (0x110C, "and", "and $0xffffffc0,%r8d", "and $0xffffffc0,%r8d", "110c: align64"),
+                (0x1110, "add", "add %r14,%r8", "add %r14,%r8", "1110: end_ptr"),
+                (0x1114, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1114: outer_hdr"),
+                (0x1118, "mov", "mov %r8,%rax", "mov %r8,%rax", "1118: init_p"),
+                (0x111C, "add", "add $0xffffffffffffffc0,%rax", "add $0xffffffffffffffc0,%rax", "111c: peel_sub64"),
+                (0x1120, "vpshufb", "vpshufb -0x40(%rax),%zmm0,%zmm0", "vpshufb -0x40(%rax),%zmm0,%zmm0", "1120: inner_hdr"),
+                (0x1124, "add", "add $0xfffffffffffffe00,%rax", "add $0xfffffffffffffe00,%rax", "1124: step_neg512"),
+                (0x1128, "cmp", "cmp %r14,%rax", "cmp %r14,%rax", "1128: cmp_tbl"),
+                (0x112C, "jne", "jne 1120", "jne 1120 <r13_2+0x20>", "112c: inner_be"),
+                (0x1130, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1130: hit_r13_ptrrev_store"),
+                (0x1138, "call", "call 11f0", "call 11f0 <sink>", "1138: call_sink"),
+                (0x1140, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1140: hit_r13_ptrrev_reload"),
+                (0x1148, "dec", "dec %r15", "dec %r15", "1148: outer_dec"),
+                (0x114C, "jne", "jne 1114", "jne 1114 <r13_2+0x14>", "114c: outer_be"),
+                (0x1180, "ret", "ret", "ret", "1180: ret"),
+            ],
+        ),
+        (
+            "r13_3_clang_bytestep_lea_neg1_spill",
+            [
+                (0x1200, "cmp", "cmp $0x401,%r8d", "cmp $0x401,%r8d", "1200: guard_le1024"),
+                (0x1204, "jae", "jae 1280", "jae 1280 <r13_3+0x80>", "1204: exit_gt1024"),
+                (0x1208, "and", "and $0xffffffc0,%r8d", "and $0xffffffc0,%r8d", "1208: align64"),
+                (0x120A, "je", "je 1280", "je 1280 <r13_3+0x80>", "120a: exit_zero"),
+                (0x120C, "lea", "lea -0x1(%r8),%eax", "lea -0x1(%r8),%eax", "120c: sub1"),
+                (0x1210, "shr", "shr $0x6,%eax", "shr $0x6,%eax", "1210: div64"),
+                (0x1214, "inc", "inc %eax", "inc %eax", "1214: plus1"),
+                (0x1218, "and", "and $0xfffffff8,%eax", "and $0xfffffff8,%eax", "1218: align8"),
+                (0x121C, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "121c: outer_hdr"),
+                (0x1220, "mov", "mov %eax,%ecx", "mov %eax,%ecx", "1220: init_cnt"),
+                (0x1224, "vpshufb", "vpshufb (%rdx),%zmm0,%zmm0", "vpshufb (%rdx),%zmm0,%zmm0", "1224: inner_hdr"),
+                (0x1228, "sub", "sub $0x8,%ecx", "sub $0x8,%ecx", "1228: step8"),
+                (0x122C, "jne", "jne 1224", "jne 1224 <r13_3+0x24>", "122c: inner_be"),
+                (0x1230, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1230: hit_r13_bytestep_store"),
+                (0x1238, "call", "call 12f0", "call 12f0 <sink>", "1238: call_sink"),
+                (0x1240, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1240: hit_r13_bytestep_reload"),
+                (0x1248, "dec", "dec %r15", "dec %r15", "1248: outer_dec"),
+                (0x124C, "jne", "jne 121c", "jne 121c <r13_3+0x1c>", "124c: outer_be"),
+                (0x1280, "ret", "ret", "ret", "1280: ret"),
+            ],
+        ),
+        (
+            "r13_4_clang_u16_wrapped_range_spill",
+            [
+                (0x1300, "mov", "mov %r8d,%ebx", "mov %r8d,%ebx", "1300: copy_bytes"),
+                (0x1304, "mov", "mov %rcx,%r14", "mov %rcx,%r14", "1304: save_tbl"),
+                (0x1308, "lea", "lea -0x401(%rbx),%eax", "lea -0x401(%rbx),%eax", "1308: sub_1025"),
+                (0x130C, "movzwl", "movzwl %ax,%eax", "movzwl %ax,%eax", "130c: mask_u16"),
+                (0x1310, "cmp", "cmp $0xfc00,%eax", "cmp $0xfc00,%eax", "1310: cmp_fc00"),
+                (0x1314, "setb", "setb %al", "setb %al", "1314: setb_oob"),
+                (0x1318, "test", "test %edx,%edx", "test %edx,%edx", "1318: test_n"),
+                (0x131C, "sete", "sete %cl", "sete %cl", "131c: sete_n0"),
+                (0x1320, "or", "or %al,%cl", "or %al,%cl", "1320: or_guard"),
+                (0x1324, "jne", "jne 1380", "jne 1380 <r13_4+0x80>", "1324: exit_oob"),
+                (0x1328, "add", "add $0x3f,%ebx", "add $0x3f,%ebx", "1328: plus_63"),
+                (0x132C, "and", "and $0xffc0,%ebx", "and $0xffc0,%ebx", "132c: align64_u16"),
+                (0x1330, "add", "add %r14,%rbx", "add %r14,%rbx", "1330: end_ptr"),
+                (0x1334, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1334: outer_hdr"),
+                (0x1338, "mov", "mov %r14,%rax", "mov %r14,%rax", "1338: init_p"),
+                (0x133C, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "133c: inner_hdr"),
+                (0x1340, "add", "add $0x200,%rax", "add $0x200,%rax", "1340: step512"),
+                (0x1344, "cmp", "cmp %rbx,%rax", "cmp %rbx,%rax", "1344: cmp_end"),
+                (0x1348, "jne", "jne 133c", "jne 133c <r13_4+0x3c>", "1348: inner_be"),
+                (0x134C, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "134c: hit_r13_u16_store"),
+                (0x1354, "call", "call 13f0", "call 13f0 <sink>", "1354: call_sink"),
+                (0x135C, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "135c: hit_r13_u16_reload"),
+                (0x1364, "dec", "dec %r15", "dec %r15", "1364: outer_dec"),
+                (0x1368, "jne", "jne 1334", "jne 1334 <r13_4+0x34>", "1368: outer_be"),
+                (0x1380, "ret", "ret", "ret", "1380: ret"),
+            ],
+        ),
+        (
+            "r13_5_gcc_u16_shrw_spill",
+            [
+                (0x1400, "cmp", "cmp $0x400,%r8w", "cmp $0x400,%r8w", "1400: cmp_u16_1024"),
+                (0x1404, "ja", "ja 1480", "ja 1480 <r13_5+0x80>", "1404: exit_oob"),
+                (0x1408, "shr", "shr $0x6,%r8w", "shr $0x6,%r8w", "1408: shrw_6"),
+                (0x140C, "movzwl", "movzwl %r8w,%r12d", "movzwl %r8w,%r12d", "140c: widen_u16"),
+                (0x1410, "mov", "mov %rcx,%r14", "mov %rcx,%r14", "1410: save_tbl"),
+                (0x1414, "shl", "shl $0x6,%r12", "shl $0x6,%r12", "1414: mul64"),
+                (0x1418, "lea", "lea (%rcx,%r12,1),%rbx", "lea (%rcx,%r12,1),%rbx", "1418: end_ptr"),
+                (0x1420, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1420: outer_hdr"),
+                (0x1424, "mov", "mov %r14,%rax", "mov %r14,%rax", "1424: init_p"),
+                (0x1428, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "1428: inner_hdr"),
+                (0x142C, "add", "add $0x40,%rax", "add $0x40,%rax", "142c: step64"),
+                (0x1430, "cmp", "cmp %rbx,%rax", "cmp %rbx,%rax", "1430: cmp_end"),
+                (0x1434, "jne", "jne 1428", "jne 1428 <r13_5+0x28>", "1434: inner_be"),
+                (0x1438, "vmovdqa64", "vmovdqa64 %zmm1,0x20(%rsp)", "vmovdqa64 %zmm1,0x20(%rsp)", "1438: hit_r13_shrw_store"),
+                (0x1440, "call", "call 14f0", "call 14f0 <sink>", "1440: call_sink"),
+                (0x1448, "vmovdqa64", "vmovdqa64 0x20(%rsp),%zmm1", "vmovdqa64 0x20(%rsp),%zmm1", "1448: hit_r13_shrw_reload"),
+                (0x1450, "dec", "dec %r15", "dec %r15", "1450: outer_dec"),
+                (0x1454, "jne", "jne 1420", "jne 1420 <r13_5+0x20>", "1454: outer_be"),
+                (0x1480, "ret", "ret", "ret", "1480: ret"),
+            ],
+        ),
+        (
+            "r13_6_clang_u16_stack_reload_spill",
+            [
+                (0x1500, "push", "push %rbp", "push %rbp", "1500: push_rbp"),
+                (0x1502, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "1502: set_rbp"),
+                (0x1506, "cmp", "cmp $0x400,%r8w", "cmp $0x400,%r8w", "1506: cmp_u16_1024"),
+                (0x150A, "ja", "ja 1580", "ja 1580 <r13_6+0x80>", "150a: exit_oob"),
+                (0x150E, "mov", "mov %r8w,-0x90(%rbp)", "mov %r8w,-0x90(%rbp)", "150e: spill_u16"),
+                (0x1514, "movzwl", "movzwl -0x90(%rbp),%r13d", "movzwl -0x90(%rbp),%r13d", "1514: reload_u16"),
+                (0x151A, "shr", "shr $0x6,%r13d", "shr $0x6,%r13d", "151a: div64"),
+                (0x1520, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1520: outer_hdr"),
+                (0x1524, "mov", "mov %r13d,%ecx", "mov %r13d,%ecx", "1524: init_cnt"),
+                (0x1528, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "1528: inner_hdr"),
+                (0x152C, "dec", "dec %ecx", "dec %ecx", "152c: dec_cnt"),
+                (0x1530, "jne", "jne 1528", "jne 1528 <r13_6+0x28>", "1530: inner_be"),
+                (0x1534, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1534: hit_r13_u16stk_store"),
+                (0x153C, "call", "call 15f0", "call 15f0 <sink>", "153c: call_sink"),
+                (0x1544, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1544: hit_r13_u16stk_reload"),
+                (0x154C, "dec", "dec %r15", "dec %r15", "154c: outer_dec"),
+                (0x1550, "jne", "jne 1520", "jne 1520 <r13_6+0x20>", "1550: outer_be"),
+                (0x1580, "ret", "ret", "ret", "1580: ret"),
+            ],
+        ),
+        (
+            "r13_7_clang_u16_store_before_cmp_spill",
+            [
+                (0x1600, "sub", "sub $0x68,%rsp", "sub $0x68,%rsp", "1600: sub_rsp"),
+                (0x1604, "mov", "mov %r8w,0x8(%rsp)", "mov %r8w,0x8(%rsp)", "1604: spill_u16_before_cmp"),
+                (0x160A, "cmp", "cmp $0x20,%r8w", "cmp $0x20,%r8w", "160a: cmp_u16_32"),
+                (0x160E, "ja", "ja 1680", "ja 1680 <r13_7+0x80>", "160e: exit_oob"),
+                (0x1612, "movzwl", "movzwl 0x8(%rsp),%r13d", "movzwl 0x8(%rsp),%r13d", "1612: reload_u16"),
+                (0x1618, "shr", "shr $0x1,%r13d", "shr $0x1,%r13d", "1618: div2"),
+                (0x1620, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1620: outer_hdr"),
+                (0x1624, "mov", "mov %r13d,%ecx", "mov %r13d,%ecx", "1624: init_cnt"),
+                (0x1628, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "1628: inner_hdr"),
+                (0x162C, "dec", "dec %ecx", "dec %ecx", "162c: dec_cnt"),
+                (0x1630, "jne", "jne 1628", "jne 1628 <r13_7+0x28>", "1630: inner_be"),
+                (0x1634, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1634: hit_r13_u16pre_store"),
+                (0x163C, "call", "call 16f0", "call 16f0 <sink>", "163c: call_sink"),
+                (0x1644, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1644: hit_r13_u16pre_reload"),
+                (0x164C, "dec", "dec %r15", "dec %r15", "164c: outer_dec"),
+                (0x1650, "jne", "jne 1620", "jne 1620 <r13_7+0x20>", "1650: outer_be"),
+                (0x1680, "ret", "ret", "ret", "1680: ret"),
+            ],
+        ),
+        (
+            "r13_8_clang_u16_lea_mask_spill",
+            [
+                (0x1700, "lea", "lea -0x1(%r8),%eax", "lea -0x1(%r8),%eax", "1700: dec_u16"),
+                (0x1704, "movzwl", "movzwl %ax,%eax", "movzwl %ax,%eax", "1704: mask_u16"),
+                (0x1708, "cmp", "cmp $0x100,%eax", "cmp $0x100,%eax", "1708: cmp_256"),
+                (0x170C, "setae", "setae %al", "setae %al", "170c: setae_oob"),
+                (0x1710, "test", "test %edx,%edx", "test %edx,%edx", "1710: test_n"),
+                (0x1714, "sete", "sete %cl", "sete %cl", "1714: sete_n0"),
+                (0x1718, "or", "or %al,%cl", "or %al,%cl", "1718: or_guard"),
+                (0x171C, "jne", "jne 1780", "jne 1780 <r13_8+0x80>", "171c: exit_oob"),
+                (0x1720, "lea", "lea 0x3c(,%r8,4),%r12d", "lea 0x3c(,%r8,4),%r12d", "1720: scale_u16"),
+                (0x1728, "and", "and $0xfc0,%r12d", "and $0xfc0,%r12d", "1728: mask_fc0"),
+                (0x1730, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1730: outer_hdr"),
+                (0x1734, "mov", "mov %r12d,%eax", "mov %r12d,%eax", "1734: init_b"),
+                (0x1738, "vpshufb", "vpshufb (%rbx),%zmm0,%zmm0", "vpshufb (%rbx),%zmm0,%zmm0", "1738: inner_hdr"),
+                (0x173C, "add", "add $0xffffffc0,%eax", "add $0xffffffc0,%eax", "173c: step_m64"),
+                (0x1740, "jne", "jne 1738", "jne 1738 <r13_8+0x38>", "1740: inner_be"),
+                (0x1744, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1744: hit_r13_u16lea_store"),
+                (0x174C, "call", "call 17f0", "call 17f0 <sink>", "174c: call_sink"),
+                (0x1754, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1754: hit_r13_u16lea_reload"),
+                (0x175C, "dec", "dec %r15", "dec %r15", "175c: outer_dec"),
+                (0x1760, "jne", "jne 1730", "jne 1730 <r13_8+0x30>", "1760: outer_be"),
+                (0x1780, "ret", "ret", "ret", "1780: ret"),
+            ],
+        ),
+        (
+            "r13_9_clang_u16_direct_cmpw_inc_spill",
+            [
+                (0x1800, "lea", "lea -0x21(%r8),%eax", "lea -0x21(%r8),%eax", "1800: sub_33"),
+                (0x1804, "cmp", "cmp $0xffe0,%ax", "cmp $0xffe0,%ax", "1804: cmp_ffe0_u16"),
+                (0x1808, "setb", "setb %al", "setb %al", "1808: setb_oob"),
+                (0x180C, "test", "test %edx,%edx", "test %edx,%edx", "180c: test_n"),
+                (0x1810, "sete", "sete %cl", "sete %cl", "1810: sete_n0"),
+                (0x1814, "or", "or %al,%cl", "or %al,%cl", "1814: or_guard"),
+                (0x1818, "jne", "jne 1880", "jne 1880 <r13_9+0x80>", "1818: exit_oob"),
+                (0x181C, "inc", "inc %r8d", "inc %r8d", "181c: inc_u16"),
+                (0x1820, "movzwl", "movzwl %r8w,%r12d", "movzwl %r8w,%r12d", "1820: widen_u16"),
+                (0x1824, "shr", "shr $0x1,%r12d", "shr $0x1,%r12d", "1824: div2"),
+                (0x1828, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1828: outer_hdr"),
+                (0x182C, "mov", "mov %r12d,%eax", "mov %r12d,%eax", "182c: init_cnt"),
+                (0x1830, "vpshufb", "vpshufb (%rbx),%zmm0,%zmm0", "vpshufb (%rbx),%zmm0,%zmm0", "1830: inner_hdr"),
+                (0x1834, "dec", "dec %eax", "dec %eax", "1834: dec_cnt"),
+                (0x1838, "jne", "jne 1830", "jne 1830 <r13_9+0x30>", "1838: inner_be"),
+                (0x183C, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "183c: hit_r13_cmpw_inc_store"),
+                (0x1844, "call", "call 18f0", "call 18f0 <sink>", "1844: call_sink"),
+                (0x184C, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "184c: hit_r13_cmpw_inc_reload"),
+                (0x1854, "dec", "dec %r15", "dec %r15", "1854: outer_dec"),
+                (0x1858, "jne", "jne 1828", "jne 1828 <r13_9+0x28>", "1858: outer_be"),
+                (0x1880, "ret", "ret", "ret", "1880: ret"),
+            ],
+        ),
+        (
+            "r13_10_clang_u16_shl_add_widened_spill",
+            [
+                (0x1900, "lea", "lea -0x21(%r8),%eax", "lea -0x21(%r8),%eax", "1900: sub_33"),
+                (0x1904, "cmp", "cmp $0xffe0,%ax", "cmp $0xffe0,%ax", "1904: cmp_ffe0_u16"),
+                (0x1908, "jb", "jb 1980", "jb 1980 <r13_10+0x80>", "1908: exit_oob"),
+                (0x190C, "shl", "shl $0x5,%r8d", "shl $0x5,%r8d", "190c: shl5_u16"),
+                (0x1910, "add", "add $0x20,%r8d", "add $0x20,%r8d", "1910: add32_widened"),
+                (0x1914, "and", "and $0x1ffc0,%r8d", "and $0x1ffc0,%r8d", "1914: mask_64"),
+                (0x191C, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "191c: outer_hdr"),
+                (0x1920, "mov", "mov %r8d,%eax", "mov %r8d,%eax", "1920: init_b"),
+                (0x1924, "vpshufb", "vpshufb (%rbx),%zmm0,%zmm0", "vpshufb (%rbx),%zmm0,%zmm0", "1924: inner_hdr"),
+                (0x1928, "add", "add $0xffffffc0,%eax", "add $0xffffffc0,%eax", "1928: step_m64"),
+                (0x192C, "jne", "jne 1924", "jne 1924 <r13_10+0x24>", "192c: inner_be"),
+                (0x1930, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1930: hit_r13_shladd_store"),
+                (0x1938, "call", "call 19f0", "call 19f0 <sink>", "1938: call_sink"),
+                (0x1940, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1940: hit_r13_shladd_reload"),
+                (0x1948, "dec", "dec %r15", "dec %r15", "1948: outer_dec"),
+                (0x194C, "jne", "jne 191c", "jne 191c <r13_10+0x1c>", "194c: outer_be"),
+                (0x1980, "ret", "ret", "ret", "1980: ret"),
+            ],
+        ),
+        (
+            "r13_11_clean_underflow_gcc_ctrl",
+            [
+                (0x1A00, "lea", "lea -0x1(%r8),%eax", "lea -0x1(%r8),%eax", "1a00: sub1"),
+                (0x1A04, "cmp", "cmp $0x1f,%ax", "cmp $0x1f,%ax", "1a04: cmp_le32"),
+                (0x1A08, "ja", "ja 1a80", "ja 1a80 <r13_11+0x80>", "1a08: exit_oob"),
+                (0x1A0C, "movzwl", "movzwl %r8w,%r15d", "movzwl %r8w,%r15d", "1a0c: widen"),
+                (0x1A10, "lea", "lea -0x20(%r15),%r14d", "lea -0x20(%r15),%r14d", "1a10: underflow_sub32"),
+                (0x1A14, "and", "and $0xfff,%r14d", "and $0xfff,%r14d", "1a14: mask_4095"),
+                (0x1A1C, "cmp", "cmp $0x400,%r14d", "cmp $0x400,%r14d", "1a1c: guard_ge1024"),
+                (0x1A20, "jb", "jb 1a80", "jb 1a80 <r13_11+0x80>", "1a20: exit_lt1024"),
+                (0x1A24, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1a24: outer_hdr"),
+                (0x1A28, "mov", "mov %r14d,%eax", "mov %r14d,%eax", "1a28: init_cnt"),
+                (0x1A2C, "vpshufb", "vpshufb (%rbx),%zmm0,%zmm0", "vpshufb (%rbx),%zmm0,%zmm0", "1a2c: inner_hdr"),
+                (0x1A30, "dec", "dec %eax", "dec %eax", "1a30: dec_cnt"),
+                (0x1A34, "jne", "jne 1a2c", "jne 1a2c <r13_11+0x2c>", "1a34: inner_be"),
+                (0x1A38, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1a38: clean_underflow_gcc_store"),
+                (0x1A40, "call", "call 1af0", "call 1af0 <sink>", "1a40: call_sink"),
+                (0x1A48, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1a48: clean_underflow_gcc_reload"),
+                (0x1A50, "dec", "dec %r13", "dec %r13", "1a50: outer_dec"),
+                (0x1A54, "jne", "jne 1a24", "jne 1a24 <r13_11+0x24>", "1a54: outer_be"),
+                (0x1A80, "ret", "ret", "ret", "1a80: ret"),
+            ],
+        ),
+        (
+            "r13_12_clean_underflow_clang_u16_ctrl",
+            [
+                (0x1B00, "lea", "lea -0x21(%r8),%eax", "lea -0x21(%r8),%eax", "1b00: sub33"),
+                (0x1B04, "cmp", "cmp $0xffe0,%ax", "cmp $0xffe0,%ax", "1b04: cmp_ffe0"),
+                (0x1B08, "jb", "jb 1b80", "jb 1b80 <r13_12+0x80>", "1b08: exit_oob"),
+                (0x1B0C, "add", "add $-0x20,%r8d", "add $-0x20,%r8d", "1b0c: underflow_u16_sub32"),
+                (0x1B10, "movzwl", "movzwl %r8w,%r14d", "movzwl %r8w,%r14d", "1b10: widen_u16"),
+                (0x1B14, "cmp", "cmp $0x11,%r14d", "cmp $0x11,%r14d", "1b14: guard_ge17"),
+                (0x1B18, "jb", "jb 1b80", "jb 1b80 <r13_12+0x80>", "1b18: exit_lt17"),
+                (0x1B1C, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1b1c: outer_hdr"),
+                (0x1B20, "mov", "mov %r14d,%eax", "mov %r14d,%eax", "1b20: init_cnt"),
+                (0x1B24, "vpshufb", "vpshufb (%rbx),%zmm0,%zmm0", "vpshufb (%rbx),%zmm0,%zmm0", "1b24: inner_hdr"),
+                (0x1B28, "dec", "dec %eax", "dec %eax", "1b28: dec_cnt"),
+                (0x1B2C, "jne", "jne 1b24", "jne 1b24 <r13_12+0x24>", "1b2c: inner_be"),
+                (0x1B30, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1b30: clean_underflow_clang_store"),
+                (0x1B38, "call", "call 1bf0", "call 1bf0 <sink>", "1b38: call_sink"),
+                (0x1B40, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1b40: clean_underflow_clang_reload"),
+                (0x1B48, "dec", "dec %r13", "dec %r13", "1b48: outer_dec"),
+                (0x1B4C, "jne", "jne 1b1c", "jne 1b1c <r13_12+0x1c>", "1b4c: outer_be"),
+                (0x1B80, "ret", "ret", "ret", "1b80: ret"),
+            ],
+        ),
+        (
+            "r13_13_clang_o2_speculative_lea_before_test_spill",
+            [
+                (0x1C00, "sub", "sub $0x68,%rsp", "sub $0x68,%rsp", "1c00: sub_rsp"),
+                (0x1C04, "mov", "mov %r8d,%ebx", "mov %r8d,%ebx", "1c04: copy_bytes"),
+                (0x1C08, "cmp", "cmp $0x400,%ebx", "cmp $0x400,%ebx", "1c08: guard_le1024"),
+                (0x1C0E, "ja", "ja 1c90", "ja 1c90 <r13_13+0x90>", "1c0e: exit_gt1024"),
+                (0x1C12, "and", "and $0x7c0,%ebx", "and $0x7c0,%ebx", "1c12: align64"),
+                (0x1C18, "lea", "lea -0x1(%rbx),%rax", "lea -0x1(%rbx),%rax", "1c18: spec_sub1"),
+                (0x1C1C, "shr", "shr $0x6,%rax", "shr $0x6,%rax", "1c1c: div64"),
+                (0x1C20, "inc", "inc %rax", "inc %rax", "1c20: plus1"),
+                (0x1C24, "and", "and $0xfffffffffffffffc,%rax", "and $0xfffffffffffffffc,%rax", "1c24: align4"),
+                (0x1C28, "mov", "mov %rax,(%rsp)", "mov %rax,(%rsp)", "1c28: spill_cnt"),
+                (0x1C30, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1c30: outer_hdr"),
+                (0x1C36, "test", "test %ebx,%ebx", "test %ebx,%ebx", "1c36: test_nz_late"),
+                (0x1C38, "je", "je 1c54", "je 1c54 <r13_13+0x54>", "1c38: skip_zero"),
+                (0x1C3C, "mov", "mov (%rsp),%rcx", "mov (%rsp),%rcx", "1c3c: reload_cnt"),
+                (0x1C40, "vpshufb", "vpshufb (%rdx),%zmm0,%zmm0", "vpshufb (%rdx),%zmm0,%zmm0", "1c40: inner_hdr"),
+                (0x1C46, "add", "add $0xfffffffffffffffc,%rcx", "add $0xfffffffffffffffc,%rcx", "1c46: step_m4"),
+                (0x1C4C, "jne", "jne 1c40", "jne 1c40 <r13_13+0x40>", "1c4c: inner_be"),
+                (0x1C54, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1c54: hit_r13_speclea_store"),
+                (0x1C5C, "call", "call 1cf0", "call 1cf0 <sink>", "1c5c: call_sink"),
+                (0x1C64, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1c64: hit_r13_speclea_reload"),
+                (0x1C6C, "dec", "dec %r15", "dec %r15", "1c6c: outer_dec"),
+                (0x1C70, "jne", "jne 1c30", "jne 1c30 <r13_13+0x30>", "1c70: outer_be"),
+                (0x1C90, "ret", "ret", "ret", "1c90: ret"),
+            ],
+        ),
+        (
+            "r13_14_clang_o3_andw_nz_movzwl_dec_spill",
+            [
+                (0x1D00, "cmp", "cmp $0x20,%r8w", "cmp $0x20,%r8w", "1d00: cmp_u16_32"),
+                (0x1D06, "ja", "ja 1d90", "ja 1d90 <r13_14+0x90>", "1d06: exit_gt32"),
+                (0x1D0A, "shl", "shl $0x5,%r8d", "shl $0x5,%r8d", "1d0a: shl5"),
+                (0x1D0E, "and", "and $0x7c0,%r8w", "and $0x7c0,%r8w", "1d0e: andw_7c0"),
+                (0x1D14, "je", "je 1d90", "je 1d90 <r13_14+0x90>", "1d14: exit_zero"),
+                (0x1D18, "movzwl", "movzwl %r8w,%eax", "movzwl %r8w,%eax", "1d18: widen_u16"),
+                (0x1D1C, "dec", "dec %rax", "dec %rax", "1d1c: dec_rax"),
+                (0x1D20, "shr", "shr $0x6,%rax", "shr $0x6,%rax", "1d20: div64"),
+                (0x1D24, "inc", "inc %rax", "inc %rax", "1d24: plus1"),
+                (0x1D28, "and", "and $0xfffffffffffffffc,%rax", "and $0xfffffffffffffffc,%rax", "1d28: align4"),
+                (0x1D30, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "1d30: outer_hdr"),
+                (0x1D36, "mov", "mov %rax,%rcx", "mov %rax,%rcx", "1d36: init_cnt"),
+                (0x1D3A, "vpshufb", "vpshufb (%rdx),%zmm0,%zmm0", "vpshufb (%rdx),%zmm0,%zmm0", "1d3a: inner_hdr"),
+                (0x1D40, "add", "add $0xfffffffffffffffc,%rcx", "add $0xfffffffffffffffc,%rcx", "1d40: step_m4"),
+                (0x1D46, "jne", "jne 1d3a", "jne 1d3a <r13_14+0x3a>", "1d46: inner_be"),
+                (0x1D4C, "vmovdqu64", "vmovdqu64 %zmm1,0x20(%rsp)", "vmovdqu64 %zmm1,0x20(%rsp)", "1d4c: hit_r13_andw_store"),
+                (0x1D54, "call", "call 1df0", "call 1df0 <sink>", "1d54: call_sink"),
+                (0x1D5C, "vmovdqu64", "vmovdqu64 0x20(%rsp),%zmm1", "vmovdqu64 0x20(%rsp),%zmm1", "1d5c: hit_r13_andw_reload"),
+                (0x1D64, "dec", "dec %r15", "dec %r15", "1d64: outer_dec"),
+                (0x1D68, "jne", "jne 1d30", "jne 1d30 <r13_14+0x30>", "1d68: outer_be"),
+                (0x1D90, "ret", "ret", "ret", "1d90: ret"),
+            ],
+        ),
     ]
     x86_r11_hits = scan_avx512_hot_loop_zmm_spills(x86_r11_adv_fixture)
     expected_x86_r11 = [
@@ -8271,6 +9997,30 @@ def run_self_test() -> int:
         "hit_r12_ceil1024_reload",
         "hit_r12_div2_span_store",
         "hit_r12_div2_span_reload",
+        "hit_r13_setb_store",
+        "hit_r13_setb_reload",
+        "hit_r13_ptrrev_store",
+        "hit_r13_ptrrev_reload",
+        "hit_r13_bytestep_store",
+        "hit_r13_bytestep_reload",
+        "hit_r13_u16_store",
+        "hit_r13_u16_reload",
+        "hit_r13_shrw_store",
+        "hit_r13_shrw_reload",
+        "hit_r13_u16stk_store",
+        "hit_r13_u16stk_reload",
+        "hit_r13_u16pre_store",
+        "hit_r13_u16pre_reload",
+        "hit_r13_u16lea_store",
+        "hit_r13_u16lea_reload",
+        "hit_r13_cmpw_inc_store",
+        "hit_r13_cmpw_inc_reload",
+        "hit_r13_shladd_store",
+        "hit_r13_shladd_reload",
+        "hit_r13_speclea_store",
+        "hit_r13_speclea_reload",
+        "hit_r13_andw_store",
+        "hit_r13_andw_reload",
     ]
     if [h[1].split(": ")[1] for h in x86_r11_hits] != expected_x86_r11:
         failures.append(f"Expected exact {expected_x86_r11} on R11 fail-closed & diff64/32 probes, got {x86_r11_hits}")
