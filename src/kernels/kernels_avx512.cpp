@@ -598,7 +598,7 @@ inline void avx512_gf8_tile_4x2(
     }
 }
 
-inline void avx512_gf8_tile_small(
+LYNX_NOINLINE void avx512_gf8_tile_small(
     uint8_t* const*       outs,
     std::size_t           rb,
     const uint8_t* const* srcs,
@@ -827,7 +827,7 @@ LYNX_NOINLINE void avx512_gf8_lincomb_nway_impl(
     }
 }
 
-inline void avx512_gf8_lincomb_chunk(
+LYNX_NOINLINE void avx512_gf8_lincomb_chunk(
     uint8_t*              dst,
     const uint8_t* const* srcs,
     const uint8_t*        cf,

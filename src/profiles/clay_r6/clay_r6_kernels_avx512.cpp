@@ -56,13 +56,6 @@ inline __m512i avx512_mul512_tbl(__m512i x, __m512i tlo, __m512i thi, __m512i m0
     return _mm512_xor_si512(_mm512_shuffle_epi8(tlo, lo), _mm512_shuffle_epi8(thi, hi));
 }
 
-inline __m512i avx512_madd512_tbl(__m512i acc, __m512i x, __m512i tlo, __m512i thi, __m512i m0f) noexcept {
-    const __m512i lo = _mm512_and_si512(x, m0f);
-    const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(x, 4), m0f);
-    return _mm512_ternarylogic_epi32(
-        acc, _mm512_shuffle_epi8(tlo, lo), _mm512_shuffle_epi8(thi, hi), 0x96);
-}
-
 inline __m512i avx512_madd512_nib(__m512i acc, __m512i x_lo, __m512i x_hi, __m512i tlo, __m512i thi) noexcept {
     return _mm512_ternarylogic_epi32(
         acc, _mm512_shuffle_epi8(tlo, x_lo), _mm512_shuffle_epi8(thi, x_hi), 0x96);
