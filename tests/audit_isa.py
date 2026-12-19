@@ -10374,9 +10374,9 @@ def run_audit(args: argparse.Namespace) -> int:
     if not is_arm64_build and shutil.which("objdump") is None:
         print("ERROR: required binutils tool 'objdump' not found on PATH", file=sys.stderr)
         return 2
-    if is_arm64_build and len(expected_arm64_neon) < 1:
+    if is_arm64_build and len(expected_arm64_simd) < 1:
         print(
-            f"ERROR: expected >=1 ARM64 NEON TU in CMake manifest, parsed {len(expected_arm64_neon)}",
+            f"ERROR: expected >=1 ARM64 NEON TU in CMake manifest, parsed {len(expected_arm64_simd)}",
             file=sys.stderr,
         )
         return 2

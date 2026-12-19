@@ -1904,6 +1904,35 @@ void test_p1_r2_1_cross_isa_aliasing() {
         const ClayR6KernelTable* kt = clay_r6_kernel_table_for_isa(isa);
         REQUIRE(kt != nullptr);
 
+        if (isa == LYNX_ISA_NEON) {
+            const auto* ref = clay_r6_kernel_table_for_isa(LYNX_ISA_SCALAR);
+            const ClayR6XorSymPairOrd pair{{0u, 1u, 2u, 89u, 240u}, 43u, {}};
+            uint8_t inputs[10][272], expected[6][272], actual[6][272];
+            const uint8_t* src[10];
+            uint8_t* out[6];
+            uint8_t* golden[6];
+            for (unsigned i = 0; i < 10; ++i) {
+                rng.fill(inputs[i], sizeof(inputs[i]));
+                src[i] = inputs[i] + i + 1;
+            }
+            for (unsigned i = 0; i < 6; ++i) {
+                out[i] = actual[i] + i + 1;
+                golden[i] = expected[i] + i + 1;
+            }
+            for (unsigned len : {0u, 1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 257u}) {
+                std::memset(expected, 0xa5, sizeof(expected));
+                std::memset(actual, 0xa5, sizeof(actual));
+                ref->xorsym_20mul_10to6(src, golden, len, false);
+                kt->xorsym_20mul_10to6(src, out, len, false);
+                REQUIRE(std::memcmp(expected, actual, sizeof(expected)) == 0);
+                for (bool add : {true, false}) {
+                    ref->xorsym_pair_10in(src, golden[0], golden[1], len, &pair, add, false);
+                    kt->xorsym_pair_10in(src, out[0], out[1], len, &pair, add, false);
+                    REQUIRE(std::memcmp(expected, actual, sizeof(expected)) == 0);
+                }
+            }
+        }
+
         /* 1. Astra's minimal 1-byte dst0 == srcs[1] reproducer: {1, 2} dot {1, 1} == 3 (not 0)! */
         {
             uint8_t b0[1] = {1u};

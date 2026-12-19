@@ -10,7 +10,7 @@
 #include "core/lynx_internal.hpp"
 #include "profiles/clay/clay_kernels.hpp"
 
-#include <arm_neon.h>
+#include "kernels/neon_xor.hpp"
 #include <cstring>
 
 namespace lynx_clay {
@@ -312,10 +312,8 @@ LYNX_CLAY_FORCEINLINE uint8x16_t neon_muladd_nibs(
     if (w == 1u) {
         return veorq_u8(acc, x);
     }
-    const uint8x16_t p = veorq_u8(
-        vqtbl1q_u8(neon_load_lo(w), x_lo),
-        vqtbl1q_u8(neon_load_hi(w), x_hi));
-    return veorq_u8(acc, p);
+    return neon_xor3(acc, vqtbl1q_u8(neon_load_lo(w), x_lo),
+                          vqtbl1q_u8(neon_load_hi(w), x_hi));
 }
 
 inline uint8_t neon_gf_inv(uint8_t x) noexcept {
@@ -400,8 +398,8 @@ LYNX_CLAY_FORCEINLINE void neon_project5_plane(
     const uint8x16_t cu = neon_mul_vec(u, lo_C, hi_C, mask_0f);
     const uint8x16_t w  = veorq_u8(veorq_u8(bv, cu), ds);
     uint8x16_t y0 = veorq_u8(x0, veorq_u8(veorq_u8(p, q), w));
-    uint8x16_t y1 = veorq_u8(x1, veorq_u8(p, w));
-    uint8x16_t y2 = veorq_u8(x2, veorq_u8(q, w));
+    uint8x16_t y1 = neon_xor3(x1, p, w);
+    uint8x16_t y2 = neon_xor3(x2, q, w);
     uint8x16_t y3 = veorq_u8(x3, w);
     if (accum) {
         y0 = veorq_u8(y0, vld1q_u8(bp_u + 0u * len + i));
@@ -425,8 +423,8 @@ LYNX_CLAY_FORCEINLINE uint8x16_t neon_muladd_nibs_tbl(
     if (c == 0u) return acc;
     if (c == 1u) return veorq_u8(acc, x);
     LYNX_CLAY_NEON_FENCE(tbl);
-    return veorq_u8(acc, veorq_u8(vqtbl1q_u8(vld1q_u8(tbl->lo[c]), x_lo),
-                                  vqtbl1q_u8(vld1q_u8(tbl->hi[c]), x_hi)));
+    return neon_xor3(acc, vqtbl1q_u8(vld1q_u8(tbl->lo[c]), x_lo),
+                          vqtbl1q_u8(vld1q_u8(tbl->hi[c]), x_hi));
 }
 
 LYNX_CLAY_FORCEINLINE void neon_plane_rc4_col(
@@ -927,7 +925,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
                 lg.len         = slen;
                 lg.fiber_begin = fidx;
                 lg.fiber_end   = fidx + 1u;
-                clay_encode_group_q4_neon(&lg);
+                (clay_encode_group_q4_neon)(&lg);
             }
             if (fargs->uncouple != nullptr) {
                 const ClayUncoupleParityQ4Args* usrc = fargs->uncouple;
@@ -940,7 +938,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
                 lu.use_nt_stores = (base_nt != 0u && (off & 63u) == 0u && (slen & 63u) == 0u) ? 1u : 0u;
                 lu.fiber_begin   = fidx;
                 lu.fiber_end     = fidx + 1u;
-                clay_uncouple_parity_q4_neon(&lu);
+                (clay_uncouple_parity_q4_neon)(&lu);
             } else if (fargs->verify_nonzero != nullptr) {
                 uint64_t nz = 0u;
                 const std::size_t tot = (slen <= kSub) ? (16u * slen) : (16u * kSub);

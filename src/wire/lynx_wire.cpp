@@ -32,6 +32,7 @@
 
 #define LYNX_ENFORCE_BASELINE_TU 1
 #include "core/lynx_internal.hpp"
+#include "integrity/lynx_sha256_mb.hpp"
 #include "profiles/clay_r6/clay_r6_engine.hpp"
 
 #include <cstdint>
@@ -127,6 +128,12 @@ void sha256_init(Sha256State& s) noexcept {
 }
 
 void sha256_block(Sha256State& s, const uint8_t blk[64]) noexcept {
+#if defined(LYNX_HAS_ARM_SHA2)
+    if (arm_has_sha2()) {
+        integrity::sha256_arm_sha2(s.h, blk, 1u);
+        return;
+    }
+#endif
     static constexpr uint32_t k[64] = {
         0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
         0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,

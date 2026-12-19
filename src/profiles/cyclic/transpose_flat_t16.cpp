@@ -14,6 +14,15 @@ namespace cyclic {
 
 namespace {
 
+// After inversion only m_inv remains live. Reuse the first 256 x 256 byte
+// matrix for stripe temporaries, including when the caller supplies unaligned
+// scratch. As in cyclic_engine.cpp, memmove starts the implicit object lifetime.
+template <typename T>
+T& stripe_scratch(uint8_t* m_sys) noexcept {
+    static_assert(alignof(T) == 1 && sizeof(T) <= 256u * 256u);
+    return *static_cast<T*>(memmove(m_sys, m_sys, sizeof(T)));
+}
+
 inline LynxResult check_t16_subpacket(size_t subpacket_bytes, size_t* out_shard_bytes) noexcept {
     const LynxResult r = check_subpacket_bytes(subpacket_bytes, kT16Alpha, out_shard_bytes);
     if (r != LYNX_SUCCESS) {
@@ -431,7 +440,6 @@ LynxResult t16_encode(const FlatT16Plan& plan,
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
     E16 Cp[kT16R][kT16Alpha];
     E16 Y0[kT16Alpha][kT16Alpha];
-    E16 Y[kT16Alpha][kT16Alpha];
 
     for (size_t st = 0u; st < num_stripes; ++st) {
         for (uint32_t p = 0u; p < kT16R; ++p) {
@@ -468,17 +476,12 @@ LynxResult t16_encode(const FlatT16Plan& plan,
             }
         }
 
-        for (uint32_t g = 0u; g < kT16Alpha; ++g) {
-            for (uint32_t t = 0u; t < kT16Alpha; ++t) {
-                const E16 num = e16_add(Y0[g][t], e16_mul_gamma(Y0[t][g]));
-                Y[g][t] = e16_mul(num, plan.inv_one_plus_g2);
-            }
-        }
-
         for (uint32_t p = 0u; p < kT16R; ++p) {
             uint8_t* ps = parity_shards[p];
             for (uint32_t t = 0u; t < kT16Alpha; ++t) {
-                const E16 xp = e16_add(Cp[p][t], e16_mul_gamma(Y[t][p]));
+                const E16 num = e16_add(Y0[t][p], e16_mul_gamma(Y0[p][t]));
+                const E16 y = e16_mul(num, plan.inv_one_plus_g2);
+                const E16 xp = e16_add(Cp[p][t], e16_mul_gamma(y));
                 store_e16(ps + static_cast<size_t>(t) * subpacket_bytes, st, xp);
             }
         }
@@ -1079,12 +1082,15 @@ LynxResult t16_repair_two_same_group_planes(const FlatT16Plan& plan,
     const uint8_t inv_pdiff = gf8_inv(pdiff);
 
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
-    E16 S_kn_Q[13][13];
-    E16 Vinv_S[13][13];
-    uint8_t DQ_gb[16 * 169];
-    E16 Y_Q[169];
-    E16 X_rec_Q[kT16N][13];
-    E16 UX_Q_on_T[13][3];
+    struct StripeScratch {
+        E16 S_kn_Q[13][13];
+        E16 Vinv_S[13][13];
+        uint8_t DQ_gb[16 * 169];
+        E16 Y_Q[169];
+        E16 X_rec_Q[kT16N][13];
+        E16 UX_Q_on_T[13][3];
+    };
+    auto& [S_kn_Q, Vinv_S, DQ_gb, Y_Q, X_rec_Q, UX_Q_on_T] = stripe_scratch<StripeScratch>(m_sys);
 
     for (size_t st = 0u; st < num_stripes; ++st) {
         for (uint32_t ri = 0u; ri < 13u; ++ri) {
@@ -1427,11 +1433,14 @@ LynxResult t16_decode_erasures(const FlatT16Plan& plan,
     }
 
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
-    E16 S_known[kT16R][kT16Alpha];
-    E16 VE_inv_S[kT16R][kT16Alpha];
-    uint8_t D_gamma[16 * 256];
-    E16 Y_rec[256];
-    E16 X_rec[kT16R][kT16Alpha];
+    struct StripeScratch {
+        E16 S_known[kT16R][kT16Alpha];
+        E16 VE_inv_S[kT16R][kT16Alpha];
+        uint8_t D_gamma[16 * 256];
+        E16 Y_rec[256];
+        E16 X_rec[kT16R][kT16Alpha];
+    };
+    auto& [S_known, VE_inv_S, D_gamma, Y_rec, X_rec] = stripe_scratch<StripeScratch>(m_sys);
 
     auto solve_stripe = [&](size_t st) noexcept {
         for (uint32_t row = 0u; row < kT16R; ++row) {
