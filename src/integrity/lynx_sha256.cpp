@@ -9,6 +9,7 @@
 #define LYNX_ENFORCE_BASELINE_TU 1
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
+#include "integrity/lynx_sha256_constants.hpp"
 #include "integrity/lynx_sha256_mb.hpp"
 
 #include <cstring>
@@ -25,25 +26,6 @@ constexpr uint64_t kStripeDigestHeaderBytes =
 constexpr uint64_t kLeafDigestHeaderBytes =
     static_cast<uint64_t>(LYNX_LEAF_DIGEST_DOMAIN_BYTES) +
     static_cast<uint64_t>(LYNX_HASH_BYTES) + UINT64_C(36); /* 13 + 32 + 36 = 81 */
-
-constexpr uint32_t kSha256K[64] = {
-    0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u,
-    0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
-    0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u,
-    0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
-    0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu,
-    0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
-    0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u,
-    0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
-    0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u,
-    0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
-    0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u,
-    0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
-    0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u,
-    0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
-    0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u,
-    0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u,
-};
 
 inline uint32_t sha_rotr32(uint32_t x, unsigned n) noexcept {
     return static_cast<uint32_t>((x >> n) | (x << (32u - n)));
@@ -85,7 +67,7 @@ inline bool stripe_digest_len_fits(std::size_t k, std::size_t shard_bytes) noexc
     return static_cast<uint64_t>(shard_bytes) <= max_shard_bytes;
 }
 
-void sha256_compress(uint32_t state[8], const uint8_t block[64]) noexcept {
+void sha256_compress_scalar(uint32_t state[8], const uint8_t block[64]) noexcept {
     uint32_t w[64];
     for (unsigned i = 0u; i < 16u; ++i) {
         w[i] = sha_load_be32(block + i * 4u);
@@ -131,6 +113,24 @@ void sha256_compress(uint32_t state[8], const uint8_t block[64]) noexcept {
     state[5] += f;
     state[6] += g;
     state[7] += h;
+}
+
+void sha256_compress(
+    uint32_t       state[8],
+    const uint8_t* data,
+    std::size_t    count = 1u,
+    bool           disable_hw = false) noexcept {
+#if defined(LYNX_HAS_ARM_SHA2)
+    if (!disable_hw && arm_has_sha2()) {
+        sha256_arm_sha2(state, data, count);
+        return;
+    }
+#else
+    (void)disable_hw;
+#endif
+    for (std::size_t i = 0u; i < count; ++i) {
+        sha256_compress_scalar(state, data + i * 64u);
+    }
 }
 
 inline bool mask_has_node(const lynx_mask_t& mask, std::size_t idx) noexcept {
@@ -320,6 +320,9 @@ bool select_sha256_mb_backend(
         case LYNX_ISA_NEON:
             *out_lanes = 4u;
             *out_fn    = &wrap_sha256_x4_neon;
+#if defined(LYNX_HAS_ARM_SHA2)
+            if (arm_has_sha2()) *out_fn = &sha256_x4_arm_sha2;
+#endif
             return true;
 #endif
         case LYNX_ISA_SCALAR:
@@ -570,6 +573,7 @@ void sha256_init(Sha256Ctx* ctx) noexcept {
     ctx->total_bytes = 0u;
     ctx->block_len   = 0u;
     ctx->overflow    = false;
+    ctx->disable_hw  = false;
     std::memset(ctx->block, 0, sizeof(ctx->block));
 }
 
@@ -603,15 +607,15 @@ bool sha256_update_checked(Sha256Ctx* ctx, const void* data, std::size_t len) no
         p += take;
         len -= take;
         if (ctx->block_len == 64u) {
-            sha256_compress(ctx->state, ctx->block);
+            sha256_compress(ctx->state, ctx->block, 1u, ctx->disable_hw);
             ctx->block_len = 0u;
         }
     }
 
-    while (len >= 64u) {
-        sha256_compress(ctx->state, p);
-        p += 64u;
-        len -= 64u;
+    if (len >= 64u) {
+        sha256_compress(ctx->state, p, len / 64u, ctx->disable_hw);
+        p += len - len % 64u;
+        len %= 64u;
     }
 
     if (len > 0u) {
@@ -629,13 +633,13 @@ bool sha256_final_checked(Sha256Ctx* ctx, uint8_t out[LYNX_HASH_BYTES]) noexcept
     ctx->block[ctx->block_len++] = 0x80u;
     if (ctx->block_len > 56u) {
         std::memset(ctx->block + ctx->block_len, 0, 64u - ctx->block_len);
-        sha256_compress(ctx->state, ctx->block);
+        sha256_compress(ctx->state, ctx->block, 1u, ctx->disable_hw);
         ctx->block_len = 0u;
     }
     std::memset(ctx->block + ctx->block_len, 0, 56u - ctx->block_len);
     sha_store_be32(ctx->block + 56u, static_cast<uint32_t>(bit_len >> 32u));
     sha_store_be32(ctx->block + 60u, static_cast<uint32_t>(bit_len & 0xFFFFFFFFu));
-    sha256_compress(ctx->state, ctx->block);
+    sha256_compress(ctx->state, ctx->block, 1u, ctx->disable_hw);
 
     for (unsigned i = 0u; i < 8u; ++i) {
         sha_store_be32(out + i * 4u, ctx->state[i]);
@@ -729,6 +733,57 @@ LynxResult compute_stripe_digest(
     return LYNX_SUCCESS;
 }
 
+namespace {
+
+LynxResult compute_stripe_digest_with_hw_policy(
+    const lynx_hash_t& wire_hash,
+    uint64_t           stripe_id,
+    uint64_t           generation,
+    const lynx_ro_t*   data_shards,
+    std::size_t        k,
+    std::size_t        shard_bytes,
+    lynx_hash_t*       out_digest,
+    bool               disable_hw) noexcept {
+    if (!disable_hw) {
+        return compute_stripe_digest(
+            wire_hash, stripe_id, generation, data_shards, k, shard_bytes, out_digest);
+    }
+    if (out_digest == nullptr || data_shards == nullptr || k == 0u || k > LYNX_MAX_NODES) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!stripe_digest_len_fits(k, shard_bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    for (std::size_t i = 0u; i < k; ++i) {
+        if (data_shards[i].bytes != 0u && data_shards[i].data == nullptr) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (data_shards[i].bytes != shard_bytes) {
+            return LYNX_INVALID_SIZE;
+        }
+    }
+    Sha256Ctx ctx{};
+    sha256_init(&ctx);
+    ctx.disable_hw = true;
+    uint8_t meta[16];
+    sha_store_le64(meta + 0u, stripe_id);
+    sha_store_le64(meta + 8u, generation);
+    (void)sha256_update_checked(&ctx, LYNX_STRIPE_DIGEST_DOMAIN, LYNX_STRIPE_DIGEST_DOMAIN_BYTES);
+    (void)sha256_update_checked(&ctx, wire_hash.bytes, LYNX_HASH_BYTES);
+    (void)sha256_update_checked(&ctx, meta, sizeof(meta));
+    for (std::size_t i = 0u; i < k; ++i) {
+        if (shard_bytes > 0u && !sha256_update_checked(&ctx, data_shards[i].data, shard_bytes)) {
+            return LYNX_OVERFLOW;
+        }
+    }
+    if (!sha256_final_checked(&ctx, out_digest->bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
 LynxResult verify_stripe_digest(
     const lynx_hash_t&      wire_hash,
     const lynx_integrity_t* auth,
@@ -806,6 +861,49 @@ LynxResult compute_leaf_digest(
     return LYNX_SUCCESS;
 }
 
+namespace {
+
+LynxResult compute_leaf_digest_with_hw_policy(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    uint64_t            leaf_generation,
+    const lynx_range_t& range,
+    const void*         payload,
+    std::size_t         payload_bytes,
+    lynx_hash_t*        out_digest,
+    bool                disable_hw) noexcept {
+    if (!disable_hw) {
+        return compute_leaf_digest(
+            wire_hash, stripe_id, leaf_generation, range, payload, payload_bytes, out_digest);
+    }
+    if (out_digest == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const LynxResult valid_rc = validate_leaf_range_and_payload(range, payload, payload_bytes);
+    if (valid_rc != LYNX_SUCCESS) {
+        return valid_rc;
+    }
+    Sha256Ctx ctx{};
+    sha256_init(&ctx);
+    ctx.disable_hw = true;
+    uint8_t meta[36];
+    sha_store_le64(meta + 0u,  stripe_id);
+    sha_store_le64(meta + 8u,  leaf_generation);
+    sha_store_le32(meta + 16u, range.node);
+    sha_store_le64(meta + 20u, range.off);
+    sha_store_le64(meta + 28u, range.len);
+    (void)sha256_update_checked(&ctx, LYNX_LEAF_DIGEST_DOMAIN, LYNX_LEAF_DIGEST_DOMAIN_BYTES);
+    (void)sha256_update_checked(&ctx, wire_hash.bytes, LYNX_HASH_BYTES);
+    (void)sha256_update_checked(&ctx, meta, sizeof(meta));
+    if (!sha256_update_checked(&ctx, payload, payload_bytes) ||
+        !sha256_final_checked(&ctx, out_digest->bytes)) {
+        return LYNX_OVERFLOW;
+    }
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
 LynxResult compute_leaf_digests_batch(
     const lynx_hash_t&  wire_hash,
     uint64_t            stripe_id,
@@ -861,10 +959,11 @@ LynxResult compute_leaf_digests_batch(
     }
 
     if (lanes <= 1u || compress_fn == nullptr || count == 1u) {
+        const bool disable_hw = (isa == LYNX_ISA_SCALAR);
         for (std::size_t i = 0u; i < count; ++i) {
-            const LynxResult rc = compute_leaf_digest(
+            const LynxResult rc = compute_leaf_digest_with_hw_policy(
                 wire_hash, stripe_id, leaf_generations[i], ranges[i],
-                payloads[i].data, payloads[i].bytes, &out_digests[i]);
+                payloads[i].data, payloads[i].bytes, &out_digests[i], disable_hw);
             if (rc != LYNX_SUCCESS) {
                 return rc;
             }
@@ -930,6 +1029,7 @@ LynxResult sha256_stripe_mb_init(
         mb->total_bytes = 63u;
         for (std::size_t b = 0u; b < count; ++b) {
             sha256_init(&mb->scalar_ctx[b]);
+            mb->scalar_ctx[b].disable_hw = (isa == LYNX_ISA_SCALAR);
             if (!sha256_update_checked(&mb->scalar_ctx[b], hdr, 63u)) {
                 mb->sticky_err = LYNX_OVERFLOW;
                 return LYNX_OVERFLOW;
@@ -1224,10 +1324,11 @@ LynxResult compute_stripe_digests_batch(
     }
 
     if (lanes <= 1u || compress_fn == nullptr || batch_count == 1u) {
+        const bool disable_hw = (isa == LYNX_ISA_SCALAR);
         for (std::size_t b = 0u; b < batch_count; ++b) {
-            const LynxResult rc = compute_stripe_digest(
+            const LynxResult rc = compute_stripe_digest_with_hw_policy(
                 wire_hash, stripe_ids[b], generations[b],
-                batch_data_shards + b * k, k, shard_bytes, &out_digests[b]);
+                batch_data_shards + b * k, k, shard_bytes, &out_digests[b], disable_hw);
             if (rc != LYNX_SUCCESS) {
                 return rc;
             }
@@ -1452,16 +1553,18 @@ LynxResult verify_leaf_digests_for_isa(
 
     bool all_match = true;
     if (lanes <= 1u || compress_fn == nullptr || count == 1u) {
+        const bool disable_hw = (isa == LYNX_ISA_SCALAR);
         for (std::size_t i = 0u; i < count; ++i) {
             lynx_hash_t computed{};
-            const LynxResult rc = compute_leaf_digest(
+            const LynxResult rc = compute_leaf_digest_with_hw_policy(
                 wire_hash,
                 auth->stripe_id,
                 auth->leaves[i].generation,
                 ranges[i],
                 payloads[i].data,
                 payloads[i].bytes,
-                &computed);
+                &computed,
+                disable_hw);
             if (rc != LYNX_SUCCESS) {
                 return rc;
             }

@@ -27,6 +27,7 @@ struct Sha256Ctx {
     uint8_t     block[64];
     std::size_t block_len;
     bool        overflow;
+    bool        disable_hw;
 };
 
 /*

@@ -11,6 +11,9 @@
 #include <cstring>
 
 namespace lynx_internal {
+#if defined(LYNX_ARM_SHA3_LEAF)
+namespace arm_sha3 {
+#endif
 
 namespace {
 
@@ -2072,4 +2075,7 @@ LYNX_NOINLINE void t16_wire_reciprocal_neon(
 #undef LYNX_NEON_GPR_FENCE
 #undef LYNX_NEON_FORCEINLINE
 
+#if defined(LYNX_ARM_SHA3_LEAF)
+} // namespace arm_sha3
+#endif
 } // namespace lynx_internal

@@ -14,6 +14,9 @@
 #include <cstring>
 
 namespace lynx_clay {
+#if defined(LYNX_ARM_SHA3_LEAF)
+namespace arm_sha3 {
+#endif
 
 namespace {
 
@@ -1298,4 +1301,7 @@ LYNX_NOINLINE void clay_uncouple_pair_q4_neon(
 #undef LYNX_CLAY_NEON_FENCE
 #undef LYNX_CLAY_FORCEINLINE
 
+#if defined(LYNX_ARM_SHA3_LEAF)
+} // namespace arm_sha3
+#endif
 } // namespace lynx_clay

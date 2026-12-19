@@ -163,6 +163,20 @@ elif is_arm64:
         "SCALAR": arm_base + no_vec,
         "NEON": ["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
     }
+    if platform.system() in ("Linux", "Darwin"):
+        def _supports(flags: list[str]) -> bool:
+            r = subprocess.run(
+                [cxx, *flags, "-x", "c++", "-c", "-", "-o", os.devnull],
+                input="int lynx_probe;
+", text=True, capture_output=True,
+            )
+            return r.returncode == 0
+        if _supports(["-mcpu=generic", "-march=armv8-a+sha2"]):
+            defs.append("-DLYNX_HAS_ARM_SHA2=1")
+            tier_flags["ARM_SHA2"] = ["-mcpu=generic", "-march=armv8-a+sha2"]
+        if _supports(["-mcpu=generic", "-march=armv8-a+sha3"]):
+            defs.append("-DLYNX_HAS_ARM_SHA3=1")
+            tier_flags["ARM_SHA3"] = ["-mcpu=generic", "-march=armv8-a+sha3"]
 else:
     tier_flags = {"BASELINE": [], "SCALAR": no_vec}
 

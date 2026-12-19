@@ -15,6 +15,9 @@
 #include <cstring>
 
 namespace lynx_clay_r6 {
+#if defined(LYNX_ARM_SHA3_LEAF)
+namespace arm_sha3 {
+#endif
 
 namespace {
 
@@ -762,4 +765,7 @@ LYNX_NOINLINE void clay_r6_copy_stream_neon(
     }
 }
 
+#if defined(LYNX_ARM_SHA3_LEAF)
+} // namespace arm_sha3
+#endif
 } // namespace lynx_clay_r6

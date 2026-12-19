@@ -78,6 +78,8 @@
 namespace lynx_internal {
 
 /* Runtime CPU ISA detection & host capability check (src/core/lynx_cpu.cpp). */
+bool       arm_has_sha2() noexcept;
+bool       arm_has_sha3() noexcept;
 LynxCpuIsa detect_host_isa() noexcept;
 bool       isa_is_supported(LynxCpuIsa isa) noexcept;
 uint32_t   compute_x86_mask_from_cpuid(
