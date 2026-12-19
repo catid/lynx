@@ -812,8 +812,10 @@ if(LYNX_BUILD_TESTS)
     endif()
     add_test(NAME test_wave3_infra COMMAND test_wave3_infra)
 
-    if(LYNX_ARCH_ARM64 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(LYNX_ARCH_ARM64 AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_NEON_KERNELS=1 LYNX_HAS_ARM_SHA2=1)
+    endif()
+    if(LYNX_ARCH_ARM64 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         # Mask optional hardware only in the test executable. A fresh process
         # exercises the first CPU probe and the production dispatch caches.
         foreach(_test IN ITEMS test_a0_cpu test_a1_kernels test_a3_integrity test_clay_b1

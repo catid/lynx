@@ -406,15 +406,17 @@ _LIB: ctypes.CDLL | None = None
 _LOAD_LOCK = threading.Lock()
 
 
-def _candidate_paths() -> list[Path]:
+def _library_names() -> tuple[str, str]:
     sys_name = platform.system().lower()
     if sys_name == "darwin":
-        names = ["_liblynx.dylib", "liblynx.dylib"]
-    elif sys_name == "windows":
-        names = ["_liblynx.dll", "lynx.dll"]
-    else:
-        names = ["_liblynx.so", "liblynx.so"]
+        return "_liblynx.dylib", "liblynx.dylib"
+    if sys_name == "windows":
+        return "_liblynx.dll", "lynx.dll"
+    return "_liblynx.so", "liblynx.so"
 
+
+def _candidate_paths() -> list[Path]:
+    names = _library_names()
     cands: list[Path] = []
     if env_path := os.environ.get("LYNX_LIB_PATH"):
         cands.append(Path(env_path))
@@ -456,7 +458,7 @@ def _load_lib_locked() -> ctypes.CDLL:
 
     if lib is None:
         try:
-            lib = ctypes.CDLL("liblynx.so")
+            lib = ctypes.CDLL(_library_names()[1])
         except OSError as exc:
             raise OSError(
                 f"Could not load liblynx shared library. Run `python3 build_native.py` "

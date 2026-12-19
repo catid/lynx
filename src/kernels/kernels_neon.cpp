@@ -120,6 +120,7 @@ LYNX_NOINLINE void neon_xor_fixed(uint8_t* dst, const uint8_t* const* srcs,
     auto step = [&](std::size_t i) noexcept LYNX_NEON_ALWAYS_INLINE {
         auto x = veorq_u8(vld1q_u8(p[0] + i), vld1q_u8(p[1] + i));
         if constexpr (N >= 3) x = veorq_u8(x, vld1q_u8(p[2] + i));
+        if constexpr (N == 6) LYNX_FORCE_VEC_REG(x);
         if constexpr (N == 4) x = veorq_u8(x, vld1q_u8(p[3] + i));
         if constexpr (N == 5) x = neon_xor3(x, vld1q_u8(p[3] + i), vld1q_u8(p[4] + i));
         if constexpr (N >= 6) {
@@ -132,16 +133,33 @@ LYNX_NOINLINE void neon_xor_fixed(uint8_t* dst, const uint8_t* const* srcs,
             }
         }
         if (acc) x = veorq_u8(x, vld1q_u8(dst + i));
-        vst1q_u8(dst + i, x);
+        return x;
     };
-    std::size_t i = 0;
-    for (; len - i >= 64; i += 64) {
-        step(i);
-        step(i + 16);
-        step(i + 32);
-        step(i + 48);
+    // Compact Flat-T16 verification combines five 64-byte rows.
+    if constexpr (N == 5) {
+        if (len == 64 && !acc) {
+            vst1q_u8(dst, step(0));
+            vst1q_u8(dst + 16, step(16));
+            vst1q_u8(dst + 32, step(32));
+            vst1q_u8(dst + 48, step(48));
+            return;
+        }
     }
-    for (; len - i >= 16; i += 16) step(i);
+    std::size_t i = 0;
+    // Load adjacent vectors before storing either result. Five- and
+    // six-helper local repairs favor one pair per iteration on Neoverse V2.
+    auto pair = [&](std::size_t pos) noexcept LYNX_NEON_ALWAYS_INLINE {
+        const auto a = step(pos);
+        const auto b = step(pos + 16);
+        vst1q_u8(dst + pos, a);
+        vst1q_u8(dst + pos + 16, b);
+    };
+    constexpr std::size_t stride = (N == 5 || N == 6) ? 32 : 64;
+    for (; len - i >= stride; i += stride) {
+        pair(i);
+        if constexpr (stride == 64) pair(i + 32);
+    }
+    for (; len - i >= 16; i += 16) vst1q_u8(dst + i, step(i));
     for (; i < len; ++i) {
         uint8_t v = acc ? dst[i] : 0;
         for (unsigned j = 0; j < N; ++j) v ^= p[j][i];
@@ -255,54 +273,94 @@ LYNX_NOINLINE void neon_gf8_tile_4x2_impl(
     }
 }
 
-inline void neon_gf8_tile_small(
+// Keep the nibble tables for partial tiles in registers. With runtime row
+// counts the compiler indexes a stack array in the inner loop.
+template <std::size_t rb, std::size_t cb>
+LYNX_NOINLINE void neon_gf8_tile_small(
     uint8_t* const*       outs,
-    std::size_t           rb,
     const uint8_t* const* srcs,
-    std::size_t           cb,
     const uint8_t         cm[4][2],
     std::size_t           len,
     bool                  acc) noexcept {
-    if (rb == 0u || cb == 0u || len == 0u) return;
-    if (rb == 4u && cb == 2u) {
-        if (acc) neon_gf8_tile_4x2_impl<true>(outs, srcs, cm, len);
-        else     neon_gf8_tile_4x2_impl<false>(outs, srcs, cm, len);
-        return;
-    }
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     const uint8_t* const s0 = srcs[0];
     const uint8_t* const s1 = (cb > 1u) ? srcs[1] : nullptr;
-    uint8x16_t lo0[4], hi0[4], lo1[4], hi1[4];
+    uint8_t* dst[rb];
+    uint8x16_t lo0[rb], hi0[rb], lo1[rb], hi1[rb];
+#if defined(__GNUC__) && !defined(__clang__)
+    // Fully unroll setup and use together to keep GCC -O2 from indexing
+    // stack-resident tables in the vector loop.
+#pragma GCC unroll 4
+#endif
     for (std::size_t r = 0u; r < rb; ++r) {
+        dst[r] = outs[r];
         lo0[r] = neon_load_lo(cm[r][0]); hi0[r] = neon_load_hi(cm[r][0]);
-        if (cb > 1u) { lo1[r] = neon_load_lo(cm[r][1]); hi1[r] = neon_load_hi(cm[r][1]); }
+        if constexpr (cb > 1u) { lo1[r] = neon_load_lo(cm[r][1]); hi1[r] = neon_load_hi(cm[r][1]); }
     }
     std::size_t i = 0u;
-    for (; i + 16u <= len; i += 16u) {
-        const uint8x16_t x0  = vld1q_u8(s0 + i);
+    auto step = [&](std::size_t pos) noexcept LYNX_NEON_ALWAYS_INLINE {
+        const uint8x16_t x0  = vld1q_u8(s0 + pos);
         const uint8x16_t x0l = vandq_u8(x0, mask_0f);
         const uint8x16_t x0h = vshrq_n_u8(x0, 4);
         uint8x16_t x1l = vdupq_n_u8(0u), x1h = vdupq_n_u8(0u);
-        if (cb > 1u) {
-            const uint8x16_t x1 = vld1q_u8(s1 + i);
+        if constexpr (cb > 1u) {
+            const uint8x16_t x1 = vld1q_u8(s1 + pos);
             x1l = vandq_u8(x1, mask_0f);
             x1h = vshrq_n_u8(x1, 4);
         }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
         for (std::size_t r = 0u; r < rb; ++r) {
-            uint8x16_t a = neon_gf8_mul_nib(x0l, x0h, lo0[r], hi0[r]);
-            if (cb > 1u) a = veorq_u8(a, neon_gf8_mul_nib(x1l, x1h, lo1[r], hi1[r]));
-            if (acc) a = veorq_u8(a, vld1q_u8(outs[r] + i));
-            vst1q_u8(outs[r] + i, a);
+            auto a = vqtbl1q_u8(lo0[r], x0l);
+            const auto h = vqtbl1q_u8(hi0[r], x0h);
+            a = acc ? neon_xor3(a, h, vld1q_u8(dst[r] + pos)) : veorq_u8(a, h);
+            if constexpr (cb == 2u) {
+                a = neon_xor3(a, vqtbl1q_u8(lo1[r], x1l), vqtbl1q_u8(hi1[r], x1h));
+            }
+            vst1q_u8(dst[r] + pos, a);
         }
+    };
+    for (; len - i >= 32u; i += 32u) {
+        step(i);
+        step(i + 16u);
+    }
+    if (len - i >= 16u) {
+        step(i);
+        i += 16u;
     }
     for (; i < len; ++i) {
         const uint8_t b0 = s0[i];
         const uint8_t b1 = (cb > 1u) ? s1[i] : 0u;
         for (std::size_t r = 0u; r < rb; ++r) {
             uint8_t v = neon_gf8_scalar_byte(cm[r][0], b0);
-            if (cb > 1u) v = static_cast<uint8_t>(v ^ neon_gf8_scalar_byte(cm[r][1], b1));
-            outs[r][i] = acc ? static_cast<uint8_t>(outs[r][i] ^ v) : v;
+            if constexpr (cb > 1u) v = static_cast<uint8_t>(v ^ neon_gf8_scalar_byte(cm[r][1], b1));
+            dst[r][i] = acc ? static_cast<uint8_t>(dst[r][i] ^ v) : v;
         }
+    }
+}
+
+template <std::size_t cb>
+inline void neon_gf8_tile(
+    uint8_t* const*       outs,
+    std::size_t           rb,
+    const uint8_t* const* srcs,
+    const uint8_t         cm[4][2],
+    std::size_t           len,
+    bool                  acc) noexcept {
+    switch (rb) {
+        case 1: neon_gf8_tile_small<1, cb>(outs, srcs, cm, len, acc); break;
+        case 2: neon_gf8_tile_small<2, cb>(outs, srcs, cm, len, acc); break;
+        case 3: neon_gf8_tile_small<3, cb>(outs, srcs, cm, len, acc); break;
+        case 4:
+            if constexpr (cb == 1u) {
+                neon_gf8_tile_small<4, 1>(outs, srcs, cm, len, acc);
+            } else if (acc) {
+                neon_gf8_tile_4x2_impl<true>(outs, srcs, cm, len);
+            } else {
+                neon_gf8_tile_4x2_impl<false>(outs, srcs, cm, len);
+            }
+            break;
     }
 }
 
@@ -376,6 +434,40 @@ LYNX_NEON_FORCEINLINE void neon_gf16_acc_vec(
     acc_hi = neon_xor3(acc_hi, t2, t0);
 }
 
+
+// Partial row groups include single global parity repairs. Amortize
+// the coefficient tests and table loads across adjacent source vectors.
+template <unsigned Blocks>
+LYNX_NEON_FORCEINLINE void neon_gf16_row(
+    const uint16_t* row, const uint8_t* const* inputs, std::size_t cols,
+    std::size_t offset, uint8_t* dst, bool accumulate) noexcept {
+    const auto mask = vdupq_n_u8(0x0Fu);
+    uint8x16x2_t sums[Blocks]{};
+    for (std::size_t c = 0; c < cols; ++c) {
+        const uint16_t cf = row[c];
+        if (!cf) continue;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 2
+#endif
+        for (unsigned j = 0; j < Blocks; ++j) {
+            const auto in = vld2q_u8(inputs[c] + offset + 32u * j);
+            neon_gf16_acc_vec(sums[j].val[0], sums[j].val[1], in.val[0], in.val[1],
+                              veorq_u8(in.val[0], in.val[1]), cf, mask);
+        }
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 2
+#endif
+    for (unsigned j = 0; j < Blocks; ++j) {
+        auto* out = dst + 32u * j;
+        if (accumulate) {
+            const auto prev = vld2q_u8(out);
+            sums[j].val[0] = veorq_u8(sums[j].val[0], prev.val[0]);
+            sums[j].val[1] = veorq_u8(sums[j].val[1], prev.val[1]);
+        }
+        vst2q_u8(out, sums[j]);
+    }
+}
 
 LYNX_NEON_FORCEINLINE void neon_transpose16x16(
     uint8x16_t& r0,  uint8x16_t& r1,  uint8x16_t& r2,  uint8x16_t& r3,
@@ -711,13 +803,13 @@ LYNX_NOINLINE void gf8_mul_add_batch_neon(
                 srcs[cb] = inputs[c] + off;
                 ++cb;
                 if (cb == 2u) {
-                    neon_gf8_tile_small(outs, rb, srcs, 2u, cm, len, acc);
+                    neon_gf8_tile<2>(outs, rb, srcs, cm, len, acc);
                     acc = true;
                     cb = 0u;
                 }
             }
             if (cb > 0u) {
-                neon_gf8_tile_small(outs, rb, srcs, cb, cm, len, acc);
+                neon_gf8_tile<1>(outs, rb, srcs, cm, len, acc);
                 acc = true;
             }
             if (!acc) {
@@ -896,20 +988,11 @@ LYNX_NOINLINE void gf16_mul_add_batch_neon(
         for (; r < rows; ++r) {
             const uint16_t* const row0 = matrix + r * cols;
             uint8_t* const out0 = outputs[r] + off;
-            for (std::size_t i = 0u; i < vec_end; i += 32u) {
-                uint8x16_t a0l = vdupq_n_u8(0u), a0h = vdupq_n_u8(0u);
-                for (std::size_t c = 0u; c < cols; ++c) {
-                    const uint16_t cf = row0[c];
-                    if (cf == 0u) continue;
-                    const uint8x16x2_t in = vld2q_u8(inputs[c] + off + i);
-                    neon_gf16_acc_vec(a0l, a0h, in.val[0], in.val[1], veorq_u8(in.val[0], in.val[1]), cf, mask_0f);
-                }
-                if (accumulate) {
-                    uint8x16x2_t d0 = vld2q_u8(out0 + i); d0.val[0] = veorq_u8(d0.val[0], a0l); d0.val[1] = veorq_u8(d0.val[1], a0h); vst2q_u8(out0 + i, d0);
-                } else {
-                    uint8x16x2_t d0; d0.val[0] = a0l; d0.val[1] = a0h; vst2q_u8(out0 + i, d0);
-                }
-            }
+            std::size_t pos = 0u;
+            for (; pos + 64u <= vec_end; pos += 64u)
+                neon_gf16_row<2>(row0, inputs, cols, off + pos, out0 + pos, accumulate);
+            if (pos < vec_end)
+                neon_gf16_row<1>(row0, inputs, cols, off + pos, out0 + pos, accumulate);
             for (std::size_t i = vec_end; i < len; i += 2u) {
                 uint16_t s0 = accumulate ? neon_load_u16(out0 + i) : 0u;
                 for (std::size_t c = 0u; c < cols; ++c) {

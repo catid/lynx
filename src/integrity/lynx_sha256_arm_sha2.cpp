@@ -1,4 +1,4 @@
-// Linux AArch64 FEAT_SHA256, entered only after checking HWCAP_SHA2.
+// AArch64 FEAT_SHA256, entered only after the runtime SHA2 probe succeeds.
 #include "integrity/lynx_sha256_mb.hpp"
 #include "integrity/lynx_sha256_constants.hpp"
 

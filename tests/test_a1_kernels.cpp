@@ -998,7 +998,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
         const Shape b8_shapes[] = {
             {0u, 4u}, {4u, 0u}, {1u, 1u}, {1u, 9u}, {2u, 1u}, {2u, 4u}, {2u, 5u},
             {2u, 12u}, {3u, 3u}, {3u, 4u}, {3u, 7u}, {4u, 3u}, {4u, 4u}, {4u, 8u},
-            {5u, 9u}, {7u, 11u}, {8u, 33u}
+            {5u, 1u}, {5u, 2u}, {5u, 3u}, {5u, 9u}, {7u, 11u}, {8u, 33u}
         };
         const std::size_t b8_lens[] = {0u, 1u, 17u, 63u, 64u, 65u, 127u, 128u, 129u, 2048u, 2113u, 4096u, 4161u};
         for (const Shape sh : b8_shapes) {
@@ -1007,7 +1007,9 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
             if (sh.cols >= 5u && sh.rows >= 2u) {
                 for (std::size_t r = 0u; r < sh.rows; ++r) mat[r * sh.cols + 2u] = 0u;
             }
-            if (sh.rows >= 5u && sh.cols >= 2u) {
+            // Keep the fifth row active in the short matrices to exercise
+            // both one-row tile shapes after a full four-row block.
+            if (sh.rows >= 5u && sh.cols >= 5u) {
                 for (std::size_t c = 0u; c < sh.cols; ++c) mat[4u * sh.cols + c] = 0u;
             }
             for (const std::size_t len : b8_lens) {

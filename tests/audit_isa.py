@@ -2,10 +2,10 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 
-"""Zero-dependency ELF x86-64 and AArch64 ISA purity, scalar purity, COMDAT/init_array,
+"""ELF x86-64/AArch64 and arm64 Mach-O ISA purity, scalar purity, COMDAT/init_array,
 Hooks-OFF & C11 ABI auditor for Lynx.
 
-Verifies Lynx x86-64 and AArch64 ELF build artifacts against strict zero-SIGILL per-TU ISA
+Verifies Lynx ELF and arm64 Mach-O build artifacts against strict zero-SIGILL per-TU ISA
 isolation and 47-symbol C11 ABI export contracts:
 
 AArch64 requires general registers in baseline and scalar code, ARMv8-A
@@ -62,8 +62,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -818,6 +820,11 @@ def scan_avx512_hot_loop_zmm_spills(
     return spills
 
 
+def is_mach_arm64(header: bytes) -> bool:
+    """Thin little-endian MH_MAGIC_64 and CPU_TYPE_ARM64, independent of host."""
+    return len(header) >= 8 and struct.unpack_from("<II", header) == (0xFEEDFACF, 0x0100000C)
+
+
 def verify_arm64_elf(path: Path, linked: bool = False) -> bool:
     if not path.is_file():
         return False
@@ -839,12 +846,13 @@ def find_arm64_objdump() -> Optional[str]:
         "llvm-objdump",
         "llvm-objdump-19",
         "llvm-objdump-18",
-        "objdump",  # Native binutils without a target-prefixed alias
+        "aarch64-none-elf-objdump",
     ):
         found = shutil.which(cand)
         if found is not None:
             return found
-    return None
+    # Native binutils without a target-prefixed alias.
+    return shutil.which("objdump") if platform.machine() == "aarch64" and sys.platform == "linux" else None
 
 
 def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
@@ -886,10 +894,12 @@ ARM_Q_STACK = re.compile(r"^(?:ld|st)(?:p|r|ur|np)\s+q\d+,.*?\[(sp|x29)\b")
 def check_arm_instruction(tier: str, mnem: str, ops: str) -> Optional[str]:
     if tier in ("BASELINE", "SCALAR") and (ARM_VECTOR.search(ops) or re.search(r"\b(?:fpcr|fpsr)\b", ops)):
         return "FP/AdvSIMD in general-register-only TU"
+    # LLVM's Darwin syntax puts the lane arrangement on the mnemonic.
+    base = mnem.split(".")[0]
     if not FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
-        if tier == "ARM_SHA2" and mnem in ("sha256h", "sha256h2", "sha256su0", "sha256su1"):
+        if tier == "ARM_SHA2" and base in ("sha256h", "sha256h2", "sha256su0", "sha256su1"):
             return None
-        if tier == "ARM_SHA3" and mnem in ("eor3", "bcax"):
+        if tier == "ARM_SHA3" and base in ("eor3", "bcax"):
             return None
     return check_arm64_neon_instruction(mnem, ops)
 
@@ -980,13 +990,18 @@ def audit_arm_disassembly(label: str, dis: str, default: str, errors: List[str],
             continue
         m = ARM64_INSN_RE.match(line)
         if not m:
+            if re.match(r"^\s*[0-9a-fA-F]+:", line):
+                errors.append(f"{label}: undecoded ARM64 instruction {line}")
             continue
         mnemonic = m[2]
-        ops = (m[3] or "").split("//")[0].split("<")[0].strip()
+        ops = re.split(r"//|;|<", m[3] or "", maxsplit=1)[0].strip()
         code[int(m[1], 16)] = f"{mnemonic} {ops}"
         count += 1
         # Hex branch targets and literal addresses can look like d0 or b12.
         operands = re.sub(r"(?:^|,\s*)(?:0x)?[0-9a-f]+$", "", ops) if "<" in line else ops
+        if tier == "MACH_HOST":
+            # Apple executables may use optional extensions in non-library code.
+            continue
         reason = check_arm_instruction(tier, mnemonic, operands)
         if reason:
             bad += 1
@@ -1363,6 +1378,38 @@ def audit_linked_elf(
 
 def run_self_test() -> int:
     failures: List[str] = []
+
+    for header, expected in (
+        (struct.pack("<II", 0xFEEDFACF, 0x0100000C), True),
+        (struct.pack("<II", 0xFEEDFACF, 0x01000007), False),  # Intel macOS
+        (struct.pack("<II", 0xFEEDFACE, 0x0100000C), False),
+        (struct.pack(">II", 0xFEEDFACF, 0x0100000C), False),
+        (b"\x7fELF" + bytes(16), False),
+        (b"\xcf\xfa\xed\xfe", False),
+    ):
+        if is_mach_arm64(header) != expected:
+            failures.append(f"Incorrect Mach-O classification for {header.hex()}")
+
+    # Exercise Darwin disassembly, including linked symbol ownership, without Xcode.
+    if ARM_TIERS != {"NEON", "ARM_SHA2", "ARM_SHA3"}:
+        failures.append("Incorrect ARM SIMD tier set")
+    for owner, insn in (
+        ("NEON", "4e011800 tbl.16b v0, { v0 }, v1"),
+        ("ARM_SHA2", "5e024020 sha256h.4s q0, q1, v2"),
+        ("ARM_SHA3", "ce020c20 eor3.16b v0, v1, v2, v3"),
+    ):
+        fixture = f"0000000000000000 <_kernel>:\n  0: {insn} ; comment"
+        for tier in ARM_TIERS | {"BASELINE", "SCALAR"}:
+            legal = tier == owner or (owner == "NEON" and tier in ARM_TIERS)
+            errs: List[str] = []
+            audit_arm_disassembly("mach", fixture, "MACH_HOST", errs, {"_kernel": tier})
+            if bool(errs) == legal:
+                failures.append(f"Mach-O {tier} classification of {insn}: {errs}")
+        errs = []
+        audit_arm_disassembly("mach", "0: 3dc003e1 ldr q1, [sp]\n4: 54ffffe1 b.ne 0x0 ; loop",
+                              owner, errs)
+        if len(errs) != 1 or "inner-loop Q" not in errs[0]:
+            failures.append(f"Mach-O {owner} missed loop spill")
 
     for tier, mnemonic, ops, legal in (
         ("BASELINE", "ldr", "d31, [sp]", False),
@@ -1745,8 +1792,7 @@ def run_self_test() -> int:
     if len(idx_hits) != 2:
         failures.append(f"Expected 2 indexed %rsp/%rbp hot-loop spill hits, got {idx_hits}")
 
-    if find_arm64_objdump() is not None:
-        import struct
+    if shutil.which("readelf") and find_arm64_objdump() is not None:
         with tempfile.TemporaryDirectory() as td_arm:
             text_bytes = struct.pack("<IIIIII", 0x04215820, 0x04BF5820, 0x1EE70000, 0x1E68C020, 0x252C9000, 0x04625081)
             shstrtab = b"\x00.text\x00.shstrtab\x00.symtab\x00.strtab\x00"
@@ -1826,11 +1872,69 @@ def run_self_test() -> int:
         return 1
 
     print(
-        "PASS: audit_isa.py --self-test clean (x86-64 and AArch64 tiers, strict 0-SIMD BASELINE/SCALAR, "
+        "PASS: audit_isa.py --self-test clean (x86-64/AArch64 ELF and arm64 Mach-O tiers, strict 0-SIMD BASELINE/SCALAR, "
         "AVX-512CD/ER/PF/4FMAPS/4VNNIW/FP16-suffixes/AMD-XOP/AMX-tilecfg/emms, stepwise nested clone tiers, "
         "readelf --dyn-syms/-V LYNX_1.0 checks, and config consistency verified)."
     )
     return 0
+
+
+MACH_ALLOCATOR = re.compile(r"_(?:malloc|calloc|realloc|aligned_alloc|posix_memalign|mmap|free|"
+                            r"lynx_(?:alloc|free)_aligned|_Zn[aw].*|_Zd[al].*)$")
+
+
+def audit_mach_arm64(path: Path, tier: Optional[str], symbols: Dict[str, str],
+                     errors: List[str], verbose: bool, dylib: bool = False) -> int:
+    """Classify library text by TU, then recheck the linked code by raw Mach symbol."""
+    kinds = "OBJECT" if tier else ("DYLIB" if dylib else "(?:EXECUTE|DYLIB)")
+    header = run_cmd(["otool", "-hv", str(path)])
+    if not re.search(r"MH_MAGIC_64\s+ARM64\s+ALL\s+\S+\s+" + kinds + r"\b", header):
+        errors.append(f"{path}: expected thin arm64 Mach-O {kinds}")
+        return 0
+    if tier:
+        sections = run_cmd(["otool", "-l", str(path)])
+        if re.search(r"sectname\s+__(?:mod_init_func|init_offsets|bitcode)\b", sections):
+            errors.append(f"{path}: unexpected static initializer or bitcode")
+        for line in run_cmd(["nm", "-m", str(path)]).splitlines():
+            if not line.strip():
+                continue
+            name = line.split()[-1]
+            if "(__TEXT,__text)" in line and not name.startswith("ltmp"):
+                if " weak " in line or symbols.setdefault(name, tier) != tier:
+                    errors.append(f"{path}: weak or ambiguous text symbol {name}")
+            if "(undefined)" in line and MACH_ALLOCATOR.fullmatch(name):
+                if path.name != "lynx_alloc.cpp.o" or name not in ("_posix_memalign", "_free"):
+                    errors.append(f"{path}: unexpected allocator reference {name}")
+
+    dis = run_cmd(["xcrun", "llvm-objdump", "-d", "--mattr=+sha2,+sha3", str(path)])
+    default = tier or ("BASELINE" if dylib else "MACH_HOST")
+    count, bad = audit_arm_disassembly(path.name, dis, default, errors, None if tier else symbols)
+    if verbose:
+        print(f"  [{tier or 'LINKED':8s}] {path.name:42s} insns={count:7d} leaks={bad}")
+    return count
+
+
+def audit_mach_exports(path: Path, header: List[str], manifest: List[str], errors: List[str]) -> int:
+    # Mach-O has an install name and compatibility version, not GNU symbol versions.
+    commands = run_cmd(["otool", "-l", str(path)])
+    if not re.search(r"cmd LC_ID_DYLIB\n.*\n\s*name @rpath/liblynx\.1\.dylib .*"
+                     r"\n.*\n\s*current version 1\.0\.0\n\s*compatibility version 1\.0\.0\b", commands):
+        errors.append(f"{path}: unexpected install name or ABI version")
+    exports = run_cmd(["nm", "-gUm", str(path)]).splitlines()
+    text = sorted(re.findall(r"^\w+ \(__TEXT,__text\) external _(lynx_\w+)$", "\n".join(exports), re.M))
+    trie = run_cmd(["xcrun", "llvm-objdump", "--macho", "--exports-trie", str(path)])
+    entries = trie.partition("Exports trie:")[2].strip().splitlines()
+    names = sorted(re.findall(r"^0x[0-9a-fA-F]+\s+_(lynx_\w+)$", "\n".join(entries), re.M))
+    if not (len(exports) == len(entries) == len(header) == 47 and names == text == header == manifest):
+        errors.append(f"{path}: expected exactly 47 public C functions matching header and export map, "
+                      f"got {len(exports)} symbols, {len(entries)} trie entries, diff={set(names) ^ set(header)}")
+    for sym in run_cmd(["nm", "-uj", str(path)]).splitlines():
+        name = sym.removeprefix("_")
+        if ((name.startswith("__cxa_") and name not in ALLOWED_CXA_UNDEF)
+                or name in FORBIDDEN_SHARED_UNDEF_EXACT or name.startswith(FORBIDDEN_SHARED_UNDEF_PREFIXES)
+                or any(s in name for s in FORBIDDEN_SHARED_UNDEF_SUBSTRINGS)):
+            errors.append(f"{path}: forbidden C++ import {sym}")
+    return len(text)
 
 
 def run_audit(args: argparse.Namespace) -> int:
@@ -1861,11 +1965,6 @@ def run_audit(args: argparse.Namespace) -> int:
     # Supplying --linked-elf always enables linked auditing (never silently ignored).
     if args.linked_elf:
         args.check_linked_elfs = True
-
-    for tool in ("objdump", "readelf", "nm", "ar"):
-        if shutil.which(tool) is None:
-            print(f"ERROR: required binutils tool '{tool}' not found on PATH", file=sys.stderr)
-            return 2
 
     build_dir_arg = args.build_dir or args.build_dir_pos
     if build_dir_arg is None and args.arm64_obj and not (
@@ -1929,9 +2028,25 @@ def run_audit(args: argparse.Namespace) -> int:
     if "lynx" not in objs_by_target:
         errors.append(f"Missing required static object directory CMakeFiles/lynx.dir under {build_dir}")
 
-    arm = verify_arm64_elf(next(obj for _, objs in objs_by_target.values() for obj in objs))
+    first_obj = next(obj for _, objs in objs_by_target.values() for obj in objs)
+    with first_obj.open("rb") as f:
+        header = f.read(8)
+    mach = is_mach_arm64(header)
+    if not mach and not header.startswith(b"\x7fELF"):
+        print(f"ERROR: expected x86-64/AArch64 ELF or thin arm64 Mach-O: {first_obj}", file=sys.stderr)
+        return 2
+    tools = ("xcrun", "otool", "nm", "ar") if mach else ("objdump", "readelf", "nm", "ar")
+    for tool in tools:
+        if shutil.which(tool) is None:
+            print(f"ERROR: required binutils tool '{tool}' not found on PATH", file=sys.stderr)
+            return 2
+
+    mach_symbols: Dict[str, str] = {}
+    arm = mach or verify_arm64_elf(first_obj)
     arch = "AArch64" if arm else "x86-64"
     expected_simd = sorted(k for k, v in manifest.items() if v in ARM_TIERS) if arm else expected_x86_simd
+    if arm and not any(v == "NEON" for v in manifest.values()):
+        errors.append("No NEON sources in manifest")
     for target_name, (target_root, objs) in sorted(objs_by_target.items()):
         seen_relpaths: Set[str] = set()
         seen_baseline: Set[str] = set()
@@ -1951,7 +2066,9 @@ def run_audit(args: argparse.Namespace) -> int:
             if tier not in ("BASELINE", "SCALAR") and (tier in ARM_TIERS) != arm:
                 errors.append(f"Unexpected {tier} object in {arch} build ({target_name}): {obj}")
                 continue
-            if arm:
+            if mach:
+                insns = audit_mach_arm64(obj, tier, mach_symbols, errors, args.verbose)
+            elif arm:
                 insns, _ = audit_arm64_object(obj, errors, args.verbose, tier)
             else:
                 insns, _ = audit_object(obj, target_name, tier, errors, args.verbose)
@@ -1983,6 +2100,8 @@ def run_audit(args: argparse.Namespace) -> int:
         errors.append(f"Required static library liblynx.a not found under {build_dir}")
     elif "lynx" in objs_by_target:
         ar_members = [m.strip() for m in run_cmd(["ar", "t", str(a_path)]).splitlines() if m.strip()]
+        if mach and ar_members and ar_members[0] in ("__.SYMDEF", "__.SYMDEF SORTED"):
+            ar_members.pop(0)
         static_objs = objs_by_target["lynx"][1]
         static_by_name: Dict[str, Path] = {}
         dup_static: List[str] = []
@@ -2011,7 +2130,8 @@ def run_audit(args: argparse.Namespace) -> int:
                         f"{audited_path} (archive={archived_sha[:12]} vs obj={audited_sha[:12]})"
                     )
 
-    so_path = find_artifact(build_dir, "liblynx.so", resolved_cfg)
+    shared_name = "liblynx.dylib" if mach else "liblynx.so"
+    so_path = find_artifact(build_dir, shared_name, resolved_cfg)
     if (so_path is not None or args.require_shared) and "lynx_shared" not in objs_by_target:
         errors.append(f"Missing object directory CMakeFiles/lynx_shared.dir under {build_dir}")
 
@@ -2030,7 +2150,7 @@ def run_audit(args: argparse.Namespace) -> int:
     linked_elfs_checked = 0
 
     sym_to_tier: Dict[str, str] = {}
-    if args.check_linked_elfs:
+    if args.check_linked_elfs and not mach:
         sym_to_tier = build_symbol_tier_map(objs_by_tier, errors)
 
     linked_targets: List[Tuple[Path, bool]] = []
@@ -2043,13 +2163,16 @@ def run_audit(args: argparse.Namespace) -> int:
             linked_targets.append((p, is_lib_so))
 
     if so_path is not None:
-        shared_export_count = audit_shared_library(
-            so_path, header_exports, cmake_exports, errors, args.verbose
-        )
+        if mach:
+            shared_export_count = audit_mach_exports(so_path, header_exports, cmake_exports, errors)
+        else:
+            shared_export_count = audit_shared_library(
+                so_path, header_exports, cmake_exports, errors, args.verbose
+            )
         if args.check_linked_elfs:
             add_linked_target(so_path, True)
     elif args.require_shared:
-        errors.append(f"Required shared library liblynx.so not found under {build_dir}")
+        errors.append(f"Required shared library {shared_name} not found under {build_dir}")
 
     if args.check_linked_elfs:
         # Always include default built test binaries; --linked-elf is strictly additive.
@@ -2063,11 +2186,14 @@ def run_audit(args: argparse.Namespace) -> int:
                 continue
             add_linked_target(elf, False)
         for elf, is_lib_so in linked_targets:
-            audit_linked_elf(elf, sym_to_tier, errors, args.verbose, is_lib_so, arm)
+            if mach:
+                audit_mach_arm64(elf, None, mach_symbols, errors, args.verbose, is_lib_so)
+            else:
+                audit_linked_elf(elf, sym_to_tier, errors, args.verbose, is_lib_so, arm)
             linked_elfs_checked += 1
         if linked_elfs_checked == 0:
             errors.append(
-                f"--check-linked-elfs requested but 0 linked ELF binaries were found under {build_dir}"
+                f"--check-linked-elfs requested but 0 linked binaries were found under {build_dir}"
             )
 
     arm64_insns = 0
@@ -2077,12 +2203,18 @@ def run_audit(args: argparse.Namespace) -> int:
         total_insns += ai
 
     if errors:
-        print(f"FAIL: Lynx ELF ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
+        print(f"FAIL: Lynx ISA audit found {len(errors)} violation(s) in {build_dir}:", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
     hooks_msg = f"hooks_off=verified({hooks_checked_count} artifacts)" if args.hooks_off else "hooks_off=skipped"
+    if mach:
+        print(f"PASS: Lynx arm64 Mach-O ISA audit ({build_dir}, liblynx.a=verified, "
+              f"baseline={baseline_obj_count}, scalar={scalar_obj_count}, ARM SIMD={simd_obj_count}, "
+              f"{total_insns:,} object instructions, {hooks_msg}, dylib_exports={shared_export_count}, "
+              f"linked_machos={linked_elfs_checked})")
+        return 0
     abi_msg = f"liblynx.so={shared_export_count}/{len(header_exports)} exports (@@LYNX_1.0)" if so_path is not None else "liblynx.so=not_built"
     linked_msg = f"linked_elfs={linked_elfs_checked}" if args.check_linked_elfs else "linked_elfs=skipped"
     arm64_msg = (
@@ -2108,7 +2240,7 @@ def run_audit(args: argparse.Namespace) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit Lynx x86-64/AArch64 ELF baseline/scalar/SIMD ISA purity, Hooks-OFF hygiene & C11 ABI."
+        description="Audit Lynx x86-64/AArch64 ELF or arm64 Mach-O baseline/scalar/SIMD ISA purity, Hooks-OFF hygiene & C11 ABI."
     )
     parser.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     parser.add_argument("--build-dir", type=Path, default=None, help="CMake build directory to audit.")

@@ -1,5 +1,5 @@
 // Recompile the same AdvSIMD schedule in a private namespace with FEAT_SHA3.
-// Only the HWCAP_SHA3-qualified table can reach these functions.
+// Only the runtime FEAT_SHA3 probe enables this table.
 #define LYNX_ARM_SHA3_LEAF 1
 #include "kernels_neon.cpp"
 

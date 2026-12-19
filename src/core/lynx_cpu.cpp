@@ -17,6 +17,8 @@
 #if !defined(HWCAP_ASIMD)
 #define HWCAP_ASIMD (1UL << 1)
 #endif
+#elif defined(__APPLE__) && defined(__aarch64__)
+#include <sys/sysctl.h>
 #endif
 
 namespace lynx_internal {
@@ -118,8 +120,23 @@ uint32_t probe_host_isa_mask() noexcept {
         if (caps & HWCAP_SHA3) mask |= kArmSha3;
 #endif
     }
+#elif defined(__APPLE__) && defined(__aarch64__)
+    // Darwin arm64 guarantees AdvSIMD. Optional extensions require an
+    // affirmative feature-specific sysctl, even on a NEON-capable host.
+    mask |= (1u << LYNX_ISA_NEON);
+    const auto feature = [](const char* key, const char* legacy) noexcept {
+        int value = 0;
+        std::size_t size = sizeof(value);
+        if (sysctlbyname(key, &value, &size, nullptr, 0) != 0) {
+            size = sizeof(value);
+            if (sysctlbyname(legacy, &value, &size, nullptr, 0) != 0) return false;
+        }
+        return size == sizeof(value) && value == 1;
+    };
+    if (feature("hw.optional.arm.FEAT_SHA256", "hw.optional.armv8_2_sha256")) mask |= kArmSha2;
+    if (feature("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3")) mask |= kArmSha3;
 #else
-    /* Apple Silicon and Windows ARM64 guarantee AdvSIMD/NEON baseline. */
+    /* Windows ARM64 guarantees AdvSIMD/NEON baseline. */
     mask |= (1u << LYNX_ISA_NEON);
 #endif
     return mask;

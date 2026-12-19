@@ -47,7 +47,7 @@ if(LYNX_ARCH_ARM64)
         src/kernels/kernels_neon.cpp
         src/integrity/lynx_sha256_neon.cpp
     )
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         lynx_add_sources(ISA ARM_SHA2 src/integrity/lynx_sha256_arm_sha2.cpp)
         lynx_add_sources(ISA ARM_SHA3
             src/kernels/kernels_arm_sha3.cpp

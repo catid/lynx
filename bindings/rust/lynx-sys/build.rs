@@ -368,6 +368,31 @@ fn main() {
             required_flags: &[],
             extra_flags: &[],
         });
+        let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+        if (is_gnu || is_clang) && matches!(os.as_str(), "linux" | "macos") {
+            for tier in [
+                SimdTier {
+                    tier_key: "ARM_SHA2",
+                    lib_name: "lynx_isa_arm_sha2",
+                    macro_name: "LYNX_HAS_ARM_SHA2",
+                    required_flags: &["-mcpu=generic", "-march=armv8-a+sha2"],
+                    extra_flags: &[],
+                },
+                SimdTier {
+                    tier_key: "ARM_SHA3",
+                    lib_name: "lynx_isa_arm_sha3",
+                    macro_name: "LYNX_HAS_ARM_SHA3",
+                    required_flags: &["-mcpu=generic", "-march=armv8-a+sha3"],
+                    extra_flags: &[],
+                },
+            ] {
+                if sources.contains_key(tier.tier_key)
+                    && all_flags_supported(&root, is_msvc, tier.required_flags)
+                {
+                    active_tiers.push(tier);
+                }
+            }
+        }
     }
 
     let apply_active_macros = |b: &mut cc::Build| {
@@ -399,6 +424,12 @@ fn main() {
         };
         let mut b = base_cpp_build(&root, is_msvc);
         apply_active_macros(&mut b);
+        if target_arch == "aarch64" {
+            b.opt_level(3);
+            for &flag in tier.required_flags {
+                b.flag(flag);
+            }
+        }
         if tier.tier_key == "NEON" {
             for f in &arm64_neon {
                 b.flag(f);

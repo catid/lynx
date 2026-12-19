@@ -2473,20 +2473,16 @@ LynxResult execute_repair_core(
     /* Atomic A3 leaf verification for LRC or strict wanted subset BEFORE committing outputs! */
     if (run_rc == LYNX_SUCCESS && exec->auth != nullptr &&
         (plan->family == LYNX_CODE_LRC || strict_subset)) {
-        auto* target_ranges = node_array<lynx_range_t>(arena, want_cnt);
+        // The schedule owns the canonical whole-shard ranges in wanted-node order.
         auto* staged_ro = node_array<lynx_ro_t>(arena, want_cnt);
-        if (!target_ranges || !staged_ro)
+        if (!staged_ro)
             return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
         for (uint32_t i = 0u; i < want_cnt; ++i) {
-            target_ranges[i].node = schedule->wanted_nodes[i];
-            target_ranges[i].role = LYNX_STORED;
-            target_ranges[i].off  = 0u;
-            target_ranges[i].len  = plan->shard_bytes;
             staged_ro[i].data     = want_ptrs[i];
             staged_ro[i].bytes    = shard_bytes;
         }
         run_rc = lynx_internal::integrity::verify_leaf_digests(
-            plan->info.wire_hash, exec->auth, target_ranges, staged_ro, want_cnt);
+            plan->info.wire_hash, exec->auth, schedule->info.outputs, staged_ro, want_cnt);
     }
 
     if (run_rc == LYNX_SUCCESS) {
@@ -2627,10 +2623,6 @@ LynxResult execute_ec_core(
         auto* dec_in = node_array<const uint8_t*>(arena, n);
         auto* dec_out = node_array<uint8_t*>(arena, n);
         if (!lrc_shards || !dec_in || !dec_out) return LYNX_WORKSPACE_TOO_SMALL;
-        for (uint32_t i = 0u; i < n; ++i) {
-            lrc_shards[i].data  = staged_ptrs[i];
-            lrc_shards[i].bytes = shard_bytes;
-        }
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
@@ -2663,15 +2655,10 @@ LynxResult execute_ec_core(
             if (mt_rc != LYNX_SUCCESS) {
                 return mt_rc;
             }
-            auto* ro_ptrs = dec_in;
-            for (uint32_t i = 0u; i < n; ++i) {
-                ro_ptrs[i] = staged_ptrs[i];
-            }
             const LynxResult vrc = lynx_internal::lrc::lrc_verify_mt(
-                lrc_plan, plan->kt, ro_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
+                lrc_plan, plan->kt, staged_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
             if (vrc == LYNX_SUCCESS) {
                 if (apply_correction && direct_caller_rw) {
-                    const auto* lrc_direct_rw = out_view->buffers;
                     for (uint32_t i = 0u; i < n; ++i) {
                         staged_ro[i]     = {staged_ptrs[i], shard_bytes};
                     }
@@ -2679,7 +2666,7 @@ LynxResult execute_ec_core(
                     const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
                     rc = lynx_internal::integrity::verify_and_commit_stripe(
                         ec->mode, plan->info.wire_hash, exec->auth, (erased_cnt == 0u),
-                        plan->k, n, shard_bytes, staged_ro, ec->erased, lrc_direct_rw,
+                        plan->k, n, shard_bytes, staged_ro, ec->erased, out_view->buffers,
                         &api_preverified_parity_ok_cb, pctx_ro);
                     if (rc != LYNX_SUCCESS) {
                         return rc;
@@ -2717,6 +2704,10 @@ LynxResult execute_ec_core(
             }
         }
 
+        for (uint32_t i = 0u; i < n; ++i) {
+            lrc_shards[i].data  = staged_ptrs[i];
+            lrc_shards[i].bytes = shard_bytes;
+        }
         rc = lynx_internal::lrc::lrc_locate_and_correct(
             lrc_plan,
             plan->kt,
@@ -2777,13 +2768,10 @@ LynxResult execute_ec_core(
             if (mt_rc != LYNX_SUCCESS) {
                 return mt_rc;
             }
-            const uint8_t* ro_ptrs[lynx_clay_r6::kClayR6MaxN];
-            for (uint32_t i = 0u; i < n; ++i) ro_ptrs[i] = staged_ptrs[i];
             const LynxResult vrc = lynx_clay_r6::clay_r6_engine_verify_stripe_mt(
-                &reng, ro_ptrs, nullptr, exec, sub_ws, sub_ws_bytes);
+                &reng, staged_ptrs, nullptr, exec, sub_ws, sub_ws_bytes);
             if (vrc == LYNX_SUCCESS) {
                 if (apply_correction && direct_caller_rw) {
-                    const auto* direct_rw = out_view->buffers;
                     for (uint32_t i = 0u; i < n; ++i) {
                         staged_ro[i] = {staged_ptrs[i], shard_bytes};
                     }
@@ -2791,7 +2779,7 @@ LynxResult execute_ec_core(
                     const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
                     rc = lynx_internal::integrity::verify_and_commit_stripe(
                         ec->mode, plan->info.wire_hash, exec->auth, (erased_cnt == 0u),
-                        plan->k, n, shard_bytes, staged_ro, ec->erased, direct_rw,
+                        plan->k, n, shard_bytes, staged_ro, ec->erased, out_view->buffers,
                         &api_preverified_parity_ok_cb, pctx_ro);
                     if (rc != LYNX_SUCCESS) return rc;
                 } else {
@@ -2847,7 +2835,6 @@ LynxResult execute_ec_core(
 
         const bool syndrome_is_zero = (erased_cnt == 0u && err_cnt == 0u);
         if (apply_correction && direct_caller_rw) {
-            const auto* direct_rw = out_view->buffers;
             for (uint32_t i = 0u; i < n; ++i) {
                 staged_ro[i] = {staged_ptrs[i], shard_bytes};
             }
@@ -2855,14 +2842,12 @@ LynxResult execute_ec_core(
             const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
             rc = lynx_internal::integrity::verify_and_commit_stripe(
                 ec->mode, plan->info.wire_hash, exec->auth, syndrome_is_zero,
-                plan->k, n, shard_bytes, staged_ro, commit_mask, direct_rw,
+                plan->k, n, shard_bytes, staged_ro, commit_mask, out_view->buffers,
                 &clay_r6_api_parity_verify_cb, pctx_ro);
             if (rc != LYNX_SUCCESS) return rc;
         } else {
-            const uint8_t* ro_ptrs[lynx_clay_r6::kClayR6MaxN];
-            for (uint32_t i = 0u; i < n; ++i) ro_ptrs[i] = staged_ptrs[i];
             rc = lynx_clay_r6::clay_r6_engine_verify_stripe_mt(
-                &reng, ro_ptrs, exec->auth, exec, sub_ws, sub_ws_bytes);
+                &reng, staged_ptrs, exec->auth, exec, sub_ws, sub_ws_bytes);
             if (rc != LYNX_SUCCESS) return rc;
             if (apply_correction) {
                 scatter_outputs(out_view, n, shard_bytes, staged_ptrs, slot_staged, &commit_mask);
@@ -2909,15 +2894,10 @@ LynxResult execute_ec_core(
             if (mt_rc != LYNX_SUCCESS) {
                 return mt_rc;
             }
-            const uint8_t* ro_ptrs[lynx_clay::kClayMaxMotherN];
-            for (uint32_t i = 0u; i < n; ++i) {
-                ro_ptrs[i] = staged_ptrs[i];
-            }
             const LynxResult vrc = lynx_clay::clay_engine_verify_stripe_mt(
-                &ceng, ro_ptrs, sub_bytes, nullptr, exec, sub_ws, sub_ws_bytes);
+                &ceng, staged_ptrs, sub_bytes, nullptr, exec, sub_ws, sub_ws_bytes);
             if (vrc == LYNX_SUCCESS) {
                 if (apply_correction && direct_caller_rw) {
-                    const auto* clay_direct_rw = out_view->buffers;
                     for (uint32_t i = 0u; i < n; ++i) {
                         staged_ro[i]      = {staged_ptrs[i], shard_bytes};
                     }
@@ -2925,7 +2905,7 @@ LynxResult execute_ec_core(
                     const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
                     rc = lynx_internal::integrity::verify_and_commit_stripe(
                         ec->mode, plan->info.wire_hash, exec->auth, (erased_cnt == 0u),
-                        plan->k, n, shard_bytes, staged_ro, ec->erased, clay_direct_rw,
+                        plan->k, n, shard_bytes, staged_ro, ec->erased, out_view->buffers,
                         &api_preverified_parity_ok_cb, pctx_ro);
                     if (rc != LYNX_SUCCESS) {
                         return rc;
@@ -2990,7 +2970,6 @@ LynxResult execute_ec_core(
 
         const bool syndrome_is_zero = (erased_cnt == 0u && err_cnt == 0u);
         if (apply_correction && direct_caller_rw) {
-            const auto* clay_direct_rw = out_view->buffers;
             for (uint32_t i = 0u; i < n; ++i) {
                 staged_ro[i]      = {staged_ptrs[i], shard_bytes};
             }
@@ -2998,18 +2977,14 @@ LynxResult execute_ec_core(
             const lynx_ro_t pctx_ro = {&pctx, sizeof(pctx)};
             rc = lynx_internal::integrity::verify_and_commit_stripe(
                 ec->mode, plan->info.wire_hash, exec->auth, syndrome_is_zero,
-                plan->k, n, shard_bytes, staged_ro, commit_mask, clay_direct_rw,
+                plan->k, n, shard_bytes, staged_ro, commit_mask, out_view->buffers,
                 &clay_api_parity_verify_cb, pctx_ro);
             if (rc != LYNX_SUCCESS) {
                 return rc;
             }
         } else {
-            const uint8_t* ro_ptrs[lynx_clay::kClayMaxMotherN];
-            for (uint32_t i = 0u; i < n; ++i) {
-                ro_ptrs[i] = staged_ptrs[i];
-            }
             rc = lynx_clay::clay_engine_verify_stripe_mt(
-                &ceng, ro_ptrs, sub_bytes, exec->auth, exec, sub_ws, sub_ws_bytes);
+                &ceng, staged_ptrs, sub_bytes, exec->auth, exec, sub_ws, sub_ws_bytes);
             if (rc != LYNX_SUCCESS) {
                 return rc;
             }
@@ -3841,8 +3816,7 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 return LYNX_OVERFLOW;
             }
             const auto metadata = node_bytes<uint8_t*>(want_cnt) + node_bytes<uint8_t>(want_cnt) +
-                                  node_bytes<uint8_t*>(rep_cnt) + node_bytes<lynx_range_t>(want_cnt) +
-                                  node_bytes<lynx_ro_t>(want_cnt);
+                                  node_bytes<uint8_t*>(rep_cnt) + node_bytes<lynx_ro_t>(want_cnt);
             if (!checked_add_sz(in_meta_b, id_map_b, &extra) ||
                 !checked_add_sz(extra, 1024u + metadata, &extra)) {
                 return LYNX_OVERFLOW;

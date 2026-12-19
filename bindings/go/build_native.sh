@@ -161,8 +161,12 @@ elif is_arm64:
     tier_flags = {
         "BASELINE": arm_base,
         "SCALAR": arm_base + no_vec,
-        "NEON": ["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
+        "NEON": ["-O3", "-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
     }
+    if platform.system() in ("Linux", "Darwin"):
+        defs += ["-DLYNX_HAS_ARM_SHA2=1", "-DLYNX_HAS_ARM_SHA3=1"]
+        tier_flags["ARM_SHA2"] = ["-O3", "-mcpu=generic", "-march=armv8-a+sha2"]
+        tier_flags["ARM_SHA3"] = ["-O3", "-mcpu=generic", "-march=armv8-a+sha3"]
 else:
     tier_flags = {"BASELINE": [], "SCALAR": no_vec}
 
