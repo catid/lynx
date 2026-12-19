@@ -155,14 +155,13 @@ def main() -> None:
         }
         shani_flags = [
             "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
-            "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+            "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes",
             "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
             "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
         ] + (["-mno-sse2avx"] if is_gnu else [])
         r_sha = subprocess.run(
             [cxx, *shani_flags, "-x", "c++", "-c", "-", "-o", os.devnull],
-            input="int lynx_probe;
-", text=True, capture_output=True,
+            input="int lynx_probe;\n", text=True, capture_output=True,
         )
         if r_sha.returncode == 0:
             defs.append("-DLYNX_HAS_X86_SHANI=1")
@@ -179,8 +178,7 @@ def main() -> None:
             def _supports(flags: list[str]) -> bool:
                 r = subprocess.run(
                     [cxx, *flags, "-x", "c++", "-c", "-", "-o", os.devnull],
-                    input="int lynx_probe;
-", text=True, capture_output=True,
+                    input="int lynx_probe;\n", text=True, capture_output=True,
                 )
                 return r.returncode == 0
             if _supports(["-mcpu=generic", "-march=armv8-a+sha2"]):
