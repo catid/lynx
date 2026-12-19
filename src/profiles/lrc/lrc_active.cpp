@@ -1477,11 +1477,6 @@ LYNX_NOINLINE void encode_active_gf8_strip(
         return;
     }
 
-    if (plan->k <= 64u && plan->r <= 4u) {
-        encode_active_gf8_strip_small(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
-        return;
-    }
-
     encode_active_gf8_strip_wide(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
 }
 

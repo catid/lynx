@@ -2218,7 +2218,7 @@ LYNX_NOINLINE void gf16_lincomb_avx512_gfni(
 
 namespace {
 
-template <std::size_t Rows, bool kDoLocals = true, std::size_t RowBase = 0u, bool kAccGlob = false>
+template <std::size_t Rows>
 LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
     const uint64_t        ck[][12],
     std::size_t           num_groups,
@@ -2226,15 +2226,14 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
     const uint8_t* const* data_in,
     uint8_t* const*       local_out,
     uint8_t* const*       global_out,
-    std::size_t           off_beg,
-    std::size_t           off_end) noexcept {
+    std::size_t           vec256) noexcept {
     static_assert(Rows >= 1u && Rows <= 4u, "Rows must be in 1..4");
     uint8_t* const g0 = global_out[0];
     uint8_t* const g1 = (Rows >= 2u) ? global_out[1] : nullptr;
     uint8_t* const g2 = (Rows >= 3u) ? global_out[2] : nullptr;
     uint8_t* const g3 = (Rows >= 4u) ? global_out[3] : nullptr;
 
-    for (std::size_t i = off_beg; i < off_end; i += 256u) {
+    for (std::size_t i = 0u; i < vec256; i += 256u) {
         __m512i rl0_a = _mm512_setzero_si512(), rh0_a = _mm512_setzero_si512();
         __m512i rl0_b = _mm512_setzero_si512(), rh0_b = _mm512_setzero_si512();
         __m512i rl1_a = _mm512_setzero_si512(), rh1_a = _mm512_setzero_si512();
@@ -2261,7 +2260,7 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
 #endif
             for (uint32_t j = 0u; j < gsz; ++j, ++col) {
                 const uint8_t* const src = data_in[col] + i;
-                if (off_end - i >= 1024u) {
+                if (vec256 - i >= 1024u) {
                     _mm_prefetch(reinterpret_cast<const char*>(src + 768u), _MM_HINT_T1);
                     _mm_prefetch(reinterpret_cast<const char*>(src + 832u), _MM_HINT_T1);
                     _mm_prefetch(reinterpret_cast<const char*>(src + 896u), _MM_HINT_T1);
@@ -2271,10 +2270,8 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
 
                 __m512i r0 = _mm512_loadu_si512(src);
                 __m512i r1 = _mm512_loadu_si512(src + 64u);
-                if constexpr (kDoLocals) {
-                    loc0_a = _mm512_xor_si512(loc0_a, r0);
-                    loc1_a = _mm512_xor_si512(loc1_a, r1);
-                }
+                loc0_a = _mm512_xor_si512(loc0_a, r0);
+                loc1_a = _mm512_xor_si512(loc1_a, r1);
                 r0 = _mm512_shuffle_epi8(r0, deint);
                 r1 = _mm512_shuffle_epi8(r1, deint);
                 const __m512i x0_a  = _mm512_unpacklo_epi64(r0, r1);
@@ -2283,17 +2280,15 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
 
                 __m512i r2 = _mm512_loadu_si512(src + 128u);
                 __m512i r3 = _mm512_loadu_si512(src + 192u);
-                if constexpr (kDoLocals) {
-                    loc0_b = _mm512_xor_si512(loc0_b, r2);
-                    loc1_b = _mm512_xor_si512(loc1_b, r3);
-                }
+                loc0_b = _mm512_xor_si512(loc0_b, r2);
+                loc1_b = _mm512_xor_si512(loc1_b, r3);
                 r2 = _mm512_shuffle_epi8(r2, deint);
                 r3 = _mm512_shuffle_epi8(r3, deint);
                 const __m512i x0_b  = _mm512_unpacklo_epi64(r2, r3);
                 const __m512i x1_b  = _mm512_unpackhi_epi64(r2, r3);
                 const __m512i x01_b = _mm512_xor_si512(x0_b, x1_b);
 
-                const uint64_t* const kc = ck[col] + 3u * RowBase;
+                const uint64_t* const kc = ck[col];
                 {
                     const __m512i m0  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[0]));
                     const __m512i t0a = _mm512_gf2p8affine_epi64_epi8(x0_a, m0, 0);
@@ -2339,78 +2334,34 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
                     rh3_b = _mm512_ternarylogic_epi32(rh3_b, t0b, _mm512_gf2p8affine_epi64_epi8(x01_b, m2, 0), 0x96);
                 }
             }
-            if constexpr (kDoLocals) {
-                uint8_t* const lo = local_out[g] + i;
-                _mm512_storeu_si512(lo,        loc0_a);
-                _mm512_storeu_si512(lo +  64u, loc1_a);
-                _mm512_storeu_si512(lo + 128u, loc0_b);
-                _mm512_storeu_si512(lo + 192u, loc1_b);
-            }
+            uint8_t* const lo = local_out[g] + i;
+            _mm512_storeu_si512(lo,        loc0_a);
+            _mm512_storeu_si512(lo +  64u, loc1_a);
+            _mm512_storeu_si512(lo + 128u, loc0_b);
+            _mm512_storeu_si512(lo + 192u, loc1_b);
         }
 
-        {
-            __m512i u0 = _mm512_unpacklo_epi8(rl0_a, rh0_a);
-            __m512i u1 = _mm512_unpackhi_epi8(rl0_a, rh0_a);
-            __m512i u2 = _mm512_unpacklo_epi8(rl0_b, rh0_b);
-            __m512i u3 = _mm512_unpackhi_epi8(rl0_b, rh0_b);
-            if constexpr (kAccGlob) {
-                u0 = _mm512_xor_si512(u0, _mm512_loadu_si512(g0 + i));
-                u1 = _mm512_xor_si512(u1, _mm512_loadu_si512(g0 + i +  64u));
-                u2 = _mm512_xor_si512(u2, _mm512_loadu_si512(g0 + i + 128u));
-                u3 = _mm512_xor_si512(u3, _mm512_loadu_si512(g0 + i + 192u));
-            }
-            _mm512_storeu_si512(g0 + i,        u0);
-            _mm512_storeu_si512(g0 + i +  64u, u1);
-            _mm512_storeu_si512(g0 + i + 128u, u2);
-            _mm512_storeu_si512(g0 + i + 192u, u3);
-        }
+        _mm512_storeu_si512(g0 + i,        _mm512_unpacklo_epi8(rl0_a, rh0_a));
+        _mm512_storeu_si512(g0 + i +  64u, _mm512_unpackhi_epi8(rl0_a, rh0_a));
+        _mm512_storeu_si512(g0 + i + 128u, _mm512_unpacklo_epi8(rl0_b, rh0_b));
+        _mm512_storeu_si512(g0 + i + 192u, _mm512_unpackhi_epi8(rl0_b, rh0_b));
         if constexpr (Rows >= 2u) {
-            __m512i u0 = _mm512_unpacklo_epi8(rl1_a, rh1_a);
-            __m512i u1 = _mm512_unpackhi_epi8(rl1_a, rh1_a);
-            __m512i u2 = _mm512_unpacklo_epi8(rl1_b, rh1_b);
-            __m512i u3 = _mm512_unpackhi_epi8(rl1_b, rh1_b);
-            if constexpr (kAccGlob) {
-                u0 = _mm512_xor_si512(u0, _mm512_loadu_si512(g1 + i));
-                u1 = _mm512_xor_si512(u1, _mm512_loadu_si512(g1 + i +  64u));
-                u2 = _mm512_xor_si512(u2, _mm512_loadu_si512(g1 + i + 128u));
-                u3 = _mm512_xor_si512(u3, _mm512_loadu_si512(g1 + i + 192u));
-            }
-            _mm512_storeu_si512(g1 + i,        u0);
-            _mm512_storeu_si512(g1 + i +  64u, u1);
-            _mm512_storeu_si512(g1 + i + 128u, u2);
-            _mm512_storeu_si512(g1 + i + 192u, u3);
+            _mm512_storeu_si512(g1 + i,        _mm512_unpacklo_epi8(rl1_a, rh1_a));
+            _mm512_storeu_si512(g1 + i +  64u, _mm512_unpackhi_epi8(rl1_a, rh1_a));
+            _mm512_storeu_si512(g1 + i + 128u, _mm512_unpacklo_epi8(rl1_b, rh1_b));
+            _mm512_storeu_si512(g1 + i + 192u, _mm512_unpackhi_epi8(rl1_b, rh1_b));
         }
         if constexpr (Rows >= 3u) {
-            __m512i u0 = _mm512_unpacklo_epi8(rl2_a, rh2_a);
-            __m512i u1 = _mm512_unpackhi_epi8(rl2_a, rh2_a);
-            __m512i u2 = _mm512_unpacklo_epi8(rl2_b, rh2_b);
-            __m512i u3 = _mm512_unpackhi_epi8(rl2_b, rh2_b);
-            if constexpr (kAccGlob) {
-                u0 = _mm512_xor_si512(u0, _mm512_loadu_si512(g2 + i));
-                u1 = _mm512_xor_si512(u1, _mm512_loadu_si512(g2 + i +  64u));
-                u2 = _mm512_xor_si512(u2, _mm512_loadu_si512(g2 + i + 128u));
-                u3 = _mm512_xor_si512(u3, _mm512_loadu_si512(g2 + i + 192u));
-            }
-            _mm512_storeu_si512(g2 + i,        u0);
-            _mm512_storeu_si512(g2 + i +  64u, u1);
-            _mm512_storeu_si512(g2 + i + 128u, u2);
-            _mm512_storeu_si512(g2 + i + 192u, u3);
+            _mm512_storeu_si512(g2 + i,        _mm512_unpacklo_epi8(rl2_a, rh2_a));
+            _mm512_storeu_si512(g2 + i +  64u, _mm512_unpackhi_epi8(rl2_a, rh2_a));
+            _mm512_storeu_si512(g2 + i + 128u, _mm512_unpacklo_epi8(rl2_b, rh2_b));
+            _mm512_storeu_si512(g2 + i + 192u, _mm512_unpackhi_epi8(rl2_b, rh2_b));
         }
         if constexpr (Rows >= 4u) {
-            __m512i u0 = _mm512_unpacklo_epi8(rl3_a, rh3_a);
-            __m512i u1 = _mm512_unpackhi_epi8(rl3_a, rh3_a);
-            __m512i u2 = _mm512_unpacklo_epi8(rl3_b, rh3_b);
-            __m512i u3 = _mm512_unpackhi_epi8(rl3_b, rh3_b);
-            if constexpr (kAccGlob) {
-                u0 = _mm512_xor_si512(u0, _mm512_loadu_si512(g3 + i));
-                u1 = _mm512_xor_si512(u1, _mm512_loadu_si512(g3 + i +  64u));
-                u2 = _mm512_xor_si512(u2, _mm512_loadu_si512(g3 + i + 128u));
-                u3 = _mm512_xor_si512(u3, _mm512_loadu_si512(g3 + i + 192u));
-            }
-            _mm512_storeu_si512(g3 + i,        u0);
-            _mm512_storeu_si512(g3 + i +  64u, u1);
-            _mm512_storeu_si512(g3 + i + 128u, u2);
-            _mm512_storeu_si512(g3 + i + 192u, u3);
+            _mm512_storeu_si512(g3 + i,        _mm512_unpacklo_epi8(rl3_a, rh3_a));
+            _mm512_storeu_si512(g3 + i +  64u, _mm512_unpackhi_epi8(rl3_a, rh3_a));
+            _mm512_storeu_si512(g3 + i + 128u, _mm512_unpacklo_epi8(rl3_b, rh3_b));
+            _mm512_storeu_si512(g3 + i + 192u, _mm512_unpackhi_epi8(rl3_b, rh3_b));
         }
     }
 }
@@ -2444,51 +2395,14 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_dispatch_ck(
             ck[c][3u * j + 2u] = kGf8Tables.mul_mat_11d[static_cast<uint8_t>(a0 ^ a1)];
         }
     }
-    if (total_k + num_groups + rows > 18u && num_groups >= 2u) {
-        constexpr std::size_t kL2FusedTile = 32768u;
-        for (std::size_t off = 0u; off < vec256; off += kL2FusedTile) {
-            const std::size_t tile_end = (vec256 - off < kL2FusedTile) ? vec256 : (off + kL2FusedTile);
-            std::size_t g_pos   = 0u;
-            std::size_t col_pos = 0u;
-            bool        acc_g   = false;
-            while (g_pos < num_groups) {
-                std::size_t g_cnt = 0u;
-                std::size_t k_cnt = 0u;
-                while (g_pos + g_cnt < num_groups &&
-                       (k_cnt == 0u || k_cnt + group_sizes[g_pos + g_cnt] <= 8u)) {
-                    k_cnt += group_sizes[g_pos + g_cnt];
-                    ++g_cnt;
-                }
-                const Gf16CkRow*      ck_sub = ck + col_pos;
-                const uint32_t*       gs_sub = group_sizes + g_pos;
-                const uint8_t* const* d_sub  = data_in + col_pos;
-                uint8_t* const*       l_sub  = local_out + g_pos;
-                if (rows == 4u) {
-                    if (acc_g) avx512_gfni_lrc_gf16_fused_256b_leaf<4u, true, 0u, true>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                    else       avx512_gfni_lrc_gf16_fused_256b_leaf<4u, true, 0u, false>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                } else if (rows == 3u) {
-                    if (acc_g) avx512_gfni_lrc_gf16_fused_256b_leaf<3u, true, 0u, true>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                    else       avx512_gfni_lrc_gf16_fused_256b_leaf<3u, true, 0u, false>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                } else if (rows == 2u) {
-                    if (acc_g) avx512_gfni_lrc_gf16_fused_256b_leaf<2u, true, 0u, true>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                    else       avx512_gfni_lrc_gf16_fused_256b_leaf<2u, true, 0u, false>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                } else {
-                    if (acc_g) avx512_gfni_lrc_gf16_fused_256b_leaf<1u, true, 0u, true>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                    else       avx512_gfni_lrc_gf16_fused_256b_leaf<1u, true, 0u, false>(ck_sub, g_cnt, gs_sub, d_sub, l_sub, global_out, off, tile_end);
-                }
-                acc_g    = true;
-                g_pos   += g_cnt;
-                col_pos += k_cnt;
-            }
-        }
-    } else if (rows == 4u) {
-        avx512_gfni_lrc_gf16_fused_256b_leaf<4u, true, 0u, false>(ck, num_groups, group_sizes, data_in, local_out, global_out, 0u, vec256);
+    if (rows == 4u) {
+        avx512_gfni_lrc_gf16_fused_256b_leaf<4u>(ck, num_groups, group_sizes, data_in, local_out, global_out, vec256);
     } else if (rows == 3u) {
-        avx512_gfni_lrc_gf16_fused_256b_leaf<3u, true, 0u, false>(ck, num_groups, group_sizes, data_in, local_out, global_out, 0u, vec256);
+        avx512_gfni_lrc_gf16_fused_256b_leaf<3u>(ck, num_groups, group_sizes, data_in, local_out, global_out, vec256);
     } else if (rows == 2u) {
-        avx512_gfni_lrc_gf16_fused_256b_leaf<2u, true, 0u, false>(ck, num_groups, group_sizes, data_in, local_out, global_out, 0u, vec256);
+        avx512_gfni_lrc_gf16_fused_256b_leaf<2u>(ck, num_groups, group_sizes, data_in, local_out, global_out, vec256);
     } else {
-        avx512_gfni_lrc_gf16_fused_256b_leaf<1u, true, 0u, false>(ck, num_groups, group_sizes, data_in, local_out, global_out, 0u, vec256);
+        avx512_gfni_lrc_gf16_fused_256b_leaf<1u>(ck, num_groups, group_sizes, data_in, local_out, global_out, vec256);
     }
 }
 
@@ -2632,12 +2546,12 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
     }
 
     /* Dispatch policy (strictly <= 12,288 B worker call-chain stack via sub_ws & non-inlined siblings):
-     * - For single-pass working sets <= direct_cap (64 KiB for k <= 32, 32 KiB for k <= 64) AND
-     *   medium wide-k spans (k > 16, n < 512 KiB, e.g. LRC300(32,4,4) 256 KiB), run the 256 B
-     *   register-accumulated 1-pass fused kernel tiled at kL2FusedTile = 32 KiB across whole-group
-     *   chunks (<= 8 columns when group sizes <= 8, or one full group if a single group exceeds 8).
-     * - For large spans (k <= 16 && n > 64 KiB, or n >= 512 KiB), strip-tile xor_multi_region +
-     *   hoisted-ZMM gf16_mul_add_batch at kStrip16 (32/16/8 KiB) to avoid 1 MiB-stride L2 aliasing. */
+     * - For compact single-pass working sets (total_k + num_groups + rows <= 18 && 4 KiB <= n <= 32 KiB,
+     *   e.g. LRC300(12,2,2) at 4-32 KiB where all streams fit in L1D without hardware-prefetcher thrash),
+     *   run the 256 B register-accumulated 1-pass fused kernel directly across all columns.
+     * - For all wider codes, sub-4 KiB shards, or spans > 32 KiB, route through
+     *   avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when n <= kStrip16, or L1/L2 strip-tiled
+     *   xor_multi_region + hoisted-ZMM gf16_mul_add_batch at kStrip16 = 32/16/8 KiB). */
     const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) && (n <= 32768u);
     if (!single_pass_fused) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
