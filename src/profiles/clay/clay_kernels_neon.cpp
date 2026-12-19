@@ -557,7 +557,7 @@ LYNX_NOINLINE std::size_t neon_encode_group_q4_simd_fiber(
                     const uint8x16_t lo_B = neon_load_lo(b_c), hi_B = neon_load_hi(b_c);
                     const uint8x16_t lo_C = neon_load_lo(c_c), hi_C = neon_load_hi(c_c);
                     const uint8x16_t lo_D = neon_load_lo(d_c), hi_D = neon_load_hi(d_c);
-                    
+
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
@@ -596,7 +596,7 @@ LYNX_NOINLINE std::size_t neon_encode_group_q4_simd_fiber(
 #endif
                         return res;
                     };
-                    
+
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
@@ -637,7 +637,7 @@ LYNX_NOINLINE std::size_t neon_encode_group_q4_simd_fiber(
                         neon_project5_plane(bp_u[3], len, i, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
                     }
                 } else if (real_cnt == 4u) {
-                    
+
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
@@ -666,7 +666,7 @@ LYNX_NOINLINE std::size_t neon_encode_group_q4_simd_fiber(
                         neon_plane_rc4(bp_u[3], len, i, accum, u30, u31, u32, d33, args->h_grp, zero, mask_0f, tbl);
                     }
                 } else {
-                    
+
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
