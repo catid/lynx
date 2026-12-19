@@ -1231,6 +1231,8 @@ LYNX_NEON_FORCEINLINE void neon_t16_inv_group_one(
         const uint8_t _c = (C_U8); \
         (B) = veorq_u8((A), (B)); \
         (A) = veorq_u8((A), neon_gf8_mul_vec((B), vld1q_u8(tbl->lo[_c]), vld1q_u8(tbl->hi[_c]), m0f)); \
+        LYNX_FORCE_VEC_REG(A); \
+        LYNX_FORCE_VEC_REG(B); \
     } while (0)
     #define LYNX_AFF_INV_S3_STORE(REG0, REG1, I0, I1) do { \
         LYNX_AFF_INV_BF(REG0, REG1, tw.s3); \
@@ -1314,6 +1316,9 @@ LYNX_NOINLINE void neon_t16_inv_group_strip(
     const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
     const Gf8NibbleTables* tbl = &kGf8Tables;
     if constexpr (kFull) {
+#if defined(__clang__)
+        #pragma clang loop unroll(disable)
+#endif
         for (std::size_t s = 0u; s < strip_len; s += 16u) {
             neon_t16_inv_group_one<true, kFirstGroup>(dm, acc, dx_acc, tw, base_off + s, 16u, m0f, tbl);
         }
@@ -1336,6 +1341,8 @@ LYNX_NEON_FORCEINLINE void neon_t16_fwd_one(
     #define LYNX_AFF_FWD_BF_LH(A, B, LO, HI) do { \
         (A) = veorq_u8((A), neon_gf8_mul_vec((B), (LO), (HI), m0f)); \
         (B) = veorq_u8((A), (B)); \
+        LYNX_FORCE_VEC_REG(A); \
+        LYNX_FORCE_VEC_REG(B); \
     } while (0)
     #define LYNX_AFF_FWD_BF0(A, B) do { (B) = veorq_u8((A), (B)); } while (0)
     #define LYNX_AFF_FWD_STORE_PAIR(R0, R1, I0, I1) do { \
@@ -1451,10 +1458,16 @@ LYNX_NOINLINE void neon_t16_fwd_strip(
     const Gf8NibbleTables* tbl = &kGf8Tables;
     if constexpr (kFull) {
         if (xor_diag_into_y) {
+#if defined(__clang__)
+            #pragma clang loop unroll(disable)
+#endif
             for (std::size_t s = 0u; s < strip_len; s += 16u) {
                 neon_t16_fwd_one<true, true>(y_out, dx_acc, base_off + s, 16u, m0f, tbl);
             }
         } else {
+#if defined(__clang__)
+            #pragma clang loop unroll(disable)
+#endif
             for (std::size_t s = 0u; s < strip_len; s += 16u) {
                 neon_t16_fwd_one<true, false>(y_out, dx_acc, base_off + s, 16u, m0f, tbl);
             }

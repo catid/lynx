@@ -66,6 +66,9 @@ LYNX_SHA_NEON_INLINE void neon_sha_load_transpose_4x4(
     uint32x4_t&    w1,
     uint32x4_t&    w2,
     uint32x4_t&    w3) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(p0), "+r"(p1), "+r"(p2), "+r"(p3));
+#endif
     const uint32x4_t r0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p0)));
     const uint32x4_t r1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p1)));
     const uint32x4_t r2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p2)));
@@ -78,6 +81,9 @@ LYNX_SHA_NEON_INLINE void neon_sha_load_transpose_4x4(
     w1 = vcombine_u32(vget_low_u32(t01.val[1]),  vget_low_u32(t23.val[1]));
     w2 = vcombine_u32(vget_high_u32(t01.val[0]), vget_high_u32(t23.val[0]));
     w3 = vcombine_u32(vget_high_u32(t01.val[1]), vget_high_u32(t23.val[1]));
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+w"(w0), "+w"(w1), "+w"(w2), "+w"(w3));
+#endif
 }
 
 alignas(64) constexpr uint32_t kSha256RoundK[64] = {
@@ -109,12 +115,14 @@ LYNX_SHA_NEON_INLINE void neon_sha_rnd0(
     uint32x4_t a, uint32x4_t b, uint32x4_t c, uint32x4_t& d,
     uint32x4_t e, uint32x4_t f, uint32x4_t g, uint32x4_t& h,
     uint32x4_t wi, const uint32_t* kp) noexcept {
+    LYNX_SHA_VFENCE(e);
     uint32x4_t s1e = neon_sha_S1(e);
     LYNX_SHA_VFENCE(s1e);
     uint32x4_t t1 = vaddq_u32(
         vaddq_u32(h, s1e),
         vaddq_u32(neon_sha_ch(e, f, g), vaddq_u32(vld1q_dup_u32(kp), wi)));
     LYNX_SHA_VFENCE(t1);
+    LYNX_SHA_VFENCE(a);
     uint32x4_t s0a = neon_sha_S0(a);
     LYNX_SHA_VFENCE(s0a);
     const uint32x4_t t2 = vaddq_u32(s0a, neon_sha_maj(a, b, c));
@@ -129,10 +137,11 @@ LYNX_SHA_NEON_INLINE void neon_sha_rnd(
     uint32x4_t e, uint32x4_t f, uint32x4_t g, uint32x4_t& h,
     uint32x4_t& w0, uint32x4_t w1, uint32x4_t w9, uint32x4_t w14,
     const uint32_t* kp) noexcept {
-    uint32x4_t s0w = neon_sha_s0(w1);
-    LYNX_SHA_VFENCE(s0w);
-    uint32x4_t s1w = neon_sha_s1(w14);
-    w0 = vaddq_u32(vaddq_u32(w0, w9), vaddq_u32(s0w, s1w));
+    LYNX_SHA_VFENCE(w1);
+    w0 = vaddq_u32(vaddq_u32(w0, w9), neon_sha_s0(w1));
+    LYNX_SHA_VFENCE(w0);
+    LYNX_SHA_VFENCE(w14);
+    w0 = vaddq_u32(w0, neon_sha_s1(w14));
     LYNX_SHA_VFENCE(w0);
     neon_sha_rnd0(a, b, c, d, e, f, g, h, w0, kp);
 }
@@ -163,6 +172,9 @@ void sha256_compress_x4_neon(
     #endif
     const uint32_t* k_base = kSha256RoundK;
     uint32_t (*st)[4] = state;
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
     for (std::size_t blk = 0u; blk < num_blocks; ++blk) {
         LYNX_SHA_KFENCE(k_base);
         LYNX_SHA_KFENCE(st);
