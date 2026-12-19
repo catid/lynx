@@ -96,4 +96,57 @@ if(LYNX_BUILD_TESTS)
         target_link_options(test_clay_b1 PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
     add_test(NAME clay_b1 COMMAND test_clay_b1)
+
+    add_executable(test_clay_pair16 tests/clay/test_clay_pair16.cpp)
+    set_target_properties(test_clay_pair16 PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INTERPROCEDURAL_OPTIMIZATION OFF
+    )
+    target_include_directories(test_clay_pair16 PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(test_clay_pair16 PRIVATE lynx::lynx Threads::Threads)
+    if(DEFINED LYNX_COMMON_CXX_FLAGS)
+        target_compile_options(test_clay_pair16 PRIVATE ${LYNX_COMMON_CXX_FLAGS})
+    endif()
+    if(DEFINED LYNX_SANITIZER_FLAGS AND LYNX_SANITIZER_FLAGS)
+        target_compile_options(test_clay_pair16 PRIVATE ${LYNX_SANITIZER_FLAGS})
+        target_link_options(test_clay_pair16 PRIVATE ${LYNX_SANITIZER_FLAGS})
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+        target_compile_definitions(test_clay_pair16 PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
+        target_link_options(test_clay_pair16 PRIVATE
+            -Wl,--wrap=malloc
+            -Wl,--wrap=calloc
+            -Wl,--wrap=realloc
+            -Wl,--wrap=reallocarray
+            -Wl,--wrap=free
+            -Wl,--wrap=posix_memalign
+            -Wl,--wrap=aligned_alloc
+            -Wl,--wrap=memalign
+            -Wl,--wrap=valloc
+            -Wl,--wrap=pvalloc
+            -Wl,--wrap=_Znwm
+            -Wl,--wrap=_Znam
+            -Wl,--wrap=_ZnwmSt11align_val_t
+            -Wl,--wrap=_ZnamSt11align_val_t
+            -Wl,--wrap=_ZnwmRKSt9nothrow_t
+            -Wl,--wrap=_ZnamRKSt9nothrow_t
+            -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
+            -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
+            -Wl,--wrap=mmap
+            -Wl,--wrap=munmap
+            -Wl,--wrap=mremap
+            -Wl,--wrap=brk
+            -Wl,--wrap=sbrk
+        )
+    elseif(LYNX_ENABLE_SANITIZERS OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+        target_compile_definitions(test_clay_pair16 PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=1)
+    else()
+        target_compile_definitions(test_clay_pair16 PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=0)
+    endif()
+    add_test(NAME clay_pair16 COMMAND test_clay_pair16)
 endif()

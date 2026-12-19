@@ -819,7 +819,7 @@ if(LYNX_BUILD_TESTS)
     endif()
     if(LYNX_ARCH_ARM64 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         foreach(_test IN ITEMS test_a0_cpu test_a1_kernels test_a3_integrity test_clay_b1
-                               test_clay_r6 test_cyclic_c1 test_lrc_d0)
+                               test_clay_pair16 test_clay_r6 test_cyclic_c1 test_lrc_d0)
             if(TARGET ${_test})
                 target_sources(${_test} PRIVATE tests/arm_hwcap.cpp)
                 target_link_options(${_test} PRIVATE -Wl,--wrap=getauxval)

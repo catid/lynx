@@ -143,6 +143,18 @@ LynxResult clay_engine_plan_repair(
     lynx_internal::io::CoalesceOutputs* out_io) noexcept;
 
 /*
+ * Strictly opt-in LYNX_PAIR 16-helper two-node repair planner for Profile 101
+ * (LYNX_CLAY_SHARED16, 16+4, LYNX_SHARED_ROTATE). Returns LYNX_UNSUPPORTED on
+ * any other Clay geometry/layout without mutating ClayRepairPlanRequest.
+ */
+LynxResult clay_engine_plan_pair16_repair(
+    const ClayEnginePlan*               plan,
+    const ClayRepairPlanRequest*        req,
+    void*                               workspace,
+    std::size_t                         workspace_bytes,
+    lynx_internal::io::CoalesceOutputs* out_io) noexcept;
+
+/*
  * 7-ISA cache-blocked minimum-bandwidth single-node repair from per-subpacket
  * helper pointers (`helper_subpackets[node * alpha + phys_slot]`). Every
  * unrequested subpacket and every slot of `failed_node` MAY be nullptr
@@ -325,7 +337,8 @@ LynxResult clay_engine_repair_from_coalesced_mt(
     void*                                     workspace,
     std::size_t                               workspace_bytes,
     bool                                      in_is_source_slots = true,
-    const void*                               prepared_io_plan   = nullptr) noexcept;
+    const void*                               prepared_io_plan   = nullptr,
+    bool                                      allow_pair16       = false) noexcept;
 
 LynxResult clay_engine_decode_mt(
     const ClayEnginePlan* plan,

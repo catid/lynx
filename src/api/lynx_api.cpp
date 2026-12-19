@@ -120,8 +120,18 @@ struct alignas(64) lynx_io_plan {
 
 namespace {
 
-constexpr uint32_t kLynxPlanMagic   = 0x4C585031u; /* "LXP1" */
-constexpr uint32_t kLynxIoPlanMagic = 0x4C585331u; /* "LXS1" */
+constexpr uint32_t kLynxPlanMagic              = 0x4C585031u; /* "LXP1" */
+constexpr uint32_t kLynxIoPlanMagic            = 0x4C585331u; /* "LXS1" */
+constexpr uint32_t kClayPair16ProvenanceMagic  = 0x5031364Du; /* "P16M" */
+
+bool plan_supports_clay_pair16(const LynxPlan* plan) noexcept {
+    return plan != nullptr &&
+           plan->family == LYNX_CODE_CLAY &&
+           plan->profile == LYNX_CLAY_SHARED16 &&
+           plan->k == 16u &&
+           plan->r == 4u &&
+           plan->layout == LYNX_SHARED_ROTATE;
+}
 
 /* Static .rodata zero block for streaming LYNX_ZERO pieces into SHA-256. */
 alignas(64) constexpr uint8_t kZeroChunk[4096] = {};
@@ -2174,7 +2184,8 @@ LynxResult materialize_io_plan(
     const lynx_hash_t*                        reuse_recipe_hash,
     lynx_build_t*                             build,
     std::size_t                               exact_storage_bytes,
-    std::size_t                               bound_scratch_bytes) noexcept {
+    std::size_t                               bound_scratch_bytes,
+    uint32_t                                  provenance_tag = 0u) noexcept {
     BumpArena st_arena = make_bump_arena(build->storage.data, build->storage.bytes);
     void* hdr_raw = bump_alloc_zero(st_arena, sizeof(lynx_io_plan_t));
     if (hdr_raw == nullptr) {
@@ -2184,6 +2195,7 @@ LynxResult materialize_io_plan(
     /* Copy caller/scratch-backed node lists into `sched` BEFORE touching `build->scratch`. */
     sched->repair_erased_count = repair_erased_count;
     sched->wanted_count        = wanted_count;
+    sched->reserved0           = provenance_tag;
     for (uint32_t i = 0u; i < repair_erased_count; ++i) {
         sched->repair_erased[i] = repair_erased[i];
     }
@@ -2724,6 +2736,12 @@ LynxResult execute_repair_core(
         if (sub_ws == nullptr) {
             return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
         }
+        const bool allow_pair16 =
+            (schedule->reserved0 == kClayPair16ProvenanceMagic &&
+             plan_supports_clay_pair16(plan) &&
+             schedule->info.method == LYNX_PAIR &&
+             rep_cnt == 2u &&
+             co_view.exact_count == 16u);
         run_rc = lynx_clay::clay_engine_repair_from_coalesced_mt(
             &as_clay_plan(plan)->engine,
             schedule->repair_erased,
@@ -2739,7 +2757,8 @@ LynxResult execute_repair_core(
             sub_ws,
             sub_ws_bytes,
             (in->space == LYNX_SOURCE_SLOTS),
-            valid_engine_prep);
+            valid_engine_prep,
+            allow_pair16);
     } else if (plan->family == LYNX_CODE_WIDE) {
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
@@ -4753,6 +4772,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
         }
         if (plan->profile != LYNX_PROFILE_TRANSPOSE_FLAT_T16 &&
             !lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile)) &&
+            !plan_supports_clay_pair16(plan) &&
             plan->family != LYNX_CODE_LRC) {
             return LYNX_UNSUPPORTED;
         }
@@ -4986,6 +5006,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
         repair_erased[i] = unavail_nodes[i];
     }
     LynxRepairMode resolved_method = LYNX_FULL;
+    uint32_t       provenance_tag  = 0u;
 
     if (lynx_clay_r6::is_clay_r6_profile(static_cast<LynxProfile>(plan->profile))) {
         void* sub_sc = nullptr;
@@ -5013,13 +5034,22 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
                                    : coal_flags;
         creq.subpacket_bytes = static_cast<std::size_t>(plan->subpacket_bytes);
         creq.limits          = limits;
-        rc = lynx_clay::clay_engine_plan_repair(
-            &as_clay_plan(plan)->engine, &creq, sub_sc, sub_sc_bytes, &co);
-        resolved_method = (request->method == LYNX_FULL)
-                              ? static_cast<LynxRepairMode>(LYNX_FULL)
-                              : ((repair_erased_cnt == 1u)
-                                     ? static_cast<LynxRepairMode>(LYNX_SINGLE)
-                                     : static_cast<LynxRepairMode>(LYNX_FULL));
+        if (request->method == LYNX_PAIR) {
+            rc = lynx_clay::clay_engine_plan_pair16_repair(
+                &as_clay_plan(plan)->engine, &creq, sub_sc, sub_sc_bytes, &co);
+            resolved_method = static_cast<LynxRepairMode>(LYNX_PAIR);
+            if (rc == LYNX_SUCCESS && co.exact_count == 16u) {
+                provenance_tag = kClayPair16ProvenanceMagic;
+            }
+        } else {
+            rc = lynx_clay::clay_engine_plan_repair(
+                &as_clay_plan(plan)->engine, &creq, sub_sc, sub_sc_bytes, &co);
+            resolved_method = (request->method == LYNX_FULL)
+                                  ? static_cast<LynxRepairMode>(LYNX_FULL)
+                                  : ((repair_erased_cnt == 1u)
+                                         ? static_cast<LynxRepairMode>(LYNX_SINGLE)
+                                         : static_cast<LynxRepairMode>(LYNX_FULL));
+        }
     } else if (plan->family == LYNX_CODE_WIDE) {
         lynx::cyclic::CyclicRepairPlanRequest creq{};
         creq.targets       = repair_erased;
@@ -5231,7 +5261,7 @@ LYNX_API LynxResult LYNX_CALL lynx_plan_repair(
         plan, resolved_method, request->flags, request->trust, request->leaf_bytes,
         request->route, repair_erased, repair_erased_cnt, wanted_nodes, wanted_cnt,
         (limits != nullptr) ? limits->regions : nullptr, reg_cnt,
-        co, nullptr, build, exact_storage, bound_scratch);
+        co, nullptr, build, exact_storage, bound_scratch, provenance_tag);
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_rebind_io(
@@ -5419,13 +5449,21 @@ LYNX_API LynxResult LYNX_CALL lynx_rebind_io(
         return LYNX_STORAGE_TOO_SMALL;
     }
 
+    const uint32_t reb_provenance =
+        (schedule->reserved0 == kClayPair16ProvenanceMagic &&
+         plan_supports_clay_pair16(plan) &&
+         schedule->info.method == LYNX_PAIR &&
+         schedule->repair_erased_count == 2u &&
+         co.exact_count == 16u)
+            ? kClayPair16ProvenanceMagic
+            : 0u;
     return materialize_io_plan(
         plan, schedule->info.method, schedule->request_flags,
         schedule->info.trust, schedule->info.leaf_bytes, schedule->info.route,
         schedule->repair_erased, schedule->repair_erased_count,
         schedule->wanted_nodes, schedule->wanted_count,
         (limits != nullptr) ? limits->regions : nullptr, reg_cnt,
-        co, &schedule->info.recipe_hash, build, exact_storage, bound_scratch);
+        co, &schedule->info.recipe_hash, build, exact_storage, bound_scratch, reb_provenance);
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_repair_from_slices(
