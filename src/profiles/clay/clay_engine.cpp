@@ -1065,24 +1065,22 @@ inline bool clay_run_grouped_stage1_q4(
             const uint32_t rem = run_end - i;
             uint32_t chunk = (rem <= 3u) ? rem : 2u;
             const bool is_final = (i + chunk == n_grps);
-            const bool fuse_unc = is_final && (uargs_opt != nullptr) && (uargs_opt->dim_stride == s);
+            (void)uargs_opt;
             const bool fuse_ver = is_final && (verify_nz_opt != nullptr);
             grps[i].accumulate  = (i == 0u) ? 0u : 1u;
             for (uint32_t k = 1u; k < chunk; ++k) {
                 grps[i + k].accumulate = 1u;
             }
-            if ((fuse_unc || fuse_ver) && grps[i].alpha == kShared16Alpha && grps[i].len <= 256u) {
+            if (fuse_ver && grps[i].alpha == kShared16Alpha) {
                 ClayEncodeFusedPairQ4Args fargs{};
                 for (uint32_t k = 0u; k < chunk; ++k) {
                     fargs.grps[k] = &grps[i + k];
                 }
                 fargs.n_grps         = chunk;
-                fargs.uncouple       = fuse_unc ? uargs_opt : nullptr;
-                fargs.verify_nonzero = fuse_ver ? verify_nz_opt : nullptr;
+                fargs.uncouple       = nullptr;
+                fargs.verify_nonzero = verify_nz_opt;
                 ckt->encode_fused_pair_q4(&fargs);
-                if (fuse_unc || fuse_ver) {
-                    did_tail_op = true;
-                }
+                did_tail_op = true;
             } else {
                 for (uint32_t k = 0u; k < chunk; ++k) {
                     ckt->encode_group_q4(&grps[i + k]);
