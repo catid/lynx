@@ -636,8 +636,16 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_gfni(
     const __m256i     vc256    = avx2_gfni_bcast256(c);
     const __m128i     vc128    = avx2_gfni_bcast128(c);
 
-    constexpr std::size_t kTile = 64u;
-    alignas(32) uint8_t fb[12][kTile];
+    constexpr std::size_t kStkTile  = 64u;
+    constexpr std::size_t kFullTile = 256u;
+    alignas(32) uint8_t fb_stk[12][kStkTile];
+    const std::size_t kTile = (args->tile_scratch != nullptr) ? kFullTile : kStkTile;
+    uint8_t* fb[12];
+    for (uint32_t fi = 0u; fi < 12u; ++fi) {
+        fb[fi] = (args->tile_scratch != nullptr)
+                     ? (args->tile_scratch + static_cast<std::size_t>(fi) * kFullTile)
+                     : fb_stk[fi];
+    }
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);
     const uint32_t sp[4]    = {

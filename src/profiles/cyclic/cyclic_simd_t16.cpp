@@ -397,9 +397,13 @@ inline void t16_run_cauchy145(const lynx_internal::KernelTable& kt,
                               uint8_t* const                    y_out[16],
                               uint8_t* const                    dxor_out[16],
                               bool                              xor_diag_into_y,
-                              size_t                            bytes) noexcept {
+                              size_t                            bytes,
+                              uint8_t*                          x_scratch = nullptr) noexcept {
     if (kt.t16_cauchy145 != nullptr) {
         kt.t16_cauchy145(data_in, y_out, dxor_out, xor_diag_into_y, bytes);
+    } else if (x_scratch != nullptr && (dxor_out != nullptr || !xor_diag_into_y)) {
+        t16_cauchy145_kt_fallback_core(kt, data_in, y_out, dxor_out, xor_diag_into_y,
+                                       bytes, x_scratch, x_scratch, 256u);
     } else {
         t16_cauchy145_kt_fallback(kt, data_in, y_out, dxor_out, xor_diag_into_y, bytes);
     }
@@ -1177,8 +1181,9 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
     uint8_t* D_buf    = ptr; ptr += align64(120u * kTileMaxBytes);
     uint8_t* y0_buf   = ptr; ptr += align64(16u * kTileMaxBytes);
     uint8_t* dx_buf   = ptr; ptr += align64(16u * kTileMaxBytes);
-    uint8_t* tmp_aos  = ptr; ptr += align64(kTileMaxBytes);
-    uint8_t* tmp2_aos = ptr;
+    uint8_t* tmp_aos   = ptr; ptr += align64(kTileMaxBytes);
+    uint8_t* tmp2_aos  = ptr; ptr += align64(kTileMaxBytes);
+    uint8_t* x_scratch = ptr; /* >= 4,096 B remaining within 396,288 B t16_simd_encode_ws_bytes() */
 
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
     const uint8_t* data_in[kT16K];
@@ -1201,7 +1206,7 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
             for (uint32_t d = 0u; d < kT16K; ++d) {
                 data_in[d] = data_shards[d] + plane_off;
             }
-            t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
+            t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes, x_scratch);
 
             // Diagonal g == t: P_t[t] = dx[t] ^ z^-1 * Y0[t][t] (1 single write, 0 cold-DRAM read!)
             kt.e16_mul_z_inv_aos(y0_ptrs[t], tmp_aos, n_bytes);
@@ -1256,7 +1261,8 @@ LynxResult t16_verify_onepass_core(const lynx_internal::KernelTable& kt,
                                    uint8_t*                          dx_buf,
                                    uint8_t*                          tmp_aos,
                                    uint8_t*                          s_now,
-                                   uint8_t*                          gy_now) noexcept {
+                                   uint8_t*                          gy_now,
+                                   uint8_t*                          x_scratch) noexcept {
     const size_t tile_bytes = ver_stripes * kT16SymbolBytes;
     const uint8_t* data_in[kT16K];
     uint8_t* y0_ptrs[kT16R];
@@ -1278,7 +1284,7 @@ LynxResult t16_verify_onepass_core(const lynx_internal::KernelTable& kt,
             for (uint32_t d = 0u; d < kT16K; ++d) {
                 data_in[d] = shards[d] + t_off;
             }
-            t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes);
+            t16_run_cauchy145(kt, data_in, y0_ptrs, dx_ptrs, true, n_bytes, x_scratch);
 
             // Diagonal g == t: check S[t][t] == gamma * Y[t][t] immediately in L1d!
             {
@@ -1392,7 +1398,7 @@ LynxResult t16_verify_simd(const FlatT16Plan&                plan,
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
     auto need_for = [](size_t v_st) noexcept -> size_t {
         const size_t tb = v_st * kT16SymbolBytes;
-        return 2u * align64(120u * tb) + 2u * align64(16u * tb) + 3u * align64(tb);
+        return 2u * align64(120u * tb) + 2u * align64(16u * tb) + 3u * align64(tb) + 4096u;
     };
     const size_t need_256 = need_for(256u); // 1,126,400 B <= 1,352,192 B decode ws!
     const size_t need_128 = need_for(128u); //   563,200 B
@@ -1411,10 +1417,11 @@ LynxResult t16_verify_simd(const FlatT16Plan&                plan,
         uint8_t* y0_buf   = ptr; ptr += align64(16u * tb);
         uint8_t* dx_buf   = ptr; ptr += align64(16u * tb);
         uint8_t* tmp_aos  = ptr; ptr += align64(tb);
-        uint8_t* s_now    = ptr; ptr += align64(tb);
-        uint8_t* gy_now   = ptr;
+        uint8_t* s_now     = ptr; ptr += align64(tb);
+        uint8_t* gy_now    = ptr; ptr += align64(tb);
+        uint8_t* x_scratch = ptr;
         return t16_verify_onepass_core(kt, shards, subpacket_bytes, num_stripes, ver_stripes,
-                                       GY_saved, S_saved, y0_buf, dx_buf, tmp_aos, s_now, gy_now);
+                                       GY_saved, S_saved, y0_buf, dx_buf, tmp_aos, s_now, gy_now, x_scratch);
     }
 
     return t16_verify_compact_stack(kt, shards, subpacket_bytes, num_stripes);
@@ -3327,7 +3334,7 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
                                    ? nullptr
                                    : (helper_planes[d][t] + byte_off);
             }
-            t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes);
+            t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes, gz_buf);
             for (uint32_t p = 0u; p < kT16R; ++p) {
                 if (dp.is_erased_alg[p] == 0u) {
                     kt.xor_acc(syn16_ptrs[p], helper_planes[kT16K + p][t] + byte_off, n_bytes);
@@ -3436,7 +3443,8 @@ bool t16_carve_helper_planes_ws(void*               ws,
                                 size_t              ws_bytes,
                                 T16HelperPlaneRow** out_planes,
                                 void**              out_sub_ws,
-                                size_t*             out_sub_ws_bytes) noexcept {
+                                size_t*             out_sub_ws_bytes,
+                                bool                zero_grid) noexcept {
     const size_t req = t16_simd_repair_ws_bytes();
     if (ws == nullptr || ws_bytes < req) {
         return false;
@@ -3449,7 +3457,9 @@ bool t16_carve_helper_planes_ws(void*               ws,
         return false;
     }
     auto* const planes = static_cast<T16HelperPlaneRow*>(memmove(base, base, kGridRaw));
-    memset(planes, 0, kGridRaw);
+    if (zero_grid) {
+        memset(planes, 0, kGridRaw);
+    }
     *out_planes       = planes;
     *out_sub_ws       = base + kGridBytes;
     *out_sub_ws_bytes = rem_ws - kGridBytes;
@@ -3700,7 +3710,7 @@ LYNX_NOINLINE LynxResult t16_decode_general_ycat_core(
             for (uint32_t d = 0u; d < kT16K; ++d) {
                 data_surv[d] = (dp.is_erased_alg[kT16R + d] != 0u) ? nullptr : (shards[d] + t_off);
             }
-            t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes);
+            t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes, gz_buf);
             for (uint32_t p = 0u; p < kT16R; ++p) {
                 if (dp.is_erased_alg[p] == 0u) {
                     kt.xor_acc(syn16_ptrs[p], shards[kT16K + p] + t_off, n_bytes);
@@ -3756,7 +3766,7 @@ LYNX_NOINLINE LynxResult t16_decode_general_ycat_core(
                 for (uint32_t d = 0u; d < kT16K; ++d) {
                     data_surv[d] = (dp.is_erased_alg[kT16R + d] != 0u) ? nullptr : (shards[d] + t_off);
                 }
-                t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes);
+                t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes, gz_buf);
                 for (uint32_t p = 0u; p < kT16R; ++p) {
                     if (dp.is_erased_alg[p] == 0u) {
                         kt.xor_acc(syn16_ptrs[p], shards[kT16K + p] + t_off, n_bytes);
@@ -3801,7 +3811,7 @@ LYNX_NOINLINE LynxResult t16_decode_general_ycat_core(
                 for (uint32_t d = 0u; d < kT16K; ++d) {
                     data_surv[d] = (dp.is_erased_alg[kT16R + d] != 0u) ? nullptr : (shards[d] + t_off);
                 }
-                t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes);
+                t16_run_cauchy145(kt, data_surv, syn16_ptrs, nullptr, false, n_bytes, gz_buf);
                 for (uint32_t p = 0u; p < kT16R; ++p) {
                     if (dp.is_erased_alg[p] == 0u) {
                         kt.xor_acc(syn16_ptrs[p], shards[kT16K + p] + t_off, n_bytes);

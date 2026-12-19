@@ -2613,7 +2613,7 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
      * - For large spans (k <= 16 && n > 64 KiB, or n >= 512 KiB), strip-tile xor_multi_region +
      *   hoisted-ZMM gf16_mul_add_batch at kStrip16 (32/16/8 KiB) to avoid 1 MiB-stride L2 aliasing. */
     const std::size_t direct_cap = (total_k <= 32u) ? 65536u : 32768u;
-    if (n > direct_cap && (total_k <= 16u || n >= 524288u)) {
+    if (total_k <= 16u || n <= direct_cap || n >= 524288u) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
         avx512_gfni_lrc_gf16_strip_batch(
             matrix, rows, total_k, num_groups, group_sizes, data_in, local_out, global_out, n, kStrip16);

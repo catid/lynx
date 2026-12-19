@@ -9,6 +9,12 @@ lynx_add_sources(ISA BASELINE
     src/profiles/cyclic/cyclic_engine.cpp
 )
 
+set_property(SOURCE
+    src/profiles/cyclic/cyclic_gf.cpp
+    src/profiles/cyclic/cyclic_simd_t16.cpp
+    APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
+)
+
 if(LYNX_BUILD_TESTS)
     add_executable(test_cyclic_c0 ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/test_cyclic_c0.cpp)
     set_target_properties(test_cyclic_c0 PROPERTIES

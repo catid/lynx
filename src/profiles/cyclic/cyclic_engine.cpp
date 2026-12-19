@@ -1235,7 +1235,7 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
     detail::T16HelperPlaneRow* helper_planes = nullptr;
     void*                      sub_ws        = nullptr;
     size_t                     sub_ws_bytes  = 0u;
-    if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes)) {
+    if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes, false)) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
     if (target_count == 1u) {
@@ -2198,7 +2198,7 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
         detail::T16HelperPlaneRow* helper_planes = nullptr;
         void*                      sub_ws        = nullptr;
         size_t                     sub_ws_bytes  = 0u;
-        if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes)) {
+        if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes, false)) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
         uint32_t planes_read = 0u;

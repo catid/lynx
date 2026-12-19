@@ -3231,7 +3231,10 @@ LYNX_NOINLINE void repair_single_q4_direct_1pass(
     }
 }
 
+static constexpr std::size_t kClayQ4TileScratchBytes = 12u * 256u;
+
 struct alignas(64) RepairSingleQ4Scratch {
+    alignas(64) uint8_t    fb_tile[kClayQ4TileScratchBytes];
     uint16_t               helper_planes[kClayMaxAlpha / 4u];
     ClayEncodeGroupQ4Args  closed_args[kClayMaxQ4T];
     uint32_t               closed_ext[kClayMaxQ4T][4];
@@ -3538,6 +3541,7 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
         ga.alpha           = alpha_sub;
         ga.dim_stride      = closed_strides[ci];
         ga.coupling_c      = c;
+        ga.tile_scratch    = sc->fb_tile;
     }
 
     const std::size_t range_bytes = (off_end > off_begin) ? (off_end - off_begin) : 0u;
@@ -3672,7 +3676,7 @@ LYNX_NOINLINE void repair_single_q4_fast(
     }
     const bool partial_zi = (zi_begin != 0u) || (eff_zi_end < alpha_sub);
     if (g.profile == LYNX_CLAY_SHARED16 && !partial_zi) {
-        if (g.t <= 4u && (off_end - off_begin) >= 8192u) {
+        if (g.t <= 4u) {
             repair_single_q4_direct_1pass(
                 plan, failed_node, helper_subpackets, whole_shards,
                 out_repaired_shard, subpacket_bytes, maps, dual, mother_to_ext,
@@ -3681,7 +3685,8 @@ LYNX_NOINLINE void repair_single_q4_fast(
         }
         constexpr std::size_t kRepTileL1  = 2048u;
         constexpr std::size_t kRepTileMin = 512u;
-        if (has_scratch && data_cap >= 16u * kRepTileL1) {
+        const std::size_t range_bytes = off_end - off_begin;
+        if (has_scratch && data_cap >= 16u * kRepTileL1 && range_bytes <= 32768u) {
             auto* sc = static_cast<RepairSingleQ4Scratch*>(
                 std::memmove(b_failed_buf + 16u * kRepTileL1,
                              b_failed_buf + 16u * kRepTileL1,
@@ -4588,6 +4593,7 @@ LynxResult precheck_leaf_auth(
  *     decode_shared16_fast + sparse_matvec_4row_batch stays strictly <= 12,288 B stack!
  */
 struct alignas(64) Shared16FastScratch {
+    alignas(64) uint8_t   fb_tile[kClayQ4TileScratchBytes];
     ClayEncodeGroupQ4Args grp_args[kClayMaxQ4T];
     uint32_t              grp_ext[kClayMaxQ4T][4];
     uint8_t*              out_base[24][4];
@@ -4598,7 +4604,8 @@ struct alignas(64) Shared16FastScratch {
 static_assert((64u * kShared16DecStrip) % 64u == 0u, "Shared16 syn_buf must end on a 64B boundary");
 static constexpr std::size_t kShared16FastScratchBytes =
     ((sizeof(Shared16FastScratch) + 63u) & ~std::size_t(63u));
-static_assert(kShared16FastScratchBytes >= 512u, "Shared16FastScratch must also cover 512B single-group skew");
+static_assert(kShared16FastScratchBytes >= 512u + kClayQ4TileScratchBytes,
+              "Shared16FastScratch must cover 512B single-group skew + 3072B fb_tile");
 
 LYNX_NOINLINE void decode_shared16_fast(
     const ClayEnginePlan*           plan,
@@ -4690,6 +4697,7 @@ LYNX_NOINLINE void decode_shared16_fast(
         ga.alpha           = 16u;
         ga.dim_stride      = plan->base.dim_stride[grp];
         ga.coupling_c      = c;
+        ga.tile_scratch    = sc->fb_tile;
         ++n_active_grps;
     }
 
@@ -4904,7 +4912,8 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
     std::size_t           strip,
     std::size_t           off_begin    = 0u,
     std::size_t           off_end      = SIZE_MAX,
-    bool                  use_full_4x4 = false) noexcept {
+    bool                  use_full_4x4 = false,
+    uint8_t*              tile_scratch = nullptr) noexcept {
     if (off_end > subpacket_bytes) {
         off_end = subpacket_bytes;
     }
@@ -5001,6 +5010,7 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
         ga.alpha           = alpha;
         ga.dim_stride      = plan->base.dim_stride[grp];
         ga.coupling_c      = c;
+        ga.tile_scratch    = tile_scratch;
         ++n_active;
     }
 
@@ -5345,9 +5355,11 @@ struct alignas(64) ClaySparseWaveScratch {
     ClayEncodeGroupQ4Args local_grps[kClayMaxQ4T];
     const uint8_t*        batch_col_ptrs[256];
     ClaySparse4RowTile    batch_tiles[32];
+    alignas(64) uint8_t   fb_tile[kClayQ4TileScratchBytes];
 };
 
 struct alignas(64) Clay100FastScratch {
+    alignas(64) uint8_t   fb_tile[kClayQ4TileScratchBytes];
     ClayEncodeGroupQ4Args alive_args[kClayMaxQ4T];
     uint32_t              alive_ext[kClayMaxQ4T][4];
     Clay100RecCacheEntry  rec_cache[32];
@@ -5396,8 +5408,9 @@ LYNX_NOINLINE void decode_two_groups_q4_fast(
     auto& local_grps = sc->local_grps;
     if (!skip_stage1) {
         for (uint32_t gi = 0u; gi < p2g.n_active_grps; ++gi) {
-            local_grps[gi]       = p2g.grp_tmpl[gi];
-            local_grps[gi].b_par = syn_buf;
+            local_grps[gi]              = p2g.grp_tmpl[gi];
+            local_grps[gi].b_par        = syn_buf;
+            local_grps[gi].tile_scratch = sc->fb_tile;
         }
     }
 
@@ -6062,8 +6075,9 @@ LYNX_NOINLINE void decode_multigroup_frontier_q4_fast(
     auto& local_grps = sc->local_grps;
     if (!skip_stage1) {
         for (uint32_t gi = 0u; gi < pmg.n_active_grps; ++gi) {
-            local_grps[gi]       = pmg.grp_tmpl[gi];
-            local_grps[gi].b_par = syn_buf;
+            local_grps[gi]              = pmg.grp_tmpl[gi];
+            local_grps[gi].b_par        = syn_buf;
+            local_grps[gi].tile_scratch = sc->fb_tile;
         }
     }
 
@@ -6267,6 +6281,7 @@ LYNX_NOINLINE void decode_clay100_q4_fast(
             ga.alpha           = alpha;
             ga.dim_stride      = plan->base.dim_stride[grp];
             ga.coupling_c      = c;
+            ga.tile_scratch    = c100_sc->fb_tile;
             ++n_alive_grps;
         }
     }
@@ -6739,6 +6754,7 @@ LYNX_NOINLINE void encode_range_with_maps(
             gargs.dim_stride      = plan->base.dim_stride[grp];
             gargs.coupling_c      = c;
             gargs.real_cnt        = static_cast<uint8_t>(rc_cnt);
+            gargs.tile_scratch    = fiber_buf;
             enc_grp_idx[n_enc_act++] = grp;
         }
         uint8_t enc_row_scale[4] = { 1u, 1u, 1u, 1u };
@@ -7465,7 +7481,7 @@ bool clay_mt_compute_geometry(
             return false;
         }
         const std::size_t bp_a  = align64_checked(bpar_raw);
-        const std::size_t fib_a = (r == 4u) ? 0u : align64_checked(fib_raw);
+        const std::size_t fib_a = (r == 4u) ? kClayQ4TileScratchBytes : align64_checked(fib_raw);
         if (bp_a == SIZE_MAX || fib_a == SIZE_MAX || !checked_add_sz(bp_a, fib_a, &w_stride)) {
             return false;
         }
@@ -7532,7 +7548,7 @@ bool clay_mt_compute_geometry(
             if (!checked_mul_sz(alpha, sizeof(uint16_t), &ord_raw) ||
                 !checked_mul_sz(r, alpha, &flg_raw) ||
                 !checked_mul_sz(flg_raw, tile_strip, &ber_raw) ||
-                !checked_add_sz(ber_raw, 512u, &ber_raw) ||
+                !checked_add_sz(ber_raw, 512u + kClayQ4TileScratchBytes, &ber_raw) ||
                 !checked_mul_sz(n_m, tile_strip, &bcur_raw) ||
                 !checked_mul_sz(r, tile_strip, &rhs_raw)) {
                 return false;
@@ -7683,9 +7699,7 @@ void LYNX_CALL clay_mt_encode_task(
     uint8_t* const wbase  = ctx->workers_base + static_cast<std::size_t>(worker) * ctx->geom.worker_stride;
     const std::size_t skew = (q == 4u && strip >= 1024u) ? 512u : 0u;
     uint8_t* const b_par  = wbase + skew;
-    uint8_t* const fib    = (q == 4u)
-                                ? wbase
-                                : (wbase + align64_checked(static_cast<std::size_t>(q) * alpha * strip + skew));
+    uint8_t* const fib    = wbase + align64_checked(static_cast<std::size_t>(q) * alpha * strip + skew);
 
     encode_range_with_maps(
         ctx->plan, ctx->data_shards, ctx->parity_shards,
@@ -8538,11 +8552,13 @@ void LYNX_CALL clay_mt_decode_task(
 
     if (ctx->single_group_fast) {
         const std::size_t sk = (strip >= 1024u) ? 512u : 0u;
+        uint8_t* const sg_bp = wbase + sk;
+        uint8_t* const sg_ts = sg_bp + static_cast<std::size_t>(4u) * g.alpha * strip;
         (void)decode_single_group_q4_fast(
             ctx->plan, ctx->single_erased_grp, ctx->erased_nodes, ctx->num_erased,
             ctx->in_shards, ctx->out_recovered, ctx->subpacket_bytes, *ctx->maps,
             ctx->mother_to_ext, ctx->is_erased_mother, ctx->erased_slot,
-            wbase + sk, strip, off_begin, off_end, ctx->sg_use_full_4x4);
+            sg_bp, strip, off_begin, off_end, ctx->sg_use_full_4x4, sg_ts);
         return;
     }
     if (ctx->two_groups_fast) {
@@ -8838,6 +8854,9 @@ std::size_t clay_engine_workspace_bytes(
                 !checked_mul_sz(rr1, strip, &fiber_raw)) {
                 return 0u;
             }
+            if (r == 4u && fiber_raw < kClayQ4TileScratchBytes) {
+                fiber_raw = kClayQ4TileScratchBytes;
+            }
             const std::size_t parts[5] = {
                 slack,
                 maps_b,
@@ -9129,9 +9148,10 @@ LynxResult clay_engine_encode(
      * 4 KiB L1D Set-0 aliasing against 4 KiB-aligned caller shards (+0 B workspace!). */
     const std::size_t bp_skew = (q == 4u && strip >= 1024u) ? 512u : 0u;
     uint8_t* b_par_raw = arena_alloc_bytes(arena, static_cast<std::size_t>(q) * alpha * strip + bp_skew);
-    uint8_t* fiber_buf = (q == 4u)
-        ? b_par_raw
-        : arena_alloc_bytes(arena, static_cast<std::size_t>(q) * static_cast<std::size_t>(q - 1u) * strip);
+    const std::size_t fib_bytes = (q == 4u)
+        ? kClayQ4TileScratchBytes
+        : (static_cast<std::size_t>(q) * static_cast<std::size_t>(q - 1u) * strip);
+    uint8_t* fiber_buf = arena_alloc_bytes(arena, fib_bytes);
     if (!b_par_raw || !fiber_buf) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
@@ -11493,14 +11513,16 @@ LynxResult clay_engine_decode_core(
                                             : static_cast<std::size_t>(plan->strip_bytes);
             const std::size_t sk_a    = (strip_a >= 1024u) ? 512u : 0u;
             uint8_t* fast_scratch = arena_alloc_bytes(
-                arena, static_cast<std::size_t>(4u) * alpha * strip_a + sk_a);
+                arena, static_cast<std::size_t>(4u) * alpha * strip_a + sk_a + kClayQ4TileScratchBytes);
             if (!fast_scratch) {
                 return LYNX_WORKSPACE_TOO_SMALL;
             }
+            uint8_t* const sg_bp = fast_scratch + sk_a;
+            uint8_t* const sg_ts = sg_bp + static_cast<std::size_t>(4u) * alpha * strip_a;
             if (!decode_single_group_q4_fast(
                     plan, single_erased_grp, erased_nodes, num_erased, in_shards, out_recovered,
                     subpacket_bytes, maps, mother_to_ext, is_erased_mother, erased_slot,
-                    fast_scratch + sk_a, strip_a, 0u, SIZE_MAX, all_par_avail)) {
+                    sg_bp, strip_a, 0u, SIZE_MAX, all_par_avail, sg_ts)) {
                 return LYNX_UNCORRECTABLE;
             }
             return LYNX_SUCCESS;

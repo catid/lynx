@@ -623,8 +623,16 @@ LYNX_NOINLINE void clay_encode_group_q4_ssse3(
     const __m128i     lo_c     = ssse3_load_lo(c);
     const __m128i     hi_c     = ssse3_load_hi(c);
 
-    constexpr std::size_t kGroupTileBytes = 64u;
-    alignas(16) uint8_t fb[12][kGroupTileBytes];
+    constexpr std::size_t kStkTileBytes  = 64u;
+    constexpr std::size_t kFullTileBytes = 256u;
+    alignas(16) uint8_t fb_stk[12][kStkTileBytes];
+    const std::size_t kGroupTileBytes = (args->tile_scratch != nullptr) ? kFullTileBytes : kStkTileBytes;
+    uint8_t* fb[12];
+    for (uint32_t fi = 0u; fi < 12u; ++fi) {
+        fb[fi] = (args->tile_scratch != nullptr)
+                     ? (args->tile_scratch + static_cast<std::size_t>(fi) * kFullTileBytes)
+                     : fb_stk[fi];
+    }
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);
     const uint32_t sp[4]    = {

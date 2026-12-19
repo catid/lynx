@@ -104,6 +104,7 @@ struct ClayEncodeGroupQ4Args {
     uint8_t               reserved0;
     uint32_t              fiber_begin; /* 0 = start at fiber 0 */
     uint32_t              fiber_end;   /* 0 = process through alpha / 4 */
+    uint8_t*              tile_scratch; /* Optional >= 3072B 32B/64B-aligned 12x256B scratch */
 };
 
 using clay_encode_group_q4_fn = void (*)(const ClayEncodeGroupQ4Args* args) noexcept;

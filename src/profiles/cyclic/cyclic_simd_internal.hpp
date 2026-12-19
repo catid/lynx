@@ -180,7 +180,8 @@ bool t16_carve_helper_planes_ws(void*               ws,
                                 size_t              ws_bytes,
                                 T16HelperPlaneRow** out_planes,
                                 void**              out_sub_ws,
-                                size_t*             out_sub_ws_bytes) noexcept;
+                                size_t*             out_sub_ws_bytes,
+                                bool                zero_grid = true) noexcept;
 
 LynxResult t16_repair_single_planes_subws(const FlatT16Plan&                plan,
                                           const lynx_internal::KernelTable& kt,
