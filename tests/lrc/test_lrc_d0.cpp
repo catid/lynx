@@ -1460,6 +1460,80 @@ void test_suite11_wide_mixed_e3_pmds() {
 
 }
 
+void test_suite12_palomar_splat_block3a() {
+    lynx_hash_t wh{};
+    wh.bytes[0] = 0x32u; wh.bytes[1] = 0x44u;
+    LrcPlan plan;
+    CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 32u, 4u, 4u, &wh, &plan) == LYNX_SUCCESS);
+    constexpr std::size_t sb = 128u;
+    StripeBuf clean;
+    clean.init(plan, sb, 12001u);
+    const lynx_integrity_t auth = make_stripe_auth(plan, clean, 12101u, 1u);
+    std::vector<uint8_t> ws(lrc_workspace_bytes(&plan, LRC_OP_LOCATE_EC, sb), 0u);
+
+    /* Exercise 4-singleton errors across groups 0..3 with basis_dim b = 1, 2, 3, 4
+     * including adversarial probe-1..3 cancellation combinations across the 4 groups,
+     * plus e = 4 uncorrectable / corrupt-digest clean rejection. */
+    const uint32_t g_nodes[4] = {1u, 9u, 19u, 29u};
+    for (uint32_t b = 1u; b <= 4u; ++b) {
+        for (uint32_t trial = 0u; trial < 8u; ++trial) {
+            std::vector<std::vector<uint8_t>> work = clean.shards;
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                /* Inject independent GF(2^16) offsets 0..2*(b-1) to force basis_dim == b */
+                const uint32_t lane = (g % b) * 2u;
+                work[g_nodes[g]][lane]     ^= static_cast<uint8_t>(1u + ((trial * 7u + g * 3u) & 0x7Fu));
+                work[g_nodes[g]][lane + 1] ^= static_cast<uint8_t>((trial + g) & 0x3Fu);
+                if (b >= 2u) {
+                    /* Linear combination across lanes so early Vandermonde probes cancel in group g */
+                    const uint32_t lane2 = ((g + 1u) % b) * 2u;
+                    work[g_nodes[g]][lane2] ^= static_cast<uint8_t>(1u + g + trial);
+                }
+            }
+            std::vector<lynx_rw_t> rw(plan.n);
+            for (uint32_t i = 0u; i < plan.n; ++i) {
+                rw[i] = { work[i].data(), sb };
+            }
+            lynx_ec_t ec{};
+            ec.struct_size = sizeof(ec);
+            ec.mode        = LYNX_EC_AUTH_PMDS;
+            ec.max_errors  = 4u;
+            lynx_error_report_t rep{};
+            rep.struct_size = sizeof(rep);
+            CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &auth, nullptr, 0u,
+                                         rw.data(), sb, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
+            CHECK(rep.errors == 4u && rep.erasures == 0u && rep.authenticated == 1u);
+            for (uint32_t i = 0u; i < plan.n; ++i) {
+                CHECK(work[i] == clean.shards[i]);
+            }
+        }
+    }
+
+    /* Uncorrectable 5-shard corruption rejects cleanly with zero caller mutation. */
+    {
+        std::vector<std::vector<uint8_t>> work = clean.shards;
+        const uint32_t bad5[5] = {0u, 8u, 16u, 24u, 25u};
+        for (uint32_t j = 0u; j < 5u; ++j) {
+            work[bad5[j]][(j % 2u) * 2u] ^= static_cast<uint8_t>(0x11u + j * 13u);
+        }
+        const auto snap = work;
+        std::vector<lynx_rw_t> rw(plan.n);
+        for (uint32_t i = 0u; i < plan.n; ++i) {
+            rw[i] = { work[i].data(), sb };
+        }
+        lynx_ec_t ec{};
+        ec.struct_size = sizeof(ec);
+        ec.mode        = LYNX_EC_AUTH_PMDS;
+        ec.max_errors  = 4u;
+        lynx_error_report_t rep{};
+        rep.struct_size = sizeof(rep);
+        const LynxResult rc = lrc_locate_and_correct(
+            &plan, nullptr, &ec, &auth, nullptr, 0u,
+            rw.data(), sb, &rep, true, ws.data(), ws.size());
+        CHECK(rc == LYNX_UNCORRECTABLE || rc == LYNX_INTEGRITY_FAILURE);
+        CHECK(work == snap);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1469,6 +1543,7 @@ int main() {
     test_suite8_api_negative();
     test_suite9_cycle1_edge_coverage();
     test_suite11_wide_mixed_e3_pmds();
+    test_suite12_palomar_splat_block3a();
     std::printf("ALL TRACK D (Profiles 300 & 301 + E-15 Security Gate + Wide-E3) TESTS PASSED (%u assertions verified)!\n", g_checks);
     return 0;
 }

@@ -2675,10 +2675,14 @@ LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
     const uint32_t num_probes = (basis_dim == 1u) ? 1u : ((basis_dim <= 4u) ? 19u : 29u);
     uint16_t syn_probe[kMaxScalarSynRows];
 
-    /* 3a. Zero-Search Inverse-Frobenius Singleton Locator on 300 32+4+4 (s == 0, e = 1..4) */
+    /* 3a. Zero-Search Inverse-Frobenius Singleton Locator on 300 32+4+4 (s == 0, e = 1..4).
+     * By degree-(b-1) non-cancellation across <= 4 active local groups, at most 4*(b-1)
+     * distinct Vandermonde probe points can cancel any active group's local syndrome,
+     * so 4*(b-1)+1 probes (1, 5, 9, 13 for b = 1..4) are necessary and sufficient. */
     if (plan->variant == LRC_VAR_P300_SUMRANK &&
         plan->k == 32u && plan->l == 4u && plan->r == 4u) {
-        for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
+        const uint32_t singleton_probes = (basis_dim <= 4u) ? (4u * (basis_dim - 1u) + 1u) : num_probes;
+        for (uint32_t pk = 1u; pk <= singleton_probes && !ctx->terminal_digest_reject; ++pk) {
             build_vandermonde_probe(ctx->syn_basis, ctx->basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
             uint32_t inv_nodes[4];
             uint32_t inv_cnt = 0u;
