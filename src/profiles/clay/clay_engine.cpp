@@ -9143,11 +9143,16 @@ LynxResult clay_engine_encode(
     const uint8_t     c1    = static_cast<uint8_t>(1u ^ c);
     const std::size_t strip = static_cast<std::size_t>(plan->strip_bytes);
 
-    /* Zero full B_D! Only L2-resident B_P[R][alpha][strip] + tiny L1 fiber_buf[R*(R-1)*strip].
-     * For q == 4u, fiber_buf is unused so shift b_par by +512 B (when strip >= 1024) to break
-     * 4 KiB L1D Set-0 aliasing against 4 KiB-aligned caller shards (+0 B workspace!). */
-    const std::size_t bp_skew = (q == 4u && strip >= 1024u) ? 512u : 0u;
-    uint8_t* b_par_raw = arena_alloc_bytes(arena, static_cast<std::size_t>(q) * alpha * strip + bp_skew);
+    /* Zero full B_D! Only L2-resident B_P[R][alpha][strip] + tiny L1 fiber_buf.
+     * For q == 4u && strip >= 1024u (SHARED16 strip = 2048 B), align b_par to +0x700 (mod 2048)
+     * relative to data_shards[0] (rounded to 64 B) so b_par avoids L1D/L2 set aliasing across
+     * both 4 KiB page-aligned (mmap/O_DIRECT) and 64 B-strided (brk/slab) caller buffers (+0 B ws). */
+    const std::size_t bp_slack = (q == 4u && strip >= 1024u) ? 2048u : 0u;
+    uint8_t* b_par_raw = arena_alloc_bytes(arena, static_cast<std::size_t>(q) * alpha * strip + bp_slack);
+    const std::size_t bp_skew = (bp_slack != 0u && b_par_raw != nullptr)
+        ? (((static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(data_shards[0])) + 0x700u) -
+            static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(b_par_raw))) & (2048u - 64u))
+        : 0u;
     const std::size_t fib_bytes = (q == 4u)
         ? kClayQ4TileScratchBytes
         : (static_cast<std::size_t>(q) * static_cast<std::size_t>(q - 1u) * strip);
