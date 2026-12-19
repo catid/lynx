@@ -121,7 +121,8 @@ fn parse_lynx_sources(root: &Path) -> BTreeMap<String, Vec<String>> {
 
 fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
     let mut b = cc::Build::new();
-    b.cpp(true)
+    b.inherit_rustflags(false)
+        .cpp(true)
         .include(root.join("include"))
         .include(root.join("src"))
         .define("LYNX_STATIC", "1")
@@ -180,48 +181,66 @@ include!("env_flag_guard.rs");
 /// can never override per-TU ISA isolation, even under CC_SHELL_ESCAPED_FLAGS.
 fn sanitize_ambient_env_flags() {
     println!("cargo:rerun-if-env-changed=CC_SHELL_ESCAPED_FLAGS");
-    let keys: Vec<String> = env::vars()
-        .map(|(k, _)| k)
-        .filter(|k| {
-            matches!(
-                k.as_str(),
-                "CFLAGS"
-                    | "CXXFLAGS"
-                    | "CPPFLAGS"
-                    | "HOST_CFLAGS"
-                    | "HOST_CXXFLAGS"
-                    | "HOST_CPPFLAGS"
-                    | "TARGET_CFLAGS"
-                    | "TARGET_CXXFLAGS"
-                    | "TARGET_CPPFLAGS"
-            ) || k.starts_with("CFLAGS_")
-                || k.starts_with("CXXFLAGS_")
-                || k.starts_with("CPPFLAGS_")
-        })
-        .collect();
-    let mut any_needs_shell_escape = false;
-    let mut scrubbed_pairs: Vec<(String, Vec<String>)> = Vec::with_capacity(keys.len());
-    for k in keys {
-        println!("cargo:rerun-if-env-changed={}", k);
-        if let Ok(val) = env::var(&k) {
-            let kept = scrub_ambient_flags(&val);
-            let (_, needs_q) = format_scrubbed_flags(&kept);
-            any_needs_shell_escape |= needs_q;
-            scrubbed_pairs.push((k, kept));
+    println!("cargo:rerun-if-env-changed=CCC_OVERRIDE_OPTIONS");
+    for base_k in [
+        "CC", "CXX", "HOST_CC", "HOST_CXX", "TARGET_CC", "TARGET_CXX",
+        "CFLAGS", "CXXFLAGS", "CPPFLAGS", "HOST_CFLAGS", "HOST_CXXFLAGS", "HOST_CPPFLAGS",
+        "TARGET_CFLAGS", "TARGET_CXXFLAGS", "TARGET_CPPFLAGS", "CL", "_CL_",
+    ] {
+        println!("cargo:rerun-if-env-changed={}", base_k);
+    }
+
+    if env::var_os("CCC_OVERRIDE_OPTIONS").is_some() {
+        env::remove_var("CCC_OVERRIDE_OPTIONS");
+    }
+
+    let shell_escaped = match env::var_os("CC_SHELL_ESCAPED_FLAGS") {
+        None => false,
+        Some(raw) => {
+            let s = raw
+                .to_str()
+                .unwrap_or_else(|| panic!("CC_SHELL_ESCAPED_FLAGS contains non-UTF-8 bytes"));
+            is_cc_shell_escaped(Some(s))
+        }
+    };
+
+    let mut flag_updates: Vec<(String, String)> = Vec::new();
+    let mut compiler_updates: Vec<(String, String)> = Vec::new();
+
+    for (k_os, v_os) in env::vars_os() {
+        let Some(k) = k_os.to_str() else {
+            // Unrelated non-UTF-8 environment variables must never panic build.rs.
+            continue;
+        };
+        if is_watched_flag_env_key(k) {
+            println!("cargo:rerun-if-env-changed={}", k);
+            let v = v_os
+                .to_str()
+                .unwrap_or_else(|| panic!("{} contains non-UTF-8 bytes", k));
+            let is_cl = matches!(k, "CL" | "_CL_");
+            let scrubbed = scrub_ambient_flags_with_mode(v, shell_escaped, is_cl)
+                .unwrap_or_else(|e| panic!("invalid compiler flags in {}: {}", k, e));
+            flag_updates.push((k.to_string(), scrubbed));
+        } else if is_watched_compiler_env_key(k) {
+            println!("cargo:rerun-if-env-changed={}", k);
+            let v = v_os
+                .to_str()
+                .unwrap_or_else(|| panic!("{} contains non-UTF-8 bytes", k));
+            let scrubbed = sanitize_compiler_launcher(v)
+                .unwrap_or_else(|e| panic!("invalid compiler setting in {}: {}", k, e));
+            compiler_updates.push((k.to_string(), scrubbed));
         }
     }
-    if any_needs_shell_escape {
-        env::set_var("CC_SHELL_ESCAPED_FLAGS", "1");
-    } else {
-        env::remove_var("CC_SHELL_ESCAPED_FLAGS");
+
+    for (k, v) in flag_updates {
+        env::set_var(&k, v);
     }
-    for (k, kept) in scrubbed_pairs {
-        let (formatted, _) = if any_needs_shell_escape {
-            format_scrubbed_flags(&kept)
+    for (k, v) in compiler_updates {
+        if v.is_empty() {
+            env::remove_var(&k);
         } else {
-            (kept.join(" "), false)
-        };
-        env::set_var(&k, formatted);
+            env::set_var(&k, v);
+        }
     }
 }
 
@@ -346,9 +365,13 @@ fn main() {
                 required_flags: &["-msse3", "-mssse3", "-msha"],
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
-                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes",
-                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
-                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-aes", "-mno-vaes", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl",
+                    "-mno-avx512bw", "-mno-avx512dq", "-mno-avx512cd",
+                    "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
+                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
                 ],
             },
             SimdTier {
@@ -358,9 +381,13 @@ fn main() {
                 required_flags: &["-msse3", "-mssse3"],
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-sha", "-mno-aes", "-mno-vaes",
-                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
-                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl",
+                    "-mno-avx512bw", "-mno-avx512dq", "-mno-avx512cd",
+                    "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
+                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
                 ],
             },
             SimdTier {
@@ -371,8 +398,12 @@ fn main() {
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
-                    "-mno-pclmul", "-mno-vpclmulqdq", "-mno-avx512f", "-mno-gfni", "-mno-sha", "-mno-aes", "-mno-vaes",
-                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                    "-mno-pclmul", "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes", "-mno-sha",
+                    "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                    "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw", "-mno-avx512dq",
+                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
+                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
                 ],
             },
             SimdTier {
@@ -383,8 +414,12 @@ fn main() {
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2", "-mgfni", "-mpclmul",
-                    "-mno-vpclmulqdq", "-mno-avx512f", "-mno-sha", "-mno-aes", "-mno-vaes",
-                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                    "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes", "-mno-sha",
+                    "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                    "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw", "-mno-avx512dq",
+                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
                 ],
             },
             SimdTier {
@@ -396,8 +431,12 @@ fn main() {
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
                     "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mno-avx512cd", "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-sha", "-mno-aes", "-mno-vaes",
-                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+                    "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
+                    "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
                 ],
             },
             SimdTier {
@@ -412,8 +451,12 @@ fn main() {
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
                     "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mgfni", "-mpclmul", "-mvpclmulqdq", "-mno-avx512cd", "-mno-sha", "-mno-aes", "-mno-vaes",
-                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                    "-mgfni", "-mpclmul", "-mvpclmulqdq",
+                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+                    "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
+                    "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
                 ],
             },
         ];
@@ -431,10 +474,10 @@ fn main() {
             lib_name: "lynx_isa_neon",
             macro_name: "LYNX_HAS_NEON_KERNELS",
             required_flags: &[],
-            extra_flags: &[],
+            extra_flags: &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
         });
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-        if (is_gnu || is_clang) && matches!(os.as_str(), "linux" | "macos") {
+        if (is_gnu || is_clang) && matches!(os.as_str(), "linux" | "macos" | "windows") {
             for tier in [
                 SimdTier {
                     tier_key: "ARM_SHA2",
@@ -497,7 +540,7 @@ fn main() {
             for f in probe_supported(&root, is_msvc, tier.extra_flags) {
                 b.flag(&f);
             }
-            if tier.tier_key == "SSSE3" && is_gnu {
+            if matches!(tier.tier_key, "SSSE3" | "X86_SHANI") && is_gnu {
                 b.flag_if_supported("-mno-sse2avx");
             }
         }

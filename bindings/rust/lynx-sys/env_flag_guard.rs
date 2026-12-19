@@ -1,82 +1,136 @@
-// Shared ambient compiler-flag tokenizer and scrubber for lynx-sys.
+// Shared ambient compiler-flag and launcher scrubber for lynx-sys.
 //
-// cc::Build appends ambient CFLAGS* / CXXFLAGS* / CPPFLAGS* environment
-// flags after crate-supplied .flag(...) arguments, and supports shell-quoted
-// tokens when CC_SHELL_ESCAPED_FLAGS is set. This module parses shell-quoted
-// token streams and drops any ambient ISA, target-feature, assembler/preprocessor/
-// linker forwarding, response-file, LTO, exception, RTTI, or auto-vectorization
-// override before cc::Build runs.
+// Mirrors cc 1.15.0's exact CC_SHELL_ESCAPED_FLAGS detection and shlex 2.0.1
+// byte tokenization without mutating CC_SHELL_ESCAPED_FLAGS, single-quoting
+// every retained token in shell-escaped mode so cc-rs decodes the exact
+// validated token stream with zero backslash or response-file reinterpretation.
 
-pub fn tokenize_ambient_flags(val: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut chars = val.chars().peekable();
+pub fn is_cc_shell_escaped(val: Option<&str>) -> bool {
+    !matches!(val, None | Some("") | Some("0") | Some("false") | Some("none"))
+}
 
-    while let Some(c) = chars.next() {
-        if c.is_whitespace() {
-            if in_token {
-                out.push(std::mem::take(&mut cur));
-                in_token = false;
-            }
-            continue;
-        }
-        in_token = true;
-        match c {
-            '\'' => {
-                for sc in chars.by_ref() {
-                    if sc == '\'' {
-                        break;
-                    }
-                    cur.push(sc);
+pub fn has_disallowed_control_chars(val: &str) -> bool {
+    val.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+}
+
+pub fn tokenize_raw_flags(val: &str) -> Result<Vec<String>, &'static str> {
+    if has_disallowed_control_chars(val) {
+        return Err("control character in compiler flag environment variable");
+    }
+    Ok(val.split_ascii_whitespace().map(str::to_string).collect())
+}
+
+/// Exact shlex 2.0.1 byte tokenizer (rejecting control characters, dangling
+/// escapes, and unclosed quotes fail-closed).
+pub fn tokenize_shlex_strict(val: &str) -> Result<Vec<String>, &'static str> {
+    if has_disallowed_control_chars(val) {
+        return Err("control character in shell-escaped compiler flag environment variable");
+    }
+    let bytes = val.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut in_word = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        match b {
+            b' ' | b'\t' => {
+                if in_word {
+                    let s = String::from_utf8(std::mem::take(&mut cur))
+                        .map_err(|_| "invalid UTF-8 in shell-escaped token")?;
+                    out.push(s);
+                    in_word = false;
                 }
             }
-            '"' => {
-                while let Some(dc) = chars.next() {
-                    if dc == '"' {
+            b'#' if !in_word => {
+                // shlex comment until newline/EOF (newlines already rejected above).
+                break;
+            }
+            b'\\' => {
+                if i >= bytes.len() {
+                    return Err("dangling backslash in shell-escaped compiler flags");
+                }
+                in_word = true;
+                cur.push(bytes[i]);
+                i += 1;
+            }
+            b'\'' => {
+                in_word = true;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let sb = bytes[i];
+                    i += 1;
+                    if sb == b'\'' {
+                        closed = true;
                         break;
                     }
-                    if dc == '\\' {
-                        if let Some(&nxt) = chars.peek() {
-                            if matches!(nxt, '"' | '\\' | '$' | '`') {
-                                cur.push(chars.next().unwrap());
-                                continue;
-                            }
+                    cur.push(sb);
+                }
+                if !closed {
+                    return Err("unclosed single quote in shell-escaped compiler flags");
+                }
+            }
+            b'"' => {
+                in_word = true;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let db = bytes[i];
+                    i += 1;
+                    if db == b'"' {
+                        closed = true;
+                        break;
+                    }
+                    if db == b'\\' {
+                        if i >= bytes.len() {
+                            return Err("dangling backslash inside double quote");
+                        }
+                        let nxt = bytes[i];
+                        if matches!(nxt, b'"' | b'\\' | b'$' | b'`') {
+                            cur.push(nxt);
+                            i += 1;
+                            continue;
                         }
                     }
-                    cur.push(dc);
+                    cur.push(db);
+                }
+                if !closed {
+                    return Err("unclosed double quote in shell-escaped compiler flags");
                 }
             }
-            '\\' => {
-                if let Some(&nxt) = chars.peek() {
-                    if nxt.is_whitespace() || nxt == '"' || nxt == '\'' || nxt == '\\' {
-                        cur.push(chars.next().unwrap());
-                        continue;
-                    }
-                }
-                cur.push(c);
+            _ => {
+                in_word = true;
+                cur.push(b);
             }
-            _ => cur.push(c),
         }
     }
-    if in_token {
-        out.push(cur);
+
+    if in_word {
+        let s = String::from_utf8(cur).map_err(|_| "invalid UTF-8 in shell-escaped token")?;
+        out.push(s);
     }
-    out
+    Ok(out)
+}
+
+pub fn is_forwarding_two_arg_flag(raw: &str) -> bool {
+    let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
+    matches!(
+        tok,
+        "-Xclang" | "-mllvm" | "-Xassembler" | "-Xpreprocessor" | "-Xlinker"
+    )
 }
 
 pub fn is_unsafe_two_arg_flag(raw: &str) -> bool {
+    if is_forwarding_two_arg_flag(raw) {
+        return true;
+    }
     let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
     matches!(
         tok,
         "-march"
             | "-mcpu"
             | "-mtune"
-            | "-Xclang"
-            | "-mllvm"
-            | "-Xassembler"
-            | "-Xpreprocessor"
-            | "-Xlinker"
             | "-Wa"
             | "-Wp"
             | "-Wl"
@@ -87,15 +141,22 @@ pub fn is_unsafe_two_arg_flag(raw: &str) -> bool {
             | "-arch"
             | "--param"
             | "/arch"
+            | "-arch_only"
     )
 }
 
 pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
-    let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
+    if raw.starts_with("/clang:") {
+        return true;
+    }
+    let tok = raw;
     if tok.is_empty() {
         return false;
     }
-    if tok.starts_with('@') {
+    if tok.starts_with('@') || tok.starts_with('\\') || tok.starts_with('+') {
+        return true;
+    }
+    if is_unsafe_two_arg_flag(tok) {
         return true;
     }
     if tok.starts_with("-march=")
@@ -105,17 +166,19 @@ pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
         || tok.starts_with("--target-cpu=")
         || tok.starts_with("-target-cpu=")
         || tok.starts_with("-target-feature=")
-        || tok.starts_with("-Xclang=")
-        || tok.starts_with("-mllvm=")
-        || tok.starts_with("-Xassembler=")
-        || tok.starts_with("-Xpreprocessor=")
-        || tok.starts_with("-Xlinker=")
+        || tok.starts_with("--param=")
+        || tok.starts_with("-Xclang")
+        || tok.starts_with("-mllvm")
+        || tok.starts_with("-Xassembler")
+        || tok.starts_with("-Xpreprocessor")
+        || tok.starts_with("-Xlinker")
         || tok.starts_with("-Wa,")
         || tok.starts_with("-Wp,")
         || tok.starts_with("-Wl,")
         || tok.starts_with("-flto")
         || tok == "-fno-lto"
         || tok.starts_with("--lto")
+        || tok.starts_with("-fembed-bitcode")
         || tok == "-fexceptions"
         || tok == "-fcxx-exceptions"
         || tok == "-frtti"
@@ -123,9 +186,15 @@ pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
         || tok == "-ftree-slp-vectorize"
         || tok == "-fvectorize"
         || tok == "-fslp-vectorize"
+        || tok == "-ffast-math"
+        || tok == "-Ofast"
+        || tok.starts_with("-GL")
+        || tok.starts_with("-LTCG")
+        || tok.starts_with("-EH")
+        || tok == "-GR"
         || tok.starts_with("/GL")
         || tok.starts_with("/LTCG")
-        || tok.starts_with("/arch:")
+        || tok.starts_with("/arch")
         || tok.starts_with("/EH")
         || tok == "/GR"
     {
@@ -134,8 +203,6 @@ pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
     if tok.starts_with("-m")
         && tok != "-m64"
         && tok != "-m32"
-        && tok != "-pthread"
-        && tok != "-mgeneral-regs-only"
         && tok != "-mlittle-endian"
         && tok != "-mbig-endian"
         && !tok.starts_with("-mcmodel=")
@@ -149,44 +216,151 @@ pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
     false
 }
 
-pub fn scrub_ambient_flags(val: &str) -> Vec<String> {
-    let toks = tokenize_ambient_flags(val);
+pub fn scrub_flag_tokens(
+    toks: &[String],
+    is_msvc_cl_env: bool,
+) -> Result<Vec<String>, &'static str> {
+    if is_msvc_cl_env && toks.iter().any(|t| t.contains('#')) {
+        return Err("disallowed '#' option separator in CL/_CL_ environment variable");
+    }
     let mut kept = Vec::with_capacity(toks.len());
     let mut i = 0usize;
     while i < toks.len() {
-        if is_unsafe_two_arg_flag(&toks[i]) {
-            i += if i + 1 < toks.len() { 2 } else { 1 };
+        let cur = &toks[i];
+        if is_unsafe_two_arg_flag(cur) {
+            let is_fwd = is_forwarding_two_arg_flag(cur);
+            if i + 1 < toks.len() {
+                let nxt = &toks[i + 1];
+                if !nxt.starts_with('-') {
+                    // Non-option argument to `-march znver5` / `-Xclang +sha3`: drop both.
+                    i += 2;
+                    continue;
+                }
+                if is_fwd && !is_unsafe_two_arg_flag(nxt) {
+                    // Dash-prefixed cc1/llvm/assembler argument to `-Xclang -foo`: drop both.
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
             continue;
         }
-        if !is_unsafe_ambient_flag(&toks[i]) {
-            kept.push(toks[i].clone());
+        if !is_unsafe_ambient_flag(cur) {
+            kept.push(cur.clone());
         }
         i += 1;
     }
-    kept
+    Ok(kept)
 }
 
-pub fn format_scrubbed_flags(kept: &[String]) -> (String, bool) {
-    let needs_quotes = kept
-        .iter()
-        .any(|t| t.chars().any(|c| c.is_whitespace() || c == '"' || c == '\''));
-    if !needs_quotes {
-        return (kept.join(" "), false);
+pub fn single_quote_shlex_token(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len() + 2);
+    out.push('\'');
+    for c in tok.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
     }
-    let escaped: Vec<String> = kept
+    out.push('\'');
+    out
+}
+
+pub fn format_retained_flags(kept: &[String], shell_escaped: bool) -> Result<String, &'static str> {
+    if kept.is_empty() {
+        return Ok(String::new());
+    }
+    if shell_escaped {
+        let quoted: Vec<String> = kept.iter().map(|t| single_quote_shlex_token(t)).collect();
+        return Ok(quoted.join(" "));
+    }
+    if kept
         .iter()
-        .map(|t| {
-            let mut s = String::with_capacity(t.len() + 2);
-            s.push('"');
-            for c in t.chars() {
-                if matches!(c, '"' | '\\' | '$' | '`') {
-                    s.push('\\');
-                }
-                s.push(c);
-            }
-            s.push('"');
-            s
-        })
-        .collect();
-    (escaped.join(" "), true)
+        .any(|t| t.bytes().any(|b| b.is_ascii_whitespace()))
+    {
+        return Err("whitespace inside retained token when CC_SHELL_ESCAPED_FLAGS is disabled");
+    }
+    Ok(kept.join(" "))
+}
+
+pub fn scrub_ambient_flags_with_mode(
+    val: &str,
+    shell_escaped: bool,
+    is_msvc_cl_env: bool,
+) -> Result<String, &'static str> {
+    let toks = if shell_escaped {
+        tokenize_shlex_strict(val)?
+    } else {
+        tokenize_raw_flags(val)?
+    };
+    let kept = scrub_flag_tokens(&toks, is_msvc_cl_env)?;
+    format_retained_flags(&kept, shell_escaped)
+}
+
+pub fn sanitize_compiler_launcher(val: &str) -> Result<String, &'static str> {
+    if has_disallowed_control_chars(val) {
+        return Err("control character in CC/CXX compiler environment variable");
+    }
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    // Preserve exact single-binary paths that exist on disk (including paths with spaces).
+    if std::path::Path::new(val).is_file() {
+        return Ok(val.to_string());
+    }
+    if val.contains('\'') || val.contains('"') || val.contains('\\') {
+        return Err("quoted or backslash-escaped non-file path in CC/CXX environment variable");
+    }
+    let raw_toks: Vec<String> = val.split_whitespace().map(str::to_string).collect();
+    if raw_toks.is_empty() {
+        return Ok(String::new());
+    }
+    let prog = &raw_toks[0];
+    if prog.starts_with('-') || prog.starts_with('@') || prog.starts_with('+') {
+        return Err("CC/CXX compiler binary token starts with option prefix");
+    }
+    if raw_toks.len() == 1 {
+        return Ok(prog.clone());
+    }
+    let kept_args = scrub_flag_tokens(&raw_toks[1..], false)?;
+    let mut out = Vec::with_capacity(1 + kept_args.len());
+    out.push(prog.clone());
+    out.extend(kept_args);
+    Ok(out.join(" "))
+}
+
+pub fn is_watched_flag_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "CFLAGS"
+            | "CXXFLAGS"
+            | "CPPFLAGS"
+            | "HOST_CFLAGS"
+            | "HOST_CXXFLAGS"
+            | "HOST_CPPFLAGS"
+            | "TARGET_CFLAGS"
+            | "TARGET_CXXFLAGS"
+            | "TARGET_CPPFLAGS"
+            | "CL"
+            | "_CL_"
+    ) || k.starts_with("CFLAGS_")
+        || k.starts_with("CXXFLAGS_")
+        || k.starts_with("CPPFLAGS_")
+}
+
+pub fn is_watched_compiler_env_key(k: &str) -> bool {
+    if matches!(
+        k,
+        "CC_SHELL_ESCAPED_FLAGS" | "CC_ENABLE_DEBUG_OUTPUT" | "CC_KNOWN_WRAPPER_CUSTOM"
+    ) || k.starts_with("CXXSTDLIB")
+    {
+        return false;
+    }
+    matches!(
+        k,
+        "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
+    ) || k.starts_with("CC_")
+        || k.starts_with("CXX_")
 }
