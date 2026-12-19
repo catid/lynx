@@ -173,46 +173,13 @@ fn probe_supported(root: &Path, is_msvc: bool, candidates: &[&str]) -> Vec<Strin
         .collect()
 }
 
-fn is_unsafe_two_arg_flag(tok: &str) -> bool {
-    matches!(tok, "-march" | "-mcpu" | "-mtune" | "-Xclang" | "-mllvm")
-}
-
-fn is_unsafe_ambient_flag(raw: &str) -> bool {
-    let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
-    if tok.starts_with("-march=")
-        || tok.starts_with("-mcpu=")
-        || tok.starts_with("-mtune=")
-        || tok.starts_with("-Wa,-march")
-        || tok.starts_with("-Wa,-mcpu")
-        || tok.starts_with("-flto")
-        || tok == "-fexceptions"
-        || tok == "-frtti"
-        || tok == "-ftree-vectorize"
-        || tok == "-ftree-slp-vectorize"
-        || tok == "-fvectorize"
-        || tok == "-fslp-vectorize"
-    {
-        return true;
-    }
-    if tok.starts_with("-m")
-        && tok != "-m64"
-        && tok != "-m32"
-        && tok != "-pthread"
-        && tok != "-mgeneral-regs-only"
-        && !tok.starts_with("-mcmodel=")
-        && !tok.starts_with("-mmacosx-version-min")
-        && !tok.starts_with("-miphoneos-version-min")
-        && !tok.starts_with("-mabi=")
-    {
-        return true;
-    }
-    false
-}
+include!("env_flag_guard.rs");
 
 /// Scrub ambient ISA/LTO/RTTI/exception flags from C/CXX/CPPFLAGS* inside this
 /// build-script subprocess so cc::Build (which appends env flags after b.flag)
-/// can never override per-TU ISA isolation.
+/// can never override per-TU ISA isolation, even under CC_SHELL_ESCAPED_FLAGS.
 fn sanitize_ambient_env_flags() {
+    println!("cargo:rerun-if-env-changed=CC_SHELL_ESCAPED_FLAGS");
     let keys: Vec<String> = env::vars()
         .map(|(k, _)| k)
         .filter(|k| {
@@ -232,25 +199,29 @@ fn sanitize_ambient_env_flags() {
                 || k.starts_with("CPPFLAGS_")
         })
         .collect();
+    let mut any_needs_shell_escape = false;
+    let mut scrubbed_pairs: Vec<(String, Vec<String>)> = Vec::with_capacity(keys.len());
     for k in keys {
         println!("cargo:rerun-if-env-changed={}", k);
         if let Ok(val) = env::var(&k) {
-            let toks: Vec<&str> = val.split_whitespace().collect();
-            let mut kept: Vec<&str> = Vec::with_capacity(toks.len());
-            let mut i = 0usize;
-            while i < toks.len() {
-                let t = toks[i].strip_prefix("/clang:").unwrap_or(toks[i]);
-                if is_unsafe_two_arg_flag(t) {
-                    i += if i + 1 < toks.len() { 2 } else { 1 };
-                    continue;
-                }
-                if !is_unsafe_ambient_flag(toks[i]) {
-                    kept.push(toks[i]);
-                }
-                i += 1;
-            }
-            env::set_var(&k, kept.join(" "));
+            let kept = scrub_ambient_flags(&val);
+            let (_, needs_q) = format_scrubbed_flags(&kept);
+            any_needs_shell_escape |= needs_q;
+            scrubbed_pairs.push((k, kept));
         }
+    }
+    if any_needs_shell_escape {
+        env::set_var("CC_SHELL_ESCAPED_FLAGS", "1");
+    } else {
+        env::remove_var("CC_SHELL_ESCAPED_FLAGS");
+    }
+    for (k, kept) in scrubbed_pairs {
+        let (formatted, _) = if any_needs_shell_escape {
+            format_scrubbed_flags(&kept)
+        } else {
+            (kept.join(" "), false)
+        };
+        env::set_var(&k, formatted);
     }
 }
 

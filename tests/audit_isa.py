@@ -5872,6 +5872,14 @@ def verify_arm64_linked_elf(path: Path) -> Optional[str]:
     return None
 
 
+FAT_MACHO_MAGICS = (0xCAFEBABE, 0xCAFEBABF, 0xBEBAFECA, 0xBFBAFECA)
+
+
+def is_fat_macho(header: bytes) -> bool:
+    """32-bit or 64-bit universal/fat Mach-O magic in either byte order."""
+    return len(header) >= 4 and struct.unpack_from(">I", header)[0] in FAT_MACHO_MAGICS
+
+
 def is_mach_arm64(header: bytes) -> bool:
     """Thin little-endian MH_MAGIC_64 and CPU_TYPE_ARM64, independent of host."""
     return len(header) >= 8 and struct.unpack_from("<II", header) == (0xFEEDFACF, 0x0100000C)
@@ -5879,17 +5887,25 @@ def is_mach_arm64(header: bytes) -> bool:
 
 def find_arm64_objdump() -> Optional[str]:
     for cand in (
-        "aarch64-linux-gnu-objdump",
         "llvm-objdump-20",
         "llvm-objdump",
         "llvm-objdump-19",
         "llvm-objdump-18",
+        "aarch64-linux-gnu-objdump",
         "aarch64-none-elf-objdump",
     ):
         found = shutil.which(cand)
         if found is not None:
             return found
     return shutil.which("objdump") if platform.machine() == "aarch64" and sys.platform == "linux" else None
+
+
+def arm64_objdump_cmd(dis_tool: str, target: Path, with_relocs: bool = False) -> List[str]:
+    cmd = [dis_tool, "-dr" if with_relocs else "-d", "-C"]
+    if "llvm-objdump" in Path(dis_tool).name:
+        cmd.extend(["--mattr=+all", "--no-symbolic-operands"])
+    cmd.append(str(target))
+    return cmd
 
 
 def parse_arm64_branch_target(mnem: str, raw_operands: str) -> Optional[int]:
@@ -7070,12 +7086,17 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
 
 
 def check_arm64_instruction_for_tier(tier: str, mnem: str, operands: str) -> Optional[str]:
-    if tier == "MACH_HOST":
-        return None
     m = mnem.lower().strip()
     ops = operands.lower().strip()
-    if m in ("(bad)", "<unknown>", "udf", ".inst", ".word", ".byte"):
-        return f"invalid/undefined ARM64 instruction {mnem}"
+    if (
+        m in ("(bad)", "<unknown>", "udf")
+        or m.startswith(".")
+        or "<unknown>" in ops
+        or "undefined" in ops
+    ):
+        return f"invalid/undecoded ARM64 instruction {mnem}"
+    if tier == "MACH_HOST":
+        return None
     base_m = m.split(".")[0]
     if not FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
         if tier == "ARM_SHA2" and base_m in ("sha256h", "sha256h2", "sha256su0", "sha256su1"):
@@ -7136,22 +7157,34 @@ def audit_arm64_tu_object(
         errors.append(f"{label} ({tier}): no ARM64 disassembler (llvm-objdump / aarch64-linux-gnu-objdump) found")
         return 0, 1
 
-    dis = run_cmd([dis_tool, "-dr", "-C", str(obj_path)])
+    dis = run_cmd(arm64_objdump_cmd(dis_tool, obj_path, with_relocs=True))
     insn_count = 0
     bad_count = 0
+    in_data = False
     func_insns: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
     cur_func = "<unnamed>"
     cur_list: List[Tuple[int, str, str, str, str]] = []
     for line in dis.splitlines():
-        ms = SYM_HDR_RE.match(line.strip())
+        s_line = line.strip()
+        if SEC_HDR_RE.match(s_line):
+            in_data = False
+            continue
+        ms = SYM_HDR_RE.match(s_line)
         if ms:
             sym_name = ms.group(1)
-            if sym_name in ("$x", "$d") or sym_name.startswith(("$x.", "$d.")):
+            if sym_name == "$d" or sym_name.startswith("$d."):
+                in_data = True
                 continue
+            if sym_name == "$x" or sym_name.startswith("$x."):
+                in_data = False
+                continue
+            in_data = False
             if cur_list:
                 func_insns.append((cur_func, cur_list))
             cur_func = sym_name
             cur_list = []
+            continue
+        if in_data:
             continue
         mr = ARM64_RELOC_LINE_RE.match(line)
         if mr and cur_list:
@@ -7168,6 +7201,10 @@ def audit_arm64_tu_object(
             continue
         m = ARM64_INSN_RE.match(line)
         if not m:
+            if re.match(r"^\s*[0-9a-fA-F]+:", line):
+                bad_count += 1
+                if bad_count <= 5:
+                    errors.append(f"{label} ({tier}): undecoded ARM64 directive/instruction: {line.strip()}")
             continue
         addr = int(m.group(1), 16)
         mnem = m.group(2)
@@ -7218,6 +7255,106 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path], errors: List[str]) -> int
         for h in hits[:5]:
             errors.append(f"Hooks-OFF violation in {art.name}: {h}")
     return checked
+
+
+ALLOWED_CRT_INIT_ARRAY_SYMS = frozenset({"frame_dummy"})
+
+
+def verify_shared_elf_no_user_ctors(so_path: Path, errors: List[str]) -> None:
+    """Fail closed on any .preinit_array/.ctors or non-CRT .init_array entry (including stripped .so)."""
+    sec_text = run_cmd(["readelf", "-SW", str(so_path)])
+    has_symtab = False
+    init_sections: List[Tuple[str, int, int, int]] = []
+    for line in sec_text.splitlines():
+        m_sec = re.match(
+            r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\b",
+            line,
+        )
+        if not m_sec:
+            continue
+        sname, stype = m_sec.group(1), m_sec.group(2)
+        vaddr = int(m_sec.group(3), 16)
+        foff = int(m_sec.group(4), 16)
+        ssize = int(m_sec.group(5), 16)
+        if sname == ".symtab" or stype == "SYMTAB":
+            if ssize > 0:
+                has_symtab = True
+        elif sname in (".preinit_array", ".ctors") or stype == "PREINIT_ARRAY":
+            if ssize > 0:
+                errors.append(f"{so_path.name}: forbidden {sname} section (size=0x{ssize:x})")
+        elif sname == ".init_array" or stype == "INIT_ARRAY":
+            if ssize > 0:
+                init_sections.append((sname, vaddr, foff, ssize))
+
+    if not init_sections:
+        return
+    if not has_symtab:
+        for sname, _va, _fo, ssize in init_sections:
+            errors.append(
+                f"{so_path.name}: non-empty {sname} (size=0x{ssize:x}) in stripped shared library "
+                f"(missing .symtab prevents verifying CRT-only frame_dummy)"
+            )
+        return
+
+    crt_addrs: Set[int] = set()
+    sym_text = run_cmd(["readelf", "-Ws", str(so_path)])
+    for line in sym_text.splitlines():
+        parts = line.split()
+        if len(parts) >= 8 and parts[3] == "FUNC" and parts[6] != "UND":
+            sym_base = parts[7].split("@")[0]
+            if sym_base in ALLOWED_CRT_INIT_ARRAY_SYMS:
+                try:
+                    addr_val = int(parts[1], 16)
+                except ValueError:
+                    addr_val = 0
+                if addr_val != 0:
+                    crt_addrs.add(addr_val)
+
+    rel_targets: Dict[int, int] = {}
+    rel_non_relative: Set[int] = set()
+    rel_text = run_cmd(["readelf", "-rW", str(so_path)])
+    for line in rel_text.splitlines():
+        m_rel = re.match(r"^\s*([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+(R_\S+)\s*(.*)$", line)
+        if not m_rel:
+            continue
+        r_off = int(m_rel.group(1), 16)
+        r_type = m_rel.group(2)
+        r_tail = (m_rel.group(3) or "").strip()
+        if r_type.endswith("_RELATIVE"):
+            m_add = re.match(r"^([0-9a-fA-F]+)\b", r_tail)
+            if m_add:
+                rel_targets[r_off] = int(m_add.group(1), 16)
+            else:
+                rel_non_relative.add(r_off)
+        else:
+            rel_non_relative.add(r_off)
+
+    raw_so = so_path.read_bytes()
+    for sname, vaddr, foff, ssize in init_sections:
+        if ssize % 8 != 0:
+            errors.append(f"{so_path.name}: {sname} size 0x{ssize:x} is not a multiple of 8 bytes")
+            continue
+        if not crt_addrs:
+            errors.append(
+                f"{so_path.name}: non-empty {sname} (size=0x{ssize:x}) without CRT frame_dummy in .symtab"
+            )
+            continue
+        if foff + ssize > len(raw_so):
+            errors.append(f"{so_path.name}: {sname} file range [0x{foff:x}, +0x{ssize:x}) truncated")
+            continue
+        for off in range(0, ssize, 8):
+            slot_va = vaddr + off
+            if slot_va in rel_non_relative:
+                errors.append(
+                    f"{so_path.name}: {sname}+0x{off:x} has non-RELATIVE dynamic relocation"
+                )
+                continue
+            target = rel_targets.get(slot_va, struct.unpack_from("<Q", raw_so, foff + off)[0])
+            if target not in crt_addrs:
+                errors.append(
+                    f"{so_path.name}: {sname}+0x{off:x} points to non-CRT constructor 0x{target:x} "
+                    f"(allowed CRT frame_dummy={[hex(a) for a in sorted(crt_addrs)]})"
+                )
 
 
 def parse_shared_readelf(
@@ -7406,24 +7543,7 @@ def audit_shared_library(
     for bad in bad_undef:
         errors.append(f"{so_path.name}: forbidden dynamic C++ runtime/RTTI import '{bad}'")
 
-    sec_text = run_cmd(["readelf", "-SW", str(so_path)])
-    for line in sec_text.splitlines():
-        m_sec = re.match(
-            r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b",
-            line,
-        )
-        if not m_sec:
-            continue
-        sname, stype, ssize_hex = m_sec.group(1), m_sec.group(2), m_sec.group(3)
-        ssize = int(ssize_hex, 16)
-        if sname in (".preinit_array", ".ctors") or stype == "PREINIT_ARRAY":
-            if ssize > 0:
-                errors.append(f"{so_path.name}: forbidden {sname} section (size=0x{ssize:x})")
-        elif sname == ".init_array" or stype == "INIT_ARRAY":
-            if ssize > 8:
-                errors.append(
-                    f"{so_path.name}: .init_array size 0x{ssize:x} > 8 bytes (unexpected C++ static constructor beyond CRT frame_dummy)"
-                )
+    verify_shared_elf_no_user_ctors(so_path, errors)
 
     if verbose:
         print(
@@ -7594,7 +7714,7 @@ def audit_arm64_linked_elf(
     if dis_tool is None:
         errors.append(f"{elf_path.name}: no ARM64 disassembler (llvm-objdump / aarch64-linux-gnu-objdump) found")
         return 0
-    dis_text = run_cmd([dis_tool, "-d", "-C", str(elf_path)])
+    dis_text = run_cmd(arm64_objdump_cmd(dis_tool, elf_path, with_relocs=False))
     default_tier = "BASELINE" if is_library_so else "HOST_BASELINE"
 
     norm_to_tier: Dict[str, str] = {}
@@ -7611,32 +7731,40 @@ def audit_arm64_linked_elf(
     cur_sec = ".text"
     cur_sym = ""
     cur_tier = default_tier
+    in_data = False
     insn_count = 0
     leaks = 0
     neon_funcs: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
     cur_neon_insns: List[Tuple[int, str, str, str, str]] = []
 
     for line in dis_text.splitlines():
-        ms = SEC_HDR_RE.match(line.strip())
+        s_line = line.strip()
+        ms = SEC_HDR_RE.match(s_line)
         if ms:
             if cur_neon_insns:
                 neon_funcs.append((cur_sym, cur_neon_insns))
                 cur_neon_insns = []
             cur_sec = ms.group(1)
             cur_sym = ""
+            in_data = False
             continue
-        mh = SYM_HDR_RE.match(line.strip())
+        mh = SYM_HDR_RE.match(s_line)
         if mh:
             sym_name = mh.group(1)
-            if sym_name in ("$x", "$d") or sym_name.startswith(("$x.", "$d.")):
+            if sym_name == "$d" or sym_name.startswith("$d."):
+                in_data = True
                 continue
+            if sym_name == "$x" or sym_name.startswith("$x."):
+                in_data = False
+                continue
+            in_data = False
             if cur_neon_insns:
                 neon_funcs.append((cur_sym, cur_neon_insns))
                 cur_neon_insns = []
             cur_sym = sym_name
             cur_tier = resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_tier)
             continue
-        if cur_sec.startswith(".plt"):
+        if cur_sec.startswith(".plt") or in_data:
             continue
         if cur_sym not in sym_to_tier:
             if (cur_sym == "_init" and cur_sec == ".init") or (cur_sym == "_fini" and cur_sec == ".fini"):
@@ -7645,6 +7773,10 @@ def audit_arm64_linked_elf(
                 continue
         m = ARM64_INSN_RE.match(line)
         if not m:
+            if re.match(r"^\s*[0-9a-fA-F]+:", line):
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(f"{elf_path.name}: undecoded ARM64 directive/instruction in <{cur_sym}>: {line.strip()}")
             continue
         addr = int(m.group(1), 16)
         mnem = m.group(2)
@@ -7680,6 +7812,33 @@ MACH_ALLOCATOR = re.compile(
 )
 
 
+MACH_TAB_INSN_RE = re.compile(r"^\s*([0-9a-fA-F]{4,16})\t(\S+)(?:\t(.*))?$")
+MACH_LABEL_RE = re.compile(r"^([A-Za-z_.][A-Za-z0-9_.$]*):\s*$")
+
+
+def _resolve_mach_symbolic_branches(
+    insns: List[Tuple[int, str, str, str, str]],
+    label_addrs: Dict[str, int],
+) -> List[Tuple[int, str, str, str, str]]:
+    if not label_addrs:
+        return insns
+    resolved: List[Tuple[int, str, str, str, str]] = []
+    for addr, mnem, operands, raw_ops, orig in insns:
+        if parse_arm64_branch_target(mnem, raw_ops) is None:
+            clean_ops = re.split(r"//|;", raw_ops, maxsplit=1)[0].strip()
+            parts = [p.strip() for p in clean_ops.split(",")]
+            if clean_ops and parts and parts[-1]:
+                tgt_tok = parts[-1].split()[0]
+                m_off = re.match(r"^([A-Za-z_.][A-Za-z0-9_.$]*)([+-](?:0x[0-9a-fA-F]+|\d+))?$", tgt_tok)
+                if m_off and m_off.group(1) in label_addrs:
+                    base_a = label_addrs[m_off.group(1)]
+                    delta = int(m_off.group(2), 0) if m_off.group(2) else 0
+                    parts[-1] = hex(base_a + delta)
+                    raw_ops = ", ".join(parts)
+        resolved.append((addr, mnem, operands, raw_ops, orig))
+    return resolved
+
+
 def audit_mach_arm64_disassembly(
     label: str,
     dis: str,
@@ -7700,44 +7859,80 @@ def audit_mach_arm64_disassembly(
 
     count = 0
     bad = 0
+    in_data = False
     cur_tier = default_tier
     cur_func = "<unnamed>"
     cur_list: List[Tuple[int, str, str, str, str]] = []
     simd_funcs: List[Tuple[str, List[Tuple[int, str, str, str, str]]]] = []
+    label_addrs: Dict[str, int] = {}
+    pending_labels: List[str] = []
 
     for line in dis.splitlines():
-        mh = SYM_HDR_RE.match(line.strip())
+        s_line = line.strip()
+        if not s_line or s_line.startswith(("Disassembly of section", "(__TEXT,")):
+            in_data = False
+            continue
+        mh = SYM_HDR_RE.match(s_line)
         if mh:
             sym_name = mh.group(1).split("@@")[0]
-            if sym_name in ("$x", "$d") or sym_name.startswith(("$x.", "$d.")):
+            if sym_name == "$d" or sym_name.startswith("$d."):
+                in_data = True
                 continue
+            if sym_name == "$x" or sym_name.startswith("$x."):
+                in_data = False
+                continue
+            in_data = False
             if cur_list and cur_tier in ARM_SIMD_TIERS:
-                simd_funcs.append((cur_func, cur_list))
+                simd_funcs.append((cur_func, _resolve_mach_symbolic_branches(cur_list, label_addrs)))
             cur_list = []
+            label_addrs = {}
+            pending_labels = [sym_name]
             cur_func = sym_name
             if symbols is not None:
                 cur_tier = resolve_symbol_tier(cur_func, symbols, norm_to_tier, ambiguous_norms, default_tier)
             continue
-        m = ARM64_INSN_RE.match(line)
+        ml = MACH_LABEL_RE.match(s_line)
+        if ml and not re.match(r"^[0-9a-fA-F]+:$", s_line):
+            lbl = ml.group(1)
+            if lbl.startswith(("L", "l", ".L")):
+                pending_labels.append(lbl)
+            else:
+                in_data = False
+                if cur_list and cur_tier in ARM_SIMD_TIERS:
+                    simd_funcs.append((cur_func, _resolve_mach_symbolic_branches(cur_list, label_addrs)))
+                cur_list = []
+                label_addrs = {}
+                pending_labels = [lbl]
+                cur_func = lbl
+                if symbols is not None:
+                    cur_tier = resolve_symbol_tier(cur_func, symbols, norm_to_tier, ambiguous_norms, default_tier)
+            continue
+        if in_data:
+            continue
+        m = ARM64_INSN_RE.match(line) or MACH_TAB_INSN_RE.match(line)
         if not m:
-            if re.match(r"^\s*[0-9a-fA-F]+:", line):
-                errors.append(f"{label}: undecoded ARM64 instruction {line.strip()}")
+            if re.match(r"^\s*[0-9a-fA-F]+[:\t]", line):
+                bad += 1
+                errors.append(f"{label}: undecoded ARM64 instruction {s_line}")
             continue
         addr = int(m.group(1), 16)
+        for pl in pending_labels:
+            label_addrs[pl] = addr
+        pending_labels.clear()
         mnem = m.group(2)
         raw_ops = (m.group(3) or "").strip()
         ops = re.split(r"//|;|<", raw_ops, maxsplit=1)[0].strip()
         operands = re.sub(r"(?:^|,\s*)(?:0x)?[0-9a-fA-F]+$", "", ops) if "<" in line else ops
         count += 1
-        cur_list.append((addr, mnem, operands, raw_ops, line.strip()))
+        cur_list.append((addr, mnem, operands, raw_ops, s_line))
         reason = check_arm64_instruction_for_tier(cur_tier, mnem, operands)
         if reason is not None:
             bad += 1
             if bad <= 5:
-                errors.append(f"{label} ({cur_tier}): {reason} in {cur_func}: {line.strip()}")
+                errors.append(f"{label} ({cur_tier}): {reason} in {cur_func}: {s_line}")
 
     if cur_list and cur_tier in ARM_SIMD_TIERS:
-        simd_funcs.append((cur_func, cur_list))
+        simd_funcs.append((cur_func, _resolve_mach_symbolic_branches(cur_list, label_addrs)))
 
     if simd_funcs:
         for fn_name, spill_line in scan_arm64_hot_loop_q_spills(simd_funcs):
@@ -7759,6 +7954,10 @@ def audit_mach_arm64(
     verbose: bool,
     dylib: bool = False,
 ) -> int:
+    raw_hdr = path.read_bytes()[:8] if path.is_file() else b""
+    if is_fat_macho(raw_hdr):
+        errors.append(f"{path}: universal/fat Mach-O binary unsupported (build thin arm64 slice)")
+        return 0
     kinds = "OBJECT" if tier else ("DYLIB" if dylib else "(?:EXECUTE|DYLIB)")
     header = run_cmd(["otool", "-hv", str(path)])
     if not re.search(r"MH_MAGIC_64\s+ARM64\s+ALL\s+\S+\s+" + kinds + r"\b", header):
@@ -7779,7 +7978,7 @@ def audit_mach_arm64(
                 if path.name != "lynx_alloc.cpp.o" or name not in ("_posix_memalign", "_free"):
                     errors.append(f"{path}: unexpected allocator reference {name}")
 
-    dis = run_cmd(["xcrun", "llvm-objdump", "-d", "--mattr=+sha2,+sha3", str(path)])
+    dis = run_cmd(["xcrun", "llvm-objdump", "-d", "--mattr=+all", "--no-symbolic-operands", str(path)])
     default_tier = tier or ("BASELINE" if dylib else "MACH_HOST")
     count, bad = audit_mach_arm64_disassembly(path.name, dis, default_tier, errors, None if tier else symbols)
     if verbose:
@@ -7887,6 +8086,71 @@ def run_self_test() -> int:
         )
         if len(errs) != 1 or "Q-register stack spill" not in errs[0]:
             failures.append(f"Mach-O {owner} missed loop Q spill: {errs}")
+
+    # Symbolic Mach-O local-label backward branch Q-spill (--macho tab format & standard colon format)
+    for sym_fixture in (
+        "_k:\nLBB0_1:\n  0: 3dc003e1 ldr q1, [sp]\n  4: 4e211c00 eor.16b v0, v0, v1\n  8: 54ffffc1 b.ne LBB0_1",
+        "_k:\nLBB0_1:\n0000000000000000\tldr\tq1, [sp]\n0000000000000004\teor.16b\tv0, v0, v1\n0000000000000008\tb.ne\tLBB0_1",
+    ):
+        errs = []
+        audit_mach_arm64_disassembly("mach_sym", sym_fixture, "NEON", errs)
+        if len(errs) != 1 or "Q-register stack spill" not in errs[0]:
+            failures.append(f"Mach-O symbolic backward-branch missed Q spill: {errs}")
+
+    # Mixed valid + undecoded .long / .inst / <unknown> directives MUST fail closed across ALL tiers (incl. MACH_HOST)
+    for bad_dir in (
+        "0000000000000000 <_f>:\n  0: d503201f nop\n  4: 04200000 .long 0x04200000\n  8: d65f03c0 ret",
+        "_f:\n0000000000000000\tnop\n0000000000000004\t.long\t0x04200000\n0000000000000008\tret",
+        "0000000000000000 <_f>:\n  0: d503201f nop\n  4: 04200000 <unknown>\n  8: d65f03c0 ret",
+    ):
+        for test_tier in ("BASELINE", "NEON", "MACH_HOST"):
+            errs = []
+            audit_mach_arm64_disassembly("mach_undec", bad_dir, test_tier, errs)
+            if not errs:
+                failures.append(f"Mach-O {test_tier} accepted undecoded directive: {bad_dir!r}")
+
+    # Universal/fat Mach-O 32 & 64 big/little-endian detection
+    for fat_magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"):
+        if not is_fat_macho(fat_magic + b"\x00" * 4):
+            failures.append(f"is_fat_macho missed {fat_magic.hex()}")
+
+    # Live ELF .init_array verification: CRT-only PASS vs 8-byte -nostartfiles ctor FAIL vs stripped .so FAIL
+    cc_bin = shutil.which("gcc") or shutil.which("cc")
+    strip_bin = shutil.which("strip")
+    if cc_bin is not None and strip_bin is not None and resolve_binutil("readelf") is not None:
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="lynx_audit_ctor_") as td:
+            td_p = Path(td)
+            clean_c = td_p / "clean.c"
+            clean_c.write_text("int lynx_selftest_clean(int x) { return x + 1; }\n", encoding="utf-8")
+            clean_so = td_p / "libclean.so"
+            subprocess.check_call([cc_bin, "-shared", "-fPIC", "-O2", str(clean_c), "-o", str(clean_so)])
+            errs = []
+            verify_shared_elf_no_user_ctors(clean_so, errs)
+            if errs:
+                failures.append(f"CRT-only shared library falsely rejected: {errs}")
+
+            stripped_so = td_p / "libstripped.so"
+            shutil.copy2(clean_so, stripped_so)
+            subprocess.check_call([strip_bin, "--strip-all", str(stripped_so)])
+            errs = []
+            verify_shared_elf_no_user_ctors(stripped_so, errs)
+            if not errs:
+                failures.append("Stripped shared library with non-empty .init_array unexpectedly accepted")
+
+            ctor_c = td_p / "ctor.c"
+            ctor_c.write_text(
+                "static int g_v; __attribute__((constructor)) static void evil_init(void) { g_v = 1; }\n"
+                "int lynx_selftest_evil(void) { return g_v; }\n",
+                encoding="utf-8",
+            )
+            for tag, extra_flags in (("with_crt", []), ("nostartfiles_8b", ["-nostartfiles"])):
+                evil_so = td_p / f"libevil_{tag}.so"
+                subprocess.check_call([cc_bin, "-shared", "-fPIC", "-O2", *extra_flags, str(ctor_c), "-o", str(evil_so)])
+                errs = []
+                verify_shared_elf_no_user_ctors(evil_so, errs)
+                if not errs:
+                    failures.append(f"Constructor shared library ({tag}) unexpectedly accepted")
 
     for tier, mnemonic, ops, legal in (
         ("BASELINE", "ldr", "d31, [sp]", False),
@@ -10402,7 +10666,7 @@ def run_audit(args: argparse.Namespace) -> int:
 
     first_obj = next((o for _r, ol in objs_by_target.values() for o in ol), None)
     first_hdr = first_obj.read_bytes()[:8] if (first_obj is not None and first_obj.is_file()) else b""
-    if len(first_hdr) >= 4 and struct.unpack_from(">I", first_hdr)[0] in (0xCAFEBABE, 0xCAFEBABF):
+    if is_fat_macho(first_hdr):
         print(f"ERROR: universal/fat Mach-O object unsupported (build thin arm64 slice): {first_obj}", file=sys.stderr)
         return 2
     is_mach_build = is_mach_arm64(first_hdr)
