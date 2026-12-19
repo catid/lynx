@@ -603,6 +603,15 @@ void soa16_to_aos16_dispatch(
     const uint8_t* const* src_lanes,
     uint8_t* dst,
     std::size_t n_stripes) noexcept;
+void e16_coupled_pair_inv_shift_dispatch(
+    LynxCpuIsa     isa,
+    const uint8_t* a_src,
+    const uint8_t* b_src,
+    const uint8_t* dx_src,
+    const uint8_t* dy_src,
+    uint8_t*       out_x,
+    uint8_t*       out_y,
+    std::size_t    bytes) noexcept;
 bool gf16_lrc_fused_encode_fast(
     LynxCpuIsa            isa,
     const uint16_t*       matrix,
@@ -708,6 +717,10 @@ LynxResult gf16_matvec_checked(
         const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
     void e16_mul_z_inv_aos_##suffix(                                          \
         const uint8_t* src, uint8_t* dst, std::size_t bytes) noexcept;        \
+    void e16_coupled_pair_inv_shift_aos_##suffix(                             \
+        const uint8_t* a_src, const uint8_t* b_src,                           \
+        const uint8_t* dx_src, const uint8_t* dy_src,                         \
+        uint8_t* out_x, uint8_t* out_y, std::size_t bytes) noexcept;          \
     void gf8_lrc_fused_encode_##suffix(                                       \
         const uint8_t* matrix, std::size_t rows, std::size_t num_groups,      \
         const uint32_t* group_sizes, const uint8_t* const* data_in,           \

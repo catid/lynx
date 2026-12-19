@@ -2517,6 +2517,61 @@ LYNX_NOINLINE void e16_mul_gamma_inv_aos_avx512(
     }
 }
 
+LYNX_NOINLINE void e16_coupled_pair_inv_shift_aos_avx512(
+    const uint8_t* a_src, const uint8_t* b_src,
+    const uint8_t* dx_src, const uint8_t* dy_src,
+    uint8_t* out_x, uint8_t* out_y, std::size_t bytes) noexcept {
+    const __m128i lo128  = _mm_load_si128(reinterpret_cast<const __m128i*>(kGf8Tables.lo[kE16Inv06]));
+    const __m128i hi128  = _mm_load_si128(reinterpret_cast<const __m128i*>(kGf8Tables.hi[kE16Inv06]));
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m128i sh128  = _mm_setr_epi8(0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    const __m512i lo512  = _mm512_broadcast_i32x4(lo128);
+    const __m512i hi512  = _mm512_broadcast_i32x4(hi128);
+    const __m512i m0f512 = _mm512_set1_epi8(0x0F);
+    const __m512i sh512  = _mm512_broadcast_i32x4(sh128);
+    const bool has_diag  = (dx_src != nullptr && dy_src != nullptr);
+    std::size_t off = 0u;
+    if (has_diag) {
+        for (; off + 64u <= bytes; off += 64u) {
+            const __m512i a  = _mm512_loadu_si512(a_src + off);
+            const __m512i ab = _mm512_xor_si512(a, _mm512_loadu_si512(b_src + off));
+            const __m512i s  = _mm512_xor_si512(_mm512_bsrli_epi128(ab, 1),
+                                   _mm512_shuffle_epi8(avx512_gf8_mul_vec512(ab, lo512, hi512, m0f512), sh512));
+            const __m512i as = _mm512_xor_si512(a, s);
+            const __m512i x  = _mm512_xor_si512(_mm512_bsrli_epi128(as, 1),
+                                   _mm512_shuffle_epi8(avx512_gf8_mul_vec512(as, lo512, hi512, m0f512), sh512));
+            _mm512_storeu_si512(out_x + off, _mm512_xor_si512(_mm512_loadu_si512(dx_src + off), x));
+            _mm512_storeu_si512(out_y + off, _mm512_ternarylogic_epi64(_mm512_loadu_si512(dy_src + off), x, s, 0x96));
+        }
+    } else {
+        for (; off + 64u <= bytes; off += 64u) {
+            const __m512i a  = _mm512_loadu_si512(a_src + off);
+            const __m512i ab = _mm512_xor_si512(a, _mm512_loadu_si512(b_src + off));
+            const __m512i s  = _mm512_xor_si512(_mm512_bsrli_epi128(ab, 1),
+                                   _mm512_shuffle_epi8(avx512_gf8_mul_vec512(ab, lo512, hi512, m0f512), sh512));
+            const __m512i as = _mm512_xor_si512(a, s);
+            const __m512i x  = _mm512_xor_si512(_mm512_bsrli_epi128(as, 1),
+                                   _mm512_shuffle_epi8(avx512_gf8_mul_vec512(as, lo512, hi512, m0f512), sh512));
+            _mm512_storeu_si512(out_x + off, x);
+            _mm512_storeu_si512(out_y + off, _mm512_xor_si512(x, s));
+        }
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        auto z128 = [&](__m128i v) noexcept {
+            const __m128i pd = _mm_xor_si128(_mm_shuffle_epi8(lo128, _mm_and_si128(v, m0f128)),
+                                             _mm_shuffle_epi8(hi128, _mm_and_si128(_mm_srli_epi16(v, 4), m0f128)));
+            return _mm_xor_si128(_mm_bsrli_si128(v, 1), _mm_shuffle_epi8(pd, sh128));
+        };
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a_src + off));
+        const __m128i s  = z128(_mm_xor_si128(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(b_src + off))));
+        const __m128i x  = z128(_mm_xor_si128(a, s));
+        const __m128i ox = has_diag ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dx_src + off)), x) : x;
+        const __m128i oy = has_diag ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dy_src + off)), _mm_xor_si128(x, s)) : _mm_xor_si128(x, s);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x + off), ox);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_y + off), oy);
+    }
+}
+
 LYNX_NOINLINE void e16_mul_z_inv_aos_avx512(
     const uint8_t* src,
     uint8_t*       dst,

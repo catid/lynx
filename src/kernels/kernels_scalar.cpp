@@ -1297,6 +1297,36 @@ LYNX_NOINLINE void e16_mul_gamma_inv_aos_scalar(
     }
 }
 
+LYNX_NOINLINE void e16_coupled_pair_inv_shift_aos_scalar(
+    const uint8_t* a_src, const uint8_t* b_src,
+    const uint8_t* dx_src, const uint8_t* dy_src,
+    uint8_t* out_x, uint8_t* out_y, std::size_t bytes) noexcept {
+    const bool has_diag = (dx_src != nullptr && dy_src != nullptr);
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma loop(no_vector)
+#endif
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        uint8_t a[16], ab[16], s[16], as[16], x[16], ox[16], oy[16];
+        std::memcpy(a, a_src + off, 16u);
+        for (std::size_t k = 0u; k < 16u; ++k) ab[k] = static_cast<uint8_t>(a[k] ^ b_src[off + k]);
+        const uint8_t s15 = scalar_gf8_mul_byte(kE16Inv06, ab[0]);
+        s[0] = static_cast<uint8_t>(ab[1] ^ s15); s[1] = ab[2]; s[2] = static_cast<uint8_t>(ab[3] ^ s15);
+        for (std::size_t k = 3u; k < 15u; ++k) s[k] = ab[k + 1u];
+        s[15] = s15;
+        for (std::size_t k = 0u; k < 16u; ++k) as[k] = static_cast<uint8_t>(a[k] ^ s[k]);
+        const uint8_t x15 = scalar_gf8_mul_byte(kE16Inv06, as[0]);
+        x[0] = static_cast<uint8_t>(as[1] ^ x15); x[1] = as[2]; x[2] = static_cast<uint8_t>(as[3] ^ x15);
+        for (std::size_t k = 3u; k < 15u; ++k) x[k] = as[k + 1u];
+        x[15] = x15;
+        for (std::size_t k = 0u; k < 16u; ++k) {
+            ox[k] = has_diag ? static_cast<uint8_t>(dx_src[off + k] ^ x[k]) : x[k];
+            oy[k] = has_diag ? static_cast<uint8_t>(dy_src[off + k] ^ x[k] ^ s[k]) : static_cast<uint8_t>(x[k] ^ s[k]);
+        }
+        std::memcpy(out_x + off, ox, 16u);
+        std::memcpy(out_y + off, oy, 16u);
+    }
+}
+
 LYNX_NOINLINE void e16_mul_z_inv_aos_scalar(
     const uint8_t* src,
     uint8_t*       dst,

@@ -1584,6 +1584,28 @@ LYNX_NOINLINE void e16_mul_gamma_inv_aos_neon(
     }
 }
 
+LYNX_NOINLINE void e16_coupled_pair_inv_shift_aos_neon(
+    const uint8_t* a_src, const uint8_t* b_src,
+    const uint8_t* dx_src, const uint8_t* dy_src,
+    uint8_t* out_x, uint8_t* out_y, std::size_t bytes) noexcept {
+    alignas(16) static constexpr uint8_t kSh[16] = {
+        0u, 0x80u, 0u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u,
+        0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0u
+    };
+    const uint8x16_t lo = neon_load_lo(kE16Inv06), hi = neon_load_hi(kE16Inv06);
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu), z = vdupq_n_u8(0u), sh = vld1q_u8(kSh);
+    const bool has_diag = (dx_src != nullptr && dy_src != nullptr);
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const uint8x16_t a  = vld1q_u8(a_src + off);
+        const uint8x16_t ab = veorq_u8(a, vld1q_u8(b_src + off));
+        const uint8x16_t s  = veorq_u8(vextq_u8(ab, z, 1), vqtbl1q_u8(neon_gf8_mul_vec(ab, lo, hi, m0f), sh));
+        const uint8x16_t as = veorq_u8(a, s);
+        const uint8x16_t x  = veorq_u8(vextq_u8(as, z, 1), vqtbl1q_u8(neon_gf8_mul_vec(as, lo, hi, m0f), sh));
+        vst1q_u8(out_x + off, has_diag ? veorq_u8(vld1q_u8(dx_src + off), x) : x);
+        vst1q_u8(out_y + off, has_diag ? neon_xor3(vld1q_u8(dy_src + off), x, s) : veorq_u8(x, s));
+    }
+}
+
 LYNX_NOINLINE void e16_mul_z_inv_aos_neon(
     const uint8_t* src,
     uint8_t*       dst,

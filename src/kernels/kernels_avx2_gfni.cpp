@@ -2347,6 +2347,46 @@ LYNX_NOINLINE void e16_mul_gamma_inv_aos_avx2_gfni(
     }
 }
 
+LYNX_NOINLINE void e16_coupled_pair_inv_shift_aos_avx2_gfni(
+    const uint8_t* a_src, const uint8_t* b_src,
+    const uint8_t* dx_src, const uint8_t* dy_src,
+    uint8_t* out_x, uint8_t* out_y, std::size_t bytes) noexcept {
+    const __m128i sh128  = _mm_setr_epi8(0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    const __m128i inv128 = avx2_gfni_bcast128(kE16Inv06);
+    const __m256i sh256  = _mm256_broadcastsi128_si256(sh128);
+    const __m256i inv256 = avx2_gfni_bcast256(kE16Inv06);
+    const bool has_diag  = (dx_src != nullptr && dy_src != nullptr);
+    std::size_t off = 0u;
+    for (; off + 32u <= bytes; off += 32u) {
+        const __m256i a  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_src + off));
+        const __m256i ab = _mm256_xor_si256(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_src + off)));
+        const __m256i s  = _mm256_xor_si256(_mm256_bsrli_epi128(ab, 1),
+                               _mm256_gf2p8affine_epi64_epi8(_mm256_shuffle_epi8(ab, sh256), inv256, 0));
+        const __m256i as = _mm256_xor_si256(a, s);
+        const __m256i x  = _mm256_xor_si256(_mm256_bsrli_epi128(as, 1),
+                               _mm256_gf2p8affine_epi64_epi8(_mm256_shuffle_epi8(as, sh256), inv256, 0));
+        const __m256i ys = _mm256_xor_si256(x, s);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_x + off),
+            has_diag ? _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dx_src + off)), x) : x);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_y + off),
+            has_diag ? _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dy_src + off)), ys) : ys);
+    }
+    for (; off + 16u <= bytes; off += 16u) {
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a_src + off));
+        const __m128i ab = _mm_xor_si128(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(b_src + off)));
+        const __m128i s  = _mm_xor_si128(_mm_bsrli_si128(ab, 1),
+                               _mm_gf2p8affine_epi64_epi8(_mm_shuffle_epi8(ab, sh128), inv128, 0));
+        const __m128i as = _mm_xor_si128(a, s);
+        const __m128i x  = _mm_xor_si128(_mm_bsrli_si128(as, 1),
+                               _mm_gf2p8affine_epi64_epi8(_mm_shuffle_epi8(as, sh128), inv128, 0));
+        const __m128i ys = _mm_xor_si128(x, s);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x + off),
+            has_diag ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dx_src + off)), x) : x);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_y + off),
+            has_diag ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dy_src + off)), ys) : ys);
+    }
+}
+
 LYNX_NOINLINE void e16_mul_z_inv_aos_avx2_gfni(
     const uint8_t* src,
     uint8_t*       dst,

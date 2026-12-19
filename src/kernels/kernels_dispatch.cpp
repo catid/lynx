@@ -11,6 +11,7 @@ namespace lynx_internal {
 #if defined(LYNX_HAS_ARM_SHA3)
 namespace arm_sha3 {
 extern const KernelTable kTable;
+decltype(e16_coupled_pair_inv_shift_aos_neon) e16_coupled_pair_inv_shift_aos_neon;
 } // namespace arm_sha3
 #endif
 
@@ -318,6 +319,58 @@ const KernelTable* kernel_table_for_isa(LynxCpuIsa isa) noexcept {
 const KernelTable& active_kernel_table() noexcept {
     const KernelTable* tbl = kernel_table_for_isa(detect_host_isa());
     return (tbl != nullptr) ? *tbl : kKernelTableScalar;
+}
+
+void e16_coupled_pair_inv_shift_dispatch(
+    LynxCpuIsa     isa,
+    const uint8_t* a_src,
+    const uint8_t* b_src,
+    const uint8_t* dx_src,
+    const uint8_t* dy_src,
+    uint8_t*       out_x,
+    uint8_t*       out_y,
+    std::size_t    bytes) noexcept {
+    switch (isa) {
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+        case LYNX_ISA_AVX512_GFNI:
+            e16_coupled_pair_inv_shift_aos_avx512_gfni(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
+#if defined(LYNX_HAS_AVX512_KERNELS)
+        case LYNX_ISA_AVX512:
+            e16_coupled_pair_inv_shift_aos_avx512(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+        case LYNX_ISA_AVX2_GFNI:
+            e16_coupled_pair_inv_shift_aos_avx2_gfni(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
+#if defined(LYNX_HAS_AVX2_KERNELS)
+        case LYNX_ISA_AVX2:
+            e16_coupled_pair_inv_shift_aos_avx2(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
+#if defined(LYNX_HAS_SSSE3_KERNELS)
+        case LYNX_ISA_SSSE3:
+            e16_coupled_pair_inv_shift_aos_ssse3(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+        case LYNX_ISA_NEON:
+#if defined(LYNX_HAS_ARM_SHA3)
+            if (lynx_internal::arm_has_sha3()) {
+                arm_sha3::e16_coupled_pair_inv_shift_aos_neon(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+                return;
+            }
+#endif
+            e16_coupled_pair_inv_shift_aos_neon(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
+        default:
+            e16_coupled_pair_inv_shift_aos_scalar(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+    }
 }
 
 bool gf16_lrc_fused_encode_fast(

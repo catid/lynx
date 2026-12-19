@@ -1182,8 +1182,7 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
     uint8_t* y0_buf   = ptr; ptr += align64(16u * kTileMaxBytes);
     uint8_t* dx_buf   = ptr; ptr += align64(16u * kTileMaxBytes);
     uint8_t* tmp_aos   = ptr; ptr += align64(kTileMaxBytes);
-    uint8_t* tmp2_aos  = ptr; ptr += align64(kTileMaxBytes);
-    uint8_t* x_scratch = ptr; /* >= 4,096 B remaining within 396,288 B t16_simd_encode_ws_bytes() */
+    uint8_t* x_scratch = ptr; /* >= 5,504 B remaining within 396,288 B t16_simd_encode_ws_bytes() */
 
     const size_t num_stripes = subpacket_bytes / kT16SymbolBytes;
     const uint8_t* data_in[kT16K];
@@ -1224,20 +1223,16 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
             //   X = z^-2 * (B ^ gamma * A)  -> P_p[t] = dx_ptrs[p] ^ X
             //   W = A ^ gamma * X           -> P_t[p] = D_pt ^ A ^ (gamma * X)
             for (uint32_t p = 0u; p < t; ++p) {
-                const size_t pidx   = static_cast<size_t>(pair_idx16(p, t)) * kTileMaxBytes;
-                const uint8_t* A    = U_buf + pidx;
-                const uint8_t* D_pt = D_buf + pidx;
-                const uint8_t* B    = y0_ptrs[p];
-                kt.e16_mul_gamma_aos(A, tmp_aos, n_bytes);
-                kt.xor_acc(tmp_aos, B, n_bytes);
-                kt.e16_mul_z_inv_aos(tmp_aos, tmp_aos, n_bytes);
-                kt.e16_mul_z_inv_aos(tmp_aos, tmp_aos, n_bytes);
-                kt.xor_diff(dx_ptrs[p], tmp_aos, parity_shards[p] + plane_off, n_bytes);
-
-                kt.e16_mul_gamma_aos(tmp_aos, tmp2_aos, n_bytes);
-                const uint8_t* w3[3] = {D_pt, A, tmp2_aos};
-                kt.xor_multi_region(parity_shards[t] + static_cast<size_t>(p) * subpacket_bytes + byte_off,
-                                    w3, 3u, n_bytes, false);
+                const size_t pidx = static_cast<size_t>(pair_idx16(p, t)) * kTileMaxBytes;
+                lynx_internal::e16_coupled_pair_inv_shift_dispatch(
+                    kt.isa,
+                    U_buf + pidx,
+                    y0_ptrs[p],
+                    dx_ptrs[p],
+                    D_buf + pidx,
+                    parity_shards[p] + plane_off,
+                    parity_shards[t] + static_cast<size_t>(p) * subpacket_bytes + byte_off,
+                    n_bytes);
             }
         }
     }
@@ -3158,18 +3153,18 @@ void solve_t16_ycat_blocks(const FlatT16Plan&                plan,
             }
         }
 
-        uint8_t* tmp0 = col_tmp;
-        uint8_t* r_ba = col_tmp + tile_bytes;
         for (uint32_t a = 0u; a < m2; ++a) {
             kt.e16_mul_z_inv_aos(cell(m1 + a, m1 + a), cell(m1 + a, m1 + a), n_bytes);
             for (uint32_t b = a + 1u; b < m2; ++b) {
-                memcpy(r_ba, cell(m1 + b, m1 + a), n_bytes);
-                kt.e16_mul_gamma_aos(r_ba, tmp0, n_bytes);
-                kt.xor_acc(tmp0, cell(m1 + a, m1 + b), n_bytes);
-                kt.e16_mul_z_inv_aos(tmp0, tmp0, n_bytes);
-                kt.e16_mul_z_inv_aos(tmp0, cell(m1 + a, m1 + b), n_bytes);
-                kt.e16_mul_gamma_aos(cell(m1 + a, m1 + b), tmp0, n_bytes);
-                kt.xor_diff(r_ba, tmp0, cell(m1 + b, m1 + a), n_bytes);
+                lynx_internal::e16_coupled_pair_inv_shift_dispatch(
+                    kt.isa,
+                    cell(m1 + b, m1 + a),
+                    cell(m1 + a, m1 + b),
+                    nullptr,
+                    nullptr,
+                    cell(m1 + a, m1 + b),
+                    cell(m1 + b, m1 + a),
+                    n_bytes);
             }
         }
     }

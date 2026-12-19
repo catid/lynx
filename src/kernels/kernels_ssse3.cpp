@@ -1742,6 +1742,30 @@ LYNX_NOINLINE void e16_mul_gamma_inv_aos_ssse3(
     }
 }
 
+LYNX_NOINLINE void e16_coupled_pair_inv_shift_aos_ssse3(
+    const uint8_t* a_src, const uint8_t* b_src,
+    const uint8_t* dx_src, const uint8_t* dy_src,
+    uint8_t* out_x, uint8_t* out_y, std::size_t bytes) noexcept {
+    const __m128i lo128  = ssse3_load_lo128(kE16Inv06), hi128 = ssse3_load_hi128(kE16Inv06);
+    const __m128i m0f128 = _mm_set1_epi8(0x0F);
+    const __m128i sh128  = _mm_setr_epi8(0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    const bool has_diag  = (dx_src != nullptr && dy_src != nullptr);
+    for (std::size_t off = 0u; off + 16u <= bytes; off += 16u) {
+        const __m128i a  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a_src + off));
+        const __m128i ab = _mm_xor_si128(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(b_src + off)));
+        const __m128i s  = _mm_xor_si128(_mm_bsrli_si128(ab, 1),
+                               _mm_shuffle_epi8(ssse3_gf8_mul_vec128(ab, lo128, hi128, m0f128), sh128));
+        const __m128i as = _mm_xor_si128(a, s);
+        const __m128i x  = _mm_xor_si128(_mm_bsrli_si128(as, 1),
+                               _mm_shuffle_epi8(ssse3_gf8_mul_vec128(as, lo128, hi128, m0f128), sh128));
+        const __m128i ys = _mm_xor_si128(x, s);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x + off),
+            has_diag ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dx_src + off)), x) : x);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_y + off),
+            has_diag ? _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dy_src + off)), ys) : ys);
+    }
+}
+
 LYNX_NOINLINE void e16_mul_z_inv_aos_ssse3(
     const uint8_t* src,
     uint8_t*       dst,
