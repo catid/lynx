@@ -7266,7 +7266,7 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
         return f"forbidden ARMv8.8-A FEAT_HBC branch in portable NEON TU ({mnem} {operands})"
     if ARM64_CSSC_GPR_MNEM_RE.match(base_m) and ARM64_GPR_OPERAND_RE.search(ops):
         return f"forbidden ARMv8.9-A FEAT_CSSC scalar GPR instruction in portable NEON TU ({mnem} {operands})"
-    if base_m in ("sys", "sysl", "at", "tlbi", "cfp", "dvp", "cpp", "brb") or base_m.startswith("gcs"):
+    if base_m in ("sys", "sysl", "at", "tlbi", "cfp", "dvp", "cpp", "brb", "trcit", "cosp") or base_m.startswith("gcs"):
         return f"forbidden raw/privileged system instruction in portable NEON TU ({mnem} {operands})"
     if base_m == "dc":
         dc_op = ops.split(",", 1)[0].strip()
@@ -8135,16 +8135,20 @@ def audit_mach_arm64_disassembly(
             in_data = False
             if m_sec:
                 sec_name = m_sec.group(1).lower()
-                in_noncode_section = sec_name.startswith((
+                in_noncode_section = sec_name in (
                     "__unwind_info",
                     "__eh_frame",
                     "__cstring",
                     "__const",
                     "__gcc_except_tab",
                     "__ustring",
-                    "__objc_",
-                    "__literal",
-                ))
+                    "__literal4",
+                    "__literal8",
+                    "__literal16",
+                    "__objc_classname",
+                    "__objc_methname",
+                    "__objc_methtype",
+                )
             else:
                 in_noncode_section = not ("__text" in s_line.lower() or "__stub" in s_line.lower())
             continue
