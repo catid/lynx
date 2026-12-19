@@ -49,11 +49,19 @@ LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t*
         const State ax = a, by = b;
         Schedule u = load_schedule(p + 64 * i), v{};
         if constexpr (Pair) v = load_schedule(q + 64 * i);
+#if defined(__GNUC__) && !defined(__clang__)
         #pragma GCC unroll 16
+#elif defined(__clang__)
+        #pragma clang loop unroll_count(16)
+#endif
         for (unsigned j = 0; j < 16; ++j) {
             // Avoid keeping all 16 round constants live across the block loop.
             const auto* kp = kSha256K + 4 * j;
+#if defined(__GNUC__) || defined(__clang__)
             if constexpr (Pair) __asm__ volatile("" : "+r"(kp) : "w"(u.a));
+#else
+            if constexpr (Pair) LYNX_COMPILER_BARRIER();
+#endif
             const auto k = vld1q_u32(kp);
             if (j < 12) {
                 rounds<true>(a, u, k);

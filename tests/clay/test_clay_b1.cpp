@@ -2801,6 +2801,112 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
 /*  Suite 9: Cycle-2 fast paths, consteval tables, 1-pass planner & guards    */
 /* ========================================================================== */
 
+void suite_10_shared16_fused_pair_q4_dispatch(const std::vector<LynxCpuIsa>& live_isas) {
+    /*
+     * Differential multi-ISA coverage for Clay101 (LYNX_CLAY_SHARED16, alpha == 16)
+     * grouped stage-1 fused tail dispatch (encode_fused_pair_q4: subpacket strip len <= 256 B),
+     * including small full shards (subpacket_bytes in {1, 17, 64, 128, 192, 256}) and
+     * multi-strip tail subpackets (subpacket_bytes == 2304 = 2048 + 256) across encode,
+     * verify (clean + corrupted), and multi-erasure decode.
+     */
+    const uint32_t k_list[] = {10u, 16u};
+    const std::size_t sub_list[] = {1u, 17u, 64u, 128u, 192u, 256u, 384u, 2304u};
+    XorShift64 rng(0x516A2E16F05ED101ULL);
+
+    for (uint32_t k : k_list) {
+        const lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, k, 4u);
+        ClayEnginePlan eng_ref{};
+        REQUIRE(clay_engine_init(&cfg, LYNX_ISA_SCALAR, &eng_ref) == LYNX_SUCCESS);
+        const uint32_t alpha = eng_ref.base.geom.alpha;
+        REQUIRE(alpha == 16u);
+        const uint32_t n = k + 4u;
+
+        for (std::size_t sub_b : sub_list) {
+            const std::size_t shard_bytes = static_cast<std::size_t>(alpha) * sub_b;
+            std::vector<std::vector<uint8_t>> shards_ref(n, std::vector<uint8_t>(shard_bytes));
+            std::vector<const uint8_t*> d_ptrs(k);
+            std::vector<uint8_t*> p_ref_ptrs(4u);
+            for (uint32_t i = 0u; i < k; ++i) {
+                rng.fill(shards_ref[i].data(), shard_bytes);
+                d_ptrs[i] = shards_ref[i].data();
+            }
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                p_ref_ptrs[p] = shards_ref[k + p].data();
+            }
+
+            std::vector<uint8_t> ws_enc_ref(clay_engine_workspace_bytes(&eng_ref, CLAY_ENGINE_OP_ENCODE, 0u));
+            REQUIRE(clay_engine_encode(
+                        &eng_ref, d_ptrs.data(), p_ref_ptrs.data(),
+                        sub_b, ws_enc_ref.data(), ws_enc_ref.size()) == LYNX_SUCCESS);
+
+            std::vector<const uint8_t*> all_const_ref(n);
+            for (uint32_t idx = 0u; idx < n; ++idx) {
+                all_const_ref[idx] = shards_ref[idx].data();
+            }
+
+            for (LynxCpuIsa isa : live_isas) {
+                ClayEnginePlan eng{};
+                REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
+
+                /* 1. Encode via fused_pair_q4 tail uncouple (fuse_unc). */
+                std::vector<std::vector<uint8_t>> got_p(4u, std::vector<uint8_t>(shard_bytes, 0xA5u));
+                std::vector<uint8_t*> gp(4u);
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    gp[p] = got_p[p].data();
+                }
+                std::vector<uint8_t> ws_enc(clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_ENCODE, 0u));
+                CHECK(clay_engine_encode(
+                          &eng, d_ptrs.data(), gp.data(),
+                          sub_b, ws_enc.data(), ws_enc.size()) == LYNX_SUCCESS);
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    CHECK(got_p[p] == shards_ref[k + p]);
+                }
+
+                /* 2. Verify stripe via fused_pair_q4 tail verify (fuse_ver): clean + tampered. */
+                std::vector<uint8_t> ws_ver(clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_VERIFY, 0u));
+                CHECK(clay_engine_verify_stripe(
+                          &eng, all_const_ref.data(),
+                          sub_b, nullptr, ws_ver.data(), ws_ver.size()) == LYNX_SUCCESS);
+
+                for (uint32_t tp = 0u; tp < 4u; ++tp) {
+                    std::vector<uint8_t> bad_par = shards_ref[k + tp];
+                    bad_par[shard_bytes - 1u] ^= 0x01u;
+                    std::vector<const uint8_t*> all_bad = all_const_ref;
+                    all_bad[k + tp] = bad_par.data();
+                    CHECK(clay_engine_verify_stripe(
+                              &eng, all_bad.data(),
+                              sub_b, nullptr, ws_ver.data(), ws_ver.size()) == LYNX_DATA_CORRUPTED);
+                }
+
+                /* 3. Multi-erasure decode (data + parity & parity-only). */
+                const uint32_t erasures_cases[2][4] = {
+                    {0u, k - 1u, k, k + 3u},
+                    {k, k + 1u, k + 2u, k + 3u},
+                };
+                for (const auto& er : erasures_cases) {
+                    std::vector<const uint8_t*> avail(n);
+                    for (uint32_t idx = 0u; idx < n; ++idx) {
+                        avail[idx] = shards_ref[idx].data();
+                    }
+                    std::vector<std::vector<uint8_t>> rec(4u, std::vector<uint8_t>(shard_bytes, 0x5Au));
+                    uint8_t* out_ptrs[4]{};
+                    for (uint32_t e = 0u; e < 4u; ++e) {
+                        avail[er[e]] = nullptr;
+                        out_ptrs[e]  = rec[e].data();
+                    }
+                    std::vector<uint8_t> ws_dec(clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_DECODE, 0u));
+                    CHECK(clay_engine_decode(
+                              &eng, er, 4u, avail.data(), out_ptrs,
+                              sub_b, ws_dec.data(), ws_dec.size()) == LYNX_SUCCESS);
+                    for (uint32_t e = 0u; e < 4u; ++e) {
+                        CHECK(rec[e] == shards_ref[er[e]]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live_isas) {
     std::printf("[Suite 9] Cycle-2 SHARED16 single-group decode, small-len kernels, 1-pass ctz64 planner & fused guards...\n");
     XorShift64 rng(UINT64_C(0xC2C1A7F00D512009));
@@ -3431,6 +3537,7 @@ int main() {
     suite_7_adversarial_and_alignment(live_isas);
     suite_8_cycle1_fused_kernels_and_planner(live_isas);
     suite_9_cycle2_regression_and_fastpaths(live_isas);
+    suite_10_shared16_fused_pair_q4_dispatch(live_isas);
 
     std::printf("test_clay_b1 summary: %" PRIu64 " checks, %" PRIu64 " failures\n", g_checks, g_fails);
     return (g_fails == 0u) ? 0 : 1;

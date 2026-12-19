@@ -49,49 +49,194 @@ LYNX_NOINLINE void clay_r6_xorsym_20mul_10to6_avx2(
     uint8_t* const       dsts[6],
     std::size_t          bytes,
     bool                 /*stream_out*/) noexcept {
+    const lynx_internal::Gf8NibbleTables* tbl = &lynx_internal::kGf8Tables;
     const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const auto mul_nib_seq = [&](const __m256i lo, const __m256i hi, const uint8_t c) noexcept -> __m256i {
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(tbl));
+#endif
+        const __m256i tlo = avx2_bcast128(tbl->lo[c]);
+        __m256i res       = _mm256_shuffle_epi8(tlo, lo);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(tbl));
+#endif
+        const __m256i thi = avx2_bcast128(tbl->hi[c]);
+        res = _mm256_xor_si256(res, _mm256_shuffle_epi8(thi, hi));
+        return res;
+    };
+    const auto mul_vec_seq = [&](const __m256i x, const uint8_t c) noexcept -> __m256i {
+        const __m256i lo = _mm256_and_si256(x, m0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), m0f);
+        return mul_nib_seq(lo, hi, c);
+    };
+    const uint8_t* const* sp = srcs;
     std::size_t i = 0u;
     for (; i + 32u <= bytes; i += 32u) {
-        const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[1] + i));
-        const __m256i s0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[0] + i)), y0);
-        const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[3] + i));
-        const __m256i s1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[2] + i)), y1);
-        const __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[5] + i));
-        const __m256i s2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[4] + i)), y2);
-        const __m256i y3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[7] + i));
-        const __m256i s3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[6] + i)), y3);
-        const __m256i y4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[9] + i));
-        const __m256i s4 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[8] + i)), y4);
+        /* Stage A (7 muls): compute (u0, v0) and shared (Y, W) with <= 9 live YMMs. */
+        __m256i Y, W;
+        {
+            __m256i u0, v0;
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[1] + i));
+                const __m256i s0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[0] + i)), y0);
+                Y  = y0;
+                W  = s0;
+                v0 = s0;
+                u0 = _mm256_xor_si256(mul_vec_seq(s0, 129u), y0);
+                LYNX_FORCE_VEC_REG(u0);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[3] + i));
+                const __m256i s1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[2] + i)), y1);
+                Y  = _mm256_xor_si256(Y, y1);
+                W  = _mm256_xor_si256(W, s1);
+                v0 = _mm256_xor_si256(v0, s1);
+                u0 = _mm256_xor_si256(u0, _mm256_xor_si256(mul_vec_seq(s1, 175u), y1));
+                LYNX_FORCE_VEC_REG(Y);
+                LYNX_FORCE_VEC_REG(W);
+                LYNX_FORCE_VEC_REG(v0);
+                LYNX_FORCE_VEC_REG(u0);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[5] + i));
+                const __m256i s2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[4] + i)), y2);
+                Y  = _mm256_xor_si256(Y, y2);
+                W  = _mm256_xor_si256(W, s2);
+                u0 = _mm256_xor_si256(u0, mul_vec_seq(s2, 210u));
+                LYNX_FORCE_VEC_REG(Y);
+                LYNX_FORCE_VEC_REG(W);
+                LYNX_FORCE_VEC_REG(u0);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[7] + i));
+                const __m256i s3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[6] + i)), y3);
+                Y  = _mm256_xor_si256(Y, y3);
+                W  = _mm256_xor_si256(W, s3);
+                u0 = _mm256_xor_si256(u0, mul_vec_seq(s3, 254u));
+                LYNX_FORCE_VEC_REG(Y);
+                LYNX_FORCE_VEC_REG(W);
+                LYNX_FORCE_VEC_REG(u0);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[9] + i));
+                const __m256i s4 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[8] + i)), y4);
+                v0 = _mm256_xor_si256(v0, s4);
+                u0 = _mm256_xor_si256(u0, _mm256_xor_si256(mul_vec_seq(s4, 3u), y4));
+                LYNX_FORCE_VEC_REG(v0);
+                LYNX_FORCE_VEC_REG(u0);
+            }
+            u0 = _mm256_xor_si256(u0, mul_vec_seq(Y, 22u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + i), u0);
+            v0 = _mm256_xor_si256(v0, _mm256_xor_si256(u0, mul_vec_seq(W, 22u)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[1] + i), v0);
+        }
 
-        const __m256i Y   = _mm256_xor_si256(_mm256_xor_si256(y0, y1), _mm256_xor_si256(y2, y3));
-        const __m256i W   = _mm256_xor_si256(_mm256_xor_si256(s0, s1), _mm256_xor_si256(s2, s3));
-        const __m256i y04 = _mm256_xor_si256(y0, y4);
-        const __m256i s04 = _mm256_xor_si256(s0, s4);
+        /* Stage B (13 muls, sharing p191 & L1D-hot inputs): compute (u1, v1, u2, v2) with <= 12 live YMMs. */
+        {
+            __m256i u1, v1, u2, v2;
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y0   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[1] + i));
+                const __m256i s0   = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[0] + i)), y0);
+                const __m256i p191 = _mm256_xor_si256(mul_vec_seq(s0, 191u), y0);
+                u1 = p191;
+                u2 = p191;
+                v1 = s0;
+                v2 = s0;
+                LYNX_FORCE_VEC_REG(u1);
+                LYNX_FORCE_VEC_REG(u2);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[3] + i));
+                const __m256i s1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[2] + i)), y1);
+                const __m256i lo = _mm256_and_si256(s1, m0f);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s1, 4), m0f);
+                u1 = _mm256_xor_si256(u1, mul_nib_seq(lo, hi, 98u));
+                LYNX_FORCE_VEC_REG(u1);
+                u2 = _mm256_xor_si256(u2, mul_nib_seq(lo, hi, 76u));
+                LYNX_FORCE_VEC_REG(u2);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[5] + i));
+                const __m256i s2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[4] + i)), y2);
+                v1 = _mm256_xor_si256(v1, s2);
+                u1 = _mm256_xor_si256(u1, y2);
+                const __m256i lo = _mm256_and_si256(s2, m0f);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s2, 4), m0f);
+                u1 = _mm256_xor_si256(u1, mul_nib_seq(lo, hi, 6u));
+                LYNX_FORCE_VEC_REG(v1);
+                LYNX_FORCE_VEC_REG(u1);
+                u2 = _mm256_xor_si256(u2, mul_nib_seq(lo, hi, 85u));
+                LYNX_FORCE_VEC_REG(u2);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[7] + i));
+                const __m256i s3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[6] + i)), y3);
+                v2 = _mm256_xor_si256(v2, s3);
+                u2 = _mm256_xor_si256(u2, y3);
+                const __m256i lo = _mm256_and_si256(s3, m0f);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s3, 4), m0f);
+                u1 = _mm256_xor_si256(u1, mul_nib_seq(lo, hi, 223u));
+                LYNX_FORCE_VEC_REG(u1);
+                u2 = _mm256_xor_si256(u2, mul_nib_seq(lo, hi, 160u));
+                LYNX_FORCE_VEC_REG(v2);
+                LYNX_FORCE_VEC_REG(u2);
+            }
+            {
+#if defined(__GNUC__) || defined(__clang__)
+                __asm__ volatile("" : "+r"(sp));
+#endif
+                const __m256i y4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[9] + i));
+                const __m256i s4 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp[8] + i)), y4);
+                v1 = _mm256_xor_si256(v1, s4);
+                v2 = _mm256_xor_si256(v2, s4);
+                u1 = _mm256_xor_si256(u1, y4);
+                u2 = _mm256_xor_si256(u2, y4);
+                const __m256i lo = _mm256_and_si256(s4, m0f);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(s4, 4), m0f);
+                u1 = _mm256_xor_si256(u1, mul_nib_seq(lo, hi, 5u));
+                LYNX_FORCE_VEC_REG(v1);
+                LYNX_FORCE_VEC_REG(u1);
+                u2 = _mm256_xor_si256(u2, mul_nib_seq(lo, hi, 7u));
+                LYNX_FORCE_VEC_REG(v2);
+                LYNX_FORCE_VEC_REG(u2);
+            }
+            u1 = _mm256_xor_si256(u1, mul_vec_seq(Y, 104u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[2] + i), u1);
+            v1 = _mm256_xor_si256(v1, _mm256_xor_si256(u1, mul_vec_seq(W, 104u)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[3] + i), v1);
 
-        __m256i u0 = _mm256_xor_si256(avx2_mul256(s0, 129u, m0f), avx2_mul256(s1, 175u, m0f));
-        u0 = _mm256_xor_si256(u0, _mm256_xor_si256(avx2_mul256(s2, 210u, m0f), avx2_mul256(s3, 254u, m0f)));
-        u0 = _mm256_xor_si256(u0, _mm256_xor_si256(avx2_mul256(s4, 3u, m0f), avx2_mul256(Y, 22u, m0f)));
-        u0 = _mm256_xor_si256(u0, _mm256_xor_si256(y04, y1));
-        const __m256i v0 = _mm256_xor_si256(u0, _mm256_xor_si256(avx2_mul256(W, 22u, m0f), _mm256_xor_si256(s04, s1)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[0] + i), u0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[1] + i), v0);
-
-        const __m256i p191 = avx2_mul256(s0, 191u, m0f);
-        __m256i u1 = _mm256_xor_si256(p191, avx2_mul256(s1, 98u, m0f));
-        u1 = _mm256_xor_si256(u1, _mm256_xor_si256(avx2_mul256(s2, 6u, m0f), avx2_mul256(s3, 223u, m0f)));
-        u1 = _mm256_xor_si256(u1, _mm256_xor_si256(avx2_mul256(s4, 5u, m0f), avx2_mul256(Y, 104u, m0f)));
-        u1 = _mm256_xor_si256(u1, _mm256_xor_si256(y04, y2));
-        const __m256i v1 = _mm256_xor_si256(u1, _mm256_xor_si256(avx2_mul256(W, 104u, m0f), _mm256_xor_si256(s04, s2)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[2] + i), u1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[3] + i), v1);
-
-        __m256i u2 = _mm256_xor_si256(p191, avx2_mul256(s1, 76u, m0f));
-        u2 = _mm256_xor_si256(u2, _mm256_xor_si256(avx2_mul256(s2, 85u, m0f), avx2_mul256(s3, 160u, m0f)));
-        u2 = _mm256_xor_si256(u2, _mm256_xor_si256(avx2_mul256(s4, 7u, m0f), avx2_mul256(Y, 126u, m0f)));
-        u2 = _mm256_xor_si256(u2, _mm256_xor_si256(y04, y3));
-        const __m256i v2 = _mm256_xor_si256(u2, _mm256_xor_si256(avx2_mul256(W, 126u, m0f), _mm256_xor_si256(s04, s3)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[4] + i), u2);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[5] + i), v2);
+            u2 = _mm256_xor_si256(u2, mul_vec_seq(Y, 126u));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[4] + i), u2);
+            v2 = _mm256_xor_si256(v2, _mm256_xor_si256(u2, mul_vec_seq(W, 126u)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dsts[5] + i), v2);
+        }
     }
     for (; i < bytes; ++i) {
         const uint8_t y0 = srcs[1][i], s0 = static_cast<uint8_t>(srcs[0][i] ^ y0);

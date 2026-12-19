@@ -84,11 +84,19 @@ LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t*
             v = load_schedule(q + 64u * i, bswap);
         }
 
+#if defined(__GNUC__) && !defined(__clang__)
         #pragma GCC unroll 16
+#elif defined(__clang__)
+        #pragma clang loop unroll_count(16)
+#endif
         for (unsigned j = 0u; j < 16u; ++j) {
             const uint32_t* kp = kSha256K + 4u * j;
             if constexpr (Pair) {
+#if defined(__GNUC__) || defined(__clang__)
                 __asm__ volatile("" : "+r"(kp));
+#else
+                LYNX_COMPILER_BARRIER();
+#endif
             }
             const __m128i k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp));
             if (j < 12u) {

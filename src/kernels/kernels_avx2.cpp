@@ -1142,6 +1142,26 @@ alignas(32) constexpr Avx2Gf16Consts kAvx2Gf16Consts = {
      0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F}
 };
 
+LYNX_AVX2_FORCEINLINE __m256i avx2_gf16_mul_tbl_seq(
+    const Gf8NibbleTables*& tbl,
+    uint8_t                 k,
+    __m256i                 x_lo,
+    __m256i                 x_hi) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(tbl));
+#endif
+    const __m256i tbl_lo = _mm256_broadcastsi128_si256(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[k])));
+    __m256i prod = _mm256_shuffle_epi8(tbl_lo, x_lo);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(tbl));
+#endif
+    const __m256i tbl_hi = _mm256_broadcastsi128_si256(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[k])));
+    prod = _mm256_xor_si256(prod, _mm256_shuffle_epi8(tbl_hi, x_hi));
+    return prod;
+}
+
 LYNX_AVX2_FORCEINLINE void avx2_gf16_stage1_64(
     const Gf8NibbleTables*& tbl,
     uint8_t                 k0,
@@ -1152,20 +1172,10 @@ LYNX_AVX2_FORCEINLINE void avx2_gf16_stage1_64(
     __m256i                 x0_hi,
     __m256i                 x1_lo,
     __m256i                 x1_hi) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : "+r"(tbl));
-#endif
-    const __m256i l0 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[k0])));
-    const __m256i h0 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[k0])));
-    const __m256i t0 = avx2_gf8_mul_nib256(x0_lo, x0_hi, l0, h0);
+    const __m256i t0 = avx2_gf16_mul_tbl_seq(tbl, k0, x0_lo, x0_hi);
     rl = _mm256_xor_si256(rl, t0);
     rh = _mm256_xor_si256(rh, t0);
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : "+r"(tbl));
-#endif
-    const __m256i l1 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[k1b])));
-    const __m256i h1 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[k1b])));
-    rl = _mm256_xor_si256(rl, avx2_gf8_mul_nib256(x1_lo, x1_hi, l1, h1));
+    rl = _mm256_xor_si256(rl, avx2_gf16_mul_tbl_seq(tbl, k1b, x1_lo, x1_hi));
 }
 
 LYNX_AVX2_FORCEINLINE void avx2_gf16_stage3_64(
@@ -1174,12 +1184,7 @@ LYNX_AVX2_FORCEINLINE void avx2_gf16_stage3_64(
     __m256i&                rh,
     __m256i                 x01_lo,
     __m256i                 x01_hi) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : "+r"(tbl));
-#endif
-    const __m256i l2 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[k01])));
-    const __m256i h2 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[k01])));
-    rh = _mm256_xor_si256(rh, avx2_gf8_mul_nib256(x01_lo, x01_hi, l2, h2));
+    rh = _mm256_xor_si256(rh, avx2_gf16_mul_tbl_seq(tbl, k01, x01_lo, x01_hi));
 }
 
 template <std::size_t RB, bool Acc>
@@ -1191,16 +1196,15 @@ static LYNX_NOINLINE void avx2_gf16_reg_rx(
     std::size_t          vec64) noexcept {
     const Gf8NibbleTables* tbl = &kGf8Tables;
     const Avx2Gf16Consts*  cst = &kAvx2Gf16Consts;
+    static_assert(RB == 2u || RB == 3u, "RB must be 2 or 3 for zero-spill AVX2 schedule");
     uint8_t* const o0 = outs[0];
     uint8_t* const o1 = outs[1];
     uint8_t* const o2 = (RB >= 3u) ? outs[2] : nullptr;
-    uint8_t* const o3 = (RB >= 4u) ? outs[3] : nullptr;
 
     for (std::size_t i = 0u; i < vec64; i += 64u) {
         __m256i rl0 = _mm256_setzero_si256(), rh0 = _mm256_setzero_si256();
         __m256i rl1 = _mm256_setzero_si256(), rh1 = _mm256_setzero_si256();
         __m256i rl2 = _mm256_setzero_si256(), rh2 = _mm256_setzero_si256();
-        __m256i rl3 = _mm256_setzero_si256(), rh3 = _mm256_setzero_si256();
 
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
@@ -1210,25 +1214,35 @@ static LYNX_NOINLINE void avx2_gf16_reg_rx(
             __asm__ volatile("" : "+r"(cst));
 #endif
             const uint8_t* const s = srcs[c] + i;
-            const __m256i deint   = _mm256_load_si256(reinterpret_cast<const __m256i*>(cst->deint));
-            const __m256i mask_0f = _mm256_load_si256(reinterpret_cast<const __m256i*>(cst->mask_0f));
-            const __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s)), deint);
-            const __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 32u)), deint);
-            const __m256i x0 = _mm256_unpacklo_epi64(a0, a1);
-            const __m256i x1 = _mm256_unpackhi_epi64(a0, a1);
-            __m256i x0_lo = _mm256_and_si256(x0, mask_0f);
-            __m256i x0_hi = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
-            const __m256i x1_lo = _mm256_and_si256(x1, mask_0f);
-            const __m256i x1_hi = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+            __m256i x0;
+            __m256i x1;
+            {
+                const __m256i deint = _mm256_load_si256(reinterpret_cast<const __m256i*>(cst->deint));
+                const __m256i a0    = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s)), deint);
+                const __m256i a1    = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 32u)), deint);
+                x0 = _mm256_unpacklo_epi64(a0, a1);
+                x1 = _mm256_unpackhi_epi64(a0, a1);
+            }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(cst));
+#endif
+            __m256i x0_lo;
+            __m256i x0_hi;
+            __m256i x1_lo;
+            __m256i x1_hi;
+            {
+                const __m256i mask_0f = _mm256_load_si256(reinterpret_cast<const __m256i*>(cst->mask_0f));
+                x0_lo = _mm256_and_si256(x0, mask_0f);
+                x0_hi = _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask_0f);
+                x1_lo = _mm256_and_si256(x1, mask_0f);
+                x1_hi = _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask_0f);
+            }
 
             const uint8_t* const kc = ck[c];
             avx2_gf16_stage1_64(tbl, kc[0], kc[1], rl0, rh0, x0_lo, x0_hi, x1_lo, x1_hi);
             avx2_gf16_stage1_64(tbl, kc[3], kc[4], rl1, rh1, x0_lo, x0_hi, x1_lo, x1_hi);
             if constexpr (RB >= 3u) {
                 avx2_gf16_stage1_64(tbl, kc[6], kc[7], rl2, rh2, x0_lo, x0_hi, x1_lo, x1_hi);
-            }
-            if constexpr (RB >= 4u) {
-                avx2_gf16_stage1_64(tbl, kc[9], kc[10], rl3, rh3, x0_lo, x0_hi, x1_lo, x1_hi);
             }
 
             x0_lo = _mm256_xor_si256(x0_lo, x1_lo);
@@ -1238,9 +1252,6 @@ static LYNX_NOINLINE void avx2_gf16_reg_rx(
             avx2_gf16_stage3_64(tbl, kc[5], rh1, x0_lo, x0_hi);
             if constexpr (RB >= 3u) {
                 avx2_gf16_stage3_64(tbl, kc[8], rh2, x0_lo, x0_hi);
-            }
-            if constexpr (RB >= 4u) {
-                avx2_gf16_stage3_64(tbl, kc[11], rh3, x0_lo, x0_hi);
             }
         }
 
@@ -1253,10 +1264,6 @@ static LYNX_NOINLINE void avx2_gf16_reg_rx(
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(o2 + i),       _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(o2 + i)),       _mm256_unpacklo_epi8(rl2, rh2)));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(o2 + i + 32u), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(o2 + i + 32u)), _mm256_unpackhi_epi8(rl2, rh2)));
             }
-            if constexpr (RB >= 4u) {
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o3 + i),       _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(o3 + i)),       _mm256_unpacklo_epi8(rl3, rh3)));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o3 + i + 32u), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(o3 + i + 32u)), _mm256_unpackhi_epi8(rl3, rh3)));
-            }
         } else {
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(o0 + i),       _mm256_unpacklo_epi8(rl0, rh0));
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(o0 + i + 32u), _mm256_unpackhi_epi8(rl0, rh0));
@@ -1265,10 +1272,6 @@ static LYNX_NOINLINE void avx2_gf16_reg_rx(
             if constexpr (RB >= 3u) {
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(o2 + i),       _mm256_unpacklo_epi8(rl2, rh2));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(o2 + i + 32u), _mm256_unpackhi_epi8(rl2, rh2));
-            }
-            if constexpr (RB >= 4u) {
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o3 + i),       _mm256_unpacklo_epi8(rl3, rh3));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(o3 + i + 32u), _mm256_unpackhi_epi8(rl3, rh3));
             }
         }
     }
@@ -1282,16 +1285,9 @@ static LYNX_NOINLINE void avx2_gf16_dispatch_rx(
     const uint8_t        ck[kAvx2Gf16ColTile][12],
     std::size_t          cnt,
     std::size_t          vec64) noexcept {
-    if (rb == 4u) {
-        if (acc) avx2_gf16_reg_rx<4u, true>(outs, srcs, ck, cnt, vec64);
-        else     avx2_gf16_reg_rx<4u, false>(outs, srcs, ck, cnt, vec64);
-    } else if (rb == 3u) {
-        if (acc) avx2_gf16_reg_rx<3u, true>(outs, srcs, ck, cnt, vec64);
-        else     avx2_gf16_reg_rx<3u, false>(outs, srcs, ck, cnt, vec64);
-    } else {
-        if (acc) avx2_gf16_reg_rx<2u, true>(outs, srcs, ck, cnt, vec64);
-        else     avx2_gf16_reg_rx<2u, false>(outs, srcs, ck, cnt, vec64);
-    }
+    (void)rb;
+    if (acc) avx2_gf16_reg_rx<2u, true>(outs, srcs, ck, cnt, vec64);
+    else     avx2_gf16_reg_rx<2u, false>(outs, srcs, ck, cnt, vec64);
 }
 
 static LYNX_NOINLINE void avx2_gf16_batch_multi(
@@ -1306,7 +1302,7 @@ static LYNX_NOINLINE void avx2_gf16_batch_multi(
 
     std::size_t r = 0u;
     while (r < rows) {
-        const std::size_t rb = (rows - r >= 4u) ? 4u : (rows - r);
+        const std::size_t rb = 2u;
         for (std::size_t off = 0u; off < n; off += strip_step) {
             const std::size_t rem   = n - off;
             const std::size_t len   = (rem < strip_step) ? rem : strip_step;
@@ -1389,7 +1385,7 @@ LYNX_NOINLINE void gf16_mul_add_batch_avx2(
         avx2_gf16_matvec_tail(matrix, 0u, rows, cols, inputs, outputs, 0u, n, accumulate);
         return;
     }
-    const std::size_t rem_one    = (rows % 4u == 1u) ? 1u : 0u;
+    const std::size_t rem_one    = (rows & 1u);
     const std::size_t multi_rows = rows - rem_one;
     if (multi_rows > 0u) {
         avx2_gf16_batch_multi(matrix, multi_rows, cols, inputs, outputs, n, accumulate);

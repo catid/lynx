@@ -36,13 +36,20 @@ if(LYNX_ARCH_X86_64)
         LYNX_HAS_AVX512_KERNELS=1
         LYNX_HAS_AVX512_GFNI_KERNELS=1
     )
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        check_cxx_compiler_flag("-msha" LYNX_COMPILER_SUPPORTS_X86_SHANI)
-        if(LYNX_COMPILER_SUPPORTS_X86_SHANI)
-            lynx_add_sources(ISA X86_SHANI src/integrity/lynx_sha256_shani.cpp)
-            list(APPEND _lynx_x86_kernel_defs LYNX_HAS_X86_SHANI=1)
-        endif()
-    elseif(MSVC)
+    include(CheckCXXSourceCompiles)
+    set(_lynx_saved_req_flags_x86 "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_x86}")
+    list(APPEND CMAKE_REQUIRED_FLAGS ${LYNX_X86_SHANI_FLAGS})
+    check_cxx_source_compiles("
+        #include <immintrin.h>
+        int main() {
+            __m128i z = _mm_setzero_si128();
+            __m128i r = _mm_sha256rnds2_epu32(z, z, z);
+            return _mm_cvtsi128_si32(r);
+        }
+    " LYNX_COMPILER_SUPPORTS_X86_SHANI)
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_x86}")
+    if(LYNX_COMPILER_SUPPORTS_X86_SHANI)
         lynx_add_sources(ISA X86_SHANI src/integrity/lynx_sha256_shani.cpp)
         list(APPEND _lynx_x86_kernel_defs LYNX_HAS_X86_SHANI=1)
     endif()
@@ -57,29 +64,48 @@ if(LYNX_ARCH_ARM64)
         src/kernels/kernels_neon.cpp
         src/integrity/lynx_sha256_neon.cpp
     )
-    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        check_cxx_compiler_flag("-march=armv8-a+sha2" LYNX_COMPILER_SUPPORTS_ARM_SHA2)
-        check_cxx_compiler_flag("-march=armv8-a+sha3" LYNX_COMPILER_SUPPORTS_ARM_SHA3)
-        if(LYNX_COMPILER_SUPPORTS_ARM_SHA2)
-            lynx_add_sources(ISA ARM_SHA2 src/integrity/lynx_sha256_arm_sha2.cpp)
-            foreach(_target IN ITEMS lynx lynx_shared)
-                if(TARGET ${_target})
-                    target_compile_definitions(${_target} PRIVATE LYNX_HAS_ARM_SHA2=1)
-                endif()
-            endforeach()
-        endif()
-        if(LYNX_COMPILER_SUPPORTS_ARM_SHA3)
-            lynx_add_sources(ISA ARM_SHA3
-                src/kernels/kernels_arm_sha3.cpp
-                src/profiles/clay/clay_kernels_arm_sha3.cpp
-                src/profiles/clay_r6/clay_r6_kernels_arm_sha3.cpp
-            )
-            foreach(_target IN ITEMS lynx lynx_shared)
-                if(TARGET ${_target})
-                    target_compile_definitions(${_target} PRIVATE LYNX_HAS_ARM_SHA3=1)
-                endif()
-            endforeach()
-        endif()
+    include(CheckCXXSourceCompiles)
+    set(_lynx_saved_req_flags_arm "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm}")
+    list(APPEND CMAKE_REQUIRED_FLAGS ${LYNX_ARM_SHA2_FLAGS})
+    check_cxx_source_compiles("
+        #include <arm_neon.h>
+        int main() {
+            uint32x4_t z = vdupq_n_u32(0u);
+            uint32x4_t r = vsha256hq_u32(z, z, z);
+            return static_cast<int>(vgetq_lane_u32(r, 0));
+        }
+    " LYNX_COMPILER_SUPPORTS_ARM_SHA2)
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm}")
+    list(APPEND CMAKE_REQUIRED_FLAGS ${LYNX_ARM_SHA3_FLAGS})
+    check_cxx_source_compiles("
+        #include <arm_neon.h>
+        int main() {
+            uint8x16_t z = vdupq_n_u8(0u);
+            uint8x16_t r = veor3q_u8(z, z, z);
+            return static_cast<int>(vgetq_lane_u8(r, 0));
+        }
+    " LYNX_COMPILER_SUPPORTS_ARM_SHA3)
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm}")
+    if(LYNX_COMPILER_SUPPORTS_ARM_SHA2)
+        lynx_add_sources(ISA ARM_SHA2 src/integrity/lynx_sha256_arm_sha2.cpp)
+        foreach(_target IN ITEMS lynx lynx_shared)
+            if(TARGET ${_target})
+                target_compile_definitions(${_target} PRIVATE LYNX_HAS_ARM_SHA2=1)
+            endif()
+        endforeach()
+    endif()
+    if(LYNX_COMPILER_SUPPORTS_ARM_SHA3)
+        lynx_add_sources(ISA ARM_SHA3
+            src/kernels/kernels_arm_sha3.cpp
+            src/profiles/clay/clay_kernels_arm_sha3.cpp
+            src/profiles/clay_r6/clay_r6_kernels_arm_sha3.cpp
+        )
+        foreach(_target IN ITEMS lynx lynx_shared)
+            if(TARGET ${_target})
+                target_compile_definitions(${_target} PRIVATE LYNX_HAS_ARM_SHA3=1)
+            endif()
+        endforeach()
     endif()
     target_compile_definitions(lynx PRIVATE LYNX_HAS_NEON_KERNELS=1)
     if(TARGET lynx_shared)

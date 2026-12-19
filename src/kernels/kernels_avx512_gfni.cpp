@@ -2519,7 +2519,11 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_strip_batch(
 #endif
         for (std::size_t c = 0u; c < total_k; ++c) {
             const uint8_t* ptr = data_in[c] + off;
-            asm volatile("" : "+r"(ptr));
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(ptr));
+#else
+            LYNX_COMPILER_BARRIER();
+#endif
             d_tile[c] = ptr;
         }
 #if defined(__clang__)
@@ -2527,7 +2531,11 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_strip_batch(
 #endif
         for (std::size_t r = 0u; r < rows; ++r) {
             uint8_t* ptr = global_out[r] + off;
-            asm volatile("" : "+r"(ptr));
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(ptr));
+#else
+            LYNX_COMPILER_BARRIER();
+#endif
             g_tile[r] = ptr;
         }
         std::size_t col_off = 0u;
@@ -3662,7 +3670,8 @@ LYNX_NOINLINE void avx512_gfni_lrc_16_2_rowpair_64b(
 
         __m512i p0 = pack0_init;
         __m512i p1 = pack1_init;
-        asm volatile("" : "+v"(p0), "+v"(p1));
+        LYNX_FORCE_VEC_REG(p0);
+        LYNX_FORCE_VEC_REG(p1);
 
         a = _mm512_loadu_si512(data_in[8] + off); b = _mm512_loadu_si512(data_in[9] + off);
         if constexpr (kDoLocals) loc = _mm512_xor_si512(a, b);

@@ -31,6 +31,7 @@ namespace {
 #define LYNX_CLAY_FORCEINLINE __attribute__((always_inline)) inline
 #define LYNX_CLAY_NEON_FENCE(P) __asm__ volatile("" : "+r"(P))
 #else
+#define LYNX_CLAY_LAMBDA_TAIL noexcept
 #define LYNX_CLAY_FORCEINLINE inline
 #define LYNX_CLAY_NEON_FENCE(P) ((void)0)
 #endif
@@ -1181,6 +1182,9 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_neon(
                     if (w[r] != 0u) acc[r] = static_cast<uint8_t>(acc[r] ^ neon_gf8_byte(w[r], v));
             }
             if (mode == 0u) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t r = 0u; r < n_rows; ++r) job.out_ptrs[r][i] = acc[r];
             } else if (mode == 1u) {
                 for (uint32_t j = 0u; j < 4u; ++j) {
@@ -1195,6 +1199,9 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_neon(
                     }
                 }
             } else {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
                 for (uint32_t r = 0u; r < n_rows; ++r) nz_s = static_cast<uint8_t>(nz_s | acc[r]);
             }
         }

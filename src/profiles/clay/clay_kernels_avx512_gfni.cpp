@@ -2167,7 +2167,7 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_avx512_gfni(
         return;
     }
     const uint32_t step = 4u * s;
-    constexpr std::size_t kSub = 256u;
+    constexpr std::size_t kSub = 128u;
     alignas(64) uint8_t fbuf[16u * kSub];
 
     ClayEncodeGroupQ4Args lg[3]{};

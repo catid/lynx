@@ -1071,7 +1071,7 @@ inline bool clay_run_grouped_stage1_q4(
             for (uint32_t k = 1u; k < chunk; ++k) {
                 grps[i + k].accumulate = 1u;
             }
-            if ((fuse_unc || fuse_ver) && grps[i].alpha == 64u && grps[i].len <= 128u) {
+            if ((fuse_unc || fuse_ver) && grps[i].alpha == kShared16Alpha && grps[i].len <= 256u) {
                 ClayEncodeFusedPairQ4Args fargs{};
                 for (uint32_t k = 0u; k < chunk; ++k) {
                     fargs.grps[k] = &grps[i + k];

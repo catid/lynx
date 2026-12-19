@@ -8,6 +8,14 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -144,8 +152,22 @@ uint32_t probe_host_isa_mask() noexcept {
     };
     if (feature("hw.optional.arm.FEAT_SHA256", "hw.optional.armv8_2_sha256")) mask |= kArmSha2;
     if (feature("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3")) mask |= kArmSha3;
+#elif defined(_WIN32)
+    /* Windows ARM64 guarantees AdvSIMD/NEON baseline; probe optional SHA2/SHA3 extensions. */
+    mask |= (1u << LYNX_ISA_NEON);
+#if !defined(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)
+#define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
+#endif
+#if !defined(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)
+#define PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE 64
+#endif
+    if (IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0) {
+        mask |= kArmSha2;
+    }
+    if (IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE) != 0) {
+        mask |= kArmSha3;
+    }
 #else
-    /* Windows ARM64 guarantees AdvSIMD/NEON baseline. */
     mask |= (1u << LYNX_ISA_NEON);
 #endif
     return mask;

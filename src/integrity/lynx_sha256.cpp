@@ -371,7 +371,8 @@ void build_stripe_header_bytes(
  *   - For stripes (`is_leaf == false`): `hdrs[l]` has 63 B and `seg_count == k` (`segs[l * k + s]` is shard `s`).
  * Streams sequential 64 B blocks zero-copy directly from caller buffers whenever active lanes are aligned!
  */
-void hash_segmented_chunk_mb(
+template <std::size_t MaxLanes = 16u>
+LYNX_NOINLINE void hash_segmented_chunk_mb(
     std::size_t         lanes,
     std::size_t         active,
     Sha256MbCompressFn  compress_fn,
@@ -381,16 +382,20 @@ void hash_segmented_chunk_mb(
     std::size_t         seg_count,
     std::size_t         seg_stride,
     lynx_hash_t*        out_digests) noexcept {
-    alignas(64) uint32_t st[8u * 16u];
-    alignas(64) uint8_t  lane_buf[16u][64u];
+    static_assert(MaxLanes >= 2u && MaxLanes <= 16u, "MaxLanes out of range");
+    if (lanes > MaxLanes || active > lanes) {
+        return;
+    }
+    alignas(64) uint32_t st[8u * MaxLanes];
+    alignas(64) uint8_t  lane_buf[MaxLanes][64u];
     alignas(64) uint8_t  dummy_blk[64u]{};
 
-    uint8_t     buf_len[16u]{};
-    std::size_t seg_idx[16u]{};
-    std::size_t seg_off[16u]{};
-    uint64_t    total_bytes[16u]{};
-    bool        padded_0x80[16u]{};
-    bool        done[16u]{};
+    uint8_t     buf_len[MaxLanes]{};
+    std::size_t seg_idx[MaxLanes]{};
+    std::size_t seg_off[MaxLanes]{};
+    uint64_t    total_bytes[MaxLanes]{};
+    bool        padded_0x80[MaxLanes]{};
+    bool        done[MaxLanes]{};
 
     for (std::size_t r = 0u; r < 8u; ++r) {
         for (std::size_t l = 0u; l < lanes; ++l) {
@@ -410,7 +415,7 @@ void hash_segmented_chunk_mb(
         total_bytes[l] = tot;
     }
 
-    const uint8_t* blk_ptrs[16u]{};
+    const uint8_t* blk_ptrs[MaxLanes]{};
     if (hdr_len >= 64u) {
         for (std::size_t l = 0u; l < lanes; ++l) {
             blk_ptrs[l] = (l < active) ? hdrs[l] : hdrs[0];
@@ -496,7 +501,7 @@ void hash_segmented_chunk_mb(
         }
 
         /* Single-block boundary / FIPS 180-4 padding step. */
-        bool will_finish[16u]{};
+        bool will_finish[MaxLanes]{};
 
         for (std::size_t l = 0u; l < lanes; ++l) {
             if (l >= active || done[l]) {
@@ -907,6 +912,105 @@ LynxResult compute_leaf_digest_with_hw_policy(
     return LYNX_SUCCESS;
 }
 
+template <std::size_t MaxLanes>
+LYNX_NOINLINE LynxResult compute_leaf_digests_mb(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    const uint64_t*     leaf_generations,
+    const lynx_range_t* ranges,
+    const lynx_ro_t*    payloads,
+    std::size_t         count,
+    std::size_t         lanes,
+    Sha256MbCompressFn  compress_fn,
+    lynx_hash_t*        out_digests) noexcept {
+    for (std::size_t base = 0u; base < count; base += lanes) {
+        const std::size_t active = ((count - base) < lanes) ? (count - base) : lanes;
+        alignas(64) uint8_t hdrs[MaxLanes][81u]{};
+        for (std::size_t l = 0u; l < active; ++l) {
+            build_leaf_header_bytes(
+                wire_hash, stripe_id, leaf_generations[base + l], ranges[base + l], hdrs[l]);
+        }
+        hash_segmented_chunk_mb<MaxLanes>(
+            lanes, active, compress_fn, true, hdrs,
+            payloads + base, 1u, 1u, out_digests + base);
+    }
+    return LYNX_SUCCESS;
+}
+
+#if defined(LYNX_HAS_X86_SHANI)
+LYNX_NOINLINE LynxResult compute_leaf_digests_x86_shani(
+    const lynx_hash_t&  wire_hash,
+    uint64_t            stripe_id,
+    const uint64_t*     leaf_generations,
+    const lynx_range_t* ranges,
+    const lynx_ro_t*    payloads,
+    std::size_t         count,
+    std::size_t         lanes,
+    Sha256MbCompressFn  compress_fn,
+    lynx_hash_t*        out_digests) noexcept {
+    std::size_t base = 0u;
+    if (lanes == 16u && count >= 13u) {
+        const std::size_t full16 = (count / 16u) * 16u;
+        const std::size_t tail   = count - full16;
+        const std::size_t mb_cnt = (tail >= 13u) ? count : full16;
+        if (mb_cnt > 0u) {
+            const LynxResult rc = compute_leaf_digests_mb<16u>(
+                wire_hash, stripe_id, leaf_generations, ranges, payloads,
+                mb_cnt, 16u, compress_fn, out_digests);
+            if (rc != LYNX_SUCCESS) {
+                return rc;
+            }
+            base = mb_cnt;
+        }
+    }
+    while ((count - base) >= 2u) {
+        alignas(64) uint8_t hdrs2[2u][81u]{};
+        build_leaf_header_bytes(
+            wire_hash, stripe_id, leaf_generations[base + 0u], ranges[base + 0u], hdrs2[0u]);
+        build_leaf_header_bytes(
+            wire_hash, stripe_id, leaf_generations[base + 1u], ranges[base + 1u], hdrs2[1u]);
+        hash_segmented_chunk_mb<2u>(
+            2u, 2u, &sha256_x2_x86_shani, true, hdrs2,
+            payloads + base, 1u, 1u, out_digests + base);
+        base += 2u;
+    }
+    if (base < count) {
+        const LynxResult rc = compute_leaf_digest_with_hw_policy(
+            wire_hash, stripe_id, leaf_generations[base], ranges[base],
+            payloads[base].data, payloads[base].bytes, &out_digests[base], false);
+        if (rc != LYNX_SUCCESS) {
+            return rc;
+        }
+    }
+    return LYNX_SUCCESS;
+}
+#endif
+
+template <std::size_t MaxLanes>
+LYNX_NOINLINE LynxResult compute_stripe_digests_mb(
+    const lynx_hash_t& wire_hash,
+    const uint64_t*    stripe_ids,
+    const uint64_t*    generations,
+    const lynx_ro_t*   batch_data_shards,
+    std::size_t        batch_count,
+    std::size_t        k,
+    std::size_t        lanes,
+    Sha256MbCompressFn compress_fn,
+    lynx_hash_t*       out_digests) noexcept {
+    for (std::size_t base = 0u; base < batch_count; base += lanes) {
+        const std::size_t active = ((batch_count - base) < lanes) ? (batch_count - base) : lanes;
+        alignas(64) uint8_t hdrs[MaxLanes][81u]{};
+        for (std::size_t l = 0u; l < active; ++l) {
+            build_stripe_header_bytes(
+                wire_hash, stripe_ids[base + l], generations[base + l], hdrs[l]);
+        }
+        hash_segmented_chunk_mb<MaxLanes>(
+            lanes, active, compress_fn, false, hdrs,
+            batch_data_shards + base * k, k, k, out_digests + base);
+    }
+    return LYNX_SUCCESS;
+}
+
 } // namespace
 
 LynxResult compute_leaf_digests_batch(
@@ -978,54 +1082,25 @@ LynxResult compute_leaf_digests_batch(
 
 #if defined(LYNX_HAS_X86_SHANI)
     if (isa == LYNX_ISA_AUTO && x86_has_shani()) {
-        std::size_t base = 0u;
-        while (lanes == 16u && (count - base) >= 13u) {
-            const std::size_t active = ((count - base) < 16u) ? (count - base) : 16u;
-            alignas(64) uint8_t hdrs[16u][81u]{};
-            for (std::size_t l = 0u; l < active; ++l) {
-                build_leaf_header_bytes(
-                    wire_hash, stripe_id, leaf_generations[base + l], ranges[base + l], hdrs[l]);
-            }
-            hash_segmented_chunk_mb(
-                16u, active, compress_fn, true, hdrs,
-                payloads + base, 1u, 1u, out_digests + base);
-            base += active;
-        }
-        while ((count - base) >= 2u) {
-            alignas(64) uint8_t hdrs2[2u][81u]{};
-            build_leaf_header_bytes(
-                wire_hash, stripe_id, leaf_generations[base + 0u], ranges[base + 0u], hdrs2[0u]);
-            build_leaf_header_bytes(
-                wire_hash, stripe_id, leaf_generations[base + 1u], ranges[base + 1u], hdrs2[1u]);
-            hash_segmented_chunk_mb(
-                2u, 2u, &sha256_x2_x86_shani, true, hdrs2,
-                payloads + base, 1u, 1u, out_digests + base);
-            base += 2u;
-        }
-        if (base < count) {
-            const LynxResult rc = compute_leaf_digest_with_hw_policy(
-                wire_hash, stripe_id, leaf_generations[base], ranges[base],
-                payloads[base].data, payloads[base].bytes, &out_digests[base], false);
-            if (rc != LYNX_SUCCESS) {
-                return rc;
-            }
-        }
-        return LYNX_SUCCESS;
+        return compute_leaf_digests_x86_shani(
+            wire_hash, stripe_id, leaf_generations, ranges, payloads,
+            count, lanes, compress_fn, out_digests);
     }
 #endif
 
-    for (std::size_t base = 0u; base < count; base += lanes) {
-        const std::size_t active = ((count - base) < lanes) ? (count - base) : lanes;
-        alignas(64) uint8_t hdrs[16u][81u]{};
-        for (std::size_t l = 0u; l < active; ++l) {
-            build_leaf_header_bytes(
-                wire_hash, stripe_id, leaf_generations[base + l], ranges[base + l], hdrs[l]);
-        }
-        hash_segmented_chunk_mb(
-            lanes, active, compress_fn, true, hdrs,
-            payloads + base, 1u, 1u, out_digests + base);
+    if (lanes <= 4u) {
+        return compute_leaf_digests_mb<4u>(
+            wire_hash, stripe_id, leaf_generations, ranges, payloads,
+            count, lanes, compress_fn, out_digests);
     }
-    return LYNX_SUCCESS;
+    if (lanes <= 8u) {
+        return compute_leaf_digests_mb<8u>(
+            wire_hash, stripe_id, leaf_generations, ranges, payloads,
+            count, lanes, compress_fn, out_digests);
+    }
+    return compute_leaf_digests_mb<16u>(
+        wire_hash, stripe_id, leaf_generations, ranges, payloads,
+        count, lanes, compress_fn, out_digests);
 }
 
 
@@ -1379,18 +1454,19 @@ LynxResult compute_stripe_digests_batch(
         return LYNX_SUCCESS;
     }
 
-    for (std::size_t base = 0u; base < batch_count; base += lanes) {
-        const std::size_t active = ((batch_count - base) < lanes) ? (batch_count - base) : lanes;
-        alignas(64) uint8_t hdrs[16u][81u]{};
-        for (std::size_t l = 0u; l < active; ++l) {
-            build_stripe_header_bytes(
-                wire_hash, stripe_ids[base + l], generations[base + l], hdrs[l]);
-        }
-        hash_segmented_chunk_mb(
-            lanes, active, compress_fn, false, hdrs,
-            batch_data_shards + base * k, k, k, out_digests + base);
+    if (lanes <= 4u) {
+        return compute_stripe_digests_mb<4u>(
+            wire_hash, stripe_ids, generations, batch_data_shards,
+            batch_count, k, lanes, compress_fn, out_digests);
     }
-    return LYNX_SUCCESS;
+    if (lanes <= 8u) {
+        return compute_stripe_digests_mb<8u>(
+            wire_hash, stripe_ids, generations, batch_data_shards,
+            batch_count, k, lanes, compress_fn, out_digests);
+    }
+    return compute_stripe_digests_mb<16u>(
+        wire_hash, stripe_ids, generations, batch_data_shards,
+        batch_count, k, lanes, compress_fn, out_digests);
 }
 
 LynxResult verify_stripe_digests_batch(
@@ -1526,7 +1602,7 @@ LYNX_NOINLINE LynxResult verify_leaf_digests_mb(
                 ranges[base + l],
                 hdrs[l]);
         }
-        hash_segmented_chunk_mb(
+        hash_segmented_chunk_mb<MaxLanes>(
             lanes, active, compress_fn, true, hdrs,
             payloads + base, 1u, 1u, computed);
         for (std::size_t l = 0u; l < active; ++l) {
@@ -1537,6 +1613,67 @@ LYNX_NOINLINE LynxResult verify_leaf_digests_mb(
     }
     return all_match ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
 }
+
+#if defined(LYNX_HAS_X86_SHANI)
+LYNX_NOINLINE LynxResult verify_leaf_digests_x86_shani(
+    const lynx_hash_t&      wire_hash,
+    const lynx_integrity_t* auth,
+    const lynx_range_t*     ranges,
+    const lynx_ro_t*        payloads,
+    std::size_t             count,
+    std::size_t             lanes,
+    Sha256MbCompressFn      compress_fn) noexcept {
+    bool all_match = true;
+    std::size_t base = 0u;
+    if (lanes == 16u && count >= 13u) {
+        const std::size_t full16 = (count / 16u) * 16u;
+        const std::size_t tail   = count - full16;
+        const std::size_t mb_cnt = (tail >= 13u) ? count : full16;
+        if (mb_cnt > 0u) {
+            const LynxResult mb_rc = verify_leaf_digests_mb<16u>(
+                wire_hash, auth, ranges, payloads, mb_cnt, 16u, compress_fn);
+            if (mb_rc == LYNX_INTEGRITY_FAILURE) {
+                all_match = false;
+            } else if (mb_rc != LYNX_SUCCESS) {
+                return mb_rc;
+            }
+            base = mb_cnt;
+        }
+    }
+    while ((count - base) >= 2u) {
+        alignas(64) uint8_t hdrs2[2u][81u]{};
+        lynx_hash_t computed2[2u];
+        build_leaf_header_bytes(
+            wire_hash, auth->stripe_id, auth->leaves[base + 0u].generation,
+            ranges[base + 0u], hdrs2[0u]);
+        build_leaf_header_bytes(
+            wire_hash, auth->stripe_id, auth->leaves[base + 1u].generation,
+            ranges[base + 1u], hdrs2[1u]);
+        hash_segmented_chunk_mb<2u>(
+            2u, 2u, &sha256_x2_x86_shani, true, hdrs2,
+            payloads + base, 1u, 1u, computed2);
+        const bool ok0 = digest_equal_ct(computed2[0u].bytes, auth->leaves[base + 0u].digest.bytes);
+        const bool ok1 = digest_equal_ct(computed2[1u].bytes, auth->leaves[base + 1u].digest.bytes);
+        if ((static_cast<unsigned>(ok0) & static_cast<unsigned>(ok1)) == 0u) {
+            all_match = false;
+        }
+        base += 2u;
+    }
+    if (base < count) {
+        lynx_hash_t computed1{};
+        const LynxResult rc = compute_leaf_digest_with_hw_policy(
+            wire_hash, auth->stripe_id, auth->leaves[base].generation,
+            ranges[base], payloads[base].data, payloads[base].bytes, &computed1, false);
+        if (rc != LYNX_SUCCESS) {
+            return rc;
+        }
+        if (!digest_equal_ct(computed1.bytes, auth->leaves[base].digest.bytes)) {
+            all_match = false;
+        }
+    }
+    return all_match ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+}
+#endif
 
 } // namespace
 
@@ -1620,60 +1757,15 @@ LynxResult verify_leaf_digests_for_isa(
 
 #if defined(LYNX_HAS_X86_SHANI)
     if (isa == LYNX_ISA_AUTO && x86_has_shani()) {
-        std::size_t base = 0u;
-        while (lanes == 16u && (count - base) >= 13u) {
-            const std::size_t active = ((count - base) < 16u) ? (count - base) : 16u;
-            alignas(64) uint8_t hdrs[16u][81u]{};
-            lynx_hash_t computed[16u];
-            for (std::size_t l = 0u; l < active; ++l) {
-                build_leaf_header_bytes(
-                    wire_hash, auth->stripe_id, auth->leaves[base + l].generation,
-                    ranges[base + l], hdrs[l]);
-            }
-            hash_segmented_chunk_mb(
-                16u, active, compress_fn, true, hdrs,
-                payloads + base, 1u, 1u, computed);
-            for (std::size_t l = 0u; l < active; ++l) {
-                if (!digest_equal_ct(computed[l].bytes, auth->leaves[base + l].digest.bytes)) {
-                    all_match = false;
-                }
-            }
-            base += active;
-        }
-        while ((count - base) >= 2u) {
-            alignas(64) uint8_t hdrs2[2u][81u]{};
-            lynx_hash_t computed2[2u];
-            build_leaf_header_bytes(
-                wire_hash, auth->stripe_id, auth->leaves[base + 0u].generation,
-                ranges[base + 0u], hdrs2[0u]);
-            build_leaf_header_bytes(
-                wire_hash, auth->stripe_id, auth->leaves[base + 1u].generation,
-                ranges[base + 1u], hdrs2[1u]);
-            hash_segmented_chunk_mb(
-                2u, 2u, &sha256_x2_x86_shani, true, hdrs2,
-                payloads + base, 1u, 1u, computed2);
-            if (!digest_equal_ct(computed2[0u].bytes, auth->leaves[base + 0u].digest.bytes) ||
-                !digest_equal_ct(computed2[1u].bytes, auth->leaves[base + 1u].digest.bytes)) {
-                all_match = false;
-            }
-            base += 2u;
-        }
-        if (base < count) {
-            lynx_hash_t computed1{};
-            const LynxResult rc = compute_leaf_digest_with_hw_policy(
-                wire_hash, auth->stripe_id, auth->leaves[base].generation,
-                ranges[base], payloads[base].data, payloads[base].bytes, &computed1, false);
-            if (rc != LYNX_SUCCESS) {
-                return rc;
-            }
-            if (!digest_equal_ct(computed1.bytes, auth->leaves[base].digest.bytes)) {
-                all_match = false;
-            }
-        }
-        return all_match ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+        return verify_leaf_digests_x86_shani(
+            wire_hash, auth, ranges, payloads, count, lanes, compress_fn);
     }
 #endif
 
+    if (lanes <= 4u) {
+        return verify_leaf_digests_mb<4u>(
+            wire_hash, auth, ranges, payloads, count, lanes, compress_fn);
+    }
     if (lanes <= 8u) {
         return verify_leaf_digests_mb<8u>(
             wire_hash, auth, ranges, payloads, count, lanes, compress_fn);
