@@ -160,6 +160,14 @@ int main() {
             lynx_internal::compute_x86_mask_from_cpuid(7u, all_l1_msvc, kXcr0Zmm, all_l7b_msvc & ~kAvx512cd, all_l7c, 0x80000001u, kLzcnt, true),
             kBitScalar | kBitSsse3 | kBitAvx2 | kBitAvx2Gfni, "msvc_missing_avx512cd")) return 15;
 
+    /* 10. SHA-NI helper requires leaf0 >= 7, SSE3, SSSE3, and leaf7 EBX[29] (independent of OSXSAVE/AVX). */
+    constexpr uint32_t kShaNiBit = 1u << 29u;
+    if (!lynx_internal::compute_x86_shani_from_cpuid(7u, kSse3 | kSsse3, kShaNiBit)) return 16;
+    if (lynx_internal::compute_x86_shani_from_cpuid(6u, kSse3 | kSsse3, kShaNiBit)) return 17;
+    if (lynx_internal::compute_x86_shani_from_cpuid(7u, kSsse3, kShaNiBit)) return 18;
+    if (lynx_internal::compute_x86_shani_from_cpuid(7u, kSse3, kShaNiBit)) return 19;
+    if (lynx_internal::compute_x86_shani_from_cpuid(7u, kSse3 | kSsse3, 0u)) return 20;
+
     std::printf("test_a0_cpu (C++20): PASS (synthetic CPUID GNU/Clang/clang-cl + native MSVC /arch qualification verified)\n");
     return 0;
 }

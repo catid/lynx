@@ -149,6 +149,20 @@ def main() -> None:
                 "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
             ],
         }
+        shani_flags = [
+            "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
+            "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+            "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
+            "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+        ] + (["-mno-sse2avx"] if is_gnu else [])
+        r_sha = subprocess.run(
+            [cxx, *shani_flags, "-x", "c++", "-c", "-", "-o", os.devnull],
+            input="int lynx_probe;
+", text=True, capture_output=True,
+        )
+        if r_sha.returncode == 0:
+            defs.append("-DLYNX_HAS_X86_SHANI=1")
+            tier_flags["X86_SHANI"] = shani_flags
     elif is_arm64:
         defs = ["-DLYNX_HAS_NEON_KERNELS=1"]
         arm_base = ["-mcpu=generic", "-march=armv8-a+nosve", "-mgeneral-regs-only"]

@@ -128,7 +128,12 @@ void sha256_init(Sha256State& s) noexcept {
 }
 
 void sha256_block(Sha256State& s, const uint8_t blk[64]) noexcept {
-#if defined(LYNX_HAS_ARM_SHA2)
+#if defined(LYNX_HAS_X86_SHANI)
+    if (x86_has_shani()) {
+        integrity::sha256_x86_shani(s.h, blk, 1u);
+        return;
+    }
+#elif defined(LYNX_HAS_ARM_SHA2)
     if (arm_has_sha2()) {
         integrity::sha256_arm_sha2(s.h, blk, 1u);
         return;

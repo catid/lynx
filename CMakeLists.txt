@@ -172,6 +172,41 @@ set(_lynx_x86_baseline_flags
     -mno-cx16
 )
 
+set(_lynx_x86_shani_flags
+    -march=x86-64
+    -mtune=generic
+    -msse3
+    -mssse3
+    -msha
+    -mno-sse4.1
+    -mno-sse4.2
+    -mno-pclmul
+    -mno-vpclmulqdq
+    -mno-aes
+    -mno-vaes
+    -mno-adx
+    -mno-rdrnd
+    -mno-rdseed
+    -mno-avx
+    -mno-avx2
+    -mno-avx512f
+    -mno-avx512vl
+    -mno-avx512bw
+    -mno-avx512dq
+    -mno-avx512cd
+    -mno-avx512vbmi
+    -mno-avx512vbmi2
+    -mno-gfni
+    -mno-bmi
+    -mno-bmi2
+    -mno-lzcnt
+    -mno-movbe
+    -mno-popcnt
+    -mno-fma
+    -mno-f16c
+    -mno-cx16
+)
+
 set(_lynx_x86_ssse3_flags
     -march=x86-64
     -mtune=generic
@@ -354,6 +389,7 @@ set(_lynx_x86_avx512_gfni_flags
 set(_lynx_no_vec_flags "")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     list(APPEND _lynx_x86_baseline_flags -mno-sse2avx)
+    list(APPEND _lynx_x86_shani_flags -mno-sse2avx)
     list(APPEND _lynx_x86_ssse3_flags -mno-sse2avx)
     set(_lynx_no_vec_flags -fno-tree-vectorize -fno-tree-slp-vectorize)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -362,6 +398,7 @@ endif()
 
 set(LYNX_BASELINE_FLAGS "")
 set(LYNX_SCALAR_FLAGS "")
+set(LYNX_X86_SHANI_FLAGS "")
 set(LYNX_SSSE3_FLAGS "")
 set(LYNX_AVX2_FLAGS "")
 set(LYNX_AVX2_GFNI_FLAGS "")
@@ -381,6 +418,7 @@ if(MSVC)
         if(LYNX_ARCH_X86_64)
             foreach(_tier_pair IN ITEMS
                 "LYNX_BASELINE_FLAGS;_lynx_x86_baseline_flags"
+                "LYNX_X86_SHANI_FLAGS;_lynx_x86_shani_flags"
                 "LYNX_SSSE3_FLAGS;_lynx_x86_ssse3_flags"
                 "LYNX_AVX2_FLAGS;_lynx_x86_avx2_flags"
                 "LYNX_AVX2_GFNI_FLAGS;_lynx_x86_avx2_gfni_flags"
@@ -429,6 +467,7 @@ else()
     if(LYNX_ARCH_X86_64)
         set(LYNX_BASELINE_FLAGS ${_lynx_x86_baseline_flags})
         set(LYNX_SCALAR_FLAGS ${_lynx_x86_baseline_flags} ${_lynx_no_vec_flags})
+        set(LYNX_X86_SHANI_FLAGS ${_lynx_x86_shani_flags})
         set(LYNX_SSSE3_FLAGS ${_lynx_x86_ssse3_flags})
         set(LYNX_AVX2_FLAGS ${_lynx_x86_avx2_flags})
         set(LYNX_AVX2_GFNI_FLAGS ${_lynx_x86_avx2_gfni_flags})
@@ -521,6 +560,8 @@ function(lynx_add_sources)
         set(_flags ${LYNX_BASELINE_FLAGS})
     elseif(ARG_ISA STREQUAL "SCALAR")
         set(_flags ${LYNX_SCALAR_FLAGS})
+    elseif(ARG_ISA STREQUAL "X86_SHANI")
+        set(_flags ${LYNX_X86_SHANI_FLAGS})
     elseif(ARG_ISA STREQUAL "SSSE3")
         set(_flags ${LYNX_SSSE3_FLAGS})
     elseif(ARG_ISA STREQUAL "AVX2")
@@ -811,6 +852,12 @@ if(LYNX_BUILD_TESTS)
     endif()
     add_test(NAME test_wave3_infra COMMAND test_wave3_infra)
 
+    if(LYNX_ARCH_X86_64)
+        target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_SSSE3_KERNELS=1)
+        if(LYNX_COMPILER_SUPPORTS_X86_SHANI)
+            target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_X86_SHANI=1)
+        endif()
+    endif()
     if(LYNX_ARCH_ARM64 AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_NEON_KERNELS=1)
         if(LYNX_COMPILER_SUPPORTS_ARM_SHA2)

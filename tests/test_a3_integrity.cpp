@@ -965,6 +965,86 @@ bool test_four_leaves() {
     for (unsigned i = 0; i < 4; ++i)
         if (std::memcmp(ptrs[i], dst[i] + 1, bytes) != 0) return false;
 
+#if defined(LYNX_HAS_X86_SHANI) && defined(LYNX_HAS_SSSE3_KERNELS)
+    if (lynx_internal::x86_has_shani()) {
+        for (unsigned blocks : {0u, 1u, 3u, 4u}) {
+            uint32_t sw[8][4], hw0[16], hw1[16];
+            for (unsigned r = 0; r < 8; ++r) {
+                for (unsigned l = 0; l < 4; ++l) {
+                    const uint32_t v = 0x1020304u * (4u * r + l + 1u);
+                    sw[r][l] = v;
+                    if (l < 2u) hw0[2u * r + l] = v;
+                    else        hw1[2u * r + (l - 2u)] = v;
+                }
+            }
+            integ::sha256_compress_x4_ssse3(sw, ptrs, blocks);
+            integ::sha256_x2_x86_shani(hw0, ptrs, blocks);
+            integ::sha256_x2_x86_shani(hw1, ptrs + 2, blocks);
+            for (unsigned r = 0; r < 8; ++r) {
+                if (hw0[2u * r + 0u] != sw[r][0] || hw0[2u * r + 1u] != sw[r][1] ||
+                    hw1[2u * r + 0u] != sw[r][2] || hw1[2u * r + 1u] != sw[r][3]) {
+                    return false;
+                }
+            }
+            for (unsigned i = 0; i < 4; ++i) {
+                uint32_t single[8];
+                for (unsigned r = 0; r < 8; ++r) single[r] = 0x1020304u * (4u * r + i + 1u);
+                integ::sha256_x86_shani(single, ptrs[i], blocks);
+                for (unsigned r = 0; r < 8; ++r) if (single[r] != sw[r][i]) return false;
+            }
+        }
+
+        /* FIPS 180-4 padding boundary & 16+2 (1..19 leaf) AVX-512 + SHA-NI split differential checks vs SCALAR! */
+        const std::size_t kPadLens[] = {
+            1u, 38u, 39u, 46u, 47u, 55u, 56u, 63u, 64u, 119u, 120u, 127u, 128u, 4096u, 65537u
+        };
+        std::vector<uint8_t> big_buf(65600u);
+        for (std::size_t i = 0u; i < big_buf.size(); ++i) {
+            big_buf[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        }
+        for (std::size_t cnt : {std::size_t(1u), std::size_t(2u), std::size_t(3u),
+                                std::size_t(12u), std::size_t(13u), std::size_t(16u),
+                                std::size_t(17u), std::size_t(18u), std::size_t(19u)}) {
+            uint64_t     gens[19]{};
+            lynx_range_t rgs[19]{};
+            lynx_ro_t    pls[19]{};
+            lynx_hash_t  ref_d[19]{}, auto_d[19]{};
+            lynx_leaf_t  lvs[19]{};
+            for (std::size_t i = 0u; i < cnt; ++i) {
+                const std::size_t L = kPadLens[(i + cnt) % (sizeof(kPadLens) / sizeof(kPadLens[0]))];
+                gens[i] = 10ULL + i;
+                rgs[i]  = {static_cast<uint32_t>(i), LYNX_STORED, 0u, static_cast<uint64_t>(L)};
+                pls[i]  = {big_buf.data() + (i % 7u), L};
+            }
+            if (integ::compute_leaf_digests_batch(wire, 77ULL, gens, rgs, pls, cnt, ref_d, LYNX_ISA_SCALAR) != LYNX_SUCCESS ||
+                integ::compute_leaf_digests_batch(wire, 77ULL, gens, rgs, pls, cnt, auto_d, LYNX_ISA_AUTO) != LYNX_SUCCESS) {
+                return false;
+            }
+            for (std::size_t i = 0u; i < cnt; ++i) {
+                if (std::memcmp(ref_d[i].bytes, auto_d[i].bytes, LYNX_HASH_BYTES) != 0) {
+                    return false;
+                }
+                lvs[i].generation = gens[i];
+                lvs[i].digest     = ref_d[i];
+            }
+            lynx_integrity_t bauth{};
+            bauth.struct_size = sizeof(bauth);
+            bauth.scheme      = LYNX_LEAF_SHA256;
+            bauth.stripe_id   = 77ULL;
+            bauth.generation  = 100ULL;
+            bauth.leaves      = lvs;
+            bauth.leaf_count  = cnt;
+            if (integ::verify_leaf_digests_for_isa(wire, &bauth, rgs, pls, cnt, LYNX_ISA_AUTO) != LYNX_SUCCESS ||
+                integ::verify_leaf_digests_for_isa(wire, &bauth, rgs, pls, cnt, LYNX_ISA_SCALAR) != LYNX_SUCCESS) {
+                return false;
+            }
+            lvs[cnt - 1u].digest.bytes[0] ^= 0x01u;
+            if (integ::verify_leaf_digests_for_isa(wire, &bauth, rgs, pls, cnt, LYNX_ISA_AUTO) != LYNX_INTEGRITY_FAILURE) {
+                return false;
+            }
+        }
+    }
+#endif
 #if defined(LYNX_HAS_ARM_SHA2)
     if (lynx_internal::arm_has_sha2()) {
         for (unsigned blocks : {0u, 1u, 3u, 4u}) {

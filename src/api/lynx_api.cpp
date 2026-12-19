@@ -3376,7 +3376,20 @@ LynxResult execute_ec_core(
             return LYNX_WORKSPACE_TOO_SMALL;
         }
 
-        if (exec->workers > 1u && ec->mode == LYNX_EC_BOUNDED_DISTANCE) {
+        const std::size_t need_ver_1t = lynx_clay::clay_engine_workspace_bytes(
+            &ceng, lynx_clay::CLAY_ENGINE_OP_VERIFY, 0u);
+        const std::size_t need_rs_1t = (erased_cnt == 1u)
+            ? lynx_clay::clay_engine_workspace_bytes(&ceng, lynx_clay::CLAY_ENGINE_OP_REPAIR_SINGLE, 0u)
+            : 0u;
+        const std::size_t need_dec_1t = (erased_cnt > 1u)
+            ? lynx_clay::clay_engine_workspace_bytes(&ceng, lynx_clay::CLAY_ENGINE_OP_DECODE, erased_cnt)
+            : 0u;
+        const bool can_fast_1t =
+            (exec->workers == 1u && need_ver_1t > 0u && sub_ws_bytes >= need_ver_1t &&
+             (erased_cnt == 0u ||
+              (erased_cnt == 1u && need_rs_1t > 0u && sub_ws_bytes >= need_rs_1t) ||
+              (erased_cnt > 1u && need_dec_1t > 0u && sub_ws_bytes >= need_dec_1t)));
+        if ((exec->workers > 1u || can_fast_1t) && ec->mode == LYNX_EC_BOUNDED_DISTANCE) {
             if (erased_cnt > plan->r) {
                 return LYNX_UNCORRECTABLE;
             }
@@ -3385,12 +3398,18 @@ LynxResult execute_ec_core(
                 for (uint32_t i = 0u; i < n; ++i) {
                     ec_in_ptrs[i] = (is_erased[i] != 0u) ? nullptr : staged_ptrs[i];
                 }
-                for (uint32_t j = 0u; j < erased_cnt; ++j) {
-                    ec_out_ptrs[j] = staged_ptrs[erased_nodes[j]];
+                if (exec->workers == 1u && erased_cnt == 1u) {
+                    mt_rc = lynx_clay::clay_engine_repair_single_shards(
+                        &ceng, erased_nodes[0], ec_in_ptrs, staged_ptrs[erased_nodes[0]],
+                        sub_bytes, sub_ws, sub_ws_bytes);
+                } else {
+                    for (uint32_t j = 0u; j < erased_cnt; ++j) {
+                        ec_out_ptrs[j] = staged_ptrs[erased_nodes[j]];
+                    }
+                    mt_rc = lynx_clay::clay_engine_decode_mt(
+                        &ceng, erased_nodes, erased_cnt, ec_in_ptrs, ec_out_ptrs,
+                        sub_bytes, exec, sub_ws, sub_ws_bytes);
                 }
-                mt_rc = lynx_clay::clay_engine_decode_mt(
-                    &ceng, erased_nodes, erased_cnt, ec_in_ptrs, ec_out_ptrs,
-                    sub_bytes, exec, sub_ws, sub_ws_bytes);
             }
             if (mt_rc != LYNX_SUCCESS) {
                 return mt_rc;

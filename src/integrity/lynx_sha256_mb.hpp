@@ -17,6 +17,11 @@
 namespace lynx_internal {
 namespace integrity {
 
+#if defined(LYNX_HAS_X86_SHANI)
+void sha256_x86_shani(uint32_t state[8], const uint8_t* data, std::size_t count) noexcept;
+void sha256_x2_x86_shani(uint32_t* state, const uint8_t* const data[], std::size_t count) noexcept;
+#endif
+
 #if defined(LYNX_HAS_SSSE3_KERNELS)
 void sha256_compress_x4_ssse3(
     uint32_t             state[8][4],

@@ -287,6 +287,18 @@ fn main() {
     if !is_msvc && target_arch == "x86_64" {
         let candidates = [
             SimdTier {
+                tier_key: "X86_SHANI",
+                lib_name: "lynx_isa_x86_shani",
+                macro_name: "LYNX_HAS_X86_SHANI",
+                required_flags: &["-msse3", "-mssse3", "-msha"],
+                extra_flags: &[
+                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
+                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
+                    "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
+                ],
+            },
+            SimdTier {
                 tier_key: "SSSE3",
                 lib_name: "lynx_isa_ssse3",
                 macro_name: "LYNX_HAS_SSSE3_KERNELS",

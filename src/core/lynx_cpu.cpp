@@ -72,9 +72,11 @@ uint32_t probe_x86_mask() noexcept {
     const bool has_avx     = (leaf1.ecx & (1u << 28u)) != 0u;
     uint64_t xcr0 = 0u;
     CpuidRegs leaf7{0u, 0u, 0u, 0u};
-    if (has_osxsave && has_avx && leaf0.eax >= 7u) {
-        xcr0  = xgetbv0();
+    if (leaf0.eax >= 7u) {
         leaf7 = cpuid_query(7u, 0u);
+        if (has_osxsave && has_avx) {
+            xcr0 = xgetbv0();
+        }
     }
     const CpuidRegs ext0 = cpuid_query(0x80000000u, 0u);
     CpuidRegs ext1{0u, 0u, 0u, 0u};
@@ -86,7 +88,7 @@ uint32_t probe_x86_mask() noexcept {
 #else
     constexpr bool kRequireMsvcArchBits = false;
 #endif
-    return compute_x86_mask_from_cpuid(
+    uint32_t mask = compute_x86_mask_from_cpuid(
         leaf0.eax,
         leaf1.ecx,
         xcr0,
@@ -95,14 +97,21 @@ uint32_t probe_x86_mask() noexcept {
         ext0.eax,
         ext1.ecx,
         kRequireMsvcArchBits);
+#if defined(LYNX_HAS_X86_SHANI)
+    if (compute_x86_shani_from_cpuid(leaf0.eax, leaf1.ecx, leaf7.ebx)) {
+        mask |= (1u << 28u);
+    }
+#endif
+    return mask;
 }
 
 #endif /* x86_64 */
 
 // The whole immutable probe result is published in one atomic word. No other
 // data is guarded by this cache, so relaxed access and duplicate probes are safe.
-constexpr uint32_t kArmSha2 = 1u << 30;
-constexpr uint32_t kArmSha3 = 1u << 29;
+constexpr uint32_t kArmSha2  = 1u << 30;
+constexpr uint32_t kArmSha3  = 1u << 29;
+constexpr uint32_t kX86ShaNi = 1u << 28;
 
 uint32_t probe_host_isa_mask() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -306,8 +315,22 @@ uint32_t compute_x86_mask_from_cpuid(
     return mask;
 }
 
-bool arm_has_sha2() noexcept { return (host_isa_mask() & kArmSha2) != 0; }
-bool arm_has_sha3() noexcept { return (host_isa_mask() & kArmSha3) != 0; }
+bool compute_x86_shani_from_cpuid(
+    uint32_t leaf0_eax,
+    uint32_t leaf1_ecx,
+    uint32_t leaf7_ebx) noexcept {
+    if (leaf0_eax < 7u) {
+        return false;
+    }
+    const bool has_sse3  = (leaf1_ecx & (1u << 0u)) != 0u;
+    const bool has_ssse3 = (leaf1_ecx & (1u << 9u)) != 0u;
+    const bool has_sha   = (leaf7_ebx & (1u << 29u)) != 0u;
+    return has_sse3 && has_ssse3 && has_sha;
+}
+
+bool arm_has_sha2() noexcept  { return (host_isa_mask() & kArmSha2) != 0; }
+bool arm_has_sha3() noexcept  { return (host_isa_mask() & kArmSha3) != 0; }
+bool x86_has_shani() noexcept { return (host_isa_mask() & kX86ShaNi) != 0; }
 
 bool isa_is_supported(LynxCpuIsa isa) noexcept {
     if (isa < LYNX_ISA_SCALAR || isa > LYNX_ISA_NEON) {

@@ -302,8 +302,10 @@ READELF_VERDEF_RE = re.compile(
 READELF_VERSYM_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+(.*)$")
 READELF_VERSYM_ENTRY_RE = re.compile(r"(\d+)(h?)\s*\(([^)]+)\)")
 
+X86_SHA256_RE = re.compile(r"^sha256(?:rnds2|msg1|msg2)$")
+
 VALID_TIERS = frozenset({
-    "BASELINE", "SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON", "ARM_SHA2", "ARM_SHA3",
+    "BASELINE", "SCALAR", "X86_SHANI", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON", "ARM_SHA2", "ARM_SHA3",
 })
 
 ARM_SIMD_TIERS = frozenset({"NEON", "ARM_SHA2", "ARM_SHA3"})
@@ -631,7 +633,7 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
         return f"forbidden literal tzcnt (f3 0f bc) in {tier} TU"
     if has_popcnt_raw or POPCNT_RE.match(mnem):
         return f"forbidden popcnt (f3 0f b8) in {tier} TU ('{mnem}')"
-    if MISC_NON_BASELINE_RE.match(mnem):
+    if MISC_NON_BASELINE_RE.match(mnem) and not (tier == "X86_SHANI" and X86_SHA256_RE.match(mnem)):
         return f"forbidden non-baseline extension '{mnem}' in {tier} TU"
     if FORBIDDEN_EXTENDED_SIMD_RE.match(mnem):
         return f"forbidden unauthorized SIMD extension '{mnem}' in {tier} TU"
@@ -660,15 +662,15 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
                 return f"forbidden XMM/MMX/SIMD instruction in strict {tier} TU ('{mnem}')"
         return None
 
-    if tier == "SSSE3":
+    if tier in ("SSSE3", "X86_SHANI"):
         if is_evex:
-            return "forbidden EVEX instruction in SSSE3 TU"
+            return f"forbidden EVEX instruction in {tier} TU"
         if is_vex or has_ymm or mnem.startswith("v"):
-            return f"forbidden VEX/AVX instruction in SSSE3 TU ('{mnem}')"
+            return f"forbidden VEX/AVX instruction in {tier} TU ('{mnem}')"
         if GFNI_RE.match(mnem) or SSE4_RE.match(mnem) or PCLMUL_RE.match(mnem) or FMA_F16C_RE.match(mnem):
-            return f"forbidden SSE4+/PCLMUL/GFNI/FMA instruction in SSSE3 TU ('{mnem}')"
+            return f"forbidden SSE4+/PCLMUL/GFNI/FMA instruction in {tier} TU ('{mnem}')"
         if mnem == "pextrw" and is_sse4_pextrw(raw):
-            return "forbidden SSE4.1 pextrw in SSSE3 TU"
+            return f"forbidden SSE4.1 pextrw in {tier} TU"
         return None
 
     if tier == "AVX2":
@@ -7804,6 +7806,7 @@ def parse_cmake_optional_arm_tiers(build_dir: Path) -> Set[str]:
         return disabled
     text = cache.read_text(encoding="utf-8", errors="replace")
     for var, tier in (
+        ("LYNX_COMPILER_SUPPORTS_X86_SHANI", "X86_SHANI"),
         ("LYNX_COMPILER_SUPPORTS_ARM_SHA2", "ARM_SHA2"),
         ("LYNX_COMPILER_SUPPORTS_ARM_SHA3", "ARM_SHA3"),
     ):
@@ -7815,6 +7818,23 @@ def parse_cmake_optional_arm_tiers(build_dir: Path) -> Set[str]:
 
 def run_self_test() -> int:
     failures: List[str] = []
+
+    if check_instruction("X86_SHANI", [0x0F, 0x38, 0xCB, 0xD1], "sha256rnds2", "sha256rnds2 %xmm0,%xmm1,%xmm2") is not None:
+        failures.append("X86_SHANI rejected sha256rnds2")
+    if check_instruction("X86_SHANI", [0x0F, 0x38, 0xCC, 0xC1], "sha256msg1", "sha256msg1 %xmm1,%xmm0") is not None:
+        failures.append("X86_SHANI rejected sha256msg1")
+    if check_instruction("X86_SHANI", [0x0F, 0x38, 0xCD, 0xC1], "sha256msg2", "sha256msg2 %xmm1,%xmm0") is not None:
+        failures.append("X86_SHANI rejected sha256msg2")
+    if check_instruction("SSSE3", [0x0F, 0x38, 0xCB, 0xD1], "sha256rnds2", "sha256rnds2 %xmm0,%xmm1,%xmm2") is None:
+        failures.append("SSSE3 accepted sha256rnds2")
+    if check_instruction("AVX512", [0x0F, 0x38, 0xCB, 0xD1], "sha256rnds2", "sha256rnds2 %xmm0,%xmm1,%xmm2") is None:
+        failures.append("AVX512 accepted sha256rnds2")
+    if check_instruction("X86_SHANI", [0x0F, 0x3A, 0xCC, 0xC1, 0x00], "sha1rnds4", "sha1rnds4 $0x0,%xmm1,%xmm0") is None:
+        failures.append("X86_SHANI accepted sha1rnds4")
+    if check_instruction("X86_SHANI", [0xC4, 0xE2, 0x79, 0x00, 0xC1], "vpshufb", "vpshufb %xmm1,%xmm0,%xmm0") is None:
+        failures.append("X86_SHANI accepted VEX vpshufb")
+    if check_instruction("X86_SHANI", [0x66, 0x0F, 0x3A, 0x22, 0xC0, 0x00], "pinsrd", "pinsrd $0x0,%eax,%xmm0") is None:
+        failures.append("X86_SHANI accepted SSE4.1 pinsrd")
 
     for hdr_bytes, expected in (
         (struct.pack("<II", 0xFEEDFACF, 0x0100000C), True),
@@ -10326,7 +10346,10 @@ def run_audit(args: argparse.Namespace) -> int:
     disabled_arm_tiers = parse_cmake_optional_arm_tiers(build_dir)
     expected_baseline = sorted(k for k, v in manifest.items() if v == "BASELINE")
     expected_scalar = sorted(k for k, v in manifest.items() if v == "SCALAR")
-    expected_x86_simd = sorted(k for k, v in manifest.items() if v not in ARM_SIMD_TIERS | {"BASELINE", "SCALAR"})
+    expected_x86_simd = sorted(
+        k for k, v in manifest.items()
+        if v not in ARM_SIMD_TIERS | {"BASELINE", "SCALAR"} and v not in disabled_arm_tiers
+    )
     expected_arm64_simd = sorted(
         k for k, v in manifest.items() if v in ARM_SIMD_TIERS and v not in disabled_arm_tiers
     )
