@@ -471,3 +471,15 @@ fn arm64_baseline_tu_emits_zero_fp_simd_eor3_or_lto_across_all_32_registers() {
     );
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+
+#[test]
+fn msvc_cl_hash_rejected_even_when_shell_escaped() {
+    assert!(
+        env_flag_guard::scrub_ambient_flags_with_mode("-O2 #define=1", true, true).is_err(),
+        "CL/_CL_ '#' syntax must be rejected before shlex comment stripping"
+    );
+    assert!(
+        env_flag_guard::scrub_ambient_flags_with_mode("-O2 -DNDEBUG", true, true).is_ok()
+    );
+}

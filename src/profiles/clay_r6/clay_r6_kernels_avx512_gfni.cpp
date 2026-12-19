@@ -1002,7 +1002,17 @@ struct GfniRows4 {
 
 template <int kIdx>
 inline __m512i gfni_mul_bcst(__m512i x, const uint64_t* kmat) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__) && (__clang_major__ < 19)
+    __m512i r;
+    __asm__(
+        "%{disp32%} vgf2p8affineqb $0, %c3(%1)%{1to8%}, %2, %0"
+        : "=v"(r)
+        : "r"(kmat),
+          "v"(x),
+          "i"(kIdx * 8),
+          "m"(*reinterpret_cast<const uint64_t (*)[14]>(kmat)));
+    return r;
+#elif defined(__GNUC__) || defined(__clang__)
     __m512i r;
     __asm__(
         "vgf2p8affineqb $0, %c3(%1)%{1to8%}, %2, %0"
@@ -1387,7 +1397,17 @@ LYNX_NOINLINE void gfni_rep2_dag_run_no_fence(
 
 template <int kIdx>
 LYNX_GFNI_FORCEINLINE __m512i gfni_mul_bcst27(__m512i x, const uint64_t* kmat) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__) && (__clang_major__ < 19)
+    __m512i r;
+    __asm__(
+        "%{disp32%} vgf2p8affineqb $0, %c3(%1)%{1to8%}, %2, %0"
+        : "=v"(r)
+        : "r"(kmat),
+          "v"(x),
+          "i"(kIdx * 8),
+          "m"(*reinterpret_cast<const uint64_t (*)[27]>(kmat)));
+    return r;
+#elif defined(__GNUC__) || defined(__clang__)
     __m512i r;
     __asm__(
         "vgf2p8affineqb $0, %c3(%1)%{1to8%}, %2, %0"

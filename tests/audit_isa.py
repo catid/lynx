@@ -702,6 +702,26 @@ def check_instruction(tier: str, raw: List[int], mnem: str, code: str) -> Option
     return f"unsupported audit tier '{tier}'"
 
 
+def is_llvm18_evex_gfni_bcast_disp8_bug(raw: List[int], mnem: str, code: str) -> bool:
+    """Detect LLVM <= 18 x86 MC EVEX disp8 CD8_Scale=1 bug on VGF2P8AFFINE* {1to*} broadcasts."""
+    if mnem.lower() not in ("vgf2p8affineqb", "vgf2p8affineinvqb") or "{1to" not in code:
+        return False
+    idx = strip_seg_addr(raw)
+    if idx + 7 > len(raw) or raw[idx] != 0x62:
+        return False
+    p2 = raw[idx + 3]
+    opcode = raw[idx + 4]
+    modrm = raw[idx + 5]
+    if (p2 & 0x10) == 0 or opcode not in (0xCE, 0xCF):
+        return False
+    if (modrm >> 6) != 0b01:
+        return False
+    disp_idx = idx + 7 if (modrm & 0x07) == 0x04 else idx + 6
+    if disp_idx >= len(raw):
+        return False
+    return raw[disp_idx] != 0
+
+
 def object_source_relpath(obj_path: Path, target_root: Path) -> str:
     rel = obj_path.relative_to(target_root).as_posix()
     if rel.endswith(".o"):
@@ -740,6 +760,12 @@ def audit_object(
         if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
             errors.append(f"{rel_label} ({tier}): weak/unique FUNC symbol: {line.strip()}")
             break
+
+    is_clang_le18 = False
+    if tier == "AVX512_GFNI":
+        comment_out = run_cmd(["readelf", "-p", ".comment", str(obj_path)])
+        if re.search(r"clang version (?:1[0-8]|[1-9])\.", comment_out):
+            is_clang_le18 = True
 
     dis = run_cmd(["objdump", "-dr", "--show-raw-insn", "--insn-width=16", str(obj_path)])
     insn_count = 0
@@ -784,6 +810,8 @@ def audit_object(
         insn_count += 1
         cur_list.append((addr, mnem, code, raw_code, line.strip()))
         reason = check_instruction(tier, raw, mnem, code)
+        if reason is None and is_clang_le18 and is_llvm18_evex_gfni_bcast_disp8_bug(raw, mnem, code):
+            reason = "LLVM <= 18 EVEX disp8 {1to*} VGF2P8AFFINE* CD8_Scale=1 mis-encoded broadcast offset"
         if reason is not None:
             bad_count += 1
             if bad_count <= 5:
@@ -7238,8 +7266,24 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
         return f"forbidden ARMv8.8-A FEAT_HBC branch in portable NEON TU ({mnem} {operands})"
     if ARM64_CSSC_GPR_MNEM_RE.match(base_m) and ARM64_GPR_OPERAND_RE.search(ops):
         return f"forbidden ARMv8.9-A FEAT_CSSC scalar GPR instruction in portable NEON TU ({mnem} {operands})"
-    if base_m in ("mrs", "msr") and ARM64_RNG_SYSREG_RE.search(ops):
-        return f"forbidden ARMv8.5-A FEAT_RNG system register access in portable NEON TU ({mnem} {operands})"
+    if base_m in ("sys", "sysl", "at", "tlbi", "cfp", "dvp", "cpp", "brb") or base_m.startswith("gcs"):
+        return f"forbidden raw/privileged system instruction in portable NEON TU ({mnem} {operands})"
+    if base_m == "dc":
+        dc_op = ops.split(",", 1)[0].strip()
+        if dc_op not in ("civac", "cvac", "cvau", "zva"):
+            return f"forbidden non-EL0/non-ARMv8.0-A data-cache maintenance op in portable NEON TU ({mnem} {operands})"
+    if base_m == "ic":
+        ic_op = ops.split(",", 1)[0].strip()
+        if ic_op != "ivau":
+            return f"forbidden non-EL0 instruction-cache maintenance op in portable NEON TU ({mnem} {operands})"
+    if base_m in ("mrs", "msr"):
+        if ARM64_RNG_SYSREG_RE.search(ops):
+            return f"forbidden ARMv8.5-A FEAT_RNG system register access in portable NEON TU ({mnem} {operands})"
+        if re.search(r"\bs[0-3]_[0-7]_c\d+_c\d+_[0-7]\b", ops) or re.search(
+            r"\b(?:zcr_el[0-3]|smcr_el[0-3]|svcr|id_aa64zfr0_el1|id_aa64smfr0_el1|dit|pan|uao|ssbs|tco|allint)\b",
+            ops,
+        ):
+            return f"forbidden extension/unnamed system register access in portable NEON TU ({mnem} {operands})"
     if FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
         return f"forbidden SVE/SME register operand in portable NEON TU ({mnem} {operands})"
     return None
@@ -8074,6 +8118,7 @@ def audit_mach_arm64_disassembly(
     count = 0
     bad = 0
     in_data = False
+    in_noncode_section = False
     cur_tier = default_tier
     cur_func = "<unnamed>"
     cur_list: List[Tuple[int, str, str, str, str]] = []
@@ -8083,8 +8128,27 @@ def audit_mach_arm64_disassembly(
 
     for line in dis.splitlines():
         s_line = line.strip()
-        if not s_line or s_line.startswith(("Disassembly of section", "(__TEXT,")):
+        if not s_line or "file format mach-o" in s_line.lower() or s_line.startswith("Archive :"):
+            continue
+        m_sec = re.search(r"(?:\(__TEXT,\s*|Disassembly of section __TEXT,)([A-Za-z0-9_.$]+)", s_line)
+        if m_sec or s_line.startswith(("Disassembly of section", "(__TEXT,", "Contents of (")):
             in_data = False
+            if m_sec:
+                sec_name = m_sec.group(1).lower()
+                in_noncode_section = sec_name.startswith((
+                    "__unwind_info",
+                    "__eh_frame",
+                    "__cstring",
+                    "__const",
+                    "__gcc_except_tab",
+                    "__ustring",
+                    "__objc_",
+                    "__literal",
+                ))
+            else:
+                in_noncode_section = not ("__text" in s_line.lower() or "__stub" in s_line.lower())
+            continue
+        if in_noncode_section:
             continue
         mh = SYM_HDR_RE.match(s_line)
         if mh:
@@ -10902,6 +10966,49 @@ def run_self_test() -> int:
     audit_mach_arm64_disassembly("probe.o", mach_madd_dis, "NEON", mach_madd_errs)
     if len(mach_madd_errs) != 2 or not all("hot-loop Q-register stack spill in _neon_mach_madd" in e for e in mach_madd_errs):
         failures.append(f"S3-P0-04 Mach-O madd Q-spill expected 2 _neon_mach_madd hits, got {mach_madd_errs}")
+
+    # ARM64 baseline/NEON dc/sys/sysreg hardening + Mach-O non-code __TEXT section filtering + LLVM-18 EVEX disp8 guard.
+    for bad_arm_m, bad_arm_ops in (
+        ("dc", "cvap, x0"),
+        ("dc", "cvadp, x0"),
+        ("dc", "gva, x0"),
+        ("dc", "gzva, x0"),
+        ("sys", "#3, c7, c12, #1, x0"),
+        ("sysl", "x0, #3, c7, c12, #1"),
+        ("mrs", "x0, s3_3_c2_c4_0"),
+        ("mrs", "x0, zcr_el1"),
+    ):
+        if check_arm64_neon_instruction(bad_arm_m, bad_arm_ops) is None:
+            failures.append(f"Expected {bad_arm_m} {bad_arm_ops} to be rejected in portable NEON TU")
+    if check_arm64_neon_instruction("dc", "civac, x0") is not None:
+        failures.append("Expected ARMv8.0-A dc civac, x0 to remain allowed in portable NEON TU")
+
+    mach_multisec_dis = (
+        "/tmp/liblynx.dylib:\tfile format mach-o arm64\n"
+        "Disassembly of section __TEXT,__text:\n"
+        "_ok_fn:\n"
+        "0000000000000000\teor\tv0.16b, v1.16b, v2.16b\n"
+        "0000000000000004\tret\n"
+        "Disassembly of section __TEXT,__unwind_info:\n"
+        "0000000000000100\tudf\t#0x1\n"
+    )
+    mach_ms_errs: List[str] = []
+    ms_cnt, ms_bad = audit_mach_arm64_disassembly("multisec.dylib", mach_multisec_dis, "NEON", mach_ms_errs)
+    if ms_cnt != 2 or ms_bad != 0 or mach_ms_errs:
+        failures.append(f"Mach-O multi-section filter expected (2, 0, []), got ({ms_cnt}, {ms_bad}, {mach_ms_errs})")
+
+    if not is_llvm18_evex_gfni_bcast_disp8_bug(
+        [0x62, 0x73, 0xA5, 0x58, 0xCE, 0x53, 0xA8, 0x00],
+        "vgf2p8affineqb",
+        "vgf2p8affineqb $0x0,-0x2c0(%rbx){1to8},%zmm11,%zmm10",
+    ):
+        failures.append("Expected LLVM-18 EVEX disp8 {1to8} vgf2p8affineqb bug byte sequence to be flagged")
+    if is_llvm18_evex_gfni_bcast_disp8_bug(
+        [0x62, 0xF3, 0xFD, 0x58, 0xCE, 0x87, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+        "vgf2p8affineqb",
+        "vgf2p8affineqb $0x0,0x8(%rdi){1to8},%zmm0,%zmm0",
+    ):
+        failures.append("Expected disp32 {1to8} vgf2p8affineqb byte sequence NOT to be flagged")
 
     if failures:
         print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)

@@ -32,6 +32,15 @@ inline __mmask64 avx512_gfni_tail_mask(std::size_t rem) noexcept {
     return static_cast<__mmask64>((UINT64_C(1) << rem) - UINT64_C(1));
 }
 
+/* Prevent LLVM <= 18 from folding non-zero offsets into EVEX disp8 VGF2P8AFFINEQB {1to8}
+ * (LLVM <= 18 MC encodes VGF2P8AFFINE* broadcast disp8 with CD8_Scale=1 instead of 8). */
+LYNX_AVX512G_FORCEINLINE __m512i avx512_gfni_bcast_i64(int64_t v) noexcept {
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm512_set1_epi64(v);
+}
+
 LYNX_AVX512G_FORCEINLINE __m512i avx512_gfni_bcast512(uint8_t c) noexcept {
     return _mm512_set1_epi64(static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]));
 }
@@ -904,7 +913,7 @@ LYNX_NOINLINE void avx512_gfni_gf16_rx1_col(
 
 /* 4-row x 128 B strip IN-REGISTER accumulator GF(2^16) kernel (17 ZMMs -> 0 spills on GCC & Clang, 0 stack acc RMWs!). */
 inline __m512i avx512_gfni_mul_mat64(__m512i x, const uint64_t* m64) noexcept {
-    return _mm512_gf2p8affine_epi64_epi8(x, _mm512_set1_epi64(static_cast<long long>(*m64)), 0);
+    return _mm512_gf2p8affine_epi64_epi8(x, avx512_gfni_bcast_i64(static_cast<int64_t>(*m64)), 0);
 }
 
 template <bool Acc>
@@ -2286,46 +2295,46 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_256b_leaf(
 
                 const uint64_t* const kc = ck[col] + 3u * RowBase;
                 {
-                    const __m512i m0  = _mm512_set1_epi64(static_cast<long long>(kc[0]));
+                    const __m512i m0  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[0]));
                     const __m512i t0a = _mm512_gf2p8affine_epi64_epi8(x0_a, m0, 0);
                     const __m512i t0b = _mm512_gf2p8affine_epi64_epi8(x0_b, m0, 0);
-                    const __m512i m1  = _mm512_set1_epi64(static_cast<long long>(kc[1]));
+                    const __m512i m1  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[1]));
                     rl0_a = _mm512_ternarylogic_epi32(rl0_a, t0a, _mm512_gf2p8affine_epi64_epi8(x1_a, m1, 0), 0x96);
                     rl0_b = _mm512_ternarylogic_epi32(rl0_b, t0b, _mm512_gf2p8affine_epi64_epi8(x1_b, m1, 0), 0x96);
-                    const __m512i m2  = _mm512_set1_epi64(static_cast<long long>(kc[2]));
+                    const __m512i m2  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[2]));
                     rh0_a = _mm512_ternarylogic_epi32(rh0_a, t0a, _mm512_gf2p8affine_epi64_epi8(x01_a, m2, 0), 0x96);
                     rh0_b = _mm512_ternarylogic_epi32(rh0_b, t0b, _mm512_gf2p8affine_epi64_epi8(x01_b, m2, 0), 0x96);
                 }
                 if constexpr (Rows >= 2u) {
-                    const __m512i m0  = _mm512_set1_epi64(static_cast<long long>(kc[3]));
+                    const __m512i m0  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[3]));
                     const __m512i t0a = _mm512_gf2p8affine_epi64_epi8(x0_a, m0, 0);
                     const __m512i t0b = _mm512_gf2p8affine_epi64_epi8(x0_b, m0, 0);
-                    const __m512i m1  = _mm512_set1_epi64(static_cast<long long>(kc[4]));
+                    const __m512i m1  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[4]));
                     rl1_a = _mm512_ternarylogic_epi32(rl1_a, t0a, _mm512_gf2p8affine_epi64_epi8(x1_a, m1, 0), 0x96);
                     rl1_b = _mm512_ternarylogic_epi32(rl1_b, t0b, _mm512_gf2p8affine_epi64_epi8(x1_b, m1, 0), 0x96);
-                    const __m512i m2  = _mm512_set1_epi64(static_cast<long long>(kc[5]));
+                    const __m512i m2  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[5]));
                     rh1_a = _mm512_ternarylogic_epi32(rh1_a, t0a, _mm512_gf2p8affine_epi64_epi8(x01_a, m2, 0), 0x96);
                     rh1_b = _mm512_ternarylogic_epi32(rh1_b, t0b, _mm512_gf2p8affine_epi64_epi8(x01_b, m2, 0), 0x96);
                 }
                 if constexpr (Rows >= 3u) {
-                    const __m512i m0  = _mm512_set1_epi64(static_cast<long long>(kc[6]));
+                    const __m512i m0  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[6]));
                     const __m512i t0a = _mm512_gf2p8affine_epi64_epi8(x0_a, m0, 0);
                     const __m512i t0b = _mm512_gf2p8affine_epi64_epi8(x0_b, m0, 0);
-                    const __m512i m1  = _mm512_set1_epi64(static_cast<long long>(kc[7]));
+                    const __m512i m1  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[7]));
                     rl2_a = _mm512_ternarylogic_epi32(rl2_a, t0a, _mm512_gf2p8affine_epi64_epi8(x1_a, m1, 0), 0x96);
                     rl2_b = _mm512_ternarylogic_epi32(rl2_b, t0b, _mm512_gf2p8affine_epi64_epi8(x1_b, m1, 0), 0x96);
-                    const __m512i m2  = _mm512_set1_epi64(static_cast<long long>(kc[8]));
+                    const __m512i m2  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[8]));
                     rh2_a = _mm512_ternarylogic_epi32(rh2_a, t0a, _mm512_gf2p8affine_epi64_epi8(x01_a, m2, 0), 0x96);
                     rh2_b = _mm512_ternarylogic_epi32(rh2_b, t0b, _mm512_gf2p8affine_epi64_epi8(x01_b, m2, 0), 0x96);
                 }
                 if constexpr (Rows >= 4u) {
-                    const __m512i m0  = _mm512_set1_epi64(static_cast<long long>(kc[9]));
+                    const __m512i m0  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[9]));
                     const __m512i t0a = _mm512_gf2p8affine_epi64_epi8(x0_a, m0, 0);
                     const __m512i t0b = _mm512_gf2p8affine_epi64_epi8(x0_b, m0, 0);
-                    const __m512i m1  = _mm512_set1_epi64(static_cast<long long>(kc[10]));
+                    const __m512i m1  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[10]));
                     rl3_a = _mm512_ternarylogic_epi32(rl3_a, t0a, _mm512_gf2p8affine_epi64_epi8(x1_a, m1, 0), 0x96);
                     rl3_b = _mm512_ternarylogic_epi32(rl3_b, t0b, _mm512_gf2p8affine_epi64_epi8(x1_b, m1, 0), 0x96);
-                    const __m512i m2  = _mm512_set1_epi64(static_cast<long long>(kc[11]));
+                    const __m512i m2  = avx512_gfni_bcast_i64(static_cast<int64_t>(kc[11]));
                     rh3_a = _mm512_ternarylogic_epi32(rh3_a, t0a, _mm512_gf2p8affine_epi64_epi8(x01_a, m2, 0), 0x96);
                     rh3_b = _mm512_ternarylogic_epi32(rh3_b, t0b, _mm512_gf2p8affine_epi64_epi8(x01_b, m2, 0), 0x96);
                 }
@@ -3840,26 +3849,26 @@ LYNX_NOINLINE void avx512_gfni_lrc_fused_1pass_k64_leaf(
                     locb = _mm512_ternarylogic_epi32(locb, a1, b1, 0x96);
                 }
                 {
-                    const __m512i ma = _mm512_set1_epi64(mat64[0u * 64u + col]);
-                    const __m512i mb = _mm512_set1_epi64(mat64[0u * 64u + col + 1u]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[0u * 64u + col]);
+                    const __m512i mb = avx512_gfni_bcast_i64(mat64[0u * 64u + col + 1u]);
                     g0a = _mm512_ternarylogic_epi32(g0a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0), _mm512_gf2p8affine_epi64_epi8(b0, mb, 0), 0x96);
                     g0b = _mm512_ternarylogic_epi32(g0b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0), _mm512_gf2p8affine_epi64_epi8(b1, mb, 0), 0x96);
                 }
                 if constexpr (Rows >= 2u) {
-                    const __m512i ma = _mm512_set1_epi64(mat64[1u * 64u + col]);
-                    const __m512i mb = _mm512_set1_epi64(mat64[1u * 64u + col + 1u]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[1u * 64u + col]);
+                    const __m512i mb = avx512_gfni_bcast_i64(mat64[1u * 64u + col + 1u]);
                     g1a = _mm512_ternarylogic_epi32(g1a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0), _mm512_gf2p8affine_epi64_epi8(b0, mb, 0), 0x96);
                     g1b = _mm512_ternarylogic_epi32(g1b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0), _mm512_gf2p8affine_epi64_epi8(b1, mb, 0), 0x96);
                 }
                 if constexpr (Rows >= 3u) {
-                    const __m512i ma = _mm512_set1_epi64(mat64[2u * 64u + col]);
-                    const __m512i mb = _mm512_set1_epi64(mat64[2u * 64u + col + 1u]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[2u * 64u + col]);
+                    const __m512i mb = avx512_gfni_bcast_i64(mat64[2u * 64u + col + 1u]);
                     g2a = _mm512_ternarylogic_epi32(g2a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0), _mm512_gf2p8affine_epi64_epi8(b0, mb, 0), 0x96);
                     g2b = _mm512_ternarylogic_epi32(g2b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0), _mm512_gf2p8affine_epi64_epi8(b1, mb, 0), 0x96);
                 }
                 if constexpr (Rows >= 4u) {
-                    const __m512i ma = _mm512_set1_epi64(mat64[3u * 64u + col]);
-                    const __m512i mb = _mm512_set1_epi64(mat64[3u * 64u + col + 1u]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[3u * 64u + col]);
+                    const __m512i mb = avx512_gfni_bcast_i64(mat64[3u * 64u + col + 1u]);
                     g3a = _mm512_ternarylogic_epi32(g3a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0), _mm512_gf2p8affine_epi64_epi8(b0, mb, 0), 0x96);
                     g3b = _mm512_ternarylogic_epi32(g3b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0), _mm512_gf2p8affine_epi64_epi8(b1, mb, 0), 0x96);
                 }
@@ -3872,22 +3881,22 @@ LYNX_NOINLINE void avx512_gfni_lrc_fused_1pass_k64_leaf(
                     locb = _mm512_xor_si512(locb, a1);
                 }
                 {
-                    const __m512i ma = _mm512_set1_epi64(mat64[0u * 64u + col]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[0u * 64u + col]);
                     g0a = _mm512_xor_si512(g0a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0));
                     g0b = _mm512_xor_si512(g0b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0));
                 }
                 if constexpr (Rows >= 2u) {
-                    const __m512i ma = _mm512_set1_epi64(mat64[1u * 64u + col]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[1u * 64u + col]);
                     g1a = _mm512_xor_si512(g1a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0));
                     g1b = _mm512_xor_si512(g1b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0));
                 }
                 if constexpr (Rows >= 3u) {
-                    const __m512i ma = _mm512_set1_epi64(mat64[2u * 64u + col]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[2u * 64u + col]);
                     g2a = _mm512_xor_si512(g2a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0));
                     g2b = _mm512_xor_si512(g2b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0));
                 }
                 if constexpr (Rows >= 4u) {
-                    const __m512i ma = _mm512_set1_epi64(mat64[3u * 64u + col]);
+                    const __m512i ma = avx512_gfni_bcast_i64(mat64[3u * 64u + col]);
                     g3a = _mm512_xor_si512(g3a, _mm512_gf2p8affine_epi64_epi8(a0, ma, 0));
                     g3b = _mm512_xor_si512(g3b, _mm512_gf2p8affine_epi64_epi8(a1, ma, 0));
                 }
@@ -3934,10 +3943,10 @@ LYNX_NOINLINE void avx512_gfni_lrc_fused_1pass_k64_leaf(
             for (std::size_t s = 0u; s < sz; ++s, ++col) {
                 const __m512i a = _mm512_maskz_loadu_epi8(m, data_in[col] + off);
                 if constexpr (kDoLocals) loc = (s == 0u) ? a : _mm512_xor_si512(loc, a);
-                g0 = _mm512_xor_si512(g0, _mm512_gf2p8affine_epi64_epi8(a, _mm512_set1_epi64(mat64[0u * 64u + col]), 0));
-                if constexpr (Rows >= 2u) g1 = _mm512_xor_si512(g1, _mm512_gf2p8affine_epi64_epi8(a, _mm512_set1_epi64(mat64[1u * 64u + col]), 0));
-                if constexpr (Rows >= 3u) g2 = _mm512_xor_si512(g2, _mm512_gf2p8affine_epi64_epi8(a, _mm512_set1_epi64(mat64[2u * 64u + col]), 0));
-                if constexpr (Rows >= 4u) g3 = _mm512_xor_si512(g3, _mm512_gf2p8affine_epi64_epi8(a, _mm512_set1_epi64(mat64[3u * 64u + col]), 0));
+                g0 = _mm512_xor_si512(g0, _mm512_gf2p8affine_epi64_epi8(a, avx512_gfni_bcast_i64(mat64[0u * 64u + col]), 0));
+                if constexpr (Rows >= 2u) g1 = _mm512_xor_si512(g1, _mm512_gf2p8affine_epi64_epi8(a, avx512_gfni_bcast_i64(mat64[1u * 64u + col]), 0));
+                if constexpr (Rows >= 3u) g2 = _mm512_xor_si512(g2, _mm512_gf2p8affine_epi64_epi8(a, avx512_gfni_bcast_i64(mat64[2u * 64u + col]), 0));
+                if constexpr (Rows >= 4u) g3 = _mm512_xor_si512(g3, _mm512_gf2p8affine_epi64_epi8(a, avx512_gfni_bcast_i64(mat64[3u * 64u + col]), 0));
             }
             if constexpr (kDoLocals) _mm512_mask_storeu_epi8(local_out[g] + off, m, loc);
         }

@@ -289,6 +289,9 @@ pub fn scrub_ambient_flags_with_mode(
     shell_escaped: bool,
     is_msvc_cl_env: bool,
 ) -> Result<String, &'static str> {
+    if is_msvc_cl_env && val.contains('#') {
+        return Err("MSVC CL/# response-value syntax rejected in ambient flags");
+    }
     let toks = if shell_escaped {
         tokenize_shlex_strict(val)?
     } else {

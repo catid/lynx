@@ -26,6 +26,13 @@ inline __m512i avx512_gfni_bcast512(uint8_t c) noexcept {
     return _mm512_set1_epi64(static_cast<int64_t>(lynx_internal::kGf8Tables.mul_mat_11d[c]));
 }
 
+inline __m512i clay_avx512g_bcast_i64(int64_t v) noexcept {
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm512_set1_epi64(v);
+}
+
 inline void avx512_gfni_scale_one(
     uint8_t*       out,
     const uint8_t* src,
@@ -2912,26 +2919,26 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512_gfni(
                         const __m512i x0b = _mm512_loadu_si512(m_ptrs[c] + i + 64u);
                         const __m512i x1a = _mm512_loadu_si512(m_ptrs[c + 1u] + i);
                         const __m512i x1b = _mm512_loadu_si512(m_ptrs[c + 1u] + i + 64u);
-                        const __m512i c00 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][0])), c10 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c + 1u][0]));
+                        const __m512i c00 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][0])), c10 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c + 1u][0]));
                         a0a = _mm512_ternarylogic_epi32(a0a, _mm512_gf2p8affine_epi64_epi8(x0a, c00, 0), _mm512_gf2p8affine_epi64_epi8(x1a, c10, 0), 0x96);
                         a0b = _mm512_ternarylogic_epi32(a0b, _mm512_gf2p8affine_epi64_epi8(x0b, c00, 0), _mm512_gf2p8affine_epi64_epi8(x1b, c10, 0), 0x96);
-                        const __m512i c01 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][1])), c11 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c + 1u][1]));
+                        const __m512i c01 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][1])), c11 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c + 1u][1]));
                         a1a = _mm512_ternarylogic_epi32(a1a, _mm512_gf2p8affine_epi64_epi8(x0a, c01, 0), _mm512_gf2p8affine_epi64_epi8(x1a, c11, 0), 0x96);
                         a1b = _mm512_ternarylogic_epi32(a1b, _mm512_gf2p8affine_epi64_epi8(x0b, c01, 0), _mm512_gf2p8affine_epi64_epi8(x1b, c11, 0), 0x96);
-                        const __m512i c02 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][2])), c12 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c + 1u][2]));
+                        const __m512i c02 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][2])), c12 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c + 1u][2]));
                         a2a = _mm512_ternarylogic_epi32(a2a, _mm512_gf2p8affine_epi64_epi8(x0a, c02, 0), _mm512_gf2p8affine_epi64_epi8(x1a, c12, 0), 0x96);
                         a2b = _mm512_ternarylogic_epi32(a2b, _mm512_gf2p8affine_epi64_epi8(x0b, c02, 0), _mm512_gf2p8affine_epi64_epi8(x1b, c12, 0), 0x96);
-                        const __m512i c03 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][3])), c13 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c + 1u][3]));
+                        const __m512i c03 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][3])), c13 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c + 1u][3]));
                         a3a = _mm512_ternarylogic_epi32(a3a, _mm512_gf2p8affine_epi64_epi8(x0a, c03, 0), _mm512_gf2p8affine_epi64_epi8(x1a, c13, 0), 0x96);
                         a3b = _mm512_ternarylogic_epi32(a3b, _mm512_gf2p8affine_epi64_epi8(x0b, c03, 0), _mm512_gf2p8affine_epi64_epi8(x1b, c13, 0), 0x96);
                     }
                     if (c < m_cnt) {
                         const __m512i x0a = _mm512_loadu_si512(m_ptrs[c] + i);
                         const __m512i x0b = _mm512_loadu_si512(m_ptrs[c] + i + 64u);
-                        const __m512i c0 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][0]));
-                        const __m512i c1 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][1]));
-                        const __m512i c2 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][2]));
-                        const __m512i c3 = _mm512_set1_epi64(static_cast<int64_t>(m_m64[c][3]));
+                        const __m512i c0 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][0]));
+                        const __m512i c1 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][1]));
+                        const __m512i c2 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][2]));
+                        const __m512i c3 = clay_avx512g_bcast_i64(static_cast<int64_t>(m_m64[c][3]));
                         a0a = _mm512_xor_si512(a0a, _mm512_gf2p8affine_epi64_epi8(x0a, c0, 0));
                         a0b = _mm512_xor_si512(a0b, _mm512_gf2p8affine_epi64_epi8(x0b, c0, 0));
                         a1a = _mm512_xor_si512(a1a, _mm512_gf2p8affine_epi64_epi8(x0a, c1, 0));
@@ -2942,22 +2949,22 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512_gfni(
                         a3b = _mm512_xor_si512(a3b, _mm512_gf2p8affine_epi64_epi8(x0b, c3, 0));
                     }
                     for (std::size_t k = 0u; k < s_cnt[0]; ++k) {
-                        const __m512i cw = _mm512_set1_epi64(static_cast<int64_t>(s_m64[0][k]));
+                        const __m512i cw = clay_avx512g_bcast_i64(static_cast<int64_t>(s_m64[0][k]));
                         a0a = _mm512_xor_si512(a0a, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[0][k] + i), cw, 0));
                         a0b = _mm512_xor_si512(a0b, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[0][k] + i + 64u), cw, 0));
                     }
                     for (std::size_t k = 0u; k < s_cnt[1]; ++k) {
-                        const __m512i cw = _mm512_set1_epi64(static_cast<int64_t>(s_m64[1][k]));
+                        const __m512i cw = clay_avx512g_bcast_i64(static_cast<int64_t>(s_m64[1][k]));
                         a1a = _mm512_xor_si512(a1a, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[1][k] + i), cw, 0));
                         a1b = _mm512_xor_si512(a1b, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[1][k] + i + 64u), cw, 0));
                     }
                     for (std::size_t k = 0u; k < s_cnt[2]; ++k) {
-                        const __m512i cw = _mm512_set1_epi64(static_cast<int64_t>(s_m64[2][k]));
+                        const __m512i cw = clay_avx512g_bcast_i64(static_cast<int64_t>(s_m64[2][k]));
                         a2a = _mm512_xor_si512(a2a, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[2][k] + i), cw, 0));
                         a2b = _mm512_xor_si512(a2b, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[2][k] + i + 64u), cw, 0));
                     }
                     for (std::size_t k = 0u; k < s_cnt[3]; ++k) {
-                        const __m512i cw = _mm512_set1_epi64(static_cast<int64_t>(s_m64[3][k]));
+                        const __m512i cw = clay_avx512g_bcast_i64(static_cast<int64_t>(s_m64[3][k]));
                         a3a = _mm512_xor_si512(a3a, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[3][k] + i), cw, 0));
                         a3b = _mm512_xor_si512(a3b, _mm512_gf2p8affine_epi64_epi8(_mm512_loadu_si512(s_ptrs[3][k] + i + 64u), cw, 0));
                     }
