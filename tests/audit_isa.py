@@ -1412,6 +1412,10 @@ def _classify_x86_inner_simd_loop(
     exact_in: Sequence[Dict[str, Optional[Tuple[str, int]]]],
     const_in: Sequence[Dict[str, Optional[int]]],
     in_sets: Sequence[Set[str]],
+    ub_out: Optional[Sequence[Optional[Dict[str, int]]]] = None,
+    ub_slots_out: Optional[Sequence[Optional[Dict[Tuple[str, int], int]]]] = None,
+    span_out: Optional[Sequence[Optional[Dict[str, Tuple[FrozenSet[str], int]]]]] = None,
+    span_slots_out: Optional[Sequence[Optional[Dict[Tuple[str, int], Tuple[FrozenSet[str], int]]]]] = None,
 ) -> str:
     """3-valued fail-closed classifier for an inner x86 SIMD loop:
     - 'SHORT'     : proven <= 16 trips (MUST NEVER suppress enclosing outer loop)
@@ -1538,18 +1542,58 @@ def _classify_x86_inner_simd_loop(
                 continue
             o_ind = omap.get(creg)
             ofmap = orig_first_out[p]
+            ub_p = ub_out[p] if ub_out is not None else None
+            ubs_p = ub_slots_out[p] if ub_slots_out is not None else None
+            sp_p = span_out[p] if span_out is not None else None
+            sps_p = span_slots_out[p] if span_slots_out is not None else None
             if tkind == "CONST":
                 bound = cmp_target[1]
                 if bound > 0 and step > 0 and (bound // step) <= 16:
                     p_classes.append("SHORT")
-                elif bound == 0 and step < 0 and o_ind is not None and bool(o_ind):
-                    p_classes.append("RUNTIME")
+                elif bound == 0 and step < 0:
+                    u_ind = ub_p.get(creg) if ub_p is not None else None
+                    if u_ind is not None and (u_ind // (-step)) <= 16:
+                        p_classes.append("SHORT")
+                    elif o_ind is not None and bool(o_ind):
+                        p_classes.append("RUNTIME")
+                    else:
+                        p_classes.append("UNCERTAIN")
                 else:
                     p_classes.append("UNCERTAIN")
             elif tkind == "REG":
                 inv_reg = cmp_target[1]
                 o_end = omap.get(inv_reg)
-                if o_ind is not None and o_end is not None and bool(o_ind ^ o_end):
+                u_end = ub_p.get(inv_reg) if ub_p is not None else None
+                sp_end = sp_p.get(inv_reg) if sp_p is not None else None
+                sp_ind = sp_p.get(creg) if sp_p is not None else None
+                ind_o = o_ind if o_ind is not None else (ofmap.get(creg) if ofmap is not None else None)
+                if (
+                    u_end is not None
+                    and step > 0
+                    and (u_end // step) <= 16
+                    and (
+                        (const_out[p].get(creg) is not None and const_out[p][creg] >= 0)  # type: ignore[operator]
+                        or (ub_p is not None and creg in ub_p)
+                    )
+                ):
+                    p_classes.append("SHORT")
+                elif (
+                    sp_end is not None
+                    and step > 0
+                    and ind_o is not None
+                    and sp_end[0] == ind_o
+                    and (sp_end[1] // step) <= 16
+                ):
+                    p_classes.append("SHORT")
+                elif (
+                    sp_ind is not None
+                    and step < 0
+                    and o_end is not None
+                    and sp_ind[0] == o_end
+                    and (sp_ind[1] // (-step)) <= 16
+                ):
+                    p_classes.append("SHORT")
+                elif o_ind is not None and o_end is not None and bool(o_ind ^ o_end):
                     p_classes.append("RUNTIME")
                 elif o_end is not None and bool(o_end) and o_ind is None and ofmap is not None:
                     f_ind = ofmap.get(creg)
@@ -1563,7 +1607,37 @@ def _classify_x86_inner_simd_loop(
                 skey = cmp_target[1]
                 osmap = orig_slots_out[p]
                 o_end = osmap.get(skey) if osmap is not None else None
-                if o_ind is not None and o_end is not None and bool(o_ind ^ o_end):
+                u_end = ubs_p.get(skey) if ubs_p is not None else None
+                sp_end = sps_p.get(skey) if sps_p is not None else None
+                sp_ind = sp_p.get(creg) if sp_p is not None else None
+                ind_o = o_ind if o_ind is not None else (ofmap.get(creg) if ofmap is not None else None)
+                if (
+                    u_end is not None
+                    and step > 0
+                    and (u_end // step) <= 16
+                    and (
+                        (const_out[p].get(creg) is not None and const_out[p][creg] >= 0)  # type: ignore[operator]
+                        or (ub_p is not None and creg in ub_p)
+                    )
+                ):
+                    p_classes.append("SHORT")
+                elif (
+                    sp_end is not None
+                    and step > 0
+                    and ind_o is not None
+                    and sp_end[0] == ind_o
+                    and (sp_end[1] // step) <= 16
+                ):
+                    p_classes.append("SHORT")
+                elif (
+                    sp_ind is not None
+                    and step < 0
+                    and o_end is not None
+                    and sp_ind[0] == o_end
+                    and (sp_ind[1] // (-step)) <= 16
+                ):
+                    p_classes.append("SHORT")
+                elif o_ind is not None and o_end is not None and bool(o_ind ^ o_end):
                     p_classes.append("RUNTIME")
                 elif o_end is not None and bool(o_end) and o_ind is None and ofmap is not None:
                     f_ind = ofmap.get(creg)
@@ -2453,13 +2527,24 @@ def scan_avx512_hot_loop_zmm_spills(
         orig_slots_out: List[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]] = [None] * n
         orig_first_out: List[Optional[Dict[str, Optional[FrozenSet[str]]]]] = [None] * n
         orig_first_slots_out: List[Optional[Dict[Tuple[str, int], Optional[FrozenSet[str]]]]] = [None] * n
+        _UB_MAX = 0x10000000
         ub_in: List[Optional[Dict[str, int]]] = [None] * n
+        ub_out: List[Optional[Dict[str, int]]] = [None] * n
+        ub_slots_in: List[Optional[Dict[Tuple[str, int], int]]] = [None] * n
+        ub_slots_out: List[Optional[Dict[Tuple[str, int], int]]] = [None] * n
+        span_in: List[Optional[Dict[str, Tuple[FrozenSet[str], int]]]] = [None] * n
+        span_out: List[Optional[Dict[str, Tuple[FrozenSet[str], int]]]] = [None] * n
+        span_slots_in: List[Optional[Dict[Tuple[str, int], Tuple[FrozenSet[str], int]]]] = [None] * n
+        span_slots_out: List[Optional[Dict[Tuple[str, int], Tuple[FrozenSet[str], int]]]] = [None] * n
 
         diff64_in[0] = {}
         diff32_in[0] = {}
         orig_in[0] = {g: (frozenset() if g == "rsp" else frozenset({f"arg:{g}"})) for g in aff_gprs}
         orig_slots_in[0] = {}
         ub_in[0] = {}
+        ub_slots_in[0] = {}
+        span_in[0] = {}
+        span_slots_in[0] = {}
 
         # Compute exact CFG dominators via integer bitmasks so natural loops use true
         # dominating back-edges (`h dom u`) rather than crude address comparisons (which
@@ -2611,25 +2696,25 @@ def scan_avx512_hot_loop_zmm_spills(
                 def _add_cmp_small_bound(jcc_m: str, node: Tuple, imm_v: int, c32: bool) -> None:
                     imm_u = (imm_v & 0xFFFFFFFF) if c32 else (imm_v & 0xFFFFFFFFFFFFFFFF)
                     imm_s = _to_s32(imm_v) if c32 else _to_s64(imm_v)
-                    if jcc_m in ("ja", "jnbe") and fall_succ >= 0 and 1 <= imm_u <= 16:
+                    if jcc_m in ("ja", "jnbe") and fall_succ >= 0 and 1 <= imm_u <= _UB_MAX:
                         small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
-                    elif jcc_m in ("jae", "jnb", "jnc") and fall_succ >= 0 and 2 <= imm_u <= 17:
+                    elif jcc_m in ("jae", "jnb", "jnc") and fall_succ >= 0 and 2 <= imm_u <= (_UB_MAX + 1):
                         small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u - 1))
-                    elif jcc_m in ("jg", "jnle") and fall_succ >= 0 and 1 <= imm_s <= 16:
+                    elif jcc_m in ("jg", "jnle") and fall_succ >= 0 and 1 <= imm_s <= _UB_MAX:
                         small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s))
-                    elif jcc_m in ("jge", "jnl") and fall_succ >= 0 and 2 <= imm_s <= 17:
+                    elif jcc_m in ("jge", "jnl") and fall_succ >= 0 and 2 <= imm_s <= (_UB_MAX + 1):
                         small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_s - 1))
-                    elif jcc_m in ("jbe", "jna") and 1 <= imm_u <= 16:
+                    elif jcc_m in ("jbe", "jna") and 1 <= imm_u <= _UB_MAX:
                         small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
-                    elif jcc_m in ("jb", "jnae", "jc") and 2 <= imm_u <= 17:
+                    elif jcc_m in ("jb", "jnae", "jc") and 2 <= imm_u <= (_UB_MAX + 1):
                         small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u - 1))
-                    elif jcc_m in ("jle", "jng") and 1 <= imm_s <= 16:
+                    elif jcc_m in ("jle", "jng") and 1 <= imm_s <= _UB_MAX:
                         small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s))
-                    elif jcc_m in ("jl", "jnge") and 2 <= imm_s <= 17:
+                    elif jcc_m in ("jl", "jnge") and 2 <= imm_s <= (_UB_MAX + 1):
                         small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_s - 1))
-                    elif jcc_m in ("je", "jz") and 1 <= imm_u <= 16:
+                    elif jcc_m in ("je", "jz") and 1 <= imm_u <= _UB_MAX:
                         small_bound_edge_info.setdefault(idx, []).append((tgt_succ, node, c32, imm_u))
-                    elif jcc_m in ("jne", "jnz") and fall_succ >= 0 and 1 <= imm_u <= 16:
+                    elif jcc_m in ("jne", "jnz") and fall_succ >= 0 and 1 <= imm_u <= _UB_MAX:
                         small_bound_edge_info.setdefault(idx, []).append((fall_succ, node, c32, imm_u))
 
                 if cm in ("cmp", "cmpl", "cmpq") and len(cp) == 2:
@@ -2661,7 +2746,7 @@ def scan_avx512_hot_loop_zmm_spills(
                         if n1 is not None:
                             wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
                             unmasked = (~imm0) & wmask
-                            if 1 <= unmasked <= 16:
+                            if 1 <= unmasked <= _UB_MAX:
                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
                     break
                 if cm in ("or", "orb", "orl", "orq") and len(cp) == 2 and eq_succ >= 0:
@@ -2713,20 +2798,20 @@ def scan_avx512_hot_loop_zmm_spills(
                                                         im_u = (cj_imm & 0xFFFFFFFF) if cj32 else (cj_imm & 0xFFFFFFFFFFFFFFFF)
                                                         im_s = _to_s32(cj_imm) if cj32 else _to_s64(cj_imm)
                                                         if cjm.startswith("cmp"):
-                                                            if sm in ("seta", "setnbe", "setne", "setnz") and 1 <= im_u <= 16:
+                                                            if sm in ("seta", "setnbe", "setne", "setnz") and 1 <= im_u <= _UB_MAX:
                                                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u))
-                                                            elif sm in ("setae", "setnb", "setnc") and 2 <= im_u <= 17:
+                                                            elif sm in ("setae", "setnb", "setnc") and 2 <= im_u <= (_UB_MAX + 1):
                                                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_u - 1))
-                                                            elif sm in ("setg", "setnle") and 1 <= im_s <= 16:
+                                                            elif sm in ("setg", "setnle") and 1 <= im_s <= _UB_MAX:
                                                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s))
-                                                            elif sm in ("setge", "setnl") and 2 <= im_s <= 17:
+                                                            elif sm in ("setge", "setnl") and 2 <= im_s <= (_UB_MAX + 1):
                                                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, im_s - 1))
                                                         elif cjm.startswith(("test", "and")) and sm in ("setne", "setnz"):
                                                             wmask_c = 0xFFFFFFFF if cj32 else 0xFFFFFFFFFFFFFFFF
                                                             unm_c = (~cj_imm) & wmask_c
-                                                            if 1 <= unm_c <= 16:
+                                                            if 1 <= unm_c <= _UB_MAX:
                                                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, unm_c))
-                                                        elif cjm.startswith("shr") and sm in ("setne", "setnz") and 1 <= cj_imm <= 4:
+                                                        elif cjm.startswith("shr") and sm in ("setne", "setnz") and 1 <= cj_imm <= 24:
                                                             small_bound_edge_info.setdefault(idx, []).append((eq_succ, cj_node, cj32, (1 << cj_imm) - 1))
                                             break
                                         if not _is_x86_flag_preserving(cjm):
@@ -2750,13 +2835,13 @@ def scan_avx512_hot_loop_zmm_spills(
                         if n1 is not None:
                             wmask = 0xFFFFFFFF if c32 else 0xFFFFFFFFFFFFFFFF
                             unmasked = (~imm0) & wmask
-                            if 1 <= unmasked <= 16:
+                            if 1 <= unmasked <= _UB_MAX:
                                 small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, unmasked))
                     break
                 if cm in ("shr", "shrl", "shrq") and len(cp) == 2 and eq_succ >= 0:
                     c32 = cm == "shrl" or _is_x86_32bit_op(cm, cp[1])
                     sh0 = _parse_x86_imm(cp[0])
-                    if sh0 is not None and 1 <= sh0 <= 4:
+                    if sh0 is not None and 1 <= sh0 <= 24:
                         n1 = _resolve_edge_node(cp[1])
                         if n1 is not None:
                             small_bound_edge_info.setdefault(idx, []).append((eq_succ, n1, c32, (1 << sh0) - 1))
@@ -2798,6 +2883,9 @@ def scan_avx512_hot_loop_zmm_spills(
                 cur_o = dict(orig_in[idx])  # type: ignore[arg-type]
                 cur_os = dict(orig_slots_in[idx])  # type: ignore[arg-type]
                 cur_ub = dict(ub_in[idx])  # type: ignore[arg-type]
+                cur_ubs = dict(ub_slots_in[idx])  # type: ignore[arg-type]
+                cur_sp = dict(span_in[idx])  # type: ignore[arg-type]
+                cur_sps = dict(span_slots_in[idx])  # type: ignore[arg-type]
 
                 _addr, mnem, code, _rc, _orig = insns[idx]
                 ml = mnem.lower().strip()
@@ -2807,15 +2895,20 @@ def scan_avx512_hot_loop_zmm_spills(
                         _diff_kill(cur_d32, ("r", cg))
                         cur_o[cg] = None
                         cur_ub.pop(cg, None)
+                        cur_sp.pop(cg, None)
                 elif ml.startswith("loop"):
                     _diff_shift(cur_d64, ("r", "rcx"), -1, False)
                     _diff_shift(cur_d32, ("r", "rcx"), -1, True)
+                    cur_ub.pop("rcx", None)
+                    cur_sp.pop("rcx", None)
                 elif ml in ("cltq", "cdqe"):
                     _diff_kill(cur_d64, ("r", "rax"))
                 elif ml in ("cdq", "cqo", "cqto"):
                     _diff_kill(cur_d64, ("r", "rdx"))
                     _diff_kill(cur_d32, ("r", "rdx"))
                     cur_o["rdx"] = cur_o.get("rax")
+                    cur_ub.pop("rdx", None)
+                    cur_sp.pop("rdx", None)
                 elif ml.startswith("xchg"):
                     xp = _split_att_operands(code[len(mnem):].strip())
                     if not (len(xp) == 2 and _norm_x86_gpr(xp[0]) is not None and _norm_x86_gpr(xp[0]) == _norm_x86_gpr(xp[1])):
@@ -2825,11 +2918,15 @@ def scan_avx512_hot_loop_zmm_spills(
                                 _diff_kill(cur_d64, ("r", rg))
                                 _diff_kill(cur_d32, ("r", rg))
                                 cur_o[rg] = None
+                                cur_ub.pop(rg, None)
+                                cur_sp.pop(rg, None)
                 elif ml in ("mul", "mull", "mulq", "div", "divl", "divq", "idiv", "idivl", "idivq"):
                     for rg in ("rax", "rdx"):
                         _diff_kill(cur_d64, ("r", rg))
                         _diff_kill(cur_d32, ("r", rg))
                         cur_o[rg] = None
+                        cur_ub.pop(rg, None)
+                        cur_sp.pop(rg, None)
                 else:
                     ops_s = code[len(mnem):].strip()
                     parts = _split_att_operands(ops_s)
@@ -2848,20 +2945,36 @@ def scan_avx512_hot_loop_zmm_spills(
                                 _diff_set_rel(cur_d32, sn, ("r", sr), 0, True)
                                 if len(cur_os) < 64 or ns in cur_os:
                                     cur_os[ns] = cur_o.get(sr)
+                                if sr in cur_ub and (len(cur_ubs) < 64 or ns in cur_ubs):
+                                    cur_ubs[ns] = cur_ub[sr]
+                                else:
+                                    cur_ubs.pop(ns, None)
+                                if sr in cur_sp and (len(cur_sps) < 64 or ns in cur_sps):
+                                    cur_sps[ns] = cur_sp[sr]
+                                else:
+                                    cur_sps.pop(ns, None)
                             else:
                                 _diff_kill(cur_d64, sn)
                                 _diff_kill(cur_d32, sn)
                                 cur_os.pop(ns, None)
+                                cur_ubs.pop(ns, None)
+                                cur_sps.pop(ns, None)
                     elif ml in ("pop", "popq") and len(parts) == 1:
                         rsp_ex = exact_in[idx].get("rsp")
                         _diff_shift(cur_d64, ("r", "rsp"), 8, False)
                         _diff_shift(cur_d32, ("r", "rsp"), 8, True)
                         if dst is not None:
+                            cur_ub.pop(dst, None)
+                            cur_sp.pop(dst, None)
                             if rsp_ex is not None:
                                 sn = ("s", rsp_ex[0], rsp_ex[1])
                                 _diff_set_rel(cur_d64, ("r", dst), sn, 0, False)
                                 _diff_set_rel(cur_d32, ("r", dst), sn, 0, True)
                                 cur_o[dst] = cur_os.get(rsp_ex)
+                                if rsp_ex in cur_ubs:
+                                    cur_ub[dst] = cur_ubs[rsp_ex]
+                                if rsp_ex in cur_sps:
+                                    cur_sp[dst] = cur_sps[rsp_ex]
                             else:
                                 _diff_kill(cur_d64, ("r", dst))
                                 _diff_kill(cur_d32, ("r", dst))
@@ -2924,19 +3037,35 @@ def scan_avx512_hot_loop_zmm_spills(
                                     _diff_set_rel(cur_d32, sn, ("r", sr), 0, True)
                                     if len(cur_os) < 64 or skey in cur_os:
                                         cur_os[skey] = cur_o.get(sr)
+                                    if sr in cur_ub and (len(cur_ubs) < 64 or skey in cur_ubs):
+                                        cur_ubs[skey] = cur_ub[sr]
+                                    else:
+                                        cur_ubs.pop(skey, None)
+                                    if sr in cur_sp and (len(cur_sps) < 64 or skey in cur_sps):
+                                        cur_sps[skey] = cur_sp[sr]
+                                    else:
+                                        cur_sps.pop(skey, None)
                                 elif si_st is not None:
                                     _diff_kill(cur_d64, sn)
                                     _diff_kill(cur_d32, sn)
                                     if len(cur_os) < 64 or skey in cur_os:
                                         cur_os[skey] = frozenset()
+                                    if 0 <= si_st <= _UB_MAX and (len(cur_ubs) < 64 or skey in cur_ubs):
+                                        cur_ubs[skey] = si_st
+                                    else:
+                                        cur_ubs.pop(skey, None)
+                                    cur_sps.pop(skey, None)
                                 else:
                                     _diff_kill(cur_d64, sn)
                                     _diff_kill(cur_d32, sn)
                                     cur_os[skey] = None
+                                    cur_ubs.pop(skey, None)
+                                    cur_sps.pop(skey, None)
                     elif dst is not None:
                         is_32 = _is_x86_32bit_op(ml, parts[-1] if parts else None)
                         dn = ("r", dst)
                         old_dst_ub = cur_ub.pop(dst, None)
+                        old_dst_sp = cur_sp.pop(dst, None)
                         if ml in ("mov", "movq", "movl", "movabs", "movabsq") and len(parts) == 2:
                             sr = _norm_x86_gpr(parts[0])
                             si = _parse_x86_imm(parts[0])
@@ -2951,11 +3080,15 @@ def scan_avx512_hot_loop_zmm_spills(
                                     cur_ub[dst] = cur_ub[sr]
                                 elif sr == dst and old_dst_ub is not None:
                                     cur_ub[dst] = old_dst_ub
+                                if sr in cur_sp:
+                                    cur_sp[dst] = cur_sp[sr]
+                                elif sr == dst and old_dst_sp is not None:
+                                    cur_sp[dst] = old_dst_sp
                             elif si is not None:
                                 _diff_kill(cur_d64, dn)
                                 _diff_kill(cur_d32, dn)
                                 cur_o[dst] = frozenset()
-                                if 0 <= si <= 0xFFFF:
+                                if 0 <= si <= _UB_MAX:
                                     cur_ub[dst] = si
                             else:
                                 m_src = _parse_x86_mem_operand(parts[0])
@@ -2973,6 +3106,10 @@ def scan_avx512_hot_loop_zmm_spills(
                                         cur_o[dst] = frozenset({f"sarg:{skey[1]}"})
                                     else:
                                         cur_o[dst] = None
+                                    if skey in cur_ubs:
+                                        cur_ub[dst] = cur_ubs[skey]
+                                    if skey in cur_sps:
+                                        cur_sp[dst] = cur_sps[skey]
                                 else:
                                     _diff_kill(cur_d64, dn)
                                     _diff_kill(cur_d32, dn)
@@ -2999,6 +3136,10 @@ def scan_avx512_hot_loop_zmm_spills(
                                     cur_ub[dst] = 0xFFFF
                                 if sr is not None:
                                     cur_o[dst] = cur_o.get(sr)
+                                    if ml in ("movslq", "movsxd", "movzlq"):
+                                        s_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                        if s_ub is not None:
+                                            cur_ub[dst] = s_ub
                                 else:
                                     m_src = _parse_x86_mem_operand(parts[0])
                                     skey = _resolve_x86_exact_slot(m_src, exact_in[idx], const_in[idx])
@@ -3009,6 +3150,8 @@ def scan_avx512_hot_loop_zmm_spills(
                                             cur_o[dst] = frozenset({f"sarg:{skey[1]}"})
                                         else:
                                             cur_o[dst] = None
+                                        if ml in ("movslq", "movsxd", "movzlq") and skey in cur_ubs:
+                                            cur_ub[dst] = cur_ubs[skey]
                                     elif m_src is not None and m_src[1] != "rip" and (
                                         (m_src[1] is None or m_src[1] not in in_sets[idx])
                                         and (m_src[2] is None or m_src[2] not in in_sets[idx])
@@ -3058,6 +3201,30 @@ def scan_avx512_hot_loop_zmm_spills(
                                 if mi is not None:
                                     u_o = _orig_union(u_o, cur_o.get(mi))
                                 cur_o[dst] = u_o
+                                mb_ub = old_dst_ub if mb == dst else (cur_ub.get(mb) if mb is not None else 0)
+                                mi_ub = old_dst_ub if mi == dst else (cur_ub.get(mi) if mi is not None else 0)
+                                mb_sp = old_dst_sp if mb == dst else (cur_sp.get(mb) if mb is not None else None)
+                                if mb_ub is not None and mi_ub is not None and md >= 0:
+                                    nv_ub = mb_ub + mi_ub * ms + md
+                                    if 0 <= nv_ub <= _UB_MAX:
+                                        cur_ub[dst] = nv_ub
+                                elif mb is not None and mb_ub is None and mi is not None and mi_ub is not None and md >= 0:
+                                    sp_v = mi_ub * ms + md
+                                    if mb_sp is not None:
+                                        if mb_sp[1] + sp_v <= _UB_MAX:
+                                            cur_sp[dst] = (mb_sp[0], mb_sp[1] + sp_v)
+                                    else:
+                                        bo = cur_o.get(mb)
+                                        if bo is not None and bool(bo) and sp_v <= _UB_MAX:
+                                            cur_sp[dst] = (bo, sp_v)
+                                elif mb is not None and mb_sp is not None and mi is None and md >= 0:
+                                    if mb_sp[1] + md <= _UB_MAX:
+                                        cur_sp[dst] = (mb_sp[0], mb_sp[1] + md)
+                                elif mi is not None and ms == 1 and mi_ub is None and mb is not None and mb_ub is not None and md >= 0:
+                                    sp_v = mb_ub + md
+                                    bo = cur_o.get(mi)
+                                    if bo is not None and bool(bo) and sp_v <= _UB_MAX:
+                                        cur_sp[dst] = (bo, sp_v)
                             else:
                                 cur_o[dst] = None
                             if not set_rel:
@@ -3084,9 +3251,36 @@ def scan_avx512_hot_loop_zmm_spills(
                             else:
                                 _diff_kill(cur_d64, dn)
                                 _diff_kill(cur_d32, dn)
+                            old_dst_o = cur_o.get(dst)
                             if sr is not None:
-                                cur_o[dst] = _orig_union(cur_o.get(dst), cur_o.get(sr))
-                            elif si is None:
+                                cur_o[dst] = _orig_union(old_dst_o, cur_o.get(sr))
+                                sr_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                if old_dst_ub is not None and sr_ub is not None:
+                                    if old_dst_ub + sr_ub <= _UB_MAX:
+                                        cur_ub[dst] = old_dst_ub + sr_ub
+                                elif old_dst_ub is not None and sr_ub is None:
+                                    sr_sp = cur_sp.get(sr)
+                                    if sr_sp is not None and sr_sp[1] + old_dst_ub <= _UB_MAX:
+                                        cur_sp[dst] = (sr_sp[0], sr_sp[1] + old_dst_ub)
+                                    else:
+                                        bo = cur_o.get(sr)
+                                        if bo is not None and bool(bo):
+                                            cur_sp[dst] = (bo, old_dst_ub)
+                                elif old_dst_ub is None and sr_ub is not None:
+                                    if old_dst_sp is not None and old_dst_sp[1] + sr_ub <= _UB_MAX:
+                                        cur_sp[dst] = (old_dst_sp[0], old_dst_sp[1] + sr_ub)
+                                    elif old_dst_o is not None and bool(old_dst_o):
+                                        cur_sp[dst] = (old_dst_o, sr_ub)
+                            elif si is not None:
+                                si_s = _to_s32(si) if is_32 else _to_s64(si)
+                                if old_dst_ub is not None:
+                                    if si_s >= 0 and old_dst_ub + si_s <= _UB_MAX:
+                                        cur_ub[dst] = old_dst_ub + si_s
+                                    elif -64 <= si_s < 0 and old_dst_ub + si_s >= 0:
+                                        cur_ub[dst] = old_dst_ub + si_s
+                                elif old_dst_sp is not None and si_s >= 0 and old_dst_sp[1] + si_s <= _UB_MAX:
+                                    cur_sp[dst] = (old_dst_sp[0], old_dst_sp[1] + si_s)
+                            else:
                                 cur_o[dst] = None
                         elif ml in ("sub", "subq", "subl") and len(parts) == 2:
                             sr = _norm_x86_gpr(parts[0])
@@ -3095,6 +3289,7 @@ def scan_avx512_hot_loop_zmm_spills(
                                 _diff_kill(cur_d64, dn)
                                 _diff_kill(cur_d32, dn)
                                 cur_o[dst] = frozenset()
+                                cur_ub[dst] = 0
                             else:
                                 delta = si if si is not None else (const_in[idx].get(sr) if sr is not None else None)
                                 known_diff = (
@@ -3130,6 +3325,10 @@ def scan_avx512_hot_loop_zmm_spills(
                                         cur_o[dst] = o_d
                                 elif si is None:
                                     cur_o[dst] = None
+                                elif old_dst_ub is not None:
+                                    si_s = _to_s32(si) if is_32 else _to_s64(si)
+                                    if 0 <= si_s <= 64 and old_dst_ub >= si_s:
+                                        cur_ub[dst] = old_dst_ub - si_s
                         elif ml in ("inc", "incq", "incl", "dec", "decq", "decl"):
                             delta = 1 if ml.startswith("inc") else -1
                             if not is_32:
@@ -3137,10 +3336,16 @@ def scan_avx512_hot_loop_zmm_spills(
                             else:
                                 _diff_kill(cur_d64, dn)
                             _diff_shift(cur_d32, dn, delta, True)
+                            if old_dst_ub is not None:
+                                if delta == 1 and old_dst_ub + 1 <= _UB_MAX:
+                                    cur_ub[dst] = old_dst_ub + 1
+                                elif delta == -1 and old_dst_ub >= 1:
+                                    cur_ub[dst] = old_dst_ub - 1
                         elif ml in ("xor", "xorl", "xorq") and len(parts) == 2 and _norm_x86_gpr(parts[0]) == dst:
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
                             cur_o[dst] = frozenset()
+                            cur_ub[dst] = 0
                         elif ml in ("shl", "shlq", "shll", "shlw", "sal", "salq", "sall", "shr", "shrq", "shrl", "shrw", "shrb", "sar", "sarq", "sarl", "sarw", "sarb"):
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
@@ -3162,8 +3367,11 @@ def scan_avx512_hot_loop_zmm_spills(
                                         nb = None
                                     if nb is not None and nb <= 16:
                                         cur_o[dst] = None
-                                    if nb is not None and nb <= 0xFFFF:
+                                    if nb is not None and nb <= _UB_MAX:
                                         cur_ub[dst] = nb
+                            elif sh_imm is not None and 1 <= sh_imm <= 24:
+                                if old_dst_ub is not None and (old_dst_ub << sh_imm) <= _UB_MAX:
+                                    cur_ub[dst] = old_dst_ub << sh_imm
                             elif len(parts) == 2 and sh_imm is None:
                                 cur_o[dst] = None
                         elif ml in ("and", "andq", "andl", "andw", "andb") and len(parts) == 2:
@@ -3174,8 +3382,10 @@ def scan_avx512_hot_loop_zmm_spills(
                                 si_s = _to_s32(si) if is_32 else _to_s64(si)
                                 if 0 <= si_s <= 1024:
                                     cur_o[dst] = None
-                                if 0 <= si_s <= 0xFFFF:
+                                if 0 <= si_s <= _UB_MAX:
                                     cur_ub[dst] = min(old_dst_ub, si_s) if old_dst_ub is not None else si_s
+                                elif si_s < 0 and old_dst_ub is not None:
+                                    cur_ub[dst] = old_dst_ub
                             else:
                                 cur_o[dst] = None
                         elif ml in ("imul", "imulq", "imull"):
@@ -3188,6 +3398,10 @@ def scan_avx512_hot_loop_zmm_spills(
                                     cur_o[dst] = None
                                 else:
                                     cur_o[dst] = cur_o.get(sr) if sr is not None else None
+                                    if si_m is not None and 0 <= si_m <= 4096 and sr is not None:
+                                        sr_ub = old_dst_ub if sr == dst else cur_ub.get(sr)
+                                        if sr_ub is not None and sr_ub * si_m <= _UB_MAX:
+                                            cur_ub[dst] = sr_ub * si_m
                             elif len(parts) == 2:
                                 sr = _norm_x86_gpr(parts[0])
                                 si_m = _parse_x86_imm(parts[0])
@@ -3202,6 +3416,8 @@ def scan_avx512_hot_loop_zmm_spills(
                                         cur_o[dst] = _orig_union(cur_o.get(dst), cur_o.get(sr))
                                 elif si_m is None or abs(_to_s64(si_m)) > 65536:
                                     cur_o[dst] = None
+                                elif 0 <= si_m <= 4096 and old_dst_ub is not None and old_dst_ub * si_m <= _UB_MAX:
+                                    cur_ub[dst] = old_dst_ub * si_m
                         elif ml in ("neg", "negq", "negl"):
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
@@ -3214,6 +3430,11 @@ def scan_avx512_hot_loop_zmm_spills(
                             _diff_kill(cur_d32, dn)
                             sr = _norm_x86_gpr(parts[0])
                             cur_o[dst] = _orig_join(cur_o.get(dst), cur_o.get(sr)) if sr is not None else None
+                            sr_ub = cur_ub.get(sr) if sr is not None else None
+                            if old_dst_ub is not None and sr_ub is not None:
+                                cur_ub[dst] = max(old_dst_ub, sr_ub)
+                                if cur_ub[dst] <= 16:
+                                    cur_o[dst] = None
                         else:
                             _diff_kill(cur_d64, dn)
                             _diff_kill(cur_d32, dn)
@@ -3223,6 +3444,10 @@ def scan_avx512_hot_loop_zmm_spills(
                 diff32_out[idx] = cur_d32
                 orig_out[idx] = cur_o
                 orig_slots_out[idx] = cur_os
+                ub_out[idx] = cur_ub
+                ub_slots_out[idx] = cur_ubs
+                span_out[idx] = cur_sp
+                span_slots_out[idx] = cur_sps
                 if orig_first_out[idx] is None:
                     orig_first_out[idx] = dict(cur_o)
                     orig_first_slots_out[idx] = dict(cur_os)
@@ -3237,6 +3462,9 @@ def scan_avx512_hot_loop_zmm_spills(
                     e_o = cur_o
                     e_os = cur_os
                     e_ub = cur_ub
+                    e_ubs = cur_ubs
+                    e_sp = cur_sp
+                    e_sps = cur_sps
                     if eq_info is not None and eq_info[0] == w:
                         _, en0, en1, ec32 = eq_info
                         if not ec32:
@@ -3245,44 +3473,64 @@ def scan_avx512_hot_loop_zmm_spills(
                     if sb_list is not None:
                         matched_sb = [(sn, sc32, sub_v) for sw, sn, sc32, sub_v in sb_list if sw == w]
                         if matched_sb:
-                            e_o = dict(cur_o)
-                            e_os = dict(cur_os)
+                            e_ub = dict(cur_ub)
+                            e_ubs = dict(cur_ubs)
                             clamped_nodes: Set[Tuple] = set()
-                            clamped_tokens: Set[str] = set()
                             for snode, sc32, sub_v in matched_sb:
-                                clamped_nodes.add(snode)
+                                def _apply_node_ub(nd: Tuple, ubv: int) -> None:
+                                    if nd[0] == "r":
+                                        r_nm = nd[1]
+                                        prev_u = e_ub.get(r_nm)
+                                        nv = ubv if prev_u is None else min(prev_u, ubv)
+                                        e_ub[r_nm] = nv
+                                        if nv <= 16:
+                                            clamped_nodes.add(nd)
+                                    else:
+                                        sk_nm = (nd[1], nd[2])
+                                        prev_u = e_ubs.get(sk_nm)
+                                        nv = ubv if prev_u is None else min(prev_u, ubv)
+                                        if len(e_ubs) < 64 or sk_nm in e_ubs:
+                                            e_ubs[sk_nm] = nv
+                                        if nv <= 16:
+                                            clamped_nodes.add(nd)
+                                _apply_node_ub(snode, sub_v)
                                 dmap_sb = e_d32 if sc32 else e_d64
                                 for (da, db), dv in dmap_sb.items():
                                     if db == snode:
                                         d_s = _to_s32(dv) if sc32 else dv
-                                        if 0 <= d_s <= (16 - sub_v):
-                                            clamped_nodes.add(da)
+                                        if 0 <= d_s <= (_UB_MAX - sub_v):
+                                            _apply_node_ub(da, sub_v + d_s)
                                     elif da == snode:
                                         d_s = _to_s32(-dv) if sc32 else -dv
-                                        if 0 <= d_s <= (16 - sub_v):
-                                            clamped_nodes.add(db)
-                            for cn in clamped_nodes:
-                                ov = e_o.get(cn[1]) if cn[0] == "r" else e_os.get((cn[1], cn[2]))
-                                if ov is not None and len(ov) == 1:
-                                    tok = next(iter(ov))
-                                    if not tok.startswith("rt:"):
-                                        clamped_tokens.add(tok)
-                            for g in aff_gprs:
-                                if ("r", g) in clamped_nodes:
-                                    e_o[g] = None
-                                elif clamped_tokens:
-                                    gv = e_o.get(g)
-                                    if gv is not None and (gv & clamped_tokens):
-                                        rem = gv - clamped_tokens
-                                        e_o[g] = rem if rem else None
-                            for sk in list(e_os.keys()):
-                                if ("s", sk[0], sk[1]) in clamped_nodes:
-                                    e_os[sk] = None
-                                elif clamped_tokens:
-                                    sv = e_os[sk]
-                                    if sv is not None and (sv & clamped_tokens):
-                                        rem = sv - clamped_tokens
-                                        e_os[sk] = rem if rem else None
+                                        if 0 <= d_s <= (_UB_MAX - sub_v):
+                                            _apply_node_ub(db, sub_v + d_s)
+                            if clamped_nodes:
+                                e_o = dict(cur_o)
+                                e_os = dict(cur_os)
+                                clamped_tokens: Set[str] = set()
+                                for cn in clamped_nodes:
+                                    ov = e_o.get(cn[1]) if cn[0] == "r" else e_os.get((cn[1], cn[2]))
+                                    if ov is not None and len(ov) == 1:
+                                        tok = next(iter(ov))
+                                        if not tok.startswith("rt:"):
+                                            clamped_tokens.add(tok)
+                                for g in aff_gprs:
+                                    if ("r", g) in clamped_nodes:
+                                        e_o[g] = None
+                                    elif clamped_tokens:
+                                        gv = e_o.get(g)
+                                        if gv is not None and (gv & clamped_tokens):
+                                            rem = gv - clamped_tokens
+                                            e_o[g] = rem if rem else None
+                                for sk in list(e_os.keys()):
+                                    if ("s", sk[0], sk[1]) in clamped_nodes:
+                                        e_os[sk] = None
+                                    elif clamped_tokens:
+                                        sv = e_os[sk]
+                                        if sv is not None and (sv & clamped_tokens):
+                                            rem = sv - clamped_tokens
+                                            e_os[sk] = rem if rem else None
+                    is_back_edge = ((dom_mask[idx] >> w) & 1) != 0
                     w_changed = False
                     if diff64_in[w] is None:
                         diff64_in[w] = dict(e_d64)
@@ -3290,6 +3538,9 @@ def scan_avx512_hot_loop_zmm_spills(
                         orig_in[w] = dict(e_o)
                         orig_slots_in[w] = dict(e_os)
                         ub_in[w] = dict(e_ub)
+                        ub_slots_in[w] = dict(e_ubs)
+                        span_in[w] = dict(e_sp)
+                        span_slots_in[w] = dict(e_sps)
                         w_changed = True
                     else:
                         m64 = _diff_meet(diff64_in[w], e_d64)
@@ -3324,11 +3575,48 @@ def scan_avx512_hot_loop_zmm_spills(
                             if g not in e_ub:
                                 del wub[g]
                                 w_changed = True
-                            else:
-                                nub = max(wub[g], e_ub[g])
-                                if nub != wub[g]:
-                                    wub[g] = nub
-                                    w_changed = True
+                            elif e_ub[g] > wub[g]:
+                                if is_back_edge:
+                                    del wub[g]
+                                else:
+                                    wub[g] = e_ub[g]
+                                w_changed = True
+                        wubs = ub_slots_in[w]
+                        assert wubs is not None
+                        for sk in list(wubs.keys()):
+                            if sk not in e_ubs:
+                                del wubs[sk]
+                                w_changed = True
+                            elif e_ubs[sk] > wubs[sk]:
+                                if is_back_edge:
+                                    del wubs[sk]
+                                else:
+                                    wubs[sk] = e_ubs[sk]
+                                w_changed = True
+                        wsp = span_in[w]
+                        assert wsp is not None
+                        for g in list(wsp.keys()):
+                            if g not in e_sp or e_sp[g][0] != wsp[g][0]:
+                                del wsp[g]
+                                w_changed = True
+                            elif e_sp[g][1] > wsp[g][1]:
+                                if is_back_edge:
+                                    del wsp[g]
+                                else:
+                                    wsp[g] = e_sp[g]
+                                w_changed = True
+                        wsps = span_slots_in[w]
+                        assert wsps is not None
+                        for sk in list(wsps.keys()):
+                            if sk not in e_sps or e_sps[sk][0] != wsps[sk][0]:
+                                del wsps[sk]
+                                w_changed = True
+                            elif e_sps[sk][1] > wsps[sk][1]:
+                                if is_back_edge:
+                                    del wsps[sk]
+                                else:
+                                    wsps[sk] = e_sps[sk]
+                                w_changed = True
                     if w_changed:
                         dirty_d[w] = True
 
@@ -3370,6 +3658,10 @@ def scan_avx512_hot_loop_zmm_spills(
                 exact_in,
                 const_in,
                 in_sets,
+                ub_out,
+                ub_slots_out,
+                span_out,
+                span_slots_out,
             )
             loop_class.append(cls)
             has_any_non_stub_op = any(
@@ -7851,6 +8143,105 @@ def run_self_test() -> int:
                 (0xB44, "jne", "jne b08", "jne b08 <r11_12+0x8>", "b44: outer_be"),
             ],
         ),
+        (
+            "r12_1_bytes256_div64_spill",
+            [
+                (0xC00, "cmp", "cmp $0x100,%r8d", "cmp $0x100,%r8d", "c00: guard_le256"),
+                (0xC04, "ja", "ja c60", "ja c60 <r12_1+0x60>", "c04: exit_gt256"),
+                (0xC08, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "c08: fp"),
+                (0xC0C, "mov", "mov %r8d,%r12d", "mov %r8d,%r12d", "c0c: copy_bytes"),
+                (0xC10, "shr", "shr $0x6,%r12d", "shr $0x6,%r12d", "c10: div64_le4"),
+                (0xC14, "mov", "mov %r12d,%r14d", "mov %r12d,%r14d", "c14: copy_m"),
+                (0xC18, "shl", "shl $0x6,%r14", "shl $0x6,%r14", "c18: scale_m"),
+                (0xC1C, "add", "add %rcx,%r14", "add %rcx,%r14", "c1c: end_ptr"),
+                (0xC20, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "c20: outer_hdr"),
+                (0xC24, "mov", "mov %rcx,%rax", "mov %rcx,%rax", "c24: init_p"),
+                (0xC28, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "c28: inner_hdr"),
+                (0xC2C, "add", "add $0x40,%rax", "add $0x40,%rax", "c2c: step64"),
+                (0xC30, "cmp", "cmp %rax,%r14", "cmp %rax,%r14", "c30: cmp_end"),
+                (0xC34, "jne", "jne c28", "jne c28 <r12_1+0x28>", "c34: inner_be"),
+                (0xC38, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "c38: hit_r12_bytes256_store"),
+                (0xC40, "call", "call cf0", "call cf0 <sink>", "c40: call_sink"),
+                (0xC48, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "c48: hit_r12_bytes256_reload"),
+                (0xC50, "dec", "dec %r15", "dec %r15", "c50: outer_dec"),
+                (0xC54, "jne", "jne c20", "jne c20 <r12_1+0x20>", "c54: outer_be"),
+                (0xC60, "ret", "ret", "ret", "c60: ret"),
+            ],
+        ),
+        (
+            "r12_2_bytes1024_ceil64_spill",
+            [
+                (0xD00, "lea", "lea -0x1(%r8),%eax", "lea -0x1(%r8),%eax", "d00: bytes_m1"),
+                (0xD04, "cmp", "cmp $0x3ff,%eax", "cmp $0x3ff,%eax", "d04: guard_1_to_1024"),
+                (0xD08, "ja", "ja d68", "ja d68 <r12_2+0x68>", "d08: exit_oob"),
+                (0xD0C, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "d0c: fp"),
+                (0xD10, "lea", "lea 0x3f(%r8),%r12d", "lea 0x3f(%r8),%r12d", "d10: plus_63"),
+                (0xD14, "shr", "shr $0x6,%r12d", "shr $0x6,%r12d", "d14: ceil_div64_le16"),
+                (0xD18, "shl", "shl $0x6,%r12", "shl $0x6,%r12", "d18: scale_m"),
+                (0xD1C, "lea", "lea (%rcx,%r12,1),%r14", "lea (%rcx,%r12,1),%r14", "d1c: end_ptr"),
+                (0xD20, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "d20: outer_hdr"),
+                (0xD24, "mov", "mov %rcx,%rax", "mov %rcx,%rax", "d24: init_p"),
+                (0xD28, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "d28: inner_hdr"),
+                (0xD2C, "add", "add $0x40,%rax", "add $0x40,%rax", "d2c: step64"),
+                (0xD30, "cmp", "cmp %rax,%r14", "cmp %rax,%r14", "d30: cmp_end"),
+                (0xD34, "jne", "jne d28", "jne d28 <r12_2+0x28>", "d34: inner_be"),
+                (0xD38, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "d38: hit_r12_ceil1024_store"),
+                (0xD40, "call", "call df0", "call df0 <sink>", "d40: call_sink"),
+                (0xD48, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "d48: hit_r12_ceil1024_reload"),
+                (0xD50, "dec", "dec %r15", "dec %r15", "d50: outer_dec"),
+                (0xD54, "jne", "jne d20", "jne d20 <r12_2+0x20>", "d54: outer_be"),
+                (0xD68, "ret", "ret", "ret", "d68: ret"),
+            ],
+        ),
+        (
+            "r12_3_bytes32_div2_and_span_spill",
+            [
+                (0xE00, "cmp", "cmp $0x20,%r8d", "cmp $0x20,%r8d", "e00: guard_le32"),
+                (0xE04, "ja", "ja e60", "ja e60 <r12_3+0x60>", "e04: exit_gt32"),
+                (0xE08, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "e08: fp"),
+                (0xE0C, "and", "and $0xfffffffe,%r8d", "and $0xfffffffe,%r8d", "e0c: align2"),
+                (0xE0E, "mov", "mov %rcx,%r13", "mov %rcx,%r13", "e0e: save_tbl"),
+                (0xE10, "shl", "shl $0x5,%r8", "shl $0x5,%r8", "e10: scale32_le1024"),
+                (0xE14, "lea", "lea (%r13,%r8,1),%r14", "lea (%r13,%r8,1),%r14", "e14: end_ptr_span1024"),
+                (0xE18, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "e18: outer_hdr"),
+                (0xE1C, "mov", "mov %r13,%rax", "mov %r13,%rax", "e1c: init_p"),
+                (0xE20, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "e20: inner_hdr"),
+                (0xE24, "add", "add $0x40,%rax", "add $0x40,%rax", "e24: step64"),
+                (0xE28, "cmp", "cmp %rax,%r14", "cmp %rax,%r14", "e28: cmp_end"),
+                (0xE2C, "jne", "jne e20", "jne e20 <r12_3+0x20>", "e2c: inner_be"),
+                (0xE30, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "e30: hit_r12_div2_span_store"),
+                (0xE38, "call", "call ef0", "call ef0 <sink>", "e38: call_sink"),
+                (0xE40, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "e40: hit_r12_div2_span_reload"),
+                (0xE48, "dec", "dec %r15", "dec %r15", "e48: outer_dec"),
+                (0xE4C, "jne", "jne e18", "jne e18 <r12_3+0x18>", "e4c: outer_be"),
+                (0xE60, "ret", "ret", "ret", "e60: ret"),
+            ],
+        ),
+        (
+            "r12_4_bytes2048_div64_long_clean",
+            [
+                (0xF00, "cmp", "cmp $0x800,%r8d", "cmp $0x800,%r8d", "f00: guard_le2048"),
+                (0xF04, "ja", "ja f60", "ja f60 <r12_4+0x60>", "f04: exit_gt2048"),
+                (0xF08, "mov", "mov %rsp,%rbp", "mov %rsp,%rbp", "f08: fp"),
+                (0xF0C, "mov", "mov %r8d,%r12d", "mov %r8d,%r12d", "f0c: copy_bytes"),
+                (0xF0E, "mov", "mov %rcx,%r13", "mov %rcx,%r13", "f0e: save_tbl"),
+                (0xF10, "shr", "shr $0x6,%r12d", "shr $0x6,%r12d", "f10: div64_le32_runtime"),
+                (0xF14, "shl", "shl $0x6,%r12", "shl $0x6,%r12", "f14: scale_m"),
+                (0xF18, "lea", "lea (%r13,%r12,1),%r14", "lea (%r13,%r12,1),%r14", "f18: end_ptr"),
+                (0xF1C, "vpaddd", "vpaddd (%rsi),%zmm2,%zmm1", "vpaddd (%rsi),%zmm2,%zmm1", "f1c: outer_hdr"),
+                (0xF20, "mov", "mov %r13,%rax", "mov %r13,%rax", "f20: init_p"),
+                (0xF24, "vpshufb", "vpshufb (%rax),%zmm0,%zmm0", "vpshufb (%rax),%zmm0,%zmm0", "f24: inner_hdr"),
+                (0xF28, "add", "add $0x40,%rax", "add $0x40,%rax", "f28: step64"),
+                (0xF2C, "cmp", "cmp %rax,%r14", "cmp %rax,%r14", "f2c: cmp_end"),
+                (0xF30, "jne", "jne f24", "jne f24 <r12_4+0x24>", "f30: inner_be"),
+                (0xF34, "vmovdqa32", "vmovdqa32 %zmm1,-0x70(%rbp)", "vmovdqa32 %zmm1,-0x70(%rbp)", "f34: clean_r12_long_store"),
+                (0xF3C, "call", "call ff0", "call ff0 <sink>", "f3c: call_sink"),
+                (0xF44, "vmovdqa32", "vmovdqa32 -0x70(%rbp),%zmm1", "vmovdqa32 -0x70(%rbp),%zmm1", "f44: clean_r12_long_reload"),
+                (0xF4C, "dec", "dec %r15", "dec %r15", "f4c: outer_dec"),
+                (0xF50, "jne", "jne f1c", "jne f1c <r12_4+0x1c>", "f50: outer_be"),
+                (0xF60, "ret", "ret", "ret", "f60: ret"),
+            ],
+        ),
     ]
     x86_r11_hits = scan_avx512_hot_loop_zmm_spills(x86_r11_adv_fixture)
     expected_x86_r11 = [
@@ -7874,6 +8265,12 @@ def run_self_test() -> int:
         "hit_r11_twostep_reload",
         "hit_r11_bytecount_store",
         "hit_r11_bytecount_reload",
+        "hit_r12_bytes256_store",
+        "hit_r12_bytes256_reload",
+        "hit_r12_ceil1024_store",
+        "hit_r12_ceil1024_reload",
+        "hit_r12_div2_span_store",
+        "hit_r12_div2_span_reload",
     ]
     if [h[1].split(": ")[1] for h in x86_r11_hits] != expected_x86_r11:
         failures.append(f"Expected exact {expected_x86_r11} on R11 fail-closed & diff64/32 probes, got {x86_r11_hits}")
