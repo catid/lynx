@@ -10652,8 +10652,8 @@ LYNX_NOINLINE LynxResult stitch_clay_coalesced_exact_ro(
         return LYNX_BAD_SLICE;
     }
     if (helper_auth != nullptr) {
-        const LynxResult hrc = lynx_internal::integrity::verify_leaf_digests(
-            plan->wire_hash, helper_auth, io_plan->exact, exact_ro, exact_count);
+        const LynxResult hrc = lynx_internal::integrity::verify_leaf_digests_for_isa(
+            plan->wire_hash, helper_auth, io_plan->exact, exact_ro, exact_count, plan->isa);
         if (hrc != LYNX_SUCCESS) {
             return hrc;
         }
@@ -10699,7 +10699,7 @@ LYNX_NOINLINE LynxResult commit_clay_coalesced_targets(
         caller_rw[i].bytes    = shard_bytes;
     }
     return lynx_internal::integrity::verify_and_commit_leaves(
-        plan->wire_hash, target_auth, target_ranges, staged_ro, caller_rw, num_erased);
+        plan->wire_hash, target_auth, target_ranges, staged_ro, caller_rw, num_erased, plan->isa);
 }
 
 LYNX_NOINLINE LynxResult run_clay_coalesced_single_mt(

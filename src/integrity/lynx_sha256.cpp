@@ -1986,7 +1986,8 @@ LynxResult verify_and_commit_leaves(
     const lynx_range_t*     ranges,
     const lynx_ro_t*        staged_payloads,
     const lynx_rw_t*        caller_outputs,
-    std::size_t             count) noexcept {
+    std::size_t             count,
+    LynxCpuIsa              isa) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -2073,9 +2074,9 @@ LynxResult verify_and_commit_leaves(
         }
     }
 
-    /* Verify ALL leaf digests BEFORE copying a single byte to caller_outputs. */
-    const LynxResult vtc_rc = verify_leaf_digests(
-        wire_hash, auth, ranges, staged_payloads, count);
+    /* Verify ALL leaf digests under the plan's resolved ISA BEFORE copying to caller_outputs. */
+    const LynxResult vtc_rc = verify_leaf_digests_for_isa(
+        wire_hash, auth, ranges, staged_payloads, count, isa);
     if (vtc_rc != LYNX_SUCCESS) {
         return vtc_rc;
     }

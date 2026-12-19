@@ -651,7 +651,7 @@ LYNX_NOINLINE LynxResult commit_repaired_targets(const CyclicEnginePlan& plan,
     }
 
     return lynx_internal::integrity::verify_and_commit_leaves(
-        plan.wire_hash, auth, ranges, staged_ro, caller_rw, target_count);
+        plan.wire_hash, auth, ranges, staged_ro, caller_rw, target_count, plan.isa);
 }
 
 struct CyclicVerifyCtx {

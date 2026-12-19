@@ -281,7 +281,8 @@ LynxResult verify_and_commit_leaves(
     const lynx_range_t*     ranges,
     const lynx_ro_t*        staged_payloads,
     const lynx_rw_t*        caller_outputs,
-    std::size_t             count) noexcept;
+    std::size_t             count,
+    LynxCpuIsa              isa = LYNX_ISA_AUTO) noexcept;
 
 } // namespace integrity
 } // namespace lynx_internal

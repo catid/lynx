@@ -7025,7 +7025,7 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
             caller_rw[i].bytes  = sb;
         }
         return lynx_internal::integrity::verify_and_commit_leaves(
-            plan->wire_hash, target_auth, tgt_ranges, staged_ro, caller_rw, num_erased);
+            plan->wire_hash, target_auth, tgt_ranges, staged_ro, caller_rw, num_erased, plan->isa);
     }
     return LYNX_SUCCESS;
 }

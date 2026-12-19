@@ -175,7 +175,8 @@ void solve_gamma_recurrence(const FlatT16Plan& plan,
                             const uint8_t* B,
                             const uint8_t* m_inv,
                             const uint8_t* D_gamma,
-                            E16* Y_out) noexcept {
+                            E16* Y_out,
+                            uint8_t Y_layers[16][256]) noexcept {
     const uint32_t dim2 = dim * dim;
 
     uint8_t P_cur[256];
@@ -203,8 +204,6 @@ void solve_gamma_recurrence(const FlatT16Plan& plan,
 
     uint8_t TY_last[256];
     apply_T_gf8(dim, B, Y_last, TY_last);
-
-    uint8_t Y_layers[16][256];
     {
         const uint8_t c0 = plan.c_min[0];
         for (uint32_t idx = 0u; idx < dim2; ++idx) {
@@ -250,7 +249,8 @@ bool verify_stripe_full(const FlatT16Plan& plan,
                         size_t stripe_idx,
                         const uint32_t* E_alg,
                         uint32_t override_count,
-                        const E16 X_rec[kT16R][kT16Alpha]) noexcept {
+                        const E16 X_rec[kT16R][kT16Alpha],
+                        E16 UX[kT16Alpha][kT16Alpha]) noexcept {
     int32_t ov_pos[kT16N];
     for (uint32_t c = 0u; c < kT16N; ++c) {
         ov_pos[c] = -1;
@@ -267,7 +267,6 @@ bool verify_stripe_full(const FlatT16Plan& plan,
         return load_e16(shards[ext] + static_cast<size_t>(plane) * subpacket_bytes, stripe_idx);
     };
 
-    E16 UX[kT16Alpha][kT16Alpha];
     for (uint32_t g = 0u; g < kT16Alpha; ++g) {
         for (uint32_t p = 0u; p < kT16Alpha; ++p) {
             E16 s = e16_zero();
@@ -1089,8 +1088,10 @@ LynxResult t16_repair_two_same_group_planes(const FlatT16Plan& plan,
         E16 Y_Q[169];
         E16 X_rec_Q[kT16N][13];
         E16 UX_Q_on_T[13][3];
+        uint8_t Y_layers[16][256];
     };
-    auto& [S_kn_Q, Vinv_S, DQ_gb, Y_Q, X_rec_Q, UX_Q_on_T] = stripe_scratch<StripeScratch>(m_sys);
+    static_assert(sizeof(StripeScratch) <= 256u * 256u, "StripeScratch must fit in 64 KiB m_sys");
+    auto& [S_kn_Q, Vinv_S, DQ_gb, Y_Q, X_rec_Q, UX_Q_on_T, Y_layers] = stripe_scratch<StripeScratch>(m_sys);
 
     for (size_t st = 0u; st < num_stripes; ++st) {
         for (uint32_t ri = 0u; ri < 13u; ++ri) {
@@ -1137,7 +1138,7 @@ LynxResult t16_repair_two_same_group_planes(const FlatT16Plan& plan,
             }
         }
 
-        solve_gamma_recurrence(plan, 13u, B_Q, m_inv, DQ_gb, Y_Q);
+        solve_gamma_recurrence(plan, 13u, B_Q, m_inv, DQ_gb, Y_Q, Y_layers);
 
         for (uint32_t ci = 0u; ci < 13u; ++ci) {
             const uint32_t q_pl = Q_list[ci];
@@ -1439,8 +1440,11 @@ LynxResult t16_decode_erasures(const FlatT16Plan& plan,
         uint8_t D_gamma[16 * 256];
         E16 Y_rec[256];
         E16 X_rec[kT16R][kT16Alpha];
+        uint8_t Y_layers[16][256];
+        E16 UX[kT16Alpha][kT16Alpha];
     };
-    auto& [S_known, VE_inv_S, D_gamma, Y_rec, X_rec] = stripe_scratch<StripeScratch>(m_sys);
+    static_assert(sizeof(StripeScratch) <= 256u * 256u, "StripeScratch must fit in 64 KiB m_sys");
+    auto& [S_known, VE_inv_S, D_gamma, Y_rec, X_rec, Y_layers, UX] = stripe_scratch<StripeScratch>(m_sys);
 
     auto solve_stripe = [&](size_t st) noexcept {
         for (uint32_t row = 0u; row < kT16R; ++row) {
@@ -1487,7 +1491,7 @@ LynxResult t16_decode_erasures(const FlatT16Plan& plan,
             }
         }
 
-        solve_gamma_recurrence(plan, 16u, B, m_inv, D_gamma, Y_rec);
+        solve_gamma_recurrence(plan, 16u, B, m_inv, D_gamma, Y_rec, Y_layers);
 
         for (uint32_t pe = 0u; pe < kT16R; ++pe) {
             for (uint32_t t = 0u; t < kT16Alpha; ++t) {
@@ -1516,7 +1520,7 @@ LynxResult t16_decode_erasures(const FlatT16Plan& plan,
             }
         }
         if (!verify_stripe_full(plan, shards, subpacket_bytes, st,
-                                E_alg, erasure_count, X_rec)) {
+                                E_alg, erasure_count, X_rec, UX)) {
             return LYNX_INTEGRITY_FAILURE;
         }
         if (num_stripes == 1u) {

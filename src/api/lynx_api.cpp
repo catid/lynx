@@ -2965,8 +2965,8 @@ LynxResult execute_repair_core(
             staged_ro[i].data     = want_ptrs[i];
             staged_ro[i].bytes    = shard_bytes;
         }
-        run_rc = lynx_internal::integrity::verify_leaf_digests(
-            plan->info.wire_hash, exec->auth, target_ranges, staged_ro, want_cnt);
+        run_rc = lynx_internal::integrity::verify_leaf_digests_for_isa(
+            plan->info.wire_hash, exec->auth, target_ranges, staged_ro, want_cnt, plan->isa);
     }
 
     if (run_rc == LYNX_SUCCESS) {
