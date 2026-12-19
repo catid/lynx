@@ -1799,12 +1799,116 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
                     f"(no active `.{slot}(...)` or `->{slot}(...)` invocation outside src/kernels/)"
                 )
 
+        def _enclosing_if_conds_at(src_txt: str, target_pos: int) -> List[str]:
+            """Return enclosing `if (...)` condition strings active at `target_pos` in stripped C++ text."""
+            conds_stack: List[Optional[str]] = []
+            pending_if_cond: Optional[str] = None
+            i_c = 0
+            n_c = min(target_pos, len(src_txt))
+            while i_c < n_c:
+                ch = src_txt[i_c]
+                if ch == "{":
+                    conds_stack.append(pending_if_cond)
+                    pending_if_cond = None
+                    i_c += 1
+                    continue
+                if ch == "}":
+                    if conds_stack:
+                        conds_stack.pop()
+                    pending_if_cond = None
+                    i_c += 1
+                    continue
+                if ch == ";":
+                    pending_if_cond = None
+                    i_c += 1
+                    continue
+                if (
+                    ch == "i"
+                    and i_c + 2 <= n_c
+                    and src_txt[i_c : i_c + 2] == "if"
+                    and (i_c == 0 or not (src_txt[i_c - 1].isalnum() or src_txt[i_c - 1] == "_"))
+                    and (i_c + 2 == len(src_txt) or not (src_txt[i_c + 2].isalnum() or src_txt[i_c + 2] == "_"))
+                ):
+                    j_c = i_c + 2
+                    while j_c < n_c and src_txt[j_c].isspace():
+                        j_c += 1
+                    if src_txt.startswith("constexpr", j_c) and (
+                        j_c + 9 == len(src_txt) or not (src_txt[j_c + 9].isalnum() or src_txt[j_c + 9] == "_")
+                    ):
+                        j_c += 9
+                        while j_c < n_c and src_txt[j_c].isspace():
+                            j_c += 1
+                    if j_c < n_c and src_txt[j_c] == "(":
+                        depth = 1
+                        k_c = j_c + 1
+                        while k_c < n_c and depth > 0:
+                            if src_txt[k_c] == "(":
+                                depth += 1
+                            elif src_txt[k_c] == ")":
+                                depth -= 1
+                            k_c += 1
+                        if depth == 0:
+                            pending_if_cond = src_txt[j_c + 1 : k_c - 1]
+                            i_c = k_c
+                            continue
+                i_c += 1
+            active_conds = [c for c in conds_stack if c is not None]
+            if pending_if_cond is not None:
+                active_conds.append(pending_if_cond)
+            return active_conds
+
+        def _is_unreachable_if_cond(cond: str, is_clay101: bool) -> bool:
+            # Constant-false `if (false)` / `if (0)` / `... && false` / `false && ...`
+            for clause in cond.split("&&"):
+                c_s = clause.strip()
+                while c_s.startswith("(") and c_s.endswith(")") and len(c_s) >= 2:
+                    c_s = c_s[1:-1].strip()
+                if re.match(r"^(?:false|0[uUlL]*)$", c_s):
+                    return True
+                if is_clay101:
+                    # Active Clay profile is strictly LYNX_CLAY_SHARED16 (kShared16Alpha == 16).
+                    # Reject guards requiring retired alpha != 16 (e.g. alpha == 64u) or retired Profile 100.
+                    for m_eq in re.finditer(r"\balpha\s*==\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\b", c_s):
+                        if int(m_eq.group(1), 0) != 16:
+                            return True
+                    for m_req in re.finditer(r"\b(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*==\s*[A-Za-z0-9_.\->\s\[\]]*\balpha\b", c_s):
+                        if int(m_req.group(1), 0) != 16:
+                            return True
+                    if re.search(r"\balpha\s*!=\s*(?:16[uUlL]*|0x10[uUlL]*|kShared16Alpha)\b", c_s):
+                        return True
+                    for m_ge in re.finditer(r"\balpha\s*>=\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\b", c_s):
+                        if int(m_ge.group(1), 0) > 16:
+                            return True
+                    for m_gt in re.finditer(r"\balpha\s*>\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\b", c_s):
+                        if int(m_gt.group(1), 0) >= 16:
+                            return True
+                    if re.search(
+                        r"\b(?:100[uUlL]*|LYNX_PROFILE_CLAY_STANDARD|LYNX_CLAY_STANDARD)\b",
+                        c_s,
+                    ) and "==" in c_s and "||" not in cond:
+                        return True
+            return False
+
         for slot in clay_slots:
             slot_pat = re.compile(r"(?:\.|->)\s*" + re.escape(slot) + r"\s*\(")
-            callers = [rel for rel, txt in non_clay_kt_prod_files if slot_pat.search(txt)]
+            callers = []
+            unreachable_sites = []
+            for rel, s_txt in non_clay_kt_prod_files:
+                for m_call in slot_pat.finditer(s_txt):
+                    enc_conds = _enclosing_if_conds_at(s_txt, m_call.start())
+                    if any(_is_unreachable_if_cond(c_str, is_clay101=True) for c_str in enc_conds):
+                        unreachable_sites.append(rel)
+                    else:
+                        callers.append(rel)
+                        break
             if not callers:
+                detail = (
+                    f" (only unreachable guard site(s) in {sorted(set(unreachable_sites))}; active Clay101 SHARED16 requires alpha == 16)"
+                    if unreachable_sites
+                    else ""
+                )
                 errors.append(
-                    f"Dead ClayKernelTable slot {slot!r}: 0 live non-test production callers in src/"
+                    f"Dead ClayKernelTable slot {slot!r}: 0 live non-test production callers in src/{detail}"
                 )
 
     # 7. Verify additive r = 6 Exact-MDS Clay profiles (105 = SHARED16_R6, 106 = FLAT64_R6):
@@ -4649,6 +4753,28 @@ def run_self_test() -> int:
         # 10: Source-scanner & C++20 preprocessor self-tests (all 5 raw prefixes R/u8R/LR/uR/UR, signed shifts, ternary short-circuit).
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_ok")
         _expect(not check_source_repo("/vfs/repo_ok", vfs=vfs), "10a clean repo with '0x11B' string")
+
+        # 10a2 (S2-P0-02): ClayKernelTable slot guarded by impossible `alpha == 64u`, `64u == g.alpha`,
+        # `alpha != kShared16Alpha`, or `if (false)` MUST fail closed!
+        for bad_tag, bad_guard in (
+            ("alpha64", "if ((fuse_unc || fuse_ver) && grps[i].alpha == 64u && grps[i].len <= 128u) { ckt.couple_pair(nullptr); }"),
+            ("rev_alpha64", "if (64u == grps[i].alpha) { ckt.couple_pair(nullptr); }"),
+            ("alpha_ne16", "if (grps[i].alpha != kShared16Alpha) ckt.couple_pair(nullptr);"),
+            ("if_false", "if (false) { ckt.couple_pair(nullptr); }"),
+        ):
+            r_unr = f"/vfs/repo_clay_unreach_{bad_tag}"
+            _build_synthetic_repo_vfs(vfs, r_unr)
+            vfs[f"{r_unr}/src/profiles/lrc/lrc_active.cpp"] = vfs[f"{r_unr}/src/profiles/lrc/lrc_active.cpp"].replace(
+                "ckt.couple_pair(nullptr);",
+                bad_guard,
+                1,
+            )
+            errs_unr = check_source_repo(r_unr, vfs=vfs)
+            _expect(
+                any("Dead ClayKernelTable slot 'couple_pair'" in e for e in errs_unr),
+                f"10a2 S2-P0-02 unreachable Clay slot ({bad_tag})",
+                errs_unr,
+            )
 
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_if0", if0_only_caller=True)
         errs_if0 = check_source_repo("/vfs/repo_if0", vfs=vfs)

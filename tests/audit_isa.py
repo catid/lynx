@@ -1342,6 +1342,123 @@ def _x86_op_bitwidth(mnem: str, op: str) -> int:
     return 64
 
 
+def _simulate_x86_const_trips(
+    init_v: int,
+    bound_v: int,
+    step: int,
+    continue_jmnem: str,
+    ind_is_dst: bool,
+    pre_step_cmp: bool,
+    width_bits: int,
+    max_probe: int = 17,
+) -> Optional[int]:
+    """Simulate up to `max_probe` iterations of an exact `width_bits`-bit x86 constant loop.
+    Checks ordered unsigned (`jb`/`jbe`/`ja`/`jae`) and signed (`jl`/`jle`/`jg`/`jge`/`jns`)
+    comparisons on the real machine register values BEFORE any modular subtraction wraparound."""
+    if step == 0 or width_bits not in (8, 16, 32, 64):
+        return None
+    jm = continue_jmnem if ind_is_dst else _X86_JCC_FLIP_OPERANDS.get(continue_jmnem, continue_jmnem)
+    valid_jms = (
+        "jne", "jnz", "je", "jz",
+        "jb", "jnae", "jc", "jbe", "jna",
+        "ja", "jnbe", "jae", "jnb", "jnc",
+        "jl", "jnge", "jle", "jng",
+        "jg", "jnle", "jge", "jnl",
+        "jns", "js",
+    )
+    if jm not in valid_jms:
+        return None
+    mask = (1 << width_bits) - 1
+    sign_bit = 1 << (width_bits - 1)
+    cur = init_v & mask
+    u_b = bound_v & mask
+    s_b = u_b - (1 << width_bits) if (u_b & sign_bit) else u_b
+
+    for trip in range(1, max_probe + 1):
+        if not pre_step_cmp:
+            cur = (cur + step) & mask
+        u_cur = cur
+        s_cur = u_cur - (1 << width_bits) if (u_cur & sign_bit) else u_cur
+        diff_u = (u_cur - u_b) & mask
+        sf = bool(diff_u & sign_bit)
+        if jm in ("jne", "jnz"):
+            cont = u_cur != u_b
+        elif jm in ("je", "jz"):
+            cont = u_cur == u_b
+        elif jm in ("jb", "jnae", "jc"):
+            cont = u_cur < u_b
+        elif jm in ("jbe", "jna"):
+            cont = u_cur <= u_b
+        elif jm in ("ja", "jnbe"):
+            cont = u_cur > u_b
+        elif jm in ("jae", "jnb", "jnc"):
+            cont = u_cur >= u_b
+        elif jm in ("jl", "jnge"):
+            cont = s_cur < s_b
+        elif jm in ("jle", "jng"):
+            cont = s_cur <= s_b
+        elif jm in ("jg", "jnle"):
+            cont = s_cur > s_b
+        elif jm in ("jge", "jnl"):
+            cont = s_cur >= s_b
+        elif jm == "jns":
+            cont = not sf
+        else:
+            cont = sf
+        if not cont:
+            return trip
+        if pre_step_cmp:
+            cur = (cur + step) & mask
+    return max_probe
+
+
+def _compute_x86_symbolic_diff_trips(
+    d_ei_mod: int,
+    step: int,
+    continue_jmnem: str,
+    ind_is_dst: bool,
+    pre_step_cmp: bool,
+    use_32: bool,
+) -> Optional[int]:
+    """Sound trip-count deduction from modular symbolic difference `d_ei_mod = (end - init) mod 2^W`."""
+    if step == 0:
+        return None
+    width = 32 if use_32 else 64
+    mask = (1 << width) - 1
+    sign_bit = 1 << (width - 1)
+    u_diff = d_ei_mod & mask
+    s_diff = u_diff - (1 << width) if (u_diff & sign_bit) else u_diff
+    jm = continue_jmnem if ind_is_dst else _X86_JCC_FLIP_OPERANDS.get(continue_jmnem, continue_jmnem)
+
+    if jm in ("jne", "jnz"):
+        if step > 0:
+            dist = u_diff
+        else:
+            dist = -((-u_diff) & mask)
+        return _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+
+    if step > 0:
+        if s_diff > 0:
+            return _compute_x86_trips(s_diff, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+        if jm in ("jl", "jnge"):
+            return 1
+        if jm in ("jle", "jng"):
+            if s_diff < 0:
+                return 1
+            return 2 if pre_step_cmp else 1
+        return None
+    else:
+        if s_diff < 0:
+            return _compute_x86_trips(s_diff, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+        if jm in ("jg", "jnle"):
+            return 1
+        if jm in ("jge", "jnl", "jns"):
+            if s_diff > 0:
+                return 1
+            return 2 if pre_step_cmp else 1
+        return None
+
+
 def _compute_x86_trips(
     dist: int,
     step: int,
@@ -1475,17 +1592,23 @@ def _classify_x86_inner_simd_loop(
         p_classes: List[str] = []
         for p in outside_preds:
             trips: Optional[int] = None
+            eff_w = op_bits if op_bits in (8, 16) else (32 if use_32 else 64)
             if op_bits in (8, 16):
                 if tkind == "CONST":
                     bound = cmp_target[1]
                     init_v = const_out[p].get(creg)
                     if init_v is not None:
-                        bmask = (1 << op_bits) - 1
-                        if step > 0:
-                            dist = (bound - init_v) & bmask
-                        else:
-                            dist = -((init_v - bound) & bmask)
-                        trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                        trips = _simulate_x86_const_trips(
+                            init_v, bound, step, continue_jmnem, ind_is_dst, pre_step_cmp, op_bits
+                        )
+                elif tkind == "REG":
+                    inv_reg = cmp_target[1]
+                    init_c = const_out[p].get(creg)
+                    end_c = const_out[p].get(inv_reg)
+                    if init_c is not None and end_c is not None:
+                        trips = _simulate_x86_const_trips(
+                            init_c, end_c, step, continue_jmnem, ind_is_dst, pre_step_cmp, op_bits
+                        )
                 if trips is not None:
                     p_classes.append("SHORT" if trips <= 16 else "LONG")
                 else:
@@ -1495,44 +1618,34 @@ def _classify_x86_inner_simd_loop(
                 bound = cmp_target[1]
                 init_v = const_out[p].get(creg)
                 if init_v is not None:
-                    if step > 0:
-                        dist = ((bound - init_v) & 0xFFFFFFFF) if use_32 else (bound - init_v)
-                    else:
-                        dist = -(((init_v - bound) & 0xFFFFFFFF) if use_32 else (init_v - bound))
-                    trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                    trips = _simulate_x86_const_trips(
+                        init_v, bound, step, continue_jmnem, ind_is_dst, pre_step_cmp, eff_w
+                    )
             elif tkind == "REG":
                 inv_reg = cmp_target[1]
                 init_c = const_out[p].get(creg)
                 end_c = const_out[p].get(inv_reg)
                 if init_c is not None and end_c is not None:
-                    if step > 0:
-                        dist = ((end_c - init_c) & 0xFFFFFFFF) if use_32 else (end_c - init_c)
-                    else:
-                        dist = -(((init_c - end_c) & 0xFFFFFFFF) if use_32 else (init_c - end_c))
-                    trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                    trips = _simulate_x86_const_trips(
+                        init_c, end_c, step, continue_jmnem, ind_is_dst, pre_step_cmp, eff_w
+                    )
                 if trips is None:
                     dmap = diff32_out[p] if use_32 else diff64_out[p]
                     if dmap is not None:
                         d_ei = _diff_get(dmap, ("r", inv_reg), ("r", creg), use_32)
                         if d_ei is not None:
-                            if step > 0:
-                                dist = d_ei
-                            else:
-                                rdist = ((-d_ei) & 0xFFFFFFFF) if use_32 else (-d_ei)
-                                dist = -rdist
-                            trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                            trips = _compute_x86_symbolic_diff_trips(
+                                d_ei, step, continue_jmnem, ind_is_dst, pre_step_cmp, use_32
+                            )
             elif tkind == "SLOT":
                 skey = cmp_target[1]
                 dmap = diff32_out[p] if use_32 else diff64_out[p]
                 if dmap is not None:
                     d_ei = _diff_get(dmap, ("s", skey[0], skey[1]), ("r", creg), use_32)
                     if d_ei is not None:
-                        if step > 0:
-                            dist = d_ei
-                        else:
-                            rdist = ((-d_ei) & 0xFFFFFFFF) if use_32 else (-d_ei)
-                            dist = -rdist
-                        trips = _compute_x86_trips(dist, step, continue_jmnem, ind_is_dst, pre_step_cmp)
+                        trips = _compute_x86_symbolic_diff_trips(
+                            d_ei, step, continue_jmnem, ind_is_dst, pre_step_cmp, use_32
+                        )
 
             if trips is not None:
                 p_classes.append("SHORT" if trips <= 16 else "LONG")
@@ -1655,7 +1768,7 @@ def _classify_x86_inner_simd_loop(
                 else:
                     p_classes.append("UNCERTAIN")
             elif tkind == "MEM":
-                p_classes.append("RUNTIME")
+                p_classes.append("UNCERTAIN")
             else:
                 p_classes.append("UNCERTAIN")
 
@@ -6810,6 +6923,7 @@ def scan_arm64_hot_loop_q_spills(
                         elif rd is not None and rd != "sp":
                             r1 = _norm_arm64_reg_head(parts[1]) if len(parts) >= 2 else None
                             r2 = _norm_arm64_reg_head(parts[2]) if len(parts) >= 3 else None
+                            r3 = _norm_arm64_reg_head(parts[3]) if len(parts) >= 4 else None
                             is_sp_alias = False
                             also_nsp = True
                             new_ex: Optional[Set[int]] = None
@@ -6996,6 +7110,43 @@ def scan_arm64_hot_loop_q_spills(
                             elif ml in ("cinc", "cinv", "cneg") and len(parts) >= 3:
                                 is_sp_alias = r1 in cur_sp
                                 also_nsp = r1 is None or r1 in cur_nsp
+                            elif ml in ("madd", "msub", "smaddl", "smsubl", "umaddl", "umsubl") and len(parts) >= 4:
+                                is_sp_alias = (r1 in cur_sp) or (r2 in cur_sp) or (r3 in cur_sp)
+                                if r3 in cur_sp and r1 not in cur_sp and r2 not in cur_sp:
+                                    also_nsp = r3 in cur_nsp
+                                    r3_ex = cur_ex.get(r3)
+                                    c1 = cur_ci.get(r1) if r1 is not None else None
+                                    c2 = cur_ci.get(r2) if r2 is not None else None
+                                    if r3_ex is not None and c1 is not None and c2 is not None:
+                                        prods = {a * b for a in c1 for b in c2}
+                                        sign_m = -1 if "sub" in ml else 1
+                                        shifted = {
+                                            o + sign_m * p_v for o in r3_ex for p_v in prods
+                                            if -1048576 <= o + sign_m * p_v <= 1048576
+                                        }
+                                        if shifted and len(shifted) <= 8:
+                                            new_ex = shifted
+                                elif not is_sp_alias and r1 is not None and r2 is not None and r3 is not None:
+                                    c1 = cur_ci.get(r1)
+                                    c2 = cur_ci.get(r2)
+                                    c3 = cur_ci.get(r3)
+                                    if c1 is not None and c2 is not None and c3 is not None:
+                                        sign_m = -1 if "sub" in ml else 1
+                                        res = {c + sign_m * (a * b) for a in c1 for b in c2 for c in c3}
+                                        if res and len(res) <= 4:
+                                            new_ci = res
+                            elif ml not in (
+                                "mov", "movz", "movn", "movk",
+                                "add", "adds", "sub", "subs",
+                                "lsl", "lsr", "asr",
+                                "and", "ands", "bic", "bics",
+                                "csel", "csinc", "csinv", "csneg",
+                            ):
+                                if not (ml == "eor" and len(parts) == 3 and r1 is not None and r1 == r2):
+                                    src_gprs = [_norm_arm64_reg_head(p_op) for p_op in parts[1:]]
+                                    if any(sg is not None and sg in cur_sp for sg in src_gprs):
+                                        is_sp_alias = True
+                                        also_nsp = True
 
                             if is_sp_alias:
                                 _set_sp_gpr(rd, new_ex, also_non_sp=also_nsp)
@@ -7055,7 +7206,7 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
     ops = operands.lower().strip()
     if m in ("(bad)", "<unknown>", "udf", ".inst", ".word", ".byte"):
         return f"invalid/undefined ARM64 instruction {mnem}"
-    base_m = m.split(".")[0]
+    base_m, _dot, m_suf = m.partition(".")
     if FORBIDDEN_ARM64_MNEM_RE.match(m) or FORBIDDEN_ARM64_MNEM_RE.match(base_m):
         return f"forbidden non-ARMv8.0-A instruction in portable NEON TU ({mnem})"
     if base_m == "hint":
@@ -7065,14 +7216,23 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
     if base_m in ("pmull", "pmull2"):
         expected_src = ".8b" if base_m == "pmull" else ".16b"
         op_parts = [p.strip() for p in ops.split(",")]
-        if (
-            len(op_parts) != 3
-            or not op_parts[0].endswith(".8h")
-            or not op_parts[1].endswith(expected_src)
-            or not op_parts[2].endswith(expected_src)
-        ):
+        elf_ok = (
+            not m_suf
+            and len(op_parts) == 3
+            and op_parts[0].endswith(".8h")
+            and op_parts[1].endswith(expected_src)
+            and op_parts[2].endswith(expected_src)
+        )
+        macho_ok = (
+            m_suf in ("8h", expected_src[1:])
+            and len(op_parts) == 3
+            and all(re.match(r"^v(?:[0-9]|[12][0-9]|3[01])$", p_op) for p_op in op_parts)
+        )
+        if not (elf_ok or macho_ok):
             return f"forbidden FEAT_PMULL 64-bit polynomial multiply in portable NEON TU ({mnem} {operands})"
-    if ARM64_FP16_ARITH_MNEM_RE.match(base_m) and ARM64_FP16_OPERAND_RE.search(ops):
+    if ARM64_FP16_ARITH_MNEM_RE.match(base_m) and (
+        ARM64_FP16_OPERAND_RE.search(ops) or m_suf in ("h", "2h", "4h", "8h")
+    ):
         return f"forbidden ARMv8.2-A FEAT_FP16 arithmetic instruction in portable NEON TU ({mnem} {operands})"
     if m.startswith("bc."):
         return f"forbidden ARMv8.8-A FEAT_HBC branch in portable NEON TU ({mnem} {operands})"
@@ -7296,19 +7456,79 @@ def verify_shared_elf_no_user_ctors(so_path: Path, errors: List[str]) -> None:
             )
         return
 
-    crt_addrs: Set[int] = set()
+    total_init_bytes = sum(ssize for _sn, _va, _fo, ssize in init_sections)
+    if len(init_sections) > 1 or total_init_bytes != 8:
+        errors.append(
+            f"{so_path.name}: expected at most 1 CRT .init_array slot (8 bytes), "
+            f"found {len(init_sections)} section(s) totaling 0x{total_init_bytes:x} bytes"
+        )
+        return
+
+    in_symtab = False
+    cur_stt_file = ""
+    frame_dummy_defs: List[Tuple[int, str, str, str]] = []
+    init_entry_syms: List[Tuple[int, str, str]] = []
     sym_text = run_cmd(["readelf", "-Ws", str(so_path)])
     for line in sym_text.splitlines():
+        s_ln = line.strip()
+        if s_ln.startswith("Symbol table "):
+            in_symtab = ("'.symtab'" in s_ln)
+            cur_stt_file = ""
+            continue
+        if not in_symtab:
+            continue
         parts = line.split()
-        if len(parts) >= 8 and parts[3] == "FUNC" and parts[6] != "UND":
-            sym_base = parts[7].split("@")[0]
-            if sym_base in ALLOWED_CRT_INIT_ARRAY_SYMS:
-                try:
-                    addr_val = int(parts[1], 16)
-                except ValueError:
-                    addr_val = 0
-                if addr_val != 0:
-                    crt_addrs.add(addr_val)
+        if len(parts) < 8:
+            continue
+        stype = parts[3]
+        sbind = parts[4]
+        sndx = parts[6]
+        sname_raw = parts[7].split("@")[0]
+        if stype == "FILE":
+            cur_stt_file = Path(sname_raw).name
+            continue
+        if sndx == "UND":
+            continue
+        try:
+            addr_val = int(parts[1], 16)
+        except ValueError:
+            addr_val = 0
+        if sname_raw in ALLOWED_CRT_INIT_ARRAY_SYMS:
+            frame_dummy_defs.append((addr_val, stype, sbind, cur_stt_file))
+        elif sname_raw == "__frame_dummy_init_array_entry":
+            init_entry_syms.append((addr_val, sbind, cur_stt_file))
+
+    if len(frame_dummy_defs) != 1:
+        errors.append(
+            f"{so_path.name}: expected unique CRT frame_dummy in .symtab, found {len(frame_dummy_defs)} definition(s)"
+        )
+        return
+    fd_addr, fd_type, fd_bind, fd_file = frame_dummy_defs[0]
+    if (
+        fd_addr == 0
+        or fd_type != "FUNC"
+        or fd_bind != "LOCAL"
+        or not re.match(r"^(?:crtstuff\.c|crtbegin[^/]*\.(?:c|cc|S|s|o))$", fd_file)
+    ):
+        errors.append(
+            f"{so_path.name}: frame_dummy has non-CRT provenance "
+            f"(addr=0x{fd_addr:x}, type={fd_type}, bind={fd_bind}, file={fd_file!r})"
+        )
+        return
+
+    if len(init_entry_syms) != 1:
+        errors.append(
+            f"{so_path.name}: expected unique CRT __frame_dummy_init_array_entry in .symtab, "
+            f"found {len(init_entry_syms)}"
+        )
+        return
+    ie_addr, ie_bind, ie_file = init_entry_syms[0]
+    if ie_bind != "LOCAL" or ie_file != fd_file:
+        errors.append(
+            f"{so_path.name}: __frame_dummy_init_array_entry provenance mismatch "
+            f"(addr=0x{ie_addr:x}, bind={ie_bind}, file={ie_file!r} vs {fd_file!r})"
+        )
+        return
 
     rel_targets: Dict[int, int] = {}
     rel_non_relative: Set[int] = set()
@@ -7330,31 +7550,25 @@ def verify_shared_elf_no_user_ctors(so_path: Path, errors: List[str]) -> None:
             rel_non_relative.add(r_off)
 
     raw_so = so_path.read_bytes()
-    for sname, vaddr, foff, ssize in init_sections:
-        if ssize % 8 != 0:
-            errors.append(f"{so_path.name}: {sname} size 0x{ssize:x} is not a multiple of 8 bytes")
-            continue
-        if not crt_addrs:
-            errors.append(
-                f"{so_path.name}: non-empty {sname} (size=0x{ssize:x}) without CRT frame_dummy in .symtab"
-            )
-            continue
-        if foff + ssize > len(raw_so):
-            errors.append(f"{so_path.name}: {sname} file range [0x{foff:x}, +0x{ssize:x}) truncated")
-            continue
-        for off in range(0, ssize, 8):
-            slot_va = vaddr + off
-            if slot_va in rel_non_relative:
-                errors.append(
-                    f"{so_path.name}: {sname}+0x{off:x} has non-RELATIVE dynamic relocation"
-                )
-                continue
-            target = rel_targets.get(slot_va, struct.unpack_from("<Q", raw_so, foff + off)[0])
-            if target not in crt_addrs:
-                errors.append(
-                    f"{so_path.name}: {sname}+0x{off:x} points to non-CRT constructor 0x{target:x} "
-                    f"(allowed CRT frame_dummy={[hex(a) for a in sorted(crt_addrs)]})"
-                )
+    sname, vaddr, foff, ssize = init_sections[0]
+    if foff + ssize > len(raw_so):
+        errors.append(f"{so_path.name}: {sname} file range [0x{foff:x}, +0x{ssize:x}) truncated")
+        return
+    slot_va = vaddr
+    if ie_addr != slot_va:
+        errors.append(
+            f"{so_path.name}: {sname} slot 0x{slot_va:x} does not match CRT "
+            f"__frame_dummy_init_array_entry 0x{ie_addr:x}"
+        )
+        return
+    if slot_va in rel_non_relative:
+        errors.append(f"{so_path.name}: {sname}+0x0 has non-RELATIVE dynamic relocation")
+        return
+    target = rel_targets.get(slot_va, struct.unpack_from("<Q", raw_so, foff)[0])
+    if target != fd_addr:
+        errors.append(
+            f"{so_path.name}: {sname}+0x0 points to 0x{target:x} instead of unique CRT frame_dummy 0x{fd_addr:x}"
+        )
 
 
 def parse_shared_readelf(
@@ -7894,6 +8108,8 @@ def audit_mach_arm64_disassembly(
         ml = MACH_LABEL_RE.match(s_line)
         if ml and not re.match(r"^[0-9a-fA-F]+:$", s_line):
             lbl = ml.group(1)
+            if lbl.endswith((".o", ".obj", ".dylib", ".so", ".a")):
+                continue
             if lbl.startswith(("L", "l", ".L")):
                 pending_labels.append(lbl)
             else:
@@ -8114,43 +8330,66 @@ def run_self_test() -> int:
         if not is_fat_macho(fat_magic + b"\x00" * 4):
             failures.append(f"is_fat_macho missed {fat_magic.hex()}")
 
-    # Live ELF .init_array verification: CRT-only PASS vs 8-byte -nostartfiles ctor FAIL vs stripped .so FAIL
+    # Live ELF .init_array verification (restricted to 64-bit Linux ELF hosts with compatible toolchain).
     cc_bin = shutil.which("gcc") or shutil.which("cc")
     strip_bin = shutil.which("strip")
-    if cc_bin is not None and strip_bin is not None and resolve_binutil("readelf") is not None:
-        import tempfile
+    if (
+        sys.platform.startswith("linux")
+        and sys.maxsize > (1 << 32)
+        and cc_bin is not None
+        and strip_bin is not None
+        and resolve_binutil("readelf") is not None
+    ):
         with tempfile.TemporaryDirectory(prefix="lynx_audit_ctor_") as td:
             td_p = Path(td)
             clean_c = td_p / "clean.c"
             clean_c.write_text("int lynx_selftest_clean(int x) { return x + 1; }\n", encoding="utf-8")
             clean_so = td_p / "libclean.so"
-            subprocess.check_call([cc_bin, "-shared", "-fPIC", "-O2", str(clean_c), "-o", str(clean_so)])
-            errs = []
-            verify_shared_elf_no_user_ctors(clean_so, errs)
-            if errs:
-                failures.append(f"CRT-only shared library falsely rejected: {errs}")
-
-            stripped_so = td_p / "libstripped.so"
-            shutil.copy2(clean_so, stripped_so)
-            subprocess.check_call([strip_bin, "--strip-all", str(stripped_so)])
-            errs = []
-            verify_shared_elf_no_user_ctors(stripped_so, errs)
-            if not errs:
-                failures.append("Stripped shared library with non-empty .init_array unexpectedly accepted")
-
-            ctor_c = td_p / "ctor.c"
-            ctor_c.write_text(
-                "static int g_v; __attribute__((constructor)) static void evil_init(void) { g_v = 1; }\n"
-                "int lynx_selftest_evil(void) { return g_v; }\n",
-                encoding="utf-8",
+            cc_probe = subprocess.run(
+                [cc_bin, "-shared", "-fPIC", "-O2", str(clean_c), "-o", str(clean_so)],
+                capture_output=True,
             )
-            for tag, extra_flags in (("with_crt", []), ("nostartfiles_8b", ["-nostartfiles"])):
-                evil_so = td_p / f"libevil_{tag}.so"
-                subprocess.check_call([cc_bin, "-shared", "-fPIC", "-O2", *extra_flags, str(ctor_c), "-o", str(evil_so)])
+            if cc_probe.returncode == 0 and clean_so.is_file() and clean_so.read_bytes()[:5] == b"\x7fELF\x02":
                 errs = []
-                verify_shared_elf_no_user_ctors(evil_so, errs)
+                verify_shared_elf_no_user_ctors(clean_so, errs)
+                if errs:
+                    failures.append(f"CRT-only shared library falsely rejected: {errs}")
+
+                stripped_so = td_p / "libstripped.so"
+                shutil.copy2(clean_so, stripped_so)
+                subprocess.check_call([strip_bin, "--strip-all", str(stripped_so)])
+                errs = []
+                verify_shared_elf_no_user_ctors(stripped_so, errs)
                 if not errs:
-                    failures.append(f"Constructor shared library ({tag}) unexpectedly accepted")
+                    failures.append("Stripped shared library with non-empty .init_array unexpectedly accepted")
+
+                ctor_c = td_p / "ctor.c"
+                ctor_c.write_text(
+                    "static int g_v; __attribute__((constructor)) static void evil_init(void) { g_v = 1; }\n"
+                    "int lynx_selftest_evil(void) { return g_v; }\n",
+                    encoding="utf-8",
+                )
+                for tag, extra_flags in (("with_crt", []), ("nostartfiles_8b", ["-nostartfiles"])):
+                    evil_so = td_p / f"libevil_{tag}.so"
+                    subprocess.check_call([cc_bin, "-shared", "-fPIC", "-O2", *extra_flags, str(ctor_c), "-o", str(evil_so)])
+                    errs = []
+                    verify_shared_elf_no_user_ctors(evil_so, errs)
+                    if not errs:
+                        failures.append(f"Constructor shared library ({tag}) unexpectedly accepted")
+
+                dup_fd_c = td_p / "dup_fd.c"
+                dup_fd_c.write_text(
+                    "static int g_fd; __attribute__((constructor)) static void frame_dummy(void) { g_fd = 7; }\n"
+                    "int lynx_selftest_dup_fd(void) { return g_fd; }\n",
+                    encoding="utf-8",
+                )
+                for tag, extra_flags in (("dup_with_crt", []), ("fake_nostartfiles", ["-nostartfiles"])):
+                    dup_so = td_p / f"libfd_{tag}.so"
+                    subprocess.check_call([cc_bin, "-shared", "-fPIC", "-O2", *extra_flags, str(dup_fd_c), "-o", str(dup_so)])
+                    errs = []
+                    verify_shared_elf_no_user_ctors(dup_so, errs)
+                    if not errs:
+                        failures.append(f"Spoofed frame_dummy shared library ({tag}) unexpectedly accepted")
 
     for tier, mnemonic, ops, legal in (
         ("BASELINE", "ldr", "d31, [sp]", False),
@@ -10558,6 +10797,112 @@ def run_self_test() -> int:
     if [h[1].split(": ")[1] for h in x86_r11_hits] != expected_x86_r11:
         failures.append(f"Expected exact {expected_x86_r11} on R11 fail-closed & diff64/32 probes, got {x86_r11_hits}")
 
+    for ok_mach_m, ok_mach_ops in (
+        ("pmull.8h", "v0, v1, v2"),
+        ("pmull2.8h", "v0, v1, v2"),
+        ("pmull.8b", "v3, v4, v5"),
+        ("pmull2.16b", "v6, v7, v8"),
+        ("fadd.4s", "v0, v1, v2"),
+        ("fmul.2d", "v0, v1, v2"),
+    ):
+        rsn_m = check_arm64_neon_instruction(ok_mach_m, ok_mach_ops)
+        if rsn_m is not None:
+            failures.append(f"S3-P0-02 Apple Mach-O legal NEON '{ok_mach_m} {ok_mach_ops}' rejected: {rsn_m}")
+    for bad_mach_m, bad_mach_ops in (
+        ("fadd.8h", "v0, v1, v2"),
+        ("fadd.4h", "v0, v1, v2"),
+        ("fmul.8h", "v3, v4, v5"),
+        ("scvtf.8h", "v0, v1"),
+        ("fcvtzs.4h", "v0, v1"),
+        ("pmull.1q", "v0, v1, v2"),
+        ("pmull2.1q", "v0, v1, v2"),
+        ("pmull.1d", "v0, v1, v2"),
+        ("pmull2.2d", "v0, v1, v2"),
+    ):
+        if check_arm64_neon_instruction(bad_mach_m, bad_mach_ops) is None:
+            failures.append(f"S3-P0-02 Apple Mach-O illegal '{bad_mach_m} {bad_mach_ops}' unexpectedly accepted")
+
+    s3_p0_03_fixture = [
+        (
+            "outer_spill_ordered_jb_1trip",
+            [
+                (0x100, "mov", "mov $0x40,%ecx", "mov $0x40,%ecx", "100: outer_init"),
+                (0x108, "vmovdqa64", "vmovdqa64 %zmm1,0x40(%rsp)", "vmovdqa64 %zmm1,0x40(%rsp)", "108: hit_jb1_store"),
+                (0x110, "mov", "mov $0x8,%eax", "mov $0x8,%eax", "110: inner_init_8"),
+                (0x118, "vpxord", "vpxord %zmm2,%zmm3,%zmm4", "vpxord %zmm2,%zmm3,%zmm4", "118: inner_vec"),
+                (0x120, "inc", "inc %eax", "inc %eax", "120: inc_eax"),
+                (0x124, "cmp", "cmp $0x4,%eax", "cmp $0x4,%eax", "124: cmp_4"),
+                (0x128, "jb", "jb 118", "jb 118 <outer_spill_ordered_jb_1trip+0x18>", "128: jb_1trip"),
+                (0x130, "vmovdqa64", "vmovdqa64 0x40(%rsp),%zmm1", "vmovdqa64 0x40(%rsp),%zmm1", "130: hit_jb1_reload"),
+                (0x138, "dec", "dec %ecx", "dec %ecx", "138: outer_dec"),
+                (0x13C, "jne", "jne 108", "jne 108 <outer_spill_ordered_jb_1trip+0x8>", "13c: outer_be"),
+                (0x140, "ret", "ret", "ret", "140: ret"),
+            ],
+        ),
+        (
+            "outer_spill_mem_bound_4trip",
+            [
+                (0x200, "mov", "mov $0x40,%ecx", "mov $0x40,%ecx", "200: outer_init"),
+                (0x208, "vmovdqa64", "vmovdqa64 %zmm1,0x40(%rsp)", "vmovdqa64 %zmm1,0x40(%rsp)", "208: hit_mem_store"),
+                (0x210, "xor", "xor %eax,%eax", "xor %eax,%eax", "210: inner_init_0"),
+                (0x218, "vpxord", "vpxord %zmm2,%zmm3,%zmm4", "vpxord %zmm2,%zmm3,%zmm4", "218: inner_vec"),
+                (0x220, "inc", "inc %eax", "inc %eax", "220: inc_eax"),
+                (0x224, "cmp", "cmp 0x10(%rdi),%eax", "cmp 0x10(%rdi),%eax", "224: cmp_mem"),
+                (0x228, "jb", "jb 218", "jb 218 <outer_spill_mem_bound_4trip+0x18>", "228: jb_mem"),
+                (0x230, "vmovdqa64", "vmovdqa64 0x40(%rsp),%zmm1", "vmovdqa64 0x40(%rsp),%zmm1", "230: hit_mem_reload"),
+                (0x238, "dec", "dec %ecx", "dec %ecx", "238: outer_dec"),
+                (0x23C, "jne", "jne 208", "jne 208 <outer_spill_mem_bound_4trip+0x8>", "23c: outer_be"),
+                (0x240, "ret", "ret", "ret", "240: ret"),
+            ],
+        ),
+    ]
+    s3_p0_03_hits = [h[1].split(": ")[1] for h in scan_avx512_hot_loop_zmm_spills(s3_p0_03_fixture)]
+    expected_p0_03 = ["hit_jb1_store", "hit_jb1_reload", "hit_mem_store", "hit_mem_reload"]
+    if s3_p0_03_hits != expected_p0_03:
+        failures.append(f"S3-P0-03 expected {expected_p0_03}, got {s3_p0_03_hits}")
+
+    arm_madd_elf_fixture = [
+        (
+            "neon_madd_spill",
+            [
+                (0x00, "mov", "x9, sp", "x9, sp", "0: mov x9, sp"),
+                (0x04, "mov", "x10, #0x2", "x10, #0x2", "4: mov x10, #2"),
+                (0x08, "mov", "x11, #0x8", "x11, #0x8", "8: mov x11, #8"),
+                (0x0C, "madd", "x8, x10, x11, x9", "x8, x10, x11, x9", "c: madd x8, x10, x11, x9"),
+                (0x10, "eor", "v0.16b, v1.16b, v2.16b", "v0.16b, v1.16b, v2.16b", "10: loop_hdr"),
+                (0x14, "str", "q3, [x8]", "q3, [x8]", "14: hit_madd_str"),
+                (0x18, "ldr", "q4, [x8]", "q4, [x8]", "18: hit_madd_ldr"),
+                (0x1C, "subs", "x0, x0, #0x1", "x0, x0, #0x1", "1c: subs"),
+                (0x20, "b.ne", "10", "10 <neon_madd_spill+0x10>", "20: backedge"),
+                (0x24, "ret", "", "", "24: ret"),
+            ],
+        )
+    ]
+    arm_madd_hits = scan_arm64_hot_loop_q_spills(arm_madd_elf_fixture)
+    if len(arm_madd_hits) != 2:
+        failures.append(f"S3-P0-04 ELF madd Q-spill expected 2 hits, got {arm_madd_hits}")
+
+    mach_madd_dis = (
+        "probe.o:\n"
+        "(__TEXT,__text) section\n"
+        "_neon_mach_madd:\n"
+        "0000000000000000\tmov\tx9, sp\n"
+        "0000000000000004\tmov\tx10, #2\n"
+        "0000000000000008\tmov\tx11, #8\n"
+        "000000000000000c\tmadd\tx8, x10, x11, x9\n"
+        "Lloop0:\n"
+        "0000000000000010\tpmull.8h\tv0, v1, v2\n"
+        "0000000000000014\tstr\tq3, [x8]\n"
+        "0000000000000018\tldr\tq4, [x8]\n"
+        "000000000000001c\tsubs\tx0, x0, #1\n"
+        "0000000000000020\tb.ne\tLloop0\n"
+        "0000000000000024\tret\n"
+    )
+    mach_madd_errs: List[str] = []
+    audit_mach_arm64_disassembly("probe.o", mach_madd_dis, "NEON", mach_madd_errs)
+    if len(mach_madd_errs) != 2 or not all("hot-loop Q-register stack spill in _neon_mach_madd" in e for e in mach_madd_errs):
+        failures.append(f"S3-P0-04 Mach-O madd Q-spill expected 2 _neon_mach_madd hits, got {mach_madd_errs}")
+
     if failures:
         print(f"FAIL: audit_isa.py --self-test encountered {len(failures)} failure(s):", file=sys.stderr)
         for f in failures:
@@ -10897,9 +11242,9 @@ def run_audit(args: argparse.Namespace) -> int:
     base_detail = "strict 0 FP/NEON/SIMD -mgeneral-regs-only" if is_arm64_build else "strict 0 XMM/MMX/SIMD/tzcnt/popcnt"
     scal_detail = "strict 0 FP/NEON/SIMD -mgeneral-regs-only" if is_arm64_build else "strict 0 XMM/MMX/SIMD"
     simd_detail = (
-        "0 SVE/PMULL64/SHA3/EOR3/LSE/PAC/BTI/FP16 in Lynx TUs (CRT glue excluded), 0 hot-loop Q spills"
+        "0 unauthorized SVE/PMULL64/SHA2/SHA3/EOR3/LSE/PAC/BTI/FP16 outside designated leaves (CRT glue excluded), 0 hot-loop Q spills"
         if is_arm64_build
-        else "0 AVX-512CD/ER/PF/FP16/vpermb/vaes/popcnt, 0 hot-loop %zmm spills"
+        else "0 unauthorized AVX-512CD/ER/PF/FP16/vpermb/vaes/sha/popcnt outside designated leaves, 0 hot-loop %zmm spills"
     )
     print(
         f"PASS: Lynx {arch_banner} ELF ISA audit clean ({build_dir}, targets=[{targets_msg}], liblynx.a=verified) — "
@@ -10910,7 +11255,7 @@ def run_audit(args: argparse.Namespace) -> int:
         f"simd_leaves={len(expected_active_simd)}/{len(expected_active_simd)} "
         f"({simd_obj_count} objs, {simd_detail})"
         f"{arm64_msg}, "
-        f"0 .text COMDAT & 0 weak FUNC across all TUs, 0 .init_array, "
+        f"0 .text COMDAT & 0 weak FUNC across all TUs, 0 user .init_array ctors (CRT frame_dummy verified), "
         f"{hooks_msg}, {abi_msg}, {linked_msg}, {total_insns:,} insns scanned."
     )
     return 0
