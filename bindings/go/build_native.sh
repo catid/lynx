@@ -3,6 +3,8 @@ set -euo pipefail
 
 # Zero-CMake static liblynx.a builder for bindings/go/native/.
 # Preserves strict per-TU ISA isolation matching CMakeLists.txt + cmake/*.cmake.
+unset CCC_OVERRIDE_OPTIONS CCC_ADD_ARGS CL _CL_ CFLAGS CXXFLAGS CPPFLAGS
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${SCRIPT_DIR}/native"
 OBJ_DIR="${OUT_DIR}/obj"
@@ -87,7 +89,14 @@ arch = platform.machine().lower()
 is_x86 = arch in ("x86_64", "amd64")
 is_arm64 = arch in ("aarch64", "arm64")
 
-ver_out = subprocess.check_output([cxx, "--version"], text=True).lower()
+clean_env = {
+    k: v
+    for k, v in os.environ.items()
+    if k not in ("CCC_OVERRIDE_OPTIONS", "CCC_ADD_ARGS", "CL", "_CL_", "CFLAGS", "CXXFLAGS", "CPPFLAGS")
+    and not k.startswith(("CFLAGS_", "CXXFLAGS_", "CPPFLAGS_"))
+}
+
+ver_out = subprocess.check_output([cxx, "--version"], text=True, env=clean_env).lower()
 is_clang = "clang" in ver_out
 is_gnu = not is_clang
 
@@ -162,7 +171,7 @@ if is_x86:
             "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
             "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
             "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-            "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+            "-mno-popcnt", "-mno-cx16",
         ],
         "AVX512_GFNI": [
             "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msse4.1", "-msse4.2",
@@ -172,7 +181,7 @@ if is_x86:
             "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
             "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
             "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-            "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+            "-mno-popcnt", "-mno-cx16",
         ],
     }
     shani_flags = [
@@ -187,7 +196,7 @@ if is_x86:
     ] + (["-mno-sse2avx"] if is_gnu else [])
     r_sha = subprocess.run(
         [cxx, *shani_flags, "-x", "c++", "-c", "-", "-o", os.devnull],
-        input="int lynx_probe;\n", text=True, capture_output=True,
+        input="int lynx_probe;\n", text=True, capture_output=True, env=clean_env,
     )
     if r_sha.returncode == 0:
         defs.append("-DLYNX_HAS_X86_SHANI=1")
@@ -204,7 +213,7 @@ elif is_arm64:
         def _supports(flags: list[str]) -> bool:
             r = subprocess.run(
                 [cxx, *flags, "-x", "c++", "-c", "-", "-o", os.devnull],
-                input="int lynx_probe;\n", text=True, capture_output=True,
+                input="int lynx_probe;\n", text=True, capture_output=True, env=clean_env,
             )
             return r.returncode == 0
         if _supports(["-mcpu=generic", "-march=armv8-a+sha2"]):
@@ -227,12 +236,12 @@ for tier, files in by_tier.items():
 
 def compile_one(item):
     cmd, obj = item
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=clean_env)
     return str(obj)
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
     objs = list(ex.map(compile_one, tasks))
 
-subprocess.run([ar, "rcs", str(out_lib)] + objs, check=True)
+subprocess.run([ar, "rcs", str(out_lib)] + objs, check=True, env=clean_env)
 print(f"Built {out_lib} ({len(objs)} TUs)")
 PY

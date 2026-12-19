@@ -2075,9 +2075,11 @@ LynxResult compute_coalesce_bounds(
     const std::size_t res_cnt = (limits != nullptr) ? limits->resident_count : 0u;
     const std::size_t reg_cnt = (limits != nullptr) ? limits->region_count : 0u;
 
-    const uint64_t def_align = (limits != nullptr && limits->sector_bytes > 0u)
-                                   ? static_cast<uint64_t>(limits->sector_bytes)
-                                   : static_cast<uint64_t>(lynx_internal::io::kDefaultSectorBytes);
+    const bool is_exact_policy = (limits != nullptr && limits->policy == LYNX_IO_EXACT);
+    const uint64_t sector_align = (limits != nullptr && limits->sector_bytes > 0u)
+                                      ? static_cast<uint64_t>(limits->sector_bytes)
+                                      : static_cast<uint64_t>(lynx_internal::io::kDefaultSectorBytes);
+    const uint64_t def_align = is_exact_policy ? UINT64_C(1) : sector_align;
     const uint64_t global_mt = (limits != nullptr) ? limits->max_transfer : 0u;
 
     uint64_t max_align = is_pow2_u64(def_align) ? def_align : UINT64_C(1);
@@ -2091,9 +2093,10 @@ LynxResult compute_coalesce_bounds(
 
     if (limits != nullptr) {
         for (std::size_t i = 0u; i < reg_cnt; ++i) {
-            const uint64_t ralign = (limits->regions[i].offset_align > 0u)
-                                        ? static_cast<uint64_t>(limits->regions[i].offset_align)
-                                        : def_align;
+            const uint64_t rg_off_align = (limits->regions[i].offset_align > 0u)
+                                              ? static_cast<uint64_t>(limits->regions[i].offset_align)
+                                              : UINT64_C(1);
+            const uint64_t ralign = (rg_off_align > def_align) ? rg_off_align : def_align;
             if (is_pow2_u64(ralign) && ralign > max_align) {
                 max_align = ralign;
             }
@@ -4324,8 +4327,9 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                                             : ex_cnt;
             const std::size_t max_in = (ex_cnt > src_cnt) ? ex_cnt : src_cnt;
 
-            std::size_t logical_b = 0u;
-            std::size_t source_b  = 0u;
+            std::size_t logical_b    = 0u;
+            std::size_t source_b     = 0u;
+            std::size_t max_slot_a64 = shard_a64;
             if (schedule != nullptr) {
                 if (schedule->info.logical_bytes > static_cast<uint64_t>(SIZE_MAX) ||
                     schedule->info.physical_bytes > static_cast<uint64_t>(SIZE_MAX) ||
@@ -4341,6 +4345,42 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 if (source_b < logical_b) {
                     source_b = logical_b;
                 }
+                std::size_t sum_src_a64 = 0u;
+                for (std::size_t s = 0u; s < src_cnt; ++s) {
+                    const uint64_t slen = schedule->info.sources[s].len;
+                    if (slen > static_cast<uint64_t>(SIZE_MAX)) {
+                        return LYNX_OVERFLOW;
+                    }
+                    std::size_t sa64 = 0u;
+                    if (!checked_align64_sz(static_cast<std::size_t>(slen), &sa64) ||
+                        !checked_add_sz(sum_src_a64, sa64, &sum_src_a64)) {
+                        return LYNX_OVERFLOW;
+                    }
+                    if (sa64 > max_slot_a64) {
+                        max_slot_a64 = sa64;
+                    }
+                }
+                if (sum_src_a64 > source_b) {
+                    source_b = sum_src_a64;
+                }
+                std::size_t sum_ex_a64 = 0u;
+                for (std::size_t e = 0u; e < ex_cnt; ++e) {
+                    const uint64_t elen = schedule->info.exact[e].len;
+                    if (elen > static_cast<uint64_t>(SIZE_MAX)) {
+                        return LYNX_OVERFLOW;
+                    }
+                    std::size_t ea64 = 0u;
+                    if (!checked_align64_sz(static_cast<std::size_t>(elen), &ea64) ||
+                        !checked_add_sz(sum_ex_a64, ea64, &sum_ex_a64)) {
+                        return LYNX_OVERFLOW;
+                    }
+                    if (ea64 > max_slot_a64) {
+                        max_slot_a64 = ea64;
+                    }
+                }
+                if (sum_ex_a64 > source_b) {
+                    source_b = sum_ex_a64;
+                }
             } else {
                 if (!checked_mul_sz(static_cast<std::size_t>(plan->n), shard_a64, &logical_b)) {
                     return LYNX_OVERFLOW;
@@ -4348,7 +4388,7 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 source_b = logical_b;
             }
 
-            /* Staging for targets + multi-piece/split input stitching + identity map. */
+            /* Staging for targets + multi-piece/split input stitching + shared LYNX_ZERO + identity map. */
             std::size_t tgt_stage = 0u;
             std::size_t in_meta_b = 0u;
             std::size_t id_map_b  = 0u;
@@ -4358,7 +4398,8 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 !checked_mul_sz(max_in, sizeof(std::size_t) + sizeof(lynx_ro_t), &in_meta_b) ||
                 !checked_mul_sz(ex_cnt, sizeof(lynx_source_t) + sizeof(lynx_piece_t), &id_map_b) ||
                 !checked_mul_sz(max_in, 64u, &slot_pad) ||
-                !checked_add_sz(source_b, slot_pad, &in_stitch)) {
+                !checked_add_sz(source_b, max_slot_a64, &in_stitch) ||
+                !checked_add_sz(in_stitch, slot_pad, &in_stitch)) {
                 return LYNX_OVERFLOW;
             }
             if (!checked_align64_sz(in_meta_b, &in_meta_b) ||
@@ -4373,7 +4414,7 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
             const std::size_t min_in = (ex_cnt < src_cnt) ? ex_cnt : src_cnt;
             const std::size_t in_stage_need = (descriptors > min_in + want_cnt)
                                                   ? in_stitch
-                                                  : shard_a64;
+                                                  : max_slot_a64;
 
             if (!checked_add_sz(tgt_stage, in_stage_need, &staging)) {
                 return LYNX_OVERFLOW;

@@ -5,8 +5,17 @@
 // every retained token in shell-escaped mode so cc-rs decodes the exact
 // validated token stream with zero backslash or response-file reinterpretation.
 
+use std::ffi::OsStr;
+
+pub fn is_cc_shell_escaped_os(val: Option<&OsStr>) -> bool {
+    match val {
+        None => false,
+        Some(v) => !v.is_empty() && v != "0" && v != "false" && v != "no",
+    }
+}
+
 pub fn is_cc_shell_escaped(val: Option<&str>) -> bool {
-    !matches!(val, None | Some("") | Some("0") | Some("false") | Some("none"))
+    is_cc_shell_escaped_os(val.map(OsStr::new))
 }
 
 pub fn has_disallowed_control_chars(val: &str) -> bool {
@@ -113,8 +122,23 @@ pub fn tokenize_shlex_strict(val: &str) -> Result<Vec<String>, &'static str> {
     Ok(out)
 }
 
+fn strip_outer_quotes(raw: &str) -> &str {
+    raw.trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn strip_clang_cl_driver_prefix(raw: &str) -> &str {
+    let u = strip_outer_quotes(raw);
+    u.strip_prefix("/clang:")
+        .or_else(|| u.strip_prefix("-clang:"))
+        .unwrap_or(u)
+}
+
+fn strip_msvc_or_dash_prefix(raw: &str) -> Option<&str> {
+    raw.strip_prefix('/').or_else(|| raw.strip_prefix('-'))
+}
+
 pub fn is_forwarding_two_arg_flag(raw: &str) -> bool {
-    let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
+    let tok = strip_clang_cl_driver_prefix(raw);
     matches!(
         tok,
         "-Xclang" | "-mllvm" | "-Xassembler" | "-Xpreprocessor" | "-Xlinker"
@@ -125,7 +149,7 @@ pub fn is_unsafe_two_arg_flag(raw: &str) -> bool {
     if is_forwarding_two_arg_flag(raw) {
         return true;
     }
-    let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
+    let tok = strip_clang_cl_driver_prefix(raw);
     matches!(
         tok,
         "-march"
@@ -146,10 +170,13 @@ pub fn is_unsafe_two_arg_flag(raw: &str) -> bool {
 }
 
 pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
-    if raw.starts_with("/clang:") {
+    if raw.is_empty() {
+        return false;
+    }
+    if raw.starts_with('@') || raw.starts_with('\\') || raw.starts_with('+') {
         return true;
     }
-    let tok = raw;
+    let tok = strip_outer_quotes(raw);
     if tok.is_empty() {
         return false;
     }
@@ -158,6 +185,33 @@ pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
     }
     if is_unsafe_two_arg_flag(tok) {
         return true;
+    }
+    if let Some(body) = strip_msvc_or_dash_prefix(tok) {
+        if body.starts_with("clang:")
+            || body == "arch"
+            || body.starts_with("arch:")
+            || body.starts_with("arch=")
+            || body.starts_with("GL")
+            || body.starts_with("LTCG")
+            || body.starts_with("EH")
+            || body == "GR"
+            || body == "GR-"
+            || body.starts_with("link")
+            || body.starts_with("FA")
+            || body.starts_with("fp:fast")
+            || body.starts_with("fp:except")
+            || body == "clr"
+            || body.starts_with("clr:")
+            || body == "ZW"
+            || body.starts_with("ZW:")
+            || body.starts_with("Qvec")
+            || body.starts_with("Qpar")
+            || body.starts_with("Qimf")
+            || body.starts_with("Qx")
+            || body.starts_with("Qm")
+        {
+            return true;
+        }
     }
     if tok.starts_with("-march=")
         || tok.starts_with("-mcpu=")
@@ -188,15 +242,6 @@ pub fn is_unsafe_ambient_flag(raw: &str) -> bool {
         || tok == "-fslp-vectorize"
         || tok == "-ffast-math"
         || tok == "-Ofast"
-        || tok.starts_with("-GL")
-        || tok.starts_with("-LTCG")
-        || tok.starts_with("-EH")
-        || tok == "-GR"
-        || tok.starts_with("/GL")
-        || tok.starts_with("/LTCG")
-        || tok.starts_with("/arch")
-        || tok.starts_with("/EH")
-        || tok == "/GR"
     {
         return true;
     }
@@ -230,8 +275,8 @@ pub fn scrub_flag_tokens(
         if is_unsafe_two_arg_flag(cur) {
             let is_fwd = is_forwarding_two_arg_flag(cur);
             if i + 1 < toks.len() {
-                let nxt = &toks[i + 1];
-                if !nxt.starts_with('-') {
+                let nxt = strip_outer_quotes(&toks[i + 1]);
+                if !nxt.starts_with('-') && !nxt.starts_with('/') {
                     // Non-option argument to `-march znver5` / `-Xclang +sha3`: drop both.
                     i += 2;
                     continue;
@@ -334,8 +379,40 @@ pub fn sanitize_compiler_launcher(val: &str) -> Result<String, &'static str> {
     Ok(out.join(" "))
 }
 
-pub fn is_watched_flag_env_key(k: &str) -> bool {
-    matches!(
+pub fn cc_target_suffixes(target: Option<&str>, host: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.iter().any(|x| x == &s) {
+            out.push(s);
+        }
+    };
+    for raw in [target, host].into_iter().flatten() {
+        if raw.is_empty() {
+            continue;
+        }
+        let u = raw.replace(['-', '.'], "_");
+        let lo = raw.to_ascii_lowercase();
+        let lo_u = lo.replace(['-', '.'], "_");
+        let hi = raw.to_ascii_uppercase();
+        let hi_u = hi.replace(['-', '.'], "_");
+        push_unique(raw.to_string());
+        push_unique(u);
+        push_unique(lo);
+        push_unique(lo_u);
+        push_unique(hi);
+        push_unique(hi_u);
+    }
+    out
+}
+
+pub fn active_cc_target_suffixes() -> Vec<String> {
+    let target = std::env::var("TARGET").ok();
+    let host = std::env::var("HOST").ok();
+    cc_target_suffixes(target.as_deref(), host.as_deref())
+}
+
+pub fn is_watched_flag_env_key_for(k: &str, suffixes: &[String]) -> bool {
+    if matches!(
         k,
         "CFLAGS"
             | "CXXFLAGS"
@@ -348,22 +425,38 @@ pub fn is_watched_flag_env_key(k: &str) -> bool {
             | "TARGET_CPPFLAGS"
             | "CL"
             | "_CL_"
-    ) || k.starts_with("CFLAGS_")
-        || k.starts_with("CXXFLAGS_")
-        || k.starts_with("CPPFLAGS_")
+    ) {
+        return true;
+    }
+    for prefix in ["CFLAGS_", "CXXFLAGS_", "CPPFLAGS_"] {
+        if let Some(rest) = k.strip_prefix(prefix) {
+            return suffixes.iter().any(|s| s == rest);
+        }
+    }
+    false
+}
+
+pub fn is_watched_compiler_env_key_for(k: &str, suffixes: &[String]) -> bool {
+    if matches!(
+        k,
+        "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
+    ) {
+        return true;
+    }
+    for prefix in ["CC_", "CXX_"] {
+        if let Some(rest) = k.strip_prefix(prefix) {
+            return suffixes.iter().any(|s| s == rest);
+        }
+    }
+    false
+}
+
+pub fn is_watched_flag_env_key(k: &str) -> bool {
+    let suffixes = active_cc_target_suffixes();
+    is_watched_flag_env_key_for(k, &suffixes)
 }
 
 pub fn is_watched_compiler_env_key(k: &str) -> bool {
-    if matches!(
-        k,
-        "CC_SHELL_ESCAPED_FLAGS" | "CC_ENABLE_DEBUG_OUTPUT" | "CC_KNOWN_WRAPPER_CUSTOM"
-    ) || k.starts_with("CXXSTDLIB")
-    {
-        return false;
-    }
-    matches!(
-        k,
-        "CC" | "CXX" | "HOST_CC" | "HOST_CXX" | "TARGET_CC" | "TARGET_CXX"
-    ) || k.starts_with("CC_")
-        || k.starts_with("CXX_")
+    let suffixes = active_cc_target_suffixes();
+    is_watched_compiler_env_key_for(k, &suffixes)
 }

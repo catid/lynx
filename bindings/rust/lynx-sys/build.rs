@@ -119,9 +119,10 @@ fn parse_lynx_sources(root: &Path) -> BTreeMap<String, Vec<String>> {
     by_tier
 }
 
-fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
+fn base_cpp_build(root: &Path, is_msvc: bool, shell_escaped: bool) -> cc::Build {
     let mut b = cc::Build::new();
     b.inherit_rustflags(false)
+        .shell_escaped_flags(shell_escaped)
         .cpp(true)
         .include(root.join("include"))
         .include(root.join("src"))
@@ -158,15 +159,15 @@ fn base_cpp_build(root: &Path, is_msvc: bool) -> cc::Build {
     b
 }
 
-fn all_flags_supported(root: &Path, is_msvc: bool, flags: &[&str]) -> bool {
-    let probe = base_cpp_build(root, is_msvc);
+fn all_flags_supported(root: &Path, is_msvc: bool, shell_escaped: bool, flags: &[&str]) -> bool {
+    let probe = base_cpp_build(root, is_msvc, shell_escaped);
     flags
         .iter()
         .all(|&f| probe.is_flag_supported(f).unwrap_or(false))
 }
 
-fn probe_supported(root: &Path, is_msvc: bool, candidates: &[&str]) -> Vec<String> {
-    let probe = base_cpp_build(root, is_msvc);
+fn probe_supported(root: &Path, is_msvc: bool, shell_escaped: bool, candidates: &[&str]) -> Vec<String> {
+    let probe = base_cpp_build(root, is_msvc, shell_escaped);
     candidates
         .iter()
         .filter(|&&f| probe.is_flag_supported(f).unwrap_or(false))
@@ -179,9 +180,11 @@ include!("env_flag_guard.rs");
 /// Scrub ambient ISA/LTO/RTTI/exception flags from C/CXX/CPPFLAGS* inside this
 /// build-script subprocess so cc::Build (which appends env flags after b.flag)
 /// can never override per-TU ISA isolation, even under CC_SHELL_ESCAPED_FLAGS.
-fn sanitize_ambient_env_flags() {
+fn sanitize_ambient_env_flags() -> bool {
     println!("cargo:rerun-if-env-changed=CC_SHELL_ESCAPED_FLAGS");
     println!("cargo:rerun-if-env-changed=CCC_OVERRIDE_OPTIONS");
+    println!("cargo:rerun-if-env-changed=CCC_ADD_ARGS");
+    let suffixes = active_cc_target_suffixes();
     for base_k in [
         "CC", "CXX", "HOST_CC", "HOST_CXX", "TARGET_CC", "TARGET_CXX",
         "CFLAGS", "CXXFLAGS", "CPPFLAGS", "HOST_CFLAGS", "HOST_CXXFLAGS", "HOST_CPPFLAGS",
@@ -189,20 +192,19 @@ fn sanitize_ambient_env_flags() {
     ] {
         println!("cargo:rerun-if-env-changed={}", base_k);
     }
-
-    if env::var_os("CCC_OVERRIDE_OPTIONS").is_some() {
-        env::remove_var("CCC_OVERRIDE_OPTIONS");
+    for pfx in ["CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS"] {
+        for sfx in &suffixes {
+            println!("cargo:rerun-if-env-changed={}_{}", pfx, sfx);
+        }
     }
 
-    let shell_escaped = match env::var_os("CC_SHELL_ESCAPED_FLAGS") {
-        None => false,
-        Some(raw) => {
-            let s = raw
-                .to_str()
-                .unwrap_or_else(|| panic!("CC_SHELL_ESCAPED_FLAGS contains non-UTF-8 bytes"));
-            is_cc_shell_escaped(Some(s))
+    for drv_override in ["CCC_OVERRIDE_OPTIONS", "CCC_ADD_ARGS"] {
+        if env::var_os(drv_override).is_some() {
+            env::remove_var(drv_override);
         }
-    };
+    }
+
+    let shell_escaped = is_cc_shell_escaped_os(env::var_os("CC_SHELL_ESCAPED_FLAGS").as_deref());
 
     let mut flag_updates: Vec<(String, String)> = Vec::new();
     let mut compiler_updates: Vec<(String, String)> = Vec::new();
@@ -212,7 +214,7 @@ fn sanitize_ambient_env_flags() {
             // Unrelated non-UTF-8 environment variables must never panic build.rs.
             continue;
         };
-        if is_watched_flag_env_key(k) {
+        if is_watched_flag_env_key_for(k, &suffixes) {
             println!("cargo:rerun-if-env-changed={}", k);
             let v = v_os
                 .to_str()
@@ -221,7 +223,7 @@ fn sanitize_ambient_env_flags() {
             let scrubbed = scrub_ambient_flags_with_mode(v, shell_escaped, is_cl)
                 .unwrap_or_else(|e| panic!("invalid compiler flags in {}: {}", k, e));
             flag_updates.push((k.to_string(), scrubbed));
-        } else if is_watched_compiler_env_key(k) {
+        } else if is_watched_compiler_env_key_for(k, &suffixes) {
             println!("cargo:rerun-if-env-changed={}", k);
             let v = v_os
                 .to_str()
@@ -242,10 +244,11 @@ fn sanitize_ambient_env_flags() {
             env::set_var(&k, v);
         }
     }
+    shell_escaped
 }
 
 fn main() {
-    sanitize_ambient_env_flags();
+    let shell_escaped = sanitize_ambient_env_flags();
     println!("cargo:rerun-if-env-changed=LYNX_SRC_DIR");
 
     let root = find_lynx_root();
@@ -265,7 +268,7 @@ fn main() {
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let is_msvc = target_env == "msvc";
 
-    let probe_compiler = base_cpp_build(&root, is_msvc).get_compiler();
+    let probe_compiler = base_cpp_build(&root, is_msvc, shell_escaped).get_compiler();
     let is_gnu = probe_compiler.is_like_gnu() && !probe_compiler.is_like_clang();
     let is_clang = probe_compiler.is_like_clang();
 
@@ -310,16 +313,16 @@ fn main() {
         if is_gnu {
             cands.push("-mno-sse2avx");
         }
-        probe_supported(&root, is_msvc, &cands)
+        probe_supported(&root, is_msvc, shell_escaped, &cands)
     } else {
         Vec::new()
     };
 
     let no_vec_flags: Vec<String> = if !is_msvc {
         if is_gnu {
-            probe_supported(&root, is_msvc, &["-fno-tree-vectorize", "-fno-tree-slp-vectorize"])
+            probe_supported(&root, is_msvc, shell_escaped, &["-fno-tree-vectorize", "-fno-tree-slp-vectorize"])
         } else if is_clang {
-            probe_supported(&root, is_msvc, &["-fno-vectorize", "-fno-slp-vectorize"])
+            probe_supported(&root, is_msvc, shell_escaped, &["-fno-vectorize", "-fno-slp-vectorize"])
         } else {
             Vec::new()
         }
@@ -331,6 +334,7 @@ fn main() {
         probe_supported(
             &root,
             is_msvc,
+            shell_escaped,
             &["-mcpu=generic", "-march=armv8-a+nosve", "-mgeneral-regs-only"],
         )
     } else {
@@ -341,6 +345,7 @@ fn main() {
         probe_supported(
             &root,
             is_msvc,
+            shell_escaped,
             &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
         )
     } else {
@@ -436,7 +441,7 @@ fn main() {
                     "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
                     "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
                     "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                    "-mno-popcnt", "-mno-cx16",
                 ],
             },
             SimdTier {
@@ -456,14 +461,14 @@ fn main() {
                     "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
                     "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
                     "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                    "-mno-popcnt", "-mno-cx16",
                 ],
             },
         ];
 
         for tier in candidates {
             if sources.contains_key(tier.tier_key)
-                && all_flags_supported(&root, is_msvc, tier.required_flags)
+                && all_flags_supported(&root, is_msvc, shell_escaped, tier.required_flags)
             {
                 active_tiers.push(tier);
             }
@@ -495,7 +500,7 @@ fn main() {
                 },
             ] {
                 if sources.contains_key(tier.tier_key)
-                    && all_flags_supported(&root, is_msvc, tier.required_flags)
+                    && all_flags_supported(&root, is_msvc, shell_escaped, tier.required_flags)
                 {
                     active_tiers.push(tier);
                 }
@@ -511,7 +516,7 @@ fn main() {
 
     // 1. Baseline core TUs first so GNU ld resolves their calls into SIMD & scalar archives.
     if let Some(files) = sources.get("BASELINE") {
-        let mut b = base_cpp_build(&root, is_msvc);
+        let mut b = base_cpp_build(&root, is_msvc, shell_escaped);
         apply_active_macros(&mut b);
         for f in &x86_baseline {
             b.flag(f);
@@ -530,14 +535,14 @@ fn main() {
         let Some(files) = sources.get(tier.tier_key) else {
             continue;
         };
-        let mut b = base_cpp_build(&root, is_msvc);
+        let mut b = base_cpp_build(&root, is_msvc, shell_escaped);
         apply_active_macros(&mut b);
         if tier.tier_key == "NEON" {
             for f in &arm64_neon {
                 b.flag(f);
             }
         } else {
-            for f in probe_supported(&root, is_msvc, tier.extra_flags) {
+            for f in probe_supported(&root, is_msvc, shell_escaped, tier.extra_flags) {
                 b.flag(&f);
             }
             if matches!(tier.tier_key, "SSSE3" | "X86_SHANI") && is_gnu {
@@ -552,7 +557,7 @@ fn main() {
 
     // 3. Scalar fallback TUs last so both baseline and any SIMD tail fallback resolve cleanly.
     if let Some(files) = sources.get("SCALAR") {
-        let mut b = base_cpp_build(&root, is_msvc);
+        let mut b = base_cpp_build(&root, is_msvc, shell_escaped);
         apply_active_macros(&mut b);
         for f in &x86_baseline {
             b.flag(f);

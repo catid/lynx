@@ -83,7 +83,14 @@ def main() -> None:
     is_x86 = arch in ("x86_64", "amd64")
     is_arm64 = arch in ("aarch64", "arm64")
 
-    ver_out = subprocess.check_output([cxx, "--version"], text=True).lower()
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CCC_OVERRIDE_OPTIONS", "CCC_ADD_ARGS", "CL", "_CL_", "CFLAGS", "CXXFLAGS", "CPPFLAGS")
+        and not k.startswith(("CFLAGS_", "CXXFLAGS_", "CPPFLAGS_"))
+    }
+
+    ver_out = subprocess.check_output([cxx, "--version"], text=True, env=clean_env).lower()
     is_clang = "clang" in ver_out
     is_gnu = not is_clang
 
@@ -156,7 +163,7 @@ def main() -> None:
                 "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
                 "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
                 "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                "-mno-popcnt", "-mno-cx16",
             ],
             "AVX512_GFNI": [
                 "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msse4.1", "-msse4.2",
@@ -166,7 +173,7 @@ def main() -> None:
                 "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
                 "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
                 "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                "-mno-popcnt", "-mno-cx16",
             ],
         }
         shani_flags = [
@@ -181,7 +188,7 @@ def main() -> None:
         ] + (["-mno-sse2avx"] if is_gnu else [])
         r_sha = subprocess.run(
             [cxx, *shani_flags, "-x", "c++", "-c", "-", "-o", os.devnull],
-            input="int lynx_probe;\n", text=True, capture_output=True,
+            input="int lynx_probe;\n", text=True, capture_output=True, env=clean_env,
         )
         if r_sha.returncode == 0:
             defs.append("-DLYNX_HAS_X86_SHANI=1")
@@ -198,7 +205,7 @@ def main() -> None:
             def _supports(flags: list[str]) -> bool:
                 r = subprocess.run(
                     [cxx, *flags, "-x", "c++", "-c", "-", "-o", os.devnull],
-                    input="int lynx_probe;\n", text=True, capture_output=True,
+                    input="int lynx_probe;\n", text=True, capture_output=True, env=clean_env,
                 )
                 return r.returncode == 0
             if _supports(["-mcpu=generic", "-march=armv8-a+sha2"]):
@@ -226,7 +233,7 @@ def main() -> None:
 
         def compile_one(item: tuple[list[str], Path]) -> str:
             cmd, obj = item
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, env=clean_env)
             return str(obj)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -241,9 +248,9 @@ def main() -> None:
             ver = tmp / "lynx.ver"
             body = "LYNX_1.0 {\n  global:\n" + "".join(f"    {s};\n" for s in exports) + "  local:\n    *;\n};\n"
             ver.write_text(body)
-            link_cmd += [f"-Wl,--version-script={ver}", "-Wl,--exclude-libs,ALL", "-Wl,--no-undefined"]
+            link_cmd += [f"-Wl,--version-script={ver}", "-Wl,--exclude-libs,ALL", "-Wl,--no-undefined", "-Wl,-z,relro,-z,now"]
 
-        subprocess.run(link_cmd, check=True)
+        subprocess.run(link_cmd, check=True, env=clean_env)
     print(f"Built {out_so} ({len(objs)} TUs, {len(exports)} exports)")
 
 

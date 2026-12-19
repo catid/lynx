@@ -1071,7 +1071,7 @@ inline bool clay_run_grouped_stage1_q4(
             for (uint32_t k = 1u; k < chunk; ++k) {
                 grps[i + k].accumulate = 1u;
             }
-            if (fuse_ver && grps[i].alpha == kShared16Alpha) {
+            if (fuse_ver && grps[i].alpha == kShared16Alpha && grps[i].len <= 64u) {
                 ClayEncodeFusedPairQ4Args fargs{};
                 for (uint32_t k = 0u; k < chunk; ++k) {
                     fargs.grps[k] = &grps[i + k];
@@ -4053,25 +4053,38 @@ LynxResult repair_single_core(
 /* Vectorized Full-Stripe Syndrome Verifier & A3 VTC Parity Callback          */
 /* ========================================================================== */
 
+struct alignas(64) ClayVerifyQ4GroupedScratch {
+    alignas(64) uint8_t   fb_tile[kClayQ4TileScratchBytes];
+    ClayEncodeGroupQ4Args gargs_arr[kClayMaxQ4T];
+    uint32_t              grp_ext[kClayMaxQ4T][4];
+    uint32_t              grp_order[kClayMaxQ4T];
+};
+
+static constexpr std::size_t kVerifyQ4GroupedScratchBytes = sizeof(ClayVerifyQ4GroupedScratch);
+
 LYNX_NOINLINE LynxResult verify_syndrome_q4_grouped(
-    const ClayEnginePlan* plan,
-    const uint8_t* const* all_shards,
-    std::size_t           subpacket_bytes,
-    const LayoutMaps&     maps,
-    const uint32_t        mother_to_ext[kClayMaxMotherN],
-    uint8_t*              syn_buf,
-    std::size_t           v_strip,
-    std::size_t           off_begin,
-    std::size_t           off_end) noexcept {
+    const ClayEnginePlan*       plan,
+    const uint8_t* const*       all_shards,
+    std::size_t                 subpacket_bytes,
+    const LayoutMaps&           maps,
+    const uint32_t              mother_to_ext[kClayMaxMotherN],
+    ClayVerifyQ4GroupedScratch* sc,
+    uint8_t*                    syn_buf,
+    std::size_t                 v_strip,
+    std::size_t                 off_begin,
+    std::size_t                 off_end) noexcept {
     const ClayGeometry&    g     = plan->base.geom;
     const uint32_t         t     = g.t;
+    if (t > kClayMaxQ4T) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     const uint32_t         alpha = g.alpha;
     const uint8_t          c     = g.coupling_c;
     const uint8_t          c1    = static_cast<uint8_t>(1u ^ c);
     const ClayKernelTable* ckt   = plan->ckt;
         /* Order active groups by dim_stride so same-axis groups pair cleanly (Clay101: 2 passes, 60S->28S!). */
         const uint32_t s_par = plan->base.dim_stride[t - 1u];
-        uint32_t grp_order[kClayMaxT];
+        auto& grp_order = sc->grp_order;
         uint32_t go_cnt = 0u;
         for (uint32_t grp = 0u; grp < t; ++grp) {
             if (plan->base.dim_stride[grp] != s_par) grp_order[go_cnt++] = grp;
@@ -4080,8 +4093,8 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_grouped(
             if (plan->base.dim_stride[grp] == s_par) grp_order[go_cnt++] = grp;
         }
 
-        ClayEncodeGroupQ4Args gargs_arr[kClayMaxT];
-        uint32_t grp_ext[kClayMaxT][4];
+        auto& gargs_arr = sc->gargs_arr;
+        auto& grp_ext   = sc->grp_ext;
         uint32_t n_act = 0u;
         for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
             const uint32_t grp = grp_order[gi];
@@ -4117,6 +4130,7 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_grouped(
             ga.alpha           = alpha;
             ga.dim_stride      = plan->base.dim_stride[grp];
             ga.coupling_c      = c;
+            ga.tile_scratch    = sc->fb_tile;
             ++n_act;
         }
         uint8_t dummy_rs[4];
@@ -4310,15 +4324,27 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
     }
     const bool partial_z = (z_begin != 0u) || (eff_z_end < alpha);
     const std::size_t denom = static_cast<std::size_t>(alpha) * 4u;
-    std::size_t v_strip = (!partial_z && syn_buf != nullptr && denom > 0u) ? (syn_cap / denom) : 0u;
-    v_strip &= ~static_cast<std::size_t>(63u);
-    if (v_strip > 2048u) {
-        v_strip = 2048u;
+    ClayVerifyQ4GroupedScratch* grp_sc = nullptr;
+    uint8_t*    syn_work = nullptr;
+    std::size_t v_strip  = 0u;
+    if (!partial_z && syn_buf != nullptr && denom > 0u && g.t <= kClayMaxQ4T) {
+        const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(syn_buf);
+        const std::size_t    align_pad = static_cast<std::size_t>((64u - (raw_addr & 63u)) & 63u);
+        if (syn_cap > align_pad && (syn_cap - align_pad) > kVerifyQ4GroupedScratchBytes) {
+            uint8_t* const aligned_base = syn_buf + align_pad;
+            const std::size_t work_cap  = (syn_cap - align_pad) - kVerifyQ4GroupedScratchBytes;
+            grp_sc   = reinterpret_cast<ClayVerifyQ4GroupedScratch*>(aligned_base);
+            syn_work = aligned_base + kVerifyQ4GroupedScratchBytes;
+            v_strip  = (work_cap / denom) & ~static_cast<std::size_t>(63u);
+            if (v_strip > 2048u) {
+                v_strip = 2048u;
+            }
+        }
     }
     if (v_strip >= 512u) {
         return verify_syndrome_q4_grouped(
             plan, all_shards, subpacket_bytes, maps, mother_to_ext,
-            syn_buf, v_strip, off_begin, off_end);
+            grp_sc, syn_work, v_strip, off_begin, off_end);
     }
     return verify_syndrome_q4_matvec(
         plan, all_shards, subpacket_bytes, maps, mother_to_ext,
@@ -7512,7 +7538,9 @@ bool clay_mt_compute_geometry(
     } else if (op == CLAY_ENGINE_OP_VERIFY) {
         if (r == 4u) {
             std::size_t v_raw = 0u, ra = 0u;
-            if (!checked_mul_sz(4u, alpha, &ra) || !checked_mul_sz(ra, tile_strip, &v_raw)) {
+            if (!checked_mul_sz(4u, alpha, &ra) ||
+                !checked_mul_sz(ra, tile_strip, &v_raw) ||
+                !checked_add_sz(v_raw, kVerifyQ4GroupedScratchBytes, &v_raw)) {
                 return false;
             }
             w_stride = align64_checked(v_raw);
@@ -8980,7 +9008,8 @@ std::size_t clay_engine_workspace_bytes(
         case CLAY_ENGINE_OP_VERIFY: {
             std::size_t bz_raw = 0u, syn_raw = 0u;
             if (!checked_mul_sz(n_m, kVerifyStripBytes, &bz_raw) ||
-                !checked_mul_sz(r, kVerifyStripBytes, &syn_raw)) {
+                !checked_mul_sz(r, kVerifyStripBytes, &syn_raw) ||
+                !checked_add_sz(syn_raw, kVerifyQ4GroupedScratchBytes, &syn_raw)) {
                 return 0u;
             }
             const std::size_t parts[5] = {

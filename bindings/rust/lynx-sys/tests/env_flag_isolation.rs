@@ -140,7 +140,8 @@ fn scrubs_override_compiler_and_assembler_flags_in_both_modes() {
         "-Xassembler -msse2avx -mllvm -x86-use-base-pointer ",
         "-mfma4 -msse4.2 -mavx512cd -mavx512vbmi -msha -maes ",
         "@/tmp/custom_flags.rsp ",
-        "/clang:-mavx512f /GL /LTCG /arch:AVX512 /EHsc /GR ",
+        "/clang:-mavx512f /GL /LTCG /arch:AVX512 /EHsc /GR /link /fp:fast /FA ",
+        "-clang:-mavx512vbmi -clang:-Xclang +sha3 -GL -LTCG -arch:AVX2 -EHsc -GR -link -fp:fast -FA ",
         "\"-flto=thin\" \"-march=native\" '-Xclang' '+eor3' '-Wa,-mcpu=apple-m3'"
     );
     let scrubbed = env_flag_guard::scrub_ambient_flags_with_mode(mixed, true, false)
@@ -158,9 +159,24 @@ fn preserves_shell_escape_mode_invariance_and_blocks_backslash_reinterpretation(
     assert!(!env_flag_guard::is_cc_shell_escaped(Some("")));
     assert!(!env_flag_guard::is_cc_shell_escaped(Some("0")));
     assert!(!env_flag_guard::is_cc_shell_escaped(Some("false")));
-    assert!(!env_flag_guard::is_cc_shell_escaped(Some("none")));
+    assert!(!env_flag_guard::is_cc_shell_escaped(Some("no")));
+    assert!(env_flag_guard::is_cc_shell_escaped(Some("none")));
     assert!(env_flag_guard::is_cc_shell_escaped(Some("1")));
     assert!(env_flag_guard::is_cc_shell_escaped(Some("true")));
+
+    // When CC_SHELL_ESCAPED_FLAGS is "none" (which cc-rs treats as true), quoted SIMD
+    // overrides must be parsed in shell-escaped mode and stripped.
+    let none_mode = env_flag_guard::is_cc_shell_escaped(Some("none"));
+    let scrubbed_none = env_flag_guard::scrub_ambient_flags_with_mode(
+        "\"-mavx512vbmi\" -arch:AVX2 -clang:-mavx512vbmi -DKEEP",
+        none_mode,
+        false,
+    )
+    .expect("scrub under shell-escaped none value");
+    assert_eq!(
+        env_flag_guard::tokenize_shlex_strict(&scrubbed_none).unwrap(),
+        vec!["-DKEEP"]
+    );
 
     // Mode A: CC_SHELL_ESCAPED_FLAGS unset/false -> raw whitespace split, never enables shlex!
     // In raw mode, `\-flto` and `\@flags.rsp` start with `\` and are dropped rather than
@@ -335,9 +351,15 @@ fn unrelated_non_utf8_env_var_does_not_panic_env_iteration() {
         .arg("unrelated_non_utf8_env_var_does_not_panic_env_iteration")
         .arg("--nocapture")
         .env("LYNX_TEST_NON_UTF8_CHILD", "1")
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("HOST", "x86_64-unknown-linux-gnu")
         .env("UNRELATED", &non_utf8_val)
+        .env("CC_CUSTOM_NOTE", &non_utf8_val)
+        .env("CXX_CUSTOM_NOTE", &non_utf8_val)
+        .env("CFLAGS_CUSTOM_NOTE", &non_utf8_val)
         .env(&non_utf8_key, "1")
         .env("CXXFLAGS", "-O2 -mavx512vbmi -mgeneral-regs-only")
+        .env("CXXFLAGS_x86_64_unknown_linux_gnu", "-O2 -arch:AVX2 -clang:-mavx512vbmi")
         .output()
         .expect("spawn child test with non-UTF-8 env");
     assert!(
@@ -416,6 +438,9 @@ fn arm64_baseline_tu_emits_zero_fp_simd_eor3_or_lto_across_all_32_registers() {
     assert_eq!(scrubbed, vec!["-O3"]);
 
     let mut cmd = Command::new(&cxx);
+    for k in ["CCC_OVERRIDE_OPTIONS", "CCC_ADD_ARGS", "CL", "_CL_"] {
+        cmd.env_remove(k);
+    }
     for t in &extra_target {
         cmd.arg(t);
     }
@@ -482,4 +507,25 @@ fn msvc_cl_hash_rejected_even_when_shell_escaped() {
     assert!(
         env_flag_guard::scrub_ambient_flags_with_mode("-O2 -DNDEBUG", true, true).is_ok()
     );
+}
+
+
+#[test]
+fn target_suffixed_env_keys_match_only_active_triples() {
+    let sfx = env_flag_guard::cc_target_suffixes(
+        Some("x86_64-unknown-linux-gnu"),
+        Some("aarch64-apple-darwin"),
+    );
+    assert!(env_flag_guard::is_watched_compiler_env_key_for("CC", &sfx));
+    assert!(env_flag_guard::is_watched_compiler_env_key_for("HOST_CXX", &sfx));
+    assert!(env_flag_guard::is_watched_compiler_env_key_for("CC_x86_64-unknown-linux-gnu", &sfx));
+    assert!(env_flag_guard::is_watched_compiler_env_key_for("CXX_x86_64_unknown_linux_gnu", &sfx));
+    assert!(env_flag_guard::is_watched_compiler_env_key_for("CC_aarch64-apple-darwin", &sfx));
+    assert!(!env_flag_guard::is_watched_compiler_env_key_for("CC_CUSTOM_NOTE", &sfx));
+    assert!(!env_flag_guard::is_watched_compiler_env_key_for("CXX_BUILD_TAG", &sfx));
+
+    assert!(env_flag_guard::is_watched_flag_env_key_for("CXXFLAGS", &sfx));
+    assert!(env_flag_guard::is_watched_flag_env_key_for("CXXFLAGS_x86_64-unknown-linux-gnu", &sfx));
+    assert!(env_flag_guard::is_watched_flag_env_key_for("CFLAGS_aarch64_apple_darwin", &sfx));
+    assert!(!env_flag_guard::is_watched_flag_env_key_for("CFLAGS_CUSTOM_NOTE", &sfx));
 }
