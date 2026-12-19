@@ -352,12 +352,18 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf16_wide(
             }
         }
         for (uint32_t c0 = 0u; c0 < plan->k; c0 += kColChunk) {
+            uint16_t batch_mat[4u * kColChunk];
             const uint32_t cnt = (plan->k - c0 < kColChunk) ? (plan->k - c0) : kColChunk;
             for (uint32_t i = 0u; i < cnt; ++i) {
                 chunk_in[i] = all_shards[c0 + i] + off;
             }
-            for (uint32_t row = 0u; row < plan->r; ++row) {
-                kt.gf16_matvec(&plan->c16[row][c0], 1u, cnt, chunk_in, &g_outs[row], len, c0 > 0u);
+            for (uint32_t row = 0u; row < plan->r; row += 4u) {
+                const uint32_t rb = (plan->r - row < 4u) ? (plan->r - row) : 4u;
+                for (uint32_t j = 0u; j < rb; ++j) {
+                    std::memcpy(&batch_mat[j * cnt], &plan->c16[row + j][c0],
+                                static_cast<std::size_t>(cnt) * sizeof(uint16_t));
+                }
+                kt.gf16_matvec(batch_mat, rb, cnt, chunk_in, &g_outs[row], len, c0 > 0u);
             }
         }
         for (uint32_t row = 0u; row < plan->r; ++row) {
