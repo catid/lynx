@@ -4333,7 +4333,8 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_fast(
         if (syn_cap > align_pad && (syn_cap - align_pad) > kVerifyQ4GroupedScratchBytes) {
             uint8_t* const aligned_base = syn_buf + align_pad;
             const std::size_t work_cap  = (syn_cap - align_pad) - kVerifyQ4GroupedScratchBytes;
-            grp_sc   = reinterpret_cast<ClayVerifyQ4GroupedScratch*>(aligned_base);
+            grp_sc   = static_cast<ClayVerifyQ4GroupedScratch*>(
+                std::memmove(aligned_base, aligned_base, sizeof(ClayVerifyQ4GroupedScratch)));
             syn_work = aligned_base + kVerifyQ4GroupedScratchBytes;
             v_strip  = (work_cap / denom) & ~static_cast<std::size_t>(63u);
             if (v_strip > 2048u) {

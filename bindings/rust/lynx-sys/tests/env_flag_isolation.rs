@@ -144,13 +144,17 @@ fn scrubs_override_compiler_and_assembler_flags_in_both_modes() {
         "-clang:-mavx512vbmi -clang:-Xclang +sha3 -GL -LTCG -arch:AVX2 -EHsc -GR -link -fp:fast -FA ",
         "\"-flto=thin\" \"-march=native\" '-Xclang' '+eor3' '-Wa,-mcpu=apple-m3'"
     );
-    let scrubbed = env_flag_guard::scrub_ambient_flags_with_mode(mixed, true, false)
+    let expected = vec!["-DLYNX_SAFE=1", "-O2", "-g", "-m64", "-mcmodel=small", "-I"];
+
+    let scrubbed_sh = env_flag_guard::scrub_ambient_flags_with_mode(mixed, true, false)
         .expect("shell-escaped scrub");
-    let decoded = env_flag_guard::tokenize_shlex_strict(&scrubbed).expect("shlex re-decode");
-    assert_eq!(
-        decoded,
-        vec!["-DLYNX_SAFE=1", "-O2", "-g", "-m64", "-mcmodel=small", "-I"]
-    );
+    let decoded_sh = env_flag_guard::tokenize_shlex_strict(&scrubbed_sh).expect("shlex re-decode");
+    assert_eq!(decoded_sh, expected);
+
+    let scrubbed_raw = env_flag_guard::scrub_ambient_flags_with_mode(mixed, false, false)
+        .expect("raw-mode scrub");
+    let decoded_raw: Vec<&str> = scrubbed_raw.split_ascii_whitespace().collect();
+    assert_eq!(decoded_raw, expected);
 }
 
 #[test]

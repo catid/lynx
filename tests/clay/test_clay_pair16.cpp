@@ -1162,8 +1162,8 @@ void encode_pair16_helper(const LynxPlan* plan, std::vector<AlignedMem>& sh, std
 }
 
 void test_exact_small_transfer_bounds_oversized_sector_zero_and_verify_stack() {
-    /* (A) LYNX_IO_EXACT with max_transfer=128 and sector_bytes in {0, 4096} */
-    for (uint32_t sec_cfg : {0u, 4096u}) {
+    /* (A) LYNX_IO_EXACT with max_transfer=128 and sector_bytes in {0, 4096, 32768} */
+    for (uint32_t sec_cfg : {0u, 4096u, 32768u}) {
         const std::size_t sb = 8192u;
         const lynx_config_t cfg = make_clay101_16_4_cfg(sb);
         lynx_info_t info = lynx::zero_init<lynx_info_t>();
@@ -1436,6 +1436,18 @@ void test_exact_small_transfer_bounds_oversized_sector_zero_and_verify_stack() {
             vex_mt.ctx          = &pool;
             vex_mt.workspace = {vws_mt.ptr, vneed_mt.workspace_bytes};
             REQUIRE(lynx_verify(plan, &vin, &vex_mt) == LYNX_SUCCESS);
+
+            /* Reuse identical arena across 1T <-> 2T <-> 8T (128 B scratch-origin shifts) */
+            for (uint32_t w_reuse : {1u, 2u, 8u, 1u}) {
+                lynx_exec_t vex_r = lynx::zero_init<lynx_exec_t>();
+                vex_r.workers = w_reuse;
+                if (w_reuse > 1u) {
+                    vex_r.parallel_for = &SimplePool::run;
+                    vex_r.ctx          = &pool;
+                }
+                vex_r.workspace = {vws_mt.ptr, vneed_mt.workspace_bytes};
+                REQUIRE(lynx_verify(plan, &vin, &vex_r) == LYNX_SUCCESS);
+            }
 
             lynx_plan_destroy(plan);
         }
