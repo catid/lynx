@@ -173,7 +173,89 @@ fn probe_supported(root: &Path, is_msvc: bool, candidates: &[&str]) -> Vec<Strin
         .collect()
 }
 
+fn is_unsafe_two_arg_flag(tok: &str) -> bool {
+    matches!(tok, "-march" | "-mcpu" | "-mtune" | "-Xclang" | "-mllvm")
+}
+
+fn is_unsafe_ambient_flag(raw: &str) -> bool {
+    let tok = raw.strip_prefix("/clang:").unwrap_or(raw);
+    if tok.starts_with("-march=")
+        || tok.starts_with("-mcpu=")
+        || tok.starts_with("-mtune=")
+        || tok.starts_with("-Wa,-march")
+        || tok.starts_with("-Wa,-mcpu")
+        || tok.starts_with("-flto")
+        || tok == "-fexceptions"
+        || tok == "-frtti"
+        || tok == "-ftree-vectorize"
+        || tok == "-ftree-slp-vectorize"
+        || tok == "-fvectorize"
+        || tok == "-fslp-vectorize"
+    {
+        return true;
+    }
+    if tok.starts_with("-m")
+        && tok != "-m64"
+        && tok != "-m32"
+        && tok != "-pthread"
+        && tok != "-mgeneral-regs-only"
+        && !tok.starts_with("-mcmodel=")
+        && !tok.starts_with("-mmacosx-version-min")
+        && !tok.starts_with("-miphoneos-version-min")
+        && !tok.starts_with("-mabi=")
+    {
+        return true;
+    }
+    false
+}
+
+/// Scrub ambient ISA/LTO/RTTI/exception flags from C/CXX/CPPFLAGS* inside this
+/// build-script subprocess so cc::Build (which appends env flags after b.flag)
+/// can never override per-TU ISA isolation.
+fn sanitize_ambient_env_flags() {
+    let keys: Vec<String> = env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            matches!(
+                k.as_str(),
+                "CFLAGS"
+                    | "CXXFLAGS"
+                    | "CPPFLAGS"
+                    | "HOST_CFLAGS"
+                    | "HOST_CXXFLAGS"
+                    | "HOST_CPPFLAGS"
+                    | "TARGET_CFLAGS"
+                    | "TARGET_CXXFLAGS"
+                    | "TARGET_CPPFLAGS"
+            ) || k.starts_with("CFLAGS_")
+                || k.starts_with("CXXFLAGS_")
+                || k.starts_with("CPPFLAGS_")
+        })
+        .collect();
+    for k in keys {
+        println!("cargo:rerun-if-env-changed={}", k);
+        if let Ok(val) = env::var(&k) {
+            let toks: Vec<&str> = val.split_whitespace().collect();
+            let mut kept: Vec<&str> = Vec::with_capacity(toks.len());
+            let mut i = 0usize;
+            while i < toks.len() {
+                let t = toks[i].strip_prefix("/clang:").unwrap_or(toks[i]);
+                if is_unsafe_two_arg_flag(t) {
+                    i += if i + 1 < toks.len() { 2 } else { 1 };
+                    continue;
+                }
+                if !is_unsafe_ambient_flag(toks[i]) {
+                    kept.push(toks[i]);
+                }
+                i += 1;
+            }
+            env::set_var(&k, kept.join(" "));
+        }
+    }
+}
+
 fn main() {
+    sanitize_ambient_env_flags();
     println!("cargo:rerun-if-env-changed=LYNX_SRC_DIR");
 
     let root = find_lynx_root();
@@ -293,7 +375,7 @@ fn main() {
                 required_flags: &["-msse3", "-mssse3", "-msha"],
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
-                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes",
                     "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
                     "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
                 ],
@@ -305,7 +387,7 @@ fn main() {
                 required_flags: &["-msse3", "-mssse3"],
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-sha", "-mno-aes", "-mno-vaes",
                     "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
                     "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
                 ],
@@ -318,7 +400,7 @@ fn main() {
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
-                    "-mno-pclmul", "-mno-vpclmulqdq", "-mno-avx512f", "-mno-gfni",
+                    "-mno-pclmul", "-mno-vpclmulqdq", "-mno-avx512f", "-mno-gfni", "-mno-sha", "-mno-aes", "-mno-vaes",
                     "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
                 ],
             },
@@ -330,7 +412,7 @@ fn main() {
                 extra_flags: &[
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2", "-mgfni", "-mpclmul",
-                    "-mno-vpclmulqdq", "-mno-avx512f",
+                    "-mno-vpclmulqdq", "-mno-avx512f", "-mno-sha", "-mno-aes", "-mno-vaes",
                     "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
                 ],
             },
@@ -343,7 +425,7 @@ fn main() {
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
                     "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mno-avx512cd", "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
+                    "-mno-avx512cd", "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-sha", "-mno-aes", "-mno-vaes",
                     "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
                 ],
             },
@@ -359,7 +441,7 @@ fn main() {
                     "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
                     "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
                     "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mgfni", "-mpclmul", "-mvpclmulqdq", "-mno-avx512cd",
+                    "-mgfni", "-mpclmul", "-mvpclmulqdq", "-mno-avx512cd", "-mno-sha", "-mno-aes", "-mno-vaes",
                     "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
                 ],
             },

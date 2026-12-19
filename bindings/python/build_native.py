@@ -127,22 +127,26 @@ def main() -> None:
                 "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
             ] + (["-mno-sse2avx"] if is_gnu else []),
             "AVX2": [
+            "-mno-sha", "-mno-aes", "-mno-vaes",
                 "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msse4.1", "-msse4.2",
                 "-mavx", "-mavx2", "-mno-pclmul", "-mno-vpclmulqdq", "-mno-avx512f", "-mno-gfni",
                 "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
             ],
             "AVX2_GFNI": [
+            "-mno-sha", "-mno-aes", "-mno-vaes",
                 "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msse4.1", "-msse4.2",
                 "-mavx", "-mavx2", "-mgfni", "-mpclmul", "-mno-vpclmulqdq", "-mno-avx512f",
                 "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
             ],
             "AVX512": [
+            "-mno-sha", "-mno-aes", "-mno-vaes",
                 "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msse4.1", "-msse4.2",
                 "-mavx", "-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
                 "-mno-avx512cd", "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
                 "-mno-popcnt", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-cx16",
             ],
             "AVX512_GFNI": [
+            "-mno-sha", "-mno-aes", "-mno-vaes",
                 "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msse4.1", "-msse4.2",
                 "-mavx", "-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
                 "-mgfni", "-mpclmul", "-mvpclmulqdq", "-mno-avx512cd",

@@ -7406,6 +7406,25 @@ def audit_shared_library(
     for bad in bad_undef:
         errors.append(f"{so_path.name}: forbidden dynamic C++ runtime/RTTI import '{bad}'")
 
+    sec_text = run_cmd(["readelf", "-SW", str(so_path)])
+    for line in sec_text.splitlines():
+        m_sec = re.match(
+            r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\b",
+            line,
+        )
+        if not m_sec:
+            continue
+        sname, stype, ssize_hex = m_sec.group(1), m_sec.group(2), m_sec.group(3)
+        ssize = int(ssize_hex, 16)
+        if sname in (".preinit_array", ".ctors") or stype == "PREINIT_ARRAY":
+            if ssize > 0:
+                errors.append(f"{so_path.name}: forbidden {sname} section (size=0x{ssize:x})")
+        elif sname == ".init_array" or stype == "INIT_ARRAY":
+            if ssize > 8:
+                errors.append(
+                    f"{so_path.name}: .init_array size 0x{ssize:x} > 8 bytes (unexpected C++ static constructor beyond CRT frame_dummy)"
+                )
+
     if verbose:
         print(
             f"  [SHARED ABI ] {so_path.name:42s} exports={len(defined_lynx)}/{len(header_exports)} "
@@ -7720,7 +7739,7 @@ def audit_mach_arm64_disassembly(
     if cur_list and cur_tier in ARM_SIMD_TIERS:
         simd_funcs.append((cur_func, cur_list))
 
-    if symbols is None and simd_funcs:
+    if simd_funcs:
         for fn_name, spill_line in scan_arm64_hot_loop_q_spills(simd_funcs):
             bad += 1
             if bad <= 5:
@@ -10383,6 +10402,9 @@ def run_audit(args: argparse.Namespace) -> int:
 
     first_obj = next((o for _r, ol in objs_by_target.values() for o in ol), None)
     first_hdr = first_obj.read_bytes()[:8] if (first_obj is not None and first_obj.is_file()) else b""
+    if len(first_hdr) >= 4 and struct.unpack_from(">I", first_hdr)[0] in (0xCAFEBABE, 0xCAFEBABF):
+        print(f"ERROR: universal/fat Mach-O object unsupported (build thin arm64 slice): {first_obj}", file=sys.stderr)
+        return 2
     is_mach_build = is_mach_arm64(first_hdr)
     if first_obj is not None and not is_mach_build and not first_hdr.startswith(b"\x7fELF"):
         print(f"ERROR: expected x86-64/AArch64 ELF or thin arm64 Mach-O: {first_obj}", file=sys.stderr)
