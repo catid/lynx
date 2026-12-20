@@ -2692,7 +2692,7 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     return true;
 }
 
-bool build_t16_erasure_decode_plan(const FlatT16Plan&                plan,
+LYNX_NOINLINE bool build_t16_erasure_decode_plan(const FlatT16Plan&                plan,
                                    const lynx_internal::KernelTable& kt,
                                    const uint32_t*                   erasure_pos_ext,
                                    uint32_t                          erasure_count,
@@ -3247,45 +3247,16 @@ void solve_t16_ycat_blocks(const FlatT16Plan&                plan,
 // Reads ONLY 4e*16 + (80 - 5e)*e helper planes (24.1875S at e=3, 31.0S at e=4, 52.0S at e=8),
 // executes ONLY `e` Cauchy145 projections (vs 16), solves the e x e E_16 core via Y-CAT [D, P],
 // and telescopes all 16 - e remaining planes via 0-gamma native-AoS gamma^-1!
-LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
+LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_exec(
     const FlatT16Plan&                plan,
     const lynx_internal::KernelTable& kt,
-    const uint32_t*                   targets_ext,
+    const T16ErasureDecodePlan&       dp,
     uint32_t                          target_count,
     const uint8_t* const              helper_planes[kT16N][kT16Alpha],
     uint8_t* const*                   target_outs,
     size_t                            subpacket_bytes,
-    void*                             ws,
-    size_t                            ws_bytes,
+    uint8_t*                          ptr,
     uint32_t*                         out_planes_read) noexcept {
-    const LynxResult sz_r = check_t16_subpacket_bytes(subpacket_bytes);
-    if (sz_r != LYNX_SUCCESS) {
-        return sz_r;
-    }
-    if (targets_ext == nullptr || target_outs == nullptr ||
-        target_count < 3u || target_count > 8u) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (ws == nullptr || ws_bytes < kT16InternalRepairWsBytes) {
-        return LYNX_WORKSPACE_TOO_SMALL;
-    }
-    if ((reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-
-    uint8_t* base = static_cast<uint8_t*>(ws);
-    auto* dp_ptr = static_cast<T16ErasureDecodePlan*>(memmove(base, base, sizeof(T16ErasureDecodePlan)));
-    const size_t plan_off = align64(sizeof(T16ErasureDecodePlan));
-    // Partial-plane Y3 repair only reads planes G_E, so allow_idle_rows = false!
-    if (!build_t16_erasure_decode_plan(plan, kt, targets_ext, target_count,
-                                       dp_ptr, base + plan_off, ws_bytes - plan_off, false)) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    const T16ErasureDecodePlan& dp = *dp_ptr;
-    if (dp.distinct_groups == 0u) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-
     const uint32_t e = target_count;
     const uint32_t q_cnt = dp.q_cnt;
     const uint32_t planes_read = 4u * e * kT16Alpha + (kT16N - 5u * e) * e;
@@ -3297,8 +3268,6 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
     const size_t work_need1   = align64(21u * m1_sq * soa_stride);
     const size_t work_need2   = align64(m1_sq * tile_bytes + 65536u);
     const size_t work_bytes   = (work_need1 > work_need2) ? work_need1 : work_need2;
-
-    uint8_t* ptr = base + plan_off;
     uint8_t* D_aos      = ptr; ptr += align64(static_cast<size_t>(e) * e * tile_bytes);
     uint8_t* rhs_non_ge = ptr; ptr += align64(static_cast<size_t>(e) * q_cnt * tile_bytes);
     uint8_t* work_buf   = ptr; ptr += work_bytes;
@@ -3405,6 +3374,48 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
         *out_planes_read = planes_read;
     }
     return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
+    const FlatT16Plan&                plan,
+    const lynx_internal::KernelTable& kt,
+    const uint32_t*                   targets_ext,
+    uint32_t                          target_count,
+    const uint8_t* const              helper_planes[kT16N][kT16Alpha],
+    uint8_t* const*                   target_outs,
+    size_t                            subpacket_bytes,
+    void*                             ws,
+    size_t                            ws_bytes,
+    uint32_t*                         out_planes_read) noexcept {
+    const LynxResult sz_r = check_t16_subpacket_bytes(subpacket_bytes);
+    if (sz_r != LYNX_SUCCESS) {
+        return sz_r;
+    }
+    if (targets_ext == nullptr || target_outs == nullptr ||
+        target_count < 3u || target_count > 8u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (ws == nullptr || ws_bytes < kT16InternalRepairWsBytes) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if ((reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    uint8_t* base = static_cast<uint8_t*>(ws);
+    auto* dp_ptr = static_cast<T16ErasureDecodePlan*>(memmove(base, base, sizeof(T16ErasureDecodePlan)));
+    const size_t plan_off = align64(sizeof(T16ErasureDecodePlan));
+    // Partial-plane Y3 repair only reads planes G_E, so allow_idle_rows = false!
+    if (!build_t16_erasure_decode_plan(plan, kt, targets_ext, target_count,
+                                       dp_ptr, base + plan_off, ws_bytes - plan_off, false)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (dp_ptr->distinct_groups == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    return t16_repair_distinct_groups_planes_exec(
+        plan, kt, *dp_ptr, target_count, helper_planes,
+        target_outs, subpacket_bytes, base + plan_off, out_planes_read);
 }
 
 LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&                plan,
@@ -3620,32 +3631,19 @@ LYNX_NOINLINE LynxResult t16_decode_general_ycat_core(
     const FlatT16Plan&                plan,
     const lynx_internal::KernelTable& kt,
     const uint8_t* const*             shards,
-    const uint32_t*                   erasure_pos_ext,
-    uint32_t                          erasure_count,
     size_t                            subpacket_bytes,
     uint8_t* const*                   staged_outs,
     void*                             ws,
-    size_t                            ws_bytes,
     bool                              skip_final_verify,
     bool                              check_residual,
     bool*                             out_has_preverified_parity,
     LynxResult*                       out_preverified_parity_rc,
-    const T16ErasureDecodePlan*       pre_plan) noexcept {
-    if (ws == nullptr || (reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
+    const T16ErasureDecodePlan*       dp_p) noexcept {
+    if (ws == nullptr || dp_p == nullptr ||
+        (reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
         return LYNX_INVALID_ARGUMENT;
     }
     uint8_t* ptr = static_cast<uint8_t*>(ws);
-    const T16ErasureDecodePlan* dp_p = pre_plan;
-    if (dp_p == nullptr) {
-        auto* local_dp = static_cast<T16ErasureDecodePlan*>(memmove(ptr, ptr, sizeof(T16ErasureDecodePlan)));
-        const size_t plan_sz = align64(sizeof(T16ErasureDecodePlan));
-        ptr += plan_sz;
-        if (!build_t16_erasure_decode_plan(plan, kt, erasure_pos_ext, erasure_count,
-                                           local_dp, ptr, ws_bytes - plan_sz, true)) {
-            return LYNX_INTERNAL_ERROR;
-        }
-        dp_p = local_dp;
-    }
     const T16ErasureDecodePlan& dp = *dp_p;
     const uint32_t e     = dp.e;
     const uint32_t m     = dp.m;
@@ -4007,10 +4005,30 @@ LynxResult t16_decode_erasures_staged_simd(const FlatT16Plan&                pla
         }
     }
 
+    if (ws == nullptr || (reinterpret_cast<uintptr_t>(ws) & (alignof(T16ErasureDecodePlan) - 1u)) != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    uint8_t* ptr = static_cast<uint8_t*>(ws);
+    size_t rem_ws = ws_bytes;
+    const T16ErasureDecodePlan* dp_p = pre_plan;
+    if (dp_p == nullptr) {
+        const size_t plan_sz = align64(sizeof(T16ErasureDecodePlan));
+        if (rem_ws < plan_sz) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
+        auto* local_dp = static_cast<T16ErasureDecodePlan*>(memmove(ptr, ptr, sizeof(T16ErasureDecodePlan)));
+        ptr += plan_sz;
+        rem_ws -= plan_sz;
+        if (!build_t16_erasure_decode_plan(plan, kt, erasure_pos_ext, erasure_count,
+                                           local_dp, ptr, rem_ws, true)) {
+            return LYNX_INTERNAL_ERROR;
+        }
+        dp_p = local_dp;
+    }
     return t16_decode_general_ycat_core(
-        plan, kt, shards, erasure_pos_ext, erasure_count, subpacket_bytes,
-        staged_outs, ws, ws_bytes, skip_final_verify, check_residual,
-        out_has_preverified_parity, out_preverified_parity_rc, pre_plan);
+        plan, kt, shards, subpacket_bytes,
+        staged_outs, ptr, skip_final_verify, check_residual,
+        out_has_preverified_parity, out_preverified_parity_rc, dp_p);
 }
 } // namespace detail
 } // namespace cyclic

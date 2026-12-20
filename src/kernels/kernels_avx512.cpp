@@ -1985,7 +1985,7 @@ LYNX_NOINLINE void gf16_row1_ws_avx512(
     uint8_t*              ws64) noexcept {
     avx512_gf16_lincomb_core(
         out_row, inputs, row, cols, bytes, false,
-        ws64, ws64 + 8448u, 16384u);
+        ws64, ws64 + 4160u, 8192u);
 }
 
 LYNX_NOINLINE void aos16_to_soa16_avx512(

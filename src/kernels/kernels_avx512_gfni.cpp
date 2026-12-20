@@ -1117,6 +1117,102 @@ LYNX_NOINLINE void avx512_gfni_gf16_row1_1col(
     }
 }
 
+/* 1-row x 6-col hoisted-broadcast fused GF(2^16) kernel (25 ZMMs -> 0 spills; optional direct unpack to out). */
+template <bool Init, bool DirectOut, bool AccOut>
+LYNX_NOINLINE void avx512_gfni_gf16_row1_6col(
+    uint8_t*              alo,
+    uint8_t*              ahi,
+    uint8_t*              out,
+    const uint8_t* const  sp[6],
+    const uint8_t         ck0[6],
+    const uint8_t         ck1b[6],
+    const uint8_t         ck01[6],
+    std::size_t           vec_end) noexcept {
+    const __m512i deint = avx512_gfni_deint_mask512();
+    const __m512i v0_0 = avx512_gfni_bcast512(ck0[0]), v1_0 = avx512_gfni_bcast512(ck1b[0]), vm_0 = avx512_gfni_bcast512(ck01[0]);
+    const __m512i v0_1 = avx512_gfni_bcast512(ck0[1]), v1_1 = avx512_gfni_bcast512(ck1b[1]), vm_1 = avx512_gfni_bcast512(ck01[1]);
+    const __m512i v0_2 = avx512_gfni_bcast512(ck0[2]), v1_2 = avx512_gfni_bcast512(ck1b[2]), vm_2 = avx512_gfni_bcast512(ck01[2]);
+    const __m512i v0_3 = avx512_gfni_bcast512(ck0[3]), v1_3 = avx512_gfni_bcast512(ck1b[3]), vm_3 = avx512_gfni_bcast512(ck01[3]);
+    const __m512i v0_4 = avx512_gfni_bcast512(ck0[4]), v1_4 = avx512_gfni_bcast512(ck1b[4]), vm_4 = avx512_gfni_bcast512(ck01[4]);
+    const __m512i v0_5 = avx512_gfni_bcast512(ck0[5]), v1_5 = avx512_gfni_bcast512(ck1b[5]), vm_5 = avx512_gfni_bcast512(ck01[5]);
+    const uint8_t* const s0 = sp[0];
+    const uint8_t* const s1 = sp[1];
+    const uint8_t* const s2 = sp[2];
+    const uint8_t* const s3 = sp[3];
+    const uint8_t* const s4 = sp[4];
+    const uint8_t* const s5 = sp[5];
+    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
+        __m512i rl = Init ? _mm512_loadu_si512(alo + li) : _mm512_setzero_si512();
+        __m512i rh = Init ? _mm512_load_si512(ahi + li)  : _mm512_setzero_si512();
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s0 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s0 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_0, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_0, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_0, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s1 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s1 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_1, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_1, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_1, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s2 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s2 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_2, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_2, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_2, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s3 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s3 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_3, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_3, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_3, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s4 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s4 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_4, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_4, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_4, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s5 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s5 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_5, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_5, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_5, 0), 0x96);
+        }
+        if constexpr (DirectOut) {
+            if constexpr (AccOut) {
+                _mm512_storeu_si512(out + i,       _mm512_xor_si512(_mm512_loadu_si512(out + i),       _mm512_unpacklo_epi8(rl, rh)));
+                _mm512_storeu_si512(out + i + 64u, _mm512_xor_si512(_mm512_loadu_si512(out + i + 64u), _mm512_unpackhi_epi8(rl, rh)));
+            } else {
+                _mm512_storeu_si512(out + i,       _mm512_unpacklo_epi8(rl, rh));
+                _mm512_storeu_si512(out + i + 64u, _mm512_unpackhi_epi8(rl, rh));
+            }
+        } else {
+            _mm512_storeu_si512(alo + li, rl);
+            _mm512_store_si512(ahi + li,  rh);
+        }
+    }
+}
+
 static LYNX_NOINLINE void avx512_gfni_gf16_row1_core(
     const uint16_t*       row,
     std::size_t           cols,
@@ -1127,6 +1223,153 @@ static LYNX_NOINLINE void avx512_gfni_gf16_row1_core(
     uint8_t*              alo,
     uint8_t*              ahi,
     std::size_t           strip_bytes) noexcept {
+    bool has_self = false;
+    for (std::size_t c = 0u; c < cols; ++c) {
+        if (row[c] != 0u && inputs[c] == out_row) {
+            has_self = true;
+            break;
+        }
+    }
+    if (!has_self && cols <= 64u) {
+        uint8_t g16_idx[64];
+        std::size_t g16_cnt = 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            if ((row[c] >> 8u) != 0u) {
+                g16_idx[g16_cnt++] = static_cast<uint8_t>(c);
+            }
+        }
+        for (std::size_t off = 0u; off < n; off += strip_bytes) {
+            const std::size_t rem     = n - off;
+            const std::size_t len     = (rem < strip_bytes) ? rem : strip_bytes;
+            const std::size_t vec_end = len & ~std::size_t(127u);
+            if (vec_end > 0u) {
+                uint8_t* const out = out_row + off;
+                bool out_init = accumulate;
+                /* Pass 1: coeff == 1 -> 8-way vpternlogd XOR directly into out. */
+                std::size_t c = 0u;
+                while (c < cols) {
+                    const uint8_t* ones[8];
+                    std::size_t oc = 0u;
+                    while (c < cols && oc < 8u) {
+                        if (row[c] == 1u) ones[oc++] = inputs[c];
+                        ++c;
+                    }
+                    if (oc > 0u) {
+                        avx512_gfni_xor_multi_chunk(out, ones, off, oc, vec_end, out_init);
+                        out_init = true;
+                    }
+                }
+                /* Pass 2: pure-GF8 (1 < coeff < 256) -> 8-way 1-mul GFNI directly into out. */
+                c = 0u;
+                while (c < cols) {
+                    const uint8_t* sp8[8];
+                    uint8_t cf8[8];
+                    std::size_t cnt8 = 0u;
+                    while (c < cols && cnt8 < 8u) {
+                        const uint16_t v = row[c];
+                        if (v > 1u && (v >> 8u) == 0u) {
+                            sp8[cnt8] = inputs[c] + off;
+                            cf8[cnt8] = static_cast<uint8_t>(v & 0xFFu);
+                            ++cnt8;
+                        }
+                        ++c;
+                    }
+                    if (cnt8 == 0u) break;
+                    avx512_gfni_gf8_lincomb_chunk(out, sp8, cf8, cnt8, vec_end, out_init);
+                    out_init = true;
+                }
+                /* Pass 3: true GF(2^16) columns -> 6-col hoisted-broadcast + direct-to-out final unpack. */
+                if (g16_cnt > 0u) {
+                    bool acc_init = false;
+                    bool wrote_direct = false;
+                    std::size_t p = 0u;
+                    while (g16_cnt - p >= 6u) {
+                        const uint8_t* sp[6];
+                        uint8_t ck0[6], ck1b[6], ck01[6];
+                        for (std::size_t q = 0u; q < 6u; ++q) {
+                            const uint8_t col = g16_idx[p + q];
+                            const uint16_t cf = row[col];
+                            const uint8_t k0  = static_cast<uint8_t>(cf & 0xFFu);
+                            const uint8_t k1  = static_cast<uint8_t>((cf >> 8u) & 0xFFu);
+                            sp[q]   = inputs[col] + off;
+                            ck0[q]  = k0;
+                            ck1b[q] = kGf8Tables.x20[k1];
+                            ck01[q] = static_cast<uint8_t>(k0 ^ k1);
+                        }
+                        const bool is_last = (p + 6u == g16_cnt);
+                        if (is_last) {
+                            if (acc_init) {
+                                if (out_init) avx512_gfni_gf16_row1_6col<true,  true, true>(alo, ahi, out, sp, ck0, ck1b, ck01, vec_end);
+                                else          avx512_gfni_gf16_row1_6col<true,  true, false>(alo, ahi, out, sp, ck0, ck1b, ck01, vec_end);
+                            } else {
+                                if (out_init) avx512_gfni_gf16_row1_6col<false, true, true>(alo, ahi, out, sp, ck0, ck1b, ck01, vec_end);
+                                else          avx512_gfni_gf16_row1_6col<false, true, false>(alo, ahi, out, sp, ck0, ck1b, ck01, vec_end);
+                            }
+                            wrote_direct = true;
+                        } else {
+                            if (acc_init) avx512_gfni_gf16_row1_6col<true,  false, false>(alo, ahi, out, sp, ck0, ck1b, ck01, vec_end);
+                            else          avx512_gfni_gf16_row1_6col<false, false, false>(alo, ahi, out, sp, ck0, ck1b, ck01, vec_end);
+                            acc_init = true;
+                        }
+                        p += 6u;
+                    }
+                    if (!wrote_direct) {
+                        if (g16_cnt - p >= 4u) {
+                            const uint8_t* sp[4];
+                            uint8_t ck0[4], ck1b[4], ck01[4];
+                            for (std::size_t q = 0u; q < 4u; ++q) {
+                                const uint8_t col = g16_idx[p + q];
+                                const uint16_t cf = row[col];
+                                const uint8_t k0  = static_cast<uint8_t>(cf & 0xFFu);
+                                const uint8_t k1  = static_cast<uint8_t>((cf >> 8u) & 0xFFu);
+                                sp[q]   = inputs[col] + off;
+                                ck0[q]  = k0;
+                                ck1b[q] = kGf8Tables.x20[k1];
+                                ck01[q] = static_cast<uint8_t>(k0 ^ k1);
+                            }
+                            if (acc_init) avx512_gfni_gf16_row1_4col<true>(alo, ahi, sp[0], ck0[0], ck1b[0], ck01[0], sp[1], ck0[1], ck1b[1], ck01[1], sp[2], ck0[2], ck1b[2], ck01[2], sp[3], ck0[3], ck1b[3], ck01[3], vec_end);
+                            else          avx512_gfni_gf16_row1_4col<false>(alo, ahi, sp[0], ck0[0], ck1b[0], ck01[0], sp[1], ck0[1], ck1b[1], ck01[1], sp[2], ck0[2], ck1b[2], ck01[2], sp[3], ck0[3], ck1b[3], ck01[3], vec_end);
+                            acc_init = true;
+                            p += 4u;
+                        }
+                        for (; p < g16_cnt; ++p) {
+                            const uint8_t col = g16_idx[p];
+                            const uint16_t cf = row[col];
+                            const uint8_t k0  = static_cast<uint8_t>(cf & 0xFFu);
+                            const uint8_t k1  = static_cast<uint8_t>((cf >> 8u) & 0xFFu);
+                            if (acc_init) avx512_gfni_gf16_row1_1col<true>(alo, ahi, inputs[col] + off, k0, kGf8Tables.x20[k1], static_cast<uint8_t>(k0 ^ k1), vec_end);
+                            else          avx512_gfni_gf16_row1_1col<false>(alo, ahi, inputs[col] + off, k0, kGf8Tables.x20[k1], static_cast<uint8_t>(k0 ^ k1), vec_end);
+                            acc_init = true;
+                        }
+                        if (out_init) {
+                            for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
+                                const __m512i y0 = _mm512_load_si512(alo + li);
+                                const __m512i y1 = _mm512_load_si512(ahi + li);
+                                _mm512_storeu_si512(out + i,       _mm512_xor_si512(_mm512_loadu_si512(out + i),       _mm512_unpacklo_epi8(y0, y1)));
+                                _mm512_storeu_si512(out + i + 64u, _mm512_xor_si512(_mm512_loadu_si512(out + i + 64u), _mm512_unpackhi_epi8(y0, y1)));
+                            }
+                        } else {
+                            for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
+                                const __m512i y0 = _mm512_load_si512(alo + li);
+                                const __m512i y1 = _mm512_load_si512(ahi + li);
+                                _mm512_storeu_si512(out + i,       _mm512_unpacklo_epi8(y0, y1));
+                                _mm512_storeu_si512(out + i + 64u, _mm512_unpackhi_epi8(y0, y1));
+                            }
+                        }
+                    }
+                    out_init = true;
+                }
+                if (!out_init) {
+                    std::memset(out, 0, vec_end);
+                }
+            }
+            if (vec_end < len) {
+                uint8_t* oarr[1] = {out_row};
+                avx512_gfni_gf16_matvec_tail(row, 0u, 1u, cols, inputs, oarr, off + vec_end, len - vec_end, accumulate);
+            }
+        }
+        return;
+    }
     for (std::size_t off = 0u; off < n; off += strip_bytes) {
         const std::size_t rem     = n - off;
         const std::size_t len     = (rem < strip_bytes) ? rem : strip_bytes;
@@ -2599,7 +2842,7 @@ LYNX_NOINLINE void gf16_row1_ws_avx512_gfni(
             return;
         }
     }
-    avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, false, ws64, ws64 + 8448u, 16384u);
+    avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, false, ws64, ws64 + 4160u, 8192u);
 }
 
 LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(

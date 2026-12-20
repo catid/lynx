@@ -18,18 +18,15 @@ namespace lynx_clay {
 
 namespace {
 
-#if defined(__clang__)
+#if defined(__GNUC__) || defined(__clang__)
 #define LYNX_CLAY_AVX512_FORCEINLINE __attribute__((always_inline)) inline
 #define LYNX_CLAY_AVX512_RC4_STEP_ATTR __attribute__((always_inline)) inline
-#elif defined(__GNUC__)
-#define LYNX_CLAY_AVX512_FORCEINLINE inline
-#define LYNX_CLAY_AVX512_RC4_STEP_ATTR LYNX_NOINLINE
 #else
 #define LYNX_CLAY_AVX512_FORCEINLINE inline
 #define LYNX_CLAY_AVX512_RC4_STEP_ATTR inline
 #endif
 
-#if defined(__clang__)
+#if defined(__GNUC__) || defined(__clang__)
 #define LYNX_CLAY_AVX512_FENCE(P) __asm__ volatile("" : "+r"(P))
 #else
 #define LYNX_CLAY_AVX512_FENCE(P) ((void)0)
@@ -433,6 +430,7 @@ LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_muladd_nibs_dense(
     LYNX_CLAY_AVX512_FENCE(tbl);
     const __m512i lo_t = _mm512_broadcast_i32x4(
         _mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[w])));
+    LYNX_CLAY_AVX512_FENCE(tbl);
     const __m512i hi_t = _mm512_broadcast_i32x4(
         _mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[w])));
     return _mm512_ternarylogic_epi32(
@@ -454,6 +452,9 @@ LYNX_CLAY_AVX512_FORCEINLINE void avx512_acc_vec_r4_dense(
     a1 = avx512_muladd_nibs_dense(a1, x_lo, x_hi, w1, tbl);
     a2 = avx512_muladd_nibs_dense(a2, x_lo, x_hi, w2, tbl);
     a3 = avx512_muladd_nibs_dense(a3, x_lo, x_hi, w3, tbl);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+#endif
 }
 
 inline uint8_t avx512_gf8_byte(uint8_t a, uint8_t b) noexcept {
@@ -687,6 +688,48 @@ LYNX_CLAY_AVX512_FORCEINLINE __m512i avx512_couple_one_vec(
  * couples each of the 6 off-diagonal pairs STRICTLY ONCE with peak <= 18 ZMMs
  * and zero internal CFG branches when kAllRows==true (0 %rsp ZMM spills on GCC 13 & Clang 20!).
  */
+template <bool kFull64, bool kAccum>
+LYNX_CLAY_AVX512_FORCEINLINE void avx512_encode_plane_q_c0hoist(
+    uint8_t*       bp_q,
+    std::size_t    len,
+    std::size_t    i,
+    __mmask64      mask,
+    __m512i        v0,
+    __m512i        v1,
+    __m512i        v2,
+    __m512i        v3,
+    const uint8_t  h_grp[4][4],
+    __m512i        mask_0f,
+    __m512i        l00, __m512i h00,
+    __m512i        l10, __m512i h10,
+    __m512i        l20, __m512i h20,
+    __m512i        l30, __m512i h30) noexcept {
+    const Gf8TablesRef* tbl = &lynx_internal::kGf8Tables;
+    const std::size_t o0 = i, o1 = len + i, o2 = 2u * len + i, o3 = 3u * len + i;
+    const __m512i v0l = _mm512_and_si512(v0, mask_0f);
+    const __m512i v0h = _mm512_and_si512(_mm512_srli_epi16(v0, 4), mask_0f);
+    __m512i a0 = _mm512_xor_si512(_mm512_shuffle_epi8(l00, v0l), _mm512_shuffle_epi8(h00, v0h));
+    __m512i a1 = _mm512_xor_si512(_mm512_shuffle_epi8(l10, v0l), _mm512_shuffle_epi8(h10, v0h));
+    __m512i a2 = _mm512_xor_si512(_mm512_shuffle_epi8(l20, v0l), _mm512_shuffle_epi8(h20, v0h));
+    __m512i a3 = _mm512_xor_si512(_mm512_shuffle_epi8(l30, v0l), _mm512_shuffle_epi8(h30, v0h));
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+#endif
+    avx512_acc_vec_r4_dense(a0, a1, a2, a3, v1, h_grp[0][1], h_grp[1][1], h_grp[2][1], h_grp[3][1], mask_0f, tbl);
+    avx512_acc_vec_r4_dense(a0, a1, a2, a3, v2, h_grp[0][2], h_grp[1][2], h_grp[2][2], h_grp[3][2], mask_0f, tbl);
+    avx512_acc_vec_r4_dense(a0, a1, a2, a3, v3, h_grp[0][3], h_grp[1][3], h_grp[2][3], h_grp[3][3], mask_0f, tbl);
+    if constexpr (kAccum) {
+        a0 = _mm512_xor_si512(a0, avx512_ld_vec<kFull64>(bp_q, o0, mask));
+        a1 = _mm512_xor_si512(a1, avx512_ld_vec<kFull64>(bp_q, o1, mask));
+        a2 = _mm512_xor_si512(a2, avx512_ld_vec<kFull64>(bp_q, o2, mask));
+        a3 = _mm512_xor_si512(a3, avx512_ld_vec<kFull64>(bp_q, o3, mask));
+    }
+    avx512_st_vec<kFull64>(bp_q, o0, mask, a0);
+    avx512_st_vec<kFull64>(bp_q, o1, mask, a1);
+    avx512_st_vec<kFull64>(bp_q, o2, mask, a2);
+    avx512_st_vec<kFull64>(bp_q, o3, mask, a3);
+}
+
 template <bool kFull64, bool kAccum, bool kC2>
 LYNX_CLAY_AVX512_RC4_STEP_ATTR void avx512_encode_fiber_rc4_dense_step(
     const uint8_t* const in_p[4][4],
@@ -699,7 +742,11 @@ LYNX_CLAY_AVX512_RC4_STEP_ATTR void avx512_encode_fiber_rc4_dense_step(
     __m512i              lo_c,
     __m512i              hi_c,
     __m512i              mask_0f,
-    const uint8_t        h_grp[4][4]) noexcept {
+    const uint8_t        h_grp[4][4],
+    __m512i              l00, __m512i h00,
+    __m512i              l10, __m512i h10,
+    __m512i              l20, __m512i h20,
+    __m512i              l30, __m512i h30) noexcept {
     __m512i u10, u01, u20, u02, u30, u03;
     avx512_couple_pair_vecs_t<kC2>(
         avx512_ld_vec<kFull64>(in_p[1][0], i, mask), avx512_ld_vec<kFull64>(in_p[0][1], i, mask),
@@ -710,9 +757,12 @@ LYNX_CLAY_AVX512_RC4_STEP_ATTR void avx512_encode_fiber_rc4_dense_step(
     avx512_couple_pair_vecs_t<kC2>(
         avx512_ld_vec<kFull64>(in_p[3][0], i, mask), avx512_ld_vec<kFull64>(in_p[0][3], i, mask),
         zero, poly, lo_c, hi_c, mask_0f, u30, u03);
-    avx512_encode_plane_q<kFull64, kAccum, true, 0>(
+    avx512_encode_plane_q_c0hoist<kFull64, kAccum>(
         bp[0], len, i, mask, avx512_ld_vec<kFull64>(in_p[0][0], i, mask), u01, u02, u03,
-        0x0Fu, h_grp, mask_0f, nullptr);
+        h_grp, mask_0f, l00, h00, l10, h10, l20, h20, l30, h30);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+v"(u10), "+v"(u20), "+v"(u30) :: "memory");
+#endif
     __m512i u21, u12, u31, u13;
     avx512_couple_pair_vecs_t<kC2>(
         avx512_ld_vec<kFull64>(in_p[2][1], i, mask), avx512_ld_vec<kFull64>(in_p[1][2], i, mask),
@@ -720,19 +770,25 @@ LYNX_CLAY_AVX512_RC4_STEP_ATTR void avx512_encode_fiber_rc4_dense_step(
     avx512_couple_pair_vecs_t<kC2>(
         avx512_ld_vec<kFull64>(in_p[3][1], i, mask), avx512_ld_vec<kFull64>(in_p[1][3], i, mask),
         zero, poly, lo_c, hi_c, mask_0f, u31, u13);
-    avx512_encode_plane_q<kFull64, kAccum, true, 0>(
+    avx512_encode_plane_q_c0hoist<kFull64, kAccum>(
         bp[1], len, i, mask, u10, avx512_ld_vec<kFull64>(in_p[1][1], i, mask), u12, u13,
-        0x0Fu, h_grp, mask_0f, nullptr);
+        h_grp, mask_0f, l00, h00, l10, h10, l20, h20, l30, h30);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+v"(u20), "+v"(u30), "+v"(u21), "+v"(u31) :: "memory");
+#endif
     __m512i u32, u23;
     avx512_couple_pair_vecs_t<kC2>(
         avx512_ld_vec<kFull64>(in_p[3][2], i, mask), avx512_ld_vec<kFull64>(in_p[2][3], i, mask),
         zero, poly, lo_c, hi_c, mask_0f, u32, u23);
-    avx512_encode_plane_q<kFull64, kAccum, true, 0>(
+    avx512_encode_plane_q_c0hoist<kFull64, kAccum>(
         bp[2], len, i, mask, u20, u21, avx512_ld_vec<kFull64>(in_p[2][2], i, mask), u23,
-        0x0Fu, h_grp, mask_0f, nullptr);
-    avx512_encode_plane_q<kFull64, kAccum, true, 0>(
+        h_grp, mask_0f, l00, h00, l10, h10, l20, h20, l30, h30);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+v"(u30), "+v"(u31), "+v"(u32) :: "memory");
+#endif
+    avx512_encode_plane_q_c0hoist<kFull64, kAccum>(
         bp[3], len, i, mask, u30, u31, u32, avx512_ld_vec<kFull64>(in_p[3][3], i, mask),
-        0x0Fu, h_grp, mask_0f, nullptr);
+        h_grp, mask_0f, l00, h00, l10, h10, l20, h20, l30, h30);
 }
 
 template <bool kFull64, bool kAccum, bool kC2, bool kAllRows, int kXcMode = 0>
@@ -780,7 +836,11 @@ LYNX_CLAY_AVX512_FORCEINLINE void avx512_encode_fiber_rc4_step(
     if constexpr (kXcMode == 0) {
         (void)xc_p;
         avx512_encode_fiber_rc4_dense_step<kFull64, kAccum, kC2>(
-            in_p, bp, len, i, mask, zero, poly, lo_c, hi_c, mask_0f, h_grp);
+            in_p, bp, len, i, mask, zero, poly, lo_c, hi_c, mask_0f, h_grp,
+            avx512_load_lo512(h_grp[0][0]), avx512_load_hi512(h_grp[0][0]),
+            avx512_load_lo512(h_grp[1][0]), avx512_load_hi512(h_grp[1][0]),
+            avx512_load_lo512(h_grp[2][0]), avx512_load_hi512(h_grp[2][0]),
+            avx512_load_lo512(h_grp[3][0]), avx512_load_hi512(h_grp[3][0]));
         return;
     }
     __m512i u10, u01, u20, u02, u30, u03;
@@ -856,10 +916,23 @@ LYNX_NOINLINE void avx512_encode_rc4_loop_impl(
     const __m512i lo_c    = kC2 ? zero : avx512_load_lo512(c);
     const __m512i hi_c    = kC2 ? zero : avx512_load_hi512(c);
     std::size_t i = 0u;
-    for (; len - i >= 64u; i += 64u) {
-        avx512_encode_fiber_rc4_step<true, kAccum, kC2, kAllRows, kXcMode>(
-            in_p, bp, len, i, static_cast<__mmask64>(~0ULL),
-            zero, poly, lo_c, hi_c, mask_0f, row_mask, h_grp, xc_p);
+    if constexpr (kAllRows && kXcMode == 0) {
+        const __m512i l00 = avx512_load_lo512(h_grp[0][0]), h00 = avx512_load_hi512(h_grp[0][0]);
+        const __m512i l10 = avx512_load_lo512(h_grp[1][0]), h10 = avx512_load_hi512(h_grp[1][0]);
+        const __m512i l20 = avx512_load_lo512(h_grp[2][0]), h20 = avx512_load_hi512(h_grp[2][0]);
+        const __m512i l30 = avx512_load_lo512(h_grp[3][0]), h30 = avx512_load_hi512(h_grp[3][0]);
+        for (; len - i >= 64u; i += 64u) {
+            avx512_encode_fiber_rc4_dense_step<true, kAccum, kC2>(
+                in_p, bp, len, i, static_cast<__mmask64>(~0ULL),
+                zero, poly, lo_c, hi_c, mask_0f, h_grp,
+                l00, h00, l10, h10, l20, h20, l30, h30);
+        }
+    } else {
+        for (; len - i >= 64u; i += 64u) {
+            avx512_encode_fiber_rc4_step<true, kAccum, kC2, kAllRows, kXcMode>(
+                in_p, bp, len, i, static_cast<__mmask64>(~0ULL),
+                zero, poly, lo_c, hi_c, mask_0f, row_mask, h_grp, xc_p);
+        }
     }
     if (i < len) {
         avx512_encode_rc4_tail<kAccum, kC2, kAllRows, kXcMode>(in_p, bp, len, i, c, row_mask, h_grp, xc_p);
@@ -1531,10 +1604,12 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512(
         if (n_rows == 4u && t.n_cols <= 64u) {
             const uint8_t* m_ptrs[64];
             uint8_t        m_w[64][4];
-            std::size_t    m_cnt = 0u;
+            std::size_t    m_cnt  = 0u;
+            std::size_t    mu_cnt = 0u;
             const uint8_t* s_ptrs[4][64];
             uint8_t        s_w[4][64];
-            std::size_t    s_cnt[4] = { 0u, 0u, 0u, 0u };
+            std::size_t    s1_cnt[4] = { 0u, 0u, 0u, 0u };
+            std::size_t    sm_cnt[4] = { 0u, 0u, 0u, 0u };
             for (std::size_t c = 0u; c < t.n_cols; ++c) {
                 const uint8_t* w = t.col_w + c * 4u;
                 const uint32_t nz = static_cast<uint32_t>(w[0] != 0u) +
@@ -1544,9 +1619,18 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512(
                 if (nz == 0u) continue;
                 if (nz == 1u) {
                     const uint32_t d = (w[0] != 0u) ? 0u : ((w[1] != 0u) ? 1u : ((w[2] != 0u) ? 2u : 3u));
-                    const std::size_t sk = s_cnt[d]++;
-                    s_ptrs[d][sk] = t.col_ptrs[c];
-                    s_w[d][sk]    = w[d];
+                    if (w[d] == 1u) {
+                        s_ptrs[d][s1_cnt[d]++] = t.col_ptrs[c];
+                    } else {
+                        const std::size_t idx = 63u - (sm_cnt[d]++);
+                        s_ptrs[d][idx] = t.col_ptrs[c];
+                        s_w[d][idx]    = w[d];
+                    }
+                } else if ((w[0] | w[1] | w[2] | w[3]) == 1u) {
+                    const std::size_t idx = 63u - (mu_cnt++);
+                    m_ptrs[idx]   = t.col_ptrs[c];
+                    m_w[idx][0]   = w[0]; m_w[idx][1] = w[1];
+                    m_w[idx][2]   = w[2]; m_w[idx][3] = w[3];
                 } else {
                     m_ptrs[m_cnt] = t.col_ptrs[c];
                     m_w[m_cnt][0] = w[0]; m_w[m_cnt][1] = w[1];
@@ -1554,45 +1638,107 @@ LYNX_NOINLINE void clay_sparse_matvec_4row_batch_avx512(
                     ++m_cnt;
                 }
             }
+            const Gf8TablesRef* tbl = &lynx_internal::kGf8Tables;
+            const std::size_t mu_beg = 64u - mu_cnt;
+            for (; len - i >= 128u; i += 128u) {
+                __m512i a00 = zero, a01 = zero;
+                __m512i a10 = zero, a11 = zero;
+                __m512i a20 = zero, a21 = zero;
+                __m512i a30 = zero, a31 = zero;
+                for (std::size_t c = mu_beg; c < 64u; ++c) {
+                    const uint8_t* const p = m_ptrs[c] + i;
+                    const __m512i x0 = _mm512_loadu_si512(p);
+                    const __m512i x1 = _mm512_loadu_si512(p + 64u);
+                    const uint8_t* const w = m_w[c];
+                    if (w[0] != 0u) { a00 = _mm512_xor_si512(a00, x0); a01 = _mm512_xor_si512(a01, x1); }
+                    if (w[1] != 0u) { a10 = _mm512_xor_si512(a10, x0); a11 = _mm512_xor_si512(a11, x1); }
+                    if (w[2] != 0u) { a20 = _mm512_xor_si512(a20, x0); a21 = _mm512_xor_si512(a21, x1); }
+                    if (w[3] != 0u) { a30 = _mm512_xor_si512(a30, x0); a31 = _mm512_xor_si512(a31, x1); }
+                }
+                for (std::size_t c = 0u; c < m_cnt; ++c) {
+                    const uint8_t* const p = m_ptrs[c] + i;
+                    const __m512i x0  = _mm512_loadu_si512(p);
+                    const __m512i x1  = _mm512_loadu_si512(p + 64u);
+                    const __m512i xl0 = _mm512_and_si512(x0, mask_0f);
+                    const __m512i xh0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+                    const __m512i xl1 = _mm512_and_si512(x1, mask_0f);
+                    const __m512i xh1 = _mm512_and_si512(_mm512_srli_epi16(x1, 4), mask_0f);
+                    const uint8_t* const w = m_w[c];
+                    auto mac2 = [&](uint8_t wr, __m512i& r0, __m512i& r1) noexcept {
+                        if (wr == 0u) return;
+                        LYNX_CLAY_AVX512_FENCE(tbl);
+                        const __m512i lo = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[wr])));
+                        const __m512i hi = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[wr])));
+                        r0 = _mm512_ternarylogic_epi32(r0, _mm512_shuffle_epi8(lo, xl0), _mm512_shuffle_epi8(hi, xh0), 0x96);
+                        r1 = _mm512_ternarylogic_epi32(r1, _mm512_shuffle_epi8(lo, xl1), _mm512_shuffle_epi8(hi, xh1), 0x96);
+                    };
+                    mac2(w[0], a00, a01);
+                    mac2(w[1], a10, a11);
+                    mac2(w[2], a20, a21);
+                    mac2(w[3], a30, a31);
+                }
+                auto acc_single2 = [&](uint32_t d, __m512i& r0, __m512i& r1) noexcept {
+                    for (std::size_t k = 0u; k < s1_cnt[d]; ++k) {
+                        const uint8_t* const p = s_ptrs[d][k] + i;
+                        r0 = _mm512_xor_si512(r0, _mm512_loadu_si512(p));
+                        r1 = _mm512_xor_si512(r1, _mm512_loadu_si512(p + 64u));
+                    }
+                    const std::size_t beg = 64u - sm_cnt[d];
+                    for (std::size_t k = beg; k < 64u; ++k) {
+                        const uint8_t* const p = s_ptrs[d][k] + i;
+                        const uint8_t wr = s_w[d][k];
+                        const __m512i x0 = _mm512_loadu_si512(p);
+                        const __m512i x1 = _mm512_loadu_si512(p + 64u);
+                        LYNX_CLAY_AVX512_FENCE(tbl);
+                        const __m512i lo = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[wr])));
+                        const __m512i hi = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[wr])));
+                        r0 = _mm512_ternarylogic_epi32(r0, _mm512_shuffle_epi8(lo, _mm512_and_si512(x0, mask_0f)), _mm512_shuffle_epi8(hi, _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f)), 0x96);
+                        r1 = _mm512_ternarylogic_epi32(r1, _mm512_shuffle_epi8(lo, _mm512_and_si512(x1, mask_0f)), _mm512_shuffle_epi8(hi, _mm512_and_si512(_mm512_srli_epi16(x1, 4), mask_0f)), 0x96);
+                    }
+                };
+                acc_single2(0u, a00, a01);
+                acc_single2(1u, a10, a11);
+                acc_single2(2u, a20, a21);
+                acc_single2(3u, a30, a31);
+                _mm512_storeu_si512(t.out_ptrs[0] + i, a00); _mm512_storeu_si512(t.out_ptrs[0] + i + 64u, a01);
+                _mm512_storeu_si512(t.out_ptrs[1] + i, a10); _mm512_storeu_si512(t.out_ptrs[1] + i + 64u, a11);
+                _mm512_storeu_si512(t.out_ptrs[2] + i, a20); _mm512_storeu_si512(t.out_ptrs[2] + i + 64u, a21);
+                _mm512_storeu_si512(t.out_ptrs[3] + i, a30); _mm512_storeu_si512(t.out_ptrs[3] + i + 64u, a31);
+            }
             for (; len - i >= 64u; i += 64u) {
                 __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
-                for (std::size_t c = 0u; c < m_cnt; ++c) {
+                for (std::size_t c = mu_beg; c < 64u; ++c) {
                     const __m512i x = _mm512_loadu_si512(m_ptrs[c] + i);
-                    const uint8_t* w = m_w[c];
-                    if ((w[0] | w[1] | w[2] | w[3]) == 1u) {
-                        if (w[0] != 0u) a0 = _mm512_xor_si512(a0, x);
-                        if (w[1] != 0u) a1 = _mm512_xor_si512(a1, x);
-                        if (w[2] != 0u) a2 = _mm512_xor_si512(a2, x);
-                        if (w[3] != 0u) a3 = _mm512_xor_si512(a3, x);
-                        continue;
-                    }
+                    const uint8_t* const w = m_w[c];
+                    if (w[0] != 0u) a0 = _mm512_xor_si512(a0, x);
+                    if (w[1] != 0u) a1 = _mm512_xor_si512(a1, x);
+                    if (w[2] != 0u) a2 = _mm512_xor_si512(a2, x);
+                    if (w[3] != 0u) a3 = _mm512_xor_si512(a3, x);
+                }
+                for (std::size_t c = 0u; c < m_cnt; ++c) {
+                    const __m512i x  = _mm512_loadu_si512(m_ptrs[c] + i);
                     const __m512i xl = _mm512_and_si512(x, mask_0f);
                     const __m512i xh = _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f);
-                    a0 = avx512_muladd_nibs(a0, x, xl, xh, w[0]);
-                    a1 = avx512_muladd_nibs(a1, x, xl, xh, w[1]);
-                    a2 = avx512_muladd_nibs(a2, x, xl, xh, w[2]);
-                    a3 = avx512_muladd_nibs(a3, x, xl, xh, w[3]);
+                    const uint8_t* const w = m_w[c];
+                    if (w[0] != 0u) a0 = avx512_muladd_nibs_dense(a0, xl, xh, w[0], tbl);
+                    if (w[1] != 0u) a1 = avx512_muladd_nibs_dense(a1, xl, xh, w[1], tbl);
+                    if (w[2] != 0u) a2 = avx512_muladd_nibs_dense(a2, xl, xh, w[2], tbl);
+                    if (w[3] != 0u) a3 = avx512_muladd_nibs_dense(a3, xl, xh, w[3], tbl);
                 }
-                for (std::size_t k = 0u; k < s_cnt[0]; ++k) {
-                    const __m512i x = _mm512_loadu_si512(s_ptrs[0][k] + i);
-                    const uint8_t w = s_w[0][k];
-                    a0 = (w == 1u) ? _mm512_xor_si512(a0, x) : avx512_muladd_nibs(a0, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
-                }
-                for (std::size_t k = 0u; k < s_cnt[1]; ++k) {
-                    const __m512i x = _mm512_loadu_si512(s_ptrs[1][k] + i);
-                    const uint8_t w = s_w[1][k];
-                    a1 = (w == 1u) ? _mm512_xor_si512(a1, x) : avx512_muladd_nibs(a1, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
-                }
-                for (std::size_t k = 0u; k < s_cnt[2]; ++k) {
-                    const __m512i x = _mm512_loadu_si512(s_ptrs[2][k] + i);
-                    const uint8_t w = s_w[2][k];
-                    a2 = (w == 1u) ? _mm512_xor_si512(a2, x) : avx512_muladd_nibs(a2, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
-                }
-                for (std::size_t k = 0u; k < s_cnt[3]; ++k) {
-                    const __m512i x = _mm512_loadu_si512(s_ptrs[3][k] + i);
-                    const uint8_t w = s_w[3][k];
-                    a3 = (w == 1u) ? _mm512_xor_si512(a3, x) : avx512_muladd_nibs(a3, x, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), w);
-                }
+                auto acc_single64 = [&](uint32_t d, __m512i& ad) noexcept {
+                    for (std::size_t k = 0u; k < s1_cnt[d]; ++k) {
+                        ad = _mm512_xor_si512(ad, _mm512_loadu_si512(s_ptrs[d][k] + i));
+                    }
+                    const std::size_t beg = 64u - sm_cnt[d];
+                    for (std::size_t k = beg; k < 64u; ++k) {
+                        const __m512i x = _mm512_loadu_si512(s_ptrs[d][k] + i);
+                        ad = avx512_muladd_nibs_dense(ad, _mm512_and_si512(x, mask_0f), _mm512_and_si512(_mm512_srli_epi16(x, 4), mask_0f), s_w[d][k], tbl);
+                    }
+                };
+                acc_single64(0u, a0);
+                acc_single64(1u, a1);
+                acc_single64(2u, a2);
+                acc_single64(3u, a3);
                 _mm512_storeu_si512(t.out_ptrs[0] + i, a0);
                 _mm512_storeu_si512(t.out_ptrs[1] + i, a1);
                 _mm512_storeu_si512(t.out_ptrs[2] + i, a2);

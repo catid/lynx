@@ -723,6 +723,14 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
         piv_base[mg] = ctx.out_recovered[ctx.erased_to_out[ctx.grp_piv[ctx.multi_grps[mg]]]];
     }
 
+    uint8_t* g_outs[kLrcMaxGlobalR];
+    uint8_t* const gmat8 = &sc.mat.m8[m * kRowCap];
+    for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
+        const uint32_t nd = plan->k + plan->l + ctx.glob_erased[ge];
+        g_outs[ge] = ctx.out_recovered[ctx.erased_to_out[nd]];
+        std::memcpy(&gmat8[ge * plan->k], plan->c8[ctx.glob_erased[ge]], plan->k);
+    }
+
     const std::size_t strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
     const uint8_t** const ptrs = sc.ptrs;
@@ -780,6 +788,16 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
                 psrcs[pcnt++] = scalar_ctx_node_ptr(ctx, ctx.multi_grp_unk[mg][u]) + off;
             }
             kt.xor_multi_region(piv_base[mg] + off, psrcs, pcnt, len, false);
+        }
+        if (ctx.glob_ecnt > 0u) {
+            uint8_t* g_strip[kLrcMaxGlobalR];
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                ptrs[d] = scalar_ctx_node_ptr(ctx, d) + off;
+            }
+            for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
+                g_strip[ge] = g_outs[ge] + off;
+            }
+            kt.gf8_matvec(gmat8, ctx.glob_ecnt, plan->k, ptrs, g_strip, len, false);
         }
     }
 }
@@ -867,8 +885,17 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
         piv_base[mg] = ctx.out_recovered[ctx.erased_to_out[ctx.grp_piv[ctx.multi_grps[mg]]]];
     }
 
+    uint8_t* g_outs[kLrcMaxGlobalR];
+    uint16_t* const gmat16 = &sc.mat.m16[m * kRowCap];
+    for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
+        const uint32_t nd = plan->k + plan->l + ctx.glob_erased[ge];
+        g_outs[ge] = ctx.out_recovered[ctx.erased_to_out[nd]];
+        std::memcpy(&gmat16[ge * plan->k], plan->c16[ctx.glob_erased[ge]],
+                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
+    }
+
     const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
-    const bool single_gf16_stream = (m == 1u &&
+    const bool single_gf16_stream = (m == 1u && ctx.glob_ecnt == 0u &&
                                      (kt.isa != LYNX_ISA_AVX512_GFNI || ctx.shard_bytes <= 8192u));
     const std::size_t strip_b = single_gf16_stream
         ? 1048576u
@@ -949,6 +976,21 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                 psrcs[pcnt++] = scalar_ctx_node_ptr(ctx, ctx.multi_grp_unk[mg][u]) + off;
             }
             kt.xor_multi_region(piv_base[mg] + off, psrcs, pcnt, len, false);
+        }
+        if (ctx.glob_ecnt > 0u) {
+            uint8_t* g_strip[kLrcMaxGlobalR];
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                ptrs[d] = scalar_ctx_node_ptr(ctx, d) + off;
+            }
+            for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
+                g_strip[ge] = g_outs[ge] + off;
+            }
+            const std::size_t used_ws_g = static_cast<std::size_t>(ctx.multi_grp_cnt) * strip_stride;
+            const std::size_t rem_ws_g  = (ctx.ws != nullptr && used_ws_g < ctx.ws_avail) ? (ctx.ws_avail - used_ws_g) : 0u;
+            if (ctx.glob_ecnt != 1u ||
+                !gf16_row1_ws_fast(kt.isa, gmat16, plan->k, ptrs, g_strip[0], len, ctx.ws + used_ws_g, rem_ws_g)) {
+                kt.gf16_mul_add_batch(gmat16, ctx.glob_ecnt, plan->k, ptrs, g_strip, len, false);
+            }
         }
     }
 }
@@ -1146,7 +1188,7 @@ inline LynxResult decode_scalar_erased_core(
             s2_strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
         } else {
             const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
-            const bool single_gf16_stream = (ctx.m == 1u &&
+            const bool single_gf16_stream = (ctx.m == 1u && ctx.glob_ecnt == 0u &&
                                              (kt.isa != LYNX_ISA_AVX512_GFNI || shard_bytes <= 8192u));
             s2_strip_b = single_gf16_stream
                 ? 1048576u
@@ -1180,8 +1222,7 @@ inline LynxResult decode_scalar_erased_core(
         } else {
             scalar_stage2_prefolded_gf16(sc, kt);
         }
-    }
-    if (ctx.glob_ecnt > 0u) {
+    } else if (ctx.glob_ecnt > 0u) {
         scalar_stage3_reencode_globals_gf8_16(sc, kt);
     }
     return LYNX_SUCCESS;
@@ -1258,7 +1299,22 @@ LYNX_NOINLINE LynxResult decode_scalar_erased_single64(
         }
     }
     if (plan->base_field_bits == 8u) {
-        kt.gf8_matvec(plan->c8[row], 1u, plan->k, helper_packets, out_recovered, shard_bytes, false);
+        const bool is_wide_strip = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX512 ||
+                                    kt.isa == LYNX_ISA_AVX2_GFNI);
+        const std::size_t strip_b = is_wide_strip ? 32768u : 4096u;
+        if (shard_bytes <= strip_b) {
+            kt.gf8_matvec(plan->c8[row], 1u, plan->k, helper_packets, out_recovered, shard_bytes, false);
+            return LYNX_SUCCESS;
+        }
+        const uint8_t* in_s[64];
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t len = (shard_bytes - off < strip_b) ? (shard_bytes - off) : strip_b;
+            for (uint32_t d = 0u; d < plan->k; ++d) {
+                in_s[d] = helper_packets[d] + off;
+            }
+            uint8_t* out_s = out_recovered[0] + off;
+            kt.gf8_matvec(plan->c8[row], 1u, plan->k, in_s, &out_s, len, false);
+        }
         return LYNX_SUCCESS;
     }
 

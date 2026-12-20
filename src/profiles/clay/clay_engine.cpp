@@ -1053,6 +1053,36 @@ inline bool clay_run_grouped_stage1_q4(
     uint32_t                        n_grps,
     const ClayUncoupleParityQ4Args* uargs_opt,
     uint32_t*                       verify_nz_opt) noexcept {
+    (void)uargs_opt;
+    (void)verify_nz_opt;
+    uint32_t i = 0u;
+    while (i < n_grps) {
+        const uint32_t s = grps[i].dim_stride;
+        uint32_t run_end = i + 1u;
+        while (run_end < n_grps && grps[run_end].dim_stride == s) {
+            ++run_end;
+        }
+        while (i < run_end) {
+            const uint32_t rem = run_end - i;
+            const uint32_t chunk = (rem <= 3u) ? rem : 2u;
+            grps[i].accumulate = (i == 0u) ? 0u : 1u;
+            for (uint32_t k = 1u; k < chunk; ++k) {
+                grps[i + k].accumulate = 1u;
+            }
+            for (uint32_t k = 0u; k < chunk; ++k) {
+                ckt->encode_group_q4(&grps[i + k]);
+            }
+            i += chunk;
+        }
+    }
+    return false;
+}
+
+inline bool clay_run_grouped_stage1_q4_ver(
+    const ClayKernelTable* ckt,
+    ClayEncodeGroupQ4Args* grps,
+    uint32_t               n_grps,
+    uint32_t*              verify_nz) noexcept {
     bool did_tail_op = false;
     uint32_t i = 0u;
     while (i < n_grps) {
@@ -1063,11 +1093,10 @@ inline bool clay_run_grouped_stage1_q4(
         }
         while (i < run_end) {
             const uint32_t rem = run_end - i;
-            uint32_t chunk = (rem <= 3u) ? rem : 2u;
+            const uint32_t chunk = (rem <= 3u) ? rem : 2u;
             const bool is_final = (i + chunk == n_grps);
-            (void)uargs_opt;
-            const bool fuse_ver = is_final && (verify_nz_opt != nullptr);
-            grps[i].accumulate  = (i == 0u) ? 0u : 1u;
+            const bool fuse_ver = is_final && (verify_nz != nullptr);
+            grps[i].accumulate = (i == 0u) ? 0u : 1u;
             for (uint32_t k = 1u; k < chunk; ++k) {
                 grps[i + k].accumulate = 1u;
             }
@@ -1078,7 +1107,7 @@ inline bool clay_run_grouped_stage1_q4(
                 }
                 fargs.n_grps         = chunk;
                 fargs.uncouple       = nullptr;
-                fargs.verify_nonzero = verify_nz_opt;
+                fargs.verify_nonzero = verify_nz;
                 ckt->encode_fused_pair_q4(&fargs);
                 did_tail_op = true;
             } else {
@@ -1087,7 +1116,7 @@ inline bool clay_run_grouped_stage1_q4(
                 }
             }
             i += chunk;
-            if (verify_nz_opt != nullptr && *verify_nz_opt != 0u) {
+            if (verify_nz != nullptr && *verify_nz != 0u) {
                 return true;
             }
         }
@@ -4267,7 +4296,7 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_grouped(
                 ga.len = len;
             }
             uint32_t nz = 0u;
-            const bool did_ver = clay_run_grouped_stage1_q4(ckt, gargs_arr, n_act, nullptr, &nz);
+            const bool did_ver = clay_run_grouped_stage1_q4_ver(ckt, gargs_arr, n_act, &nz);
             if (did_ver) {
                 if (nz != 0u) return LYNX_DATA_CORRUPTED;
             } else if (n_act > 0u && !buffer_is_all_zero(syn_buf, static_cast<std::size_t>(alpha) * 4u * len)) {
@@ -5114,11 +5143,9 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
         }
     }
 
-    if (meta_sc == nullptr) {
-        return false;
-    }
-    auto& gargs_arr = meta_sc->gargs_arr;
-    auto& grp_ext   = meta_sc->grp_ext;
+    (void)meta_sc;
+    ClayEncodeGroupQ4Args gargs_arr[kClayMaxQ4T];
+    uint32_t              grp_ext[kClayMaxQ4T][4];
     uint32_t n_active = 0u;
     for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
         const uint32_t grp = grp_order[gi];
@@ -6919,7 +6946,7 @@ LYNX_NOINLINE void encode_range_with_maps(
         const std::size_t shared16_nt_min =
             (plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
         if (g.profile == LYNX_CLAY_SHARED16 && shard_bytes >= shared16_nt_min) {
-            constexpr std::size_t cap_tile = 2048u;
+            constexpr std::size_t cap_tile = 4096u;
             const std::size_t kL1Tile = (strip < cap_tile) ? strip : cap_tile;
             const std::size_t range_bytes = off_end - off_begin;
             const std::size_t nt_min_bytes = shared16_nt_min;
