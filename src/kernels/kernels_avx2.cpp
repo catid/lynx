@@ -474,20 +474,6 @@ LYNX_NOINLINE void avx2_gf8_lincomb_nway_impl(
                 va = _mm256_xor_si256(va, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i)),       l1, h1, mask_0f));
                 vb = _mm256_xor_si256(vb, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i + 32u)), l1, h1, mask_0f));
             }
-#if defined(__GNUC__) && !defined(__clang__)
-            if constexpr (CNT > 2u) __asm__("" : "+x"(va), "+x"(vb));
-#endif
-            if constexpr (CNT > 2u) {
-                va = _mm256_xor_si256(va, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + i)),       l2, h2, mask_0f));
-                vb = _mm256_xor_si256(vb, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + i + 32u)), l2, h2, mask_0f));
-            }
-#if defined(__GNUC__) && !defined(__clang__)
-            if constexpr (CNT > 3u) __asm__("" : "+x"(va), "+x"(vb));
-#endif
-            if constexpr (CNT > 3u) {
-                va = _mm256_xor_si256(va, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + i)),       l3, h3, mask_0f));
-                vb = _mm256_xor_si256(vb, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + i + 32u)), l3, h3, mask_0f));
-            }
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),       va);
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), vb);
         }
@@ -1115,7 +1101,6 @@ LYNX_NOINLINE void gf8_lincomb_avx2(
                 avx2_gf8_lincomb_chunk(d, ptrs, sing_c + p, nm, len, acc);
                 acc = true;
             }
-            if (!acc) std::memset(d, 0, len);
         }
         return;
     }
@@ -1163,7 +1148,6 @@ LYNX_NOINLINE void gf8_lincomb_avx2(
                 acc = true;
             }
         }
-        if (!acc) std::memset(d, 0, len);
     }
 }
 

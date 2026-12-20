@@ -802,6 +802,33 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
     }
 }
 
+/* Unified Stage-2 GF(2^16) strip selector (invariant: excess_total > 0 => multi_grp_cnt >= 1). */
+static inline std::size_t select_stage2_gf16_strip_bytes(
+    const LrcPlan* plan,
+    uint32_t       isa,
+    uint32_t       m,
+    uint32_t       glob_ecnt,
+    uint32_t       multi_grp_cnt,
+    std::size_t    shard_bytes,
+    std::size_t    ws_avail) noexcept {
+    const bool single_gf16_stream =
+        (m == 1u && glob_ecnt == 0u &&
+         (isa != LYNX_ISA_AVX512_GFNI || shard_bytes <= 8192u));
+    if (single_gf16_stream) {
+        return 1048576u;
+    }
+    if (isa == LYNX_ISA_AVX512_GFNI) {
+        return 16384u;
+    }
+    if (isa == LYNX_ISA_AVX2_GFNI) {
+        const bool wide32k =
+            (plan->k <= 16u) ||
+            (static_cast<std::size_t>(multi_grp_cnt) * 32768u + 20480u <= ws_avail);
+        return wide32k ? 32768u : 16384u;
+    }
+    return (plan->k <= 16u) ? 16384u : 8192u;
+}
+
 template <typename ScratchT>
 LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
     ScratchT&          sc,
@@ -894,16 +921,10 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                     static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
     }
 
-    const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
     const bool single_gf16_stream = (m == 1u && ctx.glob_ecnt == 0u &&
                                      (kt.isa != LYNX_ISA_AVX512_GFNI || ctx.shard_bytes <= 8192u));
-    const bool gfni_wide32k = (kt.isa == LYNX_ISA_AVX2_GFNI) &&
-        (plan->k <= 16u || ctx.multi_grp_cnt == 0u ||
-         (static_cast<std::size_t>(ctx.multi_grp_cnt) * 32768u + 20480u <= ctx.ws_avail));
-    const std::size_t strip_b = single_gf16_stream
-        ? 1048576u
-        : (is_gfni ? (gfni_wide32k ? 32768u : 16384u)
-                   : ((plan->k <= 16u) ? 16384u : 8192u));
+    const std::size_t strip_b = select_stage2_gf16_strip_bytes(
+        plan, kt.isa, m, ctx.glob_ecnt, ctx.multi_grp_cnt, ctx.shard_bytes, ctx.ws_avail);
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
     const uint8_t** const ptrs = sc.ptrs;
 
@@ -1186,21 +1207,12 @@ inline LynxResult decode_scalar_erased_core(
         if (!scalar_solve_reduced_matrix(ctx)) {
             return LYNX_UNCORRECTABLE;
         }
-        std::size_t s2_strip_b = 0u;
-        if (plan->base_field_bits == 8u) {
-            s2_strip_b = (plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u);
-        } else {
-            const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
-            const bool single_gf16_stream = (ctx.m == 1u && ctx.glob_ecnt == 0u &&
-                                             (kt.isa != LYNX_ISA_AVX512_GFNI || shard_bytes <= 8192u));
-            s2_strip_b = single_gf16_stream
-                ? 1048576u
-                : (is_gfni ? ((plan->k <= 16u) ? 32768u : 16384u)
-                           : ((plan->k <= 16u) ? 16384u : 8192u));
-        }
+        const std::size_t s2_strip_b = (plan->base_field_bits == 8u)
+            ? ((plan->k <= 16u) ? 4096u : ((plan->k <= 32u) ? 2048u : 4096u))
+            : select_stage2_gf16_strip_bytes(
+                  plan, kt.isa, ctx.m, ctx.glob_ecnt, ctx.multi_grp_cnt, shard_bytes, stage2_ws_avail);
         const std::size_t s2_stride = round_up_64((shard_bytes < s2_strip_b) ? shard_bytes : s2_strip_b);
-        if (ctx.multi_grp_cnt > 0u &&
-            (s2_stride == 0u || stage2_ws_avail / static_cast<std::size_t>(ctx.multi_grp_cnt) < s2_stride)) {
+        if (s2_stride == 0u || stage2_ws_avail / static_cast<std::size_t>(ctx.multi_grp_cnt) < s2_stride) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
     }
