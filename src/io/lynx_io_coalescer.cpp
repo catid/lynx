@@ -621,19 +621,24 @@ struct ScratchArena {
     std::size_t used;
 };
 
-struct NodeScratch {
-    /* coalesce_io_ranges live arrays */
-    uint64_t    helper_res_bytes[LYNX_MAX_NODES];
-    uint64_t    helper_bytes[LYNX_MAX_NODES];
-    uint64_t    helper_extents[LYNX_MAX_NODES];
-    uint64_t    packed_before[LYNX_MAX_NODES];
-    uint64_t    min_save_by_node[LYNX_MAX_NODES];
-    uint64_t    zero_mins[LYNX_MAX_NODES];
-    bool        node_has_stored[LYNX_MAX_NODES];
-    bool        node_whole_read[LYNX_MAX_NODES];
-    bool        node_fully_cached[LYNX_MAX_NODES];
+/* Disjoint-lifetime phase scratch structs hosted in dead/post-phase arena regions
+ * so opt_cells retains full >= kOptCellsMin (16,384) capacity without increasing
+ * coalesce_scratch_bytes() or stack usage. */
+struct Stage1To5NodeScratch {
+    uint64_t helper_res_bytes[LYNX_MAX_NODES];
+    bool     node_has_stored[LYNX_MAX_NODES];
+    bool     node_whole_read[LYNX_MAX_NODES];
+    bool     node_fully_cached[LYNX_MAX_NODES];
+};
 
-    /* optimize_joint_exact scratch */
+struct Stage4NodeScratch {
+    uint64_t helper_bytes[LYNX_MAX_NODES];
+    uint64_t helper_extents[LYNX_MAX_NODES];
+    uint64_t packed_before[LYNX_MAX_NODES];
+    uint64_t req_min_save[LYNX_MAX_NODES];
+};
+
+struct OptNodeScratch {
     uint64_t    opt_node_possible[LYNX_MAX_NODES];
     uint64_t    opt_node_h_budget[LYNX_MAX_NODES];
     uint32_t    opt_node_ids[LYNX_MAX_NODES];
@@ -642,21 +647,38 @@ struct NodeScratch {
     std::size_t opt_node_g_hi[LYNX_MAX_NODES];
     std::size_t opt_node_s_cap[LYNX_MAX_NODES];
     std::size_t opt_node_curve_off[LYNX_MAX_NODES];
-
-    /* equalize_split_and_verify scratch */
-    uint64_t    eq_helper_bytes[LYNX_MAX_NODES];
-    uint64_t    eq_helper_extents[LYNX_MAX_NODES];
-    uint64_t    eq_helper_res_pad_bytes[LYNX_MAX_NODES];
-    uint64_t    eq_packed_bytes[LYNX_MAX_NODES];
-    uint32_t    eq_phys_nodes[LYNX_MAX_NODES];
-    bool        eq_node_has_orig_span[LYNX_MAX_NODES];
-
-    /* compute_plan_est_time scratch */
-    uint64_t    est_h_bytes[LYNX_MAX_NODES];
-    uint64_t    est_h_ext[LYNX_MAX_NODES];
-    uint64_t    est_uniq_bw[LYNX_MAX_NODES];
-    uint64_t    est_bw_bytes[LYNX_MAX_NODES];
 };
+
+struct EqNodeScratch {
+    uint64_t eq_helper_bytes[LYNX_MAX_NODES];
+    uint64_t eq_helper_extents[LYNX_MAX_NODES];
+    uint64_t eq_helper_res_pad_bytes[LYNX_MAX_NODES];
+    uint64_t eq_packed_bytes[LYNX_MAX_NODES];
+    uint32_t eq_phys_nodes[LYNX_MAX_NODES];
+    bool     eq_node_has_orig_span[LYNX_MAX_NODES];
+};
+
+struct EstTimeScratch {
+    uint64_t est_h_bytes[LYNX_MAX_NODES];
+    uint64_t est_h_ext[LYNX_MAX_NODES];
+    uint64_t est_uniq_bw[LYNX_MAX_NODES];
+    uint64_t est_bw_bytes[LYNX_MAX_NODES];
+};
+
+constexpr std::size_t kEqSBelowCells = static_cast<std::size_t>(LYNX_MAX_NODES) * 32u;
+constexpr std::size_t kEqNodeScratchCells =
+    ((sizeof(EqNodeScratch) + 63u) & ~std::size_t(63u)) / sizeof(uint64_t);
+constexpr std::size_t kEstTimeScratchOffCells = kEqSBelowCells + kEqNodeScratchCells;
+
+static_assert(sizeof(Stage1To5NodeScratch) <= 264u * sizeof(lynx_source_t),
+              "Stage1To5NodeScratch must fit in minimum final_srcs capacity");
+static_assert(sizeof(Stage4NodeScratch) <= 268u * sizeof(lynx_piece_t),
+              "Stage4NodeScratch must fit in minimum final_map capacity");
+static_assert(sizeof(OptNodeScratch) <= 256u * sizeof(PhysSpan),
+              "OptNodeScratch must fit in minimum opt_spans capacity");
+static_assert(kEstTimeScratchOffCells * sizeof(uint64_t) + sizeof(EstTimeScratch) <=
+                  kOptCellsMin * sizeof(uint64_t),
+              "Stage-5 EqNodeScratch and EstTimeScratch must fit disjointly in opt_u64");
 
 struct ScratchLayout {
     std::size_t raw_cap;
@@ -792,15 +814,6 @@ bool compute_scratch_layout(
     } else if (split_cap * 64u > opt_cells) {
         opt_cells = split_cap * 64u;
     }
-    if constexpr (sizeof(std::size_t) == sizeof(uint64_t)) {
-        constexpr std::size_t kNodeScratchCells = sizeof(NodeScratch) / 16u;
-        static_assert((sizeof(NodeScratch) % 64u) == 0u &&
-                      (kNodeScratchCells * sizeof(uint32_t)) % 64u == 0u,
-                      "NodeScratch must divide cleanly into 64B-aligned opt_cells");
-        if (opt_cells >= kOptCellsMin) {
-            opt_cells -= kNodeScratchCells;
-        }
-    }
 
     std::size_t total = 0u;
     if (!add_scratch_array(&total, raw_cap,       sizeof(lynx_range_t)))     return false;
@@ -834,7 +847,6 @@ bool compute_scratch_layout(
     if (!add_scratch_array(&total, opt_cells,     sizeof(uint32_t)))         return false; /* opt_u32_b   */
     if (!add_scratch_array(&total, src_cap,       sizeof(lynx_source_t)))    return false;
     if (!add_scratch_array(&total, map_cap,       sizeof(lynx_piece_t)))     return false;
-    if (!add_scratch_array(&total, 1u,            sizeof(NodeScratch)))      return false;
 
     total = align_up_sz(total, 64u);
     if (total == SIZE_MAX) {
@@ -1178,7 +1190,7 @@ struct BridgeState {
     uint32_t*              opt_u32_a;
     uint32_t*              opt_u32_b;
     std::size_t            opt_cells;
-    NodeScratch*           nsc;
+    OptNodeScratch*        opt_nsc;
 };
 
 struct BridgeCandidate {
@@ -1805,7 +1817,7 @@ OptStatus optimize_joint_exact(
 
     std::size_t grp_cnt = 0u;
     uint64_t total_possible = 0u;
-    auto& node_possible = st->nsc->opt_node_possible;
+    auto& node_possible = st->opt_nsc->opt_node_possible;
     std::memset(node_possible, 0, sizeof(node_possible));
 
     for (std::size_t i = 0u; i < st->span_count; ) {
@@ -1856,11 +1868,11 @@ OptStatus optimize_joint_exact(
     }
 
     /* Group consecutive multi-span groups by node (node_cnt <= LYNX_MAX_NODES). */
-    auto& node_ids       = st->nsc->opt_node_ids;
-    auto& node_g_lo      = st->nsc->opt_node_g_lo;
-    auto& node_g_hi      = st->nsc->opt_node_g_hi;
-    auto& node_s_cap     = st->nsc->opt_node_s_cap;
-    auto& node_curve_off = st->nsc->opt_node_curve_off;
+    auto& node_ids       = st->opt_nsc->opt_node_ids;
+    auto& node_g_lo      = st->opt_nsc->opt_node_g_lo;
+    auto& node_g_hi      = st->opt_nsc->opt_node_g_hi;
+    auto& node_s_cap     = st->opt_nsc->opt_node_s_cap;
+    auto& node_curve_off = st->opt_nsc->opt_node_curve_off;
     std::size_t node_cnt = 0u;
 
     for (std::size_t g = 0u; g < grp_cnt; ) {
@@ -1940,7 +1952,7 @@ OptStatus optimize_joint_exact(
     }
 
     const uint64_t g_budget = remaining_global_gap_budget(st);
-    auto& node_h_budget = st->nsc->opt_node_h_budget;
+    auto& node_h_budget = st->opt_nsc->opt_node_h_budget;
 
     /* Phase 1A: Build each node's exact min-gap curve node_curve[0..node_s_cap[ni]]. */
     for (std::size_t ni = 0u; ni < node_cnt; ++ni) {
@@ -2071,7 +2083,7 @@ OptStatus optimize_joint_exact(
     }
 
     /* Phase 1C: Backtrack exact node savings, then per-group savings (still 0 span mutations!). */
-    auto& node_save = st->nsc->opt_node_save;
+    auto& node_save = st->opt_nsc->opt_node_save;
     std::size_t rem_s = chosen_total;
     for (std::size_t ni = node_cnt; ni > 0u; --ni) {
         const std::size_t idx = ni * stride_g + rem_s;
@@ -2606,7 +2618,7 @@ struct FinalizeCtx {
 
     bool                   force_tier4_collapse;
     bool                   tier4_multi_used;
-    NodeScratch*           nsc;
+    EqNodeScratch*         eq_nsc;
 };
 
 /*
@@ -3171,9 +3183,9 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
     *ctx->res_pad_count_out = 0u;
     ctx->tier4_multi_used   = false;
 
-    auto& helper_bytes         = ctx->nsc->eq_helper_bytes;
-    auto& helper_extents       = ctx->nsc->eq_helper_extents;
-    auto& helper_res_pad_bytes = ctx->nsc->eq_helper_res_pad_bytes;
+    auto& helper_bytes         = ctx->eq_nsc->eq_helper_bytes;
+    auto& helper_extents       = ctx->eq_nsc->eq_helper_extents;
+    auto& helper_res_pad_bytes = ctx->eq_nsc->eq_helper_res_pad_bytes;
     std::memset(helper_bytes, 0, sizeof(helper_bytes));
     std::memset(helper_extents, 0, sizeof(helper_extents));
     std::memset(helper_res_pad_bytes, 0, sizeof(helper_res_pad_bytes));
@@ -3199,7 +3211,7 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
 
     /* 4C-Pre: LYNX_EQUAL_PACKED equalization BEFORE max_transfer splitting. */
     if ((ctx->req->request_flags & LYNX_EQUAL_PACKED) != 0u) {
-        auto& packed_bytes = ctx->nsc->eq_packed_bytes;
+        auto& packed_bytes = ctx->eq_nsc->eq_packed_bytes;
         std::memset(packed_bytes, 0, sizeof(packed_bytes));
         uint64_t target_bytes = 0u;
         bool any_unequal = false;
@@ -3249,7 +3261,7 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
              */
             const uint64_t t0 = target_bytes;
             uint64_t upper_bound = UINT64_MAX;
-            auto& phys_nodes = ctx->nsc->eq_phys_nodes;
+            auto& phys_nodes = ctx->eq_nsc->eq_phys_nodes;
             std::size_t phys_cnt = 0u;
             unsigned max_p = 0u;
 
@@ -3352,7 +3364,7 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
 
             /* Allocate exact padding per helper: resident-only for fully cached, prioritized physical for others. */
             const std::size_t orig_count = span_count;
-            auto& node_has_orig_span = ctx->nsc->eq_node_has_orig_span;
+            auto& node_has_orig_span = ctx->eq_nsc->eq_node_has_orig_span;
             std::memset(node_has_orig_span, 0, sizeof(node_has_orig_span));
             if (ctx->region_count > 0u) {
                 std::memset(ctx->reg_used, 0, ctx->region_count * sizeof(uint8_t));
@@ -4048,9 +4060,9 @@ PlanTime compute_plan_est_time(
     std::size_t            cost_count,
     const PhysSpan*        spans_b,
     std::size_t            split_count,
-    NodeScratch*           nsc) noexcept {
-    auto& h_bytes = nsc->est_h_bytes;
-    auto& h_ext   = nsc->est_h_ext;
+    EstTimeScratch*        est_nsc) noexcept {
+    auto& h_bytes = est_nsc->est_h_bytes;
+    auto& h_ext   = est_nsc->est_h_ext;
     std::memset(h_bytes, 0, sizeof(h_bytes));
     std::memset(h_ext, 0, sizeof(h_ext));
     for (std::size_t i = 0u; i < split_count; ++i) {
@@ -4060,8 +4072,8 @@ PlanTime compute_plan_est_time(
     }
 
     PlanTime t = {0u, 0u, 0u, 1u, 0u, 0u};
-    auto& uniq_bw  = nsc->est_uniq_bw;
-    auto& bw_bytes = nsc->est_bw_bytes;
+    auto& uniq_bw  = est_nsc->est_uniq_bw;
+    auto& bw_bytes = est_nsc->est_bw_bytes;
     std::size_t uniq_cnt = 0u;
 
     for (uint32_t nd = 0u; nd < LYNX_MAX_NODES; ++nd) {
@@ -4413,7 +4425,7 @@ LynxResult coalesce_io_ranges(
     auto* spans_b          = static_cast<PhysSpan*>(arena_alloc(&arena, split_cap, sizeof(PhysSpan), 64u));
     auto* orig_spans       = static_cast<PhysSpan*>(arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u));
     auto* saved_spans      = static_cast<PhysSpan*>(arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u));
-    auto* opt_spans        = static_cast<PhysSpan*>(arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u));
+    void* opt_spans_raw    = arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u);
     auto* forbid_gap_after = static_cast<uint8_t*>(arena_alloc(&arena, work_span_cap, sizeof(uint8_t), 64u));
     auto* dp_ext           = static_cast<uint64_t*>(arena_alloc(&arena, dp_cap, sizeof(uint64_t), 64u));
     auto* dp_gap           = static_cast<uint64_t*>(arena_alloc(&arena, dp_cap, sizeof(uint64_t), 64u));
@@ -4427,24 +4439,27 @@ LynxResult coalesce_io_ranges(
     auto* opt_u64          = static_cast<uint64_t*>(arena_alloc(&arena, opt_cells, sizeof(uint64_t), 64u));
     auto* opt_u32_a        = static_cast<uint32_t*>(arena_alloc(&arena, opt_cells, sizeof(uint32_t), 64u));
     auto* opt_u32_b        = static_cast<uint32_t*>(arena_alloc(&arena, opt_cells, sizeof(uint32_t), 64u));
-    auto* final_srcs       = static_cast<lynx_source_t*>(arena_alloc(&arena, max_src_cap, sizeof(lynx_source_t), 64u));
-    auto* final_map        = static_cast<lynx_piece_t*>(arena_alloc(&arena, max_map_cap, sizeof(lynx_piece_t), 64u));
-    auto* nsc_raw          = arena_alloc(&arena, 1u, sizeof(NodeScratch), 64u);
+    void* final_srcs_raw   = arena_alloc(&arena, max_src_cap, sizeof(lynx_source_t), 64u);
+    void* final_map_raw    = arena_alloc(&arena, max_map_cap, sizeof(lynx_piece_t), 64u);
 
     if (exact_buf == nullptr || res_buf == nullptr || reg_buf == nullptr ||
         reg_used == nullptr || t4_contigs == nullptr || t4_holes == nullptr || t4_heap == nullptr ||
         read_frags == nullptr || res_frags == nullptr || res_pads == nullptr ||
         sup_frags == nullptr || spans_a == nullptr || spans_b == nullptr ||
-        orig_spans == nullptr || saved_spans == nullptr || opt_spans == nullptr ||
+        orig_spans == nullptr || saved_spans == nullptr || opt_spans_raw == nullptr ||
         forbid_gap_after == nullptr || dp_ext == nullptr || dp_gap == nullptr ||
         dp_prev == nullptr || eq_levels == nullptr || eq_tmp == nullptr ||
         grp_starts == nullptr || grp_lens == nullptr || grp_nodes == nullptr ||
         grp_save == nullptr || opt_u64 == nullptr || opt_u32_a == nullptr ||
-        opt_u32_b == nullptr || final_srcs == nullptr || final_map == nullptr ||
-        nsc_raw == nullptr) {
+        opt_u32_b == nullptr || final_srcs_raw == nullptr || final_map_raw == nullptr ||
+        max_src_cap * sizeof(lynx_source_t) < sizeof(Stage1To5NodeScratch) ||
+        max_map_cap * sizeof(lynx_piece_t) < sizeof(Stage4NodeScratch) ||
+        work_span_cap * sizeof(PhysSpan) < sizeof(OptNodeScratch) ||
+        opt_cells * sizeof(uint64_t) < kEstTimeScratchOffCells * sizeof(uint64_t) + sizeof(EstTimeScratch)) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
-    auto* nsc = static_cast<NodeScratch*>(std::memmove(nsc_raw, nsc_raw, sizeof(NodeScratch)));
+    auto* nsc = static_cast<Stage1To5NodeScratch*>(
+        std::memmove(final_srcs_raw, final_srcs_raw, sizeof(Stage1To5NodeScratch)));
 
     for (std::size_t i = 0u; i < region_count; ++i) {
         const lynx_region_t& rg = regions[i];
@@ -4698,8 +4713,12 @@ LynxResult coalesce_io_ranges(
     /* ---------------------------------------------------------------------- */
     /* Stage 4: Mandatory Limits FIRST -> Optional Policy (w/ Rollback)       */
     /* ---------------------------------------------------------------------- */
-    auto& helper_bytes   = nsc->helper_bytes;
-    auto& helper_extents = nsc->helper_extents;
+    auto* s4_nsc = static_cast<Stage4NodeScratch*>(
+        std::memmove(final_map_raw, final_map_raw, sizeof(Stage4NodeScratch)));
+    auto* opt_nsc = static_cast<OptNodeScratch*>(
+        std::memmove(opt_spans_raw, opt_spans_raw, sizeof(OptNodeScratch)));
+    auto& helper_bytes   = s4_nsc->helper_bytes;
+    auto& helper_extents = s4_nsc->helper_extents;
     uint64_t logical_read_bytes = 0u;
     for (std::size_t i = 0u; i < read_frag_count; ++i) {
         if (add_overflow_u64(logical_read_bytes, read_frags[i].len, &logical_read_bytes)) {
@@ -4734,7 +4753,7 @@ LynxResult coalesce_io_ranges(
         opt_u32_a,
         opt_u32_b,
         opt_cells,
-        nsc
+        opt_nsc
     };
     if (!recompute_bridge_accounting(&bstate)) {
         return LYNX_OVERFLOW;
@@ -4749,7 +4768,7 @@ LynxResult coalesce_io_ranges(
               reg_buf, region_count)
         : UINT64_MAX;
 
-    auto& packed_before = nsc->packed_before;
+    auto& packed_before = s4_nsc->packed_before;
     std::memset(packed_before, 0, sizeof(packed_before));
     if (use_eq_cap) {
         for (uint32_t nd = 0u; nd < LYNX_MAX_NODES; ++nd) {
@@ -4767,7 +4786,7 @@ LynxResult coalesce_io_ranges(
      *   - Under LYNX_EQUAL_PACKED, enforces eq_target_cap and minimizes resulting T.
      */
     if (policy != LYNX_IO_EXACT && (max_extents_per_h > 0u || max_extents_global > 0u)) {
-        auto& min_save_by_node = nsc->min_save_by_node;
+        auto& min_save_by_node = s4_nsc->req_min_save;
         std::memset(min_save_by_node, 0, sizeof(min_save_by_node));
         bool any_mandatory_need = false;
         if (max_extents_per_h > 0u) {
@@ -4903,7 +4922,7 @@ LynxResult coalesce_io_ranges(
         }
         const std::size_t before_cnt = bstate.span_count;
         const uint64_t    before_ext = bstate.total_extents;
-        auto& zero_mins = nsc->zero_mins;
+        auto& zero_mins = s4_nsc->req_min_save;
         std::memset(zero_mins, 0, sizeof(zero_mins));
         const OptStatus o_rc = optimize_joint_exact(
             &bstate, zero_mins, UINT64_C(0), false,
@@ -4926,13 +4945,25 @@ LynxResult coalesce_io_ranges(
     }
     span_count = bstate.span_count;
 
-    /* Snapshot unequalized Stage-4.2 spans for Tier 4 retry and post-equalization comparison. */
+    /* Snapshot unequalized Stage-4.2 spans for Tier 4 retry and post-equalization comparison
+     * (OptNodeScratch in opt_spans_raw is dead once Stage 4 completes). */
+    auto* opt_spans = static_cast<PhysSpan*>(
+        std::memmove(opt_spans_raw, opt_spans_raw, work_span_cap * sizeof(PhysSpan)));
     const std::size_t opt_span_count = span_count;
     if (opt_span_count > 0u) {
         std::memcpy(opt_spans, spans_a, opt_span_count * sizeof(PhysSpan));
     }
 
-    /* Stage 4C-Pre (Equalization) + Stage 4C (Split) + Stage 5 (Hard Budgets), w/ full rollback! */
+    /* Stage 4C-Pre (Equalization) + Stage 4C (Split) + Stage 5 (Hard Budgets), w/ full rollback!
+     * opt_u64 is dead after Stage 4: [0..kEqSBelowCells) serves eq_s_below, followed disjointly by
+     * EqNodeScratch and EstTimeScratch. */
+    void* eq_nsc_raw  = opt_u64 + kEqSBelowCells;
+    void* est_nsc_raw = opt_u64 + kEstTimeScratchOffCells;
+    auto* eq_nsc      = static_cast<EqNodeScratch*>(
+        std::memmove(eq_nsc_raw, eq_nsc_raw, sizeof(EqNodeScratch)));
+    auto* est_nsc     = static_cast<EstTimeScratch*>(
+        std::memmove(est_nsc_raw, est_nsc_raw, sizeof(EstTimeScratch)));
+
     std::size_t res_pad_count = 0u;
     std::size_t split_count   = 0u;
     FinalizeCtx fctx = {
@@ -4982,7 +5013,7 @@ LynxResult coalesce_io_ranges(
         &stats,
         false,
         false,
-        nsc
+        eq_nsc
     };
 
     LynxResult fin_rc = finalize_plan_with_tier4_retry(&fctx, opt_spans, opt_span_count);
@@ -5001,7 +5032,7 @@ LynxResult coalesce_io_ranges(
         const CoalesceStats opt_stats = stats;
         PlanTime opt_time = {0u, 0u, 0u, 1u, 0u, 0u};
         if (policy == LYNX_IO_MIN_ESTIMATED_TIME) {
-            opt_time = compute_plan_est_time(req, costs, cost_count, spans_b, split_count, nsc);
+            opt_time = compute_plan_est_time(req, costs, cost_count, spans_b, split_count, est_nsc);
         }
 
         const LynxResult base_rc = finalize_plan_with_tier4_retry(&fctx, saved_spans, saved_span_count);
@@ -5013,7 +5044,7 @@ LynxResult coalesce_io_ranges(
                     (stats.read_count == opt_stats.read_count &&
                      stats.physical_bytes < opt_stats.physical_bytes);
             } else if (policy == LYNX_IO_MIN_ESTIMATED_TIME) {
-                const PlanTime base_time = compute_plan_est_time(req, costs, cost_count, spans_b, split_count, nsc);
+                const PlanTime base_time = compute_plan_est_time(req, costs, cost_count, spans_b, split_count, est_nsc);
                 keep_baseline = plan_time_less(base_time, opt_time) ||
                     (!plan_time_less(opt_time, base_time) &&
                      stats.physical_bytes < opt_stats.physical_bytes);
@@ -5030,6 +5061,10 @@ LynxResult coalesce_io_ranges(
     /* ---------------------------------------------------------------------- */
     /* Stage 6: Build Final Sources & Level-3 Many-to-Many Piece Map          */
     /* ---------------------------------------------------------------------- */
+    auto* final_srcs = static_cast<lynx_source_t*>(
+        std::memmove(final_srcs_raw, final_srcs_raw, max_src_cap * sizeof(lynx_source_t)));
+    auto* final_map  = static_cast<lynx_piece_t*>(
+        std::memmove(final_map_raw, final_map_raw, max_map_cap * sizeof(lynx_piece_t)));
     std::size_t src_count = 0u;
     std::size_t map_count = 0u;
 

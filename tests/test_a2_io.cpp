@@ -2729,6 +2729,66 @@ bool test_r4_a2_regressions() {
     return true;
 }
 
+bool test_exact_dp_16k_cell_capacity_regression() {
+    /* Feasible 5-extent schedule requiring 16,122 exact-DP cells (< 16,384 kOptCellsMin):
+     *   - 4 KiB sectors, max_transfer = 256 sectors, max_extents = 5, overread_budget = 125 sectors.
+     *   - Node 0: single sectors at offsets {0, 7}.
+     *   - Node 1: 122 single sectors at even offsets 0, 2, ..., 242, followed by four 120-sector
+     *     ranges starting at sector offsets 512, 634, 755, and 877.
+     * Greedy fallback yields 6 extents and linear DP retry yields 8 extents -> BUDGET_EXCEEDED;
+     * full 16,384-cell exact joint DP solves in 5 extents within the 125-sector overread budget. */
+    constexpr uint64_t kSec = 4096u;
+    lynx_range_t raw[128]{};
+    std::size_t idx = 0u;
+    raw[idx++] = {0u, LYNX_STORED, 0u * kSec, kSec};
+    raw[idx++] = {0u, LYNX_STORED, 7u * kSec, kSec};
+    for (uint64_t i = 0u; i < 122u; ++i) {
+        raw[idx++] = {1u, LYNX_STORED, (2u * i) * kSec, kSec};
+    }
+    const uint64_t big_starts[4] = {512u, 634u, 755u, 877u};
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        raw[idx++] = {1u, LYNX_STORED, big_starts[b] * kSec, 120u * kSec};
+    }
+    if (idx != 128u) return false;
+
+    for (const LynxIoPolicy pol : {LYNX_IO_MIN_BYTES, LYNX_IO_MIN_REQUESTS}) {
+        lynx_io_limits_t lim{};
+        lim.struct_size     = sizeof(lim);
+        lim.policy          = pol;
+        lim.sector_bytes    = static_cast<uint32_t>(kSec);
+        lim.max_extents     = 5u;
+        lim.max_transfer    = 256u * kSec;
+        lim.overread_budget = 125u * kSec;
+
+        io::CoalesceRequest req{};
+        req.ranges      = raw;
+        req.range_count = idx;
+        req.limits      = &lim;
+
+        AlignedBuf scratch(io::coalesce_scratch_bytes(idx, 0u, 0u, 0u));
+        lynx_range_t  exact[160]{};
+        lynx_source_t sources[32]{};
+        lynx_piece_t  map[320]{};
+        io::CoalesceOutputs out{};
+        out.exact   = exact;   out.exact_cap   = 160u;
+        out.sources = sources; out.sources_cap = 32u;
+        out.map     = map;     out.map_cap     = 320u;
+
+        const LynxResult rc = io::coalesce_io_ranges(&req, scratch.ptr, scratch.bytes, &out);
+        if (rc != LYNX_SUCCESS ||
+            out.stats.read_count > 5u ||
+            out.stats.overread_bytes > 125u * kSec ||
+            !verify_piece_bijection(out, nullptr, 0u, "exact_dp_16122_cells")) {
+            std::fprintf(stderr, "FAIL [exact_dp_16122_cells]: pol=%d rc=%d reads=%llu overread=%llu\n",
+                         static_cast<int>(pol), static_cast<int>(rc),
+                         static_cast<unsigned long long>(out.stats.read_count),
+                         static_cast<unsigned long long>(out.stats.overread_bytes));
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2741,6 +2801,7 @@ int main() {
     if (!test_r2_regression_triggers()) return 7;
     if (!test_r3_a2_regressions()) return 8;
     if (!test_r4_a2_regressions()) return 9;
+    if (!test_exact_dp_16k_cell_capacity_regression()) return 10;
 
     std::printf(
         "test_a2_io (C++20): PASS (4 KiB sector coalescing, 4 policies, O_DIRECT [lo,hi) P0-5, "

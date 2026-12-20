@@ -1528,6 +1528,124 @@ bool test_suite_6_r2_regressions() noexcept {
         }
     }
 
+    /* 6d. Undersized 192-byte aligned workspace on prepared LRC 2-loss and 1-loss local-XOR repair
+     *     MUST deterministically reject with LYNX_WORKSPACE_TOO_SMALL across both fast & general paths. */
+    {
+        const lynx_config_t c301 = lynx::make_config(
+            LYNX_CODE_LRC, LYNX_LRC_CAUCHY_OPT_DIST, LYNX_LAYOUT_LINEAR, 16u, 4u, 2u, 16384u);
+        PlanBundle pb;
+        if (!create_plan_from_cfg(c301, pb)) return false;
+
+        const std::size_t sb = 16384u;
+        std::vector<std::vector<uint8_t>> shards(22u, std::vector<uint8_t>(sb, 0u));
+        for (uint32_t i = 0u; i < 16u; ++i) fill_pattern(shards[i], 0x6D00u + i * 29u);
+        std::vector<lynx_ro_t> dro(16u);
+        std::vector<lynx_rw_t> prw(6u);
+        for (uint32_t i = 0u; i < 16u; ++i) dro[i] = {shards[i].data(), sb};
+        for (uint32_t i = 0u; i < 6u; ++i)  prw[i] = {shards[16u + i].data(), sb};
+
+        lynx_need_t n_enc{};
+        REQ_RC(lynx::requirements(pb.plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 22u, n_enc),
+               LYNX_SUCCESS, "6d enc req");
+        lynx::Workspace enc_ws;
+        REQ_RC(enc_ws.allocate(n_enc.workspace_bytes), LYNX_SUCCESS, "6d enc ws");
+        REQ_RC(lynx::encode(pb.plan, lynx::inputs(dro), lynx::outputs(prw), lynx::exec(enc_ws.borrow())),
+               LYNX_SUCCESS, "6d encode");
+
+        alignas(64) std::byte tiny_ws_buf[192]{};
+        const std::span<std::byte> tiny_ws(tiny_ws_buf, sizeof(tiny_ws_buf));
+        const std::span<const lynx_piece_t, 0> no_pcs{};
+
+        /* Distinct-group 2-loss {0, 8} -> prepared LRC_PREP_LOCAL_XOR_2LOSS */
+        {
+            const std::array<uint32_t, 2> e2{0u, 8u};
+            lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>();
+            rreq.method      = LYNX_REPAIR_AUTO;
+            rreq.objective   = LYNX_MIN_BYTES;
+            rreq.trust       = LYNX_TRUST_INPUTS;
+            rreq.unavailable = make_mask(e2);
+            rreq.wanted      = rreq.unavailable;
+
+            SchedBundle sbund;
+            if (!build_repair_schedule(pb.plan, rreq, nullptr, sbund)) return false;
+
+            const std::size_t scnt = sbund.info.source_count;
+            std::vector<std::vector<uint8_t>> src_bufs(scnt);
+            std::vector<lynx_ro_t>            src_ros(scnt);
+            for (std::size_t s = 0u; s < scnt; ++s) {
+                const auto& src = sbund.info.sources[s];
+                const std::size_t slen = static_cast<std::size_t>(src.len);
+                src_bufs[s].resize(slen);
+                std::memcpy(src_bufs[s].data(), shards[src.node].data() + static_cast<std::size_t>(src.off), slen);
+                src_ros[s] = lynx_ro_t{src_bufs[s].data(), slen};
+            }
+            std::vector<uint8_t> out0(sb, 0xEEu), out1(sb, 0xEEu);
+            std::array<lynx_rw_t, 2> out_rws{{{out0.data(), sb}, {out1.data(), sb}}};
+            const lynx_in_t in_view = lynx::inputs(src_ros, no_pcs, &sbund.info.binding_hash);
+
+            REQ_RC(lynx::run(pb.plan, sbund.sched, in_view,
+                             lynx::outputs(out_rws), lynx::exec(tiny_ws, 1u)),
+                   LYNX_WORKSPACE_TOO_SMALL, "6d 2-loss tiny 192B ws (no diag)");
+
+            lynx_diag_t diag = lynx::zero_init<lynx_diag_t>();
+            diag.status = LYNX_SUCCESS;
+            REQ_RC(lynx::run(pb.plan, sbund.sched, in_view,
+                             lynx::outputs(out_rws), lynx::exec(tiny_ws, 1u, nullptr, nullptr, nullptr, &diag)),
+                   LYNX_WORKSPACE_TOO_SMALL, "6d 2-loss tiny 192B ws (with diag)");
+            REQ(diag.status == LYNX_WORKSPACE_TOO_SMALL, "6d 2-loss diag.status");
+
+            /* Proper workspace succeeds and recovers exact bytes. */
+            lynx_need_t n_rep{};
+            REQ_RC(lynx::requirements(pb.plan, LYNX_OP_REPAIR, &sbund.sched, nullptr, 1u, scnt + 2u, n_rep),
+                   LYNX_SUCCESS, "6d 2-loss req");
+            lynx::Workspace rep_ws;
+            REQ_RC(rep_ws.allocate(n_rep.workspace_bytes), LYNX_SUCCESS, "6d 2-loss ws");
+            REQ_RC(lynx::run(pb.plan, sbund.sched, in_view,
+                             lynx::outputs(out_rws), lynx::exec(rep_ws.borrow(), 1u)),
+                   LYNX_SUCCESS, "6d 2-loss proper ws");
+            REQ(out0 == shards[0u] && out1 == shards[8u], "6d 2-loss exact recovery");
+        }
+
+        /* Single-loss {0} -> prepared LRC_PREP_LOCAL_XOR_1LOSS */
+        {
+            const std::array<uint32_t, 1> e1{0u};
+            lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>();
+            rreq.method      = LYNX_REPAIR_AUTO;
+            rreq.objective   = LYNX_MIN_BYTES;
+            rreq.trust       = LYNX_TRUST_INPUTS;
+            rreq.unavailable = make_mask(e1);
+            rreq.wanted      = rreq.unavailable;
+
+            SchedBundle sbund;
+            if (!build_repair_schedule(pb.plan, rreq, nullptr, sbund)) return false;
+
+            const std::size_t scnt = sbund.info.source_count;
+            std::vector<std::vector<uint8_t>> src_bufs(scnt);
+            std::vector<lynx_ro_t>            src_ros(scnt);
+            for (std::size_t s = 0u; s < scnt; ++s) {
+                const auto& src = sbund.info.sources[s];
+                const std::size_t slen = static_cast<std::size_t>(src.len);
+                src_bufs[s].resize(slen);
+                std::memcpy(src_bufs[s].data(), shards[src.node].data() + static_cast<std::size_t>(src.off), slen);
+                src_ros[s] = lynx_ro_t{src_bufs[s].data(), slen};
+            }
+            std::vector<uint8_t> out0(sb, 0xEEu);
+            std::array<lynx_rw_t, 1> out_rws{{{out0.data(), sb}}};
+            const lynx_in_t in_view = lynx::inputs(src_ros, no_pcs, &sbund.info.binding_hash);
+
+            REQ_RC(lynx::run(pb.plan, sbund.sched, in_view,
+                             lynx::outputs(out_rws), lynx::exec(tiny_ws, 1u)),
+                   LYNX_WORKSPACE_TOO_SMALL, "6d 1-loss tiny 192B ws (no diag)");
+
+            lynx_diag_t diag = lynx::zero_init<lynx_diag_t>();
+            diag.status = LYNX_SUCCESS;
+            REQ_RC(lynx::run(pb.plan, sbund.sched, in_view,
+                             lynx::outputs(out_rws), lynx::exec(tiny_ws, 1u, nullptr, nullptr, nullptr, &diag)),
+                   LYNX_WORKSPACE_TOO_SMALL, "6d 1-loss tiny 192B ws (with diag)");
+            REQ(diag.status == LYNX_WORKSPACE_TOO_SMALL, "6d 1-loss diag.status");
+        }
+    }
+
     return true;
 }
 

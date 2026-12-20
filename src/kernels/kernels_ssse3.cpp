@@ -358,6 +358,9 @@ LYNX_NOINLINE void ssse3_gf8_lincomb_nway_impl(
             __m128i v = ssse3_gf8_mul_vec128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + i)), l0, h0, mask_0f);
             if constexpr (Acc) v = _mm_xor_si128(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i)));
             if constexpr (CNT > 1u) v = _mm_xor_si128(v, ssse3_gf8_mul_vec128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + i)), l1, h1, mask_0f));
+#if defined(__GNUC__) && !defined(__clang__)
+            if constexpr (CNT > 2u) __asm__("" : "+x"(v));
+#endif
             if constexpr (CNT > 2u) v = _mm_xor_si128(v, ssse3_gf8_mul_vec128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s2 + i)), l2, h2, mask_0f));
             if constexpr (CNT > 3u) v = _mm_xor_si128(v, ssse3_gf8_mul_vec128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s3 + i)), l3, h3, mask_0f));
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), v);
@@ -970,19 +973,14 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
     uint8_t* const*       outputs,
     std::size_t           n,
     bool                  accumulate) noexcept {
-    union alignas(16) {
-        struct {
-            uint8_t x_lo[kSsse3Gf16AccStride];
-            uint8_t x_hi[kSsse3Gf16AccStride];
-            uint8_t tmp_hi[kSsse3Gf16AccStride];
-        } fast;
-        struct {
-            uint8_t acc_lo[4][kSsse3Gf16SafeAccStride];
-            uint8_t acc_hi[4][kSsse3Gf16SafeAccStride];
-            uint8_t x_lo[kSsse3Gf16SafeAccStride];
-            uint8_t x_hi[kSsse3Gf16SafeAccStride];
-        } safe;
-    } sc;
+    constexpr std::size_t kFastScBytes = 3u * kSsse3Gf16AccStride;
+    constexpr std::size_t kSafeScBytes = 10u * kSsse3Gf16SafeAccStride;
+    constexpr std::size_t kScBytes =
+        (kFastScBytes > kSafeScBytes) ? kFastScBytes : kSafeScBytes;
+    static_assert((kSsse3Gf16AccStride % 16u) == 0u &&
+                  (kSsse3Gf16SafeAccStride % 16u) == 0u,
+                  "SSSE3 GF16 scratch strides must remain 16B-aligned");
+    alignas(16) uint8_t sc_buf[kScBytes];
 
     bool any_alias = accumulate;
     if (!any_alias) {
@@ -1001,9 +999,9 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
     }
 
     if (!any_alias) {
-        uint8_t* const x_lo   = sc.fast.x_lo;
-        uint8_t* const x_hi   = sc.fast.x_hi;
-        uint8_t* const tmp_hi = sc.fast.tmp_hi;
+        uint8_t* const x_lo   = sc_buf + 0u * kSsse3Gf16AccStride;
+        uint8_t* const x_hi   = sc_buf + 1u * kSsse3Gf16AccStride;
+        uint8_t* const tmp_hi = sc_buf + 2u * kSsse3Gf16AccStride;
         for (std::size_t off = 0u; off < n; off += kSsse3Gf16Strip) {
             const std::size_t rem     = n - off;
             const std::size_t len     = (rem < kSsse3Gf16Strip) ? rem : kSsse3Gf16Strip;
@@ -1094,10 +1092,20 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
         return;
     }
 
-    auto& acc_lo = sc.safe.acc_lo;
-    auto& acc_hi = sc.safe.acc_hi;
-    uint8_t* const x_lo = sc.safe.x_lo;
-    uint8_t* const x_hi = sc.safe.x_hi;
+    uint8_t* const acc_lo[4] = {
+        sc_buf + 0u * kSsse3Gf16SafeAccStride,
+        sc_buf + 1u * kSsse3Gf16SafeAccStride,
+        sc_buf + 2u * kSsse3Gf16SafeAccStride,
+        sc_buf + 3u * kSsse3Gf16SafeAccStride,
+    };
+    uint8_t* const acc_hi[4] = {
+        sc_buf + 4u * kSsse3Gf16SafeAccStride,
+        sc_buf + 5u * kSsse3Gf16SafeAccStride,
+        sc_buf + 6u * kSsse3Gf16SafeAccStride,
+        sc_buf + 7u * kSsse3Gf16SafeAccStride,
+    };
+    uint8_t* const x_lo = sc_buf + 8u * kSsse3Gf16SafeAccStride;
+    uint8_t* const x_hi = sc_buf + 9u * kSsse3Gf16SafeAccStride;
 
     for (std::size_t off = 0u; off < n; off += kSsse3Gf16SafeStrip) {
         const std::size_t rem     = n - off;

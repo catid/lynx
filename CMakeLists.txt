@@ -112,6 +112,8 @@ else()
     endif()
     if(CMAKE_CXX_FLAGS_RELEASE STREQUAL "-O3 -DNDEBUG")
         list(APPEND LYNX_COMMON_CXX_FLAGS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>")
+    endif()
+    if(CMAKE_C_FLAGS_RELEASE STREQUAL "-O3 -DNDEBUG")
         list(APPEND LYNX_COMMON_C_FLAGS "$<$<AND:$<C_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>")
     endif()
 

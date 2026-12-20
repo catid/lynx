@@ -2634,12 +2634,13 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
     }
 
     /* Dispatch policy (strictly <= 12,288 B worker call-chain stack via sub_ws & non-inlined siblings):
-     * - For compact single-pass working sets (total_k + num_groups + rows <= 18 && 4 KiB <= n <= 32 KiB,
-     *   e.g. LRC300(12,2,2) at 4-32 KiB where all streams fit in L1D without hardware-prefetcher thrash),
-     *   run the 256 B register-accumulated 1-pass fused kernel directly across all columns.
-     * - For all wider codes, sub-4 KiB shards, or spans > 32 KiB, route through
-     *   avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when n <= kStrip16, or L1/L2 strip-tiled
-     *   xor_multi_region + hoisted-ZMM gf16_mul_add_batch at kStrip16 = 32/16/8 KiB). */
+     * - For compact single-pass working sets (total_k + num_groups + rows <= 18, n >= 4 KiB, and
+     *   (total_k + num_groups + rows) * n <= 64 KiB, e.g. LRC300(12,2,2) at n == 4 KiB where all 16
+     *   streams fit in 64 KiB without hardware-prefetcher thrash), run the 256 B register-accumulated
+     *   1-pass fused kernel directly across all columns.
+     * - For all wider codes, sub-4 KiB shards, or working sets > 64 KiB (including (12,2,2) at n > 4 KiB),
+     *   route through avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when n <= kStrip16, or
+     *   L1/L2 strip-tiled xor_multi_region + hoisted-ZMM gf16_mul_add_batch at kStrip16 = 32/16/8 KiB). */
     const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) && ((total_k + num_groups + rows) * n <= 65536u);
     if (!single_pass_fused) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
@@ -3621,8 +3622,8 @@ LYNX_NOINLINE void avx512_gfni_lrc_12_2_2_1pass(
     }
 }
 
-/* 16-column, 2-group, 2-row fused LRC GF(2^8) kernel (64 B step): columns 0..9 in 20 hoisted ZMMs,
- * columns 10..15 via zero-shuffle broadcasts (25 ZMMs peak, 0 ZMM spills, 0 valignq shuffle bottleneck). */
+/* 16-column, 2-group, 2-row fused LRC GF(2^8) kernel (64 B step): columns 0..11 in 24 hoisted ZMMs,
+ * columns 12..15 via 64-bit memory broadcasts (29 ZMMs peak, 0 ZMM spills, 0 valignq shuffle bottleneck). */
 template <bool kDoLocals, bool kAccGlob>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))

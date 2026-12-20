@@ -457,6 +457,9 @@ LYNX_NOINLINE void avx2_gf8_lincomb_nway_impl(
             __m256i v = avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)), l0, h0, mask_0f);
             if constexpr (Acc) v = _mm256_xor_si256(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)));
             if constexpr (CNT > 1u) v = _mm256_xor_si256(v, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i)), l1, h1, mask_0f));
+#if defined(__GNUC__) && !defined(__clang__)
+            if constexpr (CNT > 2u) __asm__("" : "+x"(v));
+#endif
             if constexpr (CNT > 2u) v = _mm256_xor_si256(v, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + i)), l2, h2, mask_0f));
             if constexpr (CNT > 3u) v = _mm256_xor_si256(v, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s3 + i)), l3, h3, mask_0f));
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v);
@@ -1141,20 +1144,14 @@ static LYNX_NOINLINE void avx2_gf16_batch_multi(
     uint8_t* const*       outputs,
     std::size_t           n,
     bool                  accumulate) noexcept {
-    union alignas(32) {
-        struct {
-            uint8_t x_lo[kAvx2Gf16AccStride];
-            uint8_t x_hi[kAvx2Gf16AccStride];
-            uint8_t x_01[kAvx2Gf16AccStride];
-        } fast;
-        struct {
-            uint8_t acc_lo[4][kAvx2Gf16SafeAccStride];
-            uint8_t acc_hi[4][kAvx2Gf16SafeAccStride];
-            uint8_t x_lo[kAvx2Gf16SafeAccStride];
-            uint8_t x_hi[kAvx2Gf16SafeAccStride];
-            uint8_t x_01[kAvx2Gf16SafeAccStride];
-        } safe;
-    } sc;
+    constexpr std::size_t kFastScBytes = 3u * kAvx2Gf16AccStride;
+    constexpr std::size_t kSafeScBytes = 11u * kAvx2Gf16SafeAccStride;
+    constexpr std::size_t kScBytes =
+        (kFastScBytes > kSafeScBytes) ? kFastScBytes : kSafeScBytes;
+    static_assert((kAvx2Gf16AccStride % 32u) == 0u &&
+                  (kAvx2Gf16SafeAccStride % 32u) == 0u,
+                  "AVX2 GF16 scratch strides must remain 32B-aligned");
+    alignas(32) uint8_t sc_buf[kScBytes];
 
     bool any_alias = accumulate;
     if (!any_alias) {
@@ -1173,9 +1170,9 @@ static LYNX_NOINLINE void avx2_gf16_batch_multi(
     }
 
     if (!any_alias) {
-        uint8_t* const x_lo = sc.fast.x_lo;
-        uint8_t* const x_hi = sc.fast.x_hi;
-        uint8_t* const x_01 = sc.fast.x_01;
+        uint8_t* const x_lo = sc_buf + 0u * kAvx2Gf16AccStride;
+        uint8_t* const x_hi = sc_buf + 1u * kAvx2Gf16AccStride;
+        uint8_t* const x_01 = sc_buf + 2u * kAvx2Gf16AccStride;
         for (std::size_t off = 0u; off < n; off += kAvx2Gf16Strip) {
             const std::size_t rem     = n - off;
             const std::size_t len     = (rem < kAvx2Gf16Strip) ? rem : kAvx2Gf16Strip;
@@ -1288,11 +1285,21 @@ static LYNX_NOINLINE void avx2_gf16_batch_multi(
         return;
     }
 
-    auto& acc_lo = sc.safe.acc_lo;
-    auto& acc_hi = sc.safe.acc_hi;
-    uint8_t* const x_lo = sc.safe.x_lo;
-    uint8_t* const x_hi = sc.safe.x_hi;
-    uint8_t* const x_01 = sc.safe.x_01;
+    uint8_t* const acc_lo[4] = {
+        sc_buf + 0u * kAvx2Gf16SafeAccStride,
+        sc_buf + 1u * kAvx2Gf16SafeAccStride,
+        sc_buf + 2u * kAvx2Gf16SafeAccStride,
+        sc_buf + 3u * kAvx2Gf16SafeAccStride,
+    };
+    uint8_t* const acc_hi[4] = {
+        sc_buf + 4u * kAvx2Gf16SafeAccStride,
+        sc_buf + 5u * kAvx2Gf16SafeAccStride,
+        sc_buf + 6u * kAvx2Gf16SafeAccStride,
+        sc_buf + 7u * kAvx2Gf16SafeAccStride,
+    };
+    uint8_t* const x_lo = sc_buf + 8u * kAvx2Gf16SafeAccStride;
+    uint8_t* const x_hi = sc_buf + 9u * kAvx2Gf16SafeAccStride;
+    uint8_t* const x_01 = sc_buf + 10u * kAvx2Gf16SafeAccStride;
 
     for (std::size_t off = 0u; off < n; off += kAvx2Gf16SafeStrip) {
         const std::size_t rem     = n - off;

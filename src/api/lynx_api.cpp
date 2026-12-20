@@ -2698,11 +2698,17 @@ LynxResult execute_repair_core(
                                           ? schedule->info.source_count
                                           : schedule->info.exact_count;
         const std::size_t sb = static_cast<std::size_t>(plan->shard_bytes);
+        const std::size_t need_lrc_ws1 =
+            (exec->workers > 1u)
+                ? query_lrc_mt_workspace(
+                      as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_REPAIR_SUBPKT, sb, exec->workers)
+                : as_lrc_plan(plan)->ws_repair;
         if (lp->magic == kLrcPreparedIoMagic &&
             (lp->kind == LRC_PREP_LOCAL_XOR_1LOSS || lp->kind == LRC_PREP_GLOBAL_ROW_1LOSS) &&
             in->count == exp_slots &&
             out->buffers[0].bytes == sb && (sb == 0u || out->buffers[0].data != nullptr) &&
-            exec->workspace.data != nullptr && exec->workspace.bytes >= as_lrc_plan(plan)->ws_repair) {
+            need_lrc_ws1 > 0u &&
+            exec->workspace.data != nullptr && exec->workspace.bytes >= need_lrc_ws1) {
             const bool src_sp = (in->space == LYNX_SOURCE_SLOTS);
             bool slots_ok = true;
             for (std::size_t i = 0u; i < exp_slots; ++i) {
@@ -2974,7 +2980,18 @@ LynxResult execute_repair_core(
     } else if (plan->family == LYNX_CODE_LRC && valid_engine_prep != nullptr) {
         const auto* lrc_prep = static_cast<const LrcPreparedIoPlan*>(valid_engine_prep);
         const bool is_src_space = (in->space == LYNX_SOURCE_SLOTS);
+        const std::size_t need_lrc_ws =
+            (exec->workers > 1u)
+                ? query_lrc_mt_workspace(
+                      as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_REPAIR_SUBPKT, shard_bytes, exec->workers)
+                : as_lrc_plan(plan)->ws_repair;
         if (lrc_prep->kind == LRC_PREP_LOCAL_XOR_2LOSS && rep_cnt == 2u && exec->workers <= 1u) {
+            void* sub_ws = nullptr;
+            std::size_t sub_ws_bytes = 0u;
+            bump_remaining(arena, &sub_ws, &sub_ws_bytes);
+            if (sub_ws == nullptr || need_lrc_ws == 0u || sub_ws_bytes < need_lrc_ws) {
+                return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
+            }
             run_rc = execute_lrc_prepared_2loss_xor(
                 plan->kt, lrc_prep, in_ro, expected_in_slots, is_src_space,
                 decode_dst[0], decode_dst[1], shard_bytes);
@@ -2986,6 +3003,9 @@ LynxResult execute_repair_core(
             void* sub_ws = nullptr;
             std::size_t sub_ws_bytes = 0u;
             bump_remaining(arena, &sub_ws, &sub_ws_bytes);
+            if (sub_ws == nullptr || need_lrc_ws == 0u || sub_ws_bytes < need_lrc_ws) {
+                return record_repair_diag(exec, wk, LYNX_WORKSPACE_TOO_SMALL);
+            }
             run_rc = execute_lrc_prepared_1loss(
                 plan->kt, lrc_prep, in_ro, expected_in_slots, is_src_space,
                 decode_dst[0], shard_bytes, exec, sub_ws, sub_ws_bytes);
