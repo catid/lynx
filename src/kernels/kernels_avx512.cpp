@@ -924,6 +924,85 @@ LYNX_NOINLINE void avx512_gf16_row1_2col(
 }
 
 template <bool Acc>
+LYNX_NOINLINE void avx512_gf16_row1_3col(
+    uint8_t*       acc_lo,
+    uint8_t*       acc_hi,
+    const uint8_t* src0,
+    const uint8_t* src1,
+    const uint8_t* src2,
+    uint16_t       cf0,
+    uint16_t       cf1,
+    uint16_t       cf2,
+    std::size_t    vec_end) noexcept {
+    const __m512i deint   = avx512_deint_mask512();
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+
+    const uint8_t a0 = static_cast<uint8_t>(cf0 & 0xFFu);
+    const uint8_t a1 = static_cast<uint8_t>((cf0 >> 8u) & 0xFFu);
+    const __m512i l00 = avx512_load_lo512(a0);               const __m512i h00 = avx512_load_hi512(a0);
+    const __m512i l01 = avx512_load_lo512(kGf8Tables.x20[a1]); const __m512i h01 = avx512_load_hi512(kGf8Tables.x20[a1]);
+    const __m512i l02 = avx512_load_lo512(static_cast<uint8_t>(a0 ^ a1)); const __m512i h02 = avx512_load_hi512(static_cast<uint8_t>(a0 ^ a1));
+
+    const uint8_t b0 = static_cast<uint8_t>(cf1 & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((cf1 >> 8u) & 0xFFu);
+    const __m512i l10 = avx512_load_lo512(b0);               const __m512i h10 = avx512_load_hi512(b0);
+    const __m512i l11 = avx512_load_lo512(kGf8Tables.x20[b1]); const __m512i h11 = avx512_load_hi512(kGf8Tables.x20[b1]);
+    const __m512i l12 = avx512_load_lo512(static_cast<uint8_t>(b0 ^ b1)); const __m512i h12 = avx512_load_hi512(static_cast<uint8_t>(b0 ^ b1));
+
+    const uint8_t c0 = static_cast<uint8_t>(cf2 & 0xFFu);
+    const uint8_t c1 = static_cast<uint8_t>((cf2 >> 8u) & 0xFFu);
+    const __m512i l20 = avx512_load_lo512(c0);               const __m512i h20 = avx512_load_hi512(c0);
+    const __m512i l21 = avx512_load_lo512(kGf8Tables.x20[c1]); const __m512i h21 = avx512_load_hi512(kGf8Tables.x20[c1]);
+    const __m512i l22 = avx512_load_lo512(static_cast<uint8_t>(c0 ^ c1)); const __m512i h22 = avx512_load_hi512(static_cast<uint8_t>(c0 ^ c1));
+
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
+        __m512i alo, ahi;
+        {
+            const __m512i s0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src0 + i), deint);
+            const __m512i s1 = _mm512_shuffle_epi8(_mm512_loadu_si512(src0 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(s0, s1);
+            const __m512i x1 = _mm512_unpackhi_epi64(s0, s1);
+            const __m512i t0 = avx512_gf8_mul_vec512(x0, l00, h00, mask_0f);
+            const __m512i t1 = avx512_gf8_mul_vec512(x1, l01, h01, mask_0f);
+            const __m512i t2 = avx512_gf8_mul_vec512(_mm512_xor_si512(x0, x1), l02, h02, mask_0f);
+            alo = Acc ? _mm512_ternarylogic_epi32(_mm512_load_si512(acc_lo + li), t0, t1, 0x96)
+                      : _mm512_xor_si512(t0, t1);
+            ahi = Acc ? _mm512_ternarylogic_epi32(_mm512_load_si512(acc_hi + li), t0, t2, 0x96)
+                      : _mm512_xor_si512(t0, t2);
+        }
+        LYNX_COMPILER_BARRIER();
+        {
+            const __m512i q0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src1 + i), deint);
+            const __m512i q1 = _mm512_shuffle_epi8(_mm512_loadu_si512(src1 + i + 64u), deint);
+            const __m512i z0 = _mm512_unpacklo_epi64(q0, q1);
+            const __m512i z1 = _mm512_unpackhi_epi64(q0, q1);
+            const __m512i u0 = avx512_gf8_mul_vec512(z0, l10, h10, mask_0f);
+            const __m512i u1 = avx512_gf8_mul_vec512(z1, l11, h11, mask_0f);
+            const __m512i u2 = avx512_gf8_mul_vec512(_mm512_xor_si512(z0, z1), l12, h12, mask_0f);
+            alo = _mm512_ternarylogic_epi32(alo, u0, u1, 0x96);
+            ahi = _mm512_ternarylogic_epi32(ahi, u0, u2, 0x96);
+        }
+        LYNX_COMPILER_BARRIER();
+        {
+            const __m512i r0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src2 + i), deint);
+            const __m512i r1 = _mm512_shuffle_epi8(_mm512_loadu_si512(src2 + i + 64u), deint);
+            const __m512i w0 = _mm512_unpacklo_epi64(r0, r1);
+            const __m512i w1 = _mm512_unpackhi_epi64(r0, r1);
+            const __m512i v0 = avx512_gf8_mul_vec512(w0, l20, h20, mask_0f);
+            const __m512i v1 = avx512_gf8_mul_vec512(w1, l21, h21, mask_0f);
+            const __m512i v2 = avx512_gf8_mul_vec512(_mm512_xor_si512(w0, w1), l22, h22, mask_0f);
+            _mm512_store_si512(acc_lo + li, _mm512_ternarylogic_epi32(alo, v0, v1, 0x96));
+            _mm512_store_si512(acc_hi + li, _mm512_ternarylogic_epi32(ahi, v0, v2, 0x96));
+        }
+    }
+}
+
+template <bool Acc>
 LYNX_NOINLINE void avx512_gf16_row1_1col(
     uint8_t*       acc_lo,
     uint8_t*       acc_hi,
@@ -1305,20 +1384,13 @@ LYNX_NOINLINE void xor_multi_region_avx512(
         return;
     }
     if (src_count == 2u && !accumulate) { xor_diff_avx512(srcs[0], srcs[1], dst, bytes); return; }
-    if (src_count <= 8u && bytes <= 65536u) {
-        if (src_count <= 6u || bytes <= 8192u) {
-            avx512_xor_chunk(dst, srcs, src_count, 0u, bytes, accumulate);
-        } else {
-            for (std::size_t off = 0u; off < bytes; off += 8192u) {
-                const std::size_t len = (bytes - off < 8192u) ? (bytes - off) : 8192u;
-                avx512_xor_chunk(dst + off, srcs, src_count, off, len, accumulate);
-            }
-        }
-        return;
-    }
     std::size_t self_cnt = 0u;
     for (std::size_t k = 0u; k < src_count; ++k) {
         if (srcs[k] == dst) ++self_cnt;
+    }
+    if (self_cnt == 0u && src_count <= 8u) {
+        avx512_xor_chunk(dst, srcs, src_count, 0u, bytes, accumulate);
+        return;
     }
     const bool eff_acc = accumulate ^ ((self_cnt & 1u) != 0u);
     if (self_cnt == src_count) {
@@ -1910,14 +1982,14 @@ static LYNX_NOINLINE void avx512_gf16_lincomb_core(
                 avx512_gf8_lincomb_chunk(d, sp, cf8, cnt, vec_end, out_init);
                 out_init = true;
             }
-            /* Pass 3: general GF(2^16) (coeff >= 256) -> 2-col fused in-register into padded acc_lo/acc_hi. */
+            /* Pass 3: general GF(2^16) (coeff >= 256) -> 3-col fused in-register into padded acc_lo/acc_hi. */
             bool has_gf16 = false;
             c = 0u;
             while (c < src_count) {
-                const uint8_t* sp[2];
-                uint16_t cf16[2];
+                const uint8_t* sp[3];
+                uint16_t cf16[3];
                 std::size_t cnt = 0u;
-                while (c < src_count && cnt < 2u) {
+                while (c < src_count && cnt < 3u) {
                     const uint16_t v = coeffs[c];
                     if ((v >> 8u) != 0u && (!has_self || srcs[c] != dst)) {
                         sp[cnt] = srcs[c] + off;
@@ -1927,7 +1999,10 @@ static LYNX_NOINLINE void avx512_gf16_lincomb_core(
                     ++c;
                 }
                 if (cnt == 0u) break;
-                if (cnt == 2u) {
+                if (cnt == 3u) {
+                    if (has_gf16) avx512_gf16_row1_3col<true>(acc_lo, acc_hi, sp[0], sp[1], sp[2], cf16[0], cf16[1], cf16[2], vec_end);
+                    else          avx512_gf16_row1_3col<false>(acc_lo, acc_hi, sp[0], sp[1], sp[2], cf16[0], cf16[1], cf16[2], vec_end);
+                } else if (cnt == 2u) {
                     if (has_gf16) avx512_gf16_row1_2col<true>(acc_lo, acc_hi, sp[0], sp[1], cf16[0], cf16[1], vec_end);
                     else          avx512_gf16_row1_2col<false>(acc_lo, acc_hi, sp[0], sp[1], cf16[0], cf16[1], vec_end);
                 } else {
@@ -1985,7 +2060,7 @@ LYNX_NOINLINE void gf16_row1_ws_avx512(
     uint8_t*              ws64) noexcept {
     avx512_gf16_lincomb_core(
         out_row, inputs, row, cols, bytes, false,
-        ws64, ws64 + 4160u, 8192u);
+        ws64, ws64 + 8448u, 16384u);
 }
 
 LYNX_NOINLINE void aos16_to_soa16_avx512(
@@ -2407,35 +2482,14 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
 
 } // namespace
 
-namespace {
-LYNX_NOINLINE void avx512_t16_cauchy145_diag_nodx(
-    const uint8_t* const data_in[64],
-    uint8_t* const       y_out[16],
-    std::size_t          bytes) noexcept {
-    alignas(64) uint8_t dx_local[16][64];
-    uint8_t* dx_p[16];
-    for (std::size_t u = 0u; u < 16u; ++u) dx_p[u] = dx_local[u];
-    const uint8_t* dm_sub[64];
-    uint8_t* y_sub[16];
-    for (std::size_t off = 0u; off < bytes; off += 64u) {
-        const std::size_t chunk = (bytes - off < 64u) ? (bytes - off) : 64u;
-        for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
-        for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
-        t16_cauchy145_avx512(dm_sub, y_sub, dx_p, true, chunk);
-    }
-}
-} // namespace
-
 LYNX_NOINLINE void t16_cauchy145_avx512(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept {
-    if (xor_diag_into_y && dxor_out == nullptr) {
-        avx512_t16_cauchy145_diag_nodx(data_in, y_out, bytes);
-        return;
-    }
+    const bool direct_diag = (xor_diag_into_y && dxor_out == nullptr);
+    const bool fwd_diag    = (xor_diag_into_y && dxor_out != nullptr);
     const uint8_t* const* dx_ro = dxor_out;
     static constexpr std::size_t kGroupTile = 2048u;
     std::size_t off = 0u;
@@ -2447,7 +2501,7 @@ LYNX_NOINLINE void t16_cauchy145_avx512(
             avx512_t16_inv_group_strip<true, false>(data_in + 16u, y_out, dxor_out, kT16DataTw[1], off, full_len, static_cast<__mmask64>(~0ULL));
             avx512_t16_inv_group_strip<true, false>(data_in + 32u, y_out, dxor_out, kT16DataTw[2], off, full_len, static_cast<__mmask64>(~0ULL));
             avx512_t16_inv_group_strip<true, false>(data_in + 48u, y_out, dxor_out, kT16DataTw[3], off, full_len, static_cast<__mmask64>(~0ULL));
-            avx512_t16_fwd_strip<true>(y_out, dx_ro, xor_diag_into_y, off, full_len, static_cast<__mmask64>(~0ULL));
+            avx512_t16_fwd_strip<true>(y_out, dx_ro, fwd_diag, off, full_len, static_cast<__mmask64>(~0ULL));
         }
         if (full_len < tile_len) {
             const std::size_t rem = tile_len - full_len;
@@ -2457,7 +2511,20 @@ LYNX_NOINLINE void t16_cauchy145_avx512(
             avx512_t16_inv_group_strip<false, false>(data_in + 16u, y_out, dxor_out, kT16DataTw[1], toff, 64u, m);
             avx512_t16_inv_group_strip<false, false>(data_in + 32u, y_out, dxor_out, kT16DataTw[2], toff, 64u, m);
             avx512_t16_inv_group_strip<false, false>(data_in + 48u, y_out, dxor_out, kT16DataTw[3], toff, 64u, m);
-            avx512_t16_fwd_strip<false>(y_out, dx_ro, xor_diag_into_y, toff, 64u, m);
+            avx512_t16_fwd_strip<false>(y_out, dx_ro, fwd_diag, toff, 64u, m);
+        }
+        if (direct_diag) {
+            for (std::size_t u = 0u; u < 16u; ++u) {
+                const uint8_t* dp[4];
+                std::size_t cnt = 0u;
+                if (data_in[u]       != nullptr) dp[cnt++] = data_in[u];
+                if (data_in[16u + u] != nullptr) dp[cnt++] = data_in[16u + u];
+                if (data_in[32u + u] != nullptr) dp[cnt++] = data_in[32u + u];
+                if (data_in[48u + u] != nullptr) dp[cnt++] = data_in[48u + u];
+                if (cnt > 0u) {
+                    avx512_xor_chunk(y_out[u] + off, dp, cnt, off, tile_len, true);
+                }
+            }
         }
     }
 }

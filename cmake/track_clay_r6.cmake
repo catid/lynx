@@ -33,11 +33,6 @@ if(LYNX_ARCH_X86_64)
     lynx_add_sources(ISA AVX512_GFNI
         src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp
     )
-    set_property(SOURCE
-        src/profiles/clay_r6/clay_r6_engine.cpp
-        src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp
-        APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
-    )
 endif()
 
 if(LYNX_ARCH_ARM64)

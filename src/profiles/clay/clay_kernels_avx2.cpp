@@ -1057,6 +1057,15 @@ LYNX_NOINLINE void avx2_acc2_4planes_tile(
     uint8_t              w0,
     uint8_t              w1,
     std::size_t          tb) noexcept {
+    if ((w0 | w1) == 0u) {
+        if constexpr (kFirst) {
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                std::memset(bp_u[u] + row0 * len + off, 0, tb);
+                std::memset(bp_u[u] + (row0 + 1u) * len + off, 0, tb);
+            }
+        }
+        return;
+    }
     if (w0 > 1u && w1 > 1u) {
         const __m256i mask_0f = _mm256_set1_epi8(0x0F);
         const __m256i l0      = avx2_load_lo256(w0);
@@ -1097,17 +1106,173 @@ LYNX_NOINLINE void avx2_acc2_4planes_tile(
     }
 }
 
-template <bool kFirst>
-LYNX_NOINLINE void avx2_acc_rows_1plane_tile(
-    uint8_t* const dst[4],
-    const uint8_t* src,
-    uint8_t        w0,
-    uint8_t        w1,
-    uint8_t        w2,
-    uint8_t        w3,
-    std::size_t    tb) noexcept {
-    const uint8_t w[4] = {w0, w1, w2, w3};
-    avx2_acc_rows_tile<kFirst>(dst, src, w, 4u, tb, _mm256_set1_epi8(0x0F));
+template <bool kAccum>
+LYNX_NOINLINE void avx2_acc2_nc_tile(
+    uint8_t*             dst0,
+    uint8_t*             dst1,
+    const uint8_t* const srcs[4],
+    uint32_t             nc,
+    const uint8_t        w0[4],
+    const uint8_t        w1[4],
+    std::size_t          tb) noexcept {
+    uint8_t or0 = 0u, or1 = 0u;
+    for (uint32_t ci = 0u; ci < nc; ++ci) {
+        or0 = static_cast<uint8_t>(or0 | w0[ci]);
+        or1 = static_cast<uint8_t>(or1 | w1[ci]);
+    }
+    if ((or0 | or1) == 0u) {
+        if constexpr (!kAccum) {
+            std::memset(dst0, 0, tb);
+            std::memset(dst1, 0, tb);
+        }
+        return;
+    }
+    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
+    if (or0 == 0u || or1 == 0u) {
+        if constexpr (!kAccum) {
+            if (or0 == 0u) std::memset(dst0, 0, tb);
+            else           std::memset(dst1, 0, tb);
+        }
+        uint8_t* const       d = (or0 != 0u) ? dst0 : dst1;
+        const uint8_t* const w = (or0 != 0u) ? w0   : w1;
+        std::size_t i = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (; tb - i >= 64u; i += 64u) {
+            __m256i aa = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d + i))       : _mm256_setzero_si256();
+            __m256i ab = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d + i + 32u)) : _mm256_setzero_si256();
+            for (uint32_t ci = 0u; ci < nc; ++ci) {
+                const uint8_t c0 = w[ci];
+                if (c0 == 0u) continue;
+                const __m256i xa = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[ci] + i));
+                const __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[ci] + i + 32u));
+                if (c0 == 1u) {
+                    aa = _mm256_xor_si256(aa, xa);
+                    ab = _mm256_xor_si256(ab, xb);
+                } else {
+                    const __m256i lo = avx2_load_lo256(c0);
+                    const __m256i hi = avx2_load_hi256(c0);
+                    aa = _mm256_xor_si256(aa, avx2_mul_vec256(xa, lo, hi, mask_0f));
+                    ab = _mm256_xor_si256(ab, avx2_mul_vec256(xb, lo, hi, mask_0f));
+                }
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i),       aa);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i + 32u), ab);
+        }
+        for (; tb - i >= 32u; i += 32u) {
+            __m256i a = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d + i)) : _mm256_setzero_si256();
+            for (uint32_t ci = 0u; ci < nc; ++ci) {
+                const uint8_t c0 = w[ci];
+                if (c0 == 0u) continue;
+                const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[ci] + i));
+                if (c0 == 1u) a = _mm256_xor_si256(a, x);
+                else          a = _mm256_xor_si256(a, avx2_mul_vec256(x, avx2_load_lo256(c0), avx2_load_hi256(c0), mask_0f));
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), a);
+        }
+        for (; i < tb; ++i) {
+            uint8_t v = kAccum ? d[i] : 0u;
+            for (uint32_t ci = 0u; ci < nc; ++ci) v = static_cast<uint8_t>(v ^ avx2_gf8_byte(w[ci], srcs[ci][i]));
+            d[i] = v;
+        }
+        return;
+    }
+    std::size_t i = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; tb - i >= 64u; i += 64u) {
+        __m256i a0a = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i))       : _mm256_setzero_si256();
+        __m256i a0b = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i + 32u)) : _mm256_setzero_si256();
+        __m256i a1a = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i))       : _mm256_setzero_si256();
+        __m256i a1b = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i + 32u)) : _mm256_setzero_si256();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (uint32_t ci = 0u; ci < nc; ++ci) {
+            const uint8_t c0 = w0[ci];
+            const uint8_t c1 = w1[ci];
+            if ((c0 | c1) == 0u) continue;
+            const __m256i xa  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[ci] + i));
+            const __m256i xb  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[ci] + i + 32u));
+            const __m256i xla = _mm256_and_si256(xa, mask_0f);
+            const __m256i xha = _mm256_and_si256(_mm256_srli_epi16(xa, 4), mask_0f);
+            const __m256i xlb = _mm256_and_si256(xb, mask_0f);
+            const __m256i xhb = _mm256_and_si256(_mm256_srli_epi16(xb, 4), mask_0f);
+            if (c0 == 1u) {
+                a0a = _mm256_xor_si256(a0a, xa);
+                a0b = _mm256_xor_si256(a0b, xb);
+            } else if (c0 != 0u) {
+                const __m256i lo = avx2_load_lo256(c0);
+                const __m256i hi = avx2_load_hi256(c0);
+                a0a = _mm256_xor_si256(a0a, _mm256_xor_si256(_mm256_shuffle_epi8(lo, xla), _mm256_shuffle_epi8(hi, xha)));
+                a0b = _mm256_xor_si256(a0b, _mm256_xor_si256(_mm256_shuffle_epi8(lo, xlb), _mm256_shuffle_epi8(hi, xhb)));
+            }
+            if (c1 == 1u) {
+                a1a = _mm256_xor_si256(a1a, xa);
+                a1b = _mm256_xor_si256(a1b, xb);
+            } else if (c1 != 0u) {
+                const __m256i lo = avx2_load_lo256(c1);
+                const __m256i hi = avx2_load_hi256(c1);
+                a1a = _mm256_xor_si256(a1a, _mm256_xor_si256(_mm256_shuffle_epi8(lo, xla), _mm256_shuffle_epi8(hi, xha)));
+                a1b = _mm256_xor_si256(a1b, _mm256_xor_si256(_mm256_shuffle_epi8(lo, xlb), _mm256_shuffle_epi8(hi, xhb)));
+            }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__("" : "+x"(a0a), "+x"(a0b), "+x"(a1a), "+x"(a1b));
+#endif
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i),       a0a);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i + 32u), a0b);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i),       a1a);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i + 32u), a1b);
+    }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (; tb - i >= 32u; i += 32u) {
+        __m256i a0 = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst0 + i)) : _mm256_setzero_si256();
+        __m256i a1 = kAccum ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst1 + i)) : _mm256_setzero_si256();
+        for (uint32_t ci = 0u; ci < nc; ++ci) {
+            const uint8_t c0 = w0[ci];
+            const uint8_t c1 = w1[ci];
+            if ((c0 | c1) == 0u) continue;
+            const __m256i x  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[ci] + i));
+            const __m256i xl = _mm256_and_si256(x, mask_0f);
+            const __m256i xh = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask_0f);
+            if (c0 == 1u) {
+                a0 = _mm256_xor_si256(a0, x);
+            } else if (c0 != 0u) {
+                a0 = _mm256_xor_si256(a0, _mm256_xor_si256(_mm256_shuffle_epi8(avx2_load_lo256(c0), xl), _mm256_shuffle_epi8(avx2_load_hi256(c0), xh)));
+            }
+            if (c1 == 1u) {
+                a1 = _mm256_xor_si256(a1, x);
+            } else if (c1 != 0u) {
+                a1 = _mm256_xor_si256(a1, _mm256_xor_si256(_mm256_shuffle_epi8(avx2_load_lo256(c1), xl), _mm256_shuffle_epi8(avx2_load_hi256(c1), xh)));
+            }
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst0 + i), a0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst1 + i), a1);
+    }
+    for (; i < tb; ++i) {
+        uint8_t v0 = kAccum ? dst0[i] : 0u;
+        uint8_t v1 = kAccum ? dst1[i] : 0u;
+        for (uint32_t ci = 0u; ci < nc; ++ci) {
+            const uint8_t x = srcs[ci][i];
+            v0 = static_cast<uint8_t>(v0 ^ avx2_gf8_byte(w0[ci], x));
+            v1 = static_cast<uint8_t>(v1 ^ avx2_gf8_byte(w1[ci], x));
+        }
+        dst0[i] = v0;
+        dst1[i] = v1;
+    }
 }
 
 template <std::size_t kGroupTileBytes>
@@ -1154,7 +1319,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_impl(
     bool xc1_h = false, xc_col_h = false, use_xc_h = false;
     uint8_t b_c_h = 0u, c_c_h = 0u, d_c_h = 0u;
     uint8_t cs_d_h[4]{};
-    if (real_cnt == 4u && (len == 32u || len == 64u)) {
+    if (real_cnt == 4u && len >= 32u && (len & 31u) == 0u) {
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint8_t or_v  = static_cast<uint8_t>(args->h_grp[r][0] | args->h_grp[r][1] | args->h_grp[r][2] | args->h_grp[r][3]);
             const uint8_t and_v = static_cast<uint8_t>(args->h_grp[r][0] & args->h_grp[r][1] & args->h_grp[r][2] & args->h_grp[r][3]);
@@ -1168,6 +1333,28 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_impl(
         c_c_h = xc_col_h ? static_cast<uint8_t>(cs_v[2] ^ cs_v[3]) : static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
         d_c_h = xc_col_h ? cs_v[3] : args->h_grp[0][3];
         use_xc_h = xc1_h || xc_col_h;
+    }
+
+    uint8_t wmat_u[4][4][4]{};
+    if (real_cnt < 4u) {
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uint32_t nc = 0u;
+            if (u < real_cnt) {
+                for (uint32_t j = 0u; j < real_cnt; ++j) {
+                    for (uint32_t r = 0u; r < 4u; ++r) wmat_u[u][r][nc] = args->h_grp[r][j];
+                    ++nc;
+                }
+                for (uint32_t j = real_cnt; j < 4u; ++j) {
+                    for (uint32_t r = 0u; r < 4u; ++r) wmat_u[u][r][nc] = args->h_grp_c[r][j];
+                    ++nc;
+                }
+            } else {
+                for (uint32_t j = 0u; j < real_cnt; ++j) {
+                    for (uint32_t r = 0u; r < 4u; ++r) wmat_u[u][r][nc] = args->h_grp_c1[r][j];
+                    ++nc;
+                }
+            }
+        }
     }
 
     for (uint32_t fidx = fib_beg; fidx < n_fib; ++fidx) {
@@ -1220,7 +1407,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_impl(
             avx2_planes4_16_rc4(bp_u, accum, fb_base, args->h_grp);
             continue;
         }
-        if (real_cnt == 4u && (len == 32u || len == 64u)) {
+        if (real_cnt == 4u && (len == 32u || (use_xc_h && len >= 32u && (len & 31u) == 0u))) {
             for (std::size_t off = 0u; off < len; off += 32u) {
                 avx2_couple_4x4_32(fb_base, in_p, off, c, xc_col_h, cs_d_h);
                 if (use_xc_h) {
@@ -1280,52 +1467,30 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2_impl(
                         }
                     }
                     for (uint32_t u = 0u; u < 4u; ++u) {
-                        uint8_t* const dst4[4] = {
-                            bp_u[u] + 0u * len + off,
-                            bp_u[u] + 1u * len + off,
-                            bp_u[u] + 2u * len + off,
-                            bp_u[u] + 3u * len + off
-                        };
-                        bool first = !accum;
+                        const uint8_t* srcs[4];
+                        uint32_t nc = 0u;
                         if (u < real_cnt) {
                             for (uint32_t j = 0u; j < real_cnt; ++j) {
-                                const uint8_t* src = (j == u) ? (in_p[u][u] + off) : fb_slot(fb_idx[u][j]);
-                                if (first) {
-                                    avx2_acc_rows_1plane_tile<true>(
-                                        dst4, src, args->h_grp[0][j], args->h_grp[1][j],
-                                        args->h_grp[2][j], args->h_grp[3][j], tb);
-                                    first = false;
-                                } else {
-                                    avx2_acc_rows_1plane_tile<false>(
-                                        dst4, src, args->h_grp[0][j], args->h_grp[1][j],
-                                        args->h_grp[2][j], args->h_grp[3][j], tb);
-                                }
+                                srcs[nc++] = (j == u) ? (in_p[u][u] + off) : fb_slot(fb_idx[u][j]);
                             }
                             for (uint32_t j = real_cnt; j < 4u; ++j) {
-                                if (first) {
-                                    avx2_acc_rows_1plane_tile<true>(
-                                        dst4, in_p[j][u] + off, args->h_grp_c[0][j], args->h_grp_c[1][j],
-                                        args->h_grp_c[2][j], args->h_grp_c[3][j], tb);
-                                    first = false;
-                                } else {
-                                    avx2_acc_rows_1plane_tile<false>(
-                                        dst4, in_p[j][u] + off, args->h_grp_c[0][j], args->h_grp_c[1][j],
-                                        args->h_grp_c[2][j], args->h_grp_c[3][j], tb);
-                                }
+                                srcs[nc++] = in_p[j][u] + off;
                             }
                         } else {
                             for (uint32_t j = 0u; j < real_cnt; ++j) {
-                                if (first) {
-                                    avx2_acc_rows_1plane_tile<true>(
-                                        dst4, in_p[u][j] + off, args->h_grp_c1[0][j], args->h_grp_c1[1][j],
-                                        args->h_grp_c1[2][j], args->h_grp_c1[3][j], tb);
-                                    first = false;
-                                } else {
-                                    avx2_acc_rows_1plane_tile<false>(
-                                        dst4, in_p[u][j] + off, args->h_grp_c1[0][j], args->h_grp_c1[1][j],
-                                        args->h_grp_c1[2][j], args->h_grp_c1[3][j], tb);
-                                }
+                                srcs[nc++] = in_p[u][j] + off;
                             }
+                        }
+                        uint8_t* const d0 = bp_u[u] + 0u * len + off;
+                        uint8_t* const d1 = bp_u[u] + 1u * len + off;
+                        uint8_t* const d2 = bp_u[u] + 2u * len + off;
+                        uint8_t* const d3 = bp_u[u] + 3u * len + off;
+                        if (accum) {
+                            avx2_acc2_nc_tile<true>(d0, d1, srcs, nc, wmat_u[u][0], wmat_u[u][1], tb);
+                            avx2_acc2_nc_tile<true>(d2, d3, srcs, nc, wmat_u[u][2], wmat_u[u][3], tb);
+                        } else {
+                            avx2_acc2_nc_tile<false>(d0, d1, srcs, nc, wmat_u[u][0], wmat_u[u][1], tb);
+                            avx2_acc2_nc_tile<false>(d2, d3, srcs, nc, wmat_u[u][2], wmat_u[u][3], tb);
                         }
                     }
                 }

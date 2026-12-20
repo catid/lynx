@@ -1073,6 +1073,66 @@ LYNX_NOINLINE void clay_couple_matvec_r4_batch_ssse3(
         };
 
         std::size_t i = 0u;
+        if (n_rows == 4u && len < 576u && job.n_single <= 16u && job.n_pair <= 16u) {
+            const bool one_mul_m1 = (static_cast<uint8_t>(job.inv_c ^ job.inv_c_c1) == 1u);
+            for (; len - i >= 16u; i += 16u) {
+                __m128i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+                for (std::size_t k = 0u; k < job.n_single; ++k) {
+                    const __m128i x    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(job.single_ptrs[k] + i));
+                    const __m128i x_lo = _mm_and_si128(x, mask_0f);
+                    const __m128i x_hi = _mm_and_si128(_mm_srli_epi16(x, 4), mask_0f);
+                    const uint8_t* w   = job.single_w + k * 4u;
+                    a0 = acc1(a0, x, x_lo, x_hi, w[0]);
+                    a1 = acc1(a1, x, x_lo, x_hi, w[1]);
+                    a2 = acc1(a2, x, x_lo, x_hi, w[2]);
+                    a3 = acc1(a3, x, x_lo, x_hi, w[3]);
+                }
+                for (std::size_t k = 0u; k < job.n_pair; ++k) {
+                    const __m128i aa   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(job.pair_a[k] + i));
+                    const __m128i ba   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(job.pair_b[k] + i));
+                    const __m128i d    = _mm_xor_si128(aa, ba);
+                    const __m128i t    = (c == 0x02u)
+                                             ? ssse3_xtime_vec(d, zero, poly)
+                                             : ssse3_mul_vec(d, lo_c, hi_c, mask_0f);
+                    const __m128i v    = _mm_xor_si128(aa, t);
+                    const __m128i v_lo = _mm_and_si128(v, mask_0f);
+                    const __m128i v_hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+                    const uint8_t* w   = job.pair_w + k * 4u;
+                    a0 = acc1(a0, v, v_lo, v_hi, w[0]);
+                    a1 = acc1(a1, v, v_lo, v_hi, w[1]);
+                    a2 = acc1(a2, v, v_lo, v_hi, w[2]);
+                    a3 = acc1(a3, v, v_lo, v_hi, w[3]);
+                }
+                if (mode == 0u) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[0] + i), a0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[1] + i), a1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[2] + i), a2);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[3] + i), a3);
+                } else if (mode == 1u) {
+                    const __m128i av[4] = { a0, a1, a2, a3 };
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        if (j == job.uf_slot) {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), av[j]);
+                        } else if (job.peer_ptrs[j] != nullptr) {
+                            const __m128i pv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(job.peer_ptrs[j] + i));
+                            if (one_mul_m1) {
+                                const __m128i p0 = ssse3_mul_vec(_mm_xor_si128(av[j], pv), lo_ic, hi_ic, mask_0f);
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), _mm_xor_si128(pv, p0));
+                            } else {
+                                const __m128i p0 = ssse3_mul_vec(av[j], lo_ic, hi_ic, mask_0f);
+                                const __m128i p1 = ssse3_mul_vec(pv, lo_ic1, hi_ic1, mask_0f);
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i), _mm_xor_si128(p0, p1));
+                            }
+                        } else {
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(job.out_ptrs[j] + i),
+                                ssse3_mul_vec(av[j], lo_ic, hi_ic, mask_0f));
+                        }
+                    }
+                } else {
+                    nz_vec = _mm_or_si128(nz_vec, _mm_or_si128(_mm_or_si128(a0, a1), _mm_or_si128(a2, a3)));
+                }
+            }
+        }
         for (; len - i >= 16u; i += 16u) {
             const bool do_pf = ((i & 48u) == 0u) && (len - i >= 576u);
             __m128i a0 = zero, a1 = zero, a2 = zero, a3 = zero;

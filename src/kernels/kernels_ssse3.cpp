@@ -678,13 +678,13 @@ LYNX_NOINLINE void xor_multi_region_ssse3(
         xor_diff_ssse3(srcs[0], srcs[1], dst, bytes);
         return;
     }
-    if (src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
-        ssse3_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
-        return;
-    }
     std::size_t self_cnt = 0u;
     for (std::size_t k = 0u; k < src_count; ++k) {
         if (srcs[k] == dst) ++self_cnt;
+    }
+    if (self_cnt == 0u && src_count <= 8u) {
+        ssse3_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
+        return;
     }
     const bool eff_acc = accumulate ^ ((self_cnt & 1u) != 0u);
     if (self_cnt == src_count) {

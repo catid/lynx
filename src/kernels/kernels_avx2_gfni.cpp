@@ -994,13 +994,13 @@ LYNX_NOINLINE void xor_multi_region_avx2_gfni(
         xor_diff_avx2_gfni(srcs[0], srcs[1], dst, bytes);
         return;
     }
-    if (src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
-        avx2_gfni_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
-        return;
-    }
     std::size_t self_cnt = 0u;
     for (std::size_t k = 0u; k < src_count; ++k) {
         if (srcs[k] == dst) ++self_cnt;
+    }
+    if (self_cnt == 0u && src_count <= 8u) {
+        avx2_gfni_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
+        return;
     }
     const bool eff_acc = accumulate ^ ((self_cnt & 1u) != 0u);
     if (self_cnt == src_count) {
@@ -1466,6 +1466,68 @@ static LYNX_NOINLINE void avx2_gfni_gf16_batch_multi(
     std::size_t r = 0u;
     while (r < rows) {
         const std::size_t rb = (rows - r >= 4u) ? 4u : (rows - r);
+        if (cols <= 64u) {
+            uint8_t act_col[64];
+            alignas(32) uint64_t all_ck[64][12];
+            std::size_t nz_cols = 0u;
+            for (std::size_t c = 0u; c < cols; ++c) {
+                uint16_t mask_nz = 0u;
+                for (std::size_t j = 0u; j < rb; ++j) {
+                    const uint16_t cf = matrix[(r + j) * cols + c];
+                    mask_nz = static_cast<uint16_t>(mask_nz | cf);
+                    const uint8_t a0 = static_cast<uint8_t>(cf & 0xFFu);
+                    const uint8_t a1 = static_cast<uint8_t>((cf >> 8u) & 0xFFu);
+                    all_ck[nz_cols][3u * j + 0u] = kGf8Tables.mul_mat_11d[a0];
+                    all_ck[nz_cols][3u * j + 1u] = kGf8Tables.mul_mat_11d[kGf8Tables.x20[a1]];
+                    all_ck[nz_cols][3u * j + 2u] = kGf8Tables.mul_mat_11d[static_cast<uint8_t>(a0 ^ a1)];
+                }
+                if (mask_nz != 0u) {
+                    act_col[nz_cols++] = static_cast<uint8_t>(c);
+                }
+            }
+            for (std::size_t off = 0u; off < n; off += kAvx2GfniGf16Strip) {
+                const std::size_t rem   = n - off;
+                const std::size_t len   = (rem < kAvx2GfniGf16Strip) ? rem : kAvx2GfniGf16Strip;
+                const std::size_t vec64 = len & ~std::size_t(63u);
+                if (vec64 > 0u) {
+                    uint8_t* outs[4] = {
+                        outputs[r] + off,
+                        outputs[r + 1u] + off,
+                        (rb >= 3u) ? (outputs[r + 2u] + off) : nullptr,
+                        (rb >= 4u) ? (outputs[r + 3u] + off) : nullptr
+                    };
+                    if (nz_cols == 0u) {
+                        if (!accumulate) {
+                            for (std::size_t j = 0u; j < rb; ++j) std::memset(outs[j], 0, vec64);
+                        }
+                    } else {
+                        bool acc_chunk = accumulate;
+                        for (std::size_t p = 0u; p < nz_cols; p += kAvx2GfniGf16ColTile) {
+                            const std::size_t cnt = (nz_cols - p < kAvx2GfniGf16ColTile) ? (nz_cols - p) : kAvx2GfniGf16ColTile;
+                            const uint8_t* active_srcs[kAvx2GfniGf16ColTile];
+                            for (std::size_t q = 0u; q < cnt; ++q) active_srcs[q] = inputs[act_col[p + q]] + off;
+                            const auto* ck_ptr = reinterpret_cast<const uint64_t(*)[12]>(&all_ck[p]);
+                            if (rb == 4u) {
+                                if (acc_chunk) avx2_gfni_gf16_reg_rx1<4u, true>(outs, active_srcs, ck_ptr, cnt, vec64);
+                                else           avx2_gfni_gf16_reg_rx1<4u, false>(outs, active_srcs, ck_ptr, cnt, vec64);
+                            } else if (rb == 3u) {
+                                if (acc_chunk) avx2_gfni_gf16_reg_rx1<3u, true>(outs, active_srcs, ck_ptr, cnt, vec64);
+                                else           avx2_gfni_gf16_reg_rx1<3u, false>(outs, active_srcs, ck_ptr, cnt, vec64);
+                            } else {
+                                if (acc_chunk) avx2_gfni_gf16_reg_rx1<2u, true>(outs, active_srcs, ck_ptr, cnt, vec64);
+                                else           avx2_gfni_gf16_reg_rx1<2u, false>(outs, active_srcs, ck_ptr, cnt, vec64);
+                            }
+                            acc_chunk = true;
+                        }
+                    }
+                }
+                if (vec64 < len) {
+                    avx2_gfni_gf16_matvec_tail(matrix, r, rb, cols, inputs, outputs, off + vec64, len - vec64, accumulate);
+                }
+            }
+            r += rb;
+            continue;
+        }
         for (std::size_t off = 0u; off < n; off += kAvx2GfniGf16Strip) {
             const std::size_t rem   = n - off;
             const std::size_t len   = (rem < kAvx2GfniGf16Strip) ? rem : kAvx2GfniGf16Strip;
