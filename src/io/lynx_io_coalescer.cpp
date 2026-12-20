@@ -8,6 +8,7 @@
 #include "io/lynx_io_coalescer.hpp"
 
 #include <cstring>
+#include <new>
 
 namespace lynx_internal {
 namespace io {
@@ -616,9 +617,9 @@ void heapsort_pieces(lynx_piece_t* arr, std::size_t n) noexcept {
 /* ========================================================================== */
 
 struct ScratchArena {
-    uint8_t*    base;
-    std::size_t cap;
-    std::size_t used;
+    unsigned char* base;
+    std::size_t    cap;
+    std::size_t    used;
 };
 
 /* Disjoint-lifetime phase scratch structs hosted in dead/post-phase arena regions
@@ -665,10 +666,11 @@ struct EstTimeScratch {
     uint64_t est_bw_bytes[LYNX_MAX_NODES];
 };
 
-constexpr std::size_t kEqSBelowCells = static_cast<std::size_t>(LYNX_MAX_NODES) * 32u;
-constexpr std::size_t kEqNodeScratchCells =
-    ((sizeof(EqNodeScratch) + 63u) & ~std::size_t(63u)) / sizeof(uint64_t);
-constexpr std::size_t kEstTimeScratchOffCells = kEqSBelowCells + kEqNodeScratchCells;
+constexpr std::size_t kEqSBelowCells          = static_cast<std::size_t>(LYNX_MAX_NODES) * 32u;
+constexpr std::size_t kEqSBelowBytes          = kEqSBelowCells * sizeof(uint64_t);
+constexpr std::size_t kEqNodeScratchOffBytes  = (kEqSBelowBytes + 63u) & ~std::size_t(63u);
+constexpr std::size_t kEstTimeScratchOffBytes =
+    (kEqNodeScratchOffBytes + sizeof(EqNodeScratch) + 63u) & ~std::size_t(63u);
 
 static_assert(sizeof(Stage1To5NodeScratch) <= 264u * sizeof(lynx_source_t),
               "Stage1To5NodeScratch must fit in minimum final_srcs capacity");
@@ -676,9 +678,9 @@ static_assert(sizeof(Stage4NodeScratch) <= 268u * sizeof(lynx_piece_t),
               "Stage4NodeScratch must fit in minimum final_map capacity");
 static_assert(sizeof(OptNodeScratch) <= 256u * sizeof(PhysSpan),
               "OptNodeScratch must fit in minimum opt_spans capacity");
-static_assert(kEstTimeScratchOffCells * sizeof(uint64_t) + sizeof(EstTimeScratch) <=
+static_assert(kEstTimeScratchOffBytes + sizeof(EstTimeScratch) <=
                   kOptCellsMin * sizeof(uint64_t),
-              "Stage-5 EqNodeScratch and EstTimeScratch must fit disjointly in opt_u64");
+              "Stage-5 eq_s_below, EqNodeScratch, and EstTimeScratch must fit disjointly in opt_raw");
 
 struct ScratchLayout {
     std::size_t raw_cap;
@@ -698,7 +700,7 @@ struct ScratchLayout {
     std::size_t total_bytes;
 };
 
-void* arena_alloc(ScratchArena* a, std::size_t count, std::size_t elem_size, std::size_t align) noexcept {
+unsigned char* arena_alloc(ScratchArena* a, std::size_t count, std::size_t elem_size, std::size_t align) noexcept {
     if (count == 0u) {
         return a->base + a->used;
     }
@@ -2607,7 +2609,7 @@ struct FinalizeCtx {
     EqInterval*            eq_levels;
     EqInterval*            eq_tmp;
     std::size_t            eq_iv_cap;
-    uint64_t*              eq_s_below; /* >= LYNX_MAX_NODES * 32 entries (aliases opt_u64) */
+    uint64_t*              eq_s_below; /* >= LYNX_MAX_NODES * 32 entries (disjoint Stage-5 slice of opt_raw) */
 
     ResPadSpan*            res_pads;
     std::size_t            res_pad_cap;
@@ -4399,7 +4401,8 @@ LynxResult coalesce_io_ranges(
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    ScratchArena arena = {static_cast<uint8_t*>(scratch), scratch_bytes, 0u};
+    unsigned char* const scratch_raw = ::new (scratch) unsigned char[scratch_bytes];
+    ScratchArena arena = {scratch_raw, scratch_bytes, 0u};
     const std::size_t frag_cap      = layout.frag_cap;
     const std::size_t work_span_cap = layout.work_span_cap;
     const std::size_t res_pad_cap   = layout.res_pad_cap;
@@ -4409,57 +4412,85 @@ LynxResult coalesce_io_ranges(
     const std::size_t opt_cells     = layout.opt_cells;
     const std::size_t max_src_cap   = layout.src_cap;
     const std::size_t max_map_cap   = layout.map_cap;
+    const std::size_t eq_all_cap    = kEqMaxLevels * eq_iv_cap;
 
-    auto* exact_buf        = static_cast<lynx_range_t*>(arena_alloc(&arena, layout.raw_cap, sizeof(lynx_range_t), 64u));
-    auto* res_buf          = static_cast<lynx_range_t*>(arena_alloc(&arena, layout.res_cap, sizeof(lynx_range_t), 64u));
-    auto* reg_buf          = static_cast<RegionEntry*>(arena_alloc(&arena, layout.reg_cap, sizeof(RegionEntry), 64u));
-    auto* reg_used         = static_cast<uint8_t*>(arena_alloc(&arena, layout.reg_cap, sizeof(uint8_t), 64u));
-    auto* t4_contigs       = static_cast<Tier4Item*>(arena_alloc(&arena, layout.reg_cap, sizeof(Tier4Item), 64u));
-    auto* t4_holes         = static_cast<Tier4Item*>(arena_alloc(&arena, layout.t4_hole_cap, sizeof(Tier4Item), 64u));
-    auto* t4_heap          = static_cast<Tier4Brick*>(arena_alloc(&arena, layout.t4_heap_cap, sizeof(Tier4Brick), 64u));
-    auto* read_frags       = static_cast<ReadFragment*>(arena_alloc(&arena, frag_cap, sizeof(ReadFragment), 64u));
-    auto* res_frags        = static_cast<ResFragment*>(arena_alloc(&arena, frag_cap, sizeof(ResFragment), 64u));
-    auto* res_pads         = static_cast<ResPadSpan*>(arena_alloc(&arena, res_pad_cap, sizeof(ResPadSpan), 64u));
-    auto* sup_frags        = static_cast<SuppliedFragment*>(arena_alloc(&arena, layout.raw_cap, sizeof(SuppliedFragment), 64u));
-    auto* spans_a          = static_cast<PhysSpan*>(arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u));
-    auto* spans_b          = static_cast<PhysSpan*>(arena_alloc(&arena, split_cap, sizeof(PhysSpan), 64u));
-    auto* orig_spans       = static_cast<PhysSpan*>(arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u));
-    auto* saved_spans      = static_cast<PhysSpan*>(arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u));
-    void* opt_spans_raw    = arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u);
-    auto* forbid_gap_after = static_cast<uint8_t*>(arena_alloc(&arena, work_span_cap, sizeof(uint8_t), 64u));
-    auto* dp_ext           = static_cast<uint64_t*>(arena_alloc(&arena, dp_cap, sizeof(uint64_t), 64u));
-    auto* dp_gap           = static_cast<uint64_t*>(arena_alloc(&arena, dp_cap, sizeof(uint64_t), 64u));
-    auto* dp_prev          = static_cast<uint32_t*>(arena_alloc(&arena, dp_cap, sizeof(uint32_t), 64u));
-    auto* eq_levels        = static_cast<EqInterval*>(arena_alloc(&arena, kEqMaxLevels * eq_iv_cap, sizeof(EqInterval), 64u));
-    auto* eq_tmp           = static_cast<EqInterval*>(arena_alloc(&arena, eq_iv_cap, sizeof(EqInterval), 64u));
-    auto* grp_starts       = static_cast<std::size_t*>(arena_alloc(&arena, work_span_cap, sizeof(std::size_t), 64u));
-    auto* grp_lens         = static_cast<std::size_t*>(arena_alloc(&arena, work_span_cap, sizeof(std::size_t), 64u));
-    auto* grp_nodes        = static_cast<uint32_t*>(arena_alloc(&arena, work_span_cap, sizeof(uint32_t), 64u));
-    auto* grp_save         = static_cast<uint32_t*>(arena_alloc(&arena, work_span_cap, sizeof(uint32_t), 64u));
-    auto* opt_u64          = static_cast<uint64_t*>(arena_alloc(&arena, opt_cells, sizeof(uint64_t), 64u));
-    auto* opt_u32_a        = static_cast<uint32_t*>(arena_alloc(&arena, opt_cells, sizeof(uint32_t), 64u));
-    auto* opt_u32_b        = static_cast<uint32_t*>(arena_alloc(&arena, opt_cells, sizeof(uint32_t), 64u));
-    void* final_srcs_raw   = arena_alloc(&arena, max_src_cap, sizeof(lynx_source_t), 64u);
-    void* final_map_raw    = arena_alloc(&arena, max_map_cap, sizeof(lynx_piece_t), 64u);
+    unsigned char* exact_buf_raw        = arena_alloc(&arena, layout.raw_cap, sizeof(lynx_range_t), 64u);
+    unsigned char* res_buf_raw          = arena_alloc(&arena, layout.res_cap, sizeof(lynx_range_t), 64u);
+    unsigned char* reg_buf_raw          = arena_alloc(&arena, layout.reg_cap, sizeof(RegionEntry), 64u);
+    unsigned char* reg_used_raw         = arena_alloc(&arena, layout.reg_cap, sizeof(uint8_t), 64u);
+    unsigned char* t4_contigs_raw       = arena_alloc(&arena, layout.reg_cap, sizeof(Tier4Item), 64u);
+    unsigned char* t4_holes_raw         = arena_alloc(&arena, layout.t4_hole_cap, sizeof(Tier4Item), 64u);
+    unsigned char* t4_heap_raw          = arena_alloc(&arena, layout.t4_heap_cap, sizeof(Tier4Brick), 64u);
+    unsigned char* read_frags_raw       = arena_alloc(&arena, frag_cap, sizeof(ReadFragment), 64u);
+    unsigned char* res_frags_raw        = arena_alloc(&arena, frag_cap, sizeof(ResFragment), 64u);
+    unsigned char* res_pads_raw         = arena_alloc(&arena, res_pad_cap, sizeof(ResPadSpan), 64u);
+    unsigned char* sup_frags_raw        = arena_alloc(&arena, layout.raw_cap, sizeof(SuppliedFragment), 64u);
+    unsigned char* spans_a_raw          = arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u);
+    unsigned char* spans_b_raw          = arena_alloc(&arena, split_cap, sizeof(PhysSpan), 64u);
+    unsigned char* orig_spans_raw       = arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u);
+    unsigned char* saved_spans_raw      = arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u);
+    unsigned char* opt_spans_raw        = arena_alloc(&arena, work_span_cap, sizeof(PhysSpan), 64u);
+    unsigned char* forbid_gap_after_raw = arena_alloc(&arena, work_span_cap, sizeof(uint8_t), 64u);
+    unsigned char* dp_ext_raw           = arena_alloc(&arena, dp_cap, sizeof(uint64_t), 64u);
+    unsigned char* dp_gap_raw           = arena_alloc(&arena, dp_cap, sizeof(uint64_t), 64u);
+    unsigned char* dp_prev_raw          = arena_alloc(&arena, dp_cap, sizeof(uint32_t), 64u);
+    unsigned char* eq_levels_raw        = arena_alloc(&arena, eq_all_cap, sizeof(EqInterval), 64u);
+    unsigned char* eq_tmp_raw           = arena_alloc(&arena, eq_iv_cap, sizeof(EqInterval), 64u);
+    unsigned char* grp_starts_raw       = arena_alloc(&arena, work_span_cap, sizeof(std::size_t), 64u);
+    unsigned char* grp_lens_raw         = arena_alloc(&arena, work_span_cap, sizeof(std::size_t), 64u);
+    unsigned char* grp_nodes_raw        = arena_alloc(&arena, work_span_cap, sizeof(uint32_t), 64u);
+    unsigned char* grp_save_raw         = arena_alloc(&arena, work_span_cap, sizeof(uint32_t), 64u);
+    unsigned char* opt_raw              = arena_alloc(&arena, opt_cells, sizeof(uint64_t), 64u);
+    unsigned char* opt_u32_a_raw        = arena_alloc(&arena, opt_cells, sizeof(uint32_t), 64u);
+    unsigned char* opt_u32_b_raw        = arena_alloc(&arena, opt_cells, sizeof(uint32_t), 64u);
+    unsigned char* final_srcs_raw       = arena_alloc(&arena, max_src_cap, sizeof(lynx_source_t), 64u);
+    unsigned char* final_map_raw        = arena_alloc(&arena, max_map_cap, sizeof(lynx_piece_t), 64u);
 
-    if (exact_buf == nullptr || res_buf == nullptr || reg_buf == nullptr ||
-        reg_used == nullptr || t4_contigs == nullptr || t4_holes == nullptr || t4_heap == nullptr ||
-        read_frags == nullptr || res_frags == nullptr || res_pads == nullptr ||
-        sup_frags == nullptr || spans_a == nullptr || spans_b == nullptr ||
-        orig_spans == nullptr || saved_spans == nullptr || opt_spans_raw == nullptr ||
-        forbid_gap_after == nullptr || dp_ext == nullptr || dp_gap == nullptr ||
-        dp_prev == nullptr || eq_levels == nullptr || eq_tmp == nullptr ||
-        grp_starts == nullptr || grp_lens == nullptr || grp_nodes == nullptr ||
-        grp_save == nullptr || opt_u64 == nullptr || opt_u32_a == nullptr ||
-        opt_u32_b == nullptr || final_srcs_raw == nullptr || final_map_raw == nullptr ||
+    if (exact_buf_raw == nullptr || res_buf_raw == nullptr || reg_buf_raw == nullptr ||
+        reg_used_raw == nullptr || t4_contigs_raw == nullptr || t4_holes_raw == nullptr || t4_heap_raw == nullptr ||
+        read_frags_raw == nullptr || res_frags_raw == nullptr || res_pads_raw == nullptr ||
+        sup_frags_raw == nullptr || spans_a_raw == nullptr || spans_b_raw == nullptr ||
+        orig_spans_raw == nullptr || saved_spans_raw == nullptr || opt_spans_raw == nullptr ||
+        forbid_gap_after_raw == nullptr || dp_ext_raw == nullptr || dp_gap_raw == nullptr ||
+        dp_prev_raw == nullptr || eq_levels_raw == nullptr || eq_tmp_raw == nullptr ||
+        grp_starts_raw == nullptr || grp_lens_raw == nullptr || grp_nodes_raw == nullptr ||
+        grp_save_raw == nullptr || opt_raw == nullptr || opt_u32_a_raw == nullptr ||
+        opt_u32_b_raw == nullptr || final_srcs_raw == nullptr || final_map_raw == nullptr ||
         max_src_cap * sizeof(lynx_source_t) < sizeof(Stage1To5NodeScratch) ||
         max_map_cap * sizeof(lynx_piece_t) < sizeof(Stage4NodeScratch) ||
         work_span_cap * sizeof(PhysSpan) < sizeof(OptNodeScratch) ||
-        opt_cells * sizeof(uint64_t) < kEstTimeScratchOffCells * sizeof(uint64_t) + sizeof(EstTimeScratch)) {
+        opt_cells * sizeof(uint64_t) < kEstTimeScratchOffBytes + sizeof(EstTimeScratch)) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
-    auto* nsc = static_cast<Stage1To5NodeScratch*>(
-        std::memmove(final_srcs_raw, final_srcs_raw, sizeof(Stage1To5NodeScratch)));
+
+    auto* exact_buf        = ::new (static_cast<void*>(exact_buf_raw)) lynx_range_t[layout.raw_cap];
+    auto* res_buf          = ::new (static_cast<void*>(res_buf_raw)) lynx_range_t[layout.res_cap];
+    auto* reg_buf          = ::new (static_cast<void*>(reg_buf_raw)) RegionEntry[layout.reg_cap];
+    auto* reg_used         = ::new (static_cast<void*>(reg_used_raw)) uint8_t[layout.reg_cap];
+    auto* t4_contigs       = ::new (static_cast<void*>(t4_contigs_raw)) Tier4Item[layout.reg_cap];
+    auto* t4_holes         = ::new (static_cast<void*>(t4_holes_raw)) Tier4Item[layout.t4_hole_cap];
+    auto* t4_heap          = ::new (static_cast<void*>(t4_heap_raw)) Tier4Brick[layout.t4_heap_cap];
+    auto* read_frags       = ::new (static_cast<void*>(read_frags_raw)) ReadFragment[frag_cap];
+    auto* res_frags        = ::new (static_cast<void*>(res_frags_raw)) ResFragment[frag_cap];
+    auto* res_pads         = ::new (static_cast<void*>(res_pads_raw)) ResPadSpan[res_pad_cap];
+    auto* sup_frags        = ::new (static_cast<void*>(sup_frags_raw)) SuppliedFragment[layout.raw_cap];
+    auto* spans_a          = ::new (static_cast<void*>(spans_a_raw)) PhysSpan[work_span_cap];
+    auto* spans_b          = ::new (static_cast<void*>(spans_b_raw)) PhysSpan[split_cap];
+    auto* orig_spans       = ::new (static_cast<void*>(orig_spans_raw)) PhysSpan[work_span_cap];
+    auto* saved_spans      = ::new (static_cast<void*>(saved_spans_raw)) PhysSpan[work_span_cap];
+    auto* forbid_gap_after = ::new (static_cast<void*>(forbid_gap_after_raw)) uint8_t[work_span_cap];
+    auto* dp_ext           = ::new (static_cast<void*>(dp_ext_raw)) uint64_t[dp_cap];
+    auto* dp_gap           = ::new (static_cast<void*>(dp_gap_raw)) uint64_t[dp_cap];
+    auto* dp_prev          = ::new (static_cast<void*>(dp_prev_raw)) uint32_t[dp_cap];
+    auto* eq_levels        = ::new (static_cast<void*>(eq_levels_raw)) EqInterval[eq_all_cap];
+    auto* eq_tmp           = ::new (static_cast<void*>(eq_tmp_raw)) EqInterval[eq_iv_cap];
+    auto* grp_starts       = ::new (static_cast<void*>(grp_starts_raw)) std::size_t[work_span_cap];
+    auto* grp_lens         = ::new (static_cast<void*>(grp_lens_raw)) std::size_t[work_span_cap];
+    auto* grp_nodes        = ::new (static_cast<void*>(grp_nodes_raw)) uint32_t[work_span_cap];
+    auto* grp_save         = ::new (static_cast<void*>(grp_save_raw)) uint32_t[work_span_cap];
+    auto* opt_u32_a        = ::new (static_cast<void*>(opt_u32_a_raw)) uint32_t[opt_cells];
+    auto* opt_u32_b        = ::new (static_cast<void*>(opt_u32_b_raw)) uint32_t[opt_cells];
+    auto* nsc              = ::new (static_cast<void*>(final_srcs_raw)) Stage1To5NodeScratch;
 
     for (std::size_t i = 0u; i < region_count; ++i) {
         const lynx_region_t& rg = regions[i];
@@ -4713,10 +4744,9 @@ LynxResult coalesce_io_ranges(
     /* ---------------------------------------------------------------------- */
     /* Stage 4: Mandatory Limits FIRST -> Optional Policy (w/ Rollback)       */
     /* ---------------------------------------------------------------------- */
-    auto* s4_nsc = static_cast<Stage4NodeScratch*>(
-        std::memmove(final_map_raw, final_map_raw, sizeof(Stage4NodeScratch)));
-    auto* opt_nsc = static_cast<OptNodeScratch*>(
-        std::memmove(opt_spans_raw, opt_spans_raw, sizeof(OptNodeScratch)));
+    auto* s4_nsc  = ::new (static_cast<void*>(final_map_raw)) Stage4NodeScratch;
+    auto* opt_nsc = ::new (static_cast<void*>(opt_spans_raw)) OptNodeScratch;
+    auto* opt_u64 = ::new (static_cast<void*>(opt_raw)) uint64_t[opt_cells];
     auto& helper_bytes   = s4_nsc->helper_bytes;
     auto& helper_extents = s4_nsc->helper_extents;
     uint64_t logical_read_bytes = 0u;
@@ -4947,22 +4977,18 @@ LynxResult coalesce_io_ranges(
 
     /* Snapshot unequalized Stage-4.2 spans for Tier 4 retry and post-equalization comparison
      * (OptNodeScratch in opt_spans_raw is dead once Stage 4 completes). */
-    auto* opt_spans = static_cast<PhysSpan*>(
-        std::memmove(opt_spans_raw, opt_spans_raw, work_span_cap * sizeof(PhysSpan)));
+    auto* opt_spans = ::new (static_cast<void*>(opt_spans_raw)) PhysSpan[work_span_cap];
     const std::size_t opt_span_count = span_count;
     if (opt_span_count > 0u) {
         std::memcpy(opt_spans, spans_a, opt_span_count * sizeof(PhysSpan));
     }
 
     /* Stage 4C-Pre (Equalization) + Stage 4C (Split) + Stage 5 (Hard Budgets), w/ full rollback!
-     * opt_u64 is dead after Stage 4: [0..kEqSBelowCells) serves eq_s_below, followed disjointly by
-     * EqNodeScratch and EstTimeScratch. */
-    void* eq_nsc_raw  = opt_u64 + kEqSBelowCells;
-    void* est_nsc_raw = opt_u64 + kEstTimeScratchOffCells;
-    auto* eq_nsc      = static_cast<EqNodeScratch*>(
-        std::memmove(eq_nsc_raw, eq_nsc_raw, sizeof(EqNodeScratch)));
-    auto* est_nsc     = static_cast<EstTimeScratch*>(
-        std::memmove(est_nsc_raw, est_nsc_raw, sizeof(EstTimeScratch)));
+     * Stage-4 opt_u64 is now dead; establish independent typed lifetimes in strictly disjoint
+     * 64B-aligned byte sub-slices of opt_raw so eq_s_below remains live across equalization/retries. */
+    auto* eq_s_below = ::new (static_cast<void*>(opt_raw)) uint64_t[kEqSBelowCells];
+    auto* eq_nsc     = ::new (static_cast<void*>(opt_raw + kEqNodeScratchOffBytes)) EqNodeScratch;
+    auto* est_nsc    = ::new (static_cast<void*>(opt_raw + kEstTimeScratchOffBytes)) EstTimeScratch;
 
     std::size_t res_pad_count = 0u;
     std::size_t split_count   = 0u;
@@ -5005,7 +5031,7 @@ LynxResult coalesce_io_ranges(
         eq_levels,
         eq_tmp,
         eq_iv_cap,
-        opt_u64,
+        eq_s_below,
         res_pads,
         res_pad_cap,
         &res_pad_count,
@@ -5061,10 +5087,8 @@ LynxResult coalesce_io_ranges(
     /* ---------------------------------------------------------------------- */
     /* Stage 6: Build Final Sources & Level-3 Many-to-Many Piece Map          */
     /* ---------------------------------------------------------------------- */
-    auto* final_srcs = static_cast<lynx_source_t*>(
-        std::memmove(final_srcs_raw, final_srcs_raw, max_src_cap * sizeof(lynx_source_t)));
-    auto* final_map  = static_cast<lynx_piece_t*>(
-        std::memmove(final_map_raw, final_map_raw, max_map_cap * sizeof(lynx_piece_t)));
+    auto* final_srcs = ::new (static_cast<void*>(final_srcs_raw)) lynx_source_t[max_src_cap];
+    auto* final_map  = ::new (static_cast<void*>(final_map_raw)) lynx_piece_t[max_map_cap];
     std::size_t src_count = 0u;
     std::size_t map_count = 0u;
 

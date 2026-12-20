@@ -2751,39 +2751,83 @@ bool test_exact_dp_16k_cell_capacity_regression() {
     }
     if (idx != 128u) return false;
 
-    for (const LynxIoPolicy pol : {LYNX_IO_MIN_BYTES, LYNX_IO_MIN_REQUESTS}) {
-        lynx_io_limits_t lim{};
-        lim.struct_size     = sizeof(lim);
-        lim.policy          = pol;
-        lim.sector_bytes    = static_cast<uint32_t>(kSec);
-        lim.max_extents     = 5u;
-        lim.max_transfer    = 256u * kSec;
-        lim.overread_budget = 125u * kSec;
+    /* Reuse one shared workspace buffer across alternating LYNX_EQUAL_PACKED equalization
+     * (exercising eq_s_below + EqNodeScratch + EstTimeScratch in opt_raw) and 16,122-cell exact DP
+     * (exercising Stage-4 opt_u64 array lifetime restart on the same storage). */
+    const lynx_range_t eq_raw[4] = {
+        {0u, LYNX_STORED, 0u * kSec, kSec},
+        {0u, LYNX_STORED, 2u * kSec, kSec},
+        {0u, LYNX_STORED, 5u * kSec, kSec},
+        {1u, LYNX_STORED, 0u * kSec, kSec},
+    };
+    const std::size_t eq_ws = io::coalesce_scratch_bytes(4u, 0u, 0u, 0u);
+    const std::size_t dp_ws = io::coalesce_scratch_bytes(idx, 0u, 0u, 0u);
+    AlignedBuf scratch((dp_ws > eq_ws) ? dp_ws : eq_ws);
 
-        io::CoalesceRequest req{};
-        req.ranges      = raw;
-        req.range_count = idx;
-        req.limits      = &lim;
+    for (unsigned round = 0u; round < 2u; ++round) {
+        for (const LynxIoPolicy eq_pol : {LYNX_IO_MIN_ESTIMATED_TIME, LYNX_IO_MIN_REQUESTS}) {
+            lynx_io_limits_t eq_lim{};
+            eq_lim.struct_size     = sizeof(eq_lim);
+            eq_lim.policy          = eq_pol;
+            eq_lim.sector_bytes    = static_cast<uint32_t>(kSec);
+            eq_lim.overread_budget = 8u * kSec;
 
-        AlignedBuf scratch(io::coalesce_scratch_bytes(idx, 0u, 0u, 0u));
-        lynx_range_t  exact[160]{};
-        lynx_source_t sources[32]{};
-        lynx_piece_t  map[320]{};
-        io::CoalesceOutputs out{};
-        out.exact   = exact;   out.exact_cap   = 160u;
-        out.sources = sources; out.sources_cap = 32u;
-        out.map     = map;     out.map_cap     = 320u;
+            io::CoalesceRequest eq_req{};
+            eq_req.ranges        = eq_raw;
+            eq_req.range_count   = 4u;
+            eq_req.limits        = &eq_lim;
+            eq_req.shard_bytes   = 16u * kSec;
+            eq_req.request_flags = LYNX_EQUAL_PACKED;
 
-        const LynxResult rc = io::coalesce_io_ranges(&req, scratch.ptr, scratch.bytes, &out);
-        if (rc != LYNX_SUCCESS ||
-            out.stats.read_count > 5u ||
-            out.stats.overread_bytes > 125u * kSec ||
-            !verify_piece_bijection(out, nullptr, 0u, "exact_dp_16122_cells")) {
-            std::fprintf(stderr, "FAIL [exact_dp_16122_cells]: pol=%d rc=%d reads=%llu overread=%llu\n",
-                         static_cast<int>(pol), static_cast<int>(rc),
-                         static_cast<unsigned long long>(out.stats.read_count),
-                         static_cast<unsigned long long>(out.stats.overread_bytes));
-            return false;
+            lynx_range_t  eq_exact[16]{};
+            lynx_source_t eq_sources[16]{};
+            lynx_piece_t  eq_map[32]{};
+            io::CoalesceOutputs eq_out{};
+            eq_out.exact   = eq_exact;   eq_out.exact_cap   = 16u;
+            eq_out.sources = eq_sources; eq_out.sources_cap = 16u;
+            eq_out.map     = eq_map;     eq_out.map_cap     = 32u;
+
+            if (io::coalesce_io_ranges(&eq_req, scratch.ptr, scratch.bytes, &eq_out) != LYNX_SUCCESS ||
+                !verify_piece_bijection(eq_out, nullptr, 0u, "shared_ws_eq_packed")) {
+                std::fprintf(stderr, "FAIL [shared_ws_eq_packed]: round=%u pol=%d\n",
+                             round, static_cast<int>(eq_pol));
+                return false;
+            }
+        }
+
+        for (const LynxIoPolicy pol : {LYNX_IO_MIN_BYTES, LYNX_IO_MIN_REQUESTS}) {
+            lynx_io_limits_t lim{};
+            lim.struct_size     = sizeof(lim);
+            lim.policy          = pol;
+            lim.sector_bytes    = static_cast<uint32_t>(kSec);
+            lim.max_extents     = 5u;
+            lim.max_transfer    = 256u * kSec;
+            lim.overread_budget = 125u * kSec;
+
+            io::CoalesceRequest req{};
+            req.ranges      = raw;
+            req.range_count = idx;
+            req.limits      = &lim;
+
+            lynx_range_t  exact[160]{};
+            lynx_source_t sources[32]{};
+            lynx_piece_t  map[320]{};
+            io::CoalesceOutputs out{};
+            out.exact   = exact;   out.exact_cap   = 160u;
+            out.sources = sources; out.sources_cap = 32u;
+            out.map     = map;     out.map_cap     = 320u;
+
+            const LynxResult rc = io::coalesce_io_ranges(&req, scratch.ptr, dp_ws, &out);
+            if (rc != LYNX_SUCCESS ||
+                out.stats.read_count > 5u ||
+                out.stats.overread_bytes > 125u * kSec ||
+                !verify_piece_bijection(out, nullptr, 0u, "exact_dp_16122_cells")) {
+                std::fprintf(stderr, "FAIL [exact_dp_16122_cells]: round=%u pol=%d rc=%d reads=%llu overread=%llu\n",
+                             round, static_cast<int>(pol), static_cast<int>(rc),
+                             static_cast<unsigned long long>(out.stats.read_count),
+                             static_cast<unsigned long long>(out.stats.overread_bytes));
+                return false;
+            }
         }
     }
     return true;

@@ -3623,7 +3623,7 @@ LYNX_NOINLINE void avx512_gfni_lrc_12_2_2_1pass(
 }
 
 /* 16-column, 2-group, 2-row fused LRC GF(2^8) kernel (64 B step): columns 0..11 in 24 hoisted ZMMs,
- * columns 12..15 via 64-bit memory broadcasts (29 ZMMs peak, 0 ZMM spills, 0 valignq shuffle bottleneck). */
+ * columns 12..15 via 64-bit memory broadcasts (up to 32 live ZMMs, 0 spills, 0 valignq shuffle bottleneck). */
 template <bool kDoLocals, bool kAccGlob>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((aligned(64)))
