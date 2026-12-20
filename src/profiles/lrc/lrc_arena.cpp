@@ -206,13 +206,16 @@ std::size_t lrc_workspace_bytes_geom(
 
         case LRC_OP_REPAIR_SUBPKT:
         case LRC_OP_DECODE: {
-            /* Multi-group strip staging ((l + r + 2) * stride) plus 12,288 B 64B-aligned
-             * metadata scratch for ScalarDecodeScratch (8,768 B / 0x2240, 3,520 B headroom)
-             * so decode_scalar_erased and Stage 1/2/3 allocate zero large arrays on worker stacks. */
-            constexpr std::size_t kDecodeMetaScratchBytes = 12288u;
+            /* Multi-group strip staging ((l + r + 2) * stride); wide/multi-alpha geometries also
+             * reserve 12,288 B 64B-aligned metadata scratch for ScalarDecodeScratch in workspace,
+             * while compact alpha==1 (n<=64, l<=16, r<=4, field<=16b) uses ScalarDecodeScratch64. */
+            const bool compact_n64 =
+                (geom.alpha == 1u && geom.n <= 64u && geom.l <= 16u && geom.r <= 4u &&
+                 geom.base_field_bits <= 16u);
+            const std::size_t meta_bytes = compact_n64 ? 3072u : 12288u;
             std::size_t strip_need = 0u;
             if (!safe_mul_size(static_cast<std::size_t>(geom.l + geom.r + 2u), stride, &strip_need) ||
-                !safe_add_size(strip_need, kDecodeMetaScratchBytes, &need)) {
+                !safe_add_size(strip_need, meta_bytes, &need)) {
                 return 0u;
             }
             break;
@@ -223,6 +226,7 @@ std::size_t lrc_workspace_bytes_geom(
              * ahead of verify_ws so commit_located / lrc_vtc_parity_cb / verify_only_located
              * keep zero [kLrcMaxNodes] pointer arrays on caller/worker stacks. */
             constexpr std::size_t kEcVerifyMetaBytes = 6144u;
+            constexpr std::size_t kEcSearchMinBytes  = 12288u;
             const std::size_t ver_need = lrc_workspace_bytes_geom(geom, LRC_OP_VERIFY, shard_bytes);
             const std::size_t dec_need = lrc_workspace_bytes_geom(geom, LRC_OP_DECODE, shard_bytes);
             if (ver_need == 0u || dec_need == 0u) {
@@ -232,7 +236,10 @@ std::size_t lrc_workspace_bytes_geom(
             if (!safe_add_size(ver_need, kEcVerifyMetaBytes, &ver_ec_need)) {
                 return 0u;
             }
-            const std::size_t sub_need = (ver_ec_need > dec_need) ? ver_ec_need : dec_need;
+            std::size_t sub_need = (ver_ec_need > dec_need) ? ver_ec_need : dec_need;
+            if (sub_need < kEcSearchMinBytes) {
+                sub_need = kEcSearchMinBytes;
+            }
             std::size_t stage_and_syn = 0u;
             if (!safe_mul_size(static_cast<std::size_t>(geom.n + geom.l + geom.r + 2u), stride, &stage_and_syn) ||
                 !safe_add_size(stage_and_syn, sub_need, &need)) {
@@ -1196,6 +1203,158 @@ LYNX_NOINLINE LynxResult check_lrc_decode_solvable(
 
 } // namespace
 
+namespace {
+
+LYNX_NOINLINE LynxResult lrc_repair_subpackets_local1(
+    const LrcPlan*        plan,
+    const KernelTable&    kref,
+    const uint32_t*       erased_nodes,
+    uint32_t              e,
+    uint32_t              g,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    const std::size_t helper_arr_bytes = static_cast<std::size_t>(plan->n) * sizeof(const uint8_t*);
+    if (!span_valid(helper_packets, helper_arr_bytes) || !span_valid(out_recovered, sizeof(uint8_t*))) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    uint8_t* const out0 = out_recovered[0];
+    if (spans_overlap(workspace, workspace_bytes, plan, sizeof(*plan)) ||
+        spans_overlap(workspace, workspace_bytes, &kref, sizeof(kref)) ||
+        spans_overlap(workspace, workspace_bytes, erased_nodes, sizeof(uint32_t)) ||
+        spans_overlap(workspace, workspace_bytes, helper_packets, helper_arr_bytes) ||
+        spans_overlap(workspace, workspace_bytes, out_recovered, sizeof(uint8_t*))) {
+        return LYNX_OVERLAP;
+    }
+    if (out0 == nullptr || !span_valid(out0, shard_bytes)) return LYNX_INVALID_ARGUMENT;
+    if (spans_overlap(out0, shard_bytes, workspace, workspace_bytes) ||
+        spans_overlap(out0, shard_bytes, plan, sizeof(*plan)) ||
+        spans_overlap(out0, shard_bytes, &kref, sizeof(kref)) ||
+        spans_overlap(out0, shard_bytes, erased_nodes, sizeof(uint32_t)) ||
+        spans_overlap(out0, shard_bytes, helper_packets, helper_arr_bytes) ||
+        spans_overlap(out0, shard_bytes, out_recovered, sizeof(uint8_t*))) {
+        return LYNX_OVERLAP;
+    }
+    const uint32_t st = plan->group_starts[g], sz = plan->group_sizes[g];
+    const uint8_t* srcs[64];
+    std::size_t scnt = 0u;
+    auto chk_hp = [&](uint32_t nd) noexcept -> LynxResult {
+        const uint8_t* const hp = helper_packets[nd];
+        if (hp == nullptr) return LYNX_NEED_MORE_DATA;
+        if (!span_valid(hp, shard_bytes)) return LYNX_INVALID_ARGUMENT;
+        if (spans_overlap(hp, shard_bytes, workspace, workspace_bytes) ||
+            spans_overlap(out0, shard_bytes, hp, shard_bytes)) {
+            return LYNX_OVERLAP;
+        }
+        srcs[scnt++] = hp;
+        return LYNX_SUCCESS;
+    };
+    for (uint32_t i = 0u; i < sz; ++i) {
+        if (st + i != e) {
+            const LynxResult hr = chk_hp(st + i);
+            if (hr != LYNX_SUCCESS) return hr;
+        }
+    }
+    if (plan->k + g != e) {
+        const LynxResult hr = chk_hp(plan->k + g);
+        if (hr != LYNX_SUCCESS) return hr;
+    }
+    std::size_t ws_avail = 0u;
+    if (align_up_64(workspace, workspace_bytes, &ws_avail) == nullptr) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (scnt == 0u) std::memset(out0, 0, shard_bytes);
+    else kref.xor_multi_region(out0, srcs, scnt, shard_bytes, false);
+    return LYNX_SUCCESS;
+}
+
+LYNX_NOINLINE LynxResult lrc_repair_subpackets_local2(
+    const LrcPlan*        plan,
+    const KernelTable&    kref,
+    const uint32_t*       erased_nodes,
+    uint32_t              e0,
+    uint32_t              g0,
+    uint32_t              e1,
+    uint32_t              g1,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    const std::size_t helper_arr_bytes = static_cast<std::size_t>(plan->n) * sizeof(const uint8_t*);
+    constexpr std::size_t out_arr_bytes = 2u * sizeof(uint8_t*);
+    if (!span_valid(helper_packets, helper_arr_bytes) || !span_valid(out_recovered, out_arr_bytes)) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (spans_overlap(workspace, workspace_bytes, plan, sizeof(*plan)) ||
+        spans_overlap(workspace, workspace_bytes, &kref, sizeof(kref)) ||
+        spans_overlap(workspace, workspace_bytes, erased_nodes, 2u * sizeof(uint32_t)) ||
+        spans_overlap(workspace, workspace_bytes, helper_packets, helper_arr_bytes) ||
+        spans_overlap(workspace, workspace_bytes, out_recovered, out_arr_bytes)) {
+        return LYNX_OVERLAP;
+    }
+    uint8_t* const out0 = out_recovered[0];
+    uint8_t* const out1 = out_recovered[1];
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        uint8_t* const oi = out_recovered[i];
+        if (oi == nullptr || !span_valid(oi, shard_bytes)) return LYNX_INVALID_ARGUMENT;
+        if (spans_overlap(oi, shard_bytes, workspace, workspace_bytes) ||
+            spans_overlap(oi, shard_bytes, plan, sizeof(*plan)) ||
+            spans_overlap(oi, shard_bytes, &kref, sizeof(kref)) ||
+            spans_overlap(oi, shard_bytes, erased_nodes, 2u * sizeof(uint32_t)) ||
+            spans_overlap(oi, shard_bytes, helper_packets, helper_arr_bytes) ||
+            spans_overlap(oi, shard_bytes, out_recovered, out_arr_bytes)) {
+            return LYNX_OVERLAP;
+        }
+    }
+    if (spans_overlap(out0, shard_bytes, out1, shard_bytes)) return LYNX_OVERLAP;
+    const uint8_t* srcs0[64];
+    const uint8_t* srcs1[64];
+    std::size_t c0 = 0u, c1 = 0u;
+    auto chk2 = [&](uint32_t nd, const uint8_t** dst_s, std::size_t& cnt) noexcept -> LynxResult {
+        const uint8_t* const hp = helper_packets[nd];
+        if (hp == nullptr) return LYNX_NEED_MORE_DATA;
+        if (!span_valid(hp, shard_bytes)) return LYNX_INVALID_ARGUMENT;
+        if (spans_overlap(hp, shard_bytes, workspace, workspace_bytes) ||
+            spans_overlap(out0, shard_bytes, hp, shard_bytes) ||
+            spans_overlap(out1, shard_bytes, hp, shard_bytes)) {
+            return LYNX_OVERLAP;
+        }
+        dst_s[cnt++] = hp;
+        return LYNX_SUCCESS;
+    };
+    const bool g0_first = (g0 < g1);
+    const uint32_t ga = g0_first ? g0 : g1, gb = g0_first ? g1 : g0;
+    const uint32_t ea = g0_first ? e0 : e1, eb = g0_first ? e1 : e0;
+    const uint8_t** sa = g0_first ? srcs0 : srcs1;
+    const uint8_t** sb = g0_first ? srcs1 : srcs0;
+    std::size_t& ca = g0_first ? c0 : c1;
+    std::size_t& cb = g0_first ? c1 : c0;
+    const uint32_t sta = plan->group_starts[ga], sza = plan->group_sizes[ga];
+    const uint32_t stb = plan->group_starts[gb], szb = plan->group_sizes[gb];
+    for (uint32_t i = 0u; i < sza; ++i) {
+        if (sta + i != ea) { const LynxResult hr = chk2(sta + i, sa, ca); if (hr != LYNX_SUCCESS) return hr; }
+    }
+    for (uint32_t i = 0u; i < szb; ++i) {
+        if (stb + i != eb) { const LynxResult hr = chk2(stb + i, sb, cb); if (hr != LYNX_SUCCESS) return hr; }
+    }
+    if (plan->k + ga != ea) { const LynxResult hr = chk2(plan->k + ga, sa, ca); if (hr != LYNX_SUCCESS) return hr; }
+    if (plan->k + gb != eb) { const LynxResult hr = chk2(plan->k + gb, sb, cb); if (hr != LYNX_SUCCESS) return hr; }
+    std::size_t ws_avail = 0u;
+    if (align_up_64(workspace, workspace_bytes, &ws_avail) == nullptr) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    if (c0 == 0u) std::memset(out0, 0, shard_bytes);
+    else kref.xor_multi_region(out0, srcs0, c0, shard_bytes, false);
+    if (c1 == 0u) std::memset(out1, 0, shard_bytes);
+    else kref.xor_multi_region(out1, srcs1, c1, shard_bytes, false);
+    return LYNX_SUCCESS;
+}
+
+} // namespace
+
 LynxResult lrc_repair_subpackets(
     const LrcPlan*        plan,
     const KernelTable*    kt,
@@ -1231,6 +1390,39 @@ LynxResult lrc_repair_subpackets(
         const std::size_t erased_arr_bytes = static_cast<std::size_t>(erased_count) * sizeof(uint32_t);
         if (!span_valid(erased_nodes, erased_arr_bytes)) {
             return LYNX_INVALID_ARGUMENT;
+        }
+        if (plan->alpha == 1u && plan->n <= 64u && plan->l <= 16u && plan->r <= 4u &&
+            plan->base_field_bits <= 16u && (erased_count == 1u || erased_count == 2u)) {
+            auto find_lg = [&](uint32_t e) noexcept -> uint32_t {
+                if (e >= plan->k && e < plan->k + plan->l) return e - plan->k;
+                if (e < plan->k) {
+                    for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+                        const uint32_t st = plan->group_starts[gi];
+                        if (e >= st && e < st + plan->group_sizes[gi]) return gi;
+                    }
+                }
+                return UINT32_MAX;
+            };
+            if (erased_count == 1u && (plan->l + plan->r) >= 1u) {
+                const uint32_t e = erased_nodes[0];
+                if (e >= plan->n) return LYNX_INVALID_ARGUMENT;
+                const uint32_t g = (e < plan->k + plan->l) ? find_lg(e) : UINT32_MAX;
+                if (g < plan->l) {
+                    return lrc_repair_subpackets_local1(
+                        plan, kref, erased_nodes, e, g, helper_packets,
+                        out_recovered, shard_bytes, workspace, workspace_bytes);
+                }
+            } else if (erased_count == 2u && (plan->l + plan->r) >= 2u) {
+                const uint32_t e0 = erased_nodes[0], e1 = erased_nodes[1];
+                if (e0 >= plan->n || e1 >= plan->n || e0 == e1) return LYNX_INVALID_ARGUMENT;
+                const uint32_t g0 = (e0 < plan->k + plan->l) ? find_lg(e0) : UINT32_MAX;
+                const uint32_t g1 = (e1 < plan->k + plan->l) ? find_lg(e1) : UINT32_MAX;
+                if (g0 < plan->l && g1 < plan->l && g0 != g1) {
+                    return lrc_repair_subpackets_local2(
+                        plan, kref, erased_nodes, e0, g0, e1, g1, helper_packets,
+                        out_recovered, shard_bytes, workspace, workspace_bytes);
+                }
+            }
         }
         uint8_t hmask[256];
         const LynxResult pr = plan_repair_active_mask(
@@ -1776,7 +1968,9 @@ LynxResult lrc_verify_mt(
     return lrc_mt_reduce_status(slots, geom.eff_workers);
 }
 
-LynxResult lrc_repair_subpackets_mt(
+namespace {
+
+LYNX_NOINLINE LynxResult lrc_repair_subpackets_mt_run(
     const LrcPlan*        plan,
     const KernelTable*    kt,
     const uint32_t*       erased_nodes,
@@ -1785,29 +1979,9 @@ LynxResult lrc_repair_subpackets_mt(
     uint8_t* const*       out_recovered,
     std::size_t           shard_bytes,
     const lynx_exec_t*    exec,
+    const LrcMtGeometry&  geom,
     void*                 workspace,
     std::size_t           workspace_bytes) noexcept {
-    uint32_t workers = 1u;
-    const LynxResult erc = lrc_mt_validate_exec(exec, &workers);
-    if (erc != LYNX_SUCCESS) {
-        return erc;
-    }
-    if (!lrc_plan_valid(plan) || erased_nodes == nullptr ||
-        helper_packets == nullptr || out_recovered == nullptr || erased_count == 0u) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
-        return LYNX_INVALID_SIZE;
-    }
-    LrcMtGeometry geom{};
-    if (!lrc_mt_compute_geometry(plan, LRC_OP_REPAIR_SUBPKT, shard_bytes, workers, &geom)) {
-        return LYNX_INVALID_SIZE;
-    }
-    if (!geom.use_mt) {
-        return lrc_repair_subpackets(
-            plan, kt, erased_nodes, erased_count, helper_packets, out_recovered,
-            shard_bytes, workspace, workspace_bytes);
-    }
     if (workspace == nullptr || !span_valid(workspace, workspace_bytes)) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -1873,6 +2047,45 @@ LynxResult lrc_repair_subpackets_mt(
     }
 
     return LYNX_UNSUPPORTED;
+}
+
+} // namespace
+
+LynxResult lrc_repair_subpackets_mt(
+    const LrcPlan*        plan,
+    const KernelTable*    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    const lynx_exec_t*    exec,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    uint32_t workers = 1u;
+    const LynxResult erc = lrc_mt_validate_exec(exec, &workers);
+    if (erc != LYNX_SUCCESS) {
+        return erc;
+    }
+    if (!lrc_plan_valid(plan) || erased_nodes == nullptr ||
+        helper_packets == nullptr || out_recovered == nullptr || erased_count == 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (!shard_bytes_valid_for_plan(plan, shard_bytes)) {
+        return LYNX_INVALID_SIZE;
+    }
+    LrcMtGeometry geom{};
+    if (!lrc_mt_compute_geometry(plan, LRC_OP_REPAIR_SUBPKT, shard_bytes, workers, &geom)) {
+        return LYNX_INVALID_SIZE;
+    }
+    if (!geom.use_mt) {
+        return lrc_repair_subpackets(
+            plan, kt, erased_nodes, erased_count, helper_packets, out_recovered,
+            shard_bytes, workspace, workspace_bytes);
+    }
+    return lrc_repair_subpackets_mt_run(
+        plan, kt, erased_nodes, erased_count, helper_packets, out_recovered,
+        shard_bytes, exec, geom, workspace, workspace_bytes);
 }
 
 LynxResult lrc_decode_erased_mt(

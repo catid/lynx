@@ -629,6 +629,15 @@ bool gf16_lrc_fused_encode_fast(
     std::size_t           bytes,
     uint8_t*              ws = nullptr,
     std::size_t           ws_bytes = 0u) noexcept;
+bool gf16_row1_ws_fast(
+    LynxCpuIsa            isa,
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           bytes,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept;
 
 /*
  * Alias-enforcing matvec entry points: validate non-null pointers, checked
@@ -784,6 +793,13 @@ void t16_cauchy145_avx2(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
+void gf16_row1_ws_avx2(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           bytes,
+    uint8_t*              ws64) noexcept;
 #endif
 
 #if defined(LYNX_HAS_NEON_KERNELS)
@@ -811,6 +827,13 @@ void t16_cauchy145_avx512(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
+void gf16_row1_ws_avx512(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           bytes,
+    uint8_t*              ws64) noexcept;
 #endif
 
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
@@ -820,6 +843,13 @@ void t16_cauchy145_avx512_gfni(
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept;
+void gf16_row1_ws_avx512_gfni(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           bytes,
+    uint8_t*              ws64) noexcept;
 void gf16_lrc_fused_encode_avx512_gfni(
     const uint16_t*       matrix,
     std::size_t           rows,

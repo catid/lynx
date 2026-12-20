@@ -125,7 +125,7 @@ inline void avx2_gfni_gf16_tail(
 
 /* Compile-time specialized N-way XOR (CNT in 2..8, 2x32B unrolled, 0 spills). */
 template <std::size_t CNT, bool Acc>
-LYNX_AVX2G_FORCEINLINE void avx2_gfni_xor_step32(
+LYNX_AVX2G_FORCEINLINE __m256i avx2_gfni_xor_step32(
     uint8_t*       dst,
     const uint8_t* s0,
     const uint8_t* s1,
@@ -159,7 +159,7 @@ LYNX_AVX2G_FORCEINLINE void avx2_gfni_xor_step32(
     if constexpr (Acc) {
         v = _mm256_xor_si256(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + idx)));
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + idx), v);
+    return v;
 }
 
 template <std::size_t CNT, bool Acc>
@@ -179,11 +179,14 @@ LYNX_NOINLINE void avx2_gfni_xor_nway_impl(
 
     std::size_t i = 0u;
     for (; i + 64u <= len; i += 64u) {
-        avx2_gfni_xor_step32<CNT, Acc>(dst, s0, s1, s2, s3, s4, s5, s6, s7, i);
-        avx2_gfni_xor_step32<CNT, Acc>(dst, s0, s1, s2, s3, s4, s5, s6, s7, i + 32u);
+        const __m256i v0 = avx2_gfni_xor_step32<CNT, Acc>(dst, s0, s1, s2, s3, s4, s5, s6, s7, i);
+        const __m256i v1 = avx2_gfni_xor_step32<CNT, Acc>(dst, s0, s1, s2, s3, s4, s5, s6, s7, i + 32u);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), v1);
     }
     if (i + 32u <= len) {
-        avx2_gfni_xor_step32<CNT, Acc>(dst, s0, s1, s2, s3, s4, s5, s6, s7, i);
+        const __m256i v0 = avx2_gfni_xor_step32<CNT, Acc>(dst, s0, s1, s2, s3, s4, s5, s6, s7, i);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v0);
         i += 32u;
     }
     if (i + 16u <= len) {
@@ -991,7 +994,7 @@ LYNX_NOINLINE void xor_multi_region_avx2_gfni(
         xor_diff_avx2_gfni(srcs[0], srcs[1], dst, bytes);
         return;
     }
-    if (src_count <= 8u && bytes <= kAvx2GfniXorStripBytes) {
+    if (src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
         avx2_gfni_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
         return;
     }

@@ -3488,7 +3488,21 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
     const ClayKernelTable* ckt       = plan->ckt;
 
     /* Build helper_planes[0..alpha_sub-1] once (preserving foreign-axis radix-4 layout). */
-    auto& helper_planes = sc->helper_planes;
+    struct alignas(64) LocalRs4Meta {
+        uint16_t               helper_planes[4];
+        ClayEncodeGroupQ4Args  closed_args[kClayMaxQ4T];
+        uint32_t               closed_ext[kClayMaxQ4T][4];
+        const uint8_t*         s2_bf_ptrs[4][4];
+        ClayCoupleMatvecR4Args s2_jobs[4];
+    };
+    alignas(64) uint8_t rs4_raw[(MaxAlphaSub <= 4u) ? sizeof(LocalRs4Meta) : 64u];
+    LocalRs4Meta* const rs4_ptr = ([&]() noexcept -> LocalRs4Meta* {
+        if constexpr (MaxAlphaSub <= 4u) {
+            return static_cast<LocalRs4Meta*>(std::memmove(rs4_raw, rs4_raw, sizeof(LocalRs4Meta)));
+        }
+        return nullptr;
+    })();
+    uint16_t* const helper_planes = (MaxAlphaSub <= 4u) ? rs4_ptr->helper_planes : sc->helper_planes;
     {
         uint32_t idx = 0u;
         for (uint32_t hi = 0u; hi < alpha; hi += step_gf) {
@@ -3525,8 +3539,12 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
     }
 
     /* Precompute encode_group_q4 descriptors for closed-fiber foreign groups. */
-    auto& closed_args = sc->closed_args;
-    auto& closed_ext  = sc->closed_ext;
+    auto* const closed_args = ([&]() noexcept -> ClayEncodeGroupQ4Args* {
+        return (MaxAlphaSub <= 4u) ? rs4_ptr->closed_args : sc->closed_args;
+    })();
+    auto* const closed_ext = ([&]() noexcept -> uint32_t(*)[4] {
+        return (MaxAlphaSub <= 4u) ? rs4_ptr->closed_ext : sc->closed_ext;
+    })();
     for (uint32_t ci = 0u; ci < n_closed; ++ci) {
         const uint32_t grp = closed_grps[ci];
         ClayEncodeGroupQ4Args& ga = closed_args[ci];
@@ -3576,8 +3594,55 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
         }
     }
 
+    const bool fast_s2_hoist = (MaxAlphaSub <= 16u && alpha_sub <= 16u);
+    auto* const s2_bf_ptrs_fast_ptr = ([&]() noexcept -> const uint8_t*(*)[4] {
+        return (MaxAlphaSub <= 4u) ? rs4_ptr->s2_bf_ptrs : sc->s2_bf_ptrs;
+    })();
+    auto* const s2_jobs_fast_ptr = ([&]() noexcept -> ClayCoupleMatvecR4Args* {
+        return (MaxAlphaSub <= 4u) ? rs4_ptr->s2_jobs : sc->s2_jobs;
+    })();
+    if (fast_s2_hoist) {
+        auto* const s2_bf_ptrs = s2_bf_ptrs_fast_ptr;
+        auto* const s2_jobs    = s2_jobs_fast_ptr;
+        for (uint32_t zi = 0u; zi < alpha_sub; ++zi) {
+            const uint32_t z = helper_planes[zi];
+            ClayCoupleMatvecR4Args& job = s2_jobs[zi];
+            std::memset(&job, 0, sizeof(job));
+            job.single_ptrs   = s2_bf_ptrs[zi];
+            job.n_rows        = 4u;
+            job.uncouple_mode = 3u;
+            job.uf_slot       = static_cast<uint8_t>(uf);
+            job.inv_c         = inv_c;
+            job.inv_c_c1      = inv_c_c1;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (j == uf) {
+                    const uint32_t pslot = map_l2p(maps, failed_node, z);
+                    job.out_ptrs[j]  = out_repaired_shard +
+                        static_cast<std::size_t>(pslot) * subpacket_bytes + off_begin;
+                    job.peer_ptrs[j] = nullptr;
+                } else {
+                    const uint32_t z_target = z - uf * s_gf + j * s_gf;
+                    const uint32_t pslot    = map_l2p(maps, failed_node, z_target);
+                    job.out_ptrs[j] = out_repaired_shard +
+                        static_cast<std::size_t>(pslot) * subpacket_bytes + off_begin;
+                    const uint32_t m_peer   = (gf << 2u) | j;
+                    const uint32_t ext_peer = mother_to_ext[m_peer];
+                    if (ext_peer != UINT32_MAX) {
+                        const uint32_t sp = map_l2p(maps, ext_peer, z);
+                        job.peer_ptrs[j] = (helper_subpackets != nullptr)
+                            ? (helper_subpackets[static_cast<std::size_t>(ext_peer) * alpha + sp] + off_begin)
+                            : (whole_shards[ext_peer] + static_cast<std::size_t>(sp) * subpacket_bytes + off_begin);
+                    } else {
+                        job.peer_ptrs[j] = nullptr;
+                    }
+                }
+            }
+        }
+    }
+
     /* Strip loop: 1x-DRAM-read Stage 1 into L1D/L2-hot b_failed_buf + Stage 2 uncouple. */
     std::size_t prev_same_off = off_begin;
+    std::size_t prev_s2_off   = off_begin;
     for (std::size_t off = off_begin; off < off_end; off += rs_strip) {
         const std::size_t len = (off_end - off < rs_strip)
                                     ? (off_end - off)
@@ -3624,10 +3689,33 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
              len >= 1024u && range_bytes <= rs_strip && (off & 63u) == 0u)
                 ? 1u
                 : 0u;
-        repair_q4_stage2_uncouple_strip(
-            ckt, failed_node, helper_subpackets, whole_shards, out_repaired_shard,
-            subpacket_bytes, maps, mother_to_ext, helper_planes, alpha, alpha_sub,
-            gf, uf, s_gf, inv_c, inv_c_c1, want_nt_s2, b_failed_buf, sc, off, len);
+        if (fast_s2_hoist) {
+            const std::size_t step_s2 = off - prev_s2_off;
+            prev_s2_off = off;
+            auto* const s2_bf_ptrs = s2_bf_ptrs_fast_ptr;
+            auto* const s2_jobs    = s2_jobs_fast_ptr;
+            for (uint32_t zi = 0u; zi < alpha_sub; ++zi) {
+                const uint8_t* const bf_base = b_failed_buf + static_cast<std::size_t>(zi) * 4u * len;
+                ClayCoupleMatvecR4Args& job = s2_jobs[zi];
+                job.reserved[0] = want_nt_s2;
+                job.len         = len;
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    s2_bf_ptrs[zi][j] = bf_base + static_cast<std::size_t>(j) * len;
+                    if (step_s2 != 0u) {
+                        job.out_ptrs[j] += step_s2;
+                        if (job.peer_ptrs[j] != nullptr) {
+                            job.peer_ptrs[j] += step_s2;
+                        }
+                    }
+                }
+            }
+            ckt->couple_matvec_r4_batch(s2_jobs, alpha_sub);
+        } else {
+            repair_q4_stage2_uncouple_strip(
+                ckt, failed_node, helper_subpackets, whole_shards, out_repaired_shard,
+                subpacket_bytes, maps, mother_to_ext, helper_planes, alpha, alpha_sub,
+                gf, uf, s_gf, inv_c, inv_c_c1, want_nt_s2, b_failed_buf, sc, off, len);
+        }
     }
 }
 
@@ -4091,6 +4179,7 @@ struct alignas(64) ClayVerifyQ4GroupedScratch {
 };
 
 static constexpr std::size_t kVerifyQ4GroupedScratchBytes = sizeof(ClayVerifyQ4GroupedScratch);
+
 
 LYNX_NOINLINE LynxResult verify_syndrome_q4_grouped(
     const ClayEnginePlan*       plan,
@@ -4659,8 +4748,14 @@ struct alignas(64) Shared16FastScratch {
 static_assert((64u * kShared16DecStrip) % 64u == 0u, "Shared16 syn_buf must end on a 64B boundary");
 static constexpr std::size_t kShared16FastScratchBytes =
     ((sizeof(Shared16FastScratch) + 63u) & ~std::size_t(63u));
-static_assert(kShared16FastScratchBytes >= 512u + kClayQ4TileScratchBytes,
-              "Shared16FastScratch must cover 512B single-group skew + 3072B fb_tile");
+struct alignas(64) SingleGroupQ4MetaScratch {
+    ClayEncodeGroupQ4Args gargs_arr[kClayMaxQ4T];
+    uint32_t              grp_ext[kClayMaxQ4T][4];
+};
+static constexpr std::size_t kSingleGroupQ4MetaBytes =
+    ((sizeof(SingleGroupQ4MetaScratch) + 63u) & ~std::size_t(63u));
+static_assert(kShared16FastScratchBytes >= 512u + kClayQ4TileScratchBytes + kSingleGroupQ4MetaBytes,
+              "Shared16FastScratch must cover 512B skew + 3072B fb_tile + SingleGroupQ4MetaScratch");
 
 LYNX_NOINLINE void decode_shared16_fast(
     const ClayEnginePlan*           plan,
@@ -4759,8 +4854,10 @@ LYNX_NOINLINE void decode_shared16_fast(
     /* 2. Precompute physical base pointers for Stage-2 outputs & 4x16 recovered plane bases. */
     auto& out_base       = sc->out_base;
     auto& rec_plane_base = sc->rec_plane_base;
-    std::memset(out_base, 0, sizeof(out_base));
-    std::memset(rec_plane_base, 0, sizeof(rec_plane_base));
+    std::memset(out_base, 0, s2.tile_count * sizeof(out_base[0]));
+    if (s2.n_waves > 1u) {
+        std::memset(rec_plane_base, 0, sizeof(rec_plane_base));
+    }
     for (std::size_t ti = 0u; ti < s2.tile_count; ++ti) {
         for (uint32_t d = 0u; d < s2.base_n_rows[ti]; ++d) {
             const uint32_t ei    = s2.out_ei[ti][d];
@@ -4967,8 +5064,9 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
     std::size_t           strip,
     std::size_t           off_begin    = 0u,
     std::size_t           off_end      = SIZE_MAX,
-    bool                  use_full_4x4 = false,
-    uint8_t*              tile_scratch = nullptr) noexcept {
+    bool                      use_full_4x4 = false,
+    uint8_t*                  tile_scratch = nullptr,
+    SingleGroupQ4MetaScratch* meta_sc      = nullptr) noexcept {
     if (off_end > subpacket_bytes) {
         off_end = subpacket_bytes;
     }
@@ -5016,9 +5114,12 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
         }
     }
 
-    ClayEncodeGroupQ4Args gargs_arr[kClayMaxQ4T];
-    uint32_t              grp_ext[kClayMaxQ4T][4];
-    uint32_t              n_active = 0u;
+    if (meta_sc == nullptr) {
+        return false;
+    }
+    auto& gargs_arr = meta_sc->gargs_arr;
+    auto& grp_ext   = meta_sc->grp_ext;
+    uint32_t n_active = 0u;
     for (uint32_t gi = 0u; gi < go_cnt; ++gi) {
         const uint32_t grp = grp_order[gi];
         ClayEncodeGroupQ4Args& ga = gargs_arr[n_active];
@@ -8609,13 +8710,16 @@ void LYNX_CALL clay_mt_decode_task(
 
     if (ctx->single_group_fast) {
         const std::size_t sk = (strip >= 1024u) ? 512u : 0u;
-        uint8_t* const sg_bp = wbase + sk;
-        uint8_t* const sg_ts = sg_bp + static_cast<std::size_t>(4u) * g.alpha * strip;
+        uint8_t* const sg_bp   = wbase + sk;
+        uint8_t* const sg_ts   = sg_bp + static_cast<std::size_t>(4u) * g.alpha * strip;
+        uint8_t* const sg_meta = sg_ts + kClayQ4TileScratchBytes;
+        auto* const meta_sc    = static_cast<SingleGroupQ4MetaScratch*>(
+            std::memmove(sg_meta, sg_meta, sizeof(SingleGroupQ4MetaScratch)));
         (void)decode_single_group_q4_fast(
             ctx->plan, ctx->single_erased_grp, ctx->erased_nodes, ctx->num_erased,
             ctx->in_shards, ctx->out_recovered, ctx->subpacket_bytes, *ctx->maps,
             ctx->mother_to_ext, ctx->is_erased_mother, ctx->erased_slot,
-            sg_bp, strip, off_begin, off_end, ctx->sg_use_full_4x4, sg_ts);
+            sg_bp, strip, off_begin, off_end, ctx->sg_use_full_4x4, sg_ts, meta_sc);
         return;
     }
     if (ctx->two_groups_fast) {
@@ -8906,7 +9010,6 @@ std::size_t clay_engine_workspace_bytes(
             std::size_t ra = 0u, bpar_raw = 0u, rr1 = 0u, fiber_raw = 0u;
             if (!checked_mul_sz(r, alpha, &ra) ||
                 !checked_mul_sz(ra, strip, &bpar_raw) ||
-                (g.profile == LYNX_CLAY_SHARED16 && r == 4u && !checked_add_sz(bpar_raw, 1024u, &bpar_raw)) ||
                 !checked_mul_sz(r, r - 1u, &rr1) ||
                 !checked_mul_sz(rr1, strip, &fiber_raw)) {
                 return 0u;
@@ -9201,16 +9304,11 @@ LynxResult clay_engine_encode(
     const uint8_t     c1    = static_cast<uint8_t>(1u ^ c);
     const std::size_t strip = static_cast<std::size_t>(plan->strip_bytes);
 
-    /* Zero full B_D! Only L2-resident B_P[R][alpha][strip] + tiny L1 fiber_buf.
-     * For q == 4u && strip >= 1024u (SHARED16 strip = 2048 B), align b_par to +0x700 (mod 2048)
-     * relative to data_shards[0] (rounded to 64 B) so b_par avoids L1D/L2 set aliasing across
-     * both 4 KiB page-aligned (mmap/O_DIRECT) and 64 B-strided (brk/slab) caller buffers (+0 B ws). */
-    const std::size_t bp_slack = (q == 4u && strip >= 1024u) ? 2048u : 0u;
-    uint8_t* b_par_raw = arena_alloc_bytes(arena, static_cast<std::size_t>(q) * alpha * strip + bp_slack);
-    const std::size_t bp_skew = (bp_slack != 0u && b_par_raw != nullptr)
-        ? (((static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(data_shards[0])) + 0x700u) -
-            static_cast<std::size_t>(reinterpret_cast<std::uintptr_t>(b_par_raw))) & (2048u - 64u))
-        : 0u;
+    /* Zero full B_D! Only L2-resident B_P[R][alpha][strip] + tiny L1 fiber_buf[R*(R-1)*strip].
+     * Shift b_par by +512 B (when q == 4 && strip >= 1024) to break 4 KiB L1D Set-0 aliasing
+     * against 4 KiB-aligned caller shards without splitting 2 KiB planes across 4 KiB pages (+0 B ws). */
+    const std::size_t bp_skew = (q == 4u && strip >= 1024u) ? 512u : 0u;
+    uint8_t* b_par_raw = arena_alloc_bytes(arena, static_cast<std::size_t>(q) * alpha * strip + bp_skew);
     const std::size_t fib_bytes = (q == 4u)
         ? kClayQ4TileScratchBytes
         : (static_cast<std::size_t>(q) * static_cast<std::size_t>(q - 1u) * strip);
@@ -11821,10 +11919,10 @@ LynxResult clay_engine_decode_core(
                 single_erased_grp = grp;
             }
         }
-        bool all_par_avail = (!partial_read_only && g.profile == LYNX_CLAY_SHARED16);
+        bool all_par_avail = (g.profile == LYNX_CLAY_SHARED16 && omitted_cnt == 0u);
         if (all_par_avail && num_erased < 4u) {
-            for (uint32_t pr = 0u; pr < 4u; ++pr) {
-                if (is_erased_mother[g.k0 + pr] == 0u && in_shards[g.k + pr] == nullptr) {
+            for (uint32_t h = 0u; h < g.n_real; ++h) {
+                if (is_erased_mother[clay_external_to_mother(g, h)] == 0u && in_shards[h] == nullptr) {
                     all_par_avail = false;
                     break;
                 }
@@ -11836,16 +11934,19 @@ LynxResult clay_engine_decode_core(
                                             : static_cast<std::size_t>(plan->strip_bytes);
             const std::size_t sk_a    = (strip_a >= 1024u) ? 512u : 0u;
             uint8_t* fast_scratch = arena_alloc_bytes(
-                arena, static_cast<std::size_t>(4u) * alpha * strip_a + sk_a + kClayQ4TileScratchBytes);
+                arena, static_cast<std::size_t>(4u) * alpha * strip_a + sk_a + kClayQ4TileScratchBytes + kSingleGroupQ4MetaBytes);
             if (!fast_scratch) {
                 return LYNX_WORKSPACE_TOO_SMALL;
             }
-            uint8_t* const sg_bp = fast_scratch + sk_a;
-            uint8_t* const sg_ts = sg_bp + static_cast<std::size_t>(4u) * alpha * strip_a;
+            uint8_t* const sg_bp   = fast_scratch + sk_a;
+            uint8_t* const sg_ts   = sg_bp + static_cast<std::size_t>(4u) * alpha * strip_a;
+            uint8_t* const sg_meta = sg_ts + kClayQ4TileScratchBytes;
+            auto* const meta_sc    = static_cast<SingleGroupQ4MetaScratch*>(
+                std::memmove(sg_meta, sg_meta, sizeof(SingleGroupQ4MetaScratch)));
             if (!decode_single_group_q4_fast(
                     plan, single_erased_grp, erased_nodes, num_erased, in_shards, out_recovered,
                     subpacket_bytes, maps, mother_to_ext, is_erased_mother, erased_slot,
-                    sg_bp, strip_a, 0u, SIZE_MAX, all_par_avail, sg_ts)) {
+                    sg_bp, strip_a, 0u, SIZE_MAX, all_par_avail, sg_ts, meta_sc)) {
                 return LYNX_UNCORRECTABLE;
             }
             return LYNX_SUCCESS;
@@ -12691,10 +12792,10 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
                 single_erased_grp = grp;
             }
         }
-        bool all_par_avail = (!partial_read_only && g.profile == LYNX_CLAY_SHARED16);
+        bool all_par_avail = (g.profile == LYNX_CLAY_SHARED16 && omitted_cnt == 0u);
         if (all_par_avail && num_erased < 4u) {
-            for (uint32_t pr = 0u; pr < 4u; ++pr) {
-                if (is_erased_mother[g.k0 + pr] == 0u && in_shards[g.k + pr] == nullptr) {
+            for (uint32_t h = 0u; h < g.n_real; ++h) {
+                if (is_erased_mother[clay_external_to_mother(g, h)] == 0u && in_shards[h] == nullptr) {
                     all_par_avail = false;
                     break;
                 }

@@ -792,6 +792,15 @@ bool compute_scratch_layout(
     } else if (split_cap * 64u > opt_cells) {
         opt_cells = split_cap * 64u;
     }
+    if constexpr (sizeof(std::size_t) == sizeof(uint64_t)) {
+        constexpr std::size_t kNodeScratchCells = sizeof(NodeScratch) / 16u;
+        static_assert((sizeof(NodeScratch) % 64u) == 0u &&
+                      (kNodeScratchCells * sizeof(uint32_t)) % 64u == 0u,
+                      "NodeScratch must divide cleanly into 64B-aligned opt_cells");
+        if (opt_cells >= kOptCellsMin) {
+            opt_cells -= kNodeScratchCells;
+        }
+    }
 
     std::size_t total = 0u;
     if (!add_scratch_array(&total, raw_cap,       sizeof(lynx_range_t)))     return false;

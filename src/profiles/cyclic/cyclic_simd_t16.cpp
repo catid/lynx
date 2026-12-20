@@ -3448,16 +3448,22 @@ bool t16_carve_helper_planes_ws(void*               ws,
     static constexpr size_t kGridBytes = align64(kGridRaw);
     size_t rem_ws = ws_bytes;
     uint8_t* const base = align_ptr64(ws, &rem_ws);
-    if (base == nullptr || rem_ws <= kGridBytes || (rem_ws - kGridBytes) < kT16InternalRepairWsBytes) {
+    if (base == nullptr || rem_ws <= kGridBytes + 64u) {
         return false;
     }
-    auto* const planes = static_cast<T16HelperPlaneRow*>(memmove(base, base, kGridRaw));
+    uint8_t* const grid_base = reinterpret_cast<uint8_t*>(
+        reinterpret_cast<uintptr_t>(base + (rem_ws - kGridBytes)) & ~uintptr_t(63u));
+    const size_t sub_bytes = static_cast<size_t>(grid_base - base);
+    if (grid_base < base || sub_bytes < kT16InternalRepairWsBytes) {
+        return false;
+    }
+    auto* const planes = static_cast<T16HelperPlaneRow*>(memmove(grid_base, grid_base, kGridRaw));
     if (zero_grid) {
         memset(planes, 0, kGridRaw);
     }
     *out_planes       = planes;
-    *out_sub_ws       = base + kGridBytes;
-    *out_sub_ws_bytes = rem_ws - kGridBytes;
+    *out_sub_ws       = base;
+    *out_sub_ws_bytes = sub_bytes;
     return true;
 }
 

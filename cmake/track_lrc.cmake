@@ -18,6 +18,16 @@ lynx_add_sources(ISA BASELINE
     src/profiles/lrc/lrc_arena.cpp
 )
 
+if(LYNX_ARCH_X86_64)
+    set_property(SOURCE
+        src/profiles/lrc/lrc_gf.cpp
+        src/profiles/lrc/lrc_active.cpp
+        src/profiles/lrc/lrc_ec.cpp
+        src/profiles/lrc/lrc_arena.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
+    )
+endif()
+
 if(LYNX_BUILD_TESTS)
     add_executable(test_lrc_d0 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrc/test_lrc_d0.cpp)
     set_target_properties(test_lrc_d0 PROPERTIES

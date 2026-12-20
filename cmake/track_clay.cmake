@@ -42,8 +42,10 @@ if(LYNX_ARCH_X86_64)
         src/profiles/clay/clay_kernels_ssse3.cpp
         src/profiles/clay/clay_kernels_avx2.cpp
         src/profiles/clay/clay_kernels_avx2_gfni.cpp
+        src/profiles/clay/clay_kernels_avx512.cpp
         src/profiles/clay/clay_kernels_avx512_gfni.cpp
         src/profiles/clay/clay_engine.cpp
+        src/profiles/clay/clay_layouts.cpp
         APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
     )
 endif()

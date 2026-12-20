@@ -773,200 +773,6 @@ inline void avx2_plane_32_xorconv1(
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 3u * len + off), y3);
 }
 
-inline __m256i avx2_tbl_lo(const lynx_internal::Gf8NibbleTables* tbl, uint8_t c) noexcept {
-    return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->lo[c])));
-}
-
-inline __m256i avx2_tbl_hi(const lynx_internal::Gf8NibbleTables* tbl, uint8_t c) noexcept {
-    return _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(tbl->hi[c])));
-}
-
-inline void avx2_plane_32_xorconv1_2col(
-    uint8_t* bp_u, std::size_t len, std::size_t off, bool accum,
-    __m256i x0, __m256i x1, uint8_t b_c, uint8_t c_c, uint8_t d_c, __m256i mask_0f) noexcept {
-    const lynx_internal::Gf8NibbleTables* tbl = &lynx_internal::kGf8Tables;
-#if defined(__GNUC__) || defined(__clang__)
-    asm volatile("" : "+r"(tbl));
-#endif
-    const __m256i s    = _mm256_xor_si256(x0, x1);
-    const __m256i sl   = _mm256_and_si256(s, mask_0f), sh = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask_0f);
-    const __m256i p    = _mm256_xor_si256(_mm256_shuffle_epi8(avx2_tbl_lo(tbl, b_c), sl),
-                                          _mm256_shuffle_epi8(avx2_tbl_hi(tbl, b_c), sh));
-    const __m256i ds   = _mm256_xor_si256(_mm256_shuffle_epi8(avx2_tbl_lo(tbl, d_c), sl),
-                                          _mm256_shuffle_epi8(avx2_tbl_hi(tbl, d_c), sh));
-#if defined(__GNUC__) || defined(__clang__)
-    asm volatile("" : "+r"(tbl));
-#endif
-    const __m256i lo_C = avx2_tbl_lo(tbl, c_c), hi_C = avx2_tbl_hi(tbl, c_c);
-    const __m256i q    = _mm256_xor_si256(_mm256_shuffle_epi8(lo_C, sl), _mm256_shuffle_epi8(hi_C, sh));
-    const __m256i w    = _mm256_xor_si256(avx2_mul_vec256(x1, lo_C, hi_C, mask_0f), ds);
-
-    __m256i y0 = _mm256_xor_si256(x0, _mm256_xor_si256(_mm256_xor_si256(p, q), w));
-    __m256i y1 = _mm256_xor_si256(x1, _mm256_xor_si256(p, w));
-    __m256i y2 = _mm256_xor_si256(q, w);
-    __m256i y3 = w;
-    if (accum) {
-        y0 = _mm256_xor_si256(y0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 0u * len + off)));
-        y1 = _mm256_xor_si256(y1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 1u * len + off)));
-        y2 = _mm256_xor_si256(y2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 2u * len + off)));
-        y3 = _mm256_xor_si256(y3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 3u * len + off)));
-    }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 0u * len + off), y0);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 1u * len + off), y1);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 2u * len + off), y2);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 3u * len + off), y3);
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((always_inline)) inline
-#elif defined(_MSC_VER)
-__forceinline
-#else
-inline
-#endif
-void avx2_plane_32_xorconv1_slim_mem0(
-    uint8_t* bp_u, std::size_t len, std::size_t off, bool accum,
-    const uint8_t* p_a, __m256i x1, __m256i x2, __m256i x3, bool a_is_col0,
-    uint8_t b_c, uint8_t c_c, uint8_t d_c, __m256i mask_0f) noexcept {
-    const lynx_internal::Gf8NibbleTables* tbl = &lynx_internal::kGf8Tables;
-    __m256i w;
-    {
-        const __m256i v = _mm256_xor_si256(x2, x3);
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(tbl));
-#endif
-        w = avx2_mul_vec256(v, avx2_tbl_lo(tbl, b_c), avx2_tbl_hi(tbl, b_c), mask_0f);
-    }
-    {
-        const __m256i u = a_is_col0
-            ? _mm256_xor_si256(x1, x3)
-            : _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_a)), x3);
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(tbl));
-#endif
-        w = _mm256_xor_si256(w, avx2_mul_vec256(u, avx2_tbl_lo(tbl, c_c), avx2_tbl_hi(tbl, c_c), mask_0f));
-    }
-    const __m256i va_mem = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p_a));
-    const __m256i s  = _mm256_xor_si256(_mm256_xor_si256(va_mem, x1), _mm256_xor_si256(x2, x3));
-    const __m256i sl = _mm256_and_si256(s, mask_0f), sh = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask_0f);
-#if defined(__GNUC__) || defined(__clang__)
-    asm volatile("" : "+r"(tbl));
-#endif
-    w = _mm256_xor_si256(w, _mm256_xor_si256(_mm256_shuffle_epi8(avx2_tbl_lo(tbl, d_c), sl),
-                                             _mm256_shuffle_epi8(avx2_tbl_hi(tbl, d_c), sh)));
-#if defined(__GNUC__) || defined(__clang__)
-    asm volatile("" : "+r"(tbl));
-#endif
-    const __m256i p = _mm256_xor_si256(_mm256_shuffle_epi8(avx2_tbl_lo(tbl, b_c), sl),
-                                       _mm256_shuffle_epi8(avx2_tbl_hi(tbl, b_c), sh));
-#if defined(__GNUC__) || defined(__clang__)
-    asm volatile("" : "+r"(tbl));
-#endif
-    const __m256i q = _mm256_xor_si256(_mm256_shuffle_epi8(avx2_tbl_lo(tbl, c_c), sl),
-                                       _mm256_shuffle_epi8(avx2_tbl_hi(tbl, c_c), sh));
-
-    {
-        __m256i y3 = _mm256_xor_si256(x3, w);
-        if (accum) {
-            y3 = _mm256_xor_si256(y3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 3u * len + off)));
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 3u * len + off), y3);
-    }
-    {
-        __m256i y2 = _mm256_xor_si256(x2, _mm256_xor_si256(q, w));
-        if (accum) {
-            y2 = _mm256_xor_si256(y2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 2u * len + off)));
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 2u * len + off), y2);
-    }
-    const __m256i c0 = a_is_col0 ? va_mem : x1;
-    const __m256i c1 = a_is_col0 ? x1 : va_mem;
-    {
-        __m256i y1 = _mm256_xor_si256(c1, _mm256_xor_si256(p, w));
-        if (accum) {
-            y1 = _mm256_xor_si256(y1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 1u * len + off)));
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 1u * len + off), y1);
-    }
-    {
-        __m256i y0 = _mm256_xor_si256(c0, _mm256_xor_si256(_mm256_xor_si256(p, q), w));
-        if (accum) {
-            y0 = _mm256_xor_si256(y0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp_u + 0u * len + off)));
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(bp_u + 0u * len + off), y0);
-    }
-}
-
-LYNX_NOINLINE std::size_t avx2_encode_rc2_xorconv1_32(
-    const uint8_t* const in_p[4][4],
-    uint8_t* const       bp_u[4],
-    std::size_t          len,
-    bool                 accum,
-    uint8_t              c,
-    uint8_t              b_c,
-    uint8_t              c_c,
-    uint8_t              d_c) noexcept {
-    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-    std::size_t off = 0u;
-    for (; len - off >= 32u; off += 32u) {
-        const lynx_internal::Gf8NibbleTables* tbl = &lynx_internal::kGf8Tables;
-#if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+r"(tbl));
-#endif
-        __m256i u10, x20, x30;
-        {
-            __m256i u01, c_v20, c_v30;
-            {
-                const __m256i lo_c = avx2_tbl_lo(tbl, c), hi_c = avx2_tbl_hi(tbl, c);
-                const __m256i va   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[1][0] + off));
-                const __m256i vb   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[0][1] + off));
-                const __m256i t    = avx2_mul_vec256(_mm256_xor_si256(va, vb), lo_c, hi_c, mask_0f);
-                u10   = _mm256_xor_si256(va, t);
-                u01   = _mm256_xor_si256(vb, t);
-                c_v20 = avx2_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][0] + off)), lo_c, hi_c, mask_0f);
-                c_v30 = avx2_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][0] + off)), lo_c, hi_c, mask_0f);
-            }
-#if defined(__GNUC__) || defined(__clang__)
-            asm volatile("" : "+r"(tbl));
-#endif
-            avx2_plane_32_xorconv1_slim_mem0(
-                bp_u[0], len, off, accum, in_p[0][0] + off, u01, c_v20, c_v30, true,
-                b_c, c_c, d_c, mask_0f);
-            x20 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][0] + off)), c_v20);
-            x30 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][0] + off)), c_v30);
-        }
-        {
-            __m256i c_v21;
-            {
-#if defined(__GNUC__) || defined(__clang__)
-                asm volatile("" : "+r"(tbl));
-#endif
-                const __m256i lo_c = avx2_tbl_lo(tbl, c), hi_c = avx2_tbl_hi(tbl, c);
-                const __m256i v21  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[2][1] + off));
-                c_v21              = avx2_mul_vec256(v21, lo_c, hi_c, mask_0f);
-                avx2_plane_32_xorconv1_2col(bp_u[2], len, off, accum, x20, _mm256_xor_si256(v21, c_v21), b_c, c_c, d_c, mask_0f);
-            }
-            __m256i c_v31;
-            {
-#if defined(__GNUC__) || defined(__clang__)
-                asm volatile("" : "+r"(tbl));
-#endif
-                const __m256i lo_c = avx2_tbl_lo(tbl, c), hi_c = avx2_tbl_hi(tbl, c);
-                const __m256i v31  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in_p[3][1] + off));
-                c_v31              = avx2_mul_vec256(v31, lo_c, hi_c, mask_0f);
-                avx2_plane_32_xorconv1_2col(bp_u[3], len, off, accum, x30, _mm256_xor_si256(v31, c_v31), b_c, c_c, d_c, mask_0f);
-            }
-#if defined(__GNUC__) || defined(__clang__)
-            asm volatile("" : "+r"(tbl));
-#endif
-            avx2_plane_32_xorconv1_slim_mem0(
-                bp_u[1], len, off, accum, in_p[1][1] + off, u10, c_v21, c_v31, false,
-                b_c, c_c, d_c, mask_0f);
-        }
-    }
-    return off;
-}
-
 inline void avx2_plane_32_rc4(
     uint8_t* bp_u, std::size_t len, std::size_t off, bool accum,
     __m256i v0, __m256i v1, __m256i v2, __m256i v3,
@@ -997,14 +803,10 @@ inline void avx2_plane_32_rc4(
     }
 }
 
-} // namespace
-
-LYNX_NOINLINE void clay_encode_group_q4_avx2(
-    const ClayEncodeGroupQ4Args* args) noexcept {
-    if (!args || args->len == 0u || args->real_cnt == 0u || args->real_cnt > 4u ||
-        args->alpha < 4u || args->dim_stride == 0u) {
-        return;
-    }
+template <std::size_t kGroupTileBytes>
+LYNX_NOINLINE void clay_encode_group_q4_avx2_impl(
+    const ClayEncodeGroupQ4Args*               args,
+    uint8_t (* const __restrict fb)[kGroupTileBytes]) noexcept {
     const std::size_t len      = args->len;
     const std::size_t sub_b    = args->subpacket_bytes;
     const uint32_t    alpha    = args->alpha;
@@ -1018,17 +820,6 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
     const __m256i     poly256  = _mm256_set1_epi8(0x1D);
     const __m256i     lo_c     = avx2_load_lo256(c);
     const __m256i     hi_c     = avx2_load_hi256(c);
-
-    constexpr std::size_t kStkTileBytes  = 64u;
-    constexpr std::size_t kFullTileBytes = 256u;
-    alignas(32) uint8_t fb_stk[12][kStkTileBytes];
-    const std::size_t kGroupTileBytes = (args->tile_scratch != nullptr) ? kFullTileBytes : kStkTileBytes;
-    uint8_t* fb[12];
-    for (uint32_t fi = 0u; fi < 12u; ++fi) {
-        fb[fi] = (args->tile_scratch != nullptr)
-                     ? (args->tile_scratch + static_cast<std::size_t>(fi) * kFullTileBytes)
-                     : fb_stk[fi];
-    }
     const bool     has_perm = ((args->slot_perm[0] | args->slot_perm[1] |
                                 args->slot_perm[2] | args->slot_perm[3]) != 0u);
     const uint32_t sp[4]    = {
@@ -1066,26 +857,6 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
     __m256i lo_B_h = zero256, hi_B_h = zero256, lo_C_h = zero256, hi_C_h = zero256, lo_D_h = zero256, hi_D_h = zero256;
     __m256i lo_d0_h = zero256, hi_d0_h = zero256, lo_d1_h = zero256, hi_d1_h = zero256;
     __m256i lo_d2_h = zero256, hi_d2_h = zero256, lo_d3_h = zero256, hi_d3_h = zero256;
-    bool    rc2_xc1_h = false;
-    uint8_t b_rc2_h = 0u, c_rc2_h = 0u, d_rc2_h = 0u;
-    if (real_cnt == 2u && avx2_is_xor_conv1(args->h_grp)) {
-        rc2_xc1_h = true;
-        const uint8_t c1 = static_cast<uint8_t>(c ^ 1u);
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            if (args->h_grp_c[r][2]  != avx2_gf8_byte(c,  args->h_grp[r][2]) ||
-                args->h_grp_c[r][3]  != avx2_gf8_byte(c,  args->h_grp[r][3]) ||
-                args->h_grp_c1[r][0] != avx2_gf8_byte(c1, args->h_grp[r][0]) ||
-                args->h_grp_c1[r][1] != avx2_gf8_byte(c1, args->h_grp[r][1])) {
-                rc2_xc1_h = false;
-                break;
-            }
-        }
-        if (rc2_xc1_h) {
-            b_rc2_h = static_cast<uint8_t>(args->h_grp[0][1] ^ args->h_grp[0][3]);
-            c_rc2_h = static_cast<uint8_t>(args->h_grp[0][2] ^ args->h_grp[0][3]);
-            d_rc2_h = args->h_grp[0][3];
-        }
-    }
     if (real_cnt == 4u && (len == 32u || len == 64u)) {
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint8_t or_v  = static_cast<uint8_t>(args->h_grp[r][0] | args->h_grp[r][1] | args->h_grp[r][2] | args->h_grp[r][3]);
@@ -1298,12 +1069,7 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
                     }
                 }
             } else {
-                std::size_t off = 0u;
-                if (rc2_xc1_h && len >= 32u) {
-                    off = avx2_encode_rc2_xorconv1_32(
-                        in_p, bp_u, len, accum, c, b_rc2_h, c_rc2_h, d_rc2_h);
-                }
-                for (; off < len; off += kGroupTileBytes) {
+                for (std::size_t off = 0u; off < len; off += kGroupTileBytes) {
                     const std::size_t tb = (len - off >= kGroupTileBytes) ? kGroupTileBytes : (len - off);
                     uint32_t fb_idx[4][4]{};
                     uint32_t fslot = 0u;
@@ -1373,6 +1139,28 @@ LYNX_NOINLINE void clay_encode_group_q4_avx2(
                 }
             }
     }
+}
+
+LYNX_NOINLINE void clay_encode_group_q4_avx2_stk64(
+    const ClayEncodeGroupQ4Args* args) noexcept {
+    alignas(32) uint8_t fb_stk[12][64u];
+    clay_encode_group_q4_avx2_impl<64u>(args, fb_stk);
+}
+
+} // namespace
+
+LYNX_NOINLINE void clay_encode_group_q4_avx2(
+    const ClayEncodeGroupQ4Args* args) noexcept {
+    if (!args || args->len == 0u || args->real_cnt == 0u || args->real_cnt > 4u ||
+        args->alpha < 4u || args->dim_stride == 0u) {
+        return;
+    }
+    if (args->tile_scratch != nullptr) {
+        clay_encode_group_q4_avx2_impl<256u>(
+            args, reinterpret_cast<uint8_t (*)[256u]>(args->tile_scratch));
+        return;
+    }
+    clay_encode_group_q4_avx2_stk64(args);
 }
 
 LYNX_NOINLINE void clay_uncouple_parity_q4_avx2(

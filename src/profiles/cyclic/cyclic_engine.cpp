@@ -1070,10 +1070,59 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
     detail::T16HelperPlaneRow* helper_planes = nullptr;
     void*                      sub_ws        = nullptr;
     size_t                     sub_ws_bytes  = 0u;
+    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
+
+    if (target_count == 1u) {
+        if (!detail::t16_carve_helper_planes_ws(
+                backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes, false)) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
+        const uint32_t t = targets_local[0];
+        const uint32_t g = t16_ext_group(t);
+        for (uint32_t j = 0u; j < kT16N; ++j) {
+            if (t16_ext_group(j) == g) {
+                memset(helper_planes[j], 0, sizeof(helper_planes[j]));
+            } else {
+                helper_planes[j][g] = nullptr;
+            }
+        }
+        for (size_t e = 0u; e < io_plan->exact_count; ++e) {
+            const lynx_range_t& er = io_plan->exact[e];
+            if (er.node == t) continue;
+            const bool is_peer = (t16_ext_group(er.node) == g);
+            const lynx_piece_t& mp = io_plan->map[e];
+            const uint8_t* exact_ptr =
+                static_cast<const uint8_t*>(source_buffers[mp.buffer].data) +
+                static_cast<size_t>(mp.buffer_off);
+            const uint64_t u_begin = (er.off == 0u) ? 0u : (1u + (er.off - 1u) / sb);
+            const uint64_t u_end   = (er.off + er.len) / sb;
+            if (is_peer) {
+                for (uint64_t u = u_begin; u < u_end && u < static_cast<uint64_t>(kT16Alpha); ++u) {
+                    helper_planes[er.node][static_cast<size_t>(u)] =
+                        exact_ptr + static_cast<size_t>(u * sb - er.off);
+                }
+            } else if (g >= u_begin && g < u_end) {
+                helper_planes[er.node][g] =
+                    exact_ptr + static_cast<size_t>(static_cast<uint64_t>(g) * sb - er.off);
+            }
+        }
+        for (uint32_t j = 0u; j < kT16N; ++j) {
+            if (j == t) continue;
+            if (t16_ext_group(j) == g) {
+                for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
+                    if (helper_planes[j][pl] == nullptr) return LYNX_BAD_SLICE;
+                }
+            } else if (helper_planes[j][g] == nullptr) {
+                return LYNX_BAD_SLICE;
+            }
+        }
+        return detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, out_targets[0],
+            sub_bytes, sub_ws, sub_ws_bytes, nullptr);
+    }
+
     if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes)) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
-    const uint64_t sb = static_cast<uint64_t>(sub_bytes);
     for (size_t e = 0u; e < io_plan->exact_count; ++e) {
         const lynx_range_t& er = io_plan->exact[e];
         const lynx_piece_t& mp = io_plan->map[e];
@@ -1086,24 +1135,6 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
             helper_planes[er.node][static_cast<size_t>(u)] =
                 exact_ptr + static_cast<size_t>(u * sb - er.off);
         }
-    }
-
-    if (target_count == 1u) {
-        const uint32_t t = targets_local[0];
-        const uint32_t g = t16_ext_group(t);
-        for (uint32_t j = 0u; j < kT16N; ++j) {
-            for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                const bool need = (j != t) && (t16_ext_group(j) == g || pl == g);
-                if (need && helper_planes[j][pl] == nullptr) {
-                    return LYNX_BAD_SLICE;
-                }
-                if (!need) {
-                    helper_planes[j][pl] = nullptr;
-                }
-            }
-        }
-        return detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, out_targets[0],
-            sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
 
     if (target_count >= 3u) {

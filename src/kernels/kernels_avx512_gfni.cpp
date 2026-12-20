@@ -770,100 +770,10 @@ inline void avx512_gfni_gf8_lincomb_chunk(
 /* Hoisted-Broadcast & In-Register GF(2^16) Micro-Kernels (0 ZMM spills)      */
 /* ========================================================================== */
 
-constexpr std::size_t kAvx512GfniGf16Row1Lane = 4096u; /* 8 KiB strip for rb==1 (< 48 KiB L1D, <= 8.6 KiB stack) */
-constexpr std::size_t kAvx512GfniGf16Row1Pad  = 4160u; /* 65*64B -> 0 4K aliasing */
-constexpr std::size_t kAvx512GfniGf16RxLane   = 1024u; /* 2 KiB strip for rb in {2,3} */
-constexpr std::size_t kAvx512GfniGf16RxPad    = 1088u; /* 17*64B  -> 0 4K aliasing */
-constexpr std::size_t kAvx512GfniGf16ColTile  = 64u;   /* <= 64 active cols per chunk for rb==4 */
+constexpr std::size_t kAvx512GfniGf16RxLane  = 1024u; /* 2 KiB strip for rb in {2,3} */
+constexpr std::size_t kAvx512GfniGf16RxPad   = 1088u; /* 17*64B  -> 0 4K aliasing */
+constexpr std::size_t kAvx512GfniGf16ColTile = 64u;   /* <= 64 active cols per chunk */
 
-
-/* 1-row x 4-col hoisted-broadcast fused GF(2^16) kernel (19 ZMMs -> 0 spills). */
-template <bool Init>
-LYNX_NOINLINE void avx512_gfni_gf16_row1_4col(
-    uint8_t*       alo,
-    uint8_t*       ahi,
-    const uint8_t* s0, uint8_t k0_0, uint8_t k1b_0, uint8_t k01_0,
-    const uint8_t* s1, uint8_t k0_1, uint8_t k1b_1, uint8_t k01_1,
-    const uint8_t* s2, uint8_t k0_2, uint8_t k1b_2, uint8_t k01_2,
-    const uint8_t* s3, uint8_t k0_3, uint8_t k1b_3, uint8_t k01_3,
-    std::size_t    vec_end) noexcept {
-    const __m512i deint = avx512_gfni_deint_mask512();
-    const __m512i v0_0 = avx512_gfni_bcast512(k0_0), v1_0 = avx512_gfni_bcast512(k1b_0), vm_0 = avx512_gfni_bcast512(k01_0);
-    const __m512i v0_1 = avx512_gfni_bcast512(k0_1), v1_1 = avx512_gfni_bcast512(k1b_1), vm_1 = avx512_gfni_bcast512(k01_1);
-    const __m512i v0_2 = avx512_gfni_bcast512(k0_2), v1_2 = avx512_gfni_bcast512(k1b_2), vm_2 = avx512_gfni_bcast512(k01_2);
-    const __m512i v0_3 = avx512_gfni_bcast512(k0_3), v1_3 = avx512_gfni_bcast512(k1b_3), vm_3 = avx512_gfni_bcast512(k01_3);
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
-        __m512i rl = Init ? _mm512_load_si512(alo + li) : _mm512_setzero_si512();
-        __m512i rh = Init ? _mm512_load_si512(ahi + li) : _mm512_setzero_si512();
-        {
-            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s0 + i),       deint);
-            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s0 + i + 64u), deint);
-            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
-            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
-            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_0, 0);
-            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_0, 0), 0x96);
-            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_0, 0), 0x96);
-        }
-        {
-            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s1 + i),       deint);
-            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s1 + i + 64u), deint);
-            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
-            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
-            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_1, 0);
-            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_1, 0), 0x96);
-            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_1, 0), 0x96);
-        }
-        {
-            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s2 + i),       deint);
-            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s2 + i + 64u), deint);
-            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
-            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
-            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_2, 0);
-            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_2, 0), 0x96);
-            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_2, 0), 0x96);
-        }
-        {
-            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s3 + i),       deint);
-            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s3 + i + 64u), deint);
-            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
-            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
-            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_3, 0);
-            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_3, 0), 0x96);
-            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_3, 0), 0x96);
-        }
-        _mm512_store_si512(alo + li, rl);
-        _mm512_store_si512(ahi + li, rh);
-    }
-}
-
-/* 1-row x 1-col hoisted-broadcast GF(2^16) kernel (9 ZMMs -> 0 spills). */
-template <bool Init>
-LYNX_NOINLINE void avx512_gfni_gf16_row1_1col(
-    uint8_t*       alo,
-    uint8_t*       ahi,
-    const uint8_t* src,
-    uint8_t        k0,
-    uint8_t        k1b,
-    uint8_t        k01,
-    std::size_t    vec_end) noexcept {
-    const __m512i deint = avx512_gfni_deint_mask512();
-    const __m512i v0 = avx512_gfni_bcast512(k0);
-    const __m512i v1 = avx512_gfni_bcast512(k1b);
-    const __m512i vm = avx512_gfni_bcast512(k01);
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
-        const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + i),       deint);
-        const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + i + 64u), deint);
-        const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
-        const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
-        const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0, 0);
-        const __m512i t1 = _mm512_gf2p8affine_epi64_epi8(x1, v1, 0);
-        const __m512i t2 = _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm, 0);
-        _mm512_store_si512(alo + li, Init ? _mm512_ternarylogic_epi32(_mm512_load_si512(alo + li), t0, t1, 0x96) : _mm512_xor_si512(t0, t1));
-        _mm512_store_si512(ahi + li, Init ? _mm512_ternarylogic_epi32(_mm512_load_si512(ahi + li), t0, t2, 0x96) : _mm512_xor_si512(t0, t2));
-    }
-}
-
-/* RB in {2, 3} x 1-col hoisted-broadcast L1D-hot GF(2^16) kernel (<= 16 ZMMs -> 0 spills, 0 4K aliasing). */
 template <std::size_t RB, bool Init>
 LYNX_NOINLINE void avx512_gfni_gf16_rx1_col(
     uint8_t*       l0, uint8_t* h0,
@@ -1034,8 +944,10 @@ LYNX_NOINLINE void avx512_gfni_gf16_batch_r23(
     uint8_t* const*       outputs,
     std::size_t           n,
     bool                  accumulate) noexcept {
-    constexpr std::size_t kStripBytes = kAvx512GfniGf16RxLane * 2u; /* 2048 B */
-    alignas(64) uint8_t acc[RB * 2u][kAvx512GfniGf16RxPad];
+    constexpr std::size_t kRxLane     = (RB == 2u) ? 2048u : kAvx512GfniGf16RxLane;
+    constexpr std::size_t kRxPad      = (RB == 2u) ? 2112u : kAvx512GfniGf16RxPad;
+    constexpr std::size_t kStripBytes = kRxLane * 2u; /* 4096 B for RB==2 (8,448 B stack), 2048 B for RB==3 (6,528 B stack) */
+    alignas(64) uint8_t acc[RB * 2u][kRxPad];
 
     for (std::size_t off = 0u; off < n; off += kStripBytes) {
         const std::size_t rem     = n - off;
@@ -1114,23 +1026,115 @@ static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_pure_gf8(
     gf8_lincomb_avx512_gfni(out_row, inputs, c8, cols, n, accumulate);
 }
 
-/* 1-row GF(2^16) 8 KiB strip-tiled hoisted-broadcast 4-col kernel (0 4K aliasing, 8.3 KiB stack). */
-static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_gf16_core(
+/* 1-row x 4-col hoisted-broadcast fused GF(2^16) kernel (19 ZMMs -> 0 spills). */
+template <bool Init>
+LYNX_NOINLINE void avx512_gfni_gf16_row1_4col(
+    uint8_t*       alo,
+    uint8_t*       ahi,
+    const uint8_t* s0, uint8_t k0_0, uint8_t k1b_0, uint8_t k01_0,
+    const uint8_t* s1, uint8_t k0_1, uint8_t k1b_1, uint8_t k01_1,
+    const uint8_t* s2, uint8_t k0_2, uint8_t k1b_2, uint8_t k01_2,
+    const uint8_t* s3, uint8_t k0_3, uint8_t k1b_3, uint8_t k01_3,
+    std::size_t    vec_end) noexcept {
+    const __m512i deint = avx512_gfni_deint_mask512();
+    const __m512i v0_0 = avx512_gfni_bcast512(k0_0), v1_0 = avx512_gfni_bcast512(k1b_0), vm_0 = avx512_gfni_bcast512(k01_0);
+    const __m512i v0_1 = avx512_gfni_bcast512(k0_1), v1_1 = avx512_gfni_bcast512(k1b_1), vm_1 = avx512_gfni_bcast512(k01_1);
+    const __m512i v0_2 = avx512_gfni_bcast512(k0_2), v1_2 = avx512_gfni_bcast512(k1b_2), vm_2 = avx512_gfni_bcast512(k01_2);
+    const __m512i v0_3 = avx512_gfni_bcast512(k0_3), v1_3 = avx512_gfni_bcast512(k1b_3), vm_3 = avx512_gfni_bcast512(k01_3);
+    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
+        __m512i rl = Init ? _mm512_loadu_si512(alo + li) : _mm512_setzero_si512();
+        __m512i rh = Init ? _mm512_load_si512(ahi + li)  : _mm512_setzero_si512();
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s0 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s0 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_0, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_0, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_0, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s1 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s1 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_1, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_1, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_1, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s2 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s2 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_2, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_2, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_2, 0), 0x96);
+        }
+        {
+            const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(s3 + i),       deint);
+            const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(s3 + i + 64u), deint);
+            const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+            const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+            const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0_3, 0);
+            rl = _mm512_ternarylogic_epi32(rl, t0, _mm512_gf2p8affine_epi64_epi8(x1, v1_3, 0), 0x96);
+            rh = _mm512_ternarylogic_epi32(rh, t0, _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm_3, 0), 0x96);
+        }
+        _mm512_storeu_si512(alo + li, rl);
+        _mm512_store_si512(ahi + li,  rh);
+    }
+}
+
+/* 1-row x 1-col hoisted-broadcast GF(2^16) kernel (9 ZMMs -> 0 spills). */
+template <bool Init>
+LYNX_NOINLINE void avx512_gfni_gf16_row1_1col(
+    uint8_t*       alo,
+    uint8_t*       ahi,
+    const uint8_t* src,
+    uint8_t        k0,
+    uint8_t        k1b,
+    uint8_t        k01,
+    std::size_t    vec_end) noexcept {
+    const __m512i deint = avx512_gfni_deint_mask512();
+    const __m512i v0 = avx512_gfni_bcast512(k0);
+    const __m512i v1 = avx512_gfni_bcast512(k1b);
+    const __m512i vm = avx512_gfni_bcast512(k01);
+    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
+        const __m512i a0 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + i),       deint);
+        const __m512i a1 = _mm512_shuffle_epi8(_mm512_loadu_si512(src + i + 64u), deint);
+        const __m512i x0 = _mm512_unpacklo_epi64(a0, a1);
+        const __m512i x1 = _mm512_unpackhi_epi64(a0, a1);
+        const __m512i t0 = _mm512_gf2p8affine_epi64_epi8(x0, v0, 0);
+        const __m512i t1 = _mm512_gf2p8affine_epi64_epi8(x1, v1, 0);
+        const __m512i t2 = _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(x0, x1), vm, 0);
+        if constexpr (Init) {
+            _mm512_storeu_si512(alo + li, _mm512_ternarylogic_epi32(_mm512_loadu_si512(alo + li), t0, t1, 0x96));
+            _mm512_store_si512(ahi + li,  _mm512_ternarylogic_epi32(_mm512_load_si512(ahi + li),  t0, t2, 0x96));
+        } else {
+            _mm512_storeu_si512(alo + li, _mm512_xor_si512(t0, t1));
+            _mm512_store_si512(ahi + li,  _mm512_xor_si512(t0, t2));
+        }
+    }
+}
+
+static LYNX_NOINLINE void avx512_gfni_gf16_row1_core(
     const uint16_t*       row,
     std::size_t           cols,
     const uint8_t* const* inputs,
     uint8_t*              out_row,
     std::size_t           n,
-    bool                  accumulate) noexcept {
-    constexpr std::size_t kStripBytes = kAvx512GfniGf16Row1Lane * 2u; /* 8192 B */
-    alignas(64) uint8_t acc[2][kAvx512GfniGf16Row1Pad];
-
-    for (std::size_t off = 0u; off < n; off += kStripBytes) {
+    bool                  accumulate,
+    uint8_t*              alo,
+    uint8_t*              ahi,
+    std::size_t           strip_bytes) noexcept {
+    for (std::size_t off = 0u; off < n; off += strip_bytes) {
         const std::size_t rem     = n - off;
-        const std::size_t len     = (rem < kStripBytes) ? rem : kStripBytes;
+        const std::size_t len     = (rem < strip_bytes) ? rem : strip_bytes;
         const std::size_t vec_end = len & ~std::size_t(127u);
 
         if (vec_end > 0u) {
+            uint8_t* const out = out_row + off;
+
             bool init = false;
             const uint8_t* sp[4];
             uint8_t ck0[4], ck1b[4], ck01[4];
@@ -1146,31 +1150,30 @@ static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_gf16_core(
                 ck01[cb] = static_cast<uint8_t>(k0 ^ k1);
                 ++cb;
                 if (cb == 4u) {
-                    if (init) avx512_gfni_gf16_row1_4col<true>(acc[0], acc[1], sp[0], ck0[0], ck1b[0], ck01[0], sp[1], ck0[1], ck1b[1], ck01[1], sp[2], ck0[2], ck1b[2], ck01[2], sp[3], ck0[3], ck1b[3], ck01[3], vec_end);
-                    else      avx512_gfni_gf16_row1_4col<false>(acc[0], acc[1], sp[0], ck0[0], ck1b[0], ck01[0], sp[1], ck0[1], ck1b[1], ck01[1], sp[2], ck0[2], ck1b[2], ck01[2], sp[3], ck0[3], ck1b[3], ck01[3], vec_end);
+                    if (init) avx512_gfni_gf16_row1_4col<true>(alo, ahi, sp[0], ck0[0], ck1b[0], ck01[0], sp[1], ck0[1], ck1b[1], ck01[1], sp[2], ck0[2], ck1b[2], ck01[2], sp[3], ck0[3], ck1b[3], ck01[3], vec_end);
+                    else      avx512_gfni_gf16_row1_4col<false>(alo, ahi, sp[0], ck0[0], ck1b[0], ck01[0], sp[1], ck0[1], ck1b[1], ck01[1], sp[2], ck0[2], ck1b[2], ck01[2], sp[3], ck0[3], ck1b[3], ck01[3], vec_end);
                     init = true;
                     cb = 0u;
                 }
             }
             for (std::size_t q = 0u; q < cb; ++q) {
-                if (init) avx512_gfni_gf16_row1_1col<true>(acc[0], acc[1], sp[q], ck0[q], ck1b[q], ck01[q], vec_end);
-                else      avx512_gfni_gf16_row1_1col<false>(acc[0], acc[1], sp[q], ck0[q], ck1b[q], ck01[q], vec_end);
+                if (init) avx512_gfni_gf16_row1_1col<true>(alo, ahi, sp[q], ck0[q], ck1b[q], ck01[q], vec_end);
+                else      avx512_gfni_gf16_row1_1col<false>(alo, ahi, sp[q], ck0[q], ck1b[q], ck01[q], vec_end);
                 init = true;
             }
-            uint8_t* const out = out_row + off;
             if (!init) {
                 if (!accumulate) std::memset(out, 0, vec_end);
             } else if (accumulate) {
                 for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
-                    const __m512i y0 = _mm512_load_si512(acc[0] + li);
-                    const __m512i y1 = _mm512_load_si512(acc[1] + li);
+                    const __m512i y0 = _mm512_load_si512(alo + li);
+                    const __m512i y1 = _mm512_load_si512(ahi + li);
                     _mm512_storeu_si512(out + i,       _mm512_xor_si512(_mm512_loadu_si512(out + i),       _mm512_unpacklo_epi8(y0, y1)));
                     _mm512_storeu_si512(out + i + 64u, _mm512_xor_si512(_mm512_loadu_si512(out + i + 64u), _mm512_unpackhi_epi8(y0, y1)));
                 }
             } else {
                 for (std::size_t i = 0u, li = 0u; i < vec_end; i += 128u, li += 64u) {
-                    const __m512i y0 = _mm512_load_si512(acc[0] + li);
-                    const __m512i y1 = _mm512_load_si512(acc[1] + li);
+                    const __m512i y0 = _mm512_load_si512(alo + li);
+                    const __m512i y1 = _mm512_load_si512(ahi + li);
                     _mm512_storeu_si512(out + i,       _mm512_unpacklo_epi8(y0, y1));
                     _mm512_storeu_si512(out + i + 64u, _mm512_unpackhi_epi8(y0, y1));
                 }
@@ -1183,7 +1186,19 @@ static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_gf16_core(
     }
 }
 
-/* Zero-array wrapper: dispatches pure embedded GF(2^8) rows BEFORE allocating the 8.3 KiB GF(2^16) acc frame. */
+static LYNX_NOINLINE void avx512_gfni_gf16_batch_row1_stream(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           n,
+    bool                  accumulate) noexcept {
+    constexpr std::size_t kRow1Pad = 4160u; /* 65 * 64 B -> 0 4K aliasing */
+    alignas(64) uint8_t acc_buf[2u * kRow1Pad]; /* 8,320 B total stack */
+    avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, accumulate, acc_buf, acc_buf + kRow1Pad, 8192u);
+}
+
+/* Zero-array wrapper: dispatches pure embedded GF(2^8) rows BEFORE allocating any GF(2^16) frame. */
 LYNX_NOINLINE void avx512_gfni_gf16_batch_row1(
     const uint16_t*       row,
     std::size_t           cols,
@@ -1203,8 +1218,9 @@ LYNX_NOINLINE void avx512_gfni_gf16_batch_row1(
             avx512_gfni_gf16_batch_row1_pure_gf8(row, cols, inputs, out_row, n, accumulate);
             return;
         }
+
     }
-    avx512_gfni_gf16_batch_row1_gf16_core(row, cols, inputs, out_row, n, accumulate);
+    avx512_gfni_gf16_batch_row1_stream(row, cols, inputs, out_row, n, accumulate);
 }
 
 /* ========================================================================== */
@@ -1583,7 +1599,7 @@ LYNX_NOINLINE void xor_multi_region_avx512_gfni(
         return;
     }
     constexpr std::size_t kXorStrip = 4096u;
-    if (src_count <= 8u && bytes <= kXorStrip) {
+    if (src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
         avx512_gfni_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
         return;
     }
@@ -2089,7 +2105,7 @@ LYNX_NOINLINE void gf16_muladd_avx512_gfni(
     avx512_gfni_gf16_tail(dst, src, k0, k1b, k01, i, n, true);
 }
 
-/* 4-row in-register accumulator over 4 KiB strips (non-inlined so rows==1 pays 0 B for ck[64][12]). */
+/* 4-row in-register accumulator over 4 KiB strips (ck[64][12] hoisted across strips for cols <= 64). */
 LYNX_NOINLINE void avx512_gfni_gf16_batch_r4(
     const uint16_t*       matrix,
     std::size_t           r,
@@ -2099,6 +2115,52 @@ LYNX_NOINLINE void avx512_gfni_gf16_batch_r4(
     std::size_t           n,
     bool                  accumulate) noexcept {
     constexpr std::size_t kStripBytes = 4096u;
+    const uint8_t* active_srcs[kAvx512GfniGf16ColTile];
+    uint64_t       ck[kAvx512GfniGf16ColTile][12];
+
+    if (cols <= kAvx512GfniGf16ColTile) {
+        std::size_t active_col[kAvx512GfniGf16ColTile];
+        std::size_t cnt = 0u;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            uint16_t mask_nz = 0u;
+            for (std::size_t j = 0u; j < 4u; ++j) {
+                const uint16_t cf = matrix[(r + j) * cols + c];
+                mask_nz = static_cast<uint16_t>(mask_nz | cf);
+                const uint8_t a0 = static_cast<uint8_t>(cf & 0xFFu);
+                const uint8_t a1 = static_cast<uint8_t>((cf >> 8u) & 0xFFu);
+                ck[cnt][3u * j + 0u] = kGf8Tables.mul_mat_11d[a0];
+                ck[cnt][3u * j + 1u] = kGf8Tables.mul_mat_11d[kGf8Tables.x20[a1]];
+                ck[cnt][3u * j + 2u] = kGf8Tables.mul_mat_11d[static_cast<uint8_t>(a0 ^ a1)];
+            }
+            if (mask_nz == 0u) continue;
+            active_col[cnt++] = c;
+        }
+        if (cnt == 0u) {
+            if (!accumulate) {
+                for (std::size_t j = 0u; j < 4u; ++j) std::memset(outputs[r + j], 0, n);
+            }
+            return;
+        }
+        for (std::size_t off = 0u; off < n; off += kStripBytes) {
+            const std::size_t rem    = n - off;
+            const std::size_t len    = (rem < kStripBytes) ? rem : kStripBytes;
+            const std::size_t vec128 = len & ~std::size_t(127u);
+            uint8_t* outs[4] = {outputs[r] + off, outputs[r + 1u] + off,
+                                outputs[r + 2u] + off, outputs[r + 3u] + off};
+            if (vec128 > 0u) {
+                for (std::size_t i = 0u; i < cnt; ++i) {
+                    active_srcs[i] = inputs[active_col[i]] + off;
+                }
+                if (accumulate) avx512_gfni_gf16_reg4x1<true>(outs, active_srcs, ck, cnt, vec128);
+                else            avx512_gfni_gf16_reg4x1<false>(outs, active_srcs, ck, cnt, vec128);
+            }
+            if (vec128 < len) {
+                avx512_gfni_gf16_matvec_tail(matrix, r, 4u, cols, inputs, outputs, off + vec128, len - vec128, accumulate);
+            }
+        }
+        return;
+    }
+
     for (std::size_t off = 0u; off < n; off += kStripBytes) {
         const std::size_t rem    = n - off;
         const std::size_t len    = (rem < kStripBytes) ? rem : kStripBytes;
@@ -2109,9 +2171,7 @@ LYNX_NOINLINE void avx512_gfni_gf16_batch_r4(
         if (vec128 > 0u) {
             bool acc_chunk   = accumulate;
             bool any_written = false;
-            const uint8_t* active_srcs[kAvx512GfniGf16ColTile];
-            uint64_t ck[kAvx512GfniGf16ColTile][12];
-            std::size_t cnt = 0u;
+            std::size_t cnt  = 0u;
 
             for (std::size_t c = 0u; c < cols; ++c) {
                 uint16_t mask_nz = 0u;
@@ -2514,6 +2574,34 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_tail(
 
 } // namespace
 
+LYNX_NOINLINE void gf16_row1_ws_avx512_gfni(
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           bytes,
+    uint8_t*              ws64) noexcept {
+    const std::size_t n = bytes & ~std::size_t(1u);
+    if (n == 0u) return;
+    if (cols == 0u) { std::memset(out_row, 0, n); return; }
+    if (n < 128u) {
+        uint8_t* oarr[1] = {out_row};
+        avx512_gfni_gf16_matvec_tail(row, 0u, 1u, cols, inputs, oarr, 0u, n, false);
+        return;
+    }
+    if (cols <= 64u) {
+        bool pure_gf8 = true;
+        for (std::size_t c = 0u; c < cols; ++c) {
+            if ((row[c] >> 8u) != 0u) { pure_gf8 = false; break; }
+        }
+        if (pure_gf8) {
+            avx512_gfni_gf16_batch_row1_pure_gf8(row, cols, inputs, out_row, n, false);
+            return;
+        }
+    }
+    avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, false, ws64, ws64 + 8448u, 16384u);
+}
+
 LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
     const uint16_t*       matrix,
     std::size_t           rows,
@@ -2552,7 +2640,7 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
      * - For all wider codes, sub-4 KiB shards, or spans > 32 KiB, route through
      *   avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when n <= kStrip16, or L1/L2 strip-tiled
      *   xor_multi_region + hoisted-ZMM gf16_mul_add_batch at kStrip16 = 32/16/8 KiB). */
-    const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) && (n <= 32768u);
+    const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) && ((total_k + num_groups + rows) * n <= 65536u);
     if (!single_pass_fused) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
         avx512_gfni_lrc_gf16_strip_batch(
@@ -3470,6 +3558,9 @@ namespace {
 
 /* 1-pass zero-RMW hoisted-ZMM (12,2,2) LRC encoder (24 matrix ZMMs + 5 working ZMMs = 29 ZMMs, 0 spills!). */
 template <bool AccGlob>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 LYNX_NOINLINE void avx512_gfni_lrc_12_2_2_1pass(
     const uint8_t*        mat,
     const uint8_t* const* din,
@@ -3530,9 +3621,12 @@ LYNX_NOINLINE void avx512_gfni_lrc_12_2_2_1pass(
     }
 }
 
-/* 16-column, 2-group, 2-row fused LRC GF(2^8) kernel (64 B step): columns 0..7 in 16 hoisted ZMMs,
- * columns 8..15 packed into 2 hoisted ZMMs via valignq + vpbroadcastq (18 hoisted ZMMs, 0 ZMM spills). */
+/* 16-column, 2-group, 2-row fused LRC GF(2^8) kernel (64 B step): columns 0..9 in 20 hoisted ZMMs,
+ * columns 10..15 via zero-shuffle broadcasts (25 ZMMs peak, 0 ZMM spills, 0 valignq shuffle bottleneck). */
 template <bool kDoLocals, bool kAccGlob>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((aligned(64)))
+#endif
 LYNX_NOINLINE void avx512_gfni_lrc_16_2_rowpair_64b(
     const uint8_t*        r0_mat,
     const uint8_t*        r1_mat,
@@ -3551,29 +3645,44 @@ LYNX_NOINLINE void avx512_gfni_lrc_16_2_rowpair_64b(
     const __m512i m0_5 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[5]]));
     const __m512i m0_6 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[6]]));
     const __m512i m0_7 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[7]]));
+    const __m512i m0_8  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[8]]));
+    const __m512i m0_9  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[9]]));
+    const __m512i m0_10 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[10]]));
+    const __m512i m0_11 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r0_mat[11]]));
 
-    const __m512i m1_0 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[0]]));
-    const __m512i m1_1 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[1]]));
-    const __m512i m1_2 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[2]]));
-    const __m512i m1_3 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[3]]));
-    const __m512i m1_4 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[4]]));
-    const __m512i m1_5 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[5]]));
-    const __m512i m1_6 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[6]]));
-    const __m512i m1_7 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[7]]));
+    const __m512i m1_0  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[0]]));
+    const __m512i m1_1  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[1]]));
+    const __m512i m1_2  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[2]]));
+    const __m512i m1_3  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[3]]));
+    const __m512i m1_4  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[4]]));
+    const __m512i m1_5  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[5]]));
+    const __m512i m1_6  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[6]]));
+    const __m512i m1_7  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[7]]));
+    const __m512i m1_8  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[8]]));
+    const __m512i m1_9  = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[9]]));
+    const __m512i m1_10 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[10]]));
+    const __m512i m1_11 = _mm512_set1_epi64(static_cast<int64_t>(tbl[r1_mat[11]]));
 
-    /* Pack cols 8..15 into 2 hoisted ZMMs (16 + 2 = 18 hoisted ZMMs total -> 0 spills on GCC-13 & Clang-20 -O3!). */
-    const __m512i pack0_init = _mm512_set_epi64(
-        static_cast<long long>(tbl[r0_mat[15]]), static_cast<long long>(tbl[r0_mat[14]]),
-        static_cast<long long>(tbl[r0_mat[13]]), static_cast<long long>(tbl[r0_mat[12]]),
-        static_cast<long long>(tbl[r0_mat[11]]), static_cast<long long>(tbl[r0_mat[10]]),
-        static_cast<long long>(tbl[r0_mat[9]]),  static_cast<long long>(tbl[r0_mat[8]]));
-    const __m512i pack1_init = _mm512_set_epi64(
-        static_cast<long long>(tbl[r1_mat[15]]), static_cast<long long>(tbl[r1_mat[14]]),
-        static_cast<long long>(tbl[r1_mat[13]]), static_cast<long long>(tbl[r1_mat[12]]),
-        static_cast<long long>(tbl[r1_mat[11]]), static_cast<long long>(tbl[r1_mat[10]]),
-        static_cast<long long>(tbl[r1_mat[9]]),  static_cast<long long>(tbl[r1_mat[8]]));
+    alignas(64) const int64_t c_tail[8] = {
+        static_cast<int64_t>(tbl[r0_mat[12]]), static_cast<int64_t>(tbl[r0_mat[13]]),
+        static_cast<int64_t>(tbl[r1_mat[12]]), static_cast<int64_t>(tbl[r1_mat[13]]),
+        static_cast<int64_t>(tbl[r0_mat[14]]), static_cast<int64_t>(tbl[r0_mat[15]]),
+        static_cast<int64_t>(tbl[r1_mat[14]]), static_cast<int64_t>(tbl[r1_mat[15]]),
+    };
+
+    auto bcast_tail = [](const int64_t* ptr) noexcept -> __m512i {
+        __m128i x = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr));
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+v"(x));
+#endif
+        return _mm512_broadcastq_epi64(x);
+    };
 
     for (std::size_t off = off_beg; off < off_end; off += 64u) {
+        const int64_t* cp = c_tail;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(cp) : : "memory");
+#endif
         __m512i a = _mm512_loadu_si512(data_in[0] + off);
         __m512i b = _mm512_loadu_si512(data_in[1] + off);
         __m512i loc = kDoLocals ? _mm512_xor_si512(a, b) : _mm512_setzero_si512();
@@ -3600,37 +3709,28 @@ LYNX_NOINLINE void avx512_gfni_lrc_16_2_rowpair_64b(
         g0 = _mm512_ternarylogic_epi32(g0, _mm512_gf2p8affine_epi64_epi8(a, m0_6, 0), _mm512_gf2p8affine_epi64_epi8(b, m0_7, 0), 0x96);
         g1 = _mm512_ternarylogic_epi32(g1, _mm512_gf2p8affine_epi64_epi8(a, m1_6, 0), _mm512_gf2p8affine_epi64_epi8(b, m1_7, 0), 0x96);
 
-        __m512i p0 = pack0_init;
-        __m512i p1 = pack1_init;
-        LYNX_FORCE_VEC_REG(p0);
-        LYNX_FORCE_VEC_REG(p1);
-
         a = _mm512_loadu_si512(data_in[8] + off); b = _mm512_loadu_si512(data_in[9] + off);
         if constexpr (kDoLocals) loc = _mm512_xor_si512(a, b);
-        g0 = _mm512_ternarylogic_epi32(g0,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(p0)), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 1))), 0), 0x96);
-        g1 = _mm512_ternarylogic_epi32(g1,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(p1)), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 1))), 0), 0x96);
+        g0 = _mm512_ternarylogic_epi32(g0, _mm512_gf2p8affine_epi64_epi8(a, m0_8, 0), _mm512_gf2p8affine_epi64_epi8(b, m0_9, 0), 0x96);
+        g1 = _mm512_ternarylogic_epi32(g1, _mm512_gf2p8affine_epi64_epi8(a, m1_8, 0), _mm512_gf2p8affine_epi64_epi8(b, m1_9, 0), 0x96);
 
         a = _mm512_loadu_si512(data_in[10] + off); b = _mm512_loadu_si512(data_in[11] + off);
         if constexpr (kDoLocals) loc = _mm512_ternarylogic_epi32(loc, a, b, 0x96);
         g0 = _mm512_ternarylogic_epi32(g0,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 2))), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 3))), 0), 0x96);
+            _mm512_gf2p8affine_epi64_epi8(a, m0_10, 0),
+            _mm512_gf2p8affine_epi64_epi8(b, m0_11, 0), 0x96);
         g1 = _mm512_ternarylogic_epi32(g1,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 2))), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 3))), 0), 0x96);
+            _mm512_gf2p8affine_epi64_epi8(a, m1_10, 0),
+            _mm512_gf2p8affine_epi64_epi8(b, m1_11, 0), 0x96);
 
         a = _mm512_loadu_si512(data_in[12] + off); b = _mm512_loadu_si512(data_in[13] + off);
         if constexpr (kDoLocals) loc = _mm512_ternarylogic_epi32(loc, a, b, 0x96);
         g0 = _mm512_ternarylogic_epi32(g0,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 4))), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 5))), 0), 0x96);
+            _mm512_gf2p8affine_epi64_epi8(a, bcast_tail(&cp[0]), 0),
+            _mm512_gf2p8affine_epi64_epi8(b, bcast_tail(&cp[1]), 0), 0x96);
         g1 = _mm512_ternarylogic_epi32(g1,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 4))), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 5))), 0), 0x96);
+            _mm512_gf2p8affine_epi64_epi8(a, bcast_tail(&cp[2]), 0),
+            _mm512_gf2p8affine_epi64_epi8(b, bcast_tail(&cp[3]), 0), 0x96);
 
         a = _mm512_loadu_si512(data_in[14] + off); b = _mm512_loadu_si512(data_in[15] + off);
         if constexpr (kDoLocals) {
@@ -3638,11 +3738,11 @@ LYNX_NOINLINE void avx512_gfni_lrc_16_2_rowpair_64b(
             _mm512_storeu_si512(local_out[1] + off, loc);
         }
         g0 = _mm512_ternarylogic_epi32(g0,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 6))), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p0, p0, 7))), 0), 0x96);
+            _mm512_gf2p8affine_epi64_epi8(a, bcast_tail(&cp[4]), 0),
+            _mm512_gf2p8affine_epi64_epi8(b, bcast_tail(&cp[5]), 0), 0x96);
         g1 = _mm512_ternarylogic_epi32(g1,
-            _mm512_gf2p8affine_epi64_epi8(a, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 6))), 0),
-            _mm512_gf2p8affine_epi64_epi8(b, _mm512_broadcastq_epi64(_mm512_castsi512_si128(_mm512_alignr_epi64(p1, p1, 7))), 0), 0x96);
+            _mm512_gf2p8affine_epi64_epi8(a, bcast_tail(&cp[6]), 0),
+            _mm512_gf2p8affine_epi64_epi8(b, bcast_tail(&cp[7]), 0), 0x96);
 
         _mm512_storeu_si512(g0_out + off, g0);
         _mm512_storeu_si512(g1_out + off, g1);

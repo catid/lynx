@@ -399,6 +399,54 @@ bool gf16_lrc_fused_encode_fast(
     return false;
 }
 
+bool gf16_row1_ws_fast(
+    LynxCpuIsa            isa,
+    const uint16_t*       row,
+    std::size_t           cols,
+    const uint8_t* const* inputs,
+    uint8_t*              out_row,
+    std::size_t           bytes,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS) || defined(LYNX_HAS_AVX512_KERNELS) || defined(LYNX_HAS_AVX2_KERNELS)
+    constexpr std::size_t kNeedBytes = 1792u + 8448u + 8256u;
+    if (ws == nullptr || bytes <= 8192u || ws_bytes < kNeedBytes + 64u) {
+        return false;
+    }
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ws);
+    const std::uintptr_t a = (u + 63u) & ~std::uintptr_t(63u);
+    const std::size_t pad  = static_cast<std::size_t>(a - u);
+    if (pad >= ws_bytes || (ws_bytes - pad) < kNeedBytes) {
+        return false;
+    }
+    const std::uintptr_t o = reinterpret_cast<std::uintptr_t>(out_row);
+    if (o < a + kNeedBytes && a < o + bytes) {
+        return false;
+    }
+    uint8_t* const ws64 = reinterpret_cast<uint8_t*>(a + 1792u);
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+    if (isa == LYNX_ISA_AVX512_GFNI) {
+        gf16_row1_ws_avx512_gfni(row, cols, inputs, out_row, bytes, ws64);
+        return true;
+    }
+#endif
+#if defined(LYNX_HAS_AVX512_KERNELS)
+    if (isa == LYNX_ISA_AVX512 && bytes > 65536u) {
+        gf16_row1_ws_avx512(row, cols, inputs, out_row, bytes, ws64);
+        return true;
+    }
+#endif
+#if defined(LYNX_HAS_AVX2_KERNELS)
+    if (isa == LYNX_ISA_AVX2 && bytes > 65536u) {
+        gf16_row1_ws_avx2(row, cols, inputs, out_row, bytes, ws64);
+        return true;
+    }
+#endif
+#endif
+    (void)isa; (void)row; (void)cols; (void)inputs; (void)out_row; (void)bytes; (void)ws; (void)ws_bytes;
+    return false;
+}
+
 void xor_dispatch(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept {
     active_kernel_table().xor_acc(dst, src, bytes);
 }

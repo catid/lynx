@@ -397,19 +397,21 @@ LynxResult verify_scalar_lrc(
 }
 
 /* General multi-loss scalar LRC decoder (alpha == 1; handles GF8, GF16, GF32). */
-struct ScalarDecodeCtx {
+template <uint32_t MaxNodes, uint32_t MaxGroups>
+struct ScalarDecodeCtxT {
     const LrcPlan*        plan;
     const uint8_t* const* helper_packets;
     uint8_t* const*       out_recovered;
     std::size_t           shard_bytes;
     uint8_t*              ws;
+    std::size_t           ws_avail;
     uint32_t              glob_ecnt;
     uint32_t              excess_total;
     uint32_t              surv_row_cnt;
     uint32_t              multi_grp_cnt;
     uint32_t              m;
-    uint16_t              erased_to_out[kLrcMaxNodes];
-    uint16_t              grp_piv[kLrcMaxGroups];
+    uint16_t              erased_to_out[MaxNodes];
+    uint16_t              grp_piv[MaxGroups];
     uint16_t              multi_grp_unk[kLrcMaxGlobalR][kLrcMaxGlobalR];
     uint16_t              glob_erased[kLrcMaxGlobalR];
     uint16_t              surv_rows[kLrcMaxGlobalR];
@@ -417,41 +419,54 @@ struct ScalarDecodeCtx {
     uint16_t              unk_nodes[kLrcMaxGlobalR];
     uint16_t              unk_pivots[kLrcMaxGlobalR];
     uint16_t              chosen_rows[kLrcMaxGlobalR];
-    uint8_t               is_erased[kLrcMaxNodes];
-    uint8_t               grp_ecnt[kLrcMaxGroups];
+    uint8_t               is_erased[MaxNodes];
+    uint8_t               grp_ecnt[MaxGroups];
     union {
         uint8_t           u8[64];
         uint16_t          u16[64];
     } inv;
 };
 
-struct alignas(64) ScalarDecodeScratch {
-    ScalarDecodeCtx ctx;
-    const uint8_t*  ptrs[kLrcMaxNodes + kLrcMaxGlobalR];
-    const uint8_t*  data_ptrs[kLrcMaxNodes];
-    uint16_t        active_src[kLrcMaxNodes + kLrcMaxGlobalR];
+template <uint32_t MaxNodes, uint32_t MaxGroups>
+struct alignas(64) ScalarDecodeScratchT {
+    static constexpr uint32_t kMaxNodes  = MaxNodes;
+    static constexpr uint32_t kMaxGroups = MaxGroups;
+    static constexpr uint32_t kRowCap    = MaxNodes + kLrcMaxGlobalR;
+
+    ScalarDecodeCtxT<MaxNodes, MaxGroups> ctx;
+    const uint8_t*                        ptrs[kRowCap];
+    const uint8_t*                        data_ptrs[MaxNodes];
+    uint16_t                              active_src[kRowCap];
     union {
-        uint8_t     m8[4u * (kLrcMaxNodes + kLrcMaxGlobalR)];
-        uint16_t    m16[4u * (kLrcMaxNodes + kLrcMaxGlobalR)];
+        uint8_t                           m8[4u * kRowCap];
+        uint16_t                          m16[4u * kRowCap];
     } mat;
 };
+
+using ScalarDecodeCtx       = ScalarDecodeCtxT<kLrcMaxNodes, kLrcMaxGroups>;
+using ScalarDecodeScratch   = ScalarDecodeScratchT<kLrcMaxNodes, kLrcMaxGroups>;
+using ScalarDecodeScratch64 = ScalarDecodeScratchT<64u, 16u>;
+
 static_assert((sizeof(ScalarDecodeScratch) % 64u) == 0u, "ScalarDecodeScratch must be 64B-aligned");
 static_assert(sizeof(ScalarDecodeScratch) <= 12288u, "ScalarDecodeScratch must fit kDecodeMetaScratchBytes");
+static_assert(sizeof(ScalarDecodeScratch64) <= 2688u, "ScalarDecodeScratch64 must stay compact on L1D stack");
 
-inline const uint8_t* scalar_ctx_node_ptr(const ScalarDecodeCtx& ctx, uint32_t nd) noexcept {
+template <typename CtxT>
+inline const uint8_t* scalar_ctx_node_ptr(const CtxT& ctx, uint32_t nd) noexcept {
     const uint16_t out_idx = ctx.erased_to_out[nd];
     return (out_idx != UINT16_MAX) ? ctx.out_recovered[out_idx] : ctx.helper_packets[nd];
 }
 
-LYNX_NOINLINE bool scalar_solve_reduced_matrix(ScalarDecodeCtx& ctx) noexcept {
+template <typename CtxT>
+LYNX_NOINLINE bool scalar_solve_reduced_matrix(CtxT& ctx) noexcept {
     const LrcPlan* const plan = ctx.plan;
     if (ctx.surv_row_cnt < ctx.excess_total) {
         return false;
     }
     uint32_t m = 0u;
     for (uint32_t mg = 0u; mg < ctx.multi_grp_cnt; ++mg) {
-        const uint32_t g   = ctx.multi_grps[mg];
-        const uint16_t piv = ctx.grp_piv[g];
+        const uint32_t g    = ctx.multi_grps[mg];
+        const uint16_t piv  = ctx.grp_piv[g];
         const uint32_t ucnt = static_cast<uint32_t>(ctx.grp_ecnt[g] - 1u);
         for (uint32_t u = 0u; u < ucnt; ++u) {
             ctx.unk_nodes[m]  = ctx.multi_grp_unk[mg][u];
@@ -520,10 +535,11 @@ LYNX_NOINLINE bool scalar_solve_reduced_matrix(ScalarDecodeCtx& ctx) noexcept {
     return false;
 }
 
+template <typename ScratchT>
 LYNX_NOINLINE void scalar_stage13_fused_gf8_16(
-    ScalarDecodeScratch& sc,
-    const KernelTable&   kt) noexcept {
-    ScalarDecodeCtx& ctx = sc.ctx;
+    ScratchT&          sc,
+    const KernelTable& kt) noexcept {
+    auto& ctx = sc.ctx;
     const LrcPlan* const plan = ctx.plan;
     for (uint32_t g = 0u; g < plan->l; ++g) {
         if (ctx.grp_ecnt[g] == 1u) {
@@ -591,10 +607,11 @@ LYNX_NOINLINE void scalar_stage13_fused_gf8_16(
     }
 }
 
+template <typename ScratchT>
 LYNX_NOINLINE void scalar_stage1_singleton_xor(
-    ScalarDecodeScratch& sc,
-    const KernelTable&   kt) noexcept {
-    ScalarDecodeCtx& ctx = sc.ctx;
+    ScratchT&          sc,
+    const KernelTable& kt) noexcept {
+    auto& ctx = sc.ctx;
     const LrcPlan* const plan = ctx.plan;
     const uint8_t** const srcs = sc.ptrs;
     for (uint32_t g = 0u; g < plan->l; ++g) {
@@ -623,10 +640,12 @@ LYNX_NOINLINE void scalar_stage1_singleton_xor(
 
 constexpr uint16_t kScalarLocSumTag = 0x8000u;
 
+template <typename ScratchT>
 LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
-    ScalarDecodeScratch& sc,
-    const KernelTable&   kt) noexcept {
-    const ScalarDecodeCtx& ctx = sc.ctx;
+    ScratchT&          sc,
+    const KernelTable& kt) noexcept {
+    static constexpr uint32_t kRowCap = ScratchT::kRowCap;
+    const auto& ctx = sc.ctx;
     const LrcPlan* const plan = ctx.plan;
     const uint32_t m = ctx.m;
     uint16_t* const active_src = sc.active_src;
@@ -654,7 +673,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
         if (any != 0u) {
             active_src[n_src] = static_cast<uint16_t>(d);
             for (uint32_t u = 0u; u < m; ++u) {
-                fused8[u * 264u + n_src] = col_v[u];
+                fused8[u * kRowCap + n_src] = col_v[u];
             }
             ++n_src;
         }
@@ -663,7 +682,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
         const uint32_t gnd = plan->k + plan->l + ctx.chosen_rows[ri];
         active_src[n_src] = static_cast<uint16_t>(gnd);
         for (uint32_t u = 0u; u < m; ++u) {
-            fused8[u * 264u + n_src] = ctx.inv.u8[u * m + ri];
+            fused8[u * kRowCap + n_src] = ctx.inv.u8[u * m + ri];
         }
         ++n_src;
     }
@@ -686,13 +705,13 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
         if (any != 0u) {
             active_src[n_src] = static_cast<uint16_t>(kScalarLocSumTag | mg);
             for (uint32_t u = 0u; u < m; ++u) {
-                fused8[u * 264u + n_src] = col_v[u];
+                fused8[u * kRowCap + n_src] = col_v[u];
             }
             ++n_src;
         }
     }
     for (uint32_t u = 1u; u < m; ++u) {
-        std::memmove(&fused8[u * n_src], &fused8[u * 264u], n_src);
+        std::memmove(&fused8[u * n_src], &fused8[u * kRowCap], n_src);
     }
 
     uint8_t* unk_base[kLrcMaxGlobalR];
@@ -765,10 +784,12 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
     }
 }
 
+template <typename ScratchT>
 LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
-    ScalarDecodeScratch& sc,
-    const KernelTable&   kt) noexcept {
-    const ScalarDecodeCtx& ctx = sc.ctx;
+    ScratchT&          sc,
+    const KernelTable& kt) noexcept {
+    static constexpr uint32_t kRowCap = ScratchT::kRowCap;
+    const auto& ctx = sc.ctx;
     const LrcPlan* const plan = ctx.plan;
     const uint32_t m = ctx.m;
     uint16_t* const active_src = sc.active_src;
@@ -796,7 +817,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
         if (any != 0u) {
             active_src[n_src] = static_cast<uint16_t>(d);
             for (uint32_t u = 0u; u < m; ++u) {
-                fused16[u * 264u + n_src] = col_v[u];
+                fused16[u * kRowCap + n_src] = col_v[u];
             }
             ++n_src;
         }
@@ -805,7 +826,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
         const uint32_t gnd = plan->k + plan->l + ctx.chosen_rows[ri];
         active_src[n_src] = static_cast<uint16_t>(gnd);
         for (uint32_t u = 0u; u < m; ++u) {
-            fused16[u * 264u + n_src] = ctx.inv.u16[u * m + ri];
+            fused16[u * kRowCap + n_src] = ctx.inv.u16[u * m + ri];
         }
         ++n_src;
     }
@@ -828,13 +849,13 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
         if (any != 0u) {
             active_src[n_src] = static_cast<uint16_t>(kScalarLocSumTag | mg);
             for (uint32_t u = 0u; u < m; ++u) {
-                fused16[u * 264u + n_src] = col_v[u];
+                fused16[u * kRowCap + n_src] = col_v[u];
             }
             ++n_src;
         }
     }
     for (uint32_t u = 1u; u < m; ++u) {
-        std::memmove(&fused16[u * n_src], &fused16[u * 264u], static_cast<std::size_t>(n_src) * sizeof(uint16_t));
+        std::memmove(&fused16[u * n_src], &fused16[u * kRowCap], static_cast<std::size_t>(n_src) * sizeof(uint16_t));
     }
 
     uint8_t* unk_base[kLrcMaxGlobalR];
@@ -896,7 +917,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                 std::memset(out_strip[u], 0, len);
             }
         } else if (single_gf16_stream) {
-            uint8_t* dst = out_strip[0];
+            uint8_t* const dst = out_strip[0];
             if (fused16[0] == 1u) {
                 std::memcpy(dst, ptrs[0], len);
             } else {
@@ -911,7 +932,11 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                 }
             }
         } else {
-            kt.gf16_matvec(fused16, m, n_src, ptrs, out_strip, len, false);
+            const std::size_t used_ws = static_cast<std::size_t>(ctx.multi_grp_cnt) * strip_stride;
+            const std::size_t rem_ws  = (ctx.ws != nullptr && used_ws < ctx.ws_avail) ? (ctx.ws_avail - used_ws) : 0u;
+            if (m != 1u || !gf16_row1_ws_fast(kt.isa, fused16, n_src, ptrs, out_strip[0], len, ctx.ws + used_ws, rem_ws)) {
+                kt.gf16_mul_add_batch(fused16, m, n_src, ptrs, out_strip, len, false);
+            }
         }
 
         for (uint32_t mg = 0u; mg < ctx.multi_grp_cnt; ++mg) {
@@ -928,10 +953,11 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
     }
 }
 
+template <typename ScratchT>
 LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
-    ScalarDecodeScratch& sc,
-    const KernelTable&   kt) noexcept {
-    const ScalarDecodeCtx& ctx = sc.ctx;
+    ScratchT&          sc,
+    const KernelTable& kt) noexcept {
+    const auto& ctx = sc.ctx;
     const LrcPlan* const plan = ctx.plan;
     const uint8_t** const data_ptrs = sc.data_ptrs;
     const uint8_t** const in_s      = sc.ptrs;
@@ -951,6 +977,10 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
         const bool is_wide_strip = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX512 ||
                                     kt.isa == LYNX_ISA_AVX2_GFNI);
         const std::size_t strip_b = is_wide_strip ? 32768u : 4096u;
+        if (ctx.shard_bytes <= strip_b) {
+            kt.gf8_matvec(sc.mat.m8, ctx.glob_ecnt, plan->k, data_ptrs, g_outs, ctx.shard_bytes, false);
+            return;
+        }
         uint8_t* out_s[kLrcMaxGlobalR];
         for (std::size_t off = 0u; off < ctx.shard_bytes; off += strip_b) {
             const std::size_t len = (ctx.shard_bytes - off < strip_b) ? (ctx.shard_bytes - off) : strip_b;
@@ -959,6 +989,23 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
             kt.gf8_matvec(sc.mat.m8, ctx.glob_ecnt, plan->k, in_s, out_s, len, false);
         }
     } else {
+        if (ctx.glob_ecnt == 1u) {
+            const uint16_t* const row16 = plan->c16[ctx.glob_erased[0]];
+            const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
+            const std::size_t strip_b = is_gfni
+                ? ((plan->k <= 16u) ? 32768u : 65536u)
+                : ((plan->k <= 16u) ? 16384u : 8192u);
+            if (ctx.shard_bytes <= strip_b) {
+                kt.gf16_mul_add_batch(row16, 1u, plan->k, data_ptrs, g_outs, ctx.shard_bytes, false);
+                return;
+            }
+            for (std::size_t off = 0u; off < ctx.shard_bytes; off += strip_b) {
+                const std::size_t len = (ctx.shard_bytes - off < strip_b) ? (ctx.shard_bytes - off) : strip_b;
+                for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = data_ptrs[d] + off;
+                { uint8_t* out_s = g_outs[0] + off; kt.gf16_mul_add_batch(row16, 1u, plan->k, in_s, &out_s, len, false); }
+            }
+            return;
+        }
         sc.mat.m16[0] = 0u;
         for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
             std::memcpy(&sc.mat.m16[ge * plan->k], plan->c16[ctx.glob_erased[ge]],
@@ -982,7 +1029,9 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
     }
 }
 
-LYNX_NOINLINE LynxResult decode_scalar_erased(
+template <typename ScratchT>
+inline LynxResult decode_scalar_erased_core(
+    ScratchT&             sc,
     const LrcPlan*        plan,
     const KernelTable&    kt,
     const uint32_t*       erased_nodes,
@@ -991,21 +1040,15 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
     const uint8_t* const* helper_packets,
     uint8_t* const*       out_recovered,
     std::size_t           shard_bytes,
-    uint8_t*              ws,
-    std::size_t           ws_bytes) noexcept {
-    std::size_t avail = 0u;
-    uint8_t* const aligned_ws = align_up_64(ws, ws_bytes, &avail);
-    if (aligned_ws == nullptr || avail < sizeof(ScalarDecodeScratch)) {
-        return LYNX_WORKSPACE_TOO_SMALL;
-    }
-    auto* const sc = static_cast<ScalarDecodeScratch*>(
-        std::memmove(aligned_ws, aligned_ws, sizeof(ScalarDecodeScratch)));
-    ScalarDecodeCtx& ctx = sc->ctx;
+    uint8_t*              stage2_ws,
+    std::size_t           stage2_ws_avail) noexcept {
+    auto& ctx = sc.ctx;
     ctx.plan           = plan;
     ctx.helper_packets = helper_packets;
     ctx.out_recovered  = out_recovered;
     ctx.shard_bytes    = shard_bytes;
-    ctx.ws             = aligned_ws + sizeof(ScalarDecodeScratch);
+    ctx.ws             = stage2_ws;
+    ctx.ws_avail       = stage2_ws_avail;
     ctx.glob_ecnt      = 0u;
     ctx.excess_total   = 0u;
     ctx.surv_row_cnt   = 0u;
@@ -1077,9 +1120,7 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
         return LYNX_UNCORRECTABLE;
     }
 
-    /* L6: Pre-validate & invert reduced m x m global system BEFORE Stage 1 touches any output buffer! */
     if (plan->base_field_bits == 32u) {
-        /* Prefer rows 7..4 first on SCALAR_64_8_8 so m <= 4 hits half-cost Moore-Butterfly P[4..7]! */
         for (uint32_t ri = plan->r; ri > 0u; --ri) {
             const uint32_t row = ri - 1u;
             const uint32_t gnd = plan->k + plan->l + row;
@@ -1113,15 +1154,12 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
                            : ((plan->k <= 16u) ? 16384u : 8192u));
         }
         const std::size_t s2_stride = round_up_64((shard_bytes < s2_strip_b) ? shard_bytes : s2_strip_b);
-        const std::size_t rem_ws    = avail - sizeof(ScalarDecodeScratch);
         if (ctx.multi_grp_cnt > 0u &&
-            (s2_stride == 0u || rem_ws / static_cast<std::size_t>(ctx.multi_grp_cnt) < s2_stride)) {
+            (s2_stride == 0u || stage2_ws_avail / static_cast<std::size_t>(ctx.multi_grp_cnt) < s2_stride)) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
     }
 
-    /* Stage 1 (L6 local-first peeling): Recover singleton-erased groups BEFORE global matvec!
-     * When excess_total == 0 && glob_ecnt > 0, strip-tile Stage 1 + Stage 3 together in L2! */
     bool has_singleton_data = false;
     for (uint32_t g = 0u; g < plan->l; ++g) {
         if (ctx.grp_ecnt[g] == 1u && ctx.grp_piv[g] < plan->k) {
@@ -1129,26 +1167,267 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
             break;
         }
     }
-    const bool is_gfni_s13 = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
-    if ((has_singleton_data || (plan->base_field_bits == 16u && !is_gfni_s13)) &&
-        ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
-        scalar_stage13_fused_gf8_16(*sc, kt);
+    if (has_singleton_data && ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
+        scalar_stage13_fused_gf8_16(sc, kt);
         return LYNX_SUCCESS;
     }
 
-    scalar_stage1_singleton_xor(*sc, kt);
+    scalar_stage1_singleton_xor(sc, kt);
 
     if (ctx.excess_total > 0u) {
         if (plan->base_field_bits == 8u) {
-            scalar_stage2_prefolded_gf8(*sc, kt);
+            scalar_stage2_prefolded_gf8(sc, kt);
         } else {
-            scalar_stage2_prefolded_gf16(*sc, kt);
+            scalar_stage2_prefolded_gf16(sc, kt);
         }
     }
     if (ctx.glob_ecnt > 0u) {
-        scalar_stage3_reencode_globals_gf8_16(*sc, kt);
+        scalar_stage3_reencode_globals_gf8_16(sc, kt);
     }
     return LYNX_SUCCESS;
+}
+
+/* Zero-workspace single-local-erasure leaf for n <= 64 (keeps srcs[64] off the global GF16 row1 call chain). */
+LYNX_NOINLINE LynxResult decode_scalar_erased_single64_local(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    uint32_t              e,
+    const uint8_t* const* helper_packets,
+    uint8_t*              out0,
+    std::size_t           shard_bytes) noexcept {
+    uint32_t g = 0u;
+    if (e >= plan->k) {
+        g = e - plan->k;
+    } else {
+        for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+            const uint32_t st = plan->group_starts[gi];
+            if (e >= st && e < st + plan->group_sizes[gi]) {
+                g = gi;
+                break;
+            }
+        }
+    }
+    const uint32_t start  = plan->group_starts[g];
+    const uint32_t sz     = plan->group_sizes[g];
+    const uint32_t loc_nd = plan->k + g;
+    const uint8_t* srcs[64];
+    std::size_t scnt = 0u;
+    for (uint32_t i = 0u; i < sz; ++i) {
+        const uint32_t nd = start + i;
+        if (nd != e) {
+            const uint8_t* const p = helper_packets[nd];
+            if (p == nullptr) return LYNX_NEED_MORE_DATA;
+            srcs[scnt++] = p;
+        }
+    }
+    if (loc_nd != e) {
+        const uint8_t* const p = helper_packets[loc_nd];
+        if (p == nullptr) return LYNX_NEED_MORE_DATA;
+        srcs[scnt++] = p;
+    }
+    if (scnt == 0u) {
+        std::memset(out0, 0, shard_bytes);
+    } else {
+        kt.xor_multi_region(out0, srcs, scnt, shard_bytes, false);
+    }
+    return LYNX_SUCCESS;
+}
+
+/* Zero-workspace, zero-classification single-erasure fastpath for n <= 64. */
+LYNX_NOINLINE LynxResult decode_scalar_erased_single64(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    uint32_t              e,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    uint8_t*              aligned_ws,
+    std::size_t           avail) noexcept {
+    if (e >= plan->n || out_recovered[0] == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (e < plan->k + plan->l) {
+        return decode_scalar_erased_single64_local(
+            plan, kt, e, helper_packets, out_recovered[0], shard_bytes);
+    }
+
+    const uint32_t row = e - (plan->k + plan->l);
+    for (uint32_t d = 0u; d < plan->k; ++d) {
+        if (helper_packets[d] == nullptr) {
+            return LYNX_NEED_MORE_DATA;
+        }
+    }
+    if (plan->base_field_bits == 8u) {
+        kt.gf8_matvec(plan->c8[row], 1u, plan->k, helper_packets, out_recovered, shard_bytes, false);
+        return LYNX_SUCCESS;
+    }
+
+    const uint16_t* const row16 = plan->c16[row];
+    if (!gf16_row1_ws_fast(
+            kt.isa, row16, plan->k, helper_packets, out_recovered[0],
+            shard_bytes, aligned_ws, avail)) {
+        kt.gf16_mul_add_batch(row16, 1u, plan->k, helper_packets, out_recovered, shard_bytes, false);
+    }
+    return LYNX_SUCCESS;
+}
+
+/* Zero-workspace distinct-group local XOR fastpath for 2..l erasures (n <= 64, <= 1.2 KiB leaf stack). */
+LYNX_NOINLINE bool decode_scalar_erased_local_multi64(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    LynxResult*           out_rc) noexcept {
+    if (erased_count < 2u || erased_count > plan->l) {
+        return false;
+    }
+    auto find_g = [&](uint32_t e) noexcept -> uint32_t {
+        if (e >= plan->k) return e - plan->k;
+        for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+            const uint32_t st = plan->group_starts[gi];
+            if (e >= st && e < st + plan->group_sizes[gi]) return gi;
+        }
+        return UINT32_MAX;
+    };
+    if (erased_count == 2u) {
+        const uint32_t e0 = erased_nodes[0];
+        const uint32_t e1 = erased_nodes[1];
+        if (e0 == e1 || e0 >= plan->k + plan->l || e1 >= plan->k + plan->l ||
+            out_recovered[0] == nullptr || out_recovered[1] == nullptr) {
+            return false;
+        }
+        const uint32_t g0 = find_g(e0);
+        const uint32_t g1 = find_g(e1);
+        if (g0 >= plan->l || g1 >= plan->l || g0 == g1) {
+            return false;
+        }
+        const uint8_t* srcs[128];
+        std::size_t c0 = 0u, c1 = 0u;
+        const uint32_t st0 = plan->group_starts[g0], sz0 = plan->group_sizes[g0];
+        for (uint32_t i = 0u; i < sz0; ++i) {
+            if (st0 + i != e0) {
+                const uint8_t* p = helper_packets[st0 + i];
+                if (p == nullptr) { *out_rc = LYNX_NEED_MORE_DATA; return true; }
+                srcs[c0++] = p;
+            }
+        }
+        if (plan->k + g0 != e0) {
+            const uint8_t* p = helper_packets[plan->k + g0];
+            if (p == nullptr) { *out_rc = LYNX_NEED_MORE_DATA; return true; }
+            srcs[c0++] = p;
+        }
+        const uint32_t st1 = plan->group_starts[g1], sz1 = plan->group_sizes[g1];
+        for (uint32_t i = 0u; i < sz1; ++i) {
+            if (st1 + i != e1) {
+                const uint8_t* p = helper_packets[st1 + i];
+                if (p == nullptr) { *out_rc = LYNX_NEED_MORE_DATA; return true; }
+                srcs[64u + c1++] = p;
+            }
+        }
+        if (plan->k + g1 != e1) {
+            const uint8_t* p = helper_packets[plan->k + g1];
+            if (p == nullptr) { *out_rc = LYNX_NEED_MORE_DATA; return true; }
+            srcs[64u + c1++] = p;
+        }
+        if (c0 == 0u) std::memset(out_recovered[0], 0, shard_bytes);
+        else kt.xor_multi_region(out_recovered[0], srcs, c0, shard_bytes, false);
+        if (c1 == 0u) std::memset(out_recovered[1], 0, shard_bytes);
+        else kt.xor_multi_region(out_recovered[1], srcs + 64u, c1, shard_bytes, false);
+        *out_rc = LYNX_SUCCESS;
+        return true;
+    }
+    uint8_t  grps[16];
+    uint32_t seen_g = 0u;
+    for (uint32_t ei = 0u; ei < erased_count; ++ei) {
+        const uint32_t e = erased_nodes[ei];
+        if (e >= plan->k + plan->l || out_recovered[ei] == nullptr) return false;
+        const uint32_t g = find_g(e);
+        if (g >= plan->l || ((seen_g >> g) & 1u) != 0u) return false;
+        seen_g |= (1u << g);
+        grps[ei] = static_cast<uint8_t>(g);
+    }
+    for (uint32_t ei = 0u; ei < erased_count; ++ei) {
+        const uint32_t e  = erased_nodes[ei];
+        const uint32_t g  = grps[ei];
+        const uint32_t st = plan->group_starts[g], sz = plan->group_sizes[g];
+        for (uint32_t i = 0u; i < sz; ++i) {
+            if (st + i != e && helper_packets[st + i] == nullptr) {
+                *out_rc = LYNX_NEED_MORE_DATA;
+                return true;
+            }
+        }
+        if (plan->k + g != e && helper_packets[plan->k + g] == nullptr) {
+            *out_rc = LYNX_NEED_MORE_DATA;
+            return true;
+        }
+    }
+    const uint8_t* srcs[64];
+    for (uint32_t ei = 0u; ei < erased_count; ++ei) {
+        const uint32_t e  = erased_nodes[ei];
+        const uint32_t g  = grps[ei];
+        const uint32_t st = plan->group_starts[g], sz = plan->group_sizes[g];
+        std::size_t scnt = 0u;
+        for (uint32_t i = 0u; i < sz; ++i) {
+            if (st + i != e) srcs[scnt++] = helper_packets[st + i];
+        }
+        if (plan->k + g != e) srcs[scnt++] = helper_packets[plan->k + g];
+        if (scnt == 0u) std::memset(out_recovered[ei], 0, shard_bytes);
+        else kt.xor_multi_region(out_recovered[ei], srcs, scnt, shard_bytes, false);
+    }
+    *out_rc = LYNX_SUCCESS;
+    return true;
+}
+
+LYNX_NOINLINE LynxResult decode_scalar_erased(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint32_t*       erased_nodes,
+    uint32_t              erased_count,
+    uint8_t               glob_helper_mask,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
+    if (erased_count == 0u) {
+        return LYNX_SUCCESS;
+    }
+    std::size_t avail = 0u;
+    uint8_t* const aligned_ws = align_up_64(ws, ws_bytes, &avail);
+    if (plan->n <= 64u && plan->l <= 16u && plan->r <= 4u && plan->base_field_bits <= 16u) {
+        if (erased_count == 1u) {
+            return decode_scalar_erased_single64(
+                plan, kt, erased_nodes[0], helper_packets, out_recovered, shard_bytes,
+                aligned_ws, avail);
+        }
+        LynxResult fast_rc = LYNX_SUCCESS;
+        if (decode_scalar_erased_local_multi64(
+                plan, kt, erased_nodes, erased_count, helper_packets,
+                out_recovered, shard_bytes, &fast_rc)) {
+            return fast_rc;
+        }
+        if (aligned_ws == nullptr || avail < sizeof(ScalarDecodeScratch64)) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
+        auto* const sc64 = static_cast<ScalarDecodeScratch64*>(
+            std::memmove(aligned_ws, aligned_ws, sizeof(ScalarDecodeScratch64)));
+        return decode_scalar_erased_core(
+            *sc64, plan, kt, erased_nodes, erased_count, glob_helper_mask,
+            helper_packets, out_recovered, shard_bytes,
+            aligned_ws + sizeof(ScalarDecodeScratch64), avail - sizeof(ScalarDecodeScratch64));
+    }
+    if (aligned_ws == nullptr || avail < sizeof(ScalarDecodeScratch)) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    auto* const sc = static_cast<ScalarDecodeScratch*>(
+        std::memmove(aligned_ws, aligned_ws, sizeof(ScalarDecodeScratch)));
+    return decode_scalar_erased_core(
+        *sc, plan, kt, erased_nodes, erased_count, glob_helper_mask,
+        helper_packets, out_recovered, shard_bytes,
+        aligned_ws + sizeof(ScalarDecodeScratch), avail - sizeof(ScalarDecodeScratch));
 }
 
 /* Profile 309 (alpha = 4, 28G/82X) exact 10S pair repair + general <= 6 MR decode! */
@@ -1354,6 +1633,26 @@ LYNX_NOINLINE void encode_active_gf8_strip_small(
     for (uint32_t row = 0u; row < rows; ++row) {
         std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
     }
+    if (kt.isa == LYNX_ISA_AVX512_GFNI &&
+        ((rows <= 2u && plan->k <= 32u) ||
+         (plan->k == 16u && plan->l == 2u && shard_bytes <= 32768u) ||
+         (rows <= 4u && plan->k > 16u && plan->k <= 64u && shard_bytes <= 65536u))) {
+        uint32_t cur = 0u;
+        bool contiguous_groups = true;
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            if (plan->group_starts[g] != cur) {
+                contiguous_groups = false;
+                break;
+            }
+            cur += plan->group_sizes[g];
+        }
+        if (contiguous_groups && cur == plan->k) {
+            kt.gf8_lrc_fused_encode(
+                mat, rows, plan->l, plan->group_sizes,
+                data_shards, local_parities, global_parities, shard_bytes, false);
+            return;
+        }
+    }
     if (shard_bytes <= strip_b) {
         for (uint32_t g = 0u; g < plan->l; ++g) {
             kt.xor_multi_region(local_parities[g],
@@ -1529,31 +1828,18 @@ LYNX_NOINLINE void encode_active_gf16_strip_wide(
     }
 }
 
-LYNX_NOINLINE void encode_active_gf16_strip_k32(
+LYNX_NOINLINE void encode_active_gf16_strip_k64_tiled(
     const LrcPlan*        plan,
     const KernelTable&    kt,
+    const uint16_t*       mat,
+    uint32_t              rows,
     const uint8_t* const* data_shards,
     uint8_t* const*       local_parities,
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     std::size_t           strip_b16) noexcept {
-    const uint8_t* in_strip[32];
+    const uint8_t* in_strip[64];
     uint8_t*       glob_strip[4];
-    uint16_t       mat[4u * 32u];
-    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
-    for (uint32_t row = 0u; row < rows; ++row) {
-        std::memcpy(&mat[row * plan->k], plan->c16[row],
-                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
-    }
-    if (shard_bytes <= strip_b16) {
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            kt.xor_multi_region(local_parities[g],
-                                data_shards + plan->group_starts[g],
-                                plan->group_sizes[g], shard_bytes, false);
-        }
-        kt.gf16_mul_add_batch(mat, rows, plan->k, data_shards, global_parities, shard_bytes, false);
-        return;
-    }
     for (std::size_t off = 0u; off < shard_bytes; off += strip_b16) {
         const std::size_t rem = shard_bytes - off;
         const std::size_t len = (rem < strip_b16) ? rem : strip_b16;
@@ -1572,6 +1858,55 @@ LYNX_NOINLINE void encode_active_gf16_strip_k32(
     }
 }
 
+LYNX_NOINLINE void encode_active_gf16_strip_k64(
+    const LrcPlan*        plan,
+    const KernelTable&    kt,
+    const uint8_t* const* data_shards,
+    uint8_t* const*       local_parities,
+    uint8_t* const*       global_parities,
+    std::size_t           shard_bytes,
+    std::size_t           strip_b16,
+    uint8_t*              ws,
+    std::size_t           ws_bytes) noexcept {
+    uint16_t       mat[4u * 64u];
+    const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
+    for (uint32_t row = 0u; row < rows; ++row) {
+        std::memcpy(&mat[row * plan->k], plan->c16[row],
+                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
+    }
+    if (kt.isa == LYNX_ISA_AVX512_GFNI && rows >= 1u &&
+        (plan->k + plan->l + rows <= 18u) &&
+        shard_bytes >= 4096u &&
+        static_cast<std::size_t>(plan->k + plan->l + rows) * shard_bytes <= 65536u) {
+        uint32_t cur = 0u;
+        bool contiguous_groups = true;
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            if (plan->group_starts[g] != cur) {
+                contiguous_groups = false;
+                break;
+            }
+            cur += plan->group_sizes[g];
+        }
+        if (contiguous_groups && cur == plan->k &&
+            gf16_lrc_fused_encode_fast(
+                kt.isa, mat, rows, plan->l, plan->group_sizes,
+                data_shards, local_parities, global_parities, shard_bytes, ws, ws_bytes)) {
+            return;
+        }
+    }
+    if (shard_bytes <= strip_b16) {
+        for (uint32_t g = 0u; g < plan->l; ++g) {
+            kt.xor_multi_region(local_parities[g],
+                                data_shards + plan->group_starts[g],
+                                plan->group_sizes[g], shard_bytes, false);
+        }
+        kt.gf16_mul_add_batch(mat, rows, plan->k, data_shards, global_parities, shard_bytes, false);
+        return;
+    }
+    encode_active_gf16_strip_k64_tiled(
+        plan, kt, mat, rows, data_shards, local_parities, global_parities, shard_bytes, strip_b16);
+}
+
 LYNX_NOINLINE void encode_active_gf16_strip(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -1582,10 +1917,6 @@ LYNX_NOINLINE void encode_active_gf16_strip(
     std::size_t           strip_b16,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
-    if (plan->k <= 32u && plan->r <= 4u) {
-        encode_active_gf16_strip_k32(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16);
-        return;
-    }
     constexpr std::size_t kPtrBytes = kLrcMaxNodes * sizeof(const uint8_t*);
     constexpr std::size_t kMatBytes = 4u * 256u * sizeof(uint16_t);
 
@@ -1632,75 +1963,23 @@ LynxResult encode_active(
     std::size_t           shard_bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
-    /*
-     * Single-pass L1d/L2-fused encode for ALL scalar active profiles (300, 301, 305, 308, SCALAR_64_8_8),
-     * keeping encode_active stack frame <= 976 B (GCC-13 -O3: 976 B) by backing coefficient / pointer tables via sub_ws or
-     * non-inlined strip helpers.
-     */
-    const std::size_t strip_b = (plan->k <= 16u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
+    const std::size_t strip_b = (plan->k <= 12u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
 
     if (plan->base_field_bits == 8u) {
-        bool contiguous_groups = (plan->r <= 4u && plan->k <= 64u);
-        if (contiguous_groups) {
-            uint32_t cur = 0u;
-            for (uint32_t g = 0u; g < plan->l; ++g) {
-                if (plan->group_starts[g] != cur) {
-                    contiguous_groups = false;
-                    break;
-                }
-                cur += plan->group_sizes[g];
-            }
-            if (cur != plan->k) {
-                contiguous_groups = false;
-            }
-        }
-        if (contiguous_groups && kt.isa == LYNX_ISA_AVX512_GFNI &&
-            ((plan->r <= 2u && plan->k <= 32u) ||
-             (plan->k == 16u && plan->l == 2u && shard_bytes <= 32768u) ||
-             (plan->r <= 4u && plan->k > 16u && plan->k <= 64u && shard_bytes <= 65536u))) {
-            ([&]() LYNX_NOINLINE {
-                uint8_t mat64[4u * 64u];
-                for (uint32_t row = 0u; row < plan->r; ++row) {
-                    std::memcpy(&mat64[row * plan->k], plan->c8[row], plan->k);
-                }
-                kt.gf8_lrc_fused_encode(
-                    mat64, plan->r, plan->l, plan->group_sizes,
-                    data_shards, local_parities, global_parities, shard_bytes, false);
-            })();
+        if (plan->k <= 64u && plan->r <= 4u) {
+            encode_active_gf8_strip_small(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b);
             return LYNX_SUCCESS;
         }
         encode_active_gf8_strip(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b, ws, ws_bytes);
     } else if (plan->base_field_bits == 16u) {
-        if (kt.isa == LYNX_ISA_AVX512_GFNI && plan->r >= 1u && plan->r <= 4u && plan->k <= 64u) {
-            bool contiguous_groups = true;
-            uint32_t cur = 0u;
-            for (uint32_t g = 0u; g < plan->l; ++g) {
-                if (plan->group_starts[g] != cur) {
-                    contiguous_groups = false;
-                    break;
-                }
-                cur += plan->group_sizes[g];
-            }
-            if (cur != plan->k) {
-                contiguous_groups = false;
-            }
-            if (contiguous_groups && ([&]() LYNX_NOINLINE -> bool {
-                    uint16_t mat64[4u * 64u];
-                    for (uint32_t row = 0u; row < plan->r; ++row) {
-                        std::memcpy(&mat64[row * plan->k], plan->c16[row],
-                                    static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
-                    }
-                    return gf16_lrc_fused_encode_fast(
-                        kt.isa, mat64, plan->r, plan->l, plan->group_sizes,
-                        data_shards, local_parities, global_parities, shard_bytes, ws, ws_bytes);
-                })()) {
-                return LYNX_SUCCESS;
-            }
-        }
         const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
         const std::size_t strip_b16 = is_gfni
             ? strip_b
             : ((plan->k <= 16u) ? 16384u : ((plan->k <= 32u) ? 8192u : 4096u));
+        if (plan->k <= 64u && plan->r <= 4u) {
+            encode_active_gf16_strip_k64(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16, ws, ws_bytes);
+            return LYNX_SUCCESS;
+        }
         encode_active_gf16_strip(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16, ws, ws_bytes);
     }
     return LYNX_SUCCESS;
@@ -1745,6 +2024,104 @@ LynxResult plan_repair_active(
     const uint32_t* erased_nodes,
     uint32_t        erased_count,
     LrcRepairPlan*  out_rp) noexcept {
+    if (erased_count == 1u && erased_nodes != nullptr && plan->alpha == 1u && (plan->l + plan->r) >= 1u) {
+        const uint32_t e = erased_nodes[0];
+        if (e >= plan->n) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (e >= plan->k + plan->l) {
+            if (plan->r == 0u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            std::memset(out_rp, 0, sizeof(*out_rp));
+            out_rp->erased_count          = 1u;
+            out_rp->erased_nodes[0]       = e;
+            out_rp->packets_read          = plan->k;
+            out_rp->remote_packets_read   = plan->k;
+            out_rp->helper_nodes          = plan->k;
+            out_rp->total_extents         = plan->k;
+            out_rp->max_helper_extents    = (plan->k > 0u) ? 1u : 0u;
+            out_rp->equal_packed_feasible = 1u;
+            out_rp->is_fast_schedule      = 0u;
+            std::memset(out_rp->helper_mask, 1, plan->k);
+            return LYNX_SUCCESS;
+        }
+        uint32_t g = UINT32_MAX;
+        if (e >= plan->k) {
+            g = e - plan->k;
+        } else {
+            for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+                const uint32_t st = plan->group_starts[gi];
+                if (e >= st && e < st + plan->group_sizes[gi]) {
+                    g = gi;
+                    break;
+                }
+            }
+        }
+        if (g < plan->l) {
+            const uint32_t st = plan->group_starts[g];
+            const uint32_t sz = plan->group_sizes[g];
+            std::memset(out_rp, 0, sizeof(*out_rp));
+            out_rp->erased_count          = 1u;
+            out_rp->erased_nodes[0]       = e;
+            out_rp->packets_read          = sz;
+            out_rp->remote_packets_read   = 0u;
+            out_rp->helper_nodes          = sz;
+            out_rp->total_extents         = sz;
+            out_rp->max_helper_extents    = (sz > 0u) ? 1u : 0u;
+            out_rp->equal_packed_feasible = 1u;
+            out_rp->is_fast_schedule      = 1u;
+            for (uint32_t i = 0u; i < sz; ++i) {
+                if (st + i != e) out_rp->helper_mask[st + i] = 1u;
+            }
+            if (plan->k + g != e) out_rp->helper_mask[plan->k + g] = 1u;
+            return LYNX_SUCCESS;
+        }
+    }
+    if (erased_count == 2u && erased_nodes != nullptr && plan->alpha == 1u && (plan->l + plan->r) >= 2u) {
+        const uint32_t e0 = erased_nodes[0];
+        const uint32_t e1 = erased_nodes[1];
+        if (e0 >= plan->n || e1 >= plan->n || e0 == e1) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (e0 < plan->k + plan->l && e1 < plan->k + plan->l) {
+            auto find_g = [&](uint32_t e) noexcept -> uint32_t {
+                if (e >= plan->k) return e - plan->k;
+                for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+                    const uint32_t st = plan->group_starts[gi];
+                    if (e >= st && e < st + plan->group_sizes[gi]) return gi;
+                }
+                return UINT32_MAX;
+            };
+            const uint32_t g0 = find_g(e0);
+            const uint32_t g1 = find_g(e1);
+            if (g0 < plan->l && g1 < plan->l && g0 != g1) {
+                const uint32_t st0 = plan->group_starts[g0], sz0 = plan->group_sizes[g0];
+                const uint32_t st1 = plan->group_starts[g1], sz1 = plan->group_sizes[g1];
+                const uint32_t tot = sz0 + sz1;
+                std::memset(out_rp, 0, sizeof(*out_rp));
+                out_rp->erased_count          = 2u;
+                out_rp->erased_nodes[0]       = e0;
+                out_rp->erased_nodes[1]       = e1;
+                out_rp->packets_read          = tot;
+                out_rp->remote_packets_read   = 0u;
+                out_rp->helper_nodes          = tot;
+                out_rp->total_extents         = tot;
+                out_rp->max_helper_extents    = (tot > 0u) ? 1u : 0u;
+                out_rp->equal_packed_feasible = 1u;
+                out_rp->is_fast_schedule      = 1u;
+                for (uint32_t i = 0u; i < sz0; ++i) {
+                    if (st0 + i != e0) out_rp->helper_mask[st0 + i] = 1u;
+                }
+                if (plan->k + g0 != e0) out_rp->helper_mask[plan->k + g0] = 1u;
+                for (uint32_t i = 0u; i < sz1; ++i) {
+                    if (st1 + i != e1) out_rp->helper_mask[st1 + i] = 1u;
+                }
+                if (plan->k + g1 != e1) out_rp->helper_mask[plan->k + g1] = 1u;
+                return LYNX_SUCCESS;
+            }
+        }
+    }
     uint8_t is_erased[kLrcMaxNodes];
     const LynxResult parse_rc = parse_erased_nodes(plan, erased_nodes, erased_count, is_erased);
     if (parse_rc != LYNX_SUCCESS) {
@@ -1951,6 +2328,44 @@ LynxResult plan_repair_active_mask(
     const uint32_t total_slots = plan->n * plan->alpha;
     if (total_slots > mask_cap) {
         return LYNX_INTERNAL_ERROR;
+    }
+    if (erased_count == 1u && erased_nodes != nullptr && plan->alpha == 1u && (plan->l + plan->r) >= 1u) {
+        const uint32_t e = erased_nodes[0];
+        if (e >= plan->n) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (e >= plan->k + plan->l) {
+            if (plan->r == 0u) {
+                return LYNX_UNCORRECTABLE;
+            }
+            std::memset(out_helper_mask, 1, plan->k);
+            std::memset(out_helper_mask + plan->k, 0, plan->n - plan->k);
+            if (out_glob_helper_mask != nullptr) *out_glob_helper_mask = 0u;
+            return LYNX_SUCCESS;
+        }
+        uint32_t g = UINT32_MAX;
+        if (e >= plan->k) {
+            g = e - plan->k;
+        } else {
+            for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+                const uint32_t st = plan->group_starts[gi];
+                if (e >= st && e < st + plan->group_sizes[gi]) {
+                    g = gi;
+                    break;
+                }
+            }
+        }
+        if (g < plan->l) {
+            std::memset(out_helper_mask, 0, plan->n);
+            const uint32_t st = plan->group_starts[g];
+            const uint32_t sz = plan->group_sizes[g];
+            for (uint32_t i = 0u; i < sz; ++i) {
+                if (st + i != e) out_helper_mask[st + i] = 1u;
+            }
+            if (plan->k + g != e) out_helper_mask[plan->k + g] = 1u;
+            if (out_glob_helper_mask != nullptr) *out_glob_helper_mask = 0u;
+            return LYNX_SUCCESS;
+        }
     }
     uint8_t is_erased[kLrcMaxNodes];
     const LynxResult parse_rc = parse_erased_nodes(plan, erased_nodes, erased_count, is_erased);

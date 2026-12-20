@@ -28,6 +28,10 @@ if(LYNX_ARCH_X86_64)
     lynx_add_sources(ISA AVX512_GFNI
         src/kernels/kernels_avx512_gfni.cpp
     )
+    set_property(SOURCE
+        src/kernels/kernels_avx512_gfni.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O3>"
+    )
 
     set(_lynx_x86_kernel_defs
         LYNX_HAS_SSSE3_KERNELS=1
