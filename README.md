@@ -8,6 +8,8 @@ When **1 drive fails** in a standard `16+4` Reed–Solomon storage cluster, you 
 
 ---
 
+![Lynx storage cluster FEC animation: local Group 1 fast repair with Group 2 idle, plus global parity G1 and G2 rescuing double failures](docs/charts/lynx_cluster_demo.gif)
+
 ## How Many Drives Are Read?
 
 All rows below keep **exact Reed–Solomon fault tolerance** (100% of failure patterns up to the parity count recover cleanly, with zero extra storage overhead):
