@@ -48,6 +48,9 @@ constexpr bool owner = !std::is_copy_constructible_v<T> && !std::is_copy_assigna
 static_assert(owner<lynx::Plan> && owner<lynx::Schedule> && owner<lynx::Workspace>);
 static_assert(sizeof(lynx::Plan) == sizeof(void*) && sizeof(lynx::Schedule) == sizeof(void*));
 static_assert(!std::is_copy_constructible_v<lynx::ParallelExecutor>);
+static_assert(std::is_nothrow_default_constructible_v<lynx::ParallelExecutor>);
+static_assert(std::is_nothrow_destructible_v<lynx::ParallelExecutor>);
+static_assert(noexcept(lynx::ParallelExecutor::create(2u, std::declval<lynx::ParallelExecutor&>())));
 static_assert(!std::is_constructible_v<lynx::Plan, lynx_plan_t*>);
 static_assert(!std::is_constructible_v<lynx::Schedule, lynx_schedule_t*>);
 

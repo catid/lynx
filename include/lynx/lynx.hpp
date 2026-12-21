@@ -8,14 +8,26 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <ranges>
 #include <span>
 #include <type_traits>
 #include <utility>
 
-#include <barrier>
-#include <thread>
-#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#define LYNX_UNDEF_NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#ifdef LYNX_UNDEF_NOMINMAX
+#undef NOMINMAX
+#undef LYNX_UNDEF_NOMINMAX
+#endif
+#else
+#include <pthread.h>
+#endif
 
 namespace lynx {
 
@@ -163,64 +175,187 @@ inline lynx_config_t lrc(lynx_profile_t profile, uint32_t k, uint32_t l, uint32_
     return x;
 }
 
-// Construct once outside the data path. The calling thread participates
-// as worker zero. A supplied callback uses the caller's executor exclusively.
+// Create once outside the data path. The calling thread participates as
+// worker zero. A supplied callback uses the caller's executor exclusively.
 // Use one executor per concurrent operation. Its execution views borrow it.
 class ParallelExecutor {
-    std::barrier<> gate_;
-    std::vector<std::thread> threads_;
-    LynxParallelForFn callback_;
-    void* context_;
+#ifdef _WIN32
+    using Thread = HANDLE;
+    using Condition = CONDITION_VARIABLE;
+    CRITICAL_SECTION mutex_{};
+    bool init_sync() noexcept {
+        if (!InitializeCriticalSectionEx(&mutex_, 0, 0)) return false;
+        InitializeConditionVariable(&start_);
+        InitializeConditionVariable(&done_);
+        return true;
+    }
+    void destroy_sync() noexcept { DeleteCriticalSection(&mutex_); }
+    void lock() noexcept { EnterCriticalSection(&mutex_); }
+    void unlock() noexcept { LeaveCriticalSection(&mutex_); }
+    void wait(Condition& cv) noexcept { SleepConditionVariableCS(&cv, &mutex_, INFINITE); }
+    void wake_workers() noexcept { WakeAllConditionVariable(&start_); }
+    void wake_caller() noexcept { WakeConditionVariable(&done_); }
+    static unsigned __stdcall entry(void* ctx) noexcept {
+        work(*static_cast<Worker*>(ctx));
+        return 0;
+    }
+    static bool spawn(Thread& thread, void* ctx) noexcept {
+        thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, entry, ctx, 0, nullptr));
+        return thread != nullptr;
+    }
+    static void join(Thread thread) noexcept {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+#else
+    using Thread = pthread_t;
+    using Condition = pthread_cond_t;
+    pthread_mutex_t mutex_{};
+    bool init_sync() noexcept {
+        if (pthread_mutex_init(&mutex_, nullptr)) return false;
+        if (!pthread_cond_init(&start_, nullptr)) {
+            if (!pthread_cond_init(&done_, nullptr)) return true;
+            pthread_cond_destroy(&start_);
+        }
+        pthread_mutex_destroy(&mutex_);
+        return false;
+    }
+    void destroy_sync() noexcept {
+        pthread_cond_destroy(&done_);
+        pthread_cond_destroy(&start_);
+        pthread_mutex_destroy(&mutex_);
+    }
+    void lock() noexcept { pthread_mutex_lock(&mutex_); }
+    void unlock() noexcept { pthread_mutex_unlock(&mutex_); }
+    void wait(Condition& cv) noexcept { pthread_cond_wait(&cv, &mutex_); }
+    void wake_workers() noexcept { pthread_cond_broadcast(&start_); }
+    void wake_caller() noexcept { pthread_cond_signal(&done_); }
+    static void* entry(void* ctx) noexcept {
+        work(*static_cast<Worker*>(ctx));
+        return nullptr;
+    }
+    static bool spawn(Thread& thread, void* ctx) noexcept {
+        return pthread_create(&thread, nullptr, entry, ctx) == 0;
+    }
+    static void join(Thread thread) noexcept { pthread_join(thread, nullptr); }
+#endif
+
+    struct Worker {
+        ParallelExecutor* pool;
+        Thread thread;
+        size_t slot;
+    };
+    Condition start_{}, done_{};
+    std::unique_ptr<Worker[]> threads_;
+    LynxParallelForFn callback_ = nullptr;
+    void* context_ = nullptr;
     LynxTaskFn task_ = nullptr;
     void* arg_ = nullptr;
     size_t count_ = 0;
-    uint32_t workers_;
+    uint64_t epoch_ = 0;
+    uint32_t workers_ = 0;
     uint32_t active_ = 0;
+    uint32_t pending_ = 0;
+    uint32_t stop_ = 0;
 
-    void run(uint32_t id) noexcept {
-        if (id >= active_) return;
+    // Partition by logical worker ID. A physical slot can own several IDs
+    // when a caller raises the worker count on a borrowed execution view.
+    void run_slot(uint32_t slot) noexcept {
         const auto chunk = count_ / active_;
         const auto extra = count_ % active_;
-        const auto begin = chunk * id + (id < extra ? id : extra);
-        const auto end = begin + chunk + (id < extra ? 1u : 0u);
-        if (end > begin) task_(arg_, id, begin, end);
+        for (uint32_t id = slot; id < active_; id += workers_) {
+            const auto begin = chunk * id + (id < extra ? id : extra);
+            const auto end = begin + chunk + (id < extra ? 1u : 0u);
+            if (end > begin) task_(arg_, id, begin, end);
+        }
+    }
+
+    static void work(Worker& worker) noexcept {
+        auto& pool = *worker.pool;
+        uint64_t seen = 0;
+        pool.lock();
+        for (;;) {
+            while (!pool.stop_ && seen == pool.epoch_) pool.wait(pool.start_);
+            if (pool.stop_) break;
+            seen = pool.epoch_;
+            pool.unlock();
+            pool.run_slot(static_cast<uint32_t>(worker.slot));
+            pool.lock();
+            if (--pool.pending_ == 0u) pool.wake_caller();
+        }
+        pool.unlock();
     }
 
     static void LYNX_CALL dispatch(void* ctx, uint32_t workers, size_t count,
                                    LynxTaskFn task, void* arg) noexcept {
         auto& pool = *static_cast<ParallelExecutor*>(ctx);
+        if (workers <= 1u || pool.workers_ <= 1u) {
+            if (count) task(arg, 0u, 0u, count);
+            return;
+        }
+        pool.lock();
         pool.task_ = task;
         pool.arg_ = arg;
         pool.active_ = workers;
         pool.count_ = count;
-        pool.gate_.arrive_and_wait();
-        pool.run(0);
-        pool.gate_.arrive_and_wait();
+        pool.pending_ = pool.workers_ - 1u;
+        ++pool.epoch_;
+        pool.wake_workers();
+        pool.unlock();
+        pool.run_slot(0u);
+        pool.lock();
+        while (pool.pending_) pool.wait(pool.done_);
+        pool.task_ = nullptr;
+        pool.arg_ = nullptr;
+        pool.unlock();
+    }
+
+    void shutdown(uint32_t created) noexcept {
+        lock();
+        stop_ = 1u;
+        wake_workers();
+        unlock();
+        for (uint32_t i = 0; i < created; ++i) join(threads_[i].thread);
+        destroy_sync();
+        threads_.reset();
+        stop_ = 0u;
+        workers_ = 0u;
     }
 
 public:
-    explicit ParallelExecutor(uint32_t workers, LynxParallelForFn callback = nullptr, void* ctx = nullptr)
-        : gate_(callback || !workers ? 1u : workers), callback_(callback), context_(ctx),
-          workers_(workers ? workers : 1u) {
-        if (callback_) return;
-        threads_.reserve(workers_ - 1u);
-        for (uint32_t i = 1; i < workers_; ++i) {
-            threads_.emplace_back([this, id = static_cast<size_t>(i)] {
-                for (;;) {
-                    gate_.arrive_and_wait();
-                    if (!task_) return;
-                    run(static_cast<uint32_t>(id));
-                    gate_.arrive_and_wait();
-                }
-            });
-        }
+    ParallelExecutor() noexcept = default;
+    ParallelExecutor(const ParallelExecutor&) = delete;
+    ParallelExecutor& operator=(const ParallelExecutor&) = delete;
+    ~ParallelExecutor() noexcept {
+        if (threads_) shutdown(workers_ - 1u);
     }
 
-    ~ParallelExecutor() {
-        if (threads_.empty()) return;
-        task_ = nullptr;
-        gate_.arrive_and_wait();
-        for (auto& thread : threads_) thread.join();
+    [[nodiscard]] static LynxResult create(uint32_t workers, ParallelExecutor& out) noexcept {
+        return create(workers, out, nullptr, nullptr);
+    }
+
+    [[nodiscard]] static LynxResult create(uint32_t workers, ParallelExecutor& out,
+                                           LynxParallelForFn callback, void* ctx) noexcept {
+        if (!workers || workers > LYNX_MAX_WORKERS) return LYNX_INVALID_ARGUMENT;
+        if (out.workers_) return LYNX_BAD_STATE;
+        if (workers > 1u && !callback) {
+            std::unique_ptr<Worker[]> threads(new (std::nothrow) Worker[workers - 1u]);
+            if (!threads || !out.init_sync()) return LYNX_OUT_OF_MEMORY;
+            out.threads_ = std::move(threads);
+            for (uint32_t i = 0; i < workers - 1u; ++i) {
+                auto& worker = out.threads_[i];
+                worker.pool = &out;
+                worker.slot = i + 1u;
+                if (!spawn(worker.thread, &worker)) {
+                    out.shutdown(i);
+                    return LYNX_OUT_OF_MEMORY;
+                }
+            }
+        }
+        out.workers_ = workers;
+        out.callback_ = callback;
+        out.context_ = ctx;
+        return LYNX_SUCCESS;
     }
 
     [[nodiscard]] uint32_t workers() const noexcept { return workers_; }

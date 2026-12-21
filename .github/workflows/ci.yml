@@ -68,7 +68,7 @@ jobs:
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit x86-64 ISA Purity & 47-Symbol LYNX_1.0 ABI
+      - name: Audit x86-64 ISA Purity & 40-Symbol LYNX_2.0 ABI
         if: ${{ matrix.audit_elf }}
         run: |
           python3 -B tests/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs -v

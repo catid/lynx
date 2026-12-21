@@ -342,7 +342,7 @@ LYNX_NOINLINE void gfni_matvec_3rows_impl(
  * 3-constant LFSR with Horner C_5(beta) epilogue and branchless kZero192 null handling.
  * Tail (< 192 B) is split NOINLINE so the main 192 B loop and tail both have 0 %zmm spills.
  * Self-reciprocal polynomial constant-sharing & multi-Vec schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 // Expand the five Horner steps in the 0x11D basis so all products are independent.
 inline __m512i gfni_asr_p5(__m512i a, __m512i p4, __m512i p3,

@@ -151,7 +151,7 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_scalar(
 /*
  * Pure-scalar Augmented Self-Reciprocal RS (ASR-RS, r = 6) 3-constant encoder (0 SIMD).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 LYNX_NOINLINE void clay_r6_asr_rs_encode_scalar(
     const uint8_t* const* srcs,

@@ -3989,12 +3989,11 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 if (lrc_ws == 0u) return LYNX_OVERFLOW;
                 eng_ws = lrc_ws;
             }
-            if (descriptors > static_cast<std::size_t>(plan->n)) {
-                if (!checked_mul_sz(static_cast<std::size_t>(plan->n), shard_a64, &staging)) {
-                    return LYNX_OVERFLOW;
-                }
-            } else if (descriptors != 0u) {
-                staging = shard_a64; /* Covers single shared LYNX_ZERO buffer if needed */
+            // Either view can be segmented independently. Allow all inputs,
+            // a shared LYNX_ZERO buffer and all parity outputs to be staged.
+            if (descriptors != 0u &&
+                !checked_mul_sz(static_cast<std::size_t>(plan->n) + 1u, shard_a64, &staging)) {
+                return LYNX_OVERFLOW;
             }
             {
                 std::size_t enc_meta = 0u;
@@ -4163,13 +4162,8 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 return LYNX_OVERFLOW;
             }
 
-            const std::size_t want_cnt = (schedule != nullptr)
-                                             ? static_cast<std::size_t>(schedule->wanted_count)
-                                             : static_cast<std::size_t>(rep_cnt);
-            const std::size_t min_in = (ex_cnt < src_cnt) ? ex_cnt : src_cnt;
-            const std::size_t in_stage_need = (descriptors > min_in + want_cnt)
-                                                  ? in_stitch
-                                                  : max_slot_a64;
+            // Direct outputs need no pieces, even when every input is split.
+            const std::size_t in_stage_need = descriptors == 0u ? 0u : in_stitch;
 
             if (!checked_add_sz(tgt_stage, in_stage_need, &staging)) {
                 return LYNX_OVERFLOW;

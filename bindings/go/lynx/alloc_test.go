@@ -9,6 +9,23 @@ import (
 )
 
 // cgo noescape is available from Go 1.24. Race instrumentation changes allocation counts.
+func TestWarmWide16Allocations(t *testing.T) {
+	s, shards, src, dst := wideRepair(t, 65536, []uint32{0, 2, 4, 6, 8, 10, 12, 14}, lynx.ExactReads(), 352)
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+	run := func() {
+		if err := s.RepairShards(shards, dst, ws); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RepairInto(src, dst, ws); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count := testing.AllocsPerRun(100, run); count != 0 {
+		t.Fatalf("warm 352-source repairs allocated %.1f times", count)
+	}
+}
+
 func TestWarmAllocations(t *testing.T) {
 	p, err := lynx.NewPlan(lynx.Shared6Config(10, 4096), lynx.ISAAuto)
 	if err != nil {

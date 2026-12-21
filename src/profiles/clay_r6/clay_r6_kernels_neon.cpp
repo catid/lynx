@@ -221,7 +221,7 @@ LYNX_NOINLINE void clay_r6_xorsym_pair_10in_neon(
  * 32 B paired-NEON (2-Vec) baseline ARMv8.0-A vqtbl1q_u8 matvec with hoisted
  * nibble extraction & 16 B tail (branchless, <= 16 Q regs, 0 Q spills).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 LYNX_NOINLINE void clay_r6_matvec_3rows_neon(
     const uint8_t* const* srcs,
@@ -327,7 +327,7 @@ namespace {
  * 32 B paired-NEON (2-Vec) baseline ARMv8.0-A vqtbl1q_u8 Augmented Self-Reciprocal RS
  * (ASR-RS, r = 6) 3-constant LFSR (12 state + 6 pinned LUTs + 1 mask + 6 working <= 25 Q regs, 0 spills).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 template <bool kFull6>
 LYNX_NOINLINE void neon_asr_rs_encode_impl(

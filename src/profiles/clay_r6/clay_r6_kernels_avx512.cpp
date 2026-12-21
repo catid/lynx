@@ -267,7 +267,7 @@ LYNX_NOINLINE void avx512_xorsym_pair_impl(
  * 128 B paired-ZMM (2-Vec) AVX-512 vpshufb matvec with hoisted nibble extraction
  * (3x fewer shift/and uops per column, branchless, <= 17 ZMMs, 0 %zmm spills).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 template <bool kStream>
 LYNX_NOINLINE void avx512_matvec_3rows_impl(
@@ -378,7 +378,7 @@ LYNX_NOINLINE void avx512_matvec_3rows_impl(
  * 128 B paired-ZMM (2-Vec) AVX-512 vpshufb Augmented Self-Reciprocal RS (ASR-RS, r = 6)
  * 3-constant LFSR with Horner C_5(beta) epilogue (<= 24 ZMMs, 0 %zmm spills).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 template <bool kStream, bool kFull6>
 LYNX_NOINLINE void avx512_asr_rs_encode_impl(

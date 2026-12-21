@@ -185,7 +185,7 @@ namespace {
  * 32 B paired-XMM (2-Vec) SSSE3 pshufb matvec with hoisted nibble extraction
  * and sequential lo/hi LUT sharing (branchless, <= 14 live XMMs, 0 XMM spills).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 template <std::size_t kRows>
 LYNX_NOINLINE void ssse3_matvec_3rows_k_impl(

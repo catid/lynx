@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 
@@ -270,6 +271,115 @@ func TestWinnerFlat64R6(t *testing.T) {
 
 func TestWinnerCyc230FlatT16(t *testing.T) {
 	runWinnerSuite(t, "Cyc230 Flat-T16 64+16", lynx.Wide16Config(65536), 0, []uint32{0, 17, 45, 70}, -1)
+}
+
+func wideRepair(t *testing.T, size int, missing []uint32, policy lynx.ReadPolicy, count int) (*lynx.Schedule, [][]byte, [][]byte, [][]byte) {
+	t.Helper()
+	p, err := lynx.NewPlan(lynx.Wide16Config(uint64(size)), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.Close() })
+	shards := make([][]byte, p.TotalShards())
+	for i := range shards {
+		shards[i] = makePattern(i+1, size)
+	}
+	if err := p.Encode(shards[:64], shards[64:], nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.PrepareRepair(lynx.RepairRequest{Unavailable: missing, Wanted: missing}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	slots := s.Sources()
+	if len(slots) != count || len(s.Outputs()) != len(missing) {
+		t.Fatalf("got %d sources and %d outputs, want %d and %d", len(slots), len(s.Outputs()), count, len(missing))
+	}
+	src := make([][]byte, count)
+	for i, r := range slots {
+		src[i] = shards[r.Node][r.Off : r.Off+r.Len]
+	}
+	dst := make([][]byte, len(missing))
+	for i := range dst {
+		dst[i] = make([]byte, size)
+	}
+	return s, shards, src, dst
+}
+
+func TestWide16ManySources(t *testing.T) {
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+	for _, tc := range []struct {
+		name    string
+		size    int
+		missing []uint32
+		policy  lynx.ReadPolicy
+		count   int
+	}{
+		{"exact_e5", 65536, []uint32{0, 2, 4, 6, 8}, lynx.ExactReads(), 295},
+		{"exact_e8", 65536, []uint32{0, 2, 4, 6, 8, 10, 12, 14}, lynx.ExactReads(), 352},
+		{"device4k_e9", 1 << 20, []uint32{0, 1, 3, 5, 7, 9, 11, 13, 15}, lynx.DeviceReads(4096), 316},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, shards, src, dst := wideRepair(t, tc.size, tc.missing, tc.policy, tc.count)
+			available := slices.Clone(shards)
+			for _, node := range tc.missing {
+				available[node] = nil
+			}
+			// Trigger a late validation failure, then reuse the same tables.
+			bad := slices.Clone(dst)
+			bad[len(bad)-1] = nil
+			if err := s.RepairInto(src, bad, ws); err == nil {
+				t.Fatal("accepted a short output")
+			}
+			for _, call := range []func() error{
+				func() error { return s.RepairShards(available, dst, ws) },
+				func() error { return s.RepairInto(src, dst, ws) },
+			} {
+				if err := call(); err != nil {
+					t.Fatal(err)
+				}
+				for i, node := range tc.missing {
+					if !bytes.Equal(dst[i], shards[node]) {
+						t.Fatalf("wrong bytes for node %d", node)
+					}
+					clear(dst[i])
+				}
+			}
+		})
+	}
+}
+
+func TestScheduleMetadata(t *testing.T) {
+	for _, s := range []*lynx.Schedule{nil, {}} {
+		if s.Sources() != nil || s.Outputs() != nil || s.Recipe() != (lynx.Hash{}) ||
+			s.LogicalBytes() != 0 || s.PhysicalBytes() != 0 || s.WorkspaceBytes() != 0 {
+			t.Fatal("nonzero empty schedule metadata")
+		}
+	}
+	p, err := lynx.NewPlan(lynx.Shared6Config(10, 4096), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	s, err := p.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{0}, Wanted: []uint32{0}}, lynx.ExactReads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.IoInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := s.WorkspaceBytes()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.Sources(), info.Sources) || !slices.Equal(s.Outputs(), info.Outputs) ||
+		s.Recipe() != info.RecipeHash || s.LogicalBytes() != info.LogicalBytes ||
+		s.PhysicalBytes() != info.PhysicalBytes || s.WorkspaceBytes() != size {
+		t.Fatal("Close changed cached schedule metadata")
+	}
 }
 
 func TestWinnerLRC300MRSumrank(t *testing.T) {

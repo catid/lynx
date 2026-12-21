@@ -848,7 +848,7 @@ impl Plan {
         let outputs = write_ptrs(&mut outputs, parity, self.n - self.k, self.shard_bytes)?;
         let x = self.exec(
             ws,
-            self.need(sys::LYNX_OP_ENCODE, ptr::null(), None, self.n)?,
+            self.need(sys::LYNX_OP_ENCODE, ptr::null(), None, 0)?,
             None,
         )?;
         check(unsafe {
@@ -1104,11 +1104,39 @@ impl Drop for ScheduleHandle {
     }
 }
 
+// Eight disjoint plane runs per helper on an unsplit 80-node Flat-T16 stripe.
+const INLINE_SOURCES: usize = 80 * 8;
+const INLINE_OUTPUTS: usize = sys::LYNX_MAX_NODES;
+
+// Keep the two stack arrays (10 KiB and 4 KiB) out of each other's frames
+// and off the native repair call chain. Only the initialized prefixes are
+// copied into the reserved tail of the caller's workspace.
+#[inline(never)]
+fn repair_table<const N: usize, T: Copy, I: ExactSizeIterator>(
+    items: I,
+    tail: &mut [MaybeUninit<T>],
+    heap: &mut Vec<T>,
+    convert: impl FnMut(I::Item) -> Result<T>,
+) -> Result<*const T> {
+    let count = items.len();
+    if count > N {
+        heap.try_reserve_exact(count).map_err(|_| Error {
+            code: sys::LYNX_OUT_OF_MEMORY,
+        })?;
+        return fill(heap.spare_capacity_mut(), items, count, convert);
+    }
+    let mut table = [MaybeUninit::uninit(); N];
+    fill(&mut table, items, count, convert)?;
+    tail.copy_from_slice(&table[..count]);
+    Ok(slice_ptr(tail).cast())
+}
+
 pub struct Schedule<'a> {
     plan: &'a Plan,
     handle: ScheduleHandle,
     info: IoInfo,
     binding: sys::lynx_hash_t,
+    engine_bytes: usize,
     workspace_bytes: usize,
 }
 // SAFETY: All metadata is immutable. Each execution has an exclusive workspace.
@@ -1119,12 +1147,12 @@ impl<'a> Schedule<'a> {
     fn new(plan: &'a Plan, handle: ScheduleHandle) -> Result<Self> {
         let mut i = sys::lynx_schedule_info_t::default();
         check(unsafe { sys::lynx_schedule_info(handle.ptr, &mut i) })?;
-        let bytes = plan.need(
-            sys::LYNX_OP_REPAIR,
-            handle.ptr,
-            None,
-            i.source_count + i.output_count,
-        )?;
+        let engine_bytes = plan.need(sys::LYNX_OP_REPAIR, handle.ptr, None, 0)?;
+        let tables = i.source_count.min(INLINE_SOURCES) * size_of::<sys::lynx_ro_t>()
+            + i.output_count.min(INLINE_OUTPUTS) * size_of::<sys::lynx_rw_t>();
+        let workspace_bytes = engine_bytes.checked_add(tables).ok_or(Error {
+            code: sys::LYNX_OVERFLOW,
+        })?;
         // SAFETY: The handle owns these arrays for at least the duration of the copies.
         unsafe fn copy<T: Copy>(p: *const T, n: usize) -> Vec<T> {
             if n == 0 {
@@ -1158,7 +1186,8 @@ impl<'a> Schedule<'a> {
             handle,
             info,
             binding: i.binding_hash,
-            workspace_bytes: bytes,
+            engine_bytes,
+            workspace_bytes,
         })
     }
 
@@ -1248,19 +1277,41 @@ impl<'a> Schedule<'a> {
         outputs: &mut [U],
         ws: &mut Workspace,
     ) -> Result<()> {
-        let mut inputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
-        let mut dests = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
         let count = self.sources().len();
-        let inputs = fill(
-            &mut inputs,
+        if outputs.len() != self.outputs().len() {
+            return Err(SIZE);
+        }
+        let mut x = self.plan.exec(ws, self.workspace_bytes, None)?;
+        x.workspace.bytes = self.engine_bytes;
+        // SAFETY: new() reserved these disjoint tables past the 64-byte
+        // aligned native workspace. ws is exclusive through the synchronous call.
+        let (src, dst) = unsafe {
+            let base = x
+                .workspace
+                .data
+                .byte_add(self.engine_bytes)
+                .cast::<MaybeUninit<sys::lynx_ro_t>>();
+            let n = count.min(INLINE_SOURCES);
+            (
+                std::slice::from_raw_parts_mut(base, n),
+                std::slice::from_raw_parts_mut(
+                    base.add(n).cast(),
+                    outputs.len().min(INLINE_OUTPUTS),
+                ),
+            )
+        };
+        let mut extra_inputs = Vec::new();
+        let mut extra_outputs = Vec::new();
+        let inputs = repair_table::<INLINE_SOURCES, _, _>(
             self.sources().iter().enumerate(),
-            count,
+            src,
+            &mut extra_inputs,
             |(i, s)| Ok(ro(source(i, s)?)),
         )?;
-        let dests = fill(
-            &mut dests,
+        let dests = repair_table::<INLINE_OUTPUTS, _, _>(
             outputs.iter_mut().enumerate(),
-            self.outputs().len(),
+            dst,
+            &mut extra_outputs,
             |(i, out)| {
                 let b = out.as_mut();
                 if b.len() != self.outputs()[i].len as usize {
@@ -1284,7 +1335,6 @@ impl<'a> Schedule<'a> {
             count: outputs.len(),
             ..Default::default()
         };
-        let x = self.plan.exec(ws, self.workspace_bytes, None)?;
         check(unsafe {
             sys::lynx_repair_from_slices(self.plan.ptr, self.handle.ptr, &input, &output, &x)
         })
@@ -1629,6 +1679,85 @@ mod tests {
             true,
             None,
         );
+    }
+
+    #[test]
+    fn wide16_many_sources() {
+        let e5 = &[0, 2, 4, 6, 8][..];
+        let e8 = &[0, 2, 4, 6, 8, 10, 12, 14][..];
+        let e9 = &[0, 1, 3, 5, 7, 9, 11, 13, 15][..];
+        for (size, missing, policy, count) in [
+            (65536, e5, ReadPolicy::Exact, 295),
+            (65536, e8, ReadPolicy::Exact, 352),
+            (1 << 20, e9, ReadPolicy::Device(4096), 316),
+        ] {
+            let plan = Plan::new(&Config::wide16(size), Isa::Auto).unwrap();
+            let mut shards: Vec<_> = (0..80)
+                .map(|i| fill_pattern(i + 1, size as usize))
+                .collect();
+            let (data, parity) = shards.split_at_mut(64);
+            plan.encode(data, parity, &mut Workspace::new()).unwrap();
+            let req = RepairRequest::new(missing, missing).unwrap();
+            let check_repair = |schedule: Schedule<'_>, expected: usize| {
+                assert_eq!(schedule.sources().len(), expected);
+                assert_eq!(schedule.outputs().len(), missing.len());
+                let src: Vec<_> = schedule
+                    .sources()
+                    .iter()
+                    .map(|r| &shards[r.node as usize][r.off as usize..(r.off + r.len) as usize])
+                    .collect();
+                let mut available: Vec<_> = shards.iter().map(Vec::as_slice).collect();
+                for &node in missing {
+                    available[node as usize] = &[];
+                }
+                let mut dst = vec![vec![0u8; size as usize]; missing.len()];
+                let mut ws = Workspace::with_capacity(schedule.workspace_bytes()).unwrap();
+                for whole in [true, false] {
+                    if whole {
+                        schedule
+                            .repair_shards(&available, &mut dst, &mut ws)
+                            .unwrap();
+                    } else {
+                        schedule.repair_into(&src, &mut dst, &mut ws).unwrap();
+                    }
+                    for (bytes, &node) in dst.iter_mut().zip(missing) {
+                        assert!(
+                            bytes == &shards[node as usize],
+                            "wrong node {node} with {expected} sources"
+                        );
+                        bytes.fill(0);
+                    }
+                }
+            };
+            check_repair(plan.prepare_repair(&req, policy).unwrap(), count);
+            if missing == e8 {
+                // Per-region transfer limits are exposed through the raw API.
+                // Splitting 52 shards of reads at 4 KiB forces the Vec path.
+                let regions: Vec<_> = (0..80)
+                    .map(|node| sys::lynx_region_t {
+                        node,
+                        device: node,
+                        offset_align: 1,
+                        mem_align: 1,
+                        len: size,
+                        hi: size,
+                        max_transfer: 4096,
+                        ..Default::default()
+                    })
+                    .collect();
+                let io = sys::lynx_io_policy_t {
+                    regions: regions.as_ptr(),
+                    region_count: regions.len(),
+                    ..Default::default()
+                };
+                let mut handle = ScheduleHandle::default();
+                check(unsafe {
+                    sys::lynx_schedule_create(plan.ptr, &req.raw(), &io, &mut handle.ptr)
+                })
+                .unwrap();
+                check_repair(Schedule::new(&plan, handle).unwrap(), 832);
+            }
+        }
     }
 
     #[test]

@@ -477,6 +477,11 @@ type workspaceState struct {
 	// calls while this workspace is exclusively locked.
 	pins [2*MaxNodes/5 + 1]runtime.Pinner
 	used int
+	// A node may contribute many disjoint source extents. Keep larger
+	// descriptor and pin tables across repairs on the same workspace.
+	extraInputs  []C.lynx_ro_t
+	extraOutputs []C.lynx_rw_t
+	extraPins    []runtime.Pinner
 }
 
 func (st *workspaceState) finalize() {
@@ -514,6 +519,9 @@ func (w *Workspace) Close() error {
 		st.cap = 0
 	}
 	st.closed = true
+	st.extraInputs = nil
+	st.extraOutputs = nil
+	st.extraPins = nil
 	runtime.SetFinalizer(st, nil)
 	st.mu.Unlock()
 	runtime.KeepAlive(st)
@@ -539,8 +547,15 @@ func (w *Workspace) ensureLocked(needed int) (unsafe.Pointer, int, error) {
 	return p, needed, nil
 }
 
+func (st *workspaceState) pinners() []runtime.Pinner {
+	if len(st.extraPins) != 0 {
+		return st.extraPins
+	}
+	return st.pins[:]
+}
+
 func (st *workspaceState) pin(ptr unsafe.Pointer) unsafe.Pointer {
-	st.pins[st.used/5].Pin(ptr)
+	st.pinners()[st.used/5].Pin(ptr)
 	st.used++
 	return ptr
 }
@@ -565,9 +580,11 @@ func (w *Workspace) acquire(size C.size_t) (*workspaceState, error) {
 }
 
 func (st *workspaceState) release() {
+	pins := st.pinners()
 	for i := 0; i < st.used; i += 5 {
-		st.pins[i/5].Unpin()
+		pins[i/5].Unpin()
 	}
+	st.extraPins = st.extraPins[:0]
 	st.used = 0
 	if st.temporary {
 		C.lynx_free_aligned(st.ptr)
@@ -607,7 +624,7 @@ func newPlan(cfg Config, wire *C.lynx_wire_t, isa ISA, opts []ExecOptions) (*Pla
 	if len(opts) == 1 {
 		workers = opts[0].Workers
 	}
-	if workers < 1 || workers > 256 {
+	if workers < 1 || workers > C.LYNX_MAX_WORKERS {
 		return nil, ErrInvalidArgument
 	}
 	if cfg.ShardBytes > math.MaxInt {
@@ -796,7 +813,7 @@ func (p *Plan) Encode(data, parity [][]byte, ws *Workspace) error {
 	if len(data) != st.k || len(parity) != st.n-st.k {
 		return &Error{"Encode", C.LYNX_INVALID_SIZE}
 	}
-	w, err := st.workspace(ws, C.LYNX_OP_ENCODE, nil, st.n)
+	w, err := st.workspace(ws, C.LYNX_OP_ENCODE, nil, 0)
 	if err != nil {
 		return err
 	}
@@ -1006,7 +1023,7 @@ func (st *planState) schedule(ptr *C.lynx_schedule_t, arena unsafe.Pointer) (*Sc
 	err := checkRC("Schedule.Info", C.lynx_schedule_info(ptr, &raw))
 	var size C.size_t
 	if err == nil {
-		size, err = st.need(C.LYNX_OP_REPAIR, ptr, nil, int(raw.source_count+raw.output_count))
+		size, err = st.need(C.LYNX_OP_REPAIR, ptr, nil, 0)
 	}
 	if err != nil {
 		C.lynx_schedule_destroy(ptr)
@@ -1136,15 +1153,46 @@ func (s *Schedule) RebindIO(policy ReadPolicy) (*Schedule, error) {
 	return p.schedule(out, arena)
 }
 
+// Cached metadata remains available after Close, as it does for Plan.
 // Return copies so callers cannot mutate the cached slot validation data.
-func (s *Schedule) Sources() []SourceSlot { return slices.Clone(s.state.info.Sources) }
-func (s *Schedule) Outputs() []Range      { return slices.Clone(s.state.info.Outputs) }
+func (s *Schedule) Sources() []SourceSlot {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	return slices.Clone(s.state.info.Sources)
+}
+func (s *Schedule) Outputs() []Range {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	return slices.Clone(s.state.info.Outputs)
+}
 
 // Recipe returns the logical recipe hash, independent of the physical binding.
-func (s *Schedule) Recipe() Hash           { return s.state.info.RecipeHash }
-func (s *Schedule) LogicalBytes() uint64   { return s.state.info.LogicalBytes }
-func (s *Schedule) PhysicalBytes() uint64  { return s.state.info.PhysicalBytes }
-func (s *Schedule) WorkspaceBytes() uint64 { return uint64(s.state.size) }
+func (s *Schedule) Recipe() Hash {
+	if s == nil || s.state == nil {
+		return Hash{}
+	}
+	return s.state.info.RecipeHash
+}
+func (s *Schedule) LogicalBytes() uint64 {
+	if s == nil || s.state == nil {
+		return 0
+	}
+	return s.state.info.LogicalBytes
+}
+func (s *Schedule) PhysicalBytes() uint64 {
+	if s == nil || s.state == nil {
+		return 0
+	}
+	return s.state.info.PhysicalBytes
+}
+func (s *Schedule) WorkspaceBytes() uint64 {
+	if s == nil || s.state == nil {
+		return 0
+	}
+	return uint64(s.state.size)
+}
 func (s *Schedule) IoInfo() (IoInfo, error) {
 	st, err := s.lock()
 	if err != nil {
@@ -1163,6 +1211,14 @@ func (s *Schedule) RepairInto(sources, outputs [][]byte, ws *Workspace) error {
 func (s *Schedule) RepairShards(shards, outputs [][]byte, ws *Workspace) error {
 	return s.repair(shards, outputs, true, ws)
 }
+
+func resizeTable[T any](table []T, n int) []T {
+	if cap(table) < n {
+		return make([]T, n)
+	}
+	return table[:n]
+}
+
 func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
 	st, err := s.lock()
 	if err != nil {
@@ -1172,7 +1228,7 @@ func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
 	p := st.parent
 	n, m := len(st.info.Sources), len(st.info.Outputs)
 	bad := func() error { return &Error{"RepairInto", C.LYNX_INVALID_SIZE} }
-	if (whole && len(src) != p.n) || (!whole && len(src) != n) || len(dst) != m || n > MaxNodes || m > MaxNodes {
+	if (whole && len(src) != p.n) || (!whole && len(src) != n) || len(dst) != m {
 		return bad()
 	}
 	w, err := ws.acquire(st.size)
@@ -1180,8 +1236,23 @@ func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
 		return err
 	}
 	defer w.release()
-	var inputs [MaxNodes]C.lynx_ro_t
-	var outputs [MaxNodes]C.lynx_rw_t
+	var inlineInputs [MaxNodes]C.lynx_ro_t
+	var inlineOutputs [MaxNodes]C.lynx_rw_t
+	inputs, outputs := inlineInputs[:], inlineOutputs[:]
+	if n > MaxNodes || m > MaxNodes {
+		w.extraPins = resizeTable(w.extraPins, (n+m+4)/5)
+	}
+	// Clear cached pointers before unpinning, including on validation errors.
+	if n > MaxNodes {
+		w.extraInputs = resizeTable(w.extraInputs, n)
+		inputs = w.extraInputs
+		defer clear(inputs)
+	}
+	if m > MaxNodes {
+		w.extraOutputs = resizeTable(w.extraOutputs, m)
+		outputs = w.extraOutputs
+		defer clear(outputs)
+	}
 	for i, r := range st.info.Sources {
 		var b []byte
 		if whole {
@@ -1205,7 +1276,7 @@ func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
 		outputs[i] = C.lynx_rw_t{data: w.pin(unsafe.Pointer(&b[0])), bytes: C.size_t(len(b))}
 	}
 	x := w.execution(p, nil)
-	return checkRC("RepairInto", C.repair_slices(p.ptr, st.ptr, tablePtr(inputs[:]), C.size_t(n), tablePtr(outputs[:]), C.size_t(m), st.binding, &x))
+	return checkRC("RepairInto", C.repair_slices(p.ptr, st.ptr, tablePtr(inputs[:n]), C.size_t(n), tablePtr(outputs[:m]), C.size_t(m), st.binding, &x))
 }
 
 func (s *Schedule) RepairFlat(src []byte, in []Piece, dst []byte, out []Piece, ws *Workspace) error {

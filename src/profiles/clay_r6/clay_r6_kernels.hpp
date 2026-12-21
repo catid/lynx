@@ -186,7 +186,7 @@ struct ClayR6KernelTable {
      * 256 B 4-Vec on AVX-512+GFNI to preserve cold-DRAM ROB/MLP).
      *
      * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
-     * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+     * Correspondence with Jeff Reid
      */
     void (*matvec_3rows)(
         const uint8_t* const* srcs,
@@ -307,7 +307,7 @@ struct ClayR6KernelTable {
  *   g_5(x) = x^5 + 206 x^4 + 230 x^3 + 230 x^2 + 206 x + 1, P_5 = C_5(alpha^3 = 0x08).
  *
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 using ClayR6AsrRsEncodeFn = void (*)(
     const uint8_t* const* srcs,

@@ -180,7 +180,7 @@ bool invert_matrix_6x6(const uint8_t in_m[36], uint8_t out_inv[36]) noexcept {
  * Verified 100% Exact MDS (0 singular minors across all 14+6, 16+6, 18+6, 24+6).
  *
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 void build_asr_rs_generator(uint32_t cols, uint8_t out_G[6][24]) noexcept {
     static constexpr uint8_t kC1   = 206u; /* 0xCE */
@@ -5298,7 +5298,7 @@ LynxResult clay_r6_engine_init(
          * Generator G on Mother [0 .. n_mother - 1]:
          *   - k0_mother == 10 (k <= 10): exact Vandermonde V_P^{-1} * V_D (preserves XorSym Pair10!).
          *   - k0_mother > 10  (k > 10):  Augmented Self-Reciprocal RS (ASR-RS, 3 constants).
-         * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+         * Correspondence with Jeff Reid
          */
         if (p.k0_mother > 10u) {
             build_asr_rs_generator(p.k0_mother, p.G);
@@ -5416,7 +5416,7 @@ LynxResult clay_r6_engine_init(
          * Generator G for FLAT64_R6:
          *   - k <= 10: exact Vandermonde V_P^{-1} * V_D (preserves XorSym Pair10!).
          *   - k > 10:  Augmented Self-Reciprocal RS (ASR-RS, 3 constants, exact MDS up to 24+6).
-         * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+         * Correspondence with Jeff Reid
          */
         if (p.k > 10u) {
             build_asr_rs_generator(p.k, p.G);

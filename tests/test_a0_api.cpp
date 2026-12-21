@@ -1826,7 +1826,8 @@ bool test_v2_targeted_lrc() {
         data[j] = shards[j].data();
     }
     for (size_t i = 0; i < parity.size(); ++i) parity[i] = shards[11 + i].data();
-    lynx::ParallelExecutor pool(4);
+    lynx::ParallelExecutor pool;
+    REQ_RC(lynx::ParallelExecutor::create(4u, pool), LYNX_SUCCESS, "create pool");
     lynx_need_t need{};
     lynx::Workspace ws;
     REQ_RC(lynx::requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, pool.workers(), n, need),
@@ -1901,7 +1902,8 @@ bool test_v2_targeted_lrc() {
             for (uint32_t i = 0; i < workers; ++i)
                 task(arg, i, count * i / workers, count * (i + 1u) / workers);
         };
-        lynx::ParallelExecutor callback(3, parallel, &calls);
+        lynx::ParallelExecutor callback;
+        REQ_RC(lynx::ParallelExecutor::create(3, callback, parallel, &calls), LYNX_SUCCESS, "caller executor");
         REQ_RC(lynx::requirements(plan, LYNX_OP_REPAIR, &rebound, nullptr, callback.workers(),
                                   zero.size() + dest.size() + 1, need), LYNX_SUCCESS, "flat sizes");
         ws.reset();
@@ -1969,9 +1971,135 @@ bool test_single_repair_equivalence() {
     return true;
 }
 
+bool test_one_sided_pieces() {
+    constexpr size_t sb = 65536;
+    lynx::Plan owner;
+    REQ_RC(owner.create(lynx_clay4(16, sb)), LYNX_SUCCESS, "Clay101 plan");
+    auto* plan = owner.get();
+    std::vector<uint8_t> stripe(20 * sb);
+    fill_pattern(stripe, 123);
+    std::array<lynx_ro_t, 16> data{};
+    std::array<lynx_rw_t, 4> parity{};
+    std::vector<lynx_piece_t> in_pieces, out_pieces;
+    for (uint32_t i = 0; i < data.size(); ++i) {
+        data[i] = {stripe.data() + i * sb, sb};
+        const size_t step = i < 2 ? sb / 2 : sb;
+        for (size_t off = 0; off < sb; off += step)
+            in_pieces.push_back({i, i, off, off, step});
+    }
+    for (uint32_t i = 0; i < parity.size(); ++i) {
+        parity[i] = {stripe.data() + (16 + i) * sb, sb};
+        for (size_t off : {size_t{0}, sb / 2})
+            out_pieces.push_back({i, i, off, off, sb / 2});
+    }
+    REQ(in_pieces.size() == 18 && out_pieces.size() == 8, "asymmetric descriptor counts");
+    const auto encode = [&](lynx_in_t in, lynx_out_t out) {
+        lynx_need_t need{};
+        const size_t count = in.piece_count + out.piece_count;
+        REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1, count, &need),
+               LYNX_SUCCESS, "one-sided encode size");
+        REQ(need.staging_bytes == (count ? 21 * sb : 0), "encode staging");
+        lynx::Workspace ws;
+        REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "exact encode workspace");
+        auto x = make_exec(ws);
+        std::fill(stripe.begin() + 16 * sb, stripe.end(), 0xa5);
+        REQ_RC(lynx_encode(plan, &in, &out, &x), LYNX_SUCCESS, "one-sided encode");
+        return true;
+    };
+    // Use a real zero shard for the reference, then poison its backing
+    // bytes to ensure LYNX_ZERO is honored in the two-sided case.
+    std::fill(stripe.begin() + 15 * sb, stripe.begin() + 16 * sb, 0);
+    const auto in = lynx::inputs(data);
+    const auto out = lynx::outputs(parity);
+    if (!encode(in, out)) return false;
+    const auto reference = stripe;
+    if (!encode(in, lynx::outputs(parity, out_pieces))) return false;
+    REQ(stripe == reference, "direct inputs and eight output pieces");
+    if (!encode(lynx::inputs(data, in_pieces), out)) return false;
+    REQ(stripe == reference, "eighteen input pieces and direct outputs");
+    in_pieces.back().buffer = LYNX_ZERO;
+    stripe[15 * sb] = 1;
+    if (!encode(lynx::inputs(data, in_pieces), lynx::outputs(parity, out_pieces))) return false;
+    stripe[15 * sb] = 0;
+    REQ(stripe == reference, "split inputs with LYNX_ZERO and split outputs");
+
+    lynx_repair_request_t req{};
+    req.wanted.words[0] = req.unavailable.words[0] = 3;
+    req.method = LYNX_FULL;
+    SchedBundle s;
+    if (!build_repair_schedule(owner, req, nullptr, s)) return false;
+    std::vector<lynx_ro_t> sources(s.info.source_count);
+    in_pieces.clear();
+    for (uint32_t i = 0; i < sources.size(); ++i) {
+        const auto& r = s.info.sources[i];
+        sources[i] = {stripe.data() + r.node * sb + r.off, static_cast<size_t>(r.len)};
+        const size_t step = i < 2 ? r.len / 2 : r.len;
+        for (size_t off = 0; off < r.len; off += step)
+            in_pieces.push_back({i, i, off, off, step});
+    }
+    REQ(in_pieces.size() == sources.size() + 2, "two split repair sources");
+    const auto src = lynx::inputs(sources, in_pieces, &s.info.binding_hash);
+    std::array<lynx_rw_t, 2> targets{{{stripe.data(), sb}, {stripe.data() + sb, sb}}};
+    const auto dst = lynx::outputs(targets);
+    std::fill_n(stripe.begin(), 2 * sb, 0);
+    lynx_need_t need{};
+    REQ_RC(lynx_requirements(plan, LYNX_OP_REPAIR, s.sched.get(), nullptr, 1, src.piece_count, &need),
+           LYNX_SUCCESS, "one-sided repair size");
+    REQ(need.staging_bytes >= 4 * sb, "allow two stitched sources and two targets");
+    lynx::Workspace ws;
+    REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "exact repair workspace");
+    auto x = make_exec(ws);
+    REQ_RC(lynx_repair_from_slices(plan, s.sched.get(), &src, &dst, &x), LYNX_SUCCESS, "one-sided repair");
+    REQ(stripe == reference, "split repair sources and direct targets");
+    return true;
+}
+
+bool test_executor_worker_counts() {
+    lynx::ParallelExecutor pool;
+    REQ_RC(lynx::ParallelExecutor::create(0, pool), LYNX_INVALID_ARGUMENT, "reject zero workers");
+    REQ_RC(lynx::ParallelExecutor::create(257, pool), LYNX_INVALID_ARGUMENT, "reject too many workers");
+    REQ_RC(lynx::ParallelExecutor::create(2, pool), LYNX_SUCCESS, "two physical workers");
+    REQ_RC(lynx::ParallelExecutor::create(2, pool), LYNX_BAD_STATE, "reject active executor reuse");
+    constexpr size_t sb = 1u << 20;
+    lynx::Plan plan;
+    REQ_RC(plan.create(lynx_flat6(10, sb)), LYNX_SUCCESS, "Flat64_R6 plan");
+    std::vector<uint8_t> stripe(16 * sb);
+    fill_pattern(stripe, 68);
+    std::array<const void*, 10> data{};
+    std::array<void*, 6> parity{};
+    for (size_t i = 0; i < data.size(); ++i) data[i] = stripe.data() + i * sb;
+    for (size_t i = 0; i < parity.size(); ++i) parity[i] = stripe.data() + (10 + i) * sb;
+    const auto encode = [&](lynx_exec_t x) {
+        lynx_need_t need{};
+        REQ_RC(lynx_requirements(plan.get(), LYNX_OP_ENCODE, nullptr, nullptr, x.workers, 0, &need),
+               LYNX_SUCCESS, "size by logical worker count");
+        lynx::Workspace ws;
+        REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "Flat64_R6 workspace");
+        REQ_RC(lynx_encode_shards(plan.get(), data.data(), parity.data(), ws.data(), ws.size(), &x),
+               LYNX_SUCCESS, "Flat64_R6 encode");
+        return true;
+    };
+    if (!encode(lynx::exec({}))) return false;
+    const std::vector<uint8_t> reference(stripe.begin() + 10 * sb, stripe.end());
+    lynx::ParallelExecutor serial;
+    REQ_RC(lynx::ParallelExecutor::create(1, serial), LYNX_SUCCESS, "inline executor");
+    for (auto* executor : {&pool, &serial}) {
+        auto x = executor->exec();
+        for (uint32_t workers : {4u, 3u, 1u, 2u}) {
+            x.workers = workers;
+            std::fill(stripe.begin() + 10 * sb, stripe.end(), 0xa5);
+            if (!encode(x)) return false;
+            REQ(std::equal(reference.begin(), reference.end(), stripe.begin() + 10 * sb),
+                "all parity bytes match single-threaded encode");
+        }
+    }
+    return true;
+}
+
 bool test_direct_workspace_and_ec() {
     constexpr size_t sb = 65536u;
-    lynx::ParallelExecutor pool(4u);
+    lynx::ParallelExecutor pool;
+    REQ_RC(lynx::ParallelExecutor::create(4u, pool), LYNX_SUCCESS, "create pool");
     for (const auto& cfg : {lynx_clay4(10, sb), lynx_wide16(sb), lynx_shared6(10, sb), lynx_flat6(10, sb),
                             lynx_lrc(300, 12, 2, 2, sb), lynx_lrc(300, 12, 2, 4, sb),
                             lynx_lrc(301, 16, 2, 4, sb), lynx_lrc(300, 72, 6, 4, sb),
@@ -2307,6 +2435,8 @@ int main() {
     if (!test_unsorted_piece_sweep()) return 11;
     if (!test_repair_recipes()) return 12;
     if (!test_error_supports()) return 13;
+    if (!test_one_sided_pieces()) return 14;
+    if (!test_executor_worker_counts()) return 15;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

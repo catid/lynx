@@ -290,7 +290,7 @@ namespace {
 /*
  * 64 B paired-YMM (2-Vec) VEX GFNI matvec (branchless, <= 10 live YMMs, 0 YMM spills).
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
- * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * Correspondence with Jeff Reid
  */
 template <std::size_t kRows>
 LYNX_NOINLINE void avx2g_matvec_3rows_k_impl(

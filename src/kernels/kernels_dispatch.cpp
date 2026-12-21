@@ -474,7 +474,6 @@ bool gf16_row1_ws_fast(
 #if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
     if (isa == LYNX_ISA_AVX2_GFNI && cols >= 4u && cols % 2u == 0u && bytes % 64u == 0u) {
         if (ws_bytes - pad < 18304u || (o < a + 18304u && a < o + bytes)) return false;
-        if (ws_bytes - pad < 18304u || (o < a + 18304u && a < o + bytes)) return false;
         gf16_row1_ws_avx2_gfni(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }

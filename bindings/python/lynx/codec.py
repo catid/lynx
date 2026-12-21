@@ -620,7 +620,7 @@ class Plan:
         with self._pin() as ptr, buffers(self.n) as pin:
             data = _table(pin, data_shards, self.k, self.shard_bytes)
             parity = _table(pin, parity_shards, self.parity_shards, self.shard_bytes, writable=True)
-            with self._exec(self._need(ptr, _ffi.LYNX_OP_ENCODE, self.n), ws) as x:
+            with self._exec(self._need(ptr, _ffi.LYNX_OP_ENCODE, 0), ws) as x:
                 _check("encode", self._lib.lynx_encode_shards(
                     ptr, data, parity, x.workspace.data, x.workspace.bytes, x))
 
@@ -701,8 +701,7 @@ class Schedule:
             self._info = self._read_info()
             self._binding = _ffi.LynxHash()
             self._binding.bytes[:] = self._info.binding_hash
-            count = len(self._info.sources) + len(self._info.outputs)
-            self._size = parent._need(parent._ptr, _ffi.LYNX_OP_REPAIR, count, sched_ptr)
+            self._size = parent._need(parent._ptr, _ffi.LYNX_OP_REPAIR, 0, sched_ptr)
             with parent._lock:
                 parent._active_schedules += 1
                 self._registered = True

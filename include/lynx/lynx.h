@@ -47,6 +47,7 @@ extern "C" {
 #define LYNX_ALIGNMENT 64u
 #define LYNX_GRANULARITY 64u
 #define LYNX_MAX_NODES 256u
+#define LYNX_MAX_WORKERS 256u
 #define LYNX_WIRE_MAGIC "LYNX"
 #define LYNX_WIRE_MAGIC_BYTES 4u
 #define LYNX_ZERO UINT32_MAX /* implicit zero piece */
