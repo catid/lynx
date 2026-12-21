@@ -1,0 +1,55 @@
+# Lynx Integration & Rebuild Planning Guide
+
+This guide covers exact sub-shard rebuild read volumes across single and multiple failures, repair planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), throughput and network-link accounting, schedule-bound `SHA-256` verification, and zero-allocation workspace sizing.
+
+For Rust, Go, and Python packages, see **[bindings/](../bindings/)**. For full benchmark tables, see **[docs/BENCHMARKS.md](BENCHMARKS.md)**.
+
+---
+
+## 1. Exact Sub-Shard Rebuild Read Volumes
+
+Let $`S`$ denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each). Read volume sums the physical bytes fetched across all surviving helper nodes:
+
+| Stripe & Profile | Losses | Standard RS Reads | Lynx Reads | Planner Schedule & Distribution |
+| :--- | :---: | ---: | ---: | :--- |
+| `16+4` `CLAY_SHARED16` (`Clay101`) | `1` | `16 S` | **`5.95 S`** | Uniform mean across all `20` targets (range `5.5–6.25 S`; `<= 2` contiguous reads/helper) |
+| `16+4` `CLAY_SHARED16` (`Clay101`) | `2` | `16 S` | `16 S` | `Pair16` schedule with `LYNX_MIN_FANOUT` or `max_helpers = 16` |
+| `16+4` `CLAY_SHARED16` (`Clay101`) | `2, 3, 4` | `16 S` | `18 S, 17 S, 16 S` | `LYNX_FULL` schedule under `LYNX_MIN_BYTES` |
+| `10+6` `SHARED16_R6` | `1` (data or parity) | `10 S` | **`3.50 S`** | Exact `896` `4 KiB` sectors for every data and parity target |
+| `10+6` `FLAT64_R6` | `1` (data) | `10 S` | **`3.1867 S`** | Uniform mean across the `10` data targets (`815.8` sectors, range `649–859` sectors) |
+| `10+6` `FLAT64_R6` | `1` (parity) | `10 S` | `10 S` | Reads all `10` data shards |
+| `10+6` `SHARED16_R6` / `FLAT64_R6` | `2` (nodes `{0,1}`) | `10 S` | `6.00 / 6.03 S` | `1,536 / 1,544` `4 KiB` sectors |
+| `10+6` `SHARED16_R6` / `FLAT64_R6` | `3–6` | `10 S` | `10 S` | Full MDS decode |
+| `64+16` `TRANSPOSE_FLAT_T16` | `1` | `64 S` | **`8.69 S`** | Single contiguous read per selected helper; survives **any 16** losses |
+
+### Schedule & Subpacketization Notes
+
+- **`Clay101` helper caps:** With no cached reads or slow-node exclusions, `LYNX_REPAIR_AUTO` with `LYNX_MIN_BYTES` selects `Pair16` on two losses (`16` full helpers) and reads all surviving nodes (`17` or `16`) on three or four losses. Setting `max_helpers = 16` therefore rules out the `17`-helper three-loss schedule unless relaxed.
+- **`Flat64` plane granularity:** On a `1 MiB` shard (`256` `4 KiB` sectors), a single `4 KiB` plane is `0.390625%` of a shard, and a 4-plane component totals `16 KiB` (`1.5625%`). Single-data repairs span `649–859` sectors (`815.8` mean; node `0` used in the benchmark suite sits at the `859`-sector worst case).
+- **Two-loss distributions (`10+6`):** `SHARED16_R6` reads `6.00 S` for `48` of `120` failure pairs, `6.125 S` for `64` pairs, and `10.00 S` for `8` pairs (`6.33 S` uniform mean). `FLAT64_R6` achieves `~6.03 S` across cross-group pairs and falls back to full-component reads when both failed nodes share a coupled group.
+- **Reduced subpacketization vs. theoretical MSR cut-set:** `Clay101` (profile `101`, `16` slices) and `Shared16` (profile `105`, `16` slices) deliberately bound subpacketization to `16` slices (`64` in `Flat64`) so `1 MiB` shards yield large, `4 KiB`-aligned contiguous disk reads rather than thousands of scattered sub-kilobyte I/Os.
+- **Small objects (`LRC`):** `LYNX_PROFILE_LRC_MR_SUMRANK` and `LYNX_PROFILE_LRC_CAUCHY_OPT` rebuild any single lost data shard from its own local group (`1` contiguous read per local peer) down to `4 KiB` shards, while global parities rescue multi-drive failures up to the Maximally Recoverable / Cauchy pattern budget.
+
+---
+
+## 2. Interpreting Throughput & Network-Rebuild Metrics
+
+In **[docs/BENCHMARKS.md](BENCHMARKS.md)** and the benchmark CSVs:
+
+- **Stripe CPU goodput (`GB/s`):** Counts the full logical data stripe $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$.
+- **Reconstructed-byte throughput (`GB/s`):** Counts only the $`e`$ rebuilt shards $`e S / t_{\mathrm{CPU}}`$. For example, `56.43 GB/s` of `10+6` stripe CPU goodput for `e = 1` failed drive corresponds to `5.643 GB/s` of reconstructed output bytes before network transfer.
+- **Serialized CPU-plus-link rate (`MB/s`):** Models end-to-end rebuild throughput over a bottleneck link of rate $`R`$ bytes/s (`25 GbE` or `100 GbE`) with no CPU/network overlap:
+
+```math
+G_{\mathrm{link}} = \frac{e S}{t_{\mathrm{CPU}} + B_{\mathrm{read}} / R}
+```
+
+where $`B_{\mathrm{read}}`$ is the exact physical helper read volume scheduled by `lynx_schedule_create`.
+
+---
+
+## 3. Workspaces, Integrity & `SIMD` Isolation
+
+- **Zero Hot-Path Allocations (`<lynx/lynx.h>` & `<lynx/lynx.hpp>`):** Query exact `64`-byte-aligned workspace sizes via `lynx_requirements(plan, op, schedule, ...)` once and reuse caller-owned buffers across stripes (`0` `malloc`/`free`/`mmap` on encode, decode, or sub-shard repair; built with `-fno-exceptions -fno-rtti -fno-lto`).
+- **Schedule-Bound `SHA-256` Integrity:** Pass `info.binding_hash` on `lynx_in_t.binding` to prevent mismatched slice schedules from being fed into `lynx_repair_from_slices`. Enable `LYNX_HELPER_AND_TARGET_SHA256` with trusted digests to verify helper slices prior to decoding and reconstructed targets prior to commit (see [`docs/math/05-vtc-integrity-and-references.md`](math/05-vtc-integrity-and-references.md)).
+- **Cross-Platform `SIMD` Dispatch:** A single binary dispatches automatically at runtime across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.2-A NEON+EOR3`, baseline `ARMv8.0-A NEON`, and portable `Scalar` with bit-identical outputs across architectures.
