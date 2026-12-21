@@ -5,6 +5,7 @@
  */
 
 #include "core/lynx_internal.hpp"
+#include "profiles/lrc/lrc_arena.hpp"
 
 #include <cstring>
 #include <immintrin.h>
@@ -2734,6 +2735,10 @@ LYNX_NOINLINE void avx512_gfni_lrc_gf16_fused_vec256_stack(
         ck, matrix, rows, total_k, num_groups, group_sizes, data_in, local_out, global_out, vec256);
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+// These are short pointer tables. Keep them out of the vector register file.
+__attribute__((optimize("no-tree-vectorize")))
+#endif
 LYNX_NOINLINE void avx512_gfni_lrc_gf16_tail(
     const uint16_t*       matrix,
     std::size_t           rows,
@@ -4237,7 +4242,223 @@ LYNX_NOINLINE void avx512_gfni_lrc_fused_1pass_k64_leaf(
     }
 }
 
+// Four cache lines per column amortize the affine broadcasts. The local
+// accumulator resets at each group boundary. Only the decoder needs to
+// materialize residuals. Keep the row updates together to avoid spilling.
+template <unsigned Rows, bool Encode>
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noipa, optimize("no-tree-pre,no-schedule-insns2")))
+#endif
+LYNX_NOINLINE bool fused_gf8(
+    const uint8_t* matrix, unsigned cols, unsigned groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* locals,
+    uint8_t* const* globals, std::size_t bytes, uint8_t* const* syn) noexcept {
+#if defined(__clang__)
+    // Keep Clang from speculatively hoisting repeated matrix broadcasts.
+    __asm__ volatile("" : "+r"(cols), "+r"(groups));
+#endif
+    int64_t mat[16][Rows];
+    for (unsigned c = 0; c < cols; ++c) {
+        for (unsigned r = 0; r < Rows; ++r) {
+            mat[c][r] = static_cast<int64_t>(kGf8Tables.mul_mat_11d[matrix[cols * r + c]]);
+        }
+    }
+    constexpr std::size_t strip = 4096u;
+    const auto zero = _mm512_setzero_si512();
+    auto dirty = zero;
+    for (std::size_t base = 0u; base < bytes; base += strip) {
+        const std::size_t end = bytes - base < strip ? bytes : base + strip;
+        for (std::size_t i = base; i < end; i += 256u) {
+            const auto finish = [&](unsigned idx, __m512i u0, __m512i u1, __m512i u2, __m512i u3, uint8_t* dst) {
+                const auto emit = [&](unsigned j, __m512i x) {
+                    if constexpr (!Encode) {
+                        x = _mm512_xor_si512(x, _mm512_loadu_si512(data[cols + idx] + i + j));
+                        dirty = _mm512_or_si512(dirty, x);
+                        if (syn) _mm512_storeu_si512(syn[idx] + i + j, x);
+                    } else {
+                        _mm512_storeu_si512(dst + i + j, x);
+                    }
+                };
+                emit(0, u0);
+                emit(64, u1);
+                emit(128, u2);
+                emit(192, u3);
+            };
+            __m512i v00 = zero, v01 = zero, v02 = zero, v03 = zero;
+            __m512i v10 = zero, v11 = zero, v12 = zero, v13 = zero;
+            __m512i v20 = zero, v21 = zero, v22 = zero, v23 = zero;
+            __m512i v30 = zero, v31 = zero, v32 = zero, v33 = zero;
+            unsigned c = 0;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+            for (unsigned g = 0; g < groups; ++g) {
+                __m512i l0 = zero, l1 = zero, l2 = zero, l3 = zero;
+                const unsigned last = c + sizes[g];
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+                for (; c < last; ++c) {
+                    const auto* src = data[c] + i;
+                    constexpr unsigned ahead = Encode ? 256u : 512u;
+                    if (bytes - i >= ahead + 256u) {
+                        const auto* next = reinterpret_cast<const char*>(src + ahead);
+                        _mm_prefetch(next, _MM_HINT_T0);
+                        _mm_prefetch(next + 64u, _MM_HINT_T0);
+                        _mm_prefetch(next + 128u, _MM_HINT_T0);
+                        _mm_prefetch(next + 192u, _MM_HINT_T0);
+                    }
+                    const auto x = _mm512_loadu_si512(src);
+                    const auto y = _mm512_loadu_si512(src + 64u);
+                    const auto z = _mm512_loadu_si512(src + 128u);
+                    const auto w = _mm512_loadu_si512(src + 192u);
+                    l0 = _mm512_xor_si512(l0, x);
+                    l1 = _mm512_xor_si512(l1, y);
+                    l2 = _mm512_xor_si512(l2, z);
+                    l3 = _mm512_xor_si512(l3, w);
+                    const auto row = [&](unsigned r, __m512i& a0, __m512i& a1, __m512i& a2, __m512i& a3) {
+                        const auto m = avx512_gfni_bcast_i64(mat[c][r]);
+                        a0 = _mm512_xor_si512(a0, _mm512_gf2p8affine_epi64_epi8(x, m, 0));
+                        a1 = _mm512_xor_si512(a1, _mm512_gf2p8affine_epi64_epi8(y, m, 0));
+                        a2 = _mm512_xor_si512(a2, _mm512_gf2p8affine_epi64_epi8(z, m, 0));
+                        a3 = _mm512_xor_si512(a3, _mm512_gf2p8affine_epi64_epi8(w, m, 0));
+#if defined(__GNUC__) || defined(__clang__)
+                        __asm__ volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3));
+#endif
+                    };
+                    row(0, v00, v01, v02, v03);
+                    row(1, v10, v11, v12, v13);
+                    if constexpr (Rows > 2) row(2, v20, v21, v22, v23);
+                    if constexpr (Rows > 3) row(3, v30, v31, v32, v33);
+                }
+                finish(g, l0, l1, l2, l3, Encode ? locals[g] : nullptr);
+            }
+            finish(groups, v00, v01, v02, v03, Encode ? globals[0] : nullptr);
+            finish(groups + 1, v10, v11, v12, v13, Encode ? globals[1] : nullptr);
+            if constexpr (Rows > 2) finish(groups + 2, v20, v21, v22, v23, Encode ? globals[2] : nullptr);
+            if constexpr (Rows > 3) finish(groups + 3, v30, v31, v32, v33, Encode ? globals[3] : nullptr);
+        }
+    }
+    return _mm512_test_epi64_mask(dirty, dirty) == 0u;
+}
+
+// GF16 uses two cache lines to accumulate the low and high symbol halves.
+template <unsigned Rows>
+LYNX_NOINLINE bool gf16_syndromes(const lrc::LrcPlan& plan, const uint8_t* const* shards,
+                                  std::size_t bytes, uint8_t* const* syn) noexcept {
+    constexpr unsigned stride = 3u;
+    int64_t coeff[16][Rows * stride];
+#if defined(__clang__)
+    // Scalar preparation avoids scattering vector lanes to the stack.
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+    for (unsigned c = 0; c < plan.k; ++c) {
+        for (unsigned r = 0; r < Rows; ++r) {
+            const auto a = static_cast<uint8_t>(plan.c16[r][c]);
+            const auto b = static_cast<uint8_t>(plan.c16[r][c] >> 8u);
+            coeff[c][3u * r] = static_cast<int64_t>(kGf8Tables.mul_mat_11d[a]);
+            coeff[c][3u * r + 1u] = static_cast<int64_t>(kGf8Tables.mul_mat_11d[kGf8Tables.x20[b]]);
+            coeff[c][3u * r + 2u] = static_cast<int64_t>(kGf8Tables.mul_mat_11d[a ^ b]);
+        }
+    }
+    const auto zero = _mm512_setzero_si512();
+    auto dirty = zero;
+    for (std::size_t off = 0u; off < bytes; off += 128u) {
+        // Alternate even and odd columns to fetch four contiguous lines.
+        const auto next = (off & ~std::size_t(255u)) + 256u;
+        if (next + 256u <= bytes) {
+            for (unsigned c = (off / 128u) & 1u; c < plan.n; c += 2u) {
+                const auto* src = reinterpret_cast<const char*>(shards[c] + next);
+                for (unsigned i = 0; i < 256u; i += 64u) _mm_prefetch(src + i, _MM_HINT_T0);
+            }
+        }
+        auto finish = [&](unsigned row, __m512i a, __m512i b) noexcept {
+            const auto* parity = shards[plan.k + row] + off;
+            a = _mm512_xor_si512(a, _mm512_loadu_si512(parity));
+            b = _mm512_xor_si512(b, _mm512_loadu_si512(parity + 64u));
+            dirty = _mm512_ternarylogic_epi32(dirty, a, b, 0xfe);
+            if (syn) {
+                _mm512_storeu_si512(syn[row] + off, a);
+                _mm512_storeu_si512(syn[row] + off + 64u, b);
+            }
+        };
+        __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+        __m512i b0 = zero, b1 = zero, b2 = zero, b3 = zero;
+        unsigned c = 0;
+        for (unsigned g = 0; g < plan.l; ++g) {
+            auto local0 = zero, local1 = zero;
+            const auto end = c + plan.group_sizes[g];
+            for (; c < end; ++c) {
+                const auto* src = shards[c] + off;
+                const auto u = _mm512_loadu_si512(src);
+                const auto v = _mm512_loadu_si512(src + 64u);
+                local0 = _mm512_xor_si512(local0, u);
+                local1 = _mm512_xor_si512(local1, v);
+                const auto x = _mm512_shuffle_epi8(u, avx512_gfni_deint_mask512());
+                const auto y = _mm512_shuffle_epi8(v, avx512_gfni_deint_mask512());
+                const auto lo = _mm512_unpacklo_epi64(x, y);
+                const auto hi = _mm512_unpackhi_epi64(x, y);
+                auto add = [&](unsigned row, __m512i& a, __m512i& b) noexcept {
+                    const auto* m = coeff[c] + row * stride;
+                    const auto p = _mm512_gf2p8affine_epi64_epi8(lo, avx512_gfni_bcast_i64(m[0]), 0);
+                    const auto q = _mm512_gf2p8affine_epi64_epi8(hi, avx512_gfni_bcast_i64(m[1]), 0);
+                    const auto t = _mm512_gf2p8affine_epi64_epi8(_mm512_xor_si512(lo, hi), avx512_gfni_bcast_i64(m[2]), 0);
+                    a = _mm512_ternarylogic_epi32(a, p, q, 0x96);
+                    b = _mm512_ternarylogic_epi32(b, p, t, 0x96);
+                };
+                add(0, a0, b0);
+                add(1, a1, b1);
+                if constexpr (Rows >= 3) add(2, a2, b2);
+                if constexpr (Rows == 4) add(3, a3, b3);
+            }
+            finish(g, local0, local1);
+        }
+        const auto global = [&](unsigned r, __m512i a, __m512i b) noexcept {
+            finish(plan.l + r, _mm512_unpacklo_epi8(a, b), _mm512_unpackhi_epi8(a, b));
+        };
+        global(0, a0, b0);
+        global(1, a1, b1);
+        if constexpr (Rows >= 3) global(2, a2, b2);
+        if constexpr (Rows == 4) global(3, a3, b3);
+    }
+    return _mm512_test_epi64_mask(dirty, dirty) == 0u;
+}
+
 } // namespace
+
+LYNX_NOINLINE bool lrc::syndromes_avx512_gfni(
+    const LrcPlan& plan, const uint8_t* const* shards, std::size_t bytes,
+    uint8_t* const* syndromes) noexcept {
+    if (plan.base_field_bits == 8u) {
+        uint8_t mat[64];
+        for (unsigned r = 0; r < plan.r; ++r) {
+            std::memcpy(mat + plan.k * r, plan.c8[r], plan.k);
+        }
+        if (plan.r == 2u) return fused_gf8<2, false>(
+            mat, plan.k, plan.l, plan.group_sizes, shards, nullptr, nullptr, bytes, syndromes);
+        if (plan.r == 3u) return fused_gf8<3, false>(
+            mat, plan.k, plan.l, plan.group_sizes, shards, nullptr, nullptr, bytes, syndromes);
+        return fused_gf8<4, false>(
+            mat, plan.k, plan.l, plan.group_sizes, shards, nullptr, nullptr, bytes, syndromes);
+    }
+    if (plan.r == 2u) return gf16_syndromes<2>(plan, shards, bytes, syndromes);
+    if (plan.r == 3u) return gf16_syndromes<3>(plan, shards, bytes, syndromes);
+    return gf16_syndromes<4>(plan, shards, bytes, syndromes);
+}
+
+LYNX_NOINLINE void lrc::gf8_lrc_fused_encode_avx512_gfni(
+    const LrcPlan& plan, const uint8_t* const* data, uint8_t* const* locals,
+    uint8_t* const* globals, std::size_t bytes) noexcept {
+    uint8_t mat[64];
+    for (unsigned r = 0; r < 4; ++r) {
+        std::memcpy(mat + 16u * r, plan.c8[r], 16u);
+    }
+    fused_gf8<4, true>(mat, 16u, 2u, plan.group_sizes, data, locals, globals, bytes, nullptr);
+}
 
 LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
     const uint8_t*        matrix,
@@ -4292,6 +4513,34 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
             return;
         }
     } else if (num_groups == 2u && group_sizes[0] == 8u && group_sizes[1] == 8u && bytes <= 32768u) {
+        // For a single line the coefficient expansion costs more than the
+        // products. Broadcast directly and write each output exactly once.
+        if (rows == 4u && !accumulate_globals && bytes == 64u) {
+            const auto zero = _mm512_setzero_si512();
+            auto a = zero, b = zero, d = zero, e = zero;
+            for (unsigned g = 0; g < 2; ++g) {
+                auto local = zero;
+                for (unsigned c = 8u * g; c < 8u * (g + 1u); ++c) {
+                    const auto v = _mm512_loadu_si512(data_in[c]);
+                    local = _mm512_xor_si512(local, v);
+                    const auto add = [&](unsigned r, __m512i& acc) {
+                        const auto m = kGf8Tables.mul_mat_11d[matrix[16u * r + c]];
+                        const auto mm = avx512_gfni_bcast_i64(static_cast<int64_t>(m));
+                        acc = _mm512_xor_si512(acc, _mm512_gf2p8affine_epi64_epi8(v, mm, 0));
+                    };
+                    add(0, a);
+                    add(1, b);
+                    add(2, d);
+                    add(3, e);
+                }
+                _mm512_storeu_si512(local_out[g], local);
+            }
+            _mm512_storeu_si512(global_out[0], a);
+            _mm512_storeu_si512(global_out[1], b);
+            _mm512_storeu_si512(global_out[2], d);
+            _mm512_storeu_si512(global_out[3], e);
+            return;
+        }
         vec_end = bytes & ~std::size_t(63u);
         constexpr std::size_t kL1Tile = 2048u;
         for (std::size_t t0 = 0u; t0 < vec_end; t0 += kL1Tile) {

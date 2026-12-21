@@ -3320,6 +3320,13 @@ void LYNX_CALL cyc_mt_verify_task(
     }
 }
 
+// Shared read-only routing in the spare tail of worker zero's backend arena.
+struct T16ActivePlanes {
+    const uint8_t* base[kT16N * kT16Alpha];
+    uint16_t index[kT16N * kT16Alpha];
+    size_t count;
+};
+
 struct CycMtSubkRepairCtx {
     const CyclicEnginePlan* plan;
     const uint32_t*         targets_local;
@@ -3328,13 +3335,65 @@ struct CycMtSubkRepairCtx {
     const uint8_t* const*   base_sub_grid; // Non-null when called from cyclic_engine_repair_from_sources_mt
     const uint16_t*         t16_same_masks;
     uint8_t* const*         staged_outs;
-    bool                    verify_witness;
-    bool                    map_inv_arg_to_bad_slice;
     CycMtGeometry           geom;
     CycMtStatusSlot*        status;
     uint8_t*                workers_base;
     uint32_t                bad_worker;
+    const T16ActivePlanes*             active = nullptr;
+    const detail::T16ErasureDecodePlan* decode = nullptr;
 };
+
+LYNX_NOINLINE LynxResult prepare_subk_planes(CycMtSubkRepairCtx& ctx) noexcept {
+    if (!is_t16_profile(ctx.plan->profile)) return LYNX_UNSUPPORTED;
+    const auto& geom = ctx.geom;
+    if (geom.backend_ws_bytes < detail::kT16InternalRepairWsBytes + sizeof(T16ActivePlanes)) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    auto* backend = ctx.workers_base + geom.ptr_block_bytes +
+                    geom.stage_shards_per_worker * geom.tile_shard_bytes;
+    if (ctx.target_count >= 3u) {
+        if (reinterpret_cast<uintptr_t>(backend) % alignof(detail::T16ErasureDecodePlan) != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        auto* dp = static_cast<detail::T16ErasureDecodePlan*>(
+            memmove(backend, backend, sizeof(detail::T16ErasureDecodePlan)));
+        constexpr size_t plan_bytes = sizeof(detail::T16ErasureDecodePlan);
+        // Partial-plane recovery has no idle rows. Only setup mutates this prefix.
+        if (!detail::build_t16_erasure_decode_plan(
+                ctx.plan->impl.t16, *ctx.plan->kt, ctx.targets_local, ctx.target_count,
+                dp, backend + plan_bytes, detail::kT16InternalRepairWsBytes - plan_bytes, false) ||
+            !dp->distinct_groups) return LYNX_INVALID_ARGUMENT;
+        ctx.decode = dp;
+    }
+
+    uint8_t* tail = backend + detail::kT16InternalRepairWsBytes;
+    auto* active = static_cast<T16ActivePlanes*>(memmove(tail, tail, sizeof(T16ActivePlanes)));
+    active->count = 0u;
+    uint8_t missing[kT16N]{};
+    uint16_t groups = 0u;
+    for (uint32_t i = 0; i < ctx.target_count; ++i) {
+        const uint32_t node = ctx.targets_local[i];
+        missing[node] = 1u;
+        groups |= static_cast<uint16_t>(1u << t16_ext_group(node));
+    }
+    const bool same = ctx.target_count == 2u && (groups & (groups - 1u)) == 0u;
+    for (uint32_t j = 0; j < kT16N; ++j) {
+        if (missing[j]) continue;
+        const bool peer = ((groups >> t16_ext_group(j)) & 1u) != 0u;
+        const uint16_t mask = same ? ctx.t16_same_masks[j] : (peer ? UINT16_MAX : groups);
+        for (uint32_t pl = 0; pl < kT16Alpha; ++pl) {
+            if (((mask >> pl) & 1u) == 0u) continue;
+            const uint32_t idx = j * kT16Alpha + pl;
+            const auto* bp = ctx.whole_shards ? ctx.whole_shards[j] + pl * geom.sub_bytes
+                                              : ctx.base_sub_grid[idx];
+            if (!bp) return LYNX_BAD_SLICE;
+            active->index[active->count] = static_cast<uint16_t>(idx);
+            active->base[active->count++] = bp;
+        }
+    }
+    ctx.active = active;
+    return LYNX_SUCCESS;
+}
 
 void LYNX_CALL cyc_mt_subk_repair_task(
     void*    arg,
@@ -3352,19 +3411,11 @@ void LYNX_CALL cyc_mt_subk_repair_task(
     const CyclicEnginePlan& plan = *ctx->plan;
     uint8_t* const wbase = ctx->workers_base + static_cast<size_t>(worker) * ctx->geom.worker_stride_bytes;
 
-    const size_t total_sub = static_cast<size_t>(plan.n) * static_cast<size_t>(plan.alpha);
     using T16PlaneRow = const uint8_t*[kT16Alpha];
-    T16PlaneRow* const w_t16_planes = is_t16_profile(plan.profile)
-        ? static_cast<T16PlaneRow*>(memmove(wbase, wbase, static_cast<size_t>(kT16N) * sizeof(T16PlaneRow)))
-        : nullptr;
-    auto** w_sub_grid = is_t16_profile(plan.profile) ? nullptr : start_u8_ptr_array(wbase, total_sub);
-    auto** w_rows = is_t16_profile(plan.profile)
-        ? nullptr
-        : static_cast<const uint8_t* const**>(
-              memmove(wbase + total_sub * sizeof(const uint8_t*),
-                      wbase + total_sub * sizeof(const uint8_t*),
-                      static_cast<size_t>(plan.n) * sizeof(const uint8_t* const*)));
-
+    auto* helper_planes = static_cast<T16PlaneRow*>(
+        memmove(wbase, wbase, kT16N * sizeof(T16PlaneRow)));
+    memset(helper_planes, 0, kT16N * sizeof(T16PlaneRow));
+    const auto& active = *ctx->active;
     uint8_t* const stage_base = wbase + ctx->geom.ptr_block_bytes;
     void* const    b_ws       = stage_base + ctx->geom.stage_shards_per_worker * ctx->geom.tile_shard_bytes;
     const size_t   b_ws_bytes = ctx->geom.backend_ws_bytes;
@@ -3390,133 +3441,28 @@ void LYNX_CALL cyc_mt_subk_repair_task(
         const size_t cur_sub = (rem_sub < ctx->geom.tile_sub_bytes) ? rem_sub : ctx->geom.tile_sub_bytes;
 
         LynxResult rc = LYNX_INTERNAL_ERROR;
-        uint64_t units_read = 0u;
-
-        if (is_t16_profile(plan.profile)) {
-            T16PlaneRow* const helper_planes = w_t16_planes;
-            if (ctx->target_count == 1u) {
-                const uint32_t tgt = ctx->targets_local[0];
-                const uint32_t grp = t16_ext_group(tgt);
-                for (uint32_t j = 0u; j < kT16N; ++j) {
-                    for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                        const bool need = (j != tgt) && (t16_ext_group(j) == grp || pl == grp);
-                        if (!need) {
-                            helper_planes[j][pl] = nullptr;
-                        } else if (ctx->whole_shards != nullptr) {
-                            helper_planes[j][pl] = ctx->whole_shards[j] +
-                                                   static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
-                        } else {
-                            const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
-                            helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
-                        }
-                    }
-                }
-                uint32_t planes_rd = 0u;
-                rc = detail::t16_repair_single_planes_simd(
-                    plan.impl.t16, *plan.kt, tgt, helper_planes, tile_outs[0],
-                    cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &planes_rd : nullptr);
-                units_read = static_cast<uint64_t>(planes_rd);
-            } else if (ctx->target_count >= 3u) {
-                uint16_t g_mask = 0u;
-                (void)t16_targets_distinct_groups(ctx->targets_local, ctx->target_count, &g_mask);
-                uint8_t is_tgt[kT16N] = {};
-                for (uint32_t i = 0u; i < ctx->target_count; ++i) {
-                    is_tgt[ctx->targets_local[i]] = 1u;
-                }
-                for (uint32_t j = 0u; j < kT16N; ++j) {
-                    const bool is_peer = (((g_mask >> t16_ext_group(j)) & 1u) != 0u);
-                    for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                        const bool need = (is_tgt[j] == 0u) &&
-                                          (is_peer || (((g_mask >> pl) & 1u) != 0u));
-                        if (!need) {
-                            helper_planes[j][pl] = nullptr;
-                        } else if (ctx->whole_shards != nullptr) {
-                            helper_planes[j][pl] = ctx->whole_shards[j] +
-                                                   static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
-                        } else {
-                            const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
-                            helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
-                        }
-                    }
-                }
-                uint32_t planes_rd = 0u;
-                rc = detail::t16_repair_distinct_groups_planes_simd(
-                    plan.impl.t16, *plan.kt, ctx->targets_local, ctx->target_count,
-                    helper_planes, tile_outs, cur_sub, b_ws, b_ws_bytes,
-                    (t == 0u) ? &planes_rd : nullptr);
-                units_read = static_cast<uint64_t>(planes_rd);
-            } else {
-                const uint32_t t1 = ctx->targets_local[0];
-                const uint32_t t2 = ctx->targets_local[1];
-                const uint32_t g1 = t16_ext_group(t1);
-                const uint32_t g2 = t16_ext_group(t2);
-                uint32_t planes_rd = 0u;
-                if (g1 != g2) {
-                    for (uint32_t j = 0u; j < kT16N; ++j) {
-                        const uint32_t gj = t16_ext_group(j);
-                        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                            const bool need = (j != t1 && j != t2) &&
-                                              (gj == g1 || gj == g2 || pl == g1 || pl == g2);
-                            if (!need) {
-                                helper_planes[j][pl] = nullptr;
-                            } else if (ctx->whole_shards != nullptr) {
-                                helper_planes[j][pl] = ctx->whole_shards[j] +
-                                                       static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
-                            } else {
-                                const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
-                                helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
-                            }
-                        }
-                    }
-                    rc = detail::t16_repair_two_cross_group_planes_simd(
-                        plan.impl.t16, *plan.kt, t1, t2, helper_planes, tile_outs[0], tile_outs[1],
-                        cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &planes_rd : nullptr);
-                } else {
-                    for (uint32_t j = 0u; j < kT16N; ++j) {
-                        for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
-                            const bool need = (((ctx->t16_same_masks[j] >> pl) & 1u) != 0u);
-                            if (!need) {
-                                helper_planes[j][pl] = nullptr;
-                            } else if (ctx->whole_shards != nullptr) {
-                                helper_planes[j][pl] = ctx->whole_shards[j] +
-                                                       static_cast<size_t>(pl) * ctx->geom.sub_bytes + sub_off;
-                            } else {
-                                const uint8_t* bp = ctx->base_sub_grid[static_cast<size_t>(j) * kT16Alpha + pl];
-                                helper_planes[j][pl] = (bp != nullptr) ? (bp + sub_off) : nullptr;
-                            }
-                        }
-                    }
-                    rc = detail::t16_repair_two_same_group_planes_simd(
-                        plan.impl.t16, *plan.kt, t1, t2, helper_planes, tile_outs[0], tile_outs[1],
-                        cur_sub, b_ws, b_ws_bytes, (t == 0u) ? &planes_rd : nullptr);
-                }
-                units_read = static_cast<uint64_t>(planes_rd);
-            }
+        for (size_t i = 0; i < active.count; ++i) {
+            const uint32_t idx = active.index[i];
+            helper_planes[idx / kT16Alpha][idx % kT16Alpha] = active.base[i] + sub_off;
+        }
+        uint32_t units_read = 0u;
+        auto* read = t == 0u ? &units_read : nullptr;
+        const uint32_t t1 = ctx->targets_local[0];
+        if (ctx->target_count == 1u) {
+            rc = detail::t16_repair_single_planes_simd(
+                plan.impl.t16, *plan.kt, t1, helper_planes, tile_outs[0],
+                cur_sub, b_ws, b_ws_bytes, read);
+        } else if (ctx->target_count >= 3u) {
+            rc = detail::t16_repair_distinct_groups_planes_simd(
+                plan.impl.t16, *plan.kt, *ctx->decode, ctx->target_count,
+                helper_planes, tile_outs, cur_sub, b_ws, b_ws_bytes, read);
         } else {
-            const uint32_t tgt = ctx->targets_local[0];
-            for (uint32_t j = 0u; j < plan.n; ++j) {
-                if (j == tgt) {
-                    w_rows[j] = nullptr;
-                    continue;
-                }
-                const uint8_t** row = w_sub_grid + static_cast<size_t>(j) * plan.alpha;
-                if (ctx->whole_shards != nullptr) {
-                    const uint8_t* base = ctx->whole_shards[j] + sub_off;
-                    for (uint32_t u = 0u; u < plan.alpha; ++u) {
-                        row[u] = base + static_cast<size_t>(u) * ctx->geom.sub_bytes;
-                    }
-                } else {
-                    const uint8_t* const* src_row = ctx->base_sub_grid + static_cast<size_t>(j) * plan.alpha;
-                    for (uint32_t u = 0u; u < plan.alpha; ++u) {
-                        row[u] = (src_row[u] != nullptr) ? (src_row[u] + sub_off) : nullptr;
-                    }
-                }
-                w_rows[j] = row;
-            }
-
-            (void)w_rows;
-            (void)tgt;
-            rc = LYNX_UNSUPPORTED;
+            const uint32_t t2 = ctx->targets_local[1];
+            const auto repair = t16_ext_group(t1) != t16_ext_group(t2)
+                ? detail::t16_repair_two_cross_group_planes_simd
+                : detail::t16_repair_two_same_group_planes_simd;
+            rc = repair(plan.impl.t16, *plan.kt, t1, t2, helper_planes, tile_outs[0],
+                        tile_outs[1], cur_sub, b_ws, b_ws_bytes, read);
         }
 
         if (rc != LYNX_SUCCESS) {
@@ -4247,8 +4193,10 @@ static LYNX_NOINLINE LynxResult cyclic_engine_repair_mt_pool(
         }
         CycMtSubkRepairCtx ctx{
             &plan, targets_local, target_count, shards, nullptr, t16_masks,
-            staged, verify_witness, false, geom, slots, pool_base + geom.status_bytes, 0u
+            staged, geom, slots, pool_base + geom.status_bytes, 0u
         };
+        rec_rc = prepare_subk_planes(ctx);
+        if (rec_rc != LYNX_SUCCESS) return rec_rc;
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_subk_repair_task, &ctx);
         if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
             return LYNX_INVALID_ARGUMENT;
@@ -4725,7 +4673,6 @@ static LYNX_NOINLINE LynxResult cyclic_engine_repair_from_sources_mt_pool(
     size_t                                    source_count,
     uint8_t* const*                           target_outs,
     size_t                                    shard_bytes,
-    bool                                      verify_witness,
     const lynx_integrity_t*                   auth,
     const lynx_exec_t*                        exec,
     uint32_t                                  workers,
@@ -4756,8 +4703,10 @@ static LYNX_NOINLINE LynxResult cyclic_engine_repair_from_sources_mt_pool(
     if (run_subk_mt) {
         CycMtSubkRepairCtx ctx{
             &plan, targets_local, target_count, nullptr, sub_grid, t16_masks,
-            staged, verify_witness, true, geom, slots, pool_base + geom.status_bytes, 0u
+            staged, geom, slots, pool_base + geom.status_bytes, 0u
         };
+        rec_rc = prepare_subk_planes(ctx);
+        if (rec_rc != LYNX_SUCCESS) return rec_rc;
         exec->parallel_for(exec->ctx, geom.eff_workers, geom.tile_count, &cyc_mt_subk_repair_task, &ctx);
         if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) {
             return LYNX_INVALID_ARGUMENT;
@@ -4823,7 +4772,7 @@ LynxResult cyclic_engine_repair_from_sources_mt(
     }
     return cyclic_engine_repair_from_sources_mt_pool(
         plan, targets, target_count, io_plan, source_buffers, source_count,
-        target_outs, shard_bytes, verify_witness, auth, exec, workers,
+        target_outs, shard_bytes, auth, exec, workers,
         workspace, workspace_bytes);
 }
 

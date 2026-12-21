@@ -169,6 +169,13 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf8_k64(
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+    if (kt.isa == LYNX_ISA_AVX512_GFNI && plan->k <= 16u && plan->r >= 2u &&
+        shard_bytes >= 4096u && shard_bytes % 256u == 0u) {
+        return syndromes_avx512_gfni(*plan, all_shards, shard_bytes, nullptr)
+                   ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+    }
+#endif
     const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
@@ -272,6 +279,13 @@ LYNX_NOINLINE LynxResult verify_scalar_lrc_gf16_k64(
     const uint8_t* const* all_shards,
     std::size_t           shard_bytes,
     uint8_t*              ws) noexcept {
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+    if (kt.isa == LYNX_ISA_AVX512_GFNI && plan->k <= 12u && plan->r >= 2u &&
+        shard_bytes >= 8192u && shard_bytes % 256u == 0u) {
+        return syndromes_avx512_gfni(*plan, all_shards, shard_bytes, nullptr)
+                   ? LYNX_SUCCESS : LYNX_INTEGRITY_FAILURE;
+    }
+#endif
     const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
     const std::size_t s_str   = round_up_64((shard_bytes < strip_b) ? shard_bytes : strip_b);
 
@@ -1527,7 +1541,7 @@ LynxResult init_active_plan(
         const uint64_t k64 = k;
         const uint64_t l64 = l;
         const uint64_t r64 = r;
-        if (l == 0u || l > kLrcMaxGroups || r == 0u || r > 4u || k < l ||
+        if (l == 0u || l > LrcPlan::kGroupCapacity || r == 0u || r > 4u || k < l ||
             (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes)) {
             return LYNX_INVALID_GEOMETRY;
         }
@@ -1650,7 +1664,7 @@ LynxResult init_active_plan(
         const uint64_t k64 = k;
         const uint64_t l64 = l;
         const uint64_t r64 = r;
-        if (l == 0u || l > kLrcMaxGroups || r == 0u || r > 4u || k < l ||
+        if (l == 0u || l > LrcPlan::kGroupCapacity || r == 0u || r > 4u || k < l ||
             (k64 + r64 + 1u) > static_cast<uint64_t>(kLrcMaxNodes) ||
             (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes)) {
             return LYNX_INVALID_GEOMETRY;
@@ -1938,16 +1952,22 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
     std::size_t           shard_bytes,
     std::size_t           strip_b16,
     uint8_t*              ws,
-    std::size_t           ws_bytes) noexcept {
+    std::size_t           ws_bytes,
+    bool                  worker) noexcept {
     uint16_t       mat[4u * 64u];
     const uint32_t rows = (plan->r <= 4u) ? plan->r : 4u;
     for (uint32_t row = 0u; row < rows; ++row) {
         std::memcpy(&mat[row * plan->k], plan->c16[row],
                     static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
     }
-    if (kt.isa == LYNX_ISA_AVX512_GFNI && rows >= 3u &&
-        (plan->k + plan->l + rows <= 18u) &&
-        shard_bytes >= 4096u && shard_bytes <= 1048576u) {
+    // Large AVX2_GFNI worker slices with more than twelve input streams
+    // benefit from the shorter working set of the tiled matvec.
+    const bool use_avx2 = kt.isa == LYNX_ISA_AVX2_GFNI && plan->k <= 16u &&
+                          (!worker || plan->k <= 12u || shard_bytes < 65536u);
+    const bool fuse = (kt.isa == LYNX_ISA_AVX512_GFNI && plan->k + plan->l + rows <= 18u) ||
+                      (shard_bytes >= 8192u && (kt.isa == LYNX_ISA_AVX512 || use_avx2)) ||
+                      kt.isa == LYNX_ISA_NEON;
+    if (rows >= 3u && fuse && shard_bytes >= 4096u && shard_bytes <= 1048576u) {
         uint32_t cur = 0u;
         bool contiguous_groups = true;
         for (uint32_t g = 0u; g < plan->l; ++g) {
@@ -2032,7 +2052,8 @@ LynxResult encode_active(
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     uint8_t*              ws,
-    std::size_t           ws_bytes) noexcept {
+    std::size_t           ws_bytes,
+    bool                  worker) noexcept {
     const std::size_t strip_b = (plan->k <= 12u) ? 32768u : ((plan->k <= 32u) ? 16384u : ((plan->k <= 64u) ? 8192u : 4096u));
 
     if (plan->base_field_bits == 8u) {
@@ -2047,7 +2068,7 @@ LynxResult encode_active(
             ? strip_b
             : ((plan->k <= 16u) ? 16384u : ((plan->k <= 32u) ? 8192u : 4096u));
         if (plan->k <= 64u && plan->r <= 4u) {
-            encode_active_gf16_strip_k64(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16, ws, ws_bytes);
+            encode_active_gf16_strip_k64(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16, ws, ws_bytes, worker);
             return LYNX_SUCCESS;
         }
         encode_active_gf16_strip(plan, kt, data_shards, local_parities, global_parities, shard_bytes, strip_b16, ws, ws_bytes);

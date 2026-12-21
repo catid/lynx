@@ -613,6 +613,25 @@ void e16_coupled_pair_inv_shift_dispatch(
     uint8_t*       out_x,
     uint8_t*       out_y,
     std::size_t    bytes) noexcept;
+
+using LrcFused16Fn = void(const uint16_t* matrix, std::size_t rows, std::size_t groups,
+                           const uint32_t* sizes, const uint8_t* const* data,
+                           uint8_t* const* local, uint8_t* const* global, std::size_t bytes,
+                           uint8_t* scratch) noexcept;
+using LrcRow16Fn = void(const uint16_t* row, std::size_t cols, const uint8_t* const* inputs,
+                         uint8_t* dst, std::size_t bytes, uint8_t* scratch) noexcept;
+#if defined(LYNX_HAS_AVX512_KERNELS)
+LrcFused16Fn gf16_lrc_fused_encode_avx512;
+#endif
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+LrcFused16Fn gf16_lrc_fused_encode_avx2_gfni;
+LrcRow16Fn gf16_row1_ws_avx2_gfni;
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+LrcFused16Fn gf16_lrc_fused_encode_neon;
+LrcRow16Fn gf16_row1_ws_neon;
+#endif
+
 bool gf16_lrc_fused_encode_fast(
     lynx_isa_t            isa,
     const uint16_t*       matrix,

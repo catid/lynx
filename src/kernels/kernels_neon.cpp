@@ -6,6 +6,7 @@
  */
 
 #include "core/lynx_internal.hpp"
+#include "kernels/lrc_tables.hpp"
 
 #include "kernels/neon_xor.hpp"
 #include <cstring>
@@ -1635,9 +1636,114 @@ LYNX_NOINLINE void e16_mul_z_inv_aos_neon(
     }
 }
 
+namespace {
 
+template <unsigned Rows>
+LYNX_NOINLINE void lrc_fused16_neon(
+    const uint8_t* tables, std::size_t groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* local, uint8_t* const* global,
+    std::size_t bytes) noexcept {
+    using V = uint8x16_t;
+    const V zero = vdupq_n_u8(0u);
+    const V mask = vdupq_n_u8(15u);
+    for (std::size_t i = 0; i < bytes; i += 32u) {
+        V lo0 = zero, hi0 = zero, lo1 = zero, hi1 = zero;
+        V lo2 = zero, hi2 = zero, lo3 = zero, hi3 = zero;
+        std::size_t c = 0;
+        for (std::size_t g = 0; g < groups; ++g) {
+            V a = zero, b = zero;
+            const auto end = c + sizes[g];
+            for (; c < end; ++c) {
+                V x, y;
+                neon_gf16_load_deinterleave(data[c] + i, x, y);
+                a = veorq_u8(a, x);
+                b = veorq_u8(b, y);
+                const V xy = veorq_u8(x, y);
+                const auto add = [&](V& lo, V& hi, unsigned r) noexcept {
+                    const auto* m = tables + 96u * (c * Rows + r);
+                    const V p = neon_gf8_mul_vec(x, vld1q_u8(m), vld1q_u8(m + 16u), mask);
+                    const V q = neon_gf8_mul_vec(y, vld1q_u8(m + 32u), vld1q_u8(m + 48u), mask);
+                    const V t = neon_gf8_mul_vec(xy, vld1q_u8(m + 64u), vld1q_u8(m + 80u), mask);
+                    lo = neon_xor3(lo, p, q);
+                    hi = neon_xor3(hi, p, t);
+#if defined(__GNUC__) || defined(__clang__)
+                    // Retire this row's six tables before loading the next set.
+                    __asm__ volatile("" : "+w"(lo), "+w"(hi) : : "memory");
+#endif
+                };
+                add(lo0, hi0, 0u);
+                add(lo1, hi1, 1u);
+                add(lo2, hi2, 2u);
+                if constexpr (Rows == 4u) add(lo3, hi3, 3u);
+            }
+            neon_gf16_store_interleave(local[g] + i, a, b);
+        }
+        neon_gf16_store_interleave(global[0] + i, lo0, hi0);
+        neon_gf16_store_interleave(global[1] + i, lo1, hi1);
+        neon_gf16_store_interleave(global[2] + i, lo2, hi2);
+        if constexpr (Rows == 4u) neon_gf16_store_interleave(global[3] + i, lo3, hi3);
+    }
+}
 
+} // namespace
 
+LYNX_NOINLINE void gf16_lrc_fused_encode_neon(
+    const uint16_t* matrix, std::size_t rows, std::size_t groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* local, uint8_t* const* global,
+    std::size_t bytes, uint8_t* scratch) noexcept {
+    std::size_t cols = 0u;
+    for (std::size_t g = 0; g < groups; ++g) cols += sizes[g];
+    pack_lrc_gf16_tables(matrix, rows, cols, scratch);
+    if (rows == 4u) lrc_fused16_neon<4u>(scratch, groups, sizes, data, local, global, bytes);
+    else lrc_fused16_neon<3u>(scratch, groups, sizes, data, local, global, bytes);
+}
+
+LYNX_NOINLINE void gf16_row1_ws_neon(
+    const uint16_t* row, std::size_t cols, const uint8_t* const* inputs,
+    uint8_t* dst, std::size_t bytes, uint8_t* scratch) noexcept {
+    // Six 16-byte split-nibble tables per column fit in the caller's strip.
+    for (std::size_t c = 0; c < cols; ++c) {
+        const uint8_t l = static_cast<uint8_t>(row[c]);
+        const uint8_t h = static_cast<uint8_t>(row[c] >> 8u);
+        auto* m = scratch + 96u * c;
+        vst1q_u8(m, neon_load_lo(l));
+        vst1q_u8(m + 16, neon_load_hi(l));
+        vst1q_u8(m + 32, neon_load_lo(kGf8Tables.x20[h]));
+        vst1q_u8(m + 48, neon_load_hi(kGf8Tables.x20[h]));
+        vst1q_u8(m + 64, neon_load_lo(l ^ h));
+        vst1q_u8(m + 80, neon_load_hi(l ^ h));
+    }
+    const auto mask = vdupq_n_u8(15u);
+    const auto zero = vdupq_n_u8(0);
+    for (std::size_t i = 0; i < bytes; i += 128u) {
+        auto lo0 = zero, hi0 = zero, lo1 = zero, hi1 = zero;
+        auto lo2 = zero, hi2 = zero, lo3 = zero, hi3 = zero;
+        for (std::size_t c = 0; c < cols; ++c) {
+            const auto* m = scratch + 96u * c;
+            const auto add = [&](std::size_t off, uint8x16_t& lo, uint8x16_t& hi) {
+                uint8x16_t x, y;
+                neon_gf16_load_deinterleave(inputs[c] + off, x, y);
+                const auto t = neon_gf8_mul_vec(x, vld1q_u8(m), vld1q_u8(m + 16), mask);
+                const auto u = neon_gf8_mul_vec(y, vld1q_u8(m + 32), vld1q_u8(m + 48), mask);
+                const auto v = neon_gf8_mul_vec(veorq_u8(x, y), vld1q_u8(m + 64), vld1q_u8(m + 80), mask);
+                lo = neon_xor3(lo, t, u);
+                hi = neon_xor3(hi, t, v);
+#if defined(__GNUC__) || defined(__clang__)
+                // Finish the pair before starting another set of shuffles.
+                __asm__ volatile("" : "+w"(lo), "+w"(hi));
+#endif
+            };
+            add(i, lo0, hi0);
+            add(i + 32u, lo1, hi1);
+            add(i + 64u, lo2, hi2);
+            add(i + 96u, lo3, hi3);
+        }
+        neon_gf16_store_interleave(dst + i, lo0, hi0);
+        neon_gf16_store_interleave(dst + i + 32u, lo1, hi1);
+        neon_gf16_store_interleave(dst + i + 64u, lo2, hi2);
+        neon_gf16_store_interleave(dst + i + 96u, lo3, hi3);
+    }
+}
 
 LYNX_NOINLINE void gf8_lrc_fused_encode_neon(
     const uint8_t*        matrix,

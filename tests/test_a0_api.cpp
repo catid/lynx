@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -631,6 +632,53 @@ bool test_suite_2_clay_e2e() noexcept {
     REQ(statuses[0] == LYNX_SUCCESS && statuses[1] == LYNX_INTEGRITY_FAILURE, "batch statuses");
     REQ(b_out0 == shards[2u], "batch job 0 bit-exact");
     REQ(b_out1 == b_out1_snap, "batch job 1 zero mutation on VTC failure");
+
+    // The same pool may run independent jobs concurrently. Authentication
+    // failures must leave the affected job untouched, irrespective of order.
+    lynx_need_t mt_need{};
+    REQ_RC(lynx::requirements(pb.plan, LYNX_OP_REPAIR, &s_rebound.sched, nullptr, 2u,
+                              s_rebound.info.source_count + 4u, mt_need),
+           LYNX_SUCCESS, "parallel repair requirements");
+    lynx::Workspace left, right;
+    REQ(ensure_ws(left, mt_need.workspace_bytes) && ensure_ws(right, mt_need.workspace_bytes),
+        "two disjoint workspaces");
+    unsigned calls = 0;
+    const auto pool = +[](void* ctx, uint32_t workers, std::size_t count, LynxTaskFn task, void* arg) {
+        ++*static_cast<unsigned*>(ctx);
+        if (workers < 2u) {
+            task(arg, 0, 0, count);
+            return;
+        }
+        std::thread other(task, arg, 1u, count / 2u, count);
+        task(arg, 0u, 0u, count / 2u);
+        other.join();
+    };
+    auto x0 = lynx::exec(left.borrow(), 2u, pool, &calls, &a0);
+    auto x1 = lynx::exec(right.borrow(), 2u, pool, &calls, &a1);
+    j0.exec = &x0;
+    j1.exec = &x1;
+    std::fill(b_out0.begin(), b_out0.end(), 0x33u);
+    REQ_RC(lynx::repair_batch(pb.plan, s_rebound.sched, jobs, statuses),
+           LYNX_INTEGRITY_FAILURE, "parallel batch mixed");
+    REQ(calls == 1u && statuses[0] == LYNX_SUCCESS && statuses[1] == LYNX_INTEGRITY_FAILURE,
+        "one batch callback with independent status slots");
+    REQ(b_out0 == shards[2u] && b_out1 == b_out1_snap, "parallel batch mutation boundaries");
+    b_dst0_rw[0].bytes = sb - 1u;
+    REQ_RC(lynx::repair_batch(pb.plan, s_rebound.sched, jobs, statuses),
+           LYNX_INVALID_SIZE, "first batch failure in input order");
+    REQ(statuses[0] == LYNX_INVALID_SIZE && statuses[1] == LYNX_INTEGRITY_FAILURE,
+        "parallel batch distinct failures");
+    b_dst0_rw[0].bytes = sb;
+    x1.workspace = x0.workspace;
+    REQ_RC(lynx::repair_batch(pb.plan, s_rebound.sched, jobs, statuses),
+           LYNX_INTEGRITY_FAILURE, "serial reuse of shared workspace");
+    REQ(b_out0 == shards[2u] && b_out1 == b_out1_snap, "shared scratch mutation boundaries");
+    j0.exec = &bx0;
+    j1.exec = &bx1;
+    std::fill(flat_dst.begin(), flat_dst.end(), 0x77u);
+    calls = 0;
+    REQ_RC(s_rebound.sched.repair_into(pb.plan, fio, x0), LYNX_SUCCESS, "parallel flat repair");
+    REQ(flat_dst == shards[2u] && calls > 0, "flat repair forwards the executor");
 
     /* Cross-job output overlap in repair_batch -> LYNX_OVERLAP with ZERO mutation on either job or statuses! */
     std::fill(b_out0.begin(), b_out0.end(), 0x44u);

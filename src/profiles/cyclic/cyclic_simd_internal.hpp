@@ -163,9 +163,14 @@ bool build_t16_erasure_decode_plan(const FlatT16Plan&                plan,
                                    size_t                            setup_tmp_bytes,
                                    bool                              allow_idle_rows = true) noexcept;
 
+// Internal sub-workspace floor for partial-plane repair cores after carving
+// helper_planes[80][16] (10,240 B + <= 64 B alignment) from t16_simd_decode_ws_bytes() (1,352,192 B).
+// Actual max core usage across all 4 repair cores (including scratch structs) is < 960 KiB.
+constexpr size_t kT16InternalRepairWsBytes = 1245184u;
+
 LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&                plan,
                                                   const lynx_internal::KernelTable& kt,
-                                                  const uint32_t*                   targets_ext,
+                                                  const T16ErasureDecodePlan&       dp,
                                                   uint32_t                          target_count,
                                                   const uint8_t* const              helper_planes[kT16N][kT16Alpha],
                                                   uint8_t* const*                   target_outs,

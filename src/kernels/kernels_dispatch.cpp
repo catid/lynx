@@ -11,6 +11,8 @@ namespace lynx_internal {
 #if defined(LYNX_HAS_ARM_SHA3)
 namespace arm_sha3 {
 extern const KernelTable kTable;
+LrcFused16Fn gf16_lrc_fused_encode_neon;
+LrcRow16Fn gf16_row1_ws_neon;
 decltype(e16_coupled_pair_inv_shift_aos_neon) e16_coupled_pair_inv_shift_aos_neon;
 } // namespace arm_sha3
 #endif
@@ -385,16 +387,43 @@ bool gf16_lrc_fused_encode_fast(
     std::size_t           bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
+    if (rows < 3u || rows > 4u || num_groups == 0u || num_groups > 64u) return false;
+    LrcFused16Fn* fn = nullptr;
+#if defined(LYNX_HAS_AVX512_KERNELS)
+    if (isa == LYNX_ISA_AVX512 && bytes % 128u == 0u) fn = gf16_lrc_fused_encode_avx512;
+#endif
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+    if (isa == LYNX_ISA_AVX2_GFNI && bytes % 64u == 0u) {
+        std::size_t cols = 0u;
+        for (std::size_t g = 0u; g < num_groups; ++g) cols += group_sizes[g];
+        if (cols <= 16u) fn = gf16_lrc_fused_encode_avx2_gfni;
+    }
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+    if (isa == LYNX_ISA_NEON && bytes % 32u == 0u) {
+        fn = gf16_lrc_fused_encode_neon;
+#if defined(LYNX_HAS_ARM_SHA3)
+        if (arm_has_sha3()) fn = arm_sha3::gf16_lrc_fused_encode_neon;
+#endif
+    }
+#endif
+    if (fn) {
+        if (isa != LYNX_ISA_AVX2_GFNI) {
+            std::size_t cols = 0u;
+            for (std::size_t g = 0u; g < num_groups; ++g) cols += group_sizes[g];
+            if (!ws || cols > 64u || ws_bytes < 96u * rows * cols) return false;
+        }
+        fn(matrix, rows, num_groups, group_sizes, data_in, local_out, global_out, bytes, ws);
+        return true;
+    }
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-    if (isa == LYNX_ISA_AVX512_GFNI && rows >= 3u && rows <= 4u && num_groups <= 64u) {
+    if (isa == LYNX_ISA_AVX512_GFNI) {
         gf16_lrc_fused_encode_avx512_gfni(
             matrix, rows, num_groups, group_sizes, data_in, local_out, global_out, bytes, ws, ws_bytes);
         return true;
     }
 #else
-    (void)isa; (void)matrix; (void)rows; (void)num_groups;
-    (void)group_sizes; (void)data_in; (void)local_out; (void)global_out; (void)bytes;
-    (void)ws; (void)ws_bytes;
+    (void)ws_bytes;
 #endif
     return false;
 }
@@ -408,7 +437,8 @@ bool gf16_row1_ws_fast(
     std::size_t           bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
-#if defined(LYNX_HAS_AVX512_GFNI_KERNELS) || defined(LYNX_HAS_AVX512_KERNELS) || defined(LYNX_HAS_AVX2_KERNELS)
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS) || defined(LYNX_HAS_AVX512_KERNELS) || \
+    defined(LYNX_HAS_AVX2_KERNELS) || defined(LYNX_HAS_AVX2_GFNI_KERNELS) || defined(LYNX_HAS_NEON_KERNELS)
     constexpr std::size_t kNeedBytes = 1792u + 8256u; /* 10,048 B (1,792 B prefix + 8,256 B L1d-pinned accumulators) */
     if (ws == nullptr || bytes <= 8192u || ws_bytes < kNeedBytes) {
         return false;
@@ -438,6 +468,24 @@ bool gf16_row1_ws_fast(
 #if defined(LYNX_HAS_AVX512_KERNELS)
     if (isa == LYNX_ISA_AVX512 && bytes > 16384u) {
         gf16_row1_ws_avx512(row, cols, inputs, out_row, bytes, ws64);
+        return true;
+    }
+#endif
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+    if (isa == LYNX_ISA_AVX2_GFNI && cols >= 4u && cols % 2u == 0u && bytes % 64u == 0u) {
+        if (ws_bytes - pad < 18304u || (o < a + 18304u && a < o + bytes)) return false;
+        if (ws_bytes - pad < 18304u || (o < a + 18304u && a < o + bytes)) return false;
+        gf16_row1_ws_avx2_gfni(row, cols, inputs, out_row, bytes, ws64);
+        return true;
+    }
+#endif
+#if defined(LYNX_HAS_NEON_KERNELS)
+    if (isa == LYNX_ISA_NEON && cols <= 64u && bytes % 128u == 0u) {
+        auto fn = gf16_row1_ws_neon;
+#if defined(LYNX_HAS_ARM_SHA3)
+        if (arm_has_sha3()) fn = arm_sha3::gf16_row1_ws_neon;
+#endif
+        fn(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }
 #endif

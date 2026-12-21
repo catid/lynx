@@ -358,6 +358,60 @@ void test_wire_and_validation() {
 /* 2. Cross-ISA Bit-Exact Differential Equivalence (All Supported Live ISAs)  */
 /* ========================================================================== */
 
+void test_asr_rs_dense() {
+    // First symbol of column c is 13*c + 17 mod 256. Fixed answers use
+    // independent scalar polynomial reduction in the 0x11D basis.
+    static constexpr uint8_t kat[15][6] = {
+        {0x02, 0xb5, 0x56, 0x25, 0x03, 0x10},
+        {0x90, 0xb9, 0x0d, 0xee, 0x9e, 0xc7},
+        {0x3e, 0xb4, 0xe3, 0x57, 0xca, 0xf2},
+        {0x67, 0x7b, 0x92, 0xc5, 0x12, 0x8c},
+        {0xa8, 0x66, 0xf7, 0x1e, 0xc4, 0xc3},
+        {0x03, 0xe7, 0x51, 0xc0, 0x51, 0x5c},
+        {0x85, 0x15, 0xc0, 0x76, 0xd6, 0xe3},
+        {0x37, 0x51, 0xca, 0x1f, 0xa2, 0xf9},
+        {0x4c, 0xfb, 0xb2, 0x29, 0xd3, 0x2e},
+        {0x28, 0x8a, 0x09, 0x40, 0xef, 0x9d},
+        {0xe7, 0xaa, 0xd2, 0x51, 0xc2, 0xf4},
+        {0xd7, 0xe1, 0xa5, 0xdd, 0x57, 0x3b},
+        {0x75, 0x6f, 0xd0, 0x94, 0x65, 0xe6},
+        {0x4a, 0x27, 0xe2, 0x5d, 0xc6, 0xc2},
+        {0xfa, 0x5b, 0x83, 0x46, 0x4c, 0x78},
+    };
+    constexpr std::size_t bytes = 512u;
+    alignas(64) uint8_t data[24][bytes], expected[6][bytes], actual[6][bytes];
+    const uint8_t* inputs[24];
+    uint8_t* ref[6];
+    uint8_t* got[6];
+    for (unsigned c = 0; c < 24; ++c) {
+        inputs[c] = data[c];
+        for (unsigned i = 0; i < bytes; ++i) {
+            data[c][i] = static_cast<uint8_t>(13u*c + 17u + (c+5u)*i + (i>>3u));
+        }
+    }
+    for (unsigned r = 0; r < 6; ++r) {
+        ref[r] = expected[r];
+        got[r] = actual[r];
+    }
+    for (unsigned k = 10u; k <= 24u; ++k) {
+        lynx_clay_r6::clay_r6_asr_rs_encode_scalar(inputs, k, ref, 6u, nullptr, bytes, false, false);
+        for (unsigned r = 0; r < 6; ++r) REQUIRE(expected[r][0] == kat[k-10u][r]);
+        for (lynx_isa_t isa : {LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512_GFNI}) {
+            if (!lynx_internal::isa_is_supported(isa)) continue;
+            const auto fn = lynx_clay_r6::clay_r6_asr_rs_for_isa(isa);
+            REQUIRE(fn != nullptr);
+            for (unsigned rows : {4u, 6u}) {
+                for (bool stream : {false, true}) {
+                    std::memset(actual, 0xa5, sizeof(actual));
+                    fn(inputs, k, got, rows, nullptr, bytes, false, stream);
+                    REQUIRE(std::memcmp(actual, expected, bytes * rows) == 0);
+                    if (rows == 4u) REQUIRE(actual[4][0] == 0xa5u);
+                }
+            }
+        }
+    }
+}
+
 void test_asr_rs_tail_and_prefetch_bounds() {
     /*
      * R3-B4: Exact-sized heap buffers (incl. 129, 191, 192, 193 B) under ASan redzones
@@ -366,6 +420,7 @@ void test_asr_rs_tail_and_prefetch_bounds() {
      */
     const lynx_isa_t isas[] = {
         LYNX_ISA_SCALAR,
+        LYNX_ISA_AVX2_GFNI,
         LYNX_ISA_AVX512,
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_NEON
@@ -431,6 +486,7 @@ void test_asr_rs_tail_and_prefetch_bounds() {
 }
 
 void test_cross_isa_equivalence() {
+    test_asr_rs_dense();
     test_asr_rs_tail_and_prefetch_bounds();
     const lynx_isa_t isas[] = {
         LYNX_ISA_SCALAR,

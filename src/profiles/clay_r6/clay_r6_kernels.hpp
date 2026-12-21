@@ -303,8 +303,7 @@ struct ClayR6KernelTable {
 
 /*
  * Augmented Self-Reciprocal RS (ASR-RS, r = 6) 3-constant encoder over GF(2^8) 0x11D
- * for 32-register SIMD ISAs (AVX512_GFNI, AVX512, ARMv8.0-A NEON) and Scalar; returns
- * nullptr on 16-register x86 ISAs (SSSE3, AVX2, AVX2_GFNI) to dispatch 0-spill 2-Vec matvec.
+ * for scalar, AVX2_GFNI, AVX-512 and NEON. SSSE3 and AVX2 use the two-vector matvec.
  *   g_5(x) = x^5 + 206 x^4 + 230 x^3 + 230 x^2 + 206 x + 1, P_5 = C_5(alpha^3 = 0x08).
  *
  * Self-reciprocal polynomial constant-sharing & 128 B paired-ZMM schedule:
@@ -369,6 +368,7 @@ void clay_r6_copy_stream_avx2(uint8_t* dst, const uint8_t* src, std::size_t bloc
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
+decltype(clay_r6_asr_rs_encode_scalar) clay_r6_asr_rs_encode_avx2_gfni;
 void clay_r6_xorsym_20mul_10to6_avx2_gfni(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_avx2_gfni(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
 void clay_r6_matvec_3rows_avx2_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
@@ -403,6 +403,8 @@ void clay_r6_copy_stream_avx512(uint8_t* dst, const uint8_t* src, std::size_t bl
 void clay_r6_xorsym_20mul_10to6_avx512_gfni(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_avx512_gfni(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
 void clay_r6_matvec_3rows_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_flat24_mt_avx512_gfni(
+    const uint8_t* const* srcs, uint8_t* const* dsts, std::size_t bytes) noexcept;
 void clay_r6_asr_rs_encode_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx512_gfni(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx512_gfni(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;

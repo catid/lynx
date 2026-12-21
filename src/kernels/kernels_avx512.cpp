@@ -5,6 +5,7 @@
  */
 
 #include "core/lynx_internal.hpp"
+#include "kernels/lrc_tables.hpp"
 
 #include <cstring>
 #include <immintrin.h>
@@ -2813,6 +2814,82 @@ LYNX_NOINLINE void avx512_gf8_lrc_r2_fused_chunk(
 }
 
 } // namespace
+
+namespace {
+
+template <unsigned Rows>
+LYNX_NOINLINE void lrc_fused16_avx512(
+    const uint8_t* tables, std::size_t groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* local, uint8_t* const* global,
+    std::size_t bytes) noexcept {
+    using V = __m512i;
+    const V zero = _mm512_setzero_si512();
+    const V deint = avx512_deint_mask512();
+    const V mask = _mm512_set1_epi8(15);
+    const auto mul = [mask](V x, const uint8_t* m) noexcept {
+        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(m));
+        const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(m + 16u));
+        return avx512_gf8_mul_vec512(x, _mm512_broadcast_i32x4(a), _mm512_broadcast_i32x4(b), mask);
+    };
+    for (std::size_t i = 0; i < bytes; i += 128u) {
+        V lo0 = zero, hi0 = zero, lo1 = zero, hi1 = zero;
+        V lo2 = zero, hi2 = zero, lo3 = zero, hi3 = zero;
+        std::size_t c = 0;
+        for (std::size_t g = 0; g < groups; ++g) {
+            V a = zero, b = zero;
+            const auto end = c + sizes[g];
+            for (; c < end; ++c) {
+                if (bytes - i >= 384u) {
+                    _mm_prefetch(reinterpret_cast<const char*>(data[c] + i + 256u), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(data[c] + i + 320u), _MM_HINT_T0);
+                }
+                const auto* ptr = reinterpret_cast<const V*>(data[c] + i);
+                const V u = _mm512_loadu_si512(ptr);
+                const V v = _mm512_loadu_si512(ptr + 1);
+                a = _mm512_xor_si512(a, u);
+                b = _mm512_xor_si512(b, v);
+                const V t = _mm512_shuffle_epi8(u, deint);
+                const V w = _mm512_shuffle_epi8(v, deint);
+                const V x = _mm512_unpacklo_epi64(t, w);
+                const V y = _mm512_unpackhi_epi64(t, w);
+                const V xy = _mm512_xor_si512(x, y);
+                const auto add = [&](V& lo, V& hi, unsigned r) noexcept {
+                    const auto* m = tables + 96u * (c * Rows + r);
+                    const V p = mul(x, m);
+                    lo = _mm512_ternarylogic_epi32(lo, p, mul(y, m + 32u), 0x96);
+                    hi = _mm512_ternarylogic_epi32(hi, p, mul(xy, m + 64u), 0x96);
+                };
+                add(lo0, hi0, 0u);
+                add(lo1, hi1, 1u);
+                add(lo2, hi2, 2u);
+                if constexpr (Rows == 4u) add(lo3, hi3, 3u);
+            }
+            _mm512_storeu_si512(reinterpret_cast<V*>(local[g] + i), a);
+            _mm512_storeu_si512(reinterpret_cast<V*>(local[g] + i + 64u), b);
+        }
+        const auto store = [&](unsigned r, V lo, V hi) noexcept {
+            _mm512_storeu_si512(reinterpret_cast<V*>(global[r] + i), _mm512_unpacklo_epi8(lo, hi));
+            _mm512_storeu_si512(reinterpret_cast<V*>(global[r] + i + 64u), _mm512_unpackhi_epi8(lo, hi));
+        };
+        store(0u, lo0, hi0);
+        store(1u, lo1, hi1);
+        store(2u, lo2, hi2);
+        if constexpr (Rows == 4u) store(3u, lo3, hi3);
+    }
+}
+
+} // namespace
+
+LYNX_NOINLINE void gf16_lrc_fused_encode_avx512(
+    const uint16_t* matrix, std::size_t rows, std::size_t groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* local, uint8_t* const* global,
+    std::size_t bytes, uint8_t* scratch) noexcept {
+    std::size_t cols = 0u;
+    for (std::size_t g = 0; g < groups; ++g) cols += sizes[g];
+    pack_lrc_gf16_tables(matrix, rows, cols, scratch);
+    if (rows == 4u) lrc_fused16_avx512<4u>(scratch, groups, sizes, data, local, global, bytes);
+    else lrc_fused16_avx512<3u>(scratch, groups, sizes, data, local, global, bytes);
+}
 
 LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
     const uint8_t*        matrix,

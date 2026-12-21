@@ -789,6 +789,10 @@ void flat64_encode_comp_range(
             }
             if (plan->k == 10u) {
                 kt->xorsym_20mul_10to6(d_in, l1_ptrs, blk, false);
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+            } else if (kt->isa == LYNX_ISA_AVX512_GFNI && plan->k == 24u && (b0 != 0u || b1 != L_a)) {
+                clay_r6_asr_rs_flat24_mt_avx512_gfni(d_in, l1_ptrs, blk);
+#endif
             } else if (plan->k > 10u && clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
                 clay_r6_asr_rs_for_isa(kt->isa)(d_in, plan->k, l1_ptrs, 6u, G_comp, blk, false, false);
             } else {

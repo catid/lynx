@@ -289,6 +289,12 @@ bool compute_scalar_syndromes(
     std::size_t           shard_bytes,
     uint8_t* const*       syn_rows,
     StageSynScratch*      sc) noexcept {
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+    if (kt.isa == LYNX_ISA_AVX512_GFNI && plan->k <= 16u && plan->r >= 2u &&
+        shard_bytes >= 4096u && shard_bytes % 256u == 0u) {
+        return syndromes_avx512_gfni(*plan, shards, shard_bytes, syn_rows);
+    }
+#endif
     const std::size_t strip_b = (plan->k <= 16u) ? 2048u : ((plan->k <= 32u) ? 1024u : 512u);
     auto& in_s = sc->in_s;
     uint8_t* glob_s[4];

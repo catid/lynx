@@ -30,7 +30,7 @@ bool lrc_geom_valid(const LrcGeometry& geom) noexcept {
         return false;
     }
     if (geom.k == 0u || geom.l == 0u || geom.r == 0u ||
-        geom.l > kLrcMaxGroups || geom.r > kLrcMaxGlobalR ||
+        geom.l > LrcPlan::kGroupCapacity || geom.r > kLrcMaxGlobalR ||
         geom.n != geom.k + geom.l + geom.r || geom.n > kLrcMaxNodes ||
         geom.alpha == 0u || geom.alpha > kLrcMaxAlpha ||
         geom.symbol_bytes == 0u ||
@@ -84,7 +84,7 @@ LrcGeometry geom_from_plan(const LrcPlan* plan) noexcept {
 bool preflight_active_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, uint32_t r) noexcept {
     if (variant == LRC_VAR_P300_SUMRANK) {
         const uint64_t k64 = k, l64 = l, r64 = r;
-        if (l == 0u || l > kLrcMaxGroups || r == 0u || r > 4u || k < l ||
+        if (l == 0u || l > LrcPlan::kGroupCapacity || r == 0u || r > 4u || k < l ||
             (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes)) {
             return false;
         }
@@ -95,7 +95,7 @@ bool preflight_active_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, 
     }
     if (variant == LRC_VAR_P301_CAUCHY) {
         const uint64_t k64 = k, l64 = l, r64 = r;
-        return !(l == 0u || l > kLrcMaxGroups || r == 0u || r > 4u || k < l ||
+        return !(l == 0u || l > LrcPlan::kGroupCapacity || r == 0u || r > 4u || k < l ||
                  (k64 + r64 + 1u) > static_cast<uint64_t>(kLrcMaxNodes) ||
                  (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes));
     }
@@ -596,8 +596,16 @@ void LYNX_CALL lrc_mt_encode_task(
             for (uint32_t j = 0u; j < plan->r; ++j) {
                 g_ptrs[j] = ctx->global_parities[j] + off_beg;
             }
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+            // Dispatch on the full stripe size, even when a worker owns a short range.
+            if (plan->base_field_bits == 8u && plan->k == 16u && plan->l == 2u && plan->r == 4u &&
+                ctx->geom.pkt_bytes >= 65536u && (off_end - off_beg) % 256u == 0u) {
+                gf8_lrc_fused_encode_avx512_gfni(*plan, d_ptrs, l_ptrs, g_ptrs, off_end - off_beg);
+                return;
+            }
+#endif
             const LynxResult rc = encode_active(
-                plan, kref, d_ptrs, l_ptrs, g_ptrs, off_end - off_beg, sub_ws, sub_ws_avail);
+                plan, kref, d_ptrs, l_ptrs, g_ptrs, off_end - off_beg, sub_ws, sub_ws_avail, true);
             if (rc != LYNX_SUCCESS) {
                 ctx->status[worker].fail_tile = begin;
                 ctx->status[worker].fail_rc   = rc;
@@ -631,7 +639,7 @@ void LYNX_CALL lrc_mt_encode_task(
                 g_ptrs[j] = ctx->global_parities[j] + pkt_off;
             }
             (void)active;
-            rc = encode_active(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail);
+            rc = encode_active(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail, true);
         } else if (is_tr4k) {
             const uint32_t h = plan->alpha;
             for (uint32_t i = 0u; i < plan->k; ++i) {
@@ -661,7 +669,7 @@ void LYNX_CALL lrc_mt_encode_task(
                 g_ptrs[j] = stage_base + static_cast<std::size_t>(plan->k + plan->l + j) * ctx->geom.tile_shard_bytes;
             }
             (void)active;
-            rc = encode_active(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail);
+            rc = encode_active(plan, kref, d_ptrs, l_ptrs, g_ptrs, cur_shard, sub_ws, sub_ws_avail, true);
             if (rc == LYNX_SUCCESS && LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx->bad_worker) == 0u) {
                 for (uint32_t g = 0u; g < plan->l; ++g) {
                     lrc_mt_unpack_shard_tile(l_ptrs[g], ctx->local_parities[g], plan->alpha, ctx->geom.pkt_bytes, pkt_off, cur_pkt);

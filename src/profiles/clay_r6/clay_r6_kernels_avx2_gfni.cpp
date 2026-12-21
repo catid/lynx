@@ -706,4 +706,111 @@ LYNX_NOINLINE void clay_r6_copy_stream_avx2_gfni(
     }
 }
 
+namespace {
+
+template <bool Full>
+#if defined(__GNUC__) && !defined(__clang__)
+// Keep GCC from duplicating the short LFSR loop and spilling live state.
+__attribute__((optimize("no-thread-jumps")))
+#endif
+LYNX_NOINLINE void asr_rs_256(
+    const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts,
+    std::size_t bytes, bool accumulate) noexcept {
+
+    // Two independent LFSRs fill one cache line and hide the feedback latency.
+    // Fold the three maps into GFNI memory operands to leave twelve YMM
+    // registers for the two sets of state. The last four maps expand beta^5..2.
+    alignas(32) static constexpr R6Avx2GfniMat256 maps[] = {
+        r6_make_mat256_11d(206u), r6_make_mat256_11d(230u), r6_make_mat256_11d(8u),
+        r6_make_mat256_11d(38u), r6_make_mat256_11d(205u), r6_make_mat256_11d(58u),
+        r6_make_mat256_11d(64u)
+    };
+    const auto mul = [](__m256i v, unsigned idx) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        __m256i r;
+        __asm__("vgf2p8affineqb $0,%2,%1,%0" : "=x"(r) : "x"(v), "m"(maps[idx]));
+        return r;
+#else
+        return avx2g_mulp(v, _mm256_load_si256(reinterpret_cast<const __m256i*>(&maps[idx])));
+#endif
+    };
+    for (std::size_t i = 0u; i < bytes; i += 64u) {
+        alignas(64) static constexpr uint8_t zeros[64]{};
+        const auto* first = reinterpret_cast<const __m256i*>(srcs[0] ? srcs[0] + i : zeros);
+        auto p0 = _mm256_loadu_si256(first), q0 = _mm256_loadu_si256(first + 1);
+        auto p1 = mul(p0, 0), q1 = mul(q0, 0);
+        auto p2 = mul(p0, 1), q2 = mul(q0, 1);
+        auto p3 = p2, q3 = q2, p4 = p1, q4 = q1, a = p0, b = q0;
+        for (std::size_t c = 1; c < cols; ++c) {
+            const auto* s = reinterpret_cast<const __m256i*>(srcs[c] ? srcs[c] + i : zeros);
+            if (bytes - i > 256u && srcs[c]) {
+                _mm_prefetch(reinterpret_cast<const char*>(srcs[c] + i + 256u), _MM_HINT_T0);
+            }
+            const auto step = [&](__m256i& v0, __m256i& v1, __m256i& v2,
+                                  __m256i& v3, __m256i& v4, __m256i& acc, const __m256i* input) {
+                const auto d = _mm256_loadu_si256(input);
+                if constexpr (Full) acc = _mm256_xor_si256(mul(acc, 2), d);
+                v4 = _mm256_xor_si256(v4, d);
+                const auto t = mul(v4, 0);
+                const auto u = mul(v4, 1);
+                v3 = _mm256_xor_si256(v3, t);
+                v2 = _mm256_xor_si256(v2, u);
+                v1 = _mm256_xor_si256(v1, u);
+                v0 = _mm256_xor_si256(v0, t);
+#if defined(__GNUC__) || defined(__clang__)
+                // Finish this half before allocating temporaries for the other.
+                __asm__ volatile("" : "+x"(v0), "+x"(v1), "+x"(v2), "+x"(v3), "+x"(v4), "+x"(acc));
+#endif
+                const auto f = v4;
+                v4 = v3;
+                v3 = v2;
+                v2 = v1;
+                v1 = v0;
+                v0 = f;
+            };
+            step(p0, p1, p2, p3, p4, a, s);
+            step(q0, q1, q2, q3, q4, b, s + 1);
+        }
+        const auto store = [&](std::size_t r, __m256i v, __m256i w) {
+            auto* dst = reinterpret_cast<__m256i*>(dsts[r] + i);
+            if (accumulate) {
+                v = _mm256_xor_si256(v, _mm256_loadu_si256(dst));
+                w = _mm256_xor_si256(w, _mm256_loadu_si256(dst + 1));
+            }
+            _mm256_storeu_si256(dst, v);
+            _mm256_storeu_si256(dst + 1, w);
+        };
+        store(0, p0, q0);
+        store(1, p1, q1);
+        store(2, p2, q2);
+        store(3, p3, q3);
+        if constexpr (Full) {
+            store(4, p4, q4);
+            const auto finish = [&](__m256i v0, __m256i v1, __m256i v2,
+                                    __m256i v3, __m256i v4, __m256i acc) {
+                const auto h = _mm256_xor_si256(mul(acc, 3), mul(v4, 4));
+                const auto m = _mm256_xor_si256(mul(v3, 5), mul(v2, 6));
+                const auto l = _mm256_xor_si256(mul(v1, 2), v0);
+                return _mm256_xor_si256(h, _mm256_xor_si256(m, l));
+            };
+            store(5, finish(p0, p1, p2, p3, p4, a), finish(q0, q1, q2, q3, q4, b));
+        }
+    }
+}
+
+} // namespace
+
+LYNX_NOINLINE void clay_r6_asr_rs_encode_avx2_gfni(
+    const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts,
+    std::size_t rows, const uint8_t* matrix, std::size_t bytes,
+    bool accumulate, bool stream_out) noexcept {
+    if (cols == 0u || (bytes & 63u) != 0u || (rows != 4u && rows != 6u)) {
+        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows, matrix, bytes, accumulate, stream_out);
+    } else if (rows == 6u) {
+        asr_rs_256<true>(srcs, cols, dsts, bytes, accumulate);
+    } else {
+        asr_rs_256<false>(srcs, cols, dsts, bytes, accumulate);
+    }
+}
+
 } // namespace lynx_clay_r6

@@ -250,7 +250,7 @@ bool lrc_plan_valid(const LrcPlan* plan) noexcept {
         return false;
     }
     if (plan->k == 0u || plan->k > kLrcMaxNodes ||
-        plan->l == 0u || plan->l > kLrcMaxGroups ||
+        plan->l == 0u || plan->l > LrcPlan::kGroupCapacity ||
         plan->r == 0u || plan->r > kLrcMaxGlobalR ||
         plan->alpha == 0u || plan->alpha > kLrcMaxAlpha ||
         plan->symbol_bytes == 0u || plan->is_all_symbol > 1u) {

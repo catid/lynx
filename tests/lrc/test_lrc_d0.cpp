@@ -234,6 +234,17 @@ void test_suite1_profile300() {
         }
     }
 
+    // Exercise both fused field widths, including the last vector of an
+    // uneven group partition, using exactly the advertised workspace.
+    for (uint32_t r : {3u, 4u}) {
+        LrcPlan fused;
+        CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 11u, 2u, r, nullptr, &fused) == LYNX_SUCCESS);
+        verify_multi_isa_encode_and_decode(fused, 16384u, {13u}, 1220u + r);
+        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, r, nullptr, &fused) == LYNX_SUCCESS);
+        verify_multi_isa_encode_and_decode(fused, 8192u, {0u}, 1320u + r);
+        verify_multi_isa_encode_and_decode(fused, 64u, {0u}, 1340u + r);
+    }
+
     /* Multi-ISA differential on (12,2,2), (16,2,4), and (32,4,4) */
     {
         LrcPlan p12;
@@ -1052,6 +1063,13 @@ void test_suite8_api_negative() {
         LrcPlan bad_p;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 0xFFFFFFFFu, 2u, 1u, nullptr, &bad_p) == LYNX_INVALID_GEOMETRY);
         CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 0xFFFFFFFEu, 1u, 1u, nullptr, &bad_p) == LYNX_INVALID_GEOMETRY);
+
+        // The maximum group count is reached at 127 data + 127 local + 2 global.
+        for (auto variant : {LRC_VAR_P300_SUMRANK, LRC_VAR_P301_CAUCHY}) {
+            CHECK(lrc_plan_init(variant, 127u, 127u, 2u, &wh8, &bad_p) == LYNX_SUCCESS);
+            CHECK(bad_p.group_sizes[126u] == 1u && bad_p.group_starts[126u] == 126u);
+            CHECK(lrc_plan_init(variant, 128u, 128u, 1u, &wh8, &bad_p) == LYNX_INVALID_GEOMETRY);
+        }
 
         LrcPlan wide300, wide301;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 34u, 17u, 2u, &wh8, &wide300) == LYNX_SUCCESS);

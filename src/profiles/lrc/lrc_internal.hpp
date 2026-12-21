@@ -57,7 +57,8 @@ LynxResult encode_active(
     uint8_t* const*       global_parities,
     std::size_t           shard_bytes,
     uint8_t*              ws,
-    std::size_t           ws_cap) noexcept;
+    std::size_t           ws_cap,
+    bool                  worker = false) noexcept;
 
 LynxResult verify_active(
     const LrcPlan*        plan,

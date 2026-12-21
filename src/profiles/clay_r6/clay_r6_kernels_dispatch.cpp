@@ -126,6 +126,10 @@ ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(lynx_isa_t isa) noexcept {
     switch (isa) {
         case LYNX_ISA_SCALAR:
             return &clay_r6_asr_rs_encode_scalar;
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS)
+        case LYNX_ISA_AVX2_GFNI:
+            return &clay_r6_asr_rs_encode_avx2_gfni;
+#endif
 #if defined(LYNX_HAS_AVX512_KERNELS)
         case LYNX_ISA_AVX512:
             return &clay_r6_asr_rs_encode_avx512;

@@ -63,26 +63,12 @@ struct alignas(64) CyclicLynxPlan {
 
 struct alignas(64) LrcLynxPlan {
     lynx_plan_t    base;
-    uint32_t    variant;
-    uint32_t    base_field_bits;
-    uint32_t    same_offset;
-    uint32_t    is_all_symbol;
-    uint32_t    pkt_phys_order[8];
-    uint32_t    pkt_to_phys[8];
-    uint16_t    group_sizes[LYNX_MAX_NODES];
-    uint16_t    group_starts[LYNX_MAX_NODES];
+    lynx_internal::lrc::LrcPlan engine;
     std::size_t ws_encode;
     std::size_t ws_verify;
     std::size_t ws_repair;
     std::size_t ws_decode;
     std::size_t ws_locate;
-    union {
-        uint8_t  c8[4][256];
-        uint16_t c16[4][256];
-    };
-    uint16_t    sr_W[4][4];
-    uint16_t    sr_a_class[16];
-    uint16_t    sr_raw_b[16][16];
 };
 
 static_assert(sizeof(ClayLynxPlan) <= 4096u, "ClayLynxPlan must fit within 4096 B plan_bytes");
@@ -703,7 +689,7 @@ LynxResult check_ec_auth_preread(const lynx_ec_request_t* ec, const lynx_exec_t*
 }
 
 /* ========================================================================== */
-/* Cold LRC Plan Initialization Helper (NOINLINE: Isolates ~20 KiB Frame)     */
+/* Cold LRC plan initialization in the caller-provided arena                  */
 /* ========================================================================== */
 
 LYNX_NOINLINE LynxResult init_lrc_plan_cold(
@@ -711,123 +697,38 @@ LYNX_NOINLINE LynxResult init_lrc_plan_cold(
     const lynx_hash_t&        wire_hash,
     std::size_t               shard_bytes,
     LrcLynxPlan*              out_plan) noexcept {
-    lynx_internal::lrc::LrcPlan tmp_lrc;
-    std::memset(&tmp_lrc, 0, sizeof(tmp_lrc));
+    auto& engine = out_plan->engine;
     const auto variant = static_cast<lynx_internal::lrc::LrcArenaVariant>(hdr.profile);
     const LynxResult rc = lynx_internal::lrc::lrc_plan_init(
-        variant, hdr.k, hdr.l, hdr.r, &wire_hash, &tmp_lrc);
+        variant, hdr.k, hdr.l, hdr.r, &wire_hash, &engine);
     if (rc != LYNX_SUCCESS) {
         return rc;
     }
-    if (tmp_lrc.k != hdr.k || tmp_lrc.l != hdr.l || tmp_lrc.r != hdr.r ||
-        tmp_lrc.n != hdr.k + hdr.l + hdr.r || tmp_lrc.alpha != hdr.alpha ||
-        tmp_lrc.alpha > 8u || tmp_lrc.l > LYNX_MAX_NODES) {
+    if (engine.k != hdr.k || engine.l != hdr.l || engine.r != hdr.r ||
+        engine.n != hdr.k + hdr.l + hdr.r || engine.alpha != hdr.alpha ||
+        engine.alpha > 8u || engine.l > LYNX_MAX_NODES) {
         return LYNX_INTERNAL_ERROR;
     }
 
     const std::size_t ws_enc = lynx_internal::lrc::lrc_workspace_bytes(
-        &tmp_lrc, lynx_internal::lrc::LRC_OP_ENCODE, shard_bytes);
+        &engine, lynx_internal::lrc::LRC_OP_ENCODE, shard_bytes);
     const std::size_t ws_ver = lynx_internal::lrc::lrc_workspace_bytes(
-        &tmp_lrc, lynx_internal::lrc::LRC_OP_VERIFY, shard_bytes);
+        &engine, lynx_internal::lrc::LRC_OP_VERIFY, shard_bytes);
     const std::size_t ws_rep = lynx_internal::lrc::lrc_workspace_bytes(
-        &tmp_lrc, lynx_internal::lrc::LRC_OP_REPAIR_SUBPKT, shard_bytes);
+        &engine, lynx_internal::lrc::LRC_OP_REPAIR_SUBPKT, shard_bytes);
     const std::size_t ws_dec = lynx_internal::lrc::lrc_workspace_bytes(
-        &tmp_lrc, lynx_internal::lrc::LRC_OP_DECODE, shard_bytes);
+        &engine, lynx_internal::lrc::LRC_OP_DECODE, shard_bytes);
     const std::size_t ws_loc = lynx_internal::lrc::lrc_workspace_bytes(
-        &tmp_lrc, lynx_internal::lrc::LRC_OP_LOCATE_EC, shard_bytes);
+        &engine, lynx_internal::lrc::LRC_OP_LOCATE_EC, shard_bytes);
     if (ws_enc == 0u || ws_ver == 0u || ws_rep == 0u || ws_dec == 0u || ws_loc == 0u) {
         return LYNX_INVALID_SIZE;
     }
 
-    out_plan->variant         = hdr.profile;
-    out_plan->base_field_bits = tmp_lrc.base_field_bits;
-    out_plan->same_offset     = tmp_lrc.same_offset;
-    out_plan->is_all_symbol   = tmp_lrc.is_all_symbol;
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        out_plan->pkt_phys_order[i] = tmp_lrc.pkt_phys_order[i];
-        out_plan->pkt_to_phys[i]    = tmp_lrc.pkt_to_phys[i];
-    }
-    std::memset(out_plan->group_sizes, 0, sizeof(out_plan->group_sizes));
-    std::memset(out_plan->group_starts, 0, sizeof(out_plan->group_starts));
-    for (uint32_t g = 0u; g < tmp_lrc.l; ++g) {
-        out_plan->group_sizes[g]  = static_cast<uint16_t>(tmp_lrc.group_sizes[g]);
-        out_plan->group_starts[g] = static_cast<uint16_t>(tmp_lrc.group_starts[g]);
-    }
-    if (tmp_lrc.base_field_bits == 8u) {
-        std::memset(out_plan->c16, 0, sizeof(out_plan->c16));
-        std::memcpy(out_plan->c8, tmp_lrc.c8, sizeof(out_plan->c8));
-    } else {
-        std::memcpy(out_plan->c16, tmp_lrc.c16, sizeof(out_plan->c16));
-    }
-    std::memcpy(out_plan->sr_W, tmp_lrc.sr_W, sizeof(out_plan->sr_W));
-    std::memcpy(out_plan->sr_a_class, tmp_lrc.sr_a_class, sizeof(out_plan->sr_a_class));
-    std::memcpy(out_plan->sr_raw_b, tmp_lrc.sr_raw_b, sizeof(out_plan->sr_raw_b));
     out_plan->ws_encode = ws_enc;
     out_plan->ws_verify = ws_ver;
     out_plan->ws_repair = ws_rep;
     out_plan->ws_decode = ws_dec;
     out_plan->ws_locate = ws_loc;
-    return LYNX_SUCCESS;
-}
-
-void populate_lrc_plan_from_cached(
-    const LrcLynxPlan*           lrc_plan,
-    lynx_internal::lrc::LrcPlan* p) noexcept {
-    p->magic           = lynx_internal::lrc::kLrcPlanMagic;
-    p->variant         = static_cast<lynx_internal::lrc::LrcArenaVariant>(lrc_plan->variant);
-    p->k               = lrc_plan->base.k;
-    p->l               = lrc_plan->base.l;
-    p->r               = lrc_plan->base.r;
-    p->n               = lrc_plan->base.n;
-    p->alpha           = lrc_plan->base.alpha;
-    p->symbol_bytes    = lrc_plan->base.symbol_bytes;
-    p->base_field_bits = lrc_plan->base_field_bits;
-    p->distance        = lrc_plan->base.distance;
-    p->caps            = lrc_plan->base.info.caps;
-    p->same_offset     = lrc_plan->same_offset;
-    p->is_all_symbol   = lrc_plan->is_all_symbol;
-    p->wire_hash       = lrc_plan->base.info.wire_hash;
-    p->has_wire_hash   = 1u;
-    p->reserved        = 0u;
-    const uint32_t l_cnt = (p->l < lynx_internal::lrc::kLrcMaxGroups)
-                               ? p->l
-                               : lynx_internal::lrc::kLrcMaxGroups;
-    for (uint32_t g = 0u; g < l_cnt; ++g) {
-        p->group_sizes[g]  = lrc_plan->group_sizes[g];
-        p->group_starts[g] = lrc_plan->group_starts[g];
-    }
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        p->pkt_phys_order[i] = lrc_plan->pkt_phys_order[i];
-        p->pkt_to_phys[i]    = lrc_plan->pkt_to_phys[i];
-    }
-    if (p->base_field_bits == 8u) {
-        p->c8[0][0] = 0u;
-        for (uint32_t row = 0u; row < p->r; ++row) {
-            std::memcpy(p->c8[row], lrc_plan->c8[row], p->k);
-        }
-    } else {
-        p->c16[0][0] = 0u;
-        for (uint32_t row = 0u; row < p->r; ++row) {
-            std::memcpy(p->c16[row], lrc_plan->c16[row], static_cast<std::size_t>(p->k) * sizeof(uint16_t));
-        }
-    }
-    std::memcpy(p->sr_W, lrc_plan->sr_W, sizeof(p->sr_W));
-    std::memcpy(p->sr_a_class, lrc_plan->sr_a_class, sizeof(p->sr_a_class));
-    std::memcpy(p->sr_raw_b, lrc_plan->sr_raw_b, sizeof(p->sr_raw_b));
-}
-
-/* BG-LX-06: Materialize cached active-v1.0 LrcPlan inside caller workspace without 5.8 KiB memset. */
-LynxResult alloc_and_init_lrc_plan(
-    const LrcLynxPlan*            lrc_plan,
-    BumpArena&                    arena,
-    lynx_internal::lrc::LrcPlan** out_lrc) noexcept {
-    void* raw = bump_alloc(arena, sizeof(lynx_internal::lrc::LrcPlan));
-    if (raw == nullptr) {
-        return LYNX_WORKSPACE_TOO_SMALL;
-    }
-    auto* p = static_cast<lynx_internal::lrc::LrcPlan*>(raw);
-    populate_lrc_plan_from_cached(lrc_plan, p);
-    *out_lrc = p;
     return LYNX_SUCCESS;
 }
 
@@ -881,7 +782,7 @@ void build_lrc_prepared_io_plan(
     prep->direct_cnt      = 0u;
     prep->global_row      = 0u;
     prep->reserved0       = 0u;
-    populate_lrc_plan_from_cached(lrc_plan, &prep->cached_lrc);
+    prep->cached_lrc = lrc_plan->engine;
     const uint32_t n     = lrc_plan->base.n;
     const uint32_t alpha = lrc_plan->base.alpha;
     const uint64_t sub_b = lrc_plan->base.subpacket_bytes;
@@ -1049,6 +950,8 @@ struct LrcPrep1LossMtCtx {
     uint32_t                           global_row;
     uint32_t                           eff_workers;
     LrcPreparedDispatchKind            kind;
+    uint8_t*                           scratch;
+    std::size_t                        stride;
     uint32_t                           bad_worker;
 };
 
@@ -1081,7 +984,9 @@ void LYNX_CALL lrc_prep_1loss_mt_task(
         ctx->kt->xor_multi_region(w_dst, w_srcs, ctx->src_cnt, len, false);
     } else if (ctx->lrc->base_field_bits == 8u) {
         ctx->kt->gf8_matvec(ctx->lrc->c8[ctx->global_row], 1u, ctx->src_cnt, w_srcs, &w_dst, len, false);
-    } else {
+    } else if (!lynx_internal::gf16_row1_ws_fast(
+                   ctx->kt->isa, ctx->lrc->c16[ctx->global_row], ctx->src_cnt, w_srcs,
+                   w_dst, len, ctx->scratch ? ctx->scratch + worker * ctx->stride : nullptr, ctx->stride)) {
         ctx->kt->gf16_mul_add_batch(ctx->lrc->c16[ctx->global_row], 1u, ctx->src_cnt, w_srcs, &w_dst, len, false);
     }
 }
@@ -1142,7 +1047,8 @@ static LYNX_NOINLINE LynxResult execute_lrc_prepared_1loss(
             LrcPrep1LossMtCtx mctx{
                 kt, &lrc_prep->cached_lrc, srcs, dst0,
                 shard_bytes, tile_strip, lrc_prep->direct_cnt,
-                eff_grow, eff_w, lrc_prep->kind, 0u
+                eff_grow, eff_w, lrc_prep->kind, static_cast<uint8_t*>(sub_ws),
+                (sub_ws_bytes / eff_w) & ~std::size_t{63u}, 0u
             };
             exec->parallel_for(exec->ctx, eff_w, tile_cnt, &lrc_prep_1loss_mt_task, &mctx);
             return (LYNX_ATOMIC_LOAD_U32_RELAXED(&mctx.bad_worker) != 0u)
@@ -1212,14 +1118,14 @@ std::size_t query_lrc_mt_workspace(
     std::size_t               shard_bytes,
     uint32_t                  workers) noexcept {
     const lynx_internal::lrc::LrcGeometry geom{
-        static_cast<lynx_internal::lrc::LrcArenaVariant>(lrc_plan->variant),
+        lrc_plan->engine.variant,
         lrc_plan->base.k,
         lrc_plan->base.l,
         lrc_plan->base.r,
         lrc_plan->base.n,
         lrc_plan->base.alpha,
         lrc_plan->base.symbol_bytes,
-        lrc_plan->base_field_bits
+        lrc_plan->engine.base_field_bits
     };
     return lynx_internal::lrc::lrc_workspace_bytes_mt_geom(geom, op, shard_bytes, workers);
 }
@@ -2848,9 +2754,7 @@ LynxResult execute_repair_core(
         }
     } else {
         /* Active LRC (300, 301, 305, 308, 309): stitch exact ranges into None-poisoned grid. */
-        lynx_internal::lrc::LrcPlan* lrc_plan = nullptr;
-        rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), arena, &lrc_plan);
-        if (rc != LYNX_SUCCESS) return record_repair_diag(exec, rc);
+        const auto* lrc_plan = &as_lrc_plan(plan)->engine;
 
         const std::size_t ex_cnt = co_view.exact_count;
         const std::size_t total_slots = static_cast<std::size_t>(plan->n) *
@@ -3105,10 +3009,9 @@ LynxResult execute_ec_core(
 
     const bool wide = plan->family == LYNX_CODE_WIDE;
     const bool r6 = lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile));
-    lynx_internal::lrc::LrcPlan* lrc = nullptr;
+    const lynx_internal::lrc::LrcPlan* lrc = nullptr;
     if (plan->family == LYNX_CODE_LRC) {
-        rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), arena, &lrc);
-        if (rc != LYNX_SUCCESS) return rc;
+        lrc = &as_lrc_plan(plan)->engine;
         if (ec->mode == LYNX_EC_BOUNDED_DISTANCE) {
             if (!(lrc->caps & LYNX_CAP_BDD)) return LYNX_UNSUPPORTED;
             if (ec->error_budget && erased_cnt >= lrc->distance) return LYNX_UNCORRECTABLE;
@@ -3757,8 +3660,8 @@ LYNX_API LynxResult LYNX_CALL lynx_node_info(
         if (node_index < plan->k) {
             tmp.kind = LYNX_DATA;
             for (uint32_t g = 0u; g < plan->l; ++g) {
-                const uint32_t start = lp->group_starts[g];
-                const uint32_t sz    = lp->group_sizes[g];
+                const uint32_t start = lp->engine.group_starts[g];
+                const uint32_t sz    = lp->engine.group_sizes[g];
                 if (node_index >= start && node_index < start + sz) {
                     tmp.local_group  = g;
                     tmp.repair_group = g;
@@ -3771,7 +3674,7 @@ LYNX_API LynxResult LYNX_CALL lynx_node_info(
             tmp.kind         = LYNX_LOCAL;
             tmp.local_group  = g;
             tmp.repair_group = g;
-            tmp.position     = lp->group_sizes[g];
+            tmp.position     = lp->engine.group_sizes[g];
         } else {
             tmp.kind         = LYNX_GLOBAL;
             tmp.local_group  = UINT32_MAX;
@@ -3924,12 +3827,8 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                         ? query_lrc_mt_workspace(
                               as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_ENCODE, shard_bytes, workers)
                         : as_lrc_plan(plan)->ws_encode;
-                std::size_t lrc_p = 0u;
-                if (lrc_ws == 0u ||
-                    !checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_add_sz(lrc_p, lrc_ws, &eng_ws)) {
-                    return LYNX_OVERFLOW;
-                }
+                if (lrc_ws == 0u) return LYNX_OVERFLOW;
+                eng_ws = lrc_ws;
             }
             if (descriptors > static_cast<std::size_t>(plan->n)) {
                 if (!checked_mul_sz(static_cast<std::size_t>(plan->n), shard_a64, &staging)) {
@@ -3978,12 +3877,8 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                         ? query_lrc_mt_workspace(
                               as_lrc_plan(plan), lynx_internal::lrc::LRC_OP_VERIFY, shard_bytes, workers)
                         : as_lrc_plan(plan)->ws_verify;
-                std::size_t lrc_p = 0u;
-                if (lrc_ws == 0u ||
-                    !checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_add_sz(lrc_p, lrc_ws, &eng_ws)) {
-                    return LYNX_OVERFLOW;
-                }
+                if (lrc_ws == 0u) return LYNX_OVERFLOW;
+                eng_ws = lrc_ws;
             }
             if (descriptors > static_cast<std::size_t>(plan->n)) {
                 if (!checked_mul_sz(static_cast<std::size_t>(plan->n), shard_a64, &staging)) {
@@ -4204,12 +4099,10 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 if (lrc_ws == 0u) {
                     return LYNX_OVERFLOW;
                 }
-                std::size_t lrc_p = 0u;
                 std::size_t ex_ro_b = 0u;
                 std::size_t h_ptrs = 0u;
                 std::size_t ex_pad = 0u;
-                if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_mul_sz(ex_cnt, sizeof(lynx_ro_t), &ex_ro_b) ||
+                if (!checked_mul_sz(ex_cnt, sizeof(lynx_ro_t), &ex_ro_b) ||
                     !checked_align64_sz(ex_ro_b, &ex_ro_b) ||
                     !checked_mul_sz(static_cast<std::size_t>(plan->n) * plan->alpha,
                                     sizeof(const uint8_t*), &h_ptrs) ||
@@ -4217,9 +4110,7 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                     !checked_mul_sz(ex_cnt, 64u, &ex_pad)) {
                     return LYNX_OVERFLOW;
                 }
-                eng_ws = lrc_p;
-                if (!checked_add_sz(eng_ws, ex_ro_b, &eng_ws) ||
-                    !checked_add_sz(eng_ws, h_ptrs, &eng_ws) ||
+                if (!checked_add_sz(ex_ro_b, h_ptrs, &eng_ws) ||
                     !checked_add_sz(eng_ws, logical_b, &eng_ws) ||
                     !checked_add_sz(eng_ws, ex_pad, &eng_ws) ||
                     !checked_add_sz(eng_ws, lrc_ws, &eng_ws)) {
@@ -4292,7 +4183,6 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                               as_cyclic_plan(plan)->engine, cop, shard_bytes, &eng_ws);
                 if (crc != LYNX_SUCCESS) return crc;
             } else {
-                std::size_t lrc_p = 0u;
                 const auto* lp = as_lrc_plan(plan);
                 // View callers can reuse their allocation across error budgets.
                 std::size_t sub_need = (descriptors || may_search) ? lp->ws_locate : lp->ws_verify;
@@ -4306,10 +4196,7 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                     if (dec_mt > sub_need) sub_need = dec_mt;
                     if (ver_mt > sub_need) sub_need = ver_mt;
                 }
-                if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-                    !checked_add_sz(lrc_p, sub_need, &eng_ws)) {
-                    return LYNX_OVERFLOW;
-                }
+                eng_ws = sub_need;
             }
             {
                 std::size_t ec_meta = 0u;
@@ -4445,9 +4332,7 @@ LYNX_API LynxResult LYNX_CALL lynx_encode(
         rc = lynx::cyclic::cyclic_engine_encode_mt(
             as_cyclic_plan(plan)->engine, data_ptrs, par_ptrs, shard_bytes, exec, sub_ws, sub_ws_bytes);
     } else {
-        lynx_internal::lrc::LrcPlan* lrc_plan = nullptr;
-        rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), arena, &lrc_plan);
-        if (rc != LYNX_SUCCESS) return rc;
+        const auto* lrc_plan = &as_lrc_plan(plan)->engine;
         void* sub_ws = nullptr;
         std::size_t sub_ws_bytes = 0u;
         bump_remaining(arena, &sub_ws, &sub_ws_bytes);
@@ -4679,12 +4564,10 @@ static LynxResult prepare_schedule(
             eng_plan_ws = work_ws;
         }
     } else {
-        std::size_t lrc_p = 0u, rp_a = 0u, raw_b = 0u;
-        if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcPlan), &lrc_p) ||
-            !checked_align64_sz(sizeof(lynx_internal::lrc::LrcRepairPlan), &rp_a) ||
+        std::size_t raw_b = 0u;
+        if (!checked_align64_sz(sizeof(lynx_internal::lrc::LrcRepairPlan), &eng_plan_ws) ||
             !checked_mul_sz(max_exact, sizeof(lynx_range_t), &raw_b) ||
             !checked_align64_sz(raw_b, &raw_b) ||
-            !checked_add_sz(lrc_p, rp_a, &eng_plan_ws) ||
             !checked_add_sz(eng_plan_ws, subset_bytes ? subset_bytes + 128u +
                 sizeof(uint16_t) * (plan->l + plan->r) * plan->n : 0u, &eng_plan_ws) ||
             !checked_add_sz(eng_plan_ws, raw_b, &eng_plan_ws) ||
@@ -4886,9 +4769,7 @@ static LynxResult prepare_schedule(
         }
     } else {
         /* Active scalar LRC profiles. */
-        lynx_internal::lrc::LrcPlan* lrc_plan = nullptr;
-        rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), sc_arena, &lrc_plan);
-        if (rc != LYNX_SUCCESS) return rc;
+        const auto* lrc_plan = &as_lrc_plan(plan)->engine;
 
         auto* rp = static_cast<lynx_internal::lrc::LrcRepairPlan*>(
             bump_alloc_zero(sc_arena, sizeof(lynx_internal::lrc::LrcRepairPlan)));
@@ -5246,6 +5127,26 @@ LYNX_API LynxResult LYNX_CALL lynx_repair_from_slices(
     return execute_repair_core(plan, schedule, in, out, exec);
 }
 
+struct RepairBatchCtx {
+    const lynx_plan_t*        plan;
+    const lynx_schedule_t*    schedule;
+    const lynx_job_t* const* jobs;
+    LynxResult*               statuses;
+};
+
+static void LYNX_CALL repair_batch_task(
+    void* arg, uint32_t, size_t begin, size_t end) noexcept {
+    const auto& batch = *static_cast<const RepairBatchCtx*>(arg);
+    for (size_t i = begin; i < end; ++i) {
+        const auto& job = *batch.jobs[i];
+        lynx_exec_t local = *job.exec;
+        local.workers = 1u;
+        local.parallel_for = nullptr;
+        local.ctx = nullptr;
+        batch.statuses[i] = execute_repair_core(batch.plan, batch.schedule, job.in, job.out, &local);
+    }
+}
+
 LYNX_API LynxResult LYNX_CALL lynx_repair_batch(
     const lynx_plan_t*          plan,
     const lynx_schedule_t*    schedule,
@@ -5295,9 +5196,16 @@ LYNX_API LynxResult LYNX_CALL lynx_repair_batch(
         return LYNX_OVERLAP;
     }
 
+    // The batch ABI supplies one executor per job. Preserve serial workspace
+    // reuse and heterogeneous executors, including their per-job parallelism.
+    const auto& pool = *jobs[0]->exec;
+    bool independent = count > 1u && pool.workers > 1u && pool.parallel_for != nullptr;
+
     /* Cross-job & batch-metadata overlap preflight BEFORE mutating any output or status! */
     for (size_t i = 0u; i < count; ++i) {
         const lynx_job_t* jb = jobs[i];
+        independent = independent && jb->exec->workers == pool.workers &&
+                      jb->exec->parallel_for == pool.parallel_for && jb->exec->ctx == pool.ctx;
         const void* ws_p = jb->exec->workspace.data;
         const std::size_t ws_n = jb->exec->workspace.bytes;
         const void* dg_p = jb->exec->diag;
@@ -5322,6 +5230,10 @@ LYNX_API LynxResult LYNX_CALL lynx_repair_batch(
         }
         for (size_t j = 0u; j < count; ++j) {
             const lynx_job_t* other = jobs[j];
+            if (independent && j > i && ranges_overlap(ws_p, ws_n, other->exec->workspace.data,
+                                                        other->exec->workspace.bytes)) {
+                independent = false;
+            }
             if (ranges_overlap(ws_p, ws_n, other, sizeof(lynx_job_t)) ||
                 ranges_overlap(dg_p, dg_n, other, sizeof(lynx_job_t)) ||
                 view_overlaps_span(other->in, ws_p, ws_n) ||
@@ -5358,15 +5270,21 @@ LYNX_API LynxResult LYNX_CALL lynx_repair_batch(
         }
     }
 
-    LynxResult first_err = LYNX_SUCCESS;
-    for (size_t i = 0u; i < count; ++i) {
-        const LynxResult jrc = execute_repair_core(plan, schedule, jobs[i]->in, jobs[i]->out, jobs[i]->exec);
-        out_statuses[i] = jrc;
-        if (jrc != LYNX_SUCCESS && first_err == LYNX_SUCCESS) {
-            first_err = jrc;
+    if (independent) {
+        RepairBatchCtx batch{plan, schedule, jobs, out_statuses};
+        const uint32_t workers = count < pool.workers ? static_cast<uint32_t>(count) : pool.workers;
+        pool.parallel_for(pool.ctx, workers, count, &repair_batch_task, &batch);
+    } else {
+        for (size_t i = 0u; i < count; ++i) {
+            const auto& job = *jobs[i];
+            out_statuses[i] = execute_repair_core(plan, schedule, job.in, job.out, job.exec);
         }
     }
-    return first_err;
+    // The synchronous join makes the first failure deterministic in input order.
+    for (size_t i = 0u; i < count; ++i) {
+        if (out_statuses[i] != LYNX_SUCCESS) return out_statuses[i];
+    }
+    return LYNX_SUCCESS;
 }
 
 static LynxResult bind_exec(lynx_exec_t* bound, const lynx_exec_t* exec, void* workspace, size_t bytes) {
@@ -5485,9 +5403,7 @@ LYNX_API LynxResult LYNX_CALL lynx_verify(
     }
 
     /* Active LRC: full parity verify + mandatory A3 stripe SHA-256 when auth != NULL. */
-    lynx_internal::lrc::LrcPlan* lrc_plan = nullptr;
-    rc = alloc_and_init_lrc_plan(as_lrc_plan(plan), arena, &lrc_plan);
-    if (rc != LYNX_SUCCESS) return rc;
+    const auto* lrc_plan = &as_lrc_plan(plan)->engine;
     void* sub_ws = nullptr;
     std::size_t sub_ws_bytes = 0u;
     bump_remaining(arena, &sub_ws, &sub_ws_bytes);

@@ -344,6 +344,15 @@ LYNX_NOINLINE void gfni_matvec_3rows_impl(
  * Self-reciprocal polynomial constant-sharing & multi-Vec schedule:
  * Correspondence with Jeff Reid <jeffareid@jeffareid.net>
  */
+// Expand the five Horner steps in the 0x11D basis so all products are independent.
+inline __m512i gfni_asr_p5(__m512i a, __m512i p4, __m512i p3,
+                           __m512i p2, __m512i p1, __m512i p0) noexcept {
+    return _mm512_xor_si512(
+        gfni_xor3(gfni_mulp(a, gfni_bcast(38u)), gfni_mulp(p4, gfni_bcast(205u)), p0),
+        gfni_xor3(gfni_mulp(p3, gfni_bcast(58u)), gfni_mulp(p2, gfni_bcast(64u)),
+                  gfni_mulp(p1, gfni_bcast(8u))));
+}
+
 template <bool kStream, bool kFull6>
 LYNX_NOINLINE void gfni_asr_rs_tail_impl(
     const uint8_t* const* srcs,
@@ -375,11 +384,7 @@ LYNX_NOINLINE void gfni_asr_rs_tail_impl(
         }
         __m512i p5 = _mm512_setzero_si512();
         if constexpr (kFull6) {
-            p5 = _mm512_xor_si512(gfni_mulp(aa, kbeta), p4);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p3);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p2);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p1);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p0);
+            p5 = gfni_asr_p5(aa, p4, p3, p2, p1, p0);
         }
         if (accumulate) {
             p0 = _mm512_xor_si512(p0, _mm512_loadu_si512(dsts[0] + i));
@@ -415,11 +420,7 @@ LYNX_NOINLINE void gfni_asr_rs_tail_impl(
         }
         __m512i p5 = _mm512_setzero_si512();
         if constexpr (kFull6) {
-            p5 = _mm512_xor_si512(gfni_mulp(aa, kbeta), p4);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p3);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p2);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p1);
-            p5 = _mm512_xor_si512(gfni_mulp(p5, kbeta), p0);
+            p5 = gfni_asr_p5(aa, p4, p3, p2, p1, p0);
         }
         if (accumulate) {
             p0 = _mm512_xor_si512(p0, _mm512_maskz_loadu_epi8(m, dsts[0] + i));
@@ -439,7 +440,7 @@ LYNX_NOINLINE void gfni_asr_rs_tail_impl(
     }
 }
 
-template <bool kStream, bool kFull6>
+template <bool kStream, bool kFull6, bool Dense = false>
 LYNX_NOINLINE void gfni_asr_rs_encode_impl(
     const uint8_t* const* srcs,
     std::size_t           cols,
@@ -460,7 +461,7 @@ LYNX_NOINLINE void gfni_asr_rs_encode_impl(
         __m512i p4a = _mm512_setzero_si512(), p4b = _mm512_setzero_si512();
         __m512i aa  = _mm512_setzero_si512(), ab  = _mm512_setzero_si512();
 
-        if (bytes - i > 128u) {
+        if (!Dense && bytes - i > 128u) {
             const bool pf_second = (bytes - i > 192u);
             for (std::size_t c = 0u; c < cols; ++c) {
                 const uint8_t* sp = srcs[c];
@@ -474,7 +475,11 @@ LYNX_NOINLINE void gfni_asr_rs_encode_impl(
         }
         for (std::size_t c = 0u; c < cols; ++c) {
             const uint8_t* sp = srcs[c];
-            const uint8_t* rp = (sp != nullptr) ? (sp + i) : kZero128;
+            const uint8_t* rp = (Dense || sp != nullptr) ? (sp + i) : kZero128;
+            if (Dense && bytes - i > 256u) {
+                _mm_prefetch(reinterpret_cast<const char*>(rp + 256u), _MM_HINT_T0);
+                if (bytes - i > 320u) _mm_prefetch(reinterpret_cast<const char*>(rp + 320u), _MM_HINT_T0);
+            }
             const __m512i da  = _mm512_loadu_si512(rp);
             const __m512i db  = _mm512_loadu_si512(rp + 64u);
             if constexpr (kFull6) {
@@ -495,16 +500,8 @@ LYNX_NOINLINE void gfni_asr_rs_encode_impl(
         }
         __m512i p5a = _mm512_setzero_si512(), p5b = _mm512_setzero_si512();
         if constexpr (kFull6) {
-            p5a = _mm512_xor_si512(gfni_mulp(aa,  kbeta), p4a);
-            p5b = _mm512_xor_si512(gfni_mulp(ab,  kbeta), p4b);
-            p5a = _mm512_xor_si512(gfni_mulp(p5a, kbeta), p3a);
-            p5b = _mm512_xor_si512(gfni_mulp(p5b, kbeta), p3b);
-            p5a = _mm512_xor_si512(gfni_mulp(p5a, kbeta), p2a);
-            p5b = _mm512_xor_si512(gfni_mulp(p5b, kbeta), p2b);
-            p5a = _mm512_xor_si512(gfni_mulp(p5a, kbeta), p1a);
-            p5b = _mm512_xor_si512(gfni_mulp(p5b, kbeta), p1b);
-            p5a = _mm512_xor_si512(gfni_mulp(p5a, kbeta), p0a);
-            p5b = _mm512_xor_si512(gfni_mulp(p5b, kbeta), p0b);
+            p5a = gfni_asr_p5(aa, p4a, p3a, p2a, p1a, p0a);
+            p5b = gfni_asr_p5(ab, p4b, p3b, p2b, p1b, p0b);
         }
         if (accumulate) {
             p0a = _mm512_xor_si512(p0a, _mm512_loadu_si512(dsts[0] + i));
@@ -1927,6 +1924,13 @@ LYNX_NOINLINE void clay_r6_matvec_3rows_avx512_gfni(
     }
 }
 
+// Split Flat64 ranges have many concurrent streams at k=24. Issue the
+// shorter prefetch pass separately to avoid evicting another worker's data.
+void clay_r6_asr_rs_flat24_mt_avx512_gfni(
+    const uint8_t* const* srcs, uint8_t* const* dsts, std::size_t bytes) noexcept {
+    gfni_asr_rs_encode_impl<false, true>(srcs, 24u, dsts, bytes, false);
+}
+
 LYNX_NOINLINE void clay_r6_asr_rs_encode_avx512_gfni(
     const uint8_t* const* srcs,
     std::size_t           cols,
@@ -1944,6 +1948,15 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_avx512_gfni(
     bool can_stream = stream_out && !accumulate && (bytes >= 64u);
     for (std::size_t r = 0u; can_stream && r < rows_out; ++r) {
         if (!gfni_aligned64(dsts[r])) can_stream = false;
+    }
+    if (!can_stream && !accumulate) {
+        std::size_t c = 0u;
+        while (c < cols && srcs[c] != nullptr) ++c;
+        if (c == cols) {
+            if (rows_out == 6u) gfni_asr_rs_encode_impl<false, true, true>(srcs, cols, dsts, bytes, false);
+            else gfni_asr_rs_encode_impl<false, false, true>(srcs, cols, dsts, bytes, false);
+            return;
+        }
     }
     if (rows_out == 6u) {
         if (can_stream) gfni_asr_rs_encode_impl<true, true>(srcs, cols, dsts, bytes, false);

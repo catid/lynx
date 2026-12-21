@@ -573,7 +573,7 @@ inline void avx2_gfni_gf8_lincomb_chunk(
 }
 
 /* Direct in-register 1-row x 2-col GF(2^16) VEX GFNI kernel (6 coeff + deint + 2 acc + 4 tmp = 13 YMMs, 0 spills). */
-template <bool Acc>
+template <bool Acc, bool Final = false>
 LYNX_NOINLINE void avx2_gfni_gf16_row1_2col(
     uint8_t*       acc_lo,
     uint8_t*       acc_hi,
@@ -581,7 +581,8 @@ LYNX_NOINLINE void avx2_gfni_gf16_row1_2col(
     const uint8_t* src1,
     uint16_t       cf0,
     uint16_t       cf1,
-    std::size_t    vec_end) noexcept {
+    std::size_t    vec_end,
+    uint8_t*       dst = nullptr) noexcept {
     const __m256i deint = avx2_gfni_deint_mask256();
     const uint8_t a0 = static_cast<uint8_t>(cf0 & 0xFFu), a1 = static_cast<uint8_t>((cf0 >> 8u) & 0xFFu);
     const uint8_t b0 = static_cast<uint8_t>(cf1 & 0xFFu), b1 = static_cast<uint8_t>((cf1 >> 8u) & 0xFFu);
@@ -607,8 +608,13 @@ LYNX_NOINLINE void avx2_gfni_gf16_row1_2col(
         const __m256i u0 = _mm256_gf2p8affine_epi64_epi8(z0, v10, 0);
         alo = _mm256_xor_si256(alo, _mm256_xor_si256(u0, _mm256_gf2p8affine_epi64_epi8(z1, v11, 0)));
         ahi = _mm256_xor_si256(ahi, _mm256_xor_si256(u0, _mm256_gf2p8affine_epi64_epi8(_mm256_xor_si256(z0, z1), v12, 0)));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(acc_lo + li), alo);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(acc_hi + li), ahi);
+        if constexpr (Final) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_unpacklo_epi8(alo, ahi));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), _mm256_unpackhi_epi8(alo, ahi));
+        } else {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(acc_lo + li), alo);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(acc_hi + li), ahi);
+        }
     }
 }
 
@@ -2485,9 +2491,104 @@ LYNX_NOINLINE void e16_mul_z_inv_aos_avx2_gfni(
     }
 }
 
+namespace {
 
+template <unsigned Rows>
+LYNX_NOINLINE void lrc_fused16_avx2_gfni(
+    const uint16_t* matrix, std::size_t cols, std::size_t groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* local, uint8_t* const* global,
+    std::size_t bytes) noexcept {
+    using V = __m256i;
+    const V zero = _mm256_setzero_si256();
+    const V deint = avx2_gfni_deint_mask256();
+    uint64_t coeffs[16][Rows * 3];
+    for (std::size_t c = 0; c < cols; ++c) {
+        for (unsigned r = 0; r < Rows; ++r) {
+            const auto cf = matrix[r * cols + c];
+            const auto l = static_cast<uint8_t>(cf);
+            const auto h = static_cast<uint8_t>(cf >> 8u);
+            coeffs[c][3u * r] = kGf8Tables.mul_mat_11d[l];
+            coeffs[c][3u * r + 1u] = kGf8Tables.mul_mat_11d[kGf8Tables.x20[h]];
+            coeffs[c][3u * r + 2u] = kGf8Tables.mul_mat_11d[l ^ h];
+        }
+    }
+    for (std::size_t i = 0; i < bytes; i += 64u) {
+        V lo0 = zero, hi0 = zero, lo1 = zero, hi1 = zero;
+        V lo2 = zero, hi2 = zero, lo3 = zero, hi3 = zero;
+        std::size_t c = 0;
+        for (std::size_t g = 0; g < groups; ++g) {
+            V a = zero, b = zero;
+            const auto end = c + sizes[g];
+            for (; c < end; ++c) {
+                if (bytes - i >= 384u) {
+                    _mm_prefetch(reinterpret_cast<const char*>(data[c] + i + 256u), _MM_HINT_T0);
+                }
+                const auto* ptr = reinterpret_cast<const V*>(data[c] + i);
+                const V u = _mm256_loadu_si256(ptr);
+                const V v = _mm256_loadu_si256(ptr + 1);
+                a = _mm256_xor_si256(a, u);
+                b = _mm256_xor_si256(b, v);
+                const V t = _mm256_shuffle_epi8(u, deint);
+                const V w = _mm256_shuffle_epi8(v, deint);
+                const V x = _mm256_unpacklo_epi64(t, w);
+                const V y = _mm256_unpackhi_epi64(t, w);
+                const V xy = _mm256_xor_si256(x, y);
+                const auto add = [&](V& lo, V& hi, const uint64_t* cf) noexcept {
+                    const V p = avx2_gfni_mul_mat64(x, cf);
+                    lo = _mm256_xor_si256(lo, _mm256_xor_si256(p, avx2_gfni_mul_mat64(y, cf + 1)));
+                    hi = _mm256_xor_si256(hi, _mm256_xor_si256(p, avx2_gfni_mul_mat64(xy, cf + 2)));
+                };
+                add(lo0, hi0, coeffs[c]);
+                add(lo1, hi1, coeffs[c] + 3u);
+                add(lo2, hi2, coeffs[c] + 6u);
+                if constexpr (Rows == 4u) add(lo3, hi3, coeffs[c] + 9u);
+            }
+            _mm256_storeu_si256(reinterpret_cast<V*>(local[g] + i), a);
+            _mm256_storeu_si256(reinterpret_cast<V*>(local[g] + i + 32u), b);
+        }
+        const auto store = [&](unsigned r, V lo, V hi) noexcept {
+            _mm256_storeu_si256(reinterpret_cast<V*>(global[r] + i), _mm256_unpacklo_epi8(lo, hi));
+            _mm256_storeu_si256(reinterpret_cast<V*>(global[r] + i + 32u), _mm256_unpackhi_epi8(lo, hi));
+        };
+        store(0u, lo0, hi0);
+        store(1u, lo1, hi1);
+        store(2u, lo2, hi2);
+        if constexpr (Rows == 4u) store(3u, lo3, hi3);
+    }
+}
 
+} // namespace
 
+LYNX_NOINLINE void gf16_lrc_fused_encode_avx2_gfni(
+    const uint16_t* matrix, std::size_t rows, std::size_t groups, const uint32_t* sizes,
+    const uint8_t* const* data, uint8_t* const* local, uint8_t* const* global,
+    std::size_t bytes, uint8_t* ) noexcept {
+    std::size_t cols = 0u;
+    for (std::size_t g = 0; g < groups; ++g) cols += sizes[g];
+    if (rows == 4u) lrc_fused16_avx2_gfni<4u>(matrix, cols, groups, sizes, data, local, global, bytes);
+    else lrc_fused16_avx2_gfni<3u>(matrix, cols, groups, sizes, data, local, global, bytes);
+}
+
+LYNX_NOINLINE void gf16_row1_ws_avx2_gfni(
+    const uint16_t* row, std::size_t cols, const uint8_t* const* inputs,
+    uint8_t* dst, std::size_t bytes, uint8_t* scratch) noexcept {
+    // Accumulate pairs into the padded workspace. The last pair interleaves
+    // directly to the destination, saving one load/store pass per strip.
+    auto* lo = scratch;
+    auto* hi = scratch + kAvx2GfniGf16R1Stride;
+    constexpr std::size_t strip = kAvx2GfniGf16R1Strip;
+    for (std::size_t off = 0; off < bytes; off += strip) {
+        const std::size_t n = bytes - off < strip ? bytes - off : strip;
+        avx2_gfni_gf16_row1_2col<false>(lo, hi, inputs[0] + off, inputs[1] + off, row[0], row[1], n);
+        for (std::size_t c = 2; c < cols - 2; c += 2) {
+            avx2_gfni_gf16_row1_2col<true>(
+                lo, hi, inputs[c] + off, inputs[c + 1] + off, row[c], row[c + 1], n);
+        }
+        const std::size_t c = cols - 2;
+        avx2_gfni_gf16_row1_2col<true, true>(
+            lo, hi, inputs[c] + off, inputs[c + 1] + off, row[c], row[c + 1], n, dst + off);
+    }
+}
 
 LYNX_NOINLINE void gf8_lrc_fused_encode_avx2_gfni(
     const uint8_t*        matrix,

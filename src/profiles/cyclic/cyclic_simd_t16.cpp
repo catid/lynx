@@ -1426,11 +1426,6 @@ LynxResult t16_verify_simd(const FlatT16Plan&                plan,
 // 3. 256-Stripe Single-Node Repair (0-Transpose AoS + 0-Gamma Telescoping, 8.6875S)
 // ============================================================================
 
-// Internal sub-workspace floor for partial-plane repair cores after carving
-// helper_planes[80][16] (10,240 B + <= 64 B alignment) from t16_simd_decode_ws_bytes() (1,352,192 B).
-// Actual max core usage across all 4 repair cores (including scratch structs) is < 960 KiB.
-static constexpr size_t kT16InternalRepairWsBytes = 1245184u;
-
 LYNX_NOINLINE LynxResult t16_repair_single_planes_core(
     const FlatT16Plan&                plan,
     const lynx_internal::KernelTable& kt,
@@ -3393,7 +3388,7 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
 
 LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&                plan,
                                                   const lynx_internal::KernelTable& kt,
-                                                  const uint32_t*                   targets_ext,
+                                                  const T16ErasureDecodePlan&       dp,
                                                   uint32_t                          target_count,
                                                   const uint8_t* const              helper_planes[kT16N][kT16Alpha],
                                                   uint8_t* const*                   target_outs,
@@ -3405,7 +3400,7 @@ LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&            
     if (sz_r != LYNX_SUCCESS) {
         return sz_r;
     }
-    if (targets_ext == nullptr || target_outs == nullptr ||
+    if (dp.e != target_count || !dp.distinct_groups || target_outs == nullptr ||
         target_count < 3u || target_count > 8u) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -3413,9 +3408,10 @@ LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&            
     if (ws == nullptr || ws_bytes < req) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
-    return t16_repair_distinct_groups_planes_core(
-        plan, kt, targets_ext, target_count, helper_planes,
-        target_outs, subpacket_bytes, ws, ws_bytes, out_planes_read);
+    // Each worker reserves the plan prefix. Worker zero owns the shared plan.
+    return t16_repair_distinct_groups_planes_exec(
+        plan, kt, dp, target_count, helper_planes, target_outs, subpacket_bytes,
+        static_cast<uint8_t*>(ws) + align64(sizeof(T16ErasureDecodePlan)), out_planes_read);
 }
 
 bool t16_carve_helper_planes_ws(void*               ws,

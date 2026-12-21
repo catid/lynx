@@ -49,8 +49,11 @@ struct LrcPlan {
     uint64_t        caps;             /* LYNX_CAP_* flags matching lynx_wire.cpp */
     uint32_t        same_offset;      /* 1 iff alpha == 1 (LYNX_CAP_SAME_OFFSET) */
     uint32_t        is_all_symbol;    /* 0 for 300 / 301 */
-    uint32_t        group_sizes[kLrcMaxGroups];
-    uint32_t        group_starts[kLrcMaxGroups];
+    // Each local group has at least one data node, and r >= 1.
+    // Thus 2*l + 1 <= n <= 256. Keep the full plan in the 4096-byte API arena.
+    static constexpr uint32_t kGroupCapacity = (kLrcMaxNodes - 1u) / 2u;
+    uint32_t        group_sizes[kGroupCapacity];
+    uint32_t        group_starts[kGroupCapacity];
     uint32_t        pkt_phys_order[kLrcMaxAlpha];
     uint32_t        pkt_to_phys[kLrcMaxAlpha];
     lynx_hash_t     wire_hash;
@@ -68,6 +71,16 @@ struct LrcPlan {
     uint16_t        sr_a_class[16];
     uint16_t        sr_raw_b[16][16]; /* [g][slot]: slot 0 = local parity (0), slots 1..k_g = data */
 };
+
+#if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
+// The 16+2+4 worker overload keeps four globals live across both groups.
+void gf8_lrc_fused_encode_avx512_gfni(
+    const LrcPlan& plan, const uint8_t* const* data, uint8_t* const* locals,
+    uint8_t* const* globals, std::size_t bytes) noexcept;
+// Callers supply complete 256-byte blocks. A null syndrome table selects verify.
+bool syndromes_avx512_gfni(const LrcPlan& plan, const uint8_t* const* shards,
+                           std::size_t bytes, uint8_t* const* syndromes) noexcept;
+#endif
 
 struct LrcRepairPlan {
     uint32_t erased_count;
