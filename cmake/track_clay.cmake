@@ -40,6 +40,7 @@ if(LYNX_ARCH_X86_64)
     set_property(SOURCE
         src/profiles/clay/clay_kernels_scalar.cpp
         src/profiles/clay/clay_kernels_ssse3.cpp
+        src/profiles/clay/clay_kernels_avx2.cpp
         APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
     )
     if(NOT MSVC AND NOT CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
