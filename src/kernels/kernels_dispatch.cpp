@@ -409,8 +409,8 @@ bool gf16_row1_ws_fast(
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS) || defined(LYNX_HAS_AVX512_KERNELS) || defined(LYNX_HAS_AVX2_KERNELS)
-    constexpr std::size_t kNeedBytes = 1792u + 8448u + 8256u;
-    if (ws == nullptr || bytes <= 8192u || ws_bytes < kNeedBytes + 64u) {
+    constexpr std::size_t kNeedBytes = 1792u + 8256u; /* 10,048 B (1,792 B prefix + 8,256 B resized accumulators) */
+    if (ws == nullptr || bytes <= 8192u || ws_bytes < kNeedBytes) {
         return false;
     }
     const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ws);

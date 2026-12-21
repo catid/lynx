@@ -988,11 +988,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                 }
             }
         } else {
-            const std::size_t used_ws = static_cast<std::size_t>(ctx.multi_grp_cnt) * strip_stride;
-            const std::size_t rem_ws  = (ctx.ws != nullptr && used_ws < ctx.ws_avail) ? (ctx.ws_avail - used_ws) : 0u;
-            if (m != 1u || !gf16_row1_ws_fast(kt.isa, fused16, n_src, ptrs, out_strip[0], len, ctx.ws + used_ws, rem_ws)) {
-                kt.gf16_mul_add_batch(fused16, m, n_src, ptrs, out_strip, len, false);
-            }
+            kt.gf16_mul_add_batch(fused16, m, n_src, ptrs, out_strip, len, false);
         }
 
         for (uint32_t mg = 0u; mg < ctx.multi_grp_cnt; ++mg) {
@@ -1014,12 +1010,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
             for (uint32_t ge = 0u; ge < ctx.glob_ecnt; ++ge) {
                 g_strip[ge] = g_outs[ge] + off;
             }
-            const std::size_t used_ws_g = static_cast<std::size_t>(ctx.multi_grp_cnt) * strip_stride;
-            const std::size_t rem_ws_g  = (ctx.ws != nullptr && used_ws_g < ctx.ws_avail) ? (ctx.ws_avail - used_ws_g) : 0u;
-            if (ctx.glob_ecnt != 1u ||
-                !gf16_row1_ws_fast(kt.isa, gmat16, plan->k, ptrs, g_strip[0], len, ctx.ws + used_ws_g, rem_ws_g)) {
-                kt.gf16_mul_add_batch(gmat16, ctx.glob_ecnt, plan->k, ptrs, g_strip, len, false);
-            }
+            kt.gf16_mul_add_batch(gmat16, ctx.glob_ecnt, plan->k, ptrs, g_strip, len, false);
         }
     }
 }

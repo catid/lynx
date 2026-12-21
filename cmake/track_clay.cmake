@@ -37,20 +37,12 @@ if(LYNX_ARCH_X86_64)
     lynx_add_sources(ISA AVX512_GFNI
         src/profiles/clay/clay_kernels_avx512_gfni.cpp
     )
-    set_property(SOURCE
-        src/profiles/clay/clay_kernels_scalar.cpp
-        src/profiles/clay/clay_kernels_ssse3.cpp
-        src/profiles/clay/clay_kernels_avx2.cpp
-        src/profiles/clay/clay_kernels_avx2_gfni.cpp
-        src/profiles/clay/clay_kernels_avx512.cpp
-        src/profiles/clay/clay_kernels_avx512_gfni.cpp
-        src/profiles/clay/clay_engine.cpp
-        APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
-    )
-    set_property(SOURCE
-        src/profiles/clay/clay_kernels_avx2_gfni.cpp
-        APPEND PROPERTY COMPILE_OPTIONS "$<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-falign-functions=64>"
-    )
+    if(NOT MSVC AND NOT CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+        set_property(SOURCE
+            src/profiles/clay/clay_kernels_avx2_gfni.cpp
+            APPEND PROPERTY COMPILE_OPTIONS "$<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>:-falign-functions=64>"
+        )
+    endif()
 endif()
 
 if(LYNX_ARCH_ARM64)

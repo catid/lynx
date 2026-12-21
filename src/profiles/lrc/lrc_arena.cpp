@@ -1319,10 +1319,6 @@ LYNX_NOINLINE LynxResult lrc_repair_subpackets_global1(
         return LYNX_INVALID_ARGUMENT;
     }
     const uint32_t row = e - (plan->k + plan->l);
-    if (plan->k == 0u) {
-        std::memset(out0, 0, shard_bytes);
-        return LYNX_SUCCESS;
-    }
     uint8_t* out_s = out0;
     if (plan->base_field_bits == 8u) {
         const bool is_wide_strip = (kref.isa == LYNX_ISA_AVX512_GFNI || kref.isa == LYNX_ISA_AVX512 ||

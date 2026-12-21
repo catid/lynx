@@ -1861,8 +1861,6 @@ struct T16SameGroupPairWsScratch {
     uint8_t*       out_w[16];
     const uint8_t* out_r[16];
     int32_t        u_to_iu[13];
-    const uint8_t* g_ptrs[13];
-    uint8_t        g_coeffs[13];
     const uint8_t* dir_ptrs[kT16N];
 };
 
@@ -2294,33 +2292,22 @@ LYNX_NOINLINE LynxResult t16_repair_two_same_group_planes_core(
             }
             kt.xor_multi_region(sum_ab, ab_srcs, ab_cnt, n_bytes, false);
 
-            bool rhs_init = false;
             for (uint32_t qi = 0u; qi < 13u; ++qi) {
                 const uint32_t q_pl = sc->Q_list[qi];
                 const uint8_t pv = sc->p_eval[q_pl];
-                if (pv == 0u) {
-                    continue;
-                }
                 const uint8_t* m5[5];
                 for (uint32_t m = 0u; m < 5u; ++m) {
                     const uint32_t c = t_pl + 16u * m;
                     m5[m] = helper_planes[t16_alg_to_ext(c)][q_pl] + byte_off;
                 }
                 kt.xor_multi_region(scratch_a, m5, 5u, n_bytes, false);
-                if (!rhs_init) {
-                    if (pv == 1u) memcpy(rhs_p, scratch_a, n_bytes);
-                    else          kt.gf8_mul(rhs_p, scratch_a, pv, n_bytes);
-                    rhs_init = true;
+                if (qi == 0u) {
+                    kt.gf8_mul(rhs_p, scratch_a, pv, n_bytes);
                 } else {
-                    if (pv == 1u) kt.xor_acc(rhs_p, scratch_a, n_bytes);
-                    else          kt.gf8_muladd(rhs_p, scratch_a, pv, n_bytes);
+                    kt.gf8_muladd(rhs_p, scratch_a, pv, n_bytes);
                 }
             }
-            if (!rhs_init) {
-                memset(rhs_p, 0, n_bytes);
-            } else {
-                kt.e16_mul_gamma_aos(rhs_p, rhs_p, n_bytes);
-            }
+            kt.e16_mul_gamma_aos(rhs_p, rhs_p, n_bytes);
 
             for (uint32_t i = 0u; i < t_dir_cnt; ++i) {
                 sc->dir_ptrs[i] = helper_planes[sc->t_dir_exts[i]][t_pl] + byte_off;
@@ -2424,22 +2411,24 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     const uint32_t row_w = dim2 + 17u;
 
     struct NormRecScratch {
-        int32_t     piv_map[256];
-        uint8_t     row[320];
-        uint8_t     even_m[256];
-        uint8_t     odd_m[256];
-        T16NormPoly l;
-        T16NormPoly tmp_f;
-        T16NormPoly p2;
-        T16NormPoly p3;
-        T16NormPoly p6;
-        T16NormPoly p12;
-        T16NormPoly w_pre;
-        T16NormPoly w;
-        T16NormPoly n_poly;
-        T16NormPoly ni;
-        T16NormPoly b_poly;
-        T16NormPoly r_poly;
+        int32_t piv_map[256];
+        uint8_t row[320];
+        struct ZeroTail {
+            uint8_t     even_m[256];
+            uint8_t     odd_m[256];
+            T16NormPoly l;
+            T16NormPoly tmp_f;
+            T16NormPoly p2;
+            T16NormPoly p3;
+            T16NormPoly p6;
+            T16NormPoly p12;
+            T16NormPoly w_pre;
+            T16NormPoly w;
+            T16NormPoly n_poly;
+            T16NormPoly ni;
+            T16NormPoly b_poly;
+            T16NormPoly r_poly;
+        } tail;
     };
     static constexpr size_t kNormRecBytes = align64(sizeof(NormRecScratch));
     static_assert(kNormRecBytes + 89664u <= 98304u,
@@ -2450,7 +2439,7 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     uint8_t* ptr = static_cast<uint8_t*>(setup_tmp);
     NormRecScratch& nr = *static_cast<NormRecScratch*>(memmove(ptr, ptr, sizeof(NormRecScratch)));
     ptr += kNormRecBytes;
-    memset(&nr.even_m, 0, sizeof(NormRecScratch) - offsetof(NormRecScratch, even_m));
+    memset(&nr.tail, 0, sizeof(nr.tail));
 
     uint8_t* powers     = ptr; ptr += 17u * 256u;  // 4,352 B
     uint8_t* basis_span = ptr; ptr += 17u * 320u;  // 5,440 B
@@ -2461,20 +2450,20 @@ LYNX_NOINLINE bool build_norm_recurrence_inv_11d(
     uint8_t** t_ptrs    = static_cast<uint8_t**>(memmove(ptr, ptr, 256u * sizeof(uint8_t*)));
     int32_t (&piv_map)[256] = nr.piv_map;
     uint8_t (&row)[320]     = nr.row;
-    uint8_t (&even_m)[256]  = nr.even_m;
-    uint8_t (&odd_m)[256]   = nr.odd_m;
-    T16NormPoly& l          = nr.l;
-    T16NormPoly& tmp_f      = nr.tmp_f;
-    T16NormPoly& p2         = nr.p2;
-    T16NormPoly& p3         = nr.p3;
-    T16NormPoly& p6         = nr.p6;
-    T16NormPoly& p12        = nr.p12;
-    T16NormPoly& w_pre      = nr.w_pre;
-    T16NormPoly& w          = nr.w;
-    T16NormPoly& n_poly     = nr.n_poly;
-    T16NormPoly& ni         = nr.ni;
-    T16NormPoly& b_poly     = nr.b_poly;
-    T16NormPoly& r_poly     = nr.r_poly;
+    uint8_t (&even_m)[256]  = nr.tail.even_m;
+    uint8_t (&odd_m)[256]   = nr.tail.odd_m;
+    T16NormPoly& l          = nr.tail.l;
+    T16NormPoly& tmp_f      = nr.tail.tmp_f;
+    T16NormPoly& p2         = nr.tail.p2;
+    T16NormPoly& p3         = nr.tail.p3;
+    T16NormPoly& p6         = nr.tail.p6;
+    T16NormPoly& p12        = nr.tail.p12;
+    T16NormPoly& w_pre      = nr.tail.w_pre;
+    T16NormPoly& w          = nr.tail.w;
+    T16NormPoly& n_poly     = nr.tail.n_poly;
+    T16NormPoly& ni         = nr.tail.ni;
+    T16NormPoly& b_poly     = nr.tail.b_poly;
+    T16NormPoly& r_poly     = nr.tail.r_poly;
 
     memset(powers, 0, dim2);
     for (uint32_t i = 0u; i < dim; ++i) {

@@ -2825,29 +2825,17 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
                         const uint8_t* const r0_c   = matrix + col + s;
                         const uint8_t* const r1_c   = matrix + total_k + col + s;
                         if (cb == 3u) {
-                            if (acc_l) {
-                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<3u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                                else       avx512_gf8_lrc_r2_fused_chunk<3u, true, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                            } else {
-                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<3u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                                else       avx512_gf8_lrc_r2_fused_chunk<3u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                            }
+                            if (acc_l)      avx512_gf8_lrc_r2_fused_chunk<3u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            else if (acc_g) avx512_gf8_lrc_r2_fused_chunk<3u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            else            avx512_gf8_lrc_r2_fused_chunk<3u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
                         } else if (cb == 2u) {
-                            if (acc_l) {
-                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<2u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                                else       avx512_gf8_lrc_r2_fused_chunk<2u, true, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                            } else {
-                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<2u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                                else       avx512_gf8_lrc_r2_fused_chunk<2u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                            }
+                            if (acc_l)      avx512_gf8_lrc_r2_fused_chunk<2u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            else if (acc_g) avx512_gf8_lrc_r2_fused_chunk<2u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            else            avx512_gf8_lrc_r2_fused_chunk<2u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
                         } else {
-                            if (acc_l) {
-                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<1u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                                else       avx512_gf8_lrc_r2_fused_chunk<1u, true, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                            } else {
-                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<1u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                                else       avx512_gf8_lrc_r2_fused_chunk<1u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
-                            }
+                            if (acc_l)      avx512_gf8_lrc_r2_fused_chunk<1u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            else if (acc_g) avx512_gf8_lrc_r2_fused_chunk<1u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            else            avx512_gf8_lrc_r2_fused_chunk<1u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
                         }
                         acc_l = true;
                         acc_g = true;
