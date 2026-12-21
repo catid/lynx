@@ -279,7 +279,8 @@ LynxResult cyclic_engine_decode_mt(
     void*                   workspace,
     size_t                  workspace_bytes,
     uint32_t*               out_err_pos,
-    uint32_t*               out_err_count) noexcept;
+    uint32_t*               out_err_count,
+    bool                    verify_only = false) noexcept;
 
 } // namespace cyclic
 } // namespace lynx

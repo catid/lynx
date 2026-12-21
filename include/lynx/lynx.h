@@ -573,7 +573,8 @@ LYNX_API LynxResult  LYNX_CALL lynx_schedule_info(
     lynx_schedule_info_t       *out_info);
 LYNX_API void        LYNX_CALL lynx_schedule_destroy(lynx_schedule_t *schedule);
 
-/* Count all buffer and piece descriptors across views, or n for shards. */
+/* Count all buffer and piece descriptors across views. Direct shards and
+ * views without pieces may pass zero. */
 LYNX_API LynxResult  LYNX_CALL lynx_requirements(
     const lynx_plan_t       *plan,
     LynxOperation         op,

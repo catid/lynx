@@ -37,6 +37,15 @@ enum ClayEngineOp : uint32_t {
     CLAY_ENGINE_OP_DECODE_VTC            = 7u
 };
 
+// Both supported layouts live in immutable static tables. These references
+// stay valid when a plan is copied into the caller's arena.
+struct LayoutMaps {
+    const uint16_t* node_l2p[kClayMaxMotherN];
+    const uint16_t* node_p2l[kClayMaxMotherN];
+    // Physical slots required by each failed (axis, digit) from each helper.
+    uint16_t repair_slots[2][kClayMaxR][kClayMaxMotherN];
+};
+
 /*
  * Placement-constructible, zero-heap Clay SIMD engine plan (fits inside
  * Lynx's 4096-byte plan_bytes arena). Holds validated Clay geometry, canonical
@@ -51,6 +60,8 @@ struct ClayEnginePlan {
     uint32_t                          reserved0;
     const lynx_internal::KernelTable* kt;
     const ClayKernelTable*            ckt;
+    LayoutMaps                        maps;
+    uint8_t                           dual[kClayMaxMotherN / 4u][kClayMaxR][kClayMaxMotherN];
 };
 
 static_assert(sizeof(ClayEnginePlan) <= 2048u, "ClayEnginePlan must fit comfortably inside 4 KiB plan arena");

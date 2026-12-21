@@ -2768,6 +2768,51 @@ bool test_exact_dp_16k_cell_capacity_regression() {
     return true;
 }
 
+bool test_fragmented_region_index() {
+    constexpr uint64_t shard = 1048576u;
+    for (uint32_t parts : {1u, 8u, 64u}) {
+        const uint64_t width = shard / parts;
+        const size_t count = 80u * parts;
+        std::vector<lynx_region_t> regions(count);
+        std::vector<lynx_range_t> raw(count), exact(count);
+        std::vector<lynx_source_t> sources(count);
+        std::vector<lynx_piece_t> map(count);
+        for (uint32_t node = 0; node < 80u; ++node) {
+            for (uint32_t r = 0; r < parts; ++r) {
+                const uint64_t off = r * width;
+                const uint64_t base = node * shard + off;
+                const size_t i = node * parts + r;
+                regions[count - 1u - i] = {node, node, 4096, 4096, off, width, base, base, base + width, 0};
+                raw[i] = {node, LYNX_STORED, off + 64u, 1024u};
+            }
+        }
+        lynx_io_limits_t limits{};
+        limits.policy = LYNX_IO_DEVICE;
+        limits.regions = regions.data();
+        limits.region_count = count;
+        io::CoalesceRequest req{raw.data(), count, &limits, shard, 0u, 0u, nullptr, 0u};
+        AlignedBuf scratch(io::coalesce_scratch_bytes(count, 0u, count, 0u));
+        io::CoalesceOutputs out{exact.data(), count, 0u, sources.data(), count, 0u, map.data(), count, 0u, {}};
+        if (io::coalesce_io_ranges(&req, scratch.ptr, scratch.bytes, &out) != LYNX_SUCCESS ||
+            out.source_count != count || out.map_count != count || out.exact_count != count ||
+            out.stats.logical_bytes != count * 1024u || out.stats.physical_bytes != count * 4096u ||
+            std::memcmp(raw.data(), exact.data(), count * sizeof(raw[0]))) return false;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t node = i / parts;
+            const uint32_t src = node * parts + (parts - 1u - i % parts);
+            const uint32_t orig = static_cast<uint32_t>(count - 1u - i);
+            const lynx_source_t expected{LYNX_READ, node, orig, 4096u, regions[orig].base, 4096u};
+            const lynx_piece_t piece{i, src, 0u, 64u, 1024u};
+            if (std::memcmp(&expected, &sources[src], sizeof(expected)) ||
+                std::memcmp(&piece, &map[i], sizeof(piece))) {
+                std::fprintf(stderr, "fragmented source mismatch at node %u, region %u\n", node, orig);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2781,6 +2826,7 @@ int main() {
     if (!test_r3_a2_regressions()) return 8;
     if (!test_r4_a2_regressions()) return 9;
     if (!test_exact_dp_16k_cell_capacity_regression()) return 10;
+    if (!test_fragmented_region_index()) return 11;
 
     std::printf(
         "test_a2_io (C++20): PASS (4 KiB sector coalescing, 4 policies, O_DIRECT [lo,hi) P0-5, "

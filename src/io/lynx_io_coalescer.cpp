@@ -821,6 +821,9 @@ bool compute_scratch_layout(
     if (!add_scratch_array(&total, raw_cap,       sizeof(lynx_range_t)))     return false;
     if (!add_scratch_array(&total, res_cap,       sizeof(lynx_range_t)))     return false;
     if (!add_scratch_array(&total, reg_cap,       sizeof(RegionEntry)))      return false;
+    if (reg_count != 0u &&
+        (!add_scratch_array(&total, LYNX_MAX_NODES + 1u, sizeof(uint32_t)) ||
+         !add_scratch_array(&total, reg_count, sizeof(uint32_t)))) return false;
     if (!add_scratch_array(&total, reg_cap,       sizeof(uint8_t)))          return false; /* reg_used    */
     if (!add_scratch_array(&total, reg_cap,       sizeof(Tier4Item)))        return false; /* t4_contigs  */
     if (!add_scratch_array(&total, t4_hole_cap,   sizeof(Tier4Item)))        return false; /* t4_holes    */
@@ -1009,9 +1012,17 @@ void resolve_node_cost(
     *out_bw_bps = bw_bps;
 }
 
+// Sorted regions for node h occupy [begin[h], begin[h+1]). Physical spans
+// retain caller region IDs, so the inverse index must survive finalization.
+struct RegionIndex {
+    const uint32_t* begin;
+    const uint32_t* by_orig;
+};
+
 struct EmitReadCtx {
     const RegionEntry* reg_buf;
     std::size_t        region_count;
+    RegionIndex        index;
     uint64_t           shard_bytes;
     uint64_t           base_align;
     uint64_t           max_transfer_global;
@@ -1049,11 +1060,16 @@ LynxResult emit_need_read_interval(
     }
 
     uint64_t cursor = seg_lo;
-    for (std::size_t ri = 0u; ri < ctx->region_count && cursor < seg_hi; ++ri) {
+    std::size_t first = ctx->index.begin[node];
+    const std::size_t last = ctx->index.begin[node + 1u];
+    std::size_t end = last;
+    while (first < end) {
+        const std::size_t mid = first + (end - first) / 2u;
+        if (ctx->reg_buf[mid].node_end <= cursor) first = mid + 1u;
+        else end = mid;
+    }
+    for (std::size_t ri = first; ri < last && cursor < seg_hi; ++ri) {
         const RegionEntry& rg = ctx->reg_buf[ri];
-        if (rg.node < node) continue;
-        if (rg.node > node) break;
-        if (rg.node_end <= cursor) continue;
         if (rg.node_off > cursor) {
             return LYNX_BAD_SLICE;
         }
@@ -1623,7 +1639,7 @@ uint64_t compute_eq_target_cap(
     uint64_t           base_align,
     uint64_t           max_transfer_global,
     const RegionEntry* reg_buf,
-    std::size_t        region_count) noexcept {
+    RegionIndex        index) noexcept {
     uint64_t h_phys = 0u;
     uint64_t sum_res_hi = 0u;
     uint64_t sum_res_lo = 0u;
@@ -1642,17 +1658,15 @@ uint64_t compute_eq_target_cap(
         if (max_helper_read > 0u) {
             eq_cap = min_u64(eq_cap, sat_add_u64(helper_res_bytes[nd], max_helper_read));
         }
-        if (region_count == 0u) {
+        if (!index.begin) {
             const uint64_t al_hi = (max_transfer_global > 0u && max_transfer_global < base_align)
                 ? UINT64_C(0)
                 : implicit_shard_bound_hi(shard_bytes, base_align);
             eq_cap = min_u64(eq_cap, sat_add_u64(helper_res_bytes[nd], al_hi));
         } else {
             uint64_t auth_cap = 0u;
-            for (std::size_t ri = 0u; ri < region_count; ++ri) {
+            for (std::size_t ri = index.begin[nd]; ri < index.begin[nd + 1u]; ++ri) {
                 const RegionEntry& rg = reg_buf[ri];
-                if (rg.node < nd) continue;
-                if (rg.node > nd) break;
                 const uint64_t eff_align = max_u64(base_align, rg.offset_align);
                 uint64_t eff_max_x = max_transfer_global;
                 if (rg.max_transfer > 0u) {
@@ -2192,21 +2206,6 @@ OptStatus optimize_joint_exact(
 /* Resident-Aware Non-Duplicating Free Space & Equalization Helpers           */
 /* ========================================================================== */
 
-const RegionEntry* find_region_by_orig_idx(
-    const RegionEntry* reg_buf,
-    std::size_t        region_count,
-    uint32_t           node,
-    uint32_t           orig_idx) noexcept {
-    for (std::size_t ri = 0u; ri < region_count; ++ri) {
-        if (reg_buf[ri].node < node) continue;
-        if (reg_buf[ri].node > node) break;
-        if (reg_buf[ri].orig_idx == orig_idx) {
-            return &reg_buf[ri];
-        }
-    }
-    return nullptr;
-}
-
 /* Largest aligned end in [start_dev, max_hi] whose [start_dev, end) avoids mapped resident ranges. */
 uint64_t non_res_forward_limit(
     const lynx_range_t* res_buf,
@@ -2350,6 +2349,7 @@ struct NodeSpareCtx {
     const uint8_t*     forbid_gap_after;
     const RegionEntry* reg_buf;
     std::size_t        region_count;
+    RegionIndex        index;
     uint64_t           shard_bytes;
     uint64_t           base_align;
     uint64_t           max_transfer_global;
@@ -2395,10 +2395,8 @@ void compute_node_spare_pow2(
         return;
     }
 
-    for (std::size_t ri = 0u; ri < ctx->region_count; ++ri) {
+    for (std::size_t ri = ctx->index.begin[node]; ri < ctx->index.begin[node + 1u]; ++ri) {
         const RegionEntry& rg = ctx->reg_buf[ri];
-        if (rg.node < node) continue;
-        if (rg.node > node) break;
         const uint64_t eff_align = max_u64(ctx->base_align, rg.offset_align);
         uint64_t eff_max_x = ctx->max_transfer_global;
         if (rg.max_transfer > 0u) {
@@ -2580,6 +2578,7 @@ struct FinalizeCtx {
 
     const RegionEntry*     reg_buf;
     std::size_t            region_count;
+    RegionIndex            index;
     uint8_t*               reg_used;
     Tier4Item*             t4_contigs;
     std::size_t            t4_contig_cap;
@@ -2635,7 +2634,7 @@ void grow_existing_spans_pass(
     std::size_t         orig_count,
     const uint8_t*      forbid_gap_after,
     const RegionEntry*  reg_buf,
-    std::size_t         region_count,
+    RegionIndex         index,
     const lynx_range_t* res_buf,
     std::size_t         res_merged_count,
     uint32_t            nd,
@@ -2657,7 +2656,7 @@ void grow_existing_spans_pass(
             PhysSpan& sp = spans_a[i];
             const RegionEntry* rg = (sp.region_idx == UINT32_MAX)
                 ? nullptr
-                : find_region_by_orig_idx(reg_buf, region_count, nd, sp.region_idx);
+                : &reg_buf[index.by_orig[sp.region_idx]];
 
             const bool has_next = (i + 1u < orig_count &&
                                    spans_a[i + 1u].node == sp.node &&
@@ -3247,6 +3246,7 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                 ctx->forbid_gap_after,
                 ctx->reg_buf,
                 ctx->region_count,
+                ctx->index,
                 ctx->req->shard_bytes,
                 ctx->base_align,
                 ctx->max_transfer_global,
@@ -3377,7 +3377,6 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                     ctx->reg_used[ctx->spans_a[i].region_idx] = 1u;
                 }
             }
-            std::size_t reg_cursor  = 0u;
             std::size_t res_cursor  = 0u;
             std::size_t span_cursor = 0u;
             for (uint32_t nd = 0u; nd < LYNX_MAX_NODES; ++nd) {
@@ -3398,14 +3397,8 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                     continue;
                 }
 
-                while (reg_cursor < ctx->region_count && ctx->reg_buf[reg_cursor].node < nd) {
-                    ++reg_cursor;
-                }
-                const std::size_t nd_reg_lo = reg_cursor;
-                while (reg_cursor < ctx->region_count && ctx->reg_buf[reg_cursor].node == nd) {
-                    ++reg_cursor;
-                }
-                const std::size_t nd_reg_hi = reg_cursor;
+                const std::size_t nd_reg_lo = ctx->index.begin ? ctx->index.begin[nd] : 0u;
+                const std::size_t nd_reg_hi = ctx->index.begin ? ctx->index.begin[nd + 1u] : 0u;
 
                 while (res_cursor < ctx->res_merged_count &&
                        (ctx->res_buf[res_cursor].node < nd ||
@@ -3469,11 +3462,11 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                             uint64_t sub_def = give_free;
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                                ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                                ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                                 nd, cur_align, UINT32_MAX, true, true, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                                ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                                ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                                 nd, cur_align, UINT32_MAX, true, false, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                             if (sub_def > 0u && can_snap) {
                                 const uint64_t grew = give_free - sub_def;
@@ -3511,11 +3504,11 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                         if (deficit >= cur_align) {
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                                ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                                ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                                 nd, cur_align, UINT32_MAX, false, true, &deficit, &helper_bytes[nd], &packed_bytes[nd]);
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                                ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                                ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                                 nd, cur_align, UINT32_MAX, false, false, &deficit, &helper_bytes[nd], &packed_bytes[nd]);
                         }
                     } else if (ctx->max_transfer_global == 0u || ctx->max_transfer_global >= ctx->base_align) {
@@ -3806,11 +3799,11 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                         uint64_t sub_def = give_free;
                         grow_existing_spans_pass(
                             ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                            ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                            ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                             nd, eff_align, ridx, true, true, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                         grow_existing_spans_pass(
                             ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                            ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                            ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                             nd, eff_align, ridx, true, false, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                         if (sub_def > 0u && can_snap) {
                             const uint64_t grew = give_free - sub_def;
@@ -3858,11 +3851,11 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                             uint64_t sub_def = it.alloc_bytes;
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                                ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                                ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                                 nd, cur_align, ridx, false, true, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
-                                ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
+                                ctx->reg_buf, ctx->index, ctx->res_buf, ctx->res_merged_count,
                                 nd, cur_align, ridx, false, false, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                             deficit -= (it.alloc_bytes - sub_def);
                         } else {
@@ -4414,6 +4407,16 @@ LynxResult coalesce_io_ranges(
     unsigned char* exact_buf_raw        = arena_alloc(&arena, layout.raw_cap, sizeof(lynx_range_t), 64u);
     unsigned char* res_buf_raw          = arena_alloc(&arena, layout.res_cap, sizeof(lynx_range_t), 64u);
     unsigned char* reg_buf_raw          = arena_alloc(&arena, layout.reg_cap, sizeof(RegionEntry), 64u);
+    uint32_t* reg_begin = nullptr;
+    uint32_t* reg_by_orig = nullptr;
+    if (region_count != 0u) {
+        auto* bounds = arena_alloc(&arena, LYNX_MAX_NODES + 1u, sizeof(uint32_t), 64u);
+        auto* inverse = arena_alloc(&arena, region_count, sizeof(uint32_t), 64u);
+        if (!bounds || !inverse) return LYNX_WORKSPACE_TOO_SMALL;
+        reg_begin = ::new (bounds) uint32_t[LYNX_MAX_NODES + 1u];
+        reg_by_orig = ::new (inverse) uint32_t[region_count];
+    }
+    const RegionIndex index{reg_begin, reg_by_orig};
     unsigned char* reg_used_raw         = arena_alloc(&arena, layout.reg_cap, sizeof(uint8_t), 64u);
     unsigned char* t4_contigs_raw       = arena_alloc(&arena, layout.reg_cap, sizeof(Tier4Item), 64u);
     unsigned char* t4_holes_raw         = arena_alloc(&arena, layout.t4_hole_cap, sizeof(Tier4Item), 64u);
@@ -4504,11 +4507,18 @@ LynxResult coalesce_io_ranges(
         reg_buf[i].max_transfer = rg.max_transfer;
     }
     heapsort_regions(reg_buf, region_count);
-    for (std::size_t i = 1u; i < region_count; ++i) {
-        if (reg_buf[i].node == reg_buf[i - 1u].node &&
-            reg_buf[i].node_off < reg_buf[i - 1u].node_end) {
-            return LYNX_OVERLAP;
+    if (region_count != 0u) {
+        uint32_t i = 0u;
+        for (uint32_t node = 0u; node < LYNX_MAX_NODES; ++node) {
+            reg_begin[node] = i;
+            while (i < region_count && reg_buf[i].node == node) {
+                if (i > reg_begin[node] && reg_buf[i].node_off < reg_buf[i - 1u].node_end)
+                    return LYNX_OVERLAP;
+                reg_by_orig[reg_buf[i].orig_idx] = i;
+                ++i;
+            }
         }
+        reg_begin[LYNX_MAX_NODES] = i;
     }
 
     /* ---------------------------------------------------------------------- */
@@ -4570,6 +4580,7 @@ LynxResult coalesce_io_ranges(
     const EmitReadCtx emit_ctx = {
         reg_buf,
         region_count,
+        index,
         req->shard_bytes,
         base_align,
         max_transfer_global,
@@ -4686,10 +4697,8 @@ LynxResult coalesce_io_ranges(
                 sp.max_transfer = max_transfer_global;
             } else {
                 uint64_t cursor = 0u;
-                for (std::size_t ri = 0u; ri < region_count && cursor < req->shard_bytes; ++ri) {
+                for (std::size_t ri = reg_begin[nd]; ri < reg_begin[nd + 1u] && cursor < req->shard_bytes; ++ri) {
                     const RegionEntry& rg = reg_buf[ri];
-                    if (rg.node < nd) continue;
-                    if (rg.node > nd) break;
                     if (rg.node_end <= cursor) continue;
                     if (rg.node_off > cursor) return LYNX_BAD_SLICE;
                     const uint64_t piece_hi  = min_u64(req->shard_bytes, rg.node_end);
@@ -4792,7 +4801,7 @@ LynxResult coalesce_io_ranges(
               node_has_stored, node_fully_cached, helper_res_bytes,
               max_read, overread_budget, logical_read_bytes, max_helper_read,
               req->shard_bytes, base_align, max_transfer_global,
-              reg_buf, region_count)
+              reg_buf, index)
         : UINT64_MAX;
 
     auto& packed_before = s4_nsc->packed_before;
@@ -5003,6 +5012,7 @@ LynxResult coalesce_io_ranges(
         logical_read_bytes,
         reg_buf,
         region_count,
+        index,
         reg_used,
         t4_contigs,
         layout.reg_cap,
@@ -5106,7 +5116,18 @@ LynxResult coalesce_io_ranges(
     for (std::size_t fi = 0u; fi < read_frag_count; ++fi) {
         const ReadFragment& f = read_frags[fi];
         uint64_t cur = f.dev_lo;
-        for (std::size_t si = 0u; si < split_count && cur < f.dev_hi; ++si) {
+        // Fragments follow logical order, but sources sort by original region
+        // ID and device offset. Find the first possible covering split.
+        std::size_t first = 0u, end = split_count;
+        while (first < end) {
+            const std::size_t mid = first + (end - first) / 2u;
+            const PhysSpan& sp = spans_b[mid];
+            if (sp.node < f.node || (sp.node == f.node &&
+                (sp.region_idx < f.region_idx || (sp.region_idx == f.region_idx && sp.hi <= cur))))
+                first = mid + 1u;
+            else end = mid;
+        }
+        for (std::size_t si = first; si < split_count && cur < f.dev_hi; ++si) {
             const PhysSpan& sp = spans_b[si];
             if (sp.node < f.node || (sp.node == f.node && sp.region_idx < f.region_idx)) continue;
             if (sp.node > f.node || (sp.node == f.node && sp.region_idx > f.region_idx)) break;

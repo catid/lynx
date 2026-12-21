@@ -182,12 +182,11 @@ std::size_t lrc_workspace_bytes_geom(
     std::size_t need = 0u;
     switch (op) {
         case LRC_OP_ENCODE: {
-            need = stride;
-            /* Wide active LRC (k > 64) strip encode backs full_in[256] + mat[4*256] (<= 4096 B) in ws. */
-            constexpr std::size_t kWideEncodeScratchBytes = 4096u;
-            if (geom.k > 64u && need < kWideEncodeScratchBytes) {
-                need = kWideEncodeScratchBytes;
-            }
+            // Small GF8 is register/stack only. Small GF16 may use the fused
+            // kernel, and wide strips need 256 pointers plus four GF16 rows.
+            // The common alignment allowance below also keeps zero-scratch
+            // encode queries nonzero. MT allocates this amount per worker.
+            need = geom.k > 64u ? 4096u : (geom.base_field_bits == 16u ? 18432u : 0u);
             break;
         }
 

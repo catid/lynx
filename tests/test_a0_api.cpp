@@ -1791,6 +1791,250 @@ bool test_v2_targeted_lrc() {
     return true;
 }
 
+bool test_single_repair_equivalence() {
+    // A nonbinding read cap forces the general coalescer. The cap is not
+    // part of either hash, so the entire resulting binding must be identical.
+    for (const uint32_t k : {6u, 10u, 12u, 16u, 20u}) {
+        for (const auto layout : {LYNX_LAYOUT_LINEAR, LYNX_LAYOUT_SHARED_ROTATE}) {
+            for (const uint64_t sb : {3072u, 16384u, 1048576u}) {
+                auto cfg = lynx_clay4(k, sb);
+                cfg.layout = static_cast<LynxLayout>(layout);
+                PlanBundle pb;
+                if (!create_plan_from_cfg(cfg, pb)) return false;
+                REQ(pb.info.plan_bytes == 4096u, "unchanged Clay plan arena");
+                for (uint32_t h = 0u; h < pb.info.n; ++h) {
+                    lynx_repair_request_t req{};
+                    req.wanted.words[0] = req.unavailable.words[0] = UINT64_C(1) << h;
+                    for (uint32_t sector : {0u, 512u, 4096u, 8192u}) {
+                        lynx_io_policy_t io{};
+                        io.policy = sector ? LYNX_IO_DEVICE : LYNX_IO_EXACT;
+                        io.sector_bytes = sector;
+                        SchedBundle fast, general;
+                        if (!build_repair_schedule(pb.plan, req, &io, fast)) return false;
+                        io.max_read_bytes = UINT64_MAX;
+                        if (!build_repair_schedule(pb.plan, req, &io, general)) return false;
+                        const auto& a = fast.info;
+                        const auto& b = general.info;
+                        REQ(a.exact_count == b.exact_count && a.source_count == b.source_count &&
+                            a.map_count == b.map_count && a.logical_bytes == b.logical_bytes &&
+                            a.physical_bytes == b.physical_bytes && a.overread_bytes == b.overread_bytes &&
+                            a.max_helper_bytes == b.max_helper_bytes && a.max_helper_extents == b.max_helper_extents,
+                            "Clay single byte counts");
+                        REQ(!std::memcmp(a.exact, b.exact, a.exact_count * sizeof(*a.exact)) &&
+                            !std::memcmp(a.sources, b.sources, a.source_count * sizeof(*a.sources)) &&
+                            !std::memcmp(a.map, b.map, a.map_count * sizeof(*a.map)), "identical reads and maps");
+                        REQ(!std::memcmp(&a.recipe_hash, &b.recipe_hash, sizeof(a.recipe_hash)) &&
+                            !std::memcmp(&a.binding_hash, &b.binding_hash, sizeof(a.binding_hash)), "identical hashes");
+                        for (size_t i = 0u; i < a.source_count; ++i) {
+                            REQ(a.sources[i].off + a.sources[i].len <= sb, "sector clamp stays within shard");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool test_direct_workspace_and_ec() {
+    constexpr size_t sb = 65536u;
+    lynx::ParallelExecutor pool(4u);
+    for (const auto& cfg : {lynx_clay4(10, sb), lynx_wide16(sb), lynx_shared6(10, sb), lynx_flat6(10, sb),
+                            lynx_lrc(300, 12, 2, 2, sb), lynx_lrc(300, 12, 2, 4, sb),
+                            lynx_lrc(301, 16, 2, 4, sb), lynx_lrc(300, 72, 6, 4, sb),
+                            lynx_lrc(301, 72, 6, 4, sb)}) {
+        PlanBundle pb;
+        if (!create_plan_from_cfg(cfg, pb)) return false;
+        const auto* plan = pb.plan.get();
+        const uint32_t n = pb.info.n;
+        std::vector<uint8_t> bytes(n * sb);
+        fill_pattern(bytes, cfg.profile);
+        std::vector<void*> rw(n);
+        std::vector<const void*> ro(n);
+        std::vector<lynx_ro_t> views(n);
+        for (size_t i = 0; i < n; ++i) {
+            ro[i] = rw[i] = bytes.data() + i * sb;
+            views[i] = {ro[i], sb};
+        }
+        for (uint32_t workers : {1u, pool.workers()}) {
+            auto x = workers == 1u ? lynx::exec({}) : pool.exec();
+            lynx_need_t need{};
+            for (LynxOperation op : {LYNX_OP_ENCODE, LYNX_OP_VERIFY}) {
+                REQ_RC(lynx_requirements(plan, op, nullptr, nullptr, workers, 0u, &need),
+                       LYNX_SUCCESS, "direct requirements");
+                REQ(!need.staging_bytes, "direct encode and verify need no staging");
+                lynx::Workspace ws;
+                REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "exact allocation");
+                if (op == LYNX_OP_ENCODE) {
+                    REQ_RC(lynx_encode_shards(plan, ro.data(), rw.data() + cfg.k, ws.data(), ws.size(), &x),
+                           LYNX_SUCCESS, "direct encode with tight workspace");
+                } else {
+                    REQ_RC(lynx_verify_shards(plan, ro.data(), ws.data(), ws.size(), &x),
+                           LYNX_SUCCESS, "direct verify with tight workspace");
+                }
+            }
+            const auto clean = bytes;
+            lynx_integrity_t auth{};
+            auth.scheme = LYNX_STRIPE_SHA256;
+            auto in = lynx::inputs(views);
+            in.count = cfg.k;
+            REQ_RC(lynx_digest(plan, &in, 0u, 0u, nullptr, &auth.expected_digest, &x), LYNX_SUCCESS, "digest");
+            in.count = n;
+            x.auth = &auth;
+            lynx_ec_request_t ec{};
+            lynx_ec_result_t report{};
+            for (uint32_t losses : {0u, 1u}) {
+                ec.erased.words[0] = losses;
+                if (losses) bytes[0] ^= 0x55u;
+                const auto received = bytes;
+                REQ_RC(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, workers, 0u, &need),
+                       LYNX_SUCCESS, "erasure workspace");
+                REQ(need.staging_bytes <= losses * sb, "only erased destinations require API staging");
+                lynx::Workspace ws;
+                REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "exact EC allocation");
+                lynx_need_t loc{};
+                REQ_RC(lynx_requirements(plan, LYNX_OP_LOCATE, nullptr, &ec, workers, 0u, &loc),
+                       LYNX_SUCCESS, "locate workspace");
+                REQ(loc.workspace_bytes <= ws.size(), "locate fits correction workspace");
+                x.workspace = {ws.data(), loc.workspace_bytes};
+                if (losses) views[0] = {nullptr, 0u};
+                REQ_RC(lynx_locate(plan, &ec, &in, &report, &x), LYNX_SUCCESS, "read-only locate");
+                REQ(bytes == received && report.erasures == losses && report.authenticated, "locate leaves data alone");
+                views[0] = {ro[0], sb};
+                if (!losses && (pb.info.caps & LYNX_CAP_BDD)) {
+                    // The clean path must succeed before reserving a private
+                    // BDD stripe, even when a silent-error search is allowed.
+                    ec.error_budget = 1u;
+                    REQ_RC(lynx_locate(plan, &ec, &in, &report, &x), LYNX_SUCCESS, "clean locate with budget");
+                    REQ_RC(lynx_correct_errors(plan, &ec, rw.data(), ws.data(), ws.size(), &report, &x),
+                           LYNX_SUCCESS, "clean correction with erasure-only workspace");
+                    REQ(bytes == clean && !report.errors && !report.rank, "clean correction is read-only");
+                    ec.error_budget = 0u;
+                }
+                auth.expected_digest.bytes[0] ^= 0x80u;
+                report.rank = UINT32_MAX;
+                const auto sentinel = report;
+                REQ_RC(lynx_locate(plan, &ec, &in, &report, &x), LYNX_INTEGRITY_FAILURE, "bad locate digest");
+                REQ_RC(lynx_correct_errors(plan, &ec, rw.data(), ws.data(), ws.size(), &report, &x),
+                       LYNX_INTEGRITY_FAILURE, "bad correction digest");
+                REQ_RC(lynx_recover_erasures(plan, ec.erased, rw.data(), ws.data(), ws.size(), &x),
+                       LYNX_INTEGRITY_FAILURE, "bad erasure digest");
+                REQ(bytes == received && !std::memcmp(&sentinel, &report, sizeof(report)), "atomic digest rejection");
+                auth.expected_digest.bytes[0] ^= 0x80u;
+                REQ_RC(lynx_recover_erasures(plan, ec.erased, rw.data(), ws.data(), ws.size(), &x),
+                       LYNX_SUCCESS, "authenticated direct recovery");
+                REQ(bytes == clean, "recovered exact stripe");
+            }
+            if (!(pb.info.caps & LYNX_CAP_BDD) || cfg.k > 64u) continue;
+            bytes[0] ^= 1u;
+            bytes[2u * sb + 7u] ^= 3u;
+            const auto damaged = bytes;
+            ec.error_budget = 1u;
+            REQ_RC(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, workers, 0u, &need),
+                   LYNX_SUCCESS, "BDD workspace");
+            lynx::Workspace ws;
+            REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "tight BDD allocation");
+            x.workspace = {ws.data(), ws.size()};
+            ec.error_budget = 0u;
+            REQ(lynx_correct_errors(plan, &ec, rw.data(), ws.data(), ws.size(), &report, &x) != LYNX_SUCCESS &&
+                bytes == damaged, "reject unexpected corruption without mutating erased slot");
+            ec.error_budget = 1u;
+            REQ_RC(lynx_locate(plan, &ec, &in, &report, &x), LYNX_SUCCESS, "locate fallback");
+            REQ(report.errors == 1u && mask_has(report.error_nodes, 2u) && bytes == damaged,
+                "locate fallback is private");
+            REQ_RC(lynx_correct_errors(plan, &ec, rw.data(), ws.data(), ws.size(), &report, &x),
+                   LYNX_SUCCESS, "correction fallback");
+            REQ(bytes == clean, "erasure plus error restored");
+        }
+    }
+    return true;
+}
+
+bool test_unsorted_piece_sweep() {
+    constexpr size_t sb = 4096u;
+    PlanBundle pb;
+    if (!create_plan_from_cfg(lynx_lrc(301, 12, 2, 4, sb), pb)) return false;
+    std::vector<uint8_t> data(12u * sb), parity(6u * sb, 0xa5);
+    fill_pattern(data, 36u);
+    std::fill_n(data.begin(), sb, uint8_t{0});
+    std::vector<lynx_ro_t> direct(12);
+    std::vector<lynx_piece_t> pieces, outputs;
+    for (uint32_t h = 0; h < 12u; ++h) {
+        direct[h] = {data.data() + h * sb, sb};
+        for (size_t off = 0; off < sb; off += 16u) {
+            pieces.push_back({h, h ? 0u : LYNX_ZERO, off, h * sb + off, 16u});
+            if (h < 6u) outputs.push_back({h, 0u, off, h * sb + off, 16u});
+        }
+    }
+    std::reverse(pieces.begin(), pieces.end());
+    std::reverse(outputs.begin(), outputs.end());
+    const std::array<lynx_ro_t, 1> src{{{data.data(), data.size()}}};
+    const std::array<lynx_rw_t, 1> dst{{{parity.data(), parity.size()}}};
+    auto in = lynx::inputs(src, pieces);
+    auto out = lynx::outputs(dst, outputs);
+    lynx_need_t need{};
+    lynx::Workspace ws;
+    const auto* plan = pb.plan.get();
+    REQ_RC(lynx_requirements(plan, LYNX_OP_DIGEST, nullptr, nullptr, 1u, pieces.size() + 1u, &need),
+           LYNX_SUCCESS, "digest size");
+    REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "digest allocation");
+    auto x = make_exec(ws);
+    lynx_hash_t ref{}, got{};
+    auto full = lynx::inputs(direct);
+    REQ_RC(lynx_digest(plan, &full, 1, 2, nullptr, &ref, &x), LYNX_SUCCESS, "direct digest");
+    REQ_RC(lynx_digest(plan, &in, 1, 2, nullptr, &got, &x), LYNX_SUCCESS, "reverse digest");
+    REQ(!std::memcmp(&ref, &got, sizeof(got)), "identical digest");
+    REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u,
+                             pieces.size() + outputs.size() + 2u, &need), LYNX_SUCCESS, "piece sizing");
+    ws.reset();
+    REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "piece allocation");
+    x = make_exec(ws);
+    const auto before = parity;
+    pieces[0].slot_off = pieces[1].slot_off;
+    REQ_RC(lynx_digest(plan, &in, 1, 2, nullptr, &got, &x), LYNX_BAD_SLICE, "duplicate offset");
+    REQ_RC(lynx_encode(plan, &in, &out, &x), LYNX_BAD_SLICE, "duplicate input");
+    pieces[0].slot_off += 16u;
+    outputs[0].buffer_off -= 1u;
+    REQ_RC(lynx_encode(plan, &in, &out, &x), LYNX_OVERLAP, "one-byte output overlap");
+    outputs[0].buffer_off += 1u;
+    outputs.back().len -= 1u;
+    REQ_RC(lynx_encode(plan, &in, &out, &x), LYNX_BAD_SLICE, "output gap");
+    outputs.back().len += 1u;
+    REQ(parity == before && !std::memcmp(&ref, &got, sizeof(got)), "rejection preserves outputs");
+    REQ_RC(lynx_encode(plan, &in, &out, &x), LYNX_SUCCESS, "reverse encode with zero pieces");
+    for (uint32_t h = 0; h < 6u; ++h) direct.push_back({parity.data() + h * sb, sb});
+    REQ_RC(lynx::verify(pb.plan, lynx::inputs(direct), x), LYNX_SUCCESS, "reverse parity");
+    const std::array<lynx_ro_t, 2> stripe{{src[0], {parity.data(), parity.size()}}};
+    for (auto pc : outputs) {
+        pc.buffer = 1u;
+        pc.slot += 12u;
+        pieces.push_back(pc);
+    }
+    auto segmented = lynx::inputs(stripe, pieces);
+    REQ_RC(lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 1u,
+                             pieces.size() + stripe.size(), &need), LYNX_SUCCESS, "verify piece sizing");
+    ws.reset();
+    REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "verify piece allocation");
+    x = make_exec(ws);
+    REQ_RC(lynx_verify(plan, &segmented, &x), LYNX_SUCCESS, "segmented verify with zero pieces");
+    lynx_ec_request_t ec{};
+    ec.erased.words[0] = 2u;
+    ec.error_budget = 1u;
+    lynx_ec_result_t report{};
+    REQ_RC(lynx_requirements(plan, LYNX_OP_LOCATE, nullptr, &ec, 1u,
+                             pieces.size() + stripe.size(), &need), LYNX_SUCCESS, "locate piece sizing");
+    ws.reset();
+    REQ_RC(ws.allocate(need.workspace_bytes), LYNX_SUCCESS, "locate piece allocation");
+    x = make_exec(ws);
+    data[2u * sb] ^= 1u;
+    const auto damaged = data;
+    const auto original_parity = parity;
+    REQ_RC(lynx_locate(plan, &ec, &segmented, &report, &x), LYNX_SUCCESS, "segmented locate");
+    REQ(report.errors == 1u && mask_has(report.error_nodes, 2u) && data == damaged &&
+        parity == original_parity, "segmented locate preserves caller data");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1803,6 +2047,9 @@ int main() {
 
     if (!test_v2_planning()) return 7;
     if (!test_v2_targeted_lrc()) return 8;
+    if (!test_single_repair_equivalence()) return 9;
+    if (!test_direct_workspace_and_ec()) return 10;
+    if (!test_unsorted_piece_sweep()) return 11;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

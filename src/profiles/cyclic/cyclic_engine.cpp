@@ -2681,7 +2681,8 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
     uint8_t*                is_erased,
     size_t*                 out_sub_bytes,
     size_t*                 out_staged_stride,
-    size_t*                 out_staged_total) noexcept {
+    size_t*                 out_staged_total,
+    bool                    verify_only) noexcept {
     if (!plan_valid(plan) || plan.n > kT16N || plan.r > kT16R || shards == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -2778,6 +2779,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
     }
 
     for (uint32_t i = 0u; i < plan.n; ++i) {
+        if (verify_only && is_erased[i]) continue;
         if (shards[i] == nullptr) {
             return LYNX_INVALID_ARGUMENT;
         }
@@ -2786,6 +2788,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
         }
     }
     for (uint32_t i = 0u; i < plan.n; ++i) {
+        if (verify_only && is_erased[i]) continue;
         if (span_overlaps_any(shards[i], shard_bytes, meta_out, 3u)) {
             return LYNX_OVERLAP;
         }
@@ -2815,7 +2818,8 @@ static LYNX_NOINLINE LynxResult commit_cyclic_decoded_stripe(
     bool                                     syndrome_is_zero,
     lynx_internal::integrity::ParityVerifyFn verify_fn,
     lynx_ro_t                                parity_ctx,
-    uint32_t*                                out_err_count) noexcept {
+    uint32_t*                                out_err_count,
+    bool                                     verify_only) noexcept {
     lynx_ro_t   staged_shards[kT16N];
     lynx_rw_t   caller_shards[kT16N];
     lynx_mask_t commit_mask{};
@@ -2829,7 +2833,10 @@ static LYNX_NOINLINE LynxResult commit_cyclic_decoded_stripe(
         const uint32_t node = eras_local[i];
         staged_shards[node].data  = staged_pool[i];
         staged_shards[node].bytes = shard_bytes;
-        set_mask_bit(commit_mask, node);
+        // Locate has no caller destination. Verify the reconstructed value
+        // in its existing private slot with an empty commit mask.
+        if (verify_only) caller_shards[node].data = staged_pool[i];
+        else set_mask_bit(commit_mask, node);
     }
     const LynxResult vtc_rc = lynx_internal::integrity::verify_and_commit_stripe(
         ec_mode, plan.wire_hash, auth, syndrome_is_zero,
@@ -2857,7 +2864,8 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
                                      size_t                  workspace_bytes,
                                      uint32_t*               out_err_pos,
                                      uint32_t*               out_err_count,
-                                     const lynx_exec_t*      exec_ro) noexcept {
+                                     const lynx_exec_t*      exec_ro,
+                                     bool                    verify_only) noexcept {
     uint32_t eras_local[kT16R];
     uint8_t  is_erased[kT16N];
     size_t   sub_bytes     = 0u;
@@ -2867,7 +2875,7 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
         plan, shards, erasure_pos, erasure_count, shard_bytes,
         ec_mode, allow_silent_errors, auth, workspace, workspace_bytes,
         out_err_pos, out_err_count, exec_ro, eras_local, is_erased,
-        &sub_bytes, &staged_stride, &staged_total);
+        &sub_bytes, &staged_stride, &staged_total, verify_only);
     if (pf_rc != LYNX_SUCCESS) {
         return pf_rc;
     }
@@ -2902,7 +2910,7 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
     const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
     return commit_cyclic_decoded_stripe(
         plan, shards, eras_local, erasure_count, staged_pool, shard_bytes,
-        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_cb, parity_ctx, out_err_count);
+        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_cb, parity_ctx, out_err_count, verify_only);
 }
 
 // ============================================================================
@@ -2924,7 +2932,7 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
     return cyclic_engine_decode_impl(
         plan, shards, erasure_pos, erasure_count, shard_bytes,
         ec_mode, allow_silent_errors, auth, workspace, workspace_bytes,
-        out_err_pos, out_err_count, nullptr);
+        out_err_pos, out_err_count, nullptr, false);
 }
 
 namespace {
@@ -4832,7 +4840,8 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_mt_pool(
     size_t                  workspace_bytes,
     uint32_t*               out_err_count,
     uint32_t*               eras_local,
-    uint8_t*                is_erased) noexcept {
+    uint8_t*                is_erased,
+    bool                    verify_only) noexcept {
     if ((erasure_pos == nullptr) != (erasure_count == 0u)) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -4898,6 +4907,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_mt_pool(
         return LYNX_OVERLAP;
     }
     for (uint32_t i = 0u; i < plan.n; ++i) {
+        if (verify_only && is_erased[i]) continue;
         if (shards[i] == nullptr) {
             return LYNX_INVALID_ARGUMENT;
         }
@@ -4934,13 +4944,14 @@ static LYNX_NOINLINE LynxResult cyclic_engine_decode_mt_pool(
     const CycMtGeometry&    geom,
     void*                   workspace,
     size_t                  workspace_bytes,
-    uint32_t*               out_err_count) noexcept {
+    uint32_t*               out_err_count,
+    bool                    verify_only) noexcept {
     uint32_t eras_local[kT16R];
     uint8_t  is_erased[kT16N];
     const LynxResult pf_rc = preflight_cyclic_decode_mt_pool(
         plan, shards, erasure_pos, erasure_count, shard_bytes,
         auth, exec, workers, workspace, workspace_bytes, out_err_count,
-        eras_local, is_erased);
+        eras_local, is_erased, verify_only);
     if (pf_rc != LYNX_SUCCESS) {
         return pf_rc;
     }
@@ -4998,7 +5009,7 @@ static LYNX_NOINLINE LynxResult cyclic_engine_decode_mt_pool(
     const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
     return commit_cyclic_decoded_stripe(
         plan, shards, eras_local, erasure_count, staged_pool, shard_bytes,
-        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_mt_cb, parity_ctx, out_err_count);
+        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_mt_cb, parity_ctx, out_err_count, verify_only);
 }
 
 LynxResult cyclic_engine_decode_mt(
@@ -5014,7 +5025,8 @@ LynxResult cyclic_engine_decode_mt(
     void*                   workspace,
     size_t                  workspace_bytes,
     uint32_t*               out_err_pos,
-    uint32_t*               out_err_count) noexcept {
+    uint32_t*               out_err_count,
+    bool                    verify_only) noexcept {
     uint32_t workers = 1u;
     const LynxResult erc = cyc_mt_validate_exec(exec, &workers);
     if (erc != LYNX_SUCCESS) {
@@ -5024,7 +5036,7 @@ LynxResult cyclic_engine_decode_mt(
         return cyclic_engine_decode_impl(
             plan, shards, erasure_pos, erasure_count, shard_bytes,
             ec_mode, allow_silent_errors, auth, workspace, workspace_bytes,
-            out_err_pos, out_err_count, exec);
+            out_err_pos, out_err_count, exec, verify_only);
     }
     if (!plan_valid(plan) || plan.n > kT16N || plan.r > kT16R || shards == nullptr) {
         return LYNX_INVALID_ARGUMENT;
@@ -5047,11 +5059,11 @@ LynxResult cyclic_engine_decode_mt(
         return cyclic_engine_decode_impl(
             plan, shards, erasure_pos, erasure_count, shard_bytes,
             ec_mode, false, auth, workspace, workspace_bytes,
-            out_err_pos, out_err_count, exec);
+            out_err_pos, out_err_count, exec, verify_only);
     }
     return cyclic_engine_decode_mt_pool(
         plan, shards, erasure_pos, erasure_count, shard_bytes, ec_mode,
-        auth, exec, workers, geom, workspace, workspace_bytes, out_err_count);
+        auth, exec, workers, geom, workspace, workspace_bytes, out_err_count, verify_only);
 }
 
 } // namespace cyclic

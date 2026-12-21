@@ -111,6 +111,12 @@ else()
         list(APPEND LYNX_COMMON_C_FLAGS -Werror)
     endif()
 
+    # Inline Armv8-A atomics in the library and C++ test consumers (including
+    # ParallelExecutor) so libgcc outline helpers cannot introduce LSE/PAC/BTI.
+    if(LYNX_ARCH_ARM64 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        list(APPEND LYNX_COMMON_CXX_FLAGS -mno-outline-atomics)
+    endif()
+
     if(LYNX_BUILD_FUZZERS)
         if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             message(FATAL_ERROR "LYNX_BUILD_FUZZERS=ON requires Clang (-fsanitize=fuzzer)")
