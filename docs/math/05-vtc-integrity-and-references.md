@@ -85,10 +85,11 @@ To combine disjoint-offset syndromes deterministically without RNG dependence, `
 v(x) = \sum_{j = 0}^{m - 1} x^j\, b_j.
 ```
 
-Under the hypothesis that the extracted basis spans the error support and each corrupted coordinate $`u \in E`$ contributes a nonzero polynomial of degree $`\le m - 1`$ to $`v(x)`$, each active coordinate vanishes at most $`m - 1`$ times, so at most $`e(m - 1)`$ evaluation points can cancel any corrupted coordinate. Thus $`N_{\mathrm{probes}} \gt e(m - 1)`$ is a **sufficient** condition guaranteeing at least one cancellation-free probe. Production runs two deterministic upper-bound schedules:
+Under the hypothesis that the extracted basis spans the error support and each corrupted coordinate $`u \in E`$ contributes a nonzero polynomial of degree $`\le m - 1`$ to $`v(x)`$, each active coordinate vanishes at most $`m - 1`$ times, so at most $`e(m - 1)`$ evaluation points can cancel any corrupted coordinate. Thus $`N_{\mathrm{probes}} \gt e(m - 1)`$ is a **sufficient** condition guaranteeing at least one cancellation-free probe. Production runs three deterministic upper-bound schedules:
 
 - **Mixed error + erasure regime (projected basis dimension $`m_{\mathrm{proj}} \le 3`$):** $`N_{\mathrm{probes}} = 1`$ for $`m_{\mathrm{proj}} = 1`$, and $`N_{\mathrm{probes}} = 19`$ for $`m_{\mathrm{proj}} \ge 2`$.
-- **No-erasure regime ($`s = 0`$, $`m \le 8`$):**
+- **Singleton inverse-Frobenius locator on `LRC300 (32,4,4)` ($`s = 0`$, $`m \le 4`$):** Across at most `4` active local groups, at most $`4(m - 1)`$ distinct evaluation points can cancel any active group's local syndrome, so the tight schedule $`N_{\mathrm{singleton}}(m) = 4(m - 1) + 1`$ (`1, 5, 9, 13` probes for $`m = 1, 2, 3, 4`$) is necessary and sufficient.
+- **General no-erasure regime ($`s = 0`$, $`m \le 8`$):**
 
 ```math
 N_{\mathrm{probes}}(m) = \begin{cases} 1 & m = 1, \\ 19 & 2 \le m \le 4, \\ 29 & 5 \le m \le 8. \end{cases}
@@ -114,9 +115,9 @@ Lynx separates integrity enforcement cleanly across its three execution contract
 
 ---
 
-## 5.6 Per-TU ISA Kernel Isolation (7 Backends)
+## 5.6 Per-TU ISA Kernel Isolation (7 Core Backends + Hardware Crypto/EOR3 Leaves)
 
-All 23 `KernelTable` slots and 9 `ClayKernelTable` slots compile into isolated per-ISA translation units (`src/kernels/kernels_*.cpp`, `src/profiles/clay/clay_kernels_*.cpp`) with `-fno-exceptions -fno-rtti -fno-lto`, audited by `tests/audit_isa.py` for `0` x86 `%zmm` register spills in hot loops, `0` `.text` COMDAT leaks, exact `47/47 @@LYNX_1.0` ABI exports, and (via optional `--arm64-obj` cross-compilation audit) baseline `ARMv8.0-A` NEON ISA isolation:
+All `23` `KernelTable` slots, `9` `ClayKernelTable` slots, `12` `ClayR6KernelTable` slots, and optional hardware crypto/EOR3 leaves (`X86_SHANI`, `ARM_SHA2`, `ARM_SHA3`) compile into isolated per-ISA translation units (`src/kernels/kernels_*.cpp`, `src/profiles/clay/clay_kernels_*.cpp`, `src/profiles/clay_r6/clay_r6_kernels_*.cpp`, `src/integrity/lynx_sha256*.cpp`) with `-fno-exceptions -fno-rtti -fno-lto`, audited by `tests/audit_isa.py` for `0` x86 `%zmm` and ARM64 Q-register spills in hot loops, `0` `.text` COMDAT leaks, exact `47/47 @@LYNX_1.0` ABI exports, and strict baseline `ARMv8.0-A` NEON ISA isolation:
 
 | Backend | Vector Width | Primary $`\mathbb{F}_{2^8}`$ (`0x11D`) & $`\mathbb{F}_{2^{16}}`$ Primitive |
 | :--- | :---: | :--- |

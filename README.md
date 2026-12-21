@@ -1,6 +1,6 @@
 # <img src="docs/logo.svg" alt="Lynx logo" width="64" height="64" align="absmiddle">&nbsp; Lynx — Reed–Solomon Fault Tolerance with Up to 3×–7× Less Rebuild I/O
 
-When **1 drive fails** in a standard `16+4` Reed–Solomon storage cluster, you have to read **16 full drives** over the network just to rebuild that 1 lost drive. **Lynx (`LYNX_1.0`)** reads **~6 drives (`5.95` drives — `2.69×` less disk and network traffic)** while keeping the **exact same 4-drive fault tolerance** and **exact same storage space**. On `10+6` clusters (6 parity drives), Lynx reads **`3.4–3.5` drives instead of `10`** when 1 drive fails (**`65%–66%` less I/O**) and **`6.0` drives instead of `10`** on typical paired 2-drive failures (**`40%` less I/O**; `6.33` drives mean across all `120` `Shared16` pairs).
+When **1 drive fails** in a standard `16+4` Reed–Solomon storage cluster, you have to read **16 full drives** over the network just to rebuild that 1 lost drive. **Lynx** reads **~6 drives (`5.95` drives — `2.69×` less disk and network traffic)** while keeping the **exact same 4-drive fault tolerance** and **exact same storage space**. On `10+6` clusters (6 parity drives), Lynx reads **`3.4–3.5` drives instead of `10`** when 1 drive fails (**`65%–66%` less I/O**) and **`6.0` drives instead of `10`** on typical paired 2-drive failures (**`40%` less I/O**; `6.33` drives mean across all `120` `Shared16` pairs).
 
 ### Is This Just Splitting Drives into Smaller Reed–Solomon Groups?
 
@@ -49,12 +49,12 @@ Measured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `GCC 13.3 
 
 | `10+6` Operation (`1 MiB`, Cold DRAM) | Lynx `FLAT64_R6` | Lynx `SHARED16_R6` | Intel ISA-L RS | Cheetah RS |
 | :--- | :---: | :---: | :---: | :---: |
-| **`1T` Encode** | 15.11 GB/s | 13.59 GB/s | 11.67 GB/s | **18.44 GB/s** |
-| **`1T` 1-Drive Rebuild (Data)** | **54.09 GB/s** (`-66%` I/O) | 40.18 GB/s (`-65%` I/O) | 18.96 GB/s | 23.51 GB/s |
-| **`1T` 1-Drive Rebuild (Parity)** | 16.79 GB/s | **40.63 GB/s** (`-65%` I/O) | 18.96 GB/s‡ | 23.51 GB/s‡ |
-| **`1T` 2-Drive Rebuild** | **39.26 GB/s** (`-40%` I/O) | 36.62 GB/s (`-40%` I/O) | 18.49 GB/s | 16.09 GB/s |
-| **`1T` `25 GbE` Rebuild (1L / 2L)** | **795 / 915 MB/s** | 731 / 912 MB/s | 268 / 535 MB/s | 276 / 523 MB/s |
-| **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,206 / 2,713 MB/s** | 1,891 / 2,656 MB/s | 753 / 1,492 MB/s | 816 / 1,407 MB/s |
+| **`1T` Encode** | 15.04 GB/s | 13.83 GB/s | 12.02 GB/s | **19.34 GB/s** |
+| **`1T` 1-Drive Rebuild (Data)** | **56.24 GB/s** (`-66%` I/O) | 41.62 GB/s (`-65%` I/O) | 19.36 GB/s | 23.28 GB/s |
+| **`1T` 1-Drive Rebuild (Parity)** | 20.04 GB/s | **41.71 GB/s** (`-65%` I/O) | 19.36 GB/s‡ | 23.28 GB/s‡ |
+| **`1T` 2-Drive Rebuild** | **40.69 GB/s** (`-40%` I/O) | 38.05 GB/s (`-40%` I/O) | 19.82 GB/s | 16.35 GB/s |
+| **`1T` `25 GbE` Rebuild (1L / 2L)** | **799 / 919 MB/s** | 735 / 916 MB/s | 269 / 540 MB/s | 276 / 525 MB/s |
+| **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,241 / 2,746 MB/s** | 1,922 / 2,692 MB/s | 760 / 1,533 MB/s | 813 / 1,417 MB/s |
 | **`8T` Encode** | **75.32 GB/s** | 71.32 GB/s | 49.17 GB/s | 18.79 GB/s |
 | **`8T` 1-Drive Rebuild (Data / Par)** | **299.05** / 98.25 GB/s | 249.88 / **244.17 GB/s** | 152.18 GB/s‡ | 23.54 GB/s‡ |
 | **`8T` 2-Drive Rebuild** | 135.87 GB/s | **166.03 GB/s** | 124.45 GB/s | 16.41 GB/s |
@@ -69,9 +69,9 @@ Full `32 KiB–1 MiB`, `16+4`, `24+6` (`394.2 GB/s` `8T`), `64+16`, `LRC`, 512-b
 
 ## Production Safety & Platform Support
 
-- **Zero hot-path allocations:** Caller-owned 64-byte-aligned workspaces behind a `47`-function C11 ABI (`<lynx/lynx.h>`) and header-only C++20 wrapper (`<lynx/lynx.hpp>`), built with `-fno-exceptions -fno-rtti`.
-- **Silent corruption protection:** Optional `SHA-256` stripe/slice checks reject bad helper reads before touching output buffers (`0` bytes modified on error), plus built-in corrupted-shard healing.
-- **Bit-identical across 7 CPU ISAs:** Runtime dispatch for `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.0-A NEON`, and portable `Scalar`.
+- **Zero hot-path allocations:** Caller-owned 64-byte-aligned workspaces behind a compact C11 API (`<lynx/lynx.h>`) and header-only C++20 wrapper (`<lynx/lynx.hpp>`), built without C++ exceptions or RTTI.
+- **Silent corruption protection:** Optional hardware-accelerated `SHA-256` (`x86 SHA-NI` & `ARMv8 SHA2`) stripe and leaf checks reject bad helper reads before touching output buffers (`0` bytes modified on error), plus built-in corrupted-shard healing.
+- **Bit-identical across x86-64 and ARM64:** Automatic runtime dispatch across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.0-A NEON` (with optional `ARMv8.2 EOR3` acceleration), and portable `Scalar` — with strict per-file ISA isolation so one binary per architecture runs safely across CPU generations.
 
 ---
 
