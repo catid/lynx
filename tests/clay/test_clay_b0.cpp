@@ -3,11 +3,11 @@
  * BSD-3-Clause License — see License.md.
  *
  * test_clay_b0.cpp — Comprehensive standalone verification suite for Track B (B0):
- *   - Profile 100 (LYNX_PROFILE_CLAY_STANDARD / LYNX_CLAY_MSR) across all qualified
+ *   - Profile 100 (100u / LYNX_CLAY_MSR) across all qualified
  *     geometries and layouts (LINEAR, BALANCED C4/C5, HOT_GROUP, SECTOR_AWARE,
  *     and immutable HELPER_MINIMAX Layout 6 tables).
- *   - Profile 101 (LYNX_CLAY_SHARED16) across all 5 geometries (6+4..20+4) and
- *     both layouts (LINEAR, LYNX_SHARED_ROTATE), including exhaustive 37,004/37,004
+ *   - Profile 101 (LYNX_PROFILE_CLAY_SHARED16) across all 5 geometries (6+4..20+4) and
+ *     both layouts (LINEAR, LYNX_LAYOUT_SHARED_ROTATE), including exhaustive 37,004/37,004
  *     64x64 MDS minor verification + wire-binding counterexamples.
  *   - nullptr-poisoned minimum-bandwidth single-node repairs, arbitrary-R multi-node
  *     MDS decodes (P0-FIX-2), delta/recompute updates, 2e+s<=R BDD silent-error EC,
@@ -132,7 +132,7 @@ void bytes_to_hex(const uint8_t* data, std::size_t len, char* out_hex) noexcept 
 }
 
 lynx_config_t make_cfg(
-    LynxProfile prof,
+    lynx_profile_t prof,
     LynxLayout  lay,
     uint32_t    lay_param,
     uint32_t    k,
@@ -140,8 +140,6 @@ lynx_config_t make_cfg(
     uint64_t    shard_bytes) noexcept {
     lynx_config_t cfg{};
     std::memset(&cfg, 0, sizeof(cfg));
-    cfg.struct_size      = sizeof(lynx_config_t);
-    cfg.family           = LYNX_CODE_CLAY;
     cfg.profile          = prof;
     cfg.layout           = lay;
     cfg.layout_parameter = lay_param;
@@ -175,11 +173,11 @@ bool test_geometry_and_wire_parity() noexcept {
     /* Check 10+4 SHARED16 SHARED_ROTATE @ 1 MiB geometry + wire descriptor parity. */
     {
         const lynx_config_t cfg = make_cfg(
-            LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, 10u, 4u, 1048576u);
+            LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, 10u, 4u, 1048576u);
         ClayGeometry g{};
         CHECK_EQ(clay_resolve_geometry(&cfg, &g), LYNX_SUCCESS);
-        CHECK_EQ(g.profile, LYNX_CLAY_SHARED16);
-        CHECK_EQ(g.layout, LYNX_SHARED_ROTATE);
+        CHECK_EQ(g.profile, LYNX_PROFILE_CLAY_SHARED16);
+        CHECK_EQ(g.layout, LYNX_LAYOUT_SHARED_ROTATE);
         CHECK_EQ(g.k, 10u);
         CHECK_EQ(g.r, 4u);
         CHECK_EQ(g.t, 4u);
@@ -189,7 +187,6 @@ bool test_geometry_and_wire_parity() noexcept {
         CHECK_EQ(g.subpacket_bytes, 65536u);
 
         lynx_info_t info{};
-        info.struct_size = sizeof(lynx_info_t);
         CHECK_EQ(lynx_internal::describe_config_or_wire(&cfg, nullptr, LYNX_ISA_SCALAR, &info),
                  LYNX_SUCCESS);
         CHECK_EQ(info.alpha, 16u);
@@ -198,7 +195,7 @@ bool test_geometry_and_wire_parity() noexcept {
 
     /* Cross-check AUTO layout, retired Clay 100 / layouts 2..6 rejection & geometry acceptance against lynx_wire.cpp. */
     const struct {
-        LynxProfile prof;
+        lynx_profile_t prof;
         LynxLayout  lay;
         uint32_t    param;
         uint32_t    k;
@@ -206,28 +203,28 @@ bool test_geometry_and_wire_parity() noexcept {
         uint64_t    sb;
         LynxResult  exp;
     } cases[] = {
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_AUTO,         0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR,       0u, 10u, 4u, 65536u,  LYNX_UNSUPPORTED},
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_HELPER_MINIMAX,      0u, 10u, 4u, 65536u,  LYNX_UNSUPPORTED},
-        {LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_SECTOR_AWARE, 0u, 16u, 4u, 1048576u,LYNX_UNSUPPORTED},
+        {100u, LYNX_LAYOUT_AUTO,         0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
+        {100u, LYNX_LAYOUT_LINEAR,       0u, 10u, 4u, 65536u,  LYNX_UNSUPPORTED},
+        {100u, 6u,      0u, 10u, 4u, 65536u,  LYNX_UNSUPPORTED},
+        {100u, 4u, 0u, 16u, 4u, 1048576u,LYNX_UNSUPPORTED},
         {LYNX_PROFILE_AUTO,          LYNX_LAYOUT_AUTO,         0u, 10u, 4u, 65536u,  LYNX_SUCCESS},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_AUTO,         0u,  6u, 4u, 1024u,   LYNX_SUCCESS},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 10u, 4u, 4096u,   LYNX_SUCCESS},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 12u, 4u, 65536u,  LYNX_SUCCESS},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 16u, 4u, 262144u, LYNX_SUCCESS},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 20u, 4u, 1024u,   LYNX_SUCCESS},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u,  8u, 4u, 0u,      LYNX_INVALID_GEOMETRY},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 21u, 4u, 0u,      LYNX_INVALID_GEOMETRY},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u,  1u, 4u, 0u,      LYNX_INVALID_GEOMETRY},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 10u, 5u, 0u,      LYNX_INVALID_GEOMETRY},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_BALANCED,     0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_HOT_GROUP,    0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SECTOR_AWARE, 0u, 16u, 4u, 0u,      LYNX_UNSUPPORTED},
-        {LYNX_CLAY_SHARED16,         LYNX_HELPER_MINIMAX,      0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       1u, 10u, 4u, 0u,      LYNX_INVALID_ARGUMENT},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 10u, 4u, 512u,    LYNX_INVALID_SIZE},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 10u, 4u, 1536u,   LYNX_INVALID_SIZE},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, UINT32_MAX, 4u, 0u, LYNX_INVALID_GEOMETRY},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_AUTO,         0u,  6u, 4u, 1024u,   LYNX_SUCCESS},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 10u, 4u, 4096u,   LYNX_SUCCESS},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 12u, 4u, 65536u,  LYNX_SUCCESS},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 16u, 4u, 262144u, LYNX_SUCCESS},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 20u, 4u, 1024u,   LYNX_SUCCESS},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u,  8u, 4u, 0u,      LYNX_INVALID_GEOMETRY},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 21u, 4u, 0u,      LYNX_INVALID_GEOMETRY},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u,  1u, 4u, 0u,      LYNX_INVALID_GEOMETRY},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 10u, 5u, 0u,      LYNX_INVALID_GEOMETRY},
+        {LYNX_PROFILE_CLAY_SHARED16,         2u,     0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
+        {LYNX_PROFILE_CLAY_SHARED16,         3u,    0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
+        {LYNX_PROFILE_CLAY_SHARED16,         4u, 0u, 16u, 4u, 0u,      LYNX_UNSUPPORTED},
+        {LYNX_PROFILE_CLAY_SHARED16,         6u,      0u, 10u, 4u, 0u,      LYNX_UNSUPPORTED},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       1u, 10u, 4u, 0u,      LYNX_INVALID_ARGUMENT},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 10u, 4u, 512u,    LYNX_INVALID_SIZE},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 10u, 4u, 1536u,   LYNX_INVALID_SIZE},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, UINT32_MAX, 4u, 0u, LYNX_INVALID_GEOMETRY},
     };
 
     for (std::size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -238,7 +235,6 @@ bool test_geometry_and_wire_parity() noexcept {
         CHECK_EQ(r1, cases[i].exp);
         if (cases[i].k != UINT32_MAX) {
             lynx_info_t info{};
-            info.struct_size = sizeof(lynx_info_t);
             const LynxResult r2 = lynx_internal::describe_config_or_wire(
                 &cfg, nullptr, LYNX_ISA_SCALAR, &info);
             CHECK_EQ(r2, cases[i].exp);
@@ -248,7 +244,7 @@ bool test_geometry_and_wire_parity() noexcept {
                 if (cases[i].sb != 0u) {
                     lynx_wire_header_t wh{};
                     CHECK_EQ(lynx_internal::wire_unpack_checked(&info.wire, &wh), LYNX_SUCCESS);
-                    CHECK_EQ(g.profile, static_cast<LynxProfile>(wh.profile));
+                    CHECK_EQ(g.profile, static_cast<lynx_profile_t>(wh.profile));
                     CHECK_EQ(g.layout, static_cast<LynxLayout>(wh.layout));
                     CHECK_EQ(static_cast<uint32_t>(g.coupling_c), wh.generator_tag);
                     CHECK_EQ(g.k0, wh.group_tag);
@@ -257,22 +253,6 @@ bool test_geometry_and_wire_parity() noexcept {
         }
     }
 
-    /* Check LYNX_ABI_MISMATCH on bad struct_size (matches lynx_wire.cpp 1-to-1). */
-    {
-        lynx_config_t bad_sz = make_cfg(
-            LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 10u, 4u, 0u);
-        bad_sz.struct_size = static_cast<uint32_t>(sizeof(lynx_config_t) - 4u);
-        ClayGeometry g_bad{};
-        ClayPlan p_bad{};
-        lynx_info_t info_bad{};
-        info_bad.struct_size = sizeof(lynx_info_t);
-        CHECK_EQ(clay_resolve_geometry(&bad_sz, &g_bad), LYNX_ABI_MISMATCH);
-        CHECK_EQ(clay_plan_init(&bad_sz, &p_bad), LYNX_ABI_MISMATCH);
-        CHECK_EQ(lynx_internal::describe_config_or_wire(&bad_sz, nullptr, LYNX_ISA_SCALAR, &info_bad),
-                 LYNX_ABI_MISMATCH);
-    }
-
-    std::printf("  -> PASS: All 22 geometry/wire parity checks & LYNX_ABI_MISMATCH exact!\n");
     return true;
 }
 
@@ -311,7 +291,7 @@ bool test_persistent_layouts() noexcept {
 
     const uint32_t lin_ks[5] = {6u, 10u, 12u, 16u, 20u};
     for (uint32_t ki = 0u; ki < 5u; ++ki) {
-        const lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, lin_ks[ki], 4u, 0u);
+        const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, lin_ks[ki], 4u, 0u);
         ClayPlan plan{};
         CHECK_EQ(clay_plan_init(&cfg, &plan), LYNX_SUCCESS);
         CHECK(verify_layout_bijection(plan.geom));
@@ -320,7 +300,7 @@ bool test_persistent_layouts() noexcept {
     /* 2E. SHARED_ROTATE (Layout 7): exact 1 full run on siblings, exact 2 runs of 2 planes on partials. */
     const uint32_t s16_ks[5] = {6u, 10u, 12u, 16u, 20u};
     for (uint32_t ki = 0u; ki < 5u; ++ki) {
-        const lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, s16_ks[ki], 4u, 0u);
+        const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, s16_ks[ki], 4u, 0u);
         ClayPlan plan{};
         CHECK_EQ(clay_plan_init(&cfg, &plan), LYNX_SUCCESS);
         CHECK(verify_layout_bijection(plan.geom));
@@ -372,16 +352,16 @@ bool test_golden_vectors_and_encode() noexcept {
 
     /* 3B. Frozen HELPER_MINIMAX (10+4, 12+4, 16+4) & SHARED16 (6+4..20+4) wire-order KATs! */
     const struct {
-        LynxProfile prof;
+        lynx_profile_t prof;
         LynxLayout  lay;
         uint32_t    k;
         const char* exp_sha32;
     } kat_specs[] = {
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952f"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037a"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d29351"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, "8a6880f89a3bf5591036bb1ad4907c73"},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  20u, "807a94c7b87559ce1e6fc221ee9aaf11"},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952f"},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037a"},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d29351"},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, "8a6880f89a3bf5591036bb1ad4907c73"},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  20u, "807a94c7b87559ce1e6fc221ee9aaf11"},
     };
     for (std::size_t ki = 0u; ki < sizeof(kat_specs) / sizeof(kat_specs[0]); ++ki) {
         const lynx_config_t cfg = make_cfg(kat_specs[ki].prof, kat_specs[ki].lay, 0u, kat_specs[ki].k, 4u, 0u);
@@ -434,20 +414,20 @@ bool test_golden_vectors_and_encode() noexcept {
 
     /* 3C. Multi-byte aligned shard_bytes (64 B/subpacket) fused vs reference across diverse geometries! */
     const struct {
-        LynxProfile prof;
+        lynx_profile_t prof;
         LynxLayout  lay;
         uint32_t    param;
         uint32_t    k;
         uint32_t    r;
     } multi_geoms[] = {
-        {LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u,  6u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u,  6u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 10u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, 10u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, 12u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, 16u, 4u},
-        {LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, 20u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u,  6u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u,  6u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 10u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, 10u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, 12u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, 16u, 4u},
+        {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, 20u, 4u},
     };
     Rng rng(UINT64_C(0x20261213B0));
     for (std::size_t gi = 0u; gi < sizeof(multi_geoms) / sizeof(multi_geoms[0]); ++gi) {
@@ -585,7 +565,7 @@ bool test_shared16_exhaustive_mds_minors() noexcept {
 /* ========================================================================== */
 
 bool run_poisoned_single_repair_suite(
-    LynxProfile prof,
+    lynx_profile_t prof,
     LynxLayout  lay,
     uint32_t    param,
     uint32_t    k,
@@ -702,9 +682,9 @@ bool test_poisoned_single_repairs() noexcept {
         uint32_t sum_rot = 0u;
         uint32_t sum_lin = 0u;
         CHECK(run_poisoned_single_repair_suite(
-            LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, s16_exp[i].k, 4u, 64u, &sum_rot));
+            LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, s16_exp[i].k, 4u, 64u, &sum_rot));
         CHECK(run_poisoned_single_repair_suite(
-            LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, s16_exp[i].k, 4u, 64u, &sum_lin));
+            LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, s16_exp[i].k, 4u, 64u, &sum_lin));
         CHECK_EQ(sum_rot, s16_exp[i].exp_sum_subpkts);
         CHECK_EQ(sum_lin, s16_exp[i].exp_sum_subpkts);
         targets_tested += s16_exp[i].k + 4u;
@@ -724,7 +704,7 @@ bool test_multi_node_mds_decode() noexcept {
 
     Rng rng(UINT64_C(0xD3C0DE44));
 
-    auto run_exhaustive_decode = [&](LynxProfile prof, LynxLayout lay, uint32_t k, uint32_t r,
+    auto run_exhaustive_decode = [&](lynx_profile_t prof, LynxLayout lay, uint32_t k, uint32_t r,
                                      std::size_t sub_b, bool do_pairs, bool do_triples, bool do_max) -> bool {
         const lynx_config_t cfg = make_cfg(prof, lay, 0u, k, r, 0u);
         ClayPlan plan{};
@@ -796,19 +776,19 @@ bool test_multi_node_mds_decode() noexcept {
     };
 
     /* Exhaustive SHARED16: 6+4 (all 210 4-erasures + 45 pairs + 120 triples) & 10+4 (all 1,001 4-erasures!). */
-    CHECK(run_exhaustive_decode(LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE,  6u, 4u, 8u, true, true, true));
-    CHECK(run_exhaustive_decode(LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 10u, 4u, 4u, false, false, true));
+    CHECK(run_exhaustive_decode(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u, 8u, true, true, true));
+    CHECK(run_exhaustive_decode(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 4u, false, false, true));
 
     /* Targeted P0-FIX-2 parity-erasure mixes on 16+4 SECTOR_AWARE, 20+4 LINEAR, and 16+4/20+4 SHARED16. */
     const struct {
-        LynxProfile prof;
+        lynx_profile_t prof;
         LynxLayout  lay;
         uint32_t    k;
         std::size_t sub_b;
     } large_cases[] = {
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       12u, 16u},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       16u, 16u},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       20u, 16u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       12u, 16u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       16u, 16u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       20u, 16u},
     };
     for (std::size_t ci = 0u; ci < sizeof(large_cases) / sizeof(large_cases[0]); ++ci) {
         const lynx_config_t cfg = make_cfg(large_cases[ci].prof, large_cases[ci].lay, 0u, large_cases[ci].k, 4u, 0u);
@@ -877,17 +857,17 @@ bool test_delta_and_recompute_updates() noexcept {
 
     /* 7B. Full matrix of ALL valid (input_mode, result_mode) paths vs fresh clay_encode across 100 & 101! */
     const struct {
-        LynxProfile prof;
+        lynx_profile_t prof;
         LynxLayout  lay;
         uint32_t    param;
         uint32_t    k;
         uint32_t    r;
         std::size_t sub_b;
     } upd_geoms[] = {
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u,  6u, 4u, 32u},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 10u, 4u, 32u},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 16u, 4u, 32u},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,       0u, 20u, 4u, 32u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u,  6u, 4u, 32u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 10u, 4u, 32u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,       0u, 16u, 4u, 32u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,       0u, 20u, 4u, 32u},
     };
 
     for (std::size_t gi = 0u; gi < sizeof(upd_geoms) / sizeof(upd_geoms[0]); ++gi) {
@@ -1041,7 +1021,7 @@ bool test_delta_and_recompute_updates() noexcept {
         uint32_t total_cancelled = 0u;
         for (uint32_t ki = 0u; ki < 5u; ++ki) {
             const uint32_t k = s16_ks[ki];
-            const lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, k, 4u, 0u);
+            const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, k, 4u, 0u);
             ClayPlan plan{};
             CHECK_EQ(clay_plan_init(&cfg, &plan), LYNX_SUCCESS);
             Buf ws(clay_workspace_bytes(&plan, CLAY_OP_UPDATE));
@@ -1123,16 +1103,16 @@ bool test_bdd_silent_ec_vtc() noexcept {
 
     Rng rng(UINT64_C(0xEC00BDD1));
     const struct {
-        LynxProfile prof;
+        lynx_profile_t prof;
         LynxLayout  lay;
         uint32_t    k;
         uint32_t    r;
         std::size_t sub_b;
     } ec_cases[] = {
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,   6u, 4u, 16u},
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,  12u, 4u, 40u},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, 4u, 40u},
-        {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, 4u, 40u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,   6u, 4u, 16u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,  12u, 4u, 40u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 40u},
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 40u},
     };
 
     for (std::size_t ci = 0u; ci < sizeof(ec_cases) / sizeof(ec_cases[0]); ++ci) {
@@ -1271,7 +1251,7 @@ bool test_bdd_silent_ec_vtc() noexcept {
 bool test_adversarial_zero_mutation() noexcept {
     std::printf("[9/9] Testing adversarial error handling & strict zero-mutation-on-error...\n");
 
-    const lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 0u, 10u, 4u, 1024u);
+    const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 0u, 10u, 4u, 1024u);
     ClayPlan plan{};
     CHECK_EQ(clay_plan_init(&cfg, &plan), LYNX_SUCCESS);
 
@@ -1371,7 +1351,7 @@ bool test_adversarial_zero_mutation() noexcept {
     lmask16[5] = 1u;
     ClayHelperExtents st_guard{99u, 99u, 99u, 99u};
     /* Use LINEAR layout where slots 0 and 5 are 2 non-adjacent runs > cap 1! */
-    const lynx_config_t cfg_lin = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 10u, 4u, 1024u);
+    const lynx_config_t cfg_lin = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 10u, 4u, 1024u);
     ClayGeometry g_lin{};
     CHECK_EQ(clay_resolve_geometry(&cfg_lin, &g_lin), LYNX_SUCCESS);
     CHECK_EQ(clay_layout_enumerate_runs(g_lin, 0u, lmask16, 16u, 64u, 4096u, tiny_run, 1u, &st_guard),
@@ -1396,7 +1376,7 @@ bool test_adversarial_zero_mutation() noexcept {
 
     /* 11. [P1-2] uint64_t total_sectors overflow guard in clay_plan_single_repair (7+2, alpha=32, 2^57 B/subpkt). */
     {
-        const lynx_config_t cfg20 = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 20u, 4u, 0u);
+        const lynx_config_t cfg20 = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 0u, 20u, 4u, 0u);
         ClayPlan plan20{};
         CHECK_EQ(clay_plan_init(&cfg20, &plan20), LYNX_SUCCESS);
         Buf ws20(clay_workspace_bytes(&plan20, CLAY_OP_REPAIR_SINGLE));
@@ -1439,12 +1419,12 @@ bool test_adversarial_zero_mutation() noexcept {
     /* 13. [P0-1] Odd-aligned caller workspace (ws + 1 / ws + 3) across ALL Clay 100 & SHARED16 operations (UBSan!). */
     {
         const struct {
-            LynxProfile prof;
+            lynx_profile_t prof;
             LynxLayout  lay;
             uint32_t    k;
         } odd_cfgs[2] = {
-            {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,  10u},
-            {LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u},
+            {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,  10u},
+            {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u},
         };
         Rng odd_rng(UINT64_C(0x0DD1A116));
         for (uint32_t ci = 0u; ci < 2u; ++ci) {

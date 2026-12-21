@@ -73,7 +73,21 @@ if(LYNX_BUILD_BENCHMARKS)
     # ------------------------------------------------------------------------
     # 1. Core Dual-Metric Harness (lynx_bench_harness)
     # ------------------------------------------------------------------------
-    add_executable(lynx_bench_harness "${_lynx_bench_dir}/lynx_bench_harness.cpp")
+    # Adapt only C API references in a build-tree copy of the frozen harness.
+    # Keep every allocation probe, argument and measured call in place.
+    set(_harness "${_lynx_bench_dir}/lynx_bench_harness.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_harness}")
+    file(READ "${_harness}" _probe)
+    string(REPLACE "cfg.struct_size = sizeof(cfg);" "" _probe "${_probe}")
+    string(REPLACE "cfg.family = LYNX_CODE_CLAY;" "" _probe "${_probe}")
+    string(REPLACE "info.struct_size = sizeof(info);" "" _probe "${_probe}")
+    string(REPLACE "LYNX_CLAY_SHARED16" "LYNX_PROFILE_CLAY_SHARED16" _probe "${_probe}")
+    string(REPLACE "lynx_describe(&cfg, nullptr," "lynx_describe(&cfg," _probe "${_probe}")
+    string(REPLACE "lynx_wire_descriptor_t" "lynx_wire_t" _probe "${_probe}")
+    string(REPLACE "LynxCpuIsa" "lynx_isa_t" _probe "${_probe}")
+    set(_adapter "${CMAKE_CURRENT_BINARY_DIR}/bench/adapters/lynx_bench_harness.cpp")
+    file(GENERATE OUTPUT "${_adapter}" CONTENT "${_probe}")
+    add_executable(lynx_bench_harness "${_adapter}")
     set_target_properties(lynx_bench_harness PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON

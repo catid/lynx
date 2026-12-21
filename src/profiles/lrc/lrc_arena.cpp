@@ -302,9 +302,6 @@ LynxResult lrc_mt_validate_exec(const lynx_exec_t* exec, uint32_t* out_workers) 
     if (!span_valid(exec, sizeof(*exec))) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (exec->struct_size != sizeof(lynx_exec_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
     if (exec->workers == 0u) {
         return LYNX_INVALID_ARGUMENT;
     }

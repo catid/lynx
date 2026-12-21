@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lynx
-    VERSION 1.0.0
+    VERSION 2.0.0
     DESCRIPTION "Lynx: Storage-Native Erasure Coding Library with Explicit Physical I/O Scheduling"
     LANGUAGES C CXX
 )
@@ -12,7 +12,7 @@ include(CheckCXXCompilerFlag)
 include(CTest)
 
 option(LYNX_BUILD_TESTS "Build Lynx ABI, unit, and C/C++ API verification tests" ON)
-option(LYNX_BUILD_SHARED "Build liblynx shared library with strict 47-symbol export map" ON)
+option(LYNX_BUILD_SHARED "Build liblynx shared library with strict 40-symbol export map" ON)
 option(LYNX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 option(LYNX_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LYNX_BUILD_FUZZERS "Build Clang libFuzzer targets (fuzz/fuzz_lynx_*.cpp) with ASan+UBSan" OFF)
@@ -630,7 +630,7 @@ endif()
 # Unit, ABI & API Tests (CTest)
 # ----------------------------------------------------------------------------
 if(LYNX_BUILD_TESTS)
-    # 1. Pure C11 ABI layout, zero-padding, 47/47 _Generic pins & SHA-256 fixtures
+    # 1. Pure C11 ABI layout, wire offsets and 40/40 _Generic pins
     add_executable(test_abi_layout tests/test_abi_layout.c)
     set_target_properties(test_abi_layout PROPERTIES
         C_STANDARD 11
@@ -668,7 +668,7 @@ if(LYNX_BUILD_TESTS)
     endif()
     add_test(NAME test_abi_cpp COMMAND test_abi_cpp)
 
-    # 3. Real linked pure-C11 consumer verifying ALL 47/47 exported symbols (static + shared)
+    # 3. Real linked pure-C11 consumer verifying the v2 shard API (static + shared)
     add_executable(test_a0_c_static tests/test_a0_c_consumer.c)
     set_target_properties(test_a0_c_static PROPERTIES
         C_STANDARD 11
@@ -718,6 +718,8 @@ if(LYNX_BUILD_TESTS)
     else()
         target_link_libraries(test_a0_api PRIVATE lynx::lynx)
     endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_a0_api PRIVATE Threads::Threads)
     target_compile_options(test_a0_api PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
     if(NOT MSVC)
         target_compile_options(test_a0_api PRIVATE -Wold-style-cast -Wundef)

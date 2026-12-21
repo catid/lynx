@@ -1,7 +1,7 @@
 /*
  * fuzz_lynx_a2_io.cpp — Coverage-guided libFuzzer harness for Lynx's physical
  * I/O planner, sector coalescer, region bounds, resident-cache subtraction,
- * rebind_io, range-encode planning, parity-update planning, and scrub planning.
+ * and schedule rebinding with exact or device I/O.
  */
 #include <lynx/lynx.h>
 
@@ -52,7 +52,7 @@ inline void require_true_at(bool cond, int line, const char* expr) noexcept {
 
 struct PlanPreset {
     LynxCode    fam;
-    LynxProfile prof;
+    lynx_profile_t prof;
     LynxLayout  lay;
     uint32_t    k;
     uint32_t    r;
@@ -61,66 +61,40 @@ struct PlanPreset {
 };
 
 static constexpr PlanPreset kPresets[6] = {
-    {LYNX_CODE_CLAY, LYNX_CLAY_SHARED16,             LYNX_SHARED_ROTATE, 10u,  4u, 0u, 65536ULL},
-    {LYNX_CODE_CLAY, LYNX_PROFILE_SHARED16_R6,       LYNX_SHARED_ROTATE, 10u,  6u, 0u, 32768ULL},
+    {LYNX_CODE_CLAY, LYNX_PROFILE_CLAY_SHARED16,             LYNX_LAYOUT_SHARED_ROTATE, 10u,  4u, 0u, 65536ULL},
+    {LYNX_CODE_CLAY, LYNX_PROFILE_SHARED16_R6,       LYNX_LAYOUT_SHARED_ROTATE, 10u,  6u, 0u, 32768ULL},
     {LYNX_CODE_CLAY, LYNX_PROFILE_FLAT64_R6,         LYNX_LAYOUT_LINEAR, 16u,  6u, 0u, 32768ULL},
     {LYNX_CODE_WIDE, LYNX_PROFILE_TRANSPOSE_FLAT_T16,LYNX_LAYOUT_LINEAR, 64u, 16u, 0u, 16384ULL},
-    {LYNX_CODE_LRC,  LYNX_LRC_MR_SUMRANK,            LYNX_LAYOUT_LINEAR, 12u,  2u, 2u,  8192ULL},
-    {LYNX_CODE_LRC,  LYNX_LRC_CAUCHY_OPT_DIST,       LYNX_LAYOUT_LINEAR, 12u,  2u, 2u,  8192ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR_SUMRANK,            LYNX_LAYOUT_LINEAR, 12u,  2u, 2u,  8192ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_CAUCHY_OPT,       LYNX_LAYOUT_LINEAR, 12u,  2u, 2u,  8192ULL},
 };
 
-template <typename PlanFn>
-lynx_io_plan_t* try_three_stage_build(PlanFn&& fn, uint8_t fault_flags, void** out_storage) noexcept {
+lynx_schedule_t* try_schedule(const lynx_plan_t* plan, const lynx_repair_request_t& req,
+                              const lynx_io_policy_t* io, const lynx_schedule_t* previous,
+                              uint8_t fault_flags, void** out_storage) noexcept {
     *out_storage = nullptr;
-    lynx_build_t b{};
-    b.struct_size = sizeof(b);
-    b.mode        = LYNX_BOUND;
-    if (fn(&b) != LYNX_SUCCESS) return nullptr;
-    if (b.scratch_bytes > (8ULL << 20) || b.storage_bytes > (8ULL << 20)) return nullptr;
-
-    void* scratch = b.scratch_bytes ? lynx_alloc_aligned(b.scratch_bytes) : nullptr;
-    if (b.scratch_bytes && scratch == nullptr) return nullptr;
-    if (scratch != nullptr) std::memset(scratch, 0xDE, b.scratch_bytes);
-
-    if ((fault_flags & 1u) != 0u && b.scratch_bytes > 0u) {
-        lynx_build_t bad = b;
-        bad.mode    = LYNX_MEASURE;
-        bad.scratch = {scratch, b.scratch_bytes - 1u};
-        require_true(fn(&bad) == LYNX_WORKSPACE_TOO_SMALL || fn(&bad) == LYNX_STORAGE_TOO_SMALL);
-    }
-
-    b.mode    = LYNX_MEASURE;
-    b.scratch = {scratch, b.scratch_bytes};
-    const LynxResult mrc = fn(&b);
-    if (mrc != LYNX_SUCCESS || b.storage_bytes == 0u || b.storage_bytes > (8ULL << 20)) {
-        if (scratch != nullptr) lynx_free_aligned(scratch);
+    lynx_repair_sizes_t sizes{};
+    const auto rc = previous ? lynx_rebind_sizes(plan, previous, io, &sizes)
+                             : lynx_repair_sizes(plan, &req, io, &sizes);
+    if (rc != LYNX_SUCCESS || sizes.scratch_bytes > (8u << 20) || sizes.storage_bytes > (8u << 20))
         return nullptr;
+    void* scratch = lynx_alloc_aligned(sizes.scratch_bytes);
+    void* storage = lynx_alloc_aligned(sizes.storage_bytes);
+    lynx_schedule_t* out = nullptr;
+    if (storage && scratch) {
+        std::memset(storage, 0xde, sizes.storage_bytes);
+        std::memset(scratch, 0xde, sizes.scratch_bytes);
+        const auto build = [&](size_t st, size_t sc) {
+            return previous ? lynx_rebind_io(plan, previous, io, storage, st, scratch, sc, &out)
+                            : lynx_prepare_repair(plan, &req, io, storage, st, scratch, sc, &out);
+        };
+        if (fault_flags & 1u) require_true(build(sizes.storage_bytes, 0) != LYNX_SUCCESS);
+        if (fault_flags & 2u) require_true(build(0, sizes.scratch_bytes) != LYNX_SUCCESS);
+        if (build(sizes.storage_bytes, sizes.scratch_bytes) == LYNX_SUCCESS) *out_storage = storage;
     }
-
-    void* storage = lynx_alloc_aligned(b.storage_bytes);
-    if (storage == nullptr) {
-        if (scratch != nullptr) lynx_free_aligned(scratch);
-        return nullptr;
-    }
-    std::memset(storage, 0xDE, b.storage_bytes);
-
-    if ((fault_flags & 2u) != 0u && b.storage_bytes > 0u) {
-        lynx_build_t bad = b;
-        bad.mode    = LYNX_BUILD;
-        bad.storage = {storage, b.storage_bytes - 1u};
-        require_true(fn(&bad) == LYNX_STORAGE_TOO_SMALL);
-    }
-
-    b.mode    = LYNX_BUILD;
-    b.storage = {storage, b.storage_bytes};
-    const LynxResult brc = fn(&b);
-    if (scratch != nullptr) lynx_free_aligned(scratch);
-    if (brc != LYNX_SUCCESS || b.plan == nullptr) {
-        lynx_free_aligned(storage);
-        return nullptr;
-    }
-    *out_storage = storage;
-    return b.plan;
+    lynx_free_aligned(scratch);
+    if (!*out_storage) lynx_free_aligned(storage);
+    return *out_storage ? out : nullptr;
 }
 
 } // namespace
@@ -130,8 +104,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     const PlanPreset& pr = kPresets[br.u8() % 6u];
 
     lynx_config_t cfg{};
-    cfg.struct_size = sizeof(cfg);
-    cfg.family      = pr.fam;
     cfg.profile     = pr.prof;
     cfg.layout      = pr.lay;
     cfg.k           = pr.k;
@@ -140,19 +112,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     cfg.shard_bytes = pr.sb;
 
     lynx_info_t info{};
-    info.struct_size = sizeof(info);
-    if (lynx_describe(&cfg, nullptr, LYNX_ISA_SCALAR, &info) != LYNX_SUCCESS) return 0;
+    if (lynx_describe(&cfg, LYNX_ISA_SCALAR, &info) != LYNX_SUCCESS) return 0;
 
     void* plan_mem = lynx_alloc_aligned(static_cast<std::size_t>(info.plan_bytes));
     if (plan_mem == nullptr) return 0;
-    LynxPlan* plan = nullptr;
-    if (lynx_plan_create(&cfg, nullptr, LYNX_ISA_SCALAR, plan_mem, static_cast<std::size_t>(info.plan_bytes), &plan) !=
+    lynx_plan_t* plan = nullptr;
+    if (lynx_plan_init(&cfg, LYNX_ISA_SCALAR, plan_mem, static_cast<std::size_t>(info.plan_bytes), &plan) !=
         LYNX_SUCCESS) {
         lynx_free_aligned(plan_mem);
         return 0;
     }
 
-    // Build fuzzed lynx_io_limits_t (sector sizes, budgets, regions, resident ranges)
+    // Build fuzzed lynx_io_policy_t (sector sizes, budgets, regions, resident ranges)
     lynx_region_t regs[4]{};
     const std::size_t reg_cnt = br.u8() % 5u;
     for (std::size_t i = 0u; i < reg_cnt; ++i) {
@@ -178,29 +149,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     }
 
     static constexpr uint32_t kSectors[6] = {0u, 512u, 4096u, 8192u, 333u, 0xFFFFFFFFu};
-    lynx_io_limits_t lim{};
-    lim.struct_size            = sizeof(lim);
-    lim.policy                 = static_cast<LynxIoPolicy>(br.u8() % 5u);
+    lynx_io_policy_t lim{};
+    lim.policy                 = br.u8() % 3u;
     lim.sector_bytes           = kSectors[br.u8() % 6u];
     lim.max_extents_per_helper = (br.u8() & 3u) == 0u ? (br.u8() % 6u) : 0u;
-    lim.max_extents            = (br.u8() & 3u) == 0u ? br.u8() : 0u;
-    lim.max_transfer           = (br.u8() & 3u) == 0u ? (static_cast<uint64_t>(br.u8()) * 4096ULL) : 0u;
-    lim.max_gap                = (br.u8() & 1u) ? (static_cast<uint64_t>(br.u8()) * 1024ULL) : 0u;
-    lim.overread_budget        = (br.u8() & 3u) == 0u ? (static_cast<uint64_t>(br.u8()) * 4096ULL) : 0u;
-    lim.max_read               = (br.u8() & 7u) == 0u ? (static_cast<uint64_t>(br.u16()) * 1024ULL) : 0u;
-    lim.max_helper_read        = (br.u8() & 7u) == 0u ? (static_cast<uint64_t>(br.u16()) * 1024ULL) : 0u;
+    lim.max_overread_bytes        = (br.u8() & 3u) == 0u ? (static_cast<uint64_t>(br.u8()) * 4096ULL) : 0u;
+    lim.max_read_bytes               = (br.u8() & 7u) == 0u ? (static_cast<uint64_t>(br.u16()) * 1024ULL) : 0u;
     lim.regions                = (reg_cnt > 0u) ? regs : nullptr;
     lim.region_count           = reg_cnt;
     lim.resident               = (res_cnt > 0u) ? res : nullptr;
     lim.resident_count         = res_cnt;
-    const lynx_io_limits_t* lim_ptr = (br.u8() & 3u) ? &lim : nullptr;
+    const lynx_io_policy_t* lim_ptr = (br.u8() & 3u) ? &lim : nullptr;
 
-    // 1. Fuzz lynx_plan_repair + lynx_io_plan_info + lynx_rebind_io
+    // 1. Fuzz lynx_prepare_repair + lynx_schedule_info + lynx_rebind_io
     lynx_repair_request_t rreq{};
-    rreq.struct_size = sizeof(rreq);
     rreq.method      = static_cast<LynxRepairMode>(br.u8() % 10u);
     rreq.objective   = br.u8() % 8u;
-    rreq.flags       = br.u8() & 0x0Fu;
     const uint32_t n_unavail = 1u + (br.u8() % 8u);
     for (uint32_t i = 0u; i < n_unavail; ++i) {
         const uint32_t nd = br.u8() % (info.n + 4u);
@@ -217,106 +181,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     }
     rreq.max_helpers  = (br.u8() & 3u) == 0u ? br.u8() : 0u;
     rreq.trust        = br.u8() % 3u;
-    rreq.leaf_bytes   = (rreq.trust == LYNX_REQUIRE_LEAVES) ? 4096u : 0u;
-    rreq.route        = static_cast<LynxRoute>(br.u8() % 5u);
-    rreq.target_rack  = br.u8() & 7u;
-    rreq.packet_bytes = (br.u8() & 1u) ? 4096u : 0u;
-    rreq.slow_penalty = br.u16();
-
-    lynx_range_t targs[2]{};
-    const std::size_t targ_cnt = (br.u8() & 1u) ? (br.u8() % 3u) : 0u;
-    for (std::size_t i = 0u; i < targ_cnt; ++i) {
-        targs[i].node = br.u8() % (info.n + 2u);
-        targs[i].role = br.u8() % 4u;
-        targs[i].off  = (br.u8() & 1u) ? (static_cast<uint64_t>(br.u8() % 8u) * 4096ULL) : br.u64();
-        targs[i].len  = (br.u8() & 1u) ? 4096ULL : br.u64();
-    }
-    rreq.targets      = (targ_cnt > 0u) ? targs : nullptr;
-    rreq.target_count = targ_cnt;
-
     const uint8_t fault_flags = br.u8();
     void* rep_mem = nullptr;
-    lynx_io_plan_t* rep_sched = try_three_stage_build(
-        [&](lynx_build_t* b) { return lynx_plan_repair(plan, &rreq, lim_ptr, b); }, fault_flags, &rep_mem);
+    lynx_schedule_t* rep_sched = try_schedule(plan, rreq, lim_ptr, nullptr, fault_flags, &rep_mem);
     if (rep_sched != nullptr) {
-        lynx_io_info_t io{};
-        io.struct_size = sizeof(io);
-        require_true(lynx_io_plan_info(rep_sched, &io) == LYNX_SUCCESS);
+        lynx_schedule_info_t io{};
+        require_true(lynx_schedule_info(rep_sched, &io) == LYNX_SUCCESS);
         require_true(io.physical_bytes >= io.logical_bytes || io.cached_bytes > 0u);
 
         // Exercise lynx_rebind_io onto clean 4 KiB sector limits
-        lynx_io_limits_t lim4k{};
-        lim4k.struct_size  = sizeof(lim4k);
-        lim4k.policy       = LYNX_IO_MIN_BYTES;
+        lynx_io_policy_t lim4k{};
+        lim4k.policy       = LYNX_IO_DEVICE;
         lim4k.sector_bytes = 4096u;
         void* reb_mem = nullptr;
-        lynx_io_plan_t* reb = try_three_stage_build(
-            [&](lynx_build_t* b) { return lynx_rebind_io(plan, rep_sched, &lim4k, b); }, 0u, &reb_mem);
+        lynx_schedule_t* reb = try_schedule(plan, rreq, &lim4k, rep_sched, 0u, &reb_mem);
         if (reb != nullptr) {
-            lynx_io_plan_destroy(reb);
+            lynx_schedule_destroy(reb);
             lynx_free_aligned(reb_mem);
         }
-        lynx_io_plan_destroy(rep_sched);
+        lynx_schedule_destroy(rep_sched);
         lynx_free_aligned(rep_mem);
     }
 
-    // 2. Fuzz lynx_plan_update
-    lynx_range_t chg[2]{};
-    const std::size_t chg_cnt = 1u + (br.u8() & 1u);
-    for (std::size_t i = 0u; i < chg_cnt; ++i) {
-        chg[i].node = br.u8() % (pr.k + 2u);
-        chg[i].role = LYNX_DATA;
-        chg[i].off  = (br.u8() & 1u) ? (static_cast<uint64_t>(br.u8() % 8u) * 4096ULL) : br.u64();
-        chg[i].len  = (br.u8() & 1u) ? 4096ULL : br.u64();
-    }
-    lynx_update_request_t ureq{};
-    ureq.struct_size  = sizeof(ureq);
-    ureq.input        = br.u8() % 4u;
-    ureq.result       = br.u8() % 4u;
-    ureq.flags        = br.u8() & 3u;
-    ureq.changes      = chg;
-    ureq.change_count = chg_cnt;
-    void* upd_mem = nullptr;
-    lynx_io_plan_t* upd_sched = try_three_stage_build(
-        [&](lynx_build_t* b) { return lynx_plan_update(plan, &ureq, lim_ptr, b); }, 0u, &upd_mem);
-    if (upd_sched != nullptr) {
-        lynx_io_plan_destroy(upd_sched);
-        lynx_free_aligned(upd_mem);
-    }
-
-    // 3. Fuzz lynx_plan_scrub
-    lynx_scrub_request_t sreq{};
-    sreq.struct_size = sizeof(sreq);
-    sreq.mode        = static_cast<LynxScrubMode>(br.u8() % 6u);
-    sreq.index       = br.u8() % (info.n + 2u);
-    sreq.value       = br.u8() % 8u;
-    sreq.first_plane = br.u8() % (info.alpha + 2u);
-    sreq.plane_count = br.u8() % (info.alpha + 2u);
-    sreq.lane_off    = (br.u8() & 1u) ? 0u : br.u64();
-    sreq.lane_len    = (br.u8() & 1u) ? 0u : br.u64();
-    void* scr_mem = nullptr;
-    lynx_io_plan_t* scr_sched = try_three_stage_build(
-        [&](lynx_build_t* b) { return lynx_plan_scrub(plan, &sreq, lim_ptr, b); }, 0u, &scr_mem);
-    if (scr_sched != nullptr) {
-        lynx_io_plan_destroy(scr_sched);
-        lynx_free_aligned(scr_mem);
-    }
-
-    // 4. Fuzz lynx_plan_encode_range
-    lynx_tile_t tile{};
-    tile.struct_size = sizeof(tile);
-    tile.flags       = br.u8() & 3u;
-    tile.lane_off    = (br.u8() & 1u) ? 0u : br.u64();
-    tile.lane_len    = (br.u8() & 1u) ? (pr.sb / info.alpha) : br.u64();
-    void* enc_mem = nullptr;
-    lynx_io_plan_t* enc_sched = try_three_stage_build(
-        [&](lynx_build_t* b) { return lynx_plan_encode_range(plan, &tile, lim_ptr, b); }, 0u, &enc_mem);
-    if (enc_sched != nullptr) {
-        lynx_io_plan_destroy(enc_sched);
-        lynx_free_aligned(enc_mem);
-    }
-
-    lynx_io_plan_destroy(nullptr);
     lynx_plan_destroy(plan);
     lynx_free_aligned(plan_mem);
     return 0;

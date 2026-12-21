@@ -186,6 +186,8 @@ void xor_sym(uint8_t* buf, std::size_t sym_idx, uint16_t val, uint32_t bits) noe
     buf[off + 1u] = static_cast<uint8_t>(buf[off + 1u] ^ static_cast<uint8_t>((val >> 8u) & 0xFFu));
 }
 
+} // namespace
+
 uint16_t field_mul(uint16_t a, uint16_t b, uint32_t bits) noexcept {
     if (bits == 8u) {
         return gf8_mul_s(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
@@ -223,6 +225,8 @@ uint16_t h_entry(const LrcPlan* plan, uint32_t row, uint32_t node) noexcept {
     }
     return 0u;
 }
+
+namespace {
 
 uint32_t pmds_excess(const LrcPlan* plan, const uint32_t* nodes, uint32_t count) noexcept {
     uint32_t g_cnt[kMaxScalarGroups];
@@ -1670,7 +1674,7 @@ struct ScalarSearchCtx {
     const LrcPlan*          plan;
     const KernelTable*      kt;
     LynxEcMode              mode;
-    uint32_t                max_errors_cap; /* 0 = unlimited within mode */
+    uint32_t                max_errors_cap;
     const lynx_integrity_t* auth;
     const uint32_t*         erased_nodes;
     uint32_t                erased_count;
@@ -1777,7 +1781,7 @@ uint32_t effective_max_search_error_weight(const ScalarSearchCtx* ctx) noexcept 
         const uint32_t glob_max = (ctx->erased_count == 0u) ? plan->r : 0u;
         mode_max = (glob_max > pmds_max_w) ? glob_max : pmds_max_w;
     }
-    return (ctx->max_errors_cap > 0u && ctx->max_errors_cap < mode_max)
+    return (ctx->max_errors_cap < mode_max)
         ? ctx->max_errors_cap
         : mode_max;
 }
@@ -1792,9 +1796,6 @@ LYNX_NOINLINE LynxResult verify_staged_data_digest_stream(
     std::size_t             shard_bytes) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
-    }
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (auth->scheme != LYNX_STRIPE_SHA256) {
         return LYNX_AUTH_REQUIRED;
@@ -1851,7 +1852,7 @@ bool try_accept_scalar_candidate(
     ++ctx->stat_candidates;
 
     const LrcPlan* plan = ctx->plan;
-    if (ctx->max_errors_cap > 0u && cand_e > ctx->max_errors_cap) {
+    if (cand_e > ctx->max_errors_cap) {
         return false;
     }
     if (m == 0u || m > (plan->l + plan->r) || (plan->l + plan->r) > kMaxScalarSynRows) {
@@ -2482,7 +2483,7 @@ LYNX_NOINLINE bool collect_generalized_mk_support(
     const uint32_t bits   = plan->base_field_bits;
 
     if (!(ctx->mode == LYNX_EC_AUTH_PMDS && active_dim >= 1u && active_dim <= 8u &&
-          (ctx->max_errors_cap == 0u || active_dim <= ctx->max_errors_cap) &&
+          (active_dim <= ctx->max_errors_cap) &&
           (er_cnt + active_dim <= m_rows))) {
         return false;
     }
@@ -2573,7 +2574,7 @@ LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
 
     /* 2. Try e = 2 */
     const bool allow_e2 =
-        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
+        (ctx->max_errors_cap >= 2u) &&
         (2u <= m_rows) &&
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
          (ctx->mode == LYNX_EC_AUTH_PMDS));
@@ -2607,7 +2608,7 @@ LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
 
     /* 3.0 Generalized MK when caller passed pre-extracted basis without echelon (e.g. P308 fallback) */
     if (!already_tried_mk && m_rows <= 8u && basis_dim >= 1u &&
-        (ctx->max_errors_cap == 0u || basis_dim <= ctx->max_errors_cap) && basis_dim <= m_rows) {
+        (basis_dim <= ctx->max_errors_cap) && basis_dim <= m_rows) {
         uint16_t ech8[kMaxBasisDim][8];
         uint32_t piv8[kMaxBasisDim];
         uint32_t edim = 0u;
@@ -2694,7 +2695,7 @@ LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
 
     /* 3b. Cross-group, same-group & pure-global e = 3 (and 4-global) authenticated PMDS locator (all r in 1..4) */
     if (!ctx->terminal_digest_reject &&
-        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) && (3u <= m_rows)) {
+        (ctx->max_errors_cap >= 3u) && (3u <= m_rows)) {
         if (true) {
             for (uint32_t pk = 1u; pk <= num_probes && !ctx->terminal_digest_reject; ++pk) {
                 build_vandermonde_probe(ctx->syn_basis, ctx->basis_dim, m_rows, bits, static_cast<uint16_t>(pk), syn_probe);
@@ -3116,7 +3117,7 @@ LYNX_NOINLINE bool try_erased_e1_e2_impl(
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 1u) ||
          (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
     const bool allow_e2 =
-        (ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 2u) &&
+        (ctx->max_errors_cap >= 2u) &&
         (2u + er_cnt <= m_rows) &&
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
          (ctx->mode == LYNX_EC_AUTH_PMDS && er_delta <= plan->r - 1u));
@@ -3232,7 +3233,7 @@ LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
         return false;
     }
 
-    if ((ctx->max_errors_cap == 0u || ctx->max_errors_cap >= 3u) &&
+    if ((ctx->max_errors_cap >= 3u) &&
         (3u + ctx->erased_count <= m_rows) && proj_dim <= 3u && er_delta <= plan->r - 1u) {
         if (search_mixed_e3_pmds(
                 ctx, &proj, syn_basis, proj_dim, er_delta, out_err_nodes, out_err_cnt)) {
@@ -3251,13 +3252,13 @@ LYNX_NOINLINE bool find_scalar_error_support_with_erasures(
 LynxResult validate_ec_buffers_and_overlaps(
     const LrcPlan*          plan,
     const KernelTable&      kref,
-    const lynx_ec_t*        ec,
+    const lynx_ec_request_t*        ec,
     const lynx_integrity_t* auth,
     const uint32_t*         erased_nodes,
     uint32_t                erased_count,
     const lynx_rw_t*        caller_shards,
     std::size_t             shard_bytes,
-    lynx_error_report_t*    out_report,
+    lynx_ec_result_t*    out_report,
     void*                   workspace,
     std::size_t             workspace_bytes) noexcept {
     const std::size_t shards_arr_bytes = static_cast<std::size_t>(plan->n) * sizeof(lynx_rw_t);
@@ -3404,7 +3405,7 @@ LYNX_NOINLINE LynxResult verify_only_located(
 
 LYNX_NOINLINE LynxResult validate_ec_erased_inputs(
     const LrcPlan*   plan,
-    const lynx_ec_t* ec,
+    const lynx_ec_request_t* ec,
     const uint32_t*  erased_nodes,
     uint32_t         erased_count,
     lynx_mask_t*     out_era_mask,
@@ -3480,9 +3481,8 @@ LYNX_NOINLINE bool stage_and_compute_scalar_syndromes_ws(
 LYNX_NOINLINE LynxResult locate_stage_and_search(
     const LrcPlan*          plan,
     const KernelTable&      kref,
-    const lynx_ec_t*        ec,
+    const lynx_ec_request_t*        ec,
     const lynx_integrity_t* auth,
-    bool                    is_p309_bdd,
     const uint32_t*         erased_nodes,
     uint32_t                erased_count,
     uint32_t                er_cnt,
@@ -3503,7 +3503,6 @@ LYNX_NOINLINE LynxResult locate_stage_and_search(
     uint8_t* sub_ws = nullptr;
     std::size_t sub_ws_bytes = 0u;
 
-    (void)is_p309_bdd;
     {
         const uint32_t m_rows = plan->l + plan->r;
         const std::size_t sub_off = static_cast<std::size_t>(plan->n + m_rows + 2u) * stride;
@@ -3555,7 +3554,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search(
             sctx.plan                   = plan;
             sctx.kt                     = &kref;
             sctx.mode                   = static_cast<LynxEcMode>(ec->mode);
-            sctx.max_errors_cap         = ec->max_errors;
+            sctx.max_errors_cap         = ec->error_budget;
             sctx.auth                   = auth;
             sctx.erased_nodes           = ec_sc->er_list;
             sctx.erased_count           = er_cnt;
@@ -3582,7 +3581,7 @@ LYNX_NOINLINE LynxResult locate_stage_and_search(
             if (!ok_find) {
                 return sctx.saw_digest_failure ? LYNX_INTEGRITY_FAILURE : LYNX_UNCORRECTABLE;
             }
-            if (ec->max_errors > 0u && err_cnt > ec->max_errors) {
+            if (err_cnt > ec->error_budget) {
                 return LYNX_UNCORRECTABLE;
             }
         }
@@ -3600,13 +3599,13 @@ LYNX_NOINLINE LynxResult locate_stage_and_search(
 LynxResult lrc_locate_and_correct(
     const LrcPlan*          plan,
     const KernelTable*      kt,
-    const lynx_ec_t*        ec,
+    const lynx_ec_request_t*        ec,
     const lynx_integrity_t* auth,
     const uint32_t*         erased_nodes,
     uint32_t                erased_count,
     const lynx_rw_t*        caller_shards,
     std::size_t             shard_bytes,
-    lynx_error_report_t*    out_report,
+    lynx_ec_result_t*    out_report,
     bool                    apply_correction,
     void*                   workspace,
     std::size_t             workspace_bytes,
@@ -3617,9 +3616,6 @@ LynxResult lrc_locate_and_correct(
     /* 1. Validate plan/ec & enforce MANDATORY PRE-READ AUTH GATE BEFORE touching out_report or payload! */
     if (!lrc_plan_valid(plan) || ec == nullptr || !span_valid(ec, sizeof(*ec))) {
         return LYNX_INVALID_ARGUMENT;
-    }
-    if (ec->struct_size != sizeof(lynx_ec_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (ec->mode != LYNX_EC_BOUNDED_DISTANCE && ec->mode != LYNX_EC_AUTH_PMDS) {
         return LYNX_UNSUPPORTED;
@@ -3648,17 +3644,12 @@ LynxResult lrc_locate_and_correct(
         if (!span_valid(out_report, sizeof(*out_report))) {
             return LYNX_INVALID_ARGUMENT;
         }
-        if (out_report->struct_size != 0u &&
-            out_report->struct_size != sizeof(lynx_error_report_t)) {
-            return LYNX_ABI_MISMATCH;
-        }
     }
 
-    const bool is_p309_bdd = false;
     const bool is_scalar_ec =
         (plan->alpha == 1u && (plan->base_field_bits == 8u || plan->base_field_bits == 16u) &&
          plan->l <= kMaxScalarGroups && (plan->l + plan->r) <= kMaxScalarSynRows);
-    if (!is_p309_bdd && !is_scalar_ec) {
+    if (!is_scalar_ec) {
         return LYNX_UNSUPPORTED;
     }
 
@@ -3714,7 +3705,7 @@ LynxResult lrc_locate_and_correct(
     std::size_t sub_ws_bytes = 0u;
 
     const LynxResult sr_rc = locate_stage_and_search(
-        plan, kref, ec, auth, is_p309_bdd, erased_nodes, erased_count, er_cnt, era_mask,
+        plan, kref, ec, auth, erased_nodes, erased_count, er_cnt, era_mask,
         caller_shards, shard_bytes, ws, ws_avail, stride,
         err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats);
     if (sr_rc != LYNX_SUCCESS) {
@@ -3740,9 +3731,8 @@ LynxResult lrc_locate_and_correct(
     }
 
     if (out_report != nullptr) {
-        lynx_error_report_t rep;
+        lynx_ec_result_t rep;
         std::memset(&rep, 0, sizeof(rep));
-        rep.struct_size   = sizeof(lynx_error_report_t);
         rep.mode          = ec->mode;
         rep.errors        = err_cnt;
         rep.erasures      = er_cnt;

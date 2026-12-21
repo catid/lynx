@@ -290,10 +290,10 @@ void wrap_sha256_x4_neon(
 #endif
 
 bool select_sha256_mb_backend(
-    LynxCpuIsa          requested_isa,
+    lynx_isa_t          requested_isa,
     std::size_t*        out_lanes,
     Sha256MbCompressFn* out_fn) noexcept {
-    LynxCpuIsa isa = requested_isa;
+    lynx_isa_t isa = requested_isa;
     if (isa == LYNX_ISA_AUTO) {
         isa = active_kernel_table().isa;
     } else if (!isa_is_supported(isa)) {
@@ -803,9 +803,6 @@ LynxResult verify_stripe_digest(
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
     }
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
     if (auth->scheme != LYNX_STRIPE_SHA256) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -1021,7 +1018,7 @@ LynxResult compute_leaf_digests_batch(
     const lynx_ro_t*    payloads,
     std::size_t         count,
     lynx_hash_t*        out_digests,
-    LynxCpuIsa          isa) noexcept {
+    lynx_isa_t          isa) noexcept {
     if (count == 0u || leaf_generations == nullptr || ranges == nullptr ||
         payloads == nullptr || out_digests == nullptr) {
         return LYNX_INVALID_ARGUMENT;
@@ -1112,7 +1109,7 @@ LynxResult sha256_stripe_mb_init(
     std::size_t           count,
     std::size_t           k,
     std::size_t           shard_bytes,
-    LynxCpuIsa            isa) noexcept {
+    lynx_isa_t            isa) noexcept {
     if (mb == nullptr || count == 0u || count > 16u || k == 0u || k > LYNX_MAX_NODES) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -1378,7 +1375,7 @@ LynxResult compute_stripe_digests_batch(
     std::size_t        k,
     std::size_t        shard_bytes,
     lynx_hash_t*       out_digests,
-    LynxCpuIsa         isa) noexcept {
+    lynx_isa_t         isa) noexcept {
     if (batch_count == 0u || stripe_ids == nullptr || generations == nullptr ||
         batch_data_shards == nullptr || out_digests == nullptr ||
         k == 0u || k > LYNX_MAX_NODES) {
@@ -1477,7 +1474,7 @@ LynxResult verify_stripe_digests_batch(
     std::size_t             k,
     std::size_t             shard_bytes,
     bool*                   out_matches,
-    LynxCpuIsa              isa) noexcept {
+    lynx_isa_t              isa) noexcept {
     if (auths == nullptr) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -1504,9 +1501,6 @@ LynxResult verify_stripe_digests_batch(
         return LYNX_OVERFLOW;
     }
     for (std::size_t b = 0u; b < batch_count; ++b) {
-        if (auths[b].struct_size != sizeof(lynx_integrity_t)) {
-            return LYNX_ABI_MISMATCH;
-        }
         if (auths[b].scheme != LYNX_STRIPE_SHA256) {
             return LYNX_AUTH_REQUIRED;
         }
@@ -1683,12 +1677,9 @@ LynxResult verify_leaf_digests_for_isa(
     const lynx_range_t*     ranges,
     const lynx_ro_t*        payloads,
     std::size_t             count,
-    LynxCpuIsa              isa) noexcept {
+    lynx_isa_t              isa) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
-    }
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (auth->scheme != LYNX_LEAF_SHA256) {
         return LYNX_AUTH_REQUIRED;
@@ -1787,17 +1778,13 @@ LynxResult validate_ec_auth_preread(
     LynxEcMode              mode,
     const lynx_integrity_t* auth) noexcept {
     if (mode != LYNX_EC_BOUNDED_DISTANCE &&
-        mode != LYNX_EC_AUTH_MK &&
         mode != LYNX_EC_AUTH_PMDS) {
         return LYNX_INVALID_ARGUMENT;
     }
 
-    if (mode == LYNX_EC_AUTH_PMDS || mode == LYNX_EC_AUTH_MK) {
+    if (mode == LYNX_EC_AUTH_PMDS) {
         if (auth == nullptr) {
             return LYNX_AUTH_REQUIRED;
-        }
-        if (auth->struct_size != sizeof(lynx_integrity_t)) {
-            return LYNX_ABI_MISMATCH;
         }
         if (auth->scheme != LYNX_STRIPE_SHA256) {
             return LYNX_AUTH_REQUIRED;
@@ -1811,9 +1798,6 @@ LynxResult validate_ec_auth_preread(
     /* LYNX_EC_BOUNDED_DISTANCE: auth is optional, but full-stripe EC only accepts STRIPE_SHA256. */
     if (auth == nullptr) {
         return LYNX_SUCCESS;
-    }
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (auth->scheme != LYNX_STRIPE_SHA256) {
         return LYNX_INVALID_ARGUMENT;
@@ -1931,7 +1915,7 @@ LynxResult verify_and_commit_stripe(
 
     /* Step 4: Verify unchanged surviving nodes are byte-identical (0 caller mutations on fail). */
     const LynxResult surv_err =
-        (mode == LYNX_EC_AUTH_PMDS || mode == LYNX_EC_AUTH_MK)
+        (mode == LYNX_EC_AUTH_PMDS)
         ? LYNX_INTEGRITY_FAILURE
         : LYNX_UNCORRECTABLE;
     for (std::size_t i = 0u; i < n; ++i) {
@@ -1987,12 +1971,9 @@ LynxResult verify_and_commit_leaves(
     const lynx_ro_t*        staged_payloads,
     const lynx_rw_t*        caller_outputs,
     std::size_t             count,
-    LynxCpuIsa              isa) noexcept {
+    lynx_isa_t              isa) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
-    }
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (auth->scheme != LYNX_LEAF_SHA256) {
         return LYNX_AUTH_REQUIRED;

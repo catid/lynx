@@ -47,7 +47,7 @@ struct ClayEnginePlan {
     uint32_t                          strip_bytes; /* Cache-blocked strip width */
     ClayPlan                          base;        /* Validated Clay geometry & matrices */
     lynx_hash_t                       wire_hash;   /* Canonical wire descriptor SHA-256 */
-    LynxCpuIsa                        isa;         /* Resolved concrete ISA (never AUTO) */
+    lynx_isa_t                        isa;         /* Resolved concrete ISA (never AUTO) */
     uint32_t                          reserved0;
     const lynx_internal::KernelTable* kt;
     const ClayKernelTable*            ckt;
@@ -73,7 +73,7 @@ struct ClayRepairPlanRequest {
  */
 LynxResult clay_engine_init(
     const lynx_config_t* cfg,
-    LynxCpuIsa           isa,
+    lynx_isa_t           isa,
     ClayEnginePlan*      out_plan) noexcept;
 
 /*
@@ -144,7 +144,7 @@ LynxResult clay_engine_plan_repair(
 
 /*
  * Strictly opt-in LYNX_PAIR 16-helper two-node repair planner for Profile 101
- * (LYNX_CLAY_SHARED16, 16+4, LYNX_SHARED_ROTATE). Returns LYNX_UNSUPPORTED on
+ * (LYNX_PROFILE_CLAY_SHARED16, 16+4, LYNX_LAYOUT_SHARED_ROTATE). Returns LYNX_UNSUPPORTED on
  * any other Clay geometry/layout without mutating ClayRepairPlanRequest.
  */
 LynxResult clay_engine_plan_pair16_repair(
@@ -244,12 +244,8 @@ LynxResult clay_engine_verify_stripe(
 /*
  * Atomic A3 Verify-Then-Commit full-stripe erasure decode & verification:
  *   1. Calls `validate_ec_auth_preread(ec_mode, auth)` BEFORE reading payloads
- *      (missing/wrong-scheme auth under AUTH_MK/AUTH_PMDS -> LYNX_AUTH_REQUIRED;
- *      bad struct_size -> LYNX_ABI_MISMATCH).
- *   2. Enforces `ec_mode == LYNX_EC_BOUNDED_DISTANCE` immediately after the
- *      pre-read gate: Clay 100 / SHARED16 101 do not advertise `LYNX_CAP_AUTH_MK`
- *      or `LYNX_CAP_AUTH_PMDS`, so authenticated beyond-radius modes return
- *      `LYNX_UNSUPPORTED` (zero caller mutation).
+ *      (missing or wrong-scheme PMDS auth returns LYNX_AUTH_REQUIRED).
+ *   2. Rejects authenticated beyond-radius modes with LYNX_UNSUPPORTED.
  *   3. Stages reconstructed erased shards in caller workspace (0 caller writes).
  *   4. Invokes `lynx_internal::integrity::verify_and_commit_stripe()` with a
  *      7-ISA vectorized Clay full-stripe parity replay callback AND mandatory

@@ -225,7 +225,6 @@ bool test_golden_leaf_and_stripe_domains() {
     }
 
     lynx_integrity_t auth{};
-    auth.struct_size     = sizeof(auth);
     auth.scheme          = LYNX_STRIPE_SHA256;
     auth.stripe_id       = 42u;
     auth.generation      = 9u;
@@ -268,7 +267,6 @@ bool test_preread_auth_and_vtc_atomicity() {
     }
     {
         lynx_integrity_t bad_sch{};
-        bad_sch.struct_size = sizeof(bad_sch);
         bad_sch.scheme      = 99u;
         if (integ::validate_ec_auth_preread(LYNX_EC_BOUNDED_DISTANCE, &bad_sch) != LYNX_INVALID_ARGUMENT) {
             std::fprintf(stderr, "FAIL [preread_bounded_bad_scheme]\n");
@@ -276,7 +274,7 @@ bool test_preread_auth_and_vtc_atomicity() {
         }
     }
 
-    const LynxEcMode auth_modes[2] = {LYNX_EC_AUTH_PMDS, LYNX_EC_AUTH_MK};
+    const LynxEcMode auth_modes[1] = {LYNX_EC_AUTH_PMDS};
     for (const LynxEcMode mode : auth_modes) {
         if (integ::validate_ec_auth_preread(mode, nullptr) != LYNX_AUTH_REQUIRED ||
             integ::verify_and_commit_stripe(mode, wire_hash, nullptr, true, 2u, 3u, 64u, nullptr, empty_mask, nullptr, &xor_parity_verify_cb, kEmptyCtx) != LYNX_AUTH_REQUIRED) {
@@ -284,7 +282,6 @@ bool test_preread_auth_and_vtc_atomicity() {
             return false;
         }
         lynx_integrity_t leaf_auth{};
-        leaf_auth.struct_size = sizeof(leaf_auth);
         leaf_auth.scheme      = LYNX_LEAF_SHA256;
         leaf_auth.leaves      = &dummy_leaf;
         leaf_auth.leaf_count  = 1u;
@@ -294,15 +291,9 @@ bool test_preread_auth_and_vtc_atomicity() {
             return false;
         }
         lynx_integrity_t bad_scheme{};
-        bad_scheme.struct_size = sizeof(bad_scheme);
         bad_scheme.scheme      = 99u;
         if (integ::validate_ec_auth_preread(mode, &bad_scheme) != LYNX_AUTH_REQUIRED) return false;
-        lynx_integrity_t bad_abi{};
-        bad_abi.struct_size = 8u;
-        bad_abi.scheme      = LYNX_STRIPE_SHA256;
-        if (integ::validate_ec_auth_preread(mode, &bad_abi) != LYNX_ABI_MISMATCH) return false;
         lynx_integrity_t bad_leaves{};
-        bad_leaves.struct_size = sizeof(bad_leaves);
         bad_leaves.scheme      = LYNX_STRIPE_SHA256;
         bad_leaves.leaves      = &dummy_leaf;
         bad_leaves.leaf_count  = 1u;
@@ -321,13 +312,12 @@ bool test_preread_auth_and_vtc_atomicity() {
         return false;
     }
     lynx_integrity_t good_auth{};
-    good_auth.struct_size     = sizeof(good_auth);
     good_auth.scheme          = LYNX_STRIPE_SHA256;
     good_auth.stripe_id       = 7u;
     good_auth.generation      = 100u;
     good_auth.expected_digest = valid_digest;
 
-    for (const LynxEcMode mode : {LYNX_EC_BOUNDED_DISTANCE, LYNX_EC_AUTH_MK, LYNX_EC_AUTH_PMDS}) {
+    for (const LynxEcMode mode : {LYNX_EC_BOUNDED_DISTANCE, LYNX_EC_AUTH_PMDS}) {
         if (integ::verify_and_commit_stripe(mode, wire_hash, &good_auth, true, 2u, 3u, S, staged, empty_mask, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_SUCCESS) {
             std::fprintf(stderr, "FAIL [vtc_syn0_ok]: mode=%u\n", mode);
             return false;
@@ -339,7 +329,7 @@ bool test_preread_auth_and_vtc_atomicity() {
     bad_auth.expected_digest.bytes[31] ^= 0x80u;
     lynx_mask_t commit_node1{};
     commit_node1.words[0] = UINT64_C(1) << 1u;
-    for (const LynxEcMode mode : {LYNX_EC_BOUNDED_DISTANCE, LYNX_EC_AUTH_MK, LYNX_EC_AUTH_PMDS}) {
+    for (const LynxEcMode mode : {LYNX_EC_BOUNDED_DISTANCE, LYNX_EC_AUTH_PMDS}) {
         const std::vector<uint8_t> sc0 = c0, sc1 = c1, sc2 = c2;
         if (integ::verify_and_commit_stripe(mode, wire_hash, &bad_auth, true, 2u, 3u, S, staged, empty_mask, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INTEGRITY_FAILURE ||
             integ::verify_and_commit_stripe(mode, wire_hash, &bad_auth, true, 2u, 3u, S, staged, commit_node1, caller, &xor_parity_verify_cb, kEmptyCtx) != LYNX_INTEGRITY_FAILURE ||
@@ -360,7 +350,6 @@ bool test_preread_auth_and_vtc_atomicity() {
         return false;
     }
     lynx_integrity_t rep_auth{};
-    rep_auth.struct_size     = sizeof(rep_auth);
     rep_auth.scheme          = LYNX_STRIPE_SHA256;
     rep_auth.stripe_id       = 7u;
     rep_auth.generation      = 101u;
@@ -397,7 +386,6 @@ bool test_preread_auth_and_vtc_atomicity() {
     s0[0] ^= 0xFFu;
     g_parity_cb_calls = 0u;
     if (integ::verify_and_commit_stripe(LYNX_EC_AUTH_PMDS, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_INTEGRITY_FAILURE ||
-        integ::verify_and_commit_stripe(LYNX_EC_AUTH_MK, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_INTEGRITY_FAILURE ||
         integ::verify_and_commit_stripe(LYNX_EC_BOUNDED_DISTANCE, wire_hash, &rep_auth, false, 2u, 3u, S, rep_staged, commit_node1, caller, &xor_parity_verify_cb, dist_ctx) != LYNX_UNCORRECTABLE ||
         g_parity_cb_calls != 0u ||
         c0 != snap_c0 || c1 != snap_c1 || c2 != snap_c2) {
@@ -451,7 +439,6 @@ bool test_preread_auth_and_vtc_atomicity() {
     }
 
     lynx_integrity_t leaf_auth{};
-    leaf_auth.struct_size = sizeof(leaf_auth);
     leaf_auth.scheme      = LYNX_LEAF_SHA256;
     leaf_auth.stripe_id   = 99u;
     leaf_auth.generation  = 6u;
@@ -506,7 +493,6 @@ bool test_r2_and_r3_a3_regressions() {
         return false;
     }
     lynx_integrity_t auth{};
-    auth.struct_size     = sizeof(auth);
     auth.scheme          = LYNX_STRIPE_SHA256;
     auth.stripe_id       = 10u;
     auth.generation      = 1u;
@@ -651,7 +637,6 @@ bool test_r2_and_r3_a3_regressions() {
             return false;
         }
         lynx_integrity_t lauth{};
-        lauth.struct_size = sizeof(lauth);
         lauth.scheme      = LYNX_LEAF_SHA256;
         lauth.stripe_id   = 55u;
         lauth.generation  = 1u;
@@ -809,7 +794,6 @@ bool test_r2_and_r3_a3_regressions() {
         /* 5a. BOUNDED_DISTANCE rejects LYNX_LEAF_SHA256 at preread */
         const lynx_leaf_t dummy_leaf = {1u, wire_hash};
         lynx_integrity_t leaf_auth{};
-        leaf_auth.struct_size = sizeof(leaf_auth);
         leaf_auth.scheme      = LYNX_LEAF_SHA256;
         leaf_auth.leaves      = &dummy_leaf;
         leaf_auth.leaf_count  = 1u;
@@ -870,7 +854,7 @@ bool test_r2_and_r3_a3_regressions() {
             const lynx_range_t ovf_rng  = {0u, LYNX_STORED, UINT64_MAX - 63u, 64u};
             const lynx_range_t max_rng  = {0u, LYNX_STORED, UINT64_MAX - 64u, 64u};
             const lynx_range_t bad_node = {256u, LYNX_STORED, 0u, 64u};
-            const lynx_range_t non_st   = {0u, LYNX_NEW_DATA, 0u, S};
+            const lynx_range_t non_st   = {0u, 1u, 0u, S};
             const lynx_range_t zero_l   = {0u, LYNX_STORED, 0u, 0u};
             if (integ::compute_leaf_digest(wire_hash, 1u, 0u, ovf_rng, A.data(), S, &h) != LYNX_OVERFLOW ||
                 integ::compute_leaf_digest(wire_hash, 1u, 0u, max_rng, A.data(), S, &h) != LYNX_SUCCESS ||
@@ -891,7 +875,6 @@ bool test_r2_and_r3_a3_regressions() {
                 return false;
             }
             lynx_integrity_t g0_auth{};
-            g0_auth.struct_size = sizeof(g0_auth);
             g0_auth.scheme      = LYNX_LEAF_SHA256;
             g0_auth.stripe_id   = 1u;
             g0_auth.generation  = 0u;
@@ -937,7 +920,6 @@ bool test_four_leaves() {
     lynx_leaf_t leaves[4]{};
     lynx_hash_t wire{};
     lynx_integrity_t auth{};
-    auth.struct_size = sizeof(auth);
     auth.scheme = LYNX_LEAF_SHA256;
     auth.leaves = leaves;
     auth.leaf_count = 4;
@@ -1028,7 +1010,6 @@ bool test_four_leaves() {
                 lvs[i].digest     = ref_d[i];
             }
             lynx_integrity_t bauth{};
-            bauth.struct_size = sizeof(bauth);
             bauth.scheme      = LYNX_LEAF_SHA256;
             bauth.stripe_id   = 77ULL;
             bauth.generation  = 100ULL;

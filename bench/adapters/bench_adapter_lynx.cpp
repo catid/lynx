@@ -236,7 +236,7 @@ bool parse_cli(int argc, char** argv, CliArgs& cli) {
     return true;
 }
 
-std::string isa_to_str(LynxCpuIsa isa) {
+std::string isa_to_str(lynx_isa_t isa) {
     switch (isa) {
         case LYNX_ISA_SCALAR:      return "SCALAR";
         case LYNX_ISA_SSSE3:       return "SSSE3";
@@ -249,8 +249,8 @@ std::string isa_to_str(LynxCpuIsa isa) {
     }
 }
 
-std::vector<LynxCpuIsa> discover_supported_host_isas() {
-    static constexpr LynxCpuIsa kOrder[] = {
+std::vector<lynx_isa_t> discover_supported_host_isas() {
+    static constexpr lynx_isa_t kOrder[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -259,8 +259,8 @@ std::vector<LynxCpuIsa> discover_supported_host_isas() {
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_NEON
     };
-    std::vector<LynxCpuIsa> out;
-    for (LynxCpuIsa isa : kOrder) {
+    std::vector<lynx_isa_t> out;
+    for (lynx_isa_t isa : kOrder) {
         if (lynx_internal::isa_is_supported(isa)) {
             out.push_back(isa);
         }
@@ -958,7 +958,7 @@ TargetRepairIoSummary summarize_a2_coalesce(
 struct ClaySpec {
     const char* geom;
     const char* variant;
-    LynxProfile profile;
+    lynx_profile_t profile;
     LynxLayout layout;
     const char* layout_str;
     uint32_t k;
@@ -967,19 +967,19 @@ struct ClaySpec {
     bool isa_smoke_rep;
 };
 
-bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas, ArenaOutputs& out) {
+bool run_family_clay(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas, ArenaOutputs& out) {
     static const ClaySpec specs[] = {
-        {"10+4", "lynx_clay101_shared16",     LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  "7", 10U, 4U, 16384ULL, true},
-        {"16+4", "lynx_clay101_shared16",     LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  "7", 16U, 4U, 16384ULL, false}
+        {"10+4", "lynx_clay101_shared16",     LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  "7", 10U, 4U, 16384ULL, true},
+        {"16+4", "lynx_clay101_shared16",     LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  "7", 16U, 4U, 16384ULL, false}
     };
 
-    const LynxCpuIsa best_isa = lynx_detected_isa();
+    const lynx_isa_t best_isa = lynx_detected_isa();
     for (const auto& sp : specs) {
         const uint32_t n = sp.k + sp.r;
-        const std::vector<LynxCpuIsa> isas =
+        const std::vector<lynx_isa_t> isas =
             (cli.isa_sweep || (cli.smoke && sp.isa_smoke_rep))
                 ? host_isas
-                : std::vector<LynxCpuIsa>{best_isa};
+                : std::vector<lynx_isa_t>{best_isa};
 
         std::vector<uint64_t> tiers = !cli.shard_sizes.empty() ? cli.shard_sizes : std::vector<uint64_t>{sp.smoke_s};
 
@@ -989,16 +989,13 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
 
         for (uint64_t s_req : tiers) {
             lynx_config_t probe_cfg{};
-            probe_cfg.struct_size = sizeof(probe_cfg);
-            probe_cfg.family = LYNX_CODE_CLAY;
             probe_cfg.profile = sp.profile;
             probe_cfg.layout = sp.layout;
             probe_cfg.k = sp.k;
             probe_cfg.r = sp.r;
             probe_cfg.shard_bytes = 0ULL;
             lynx_info_t info{};
-            info.struct_size = sizeof(info);
-            if (lynx_describe(&probe_cfg, nullptr, LYNX_ISA_AUTO, &info) != LYNX_SUCCESS) {
+            if (lynx_describe(&probe_cfg, LYNX_ISA_AUTO, &info) != LYNX_SUCCESS) {
                 std::fprintf(stderr, "[bench_adapter_lynx] clay describe failed %s\n", sp.variant);
                 return false;
             }
@@ -1223,7 +1220,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                 uint32_t ring_cursor = (np > 1U) ? 1U : 0U;
 
                 for (size_t isa_idx = 0U; isa_idx < isas.size(); ++isa_idx) {
-                    const LynxCpuIsa isa = isas[isa_idx];
+                    const lynx_isa_t isa = isas[isa_idx];
                     lynx_clay::ClayEnginePlan plan{};
                     const uint64_t p0 = steady_now_ns();
                     alloc_audit_begin();
@@ -1388,7 +1385,6 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                                     std::fprintf(stderr, "[bench_adapter_lynx] clay compute_leaf_digest FAILED %s\n", sp.variant);
                                     return false;
                                 }
-                                tauth.struct_size = sizeof(tauth);
                                 tauth.scheme = LYNX_LEAF_SHA256;
                                 tauth.stripe_id = 1ULL;
                                 tauth.generation = 1ULL;
@@ -1500,7 +1496,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     if (!run_clay_decode(multi_er, "decode_multi", "multi")) return false;
                     if (sp.r >= 3U && sp.k >= 10U) {
                         if (!run_clay_decode({0U, 4U, 8U}, "decode_triple_3grp", "multi")) return false;
-                        const char* p029_label = (sp.profile == LYNX_CLAY_SHARED16)
+                        const char* p029_label = (sp.profile == LYNX_PROFILE_CLAY_SHARED16)
                             ? "decode_triple_singular_prefix"
                             : "decode_triple_2grp_skew";
                         if (!run_clay_decode({0U, 2U, 9U}, p029_label, "multi")) return false;
@@ -1515,7 +1511,6 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
                     {
                         std::vector<lynx_rw_t> rw_views(n);
                         lynx_integrity_t sauth{};
-                        sauth.struct_size = sizeof(sauth);
                         sauth.scheme = LYNX_STRIPE_SHA256;
                         sauth.stripe_id = 1ULL;
                         sauth.generation = 1ULL;
@@ -1623,7 +1618,7 @@ bool run_family_clay(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isa
 #if defined(LYNX_BENCH_HAS_CYCLIC_ENGINE) && LYNX_BENCH_HAS_CYCLIC_ENGINE
 struct CyclicSpec {
     const char* variant;
-    LynxProfile profile;
+    lynx_profile_t profile;
     LynxLayout layout;
     const char* layout_str;
     uint32_t k;
@@ -1642,18 +1637,18 @@ int32_t cyclic_target_group_exact(const lynx::cyclic::CyclicEnginePlan& plan, ui
     return -1;
 }
 
-bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas, ArenaOutputs& out) {
+bool run_family_cyclic(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas, ArenaOutputs& out) {
     static const CyclicSpec specs[] = {
         {"lynx_cyc230_flat_t16", LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR,      "1", 64U, 16U,   16U, 1024U, false, false, true}
     };
 
-    const LynxCpuIsa best_isa = lynx_detected_isa();
+    const lynx_isa_t best_isa = lynx_detected_isa();
     for (const auto& sp : specs) {
         const uint32_t n = sp.k + sp.r;
-        const std::vector<LynxCpuIsa> isas =
+        const std::vector<lynx_isa_t> isas =
             (cli.isa_sweep || (cli.smoke && sp.isa_smoke_rep))
                 ? host_isas
-                : std::vector<LynxCpuIsa>{best_isa};
+                : std::vector<lynx_isa_t>{best_isa};
 
         const uint64_t smoke_s = static_cast<uint64_t>(sp.alpha) * sp.smoke_sub_b;
         std::vector<uint64_t> tiers = !cli.shard_sizes.empty() ? cli.shard_sizes : std::vector<uint64_t>{smoke_s};
@@ -1674,8 +1669,6 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
             last_s_eff = overflow_s ? s_req : s_eff;
 
             lynx_config_t cfg{};
-            cfg.struct_size = sizeof(cfg);
-            cfg.family = LYNX_CODE_WIDE;
             cfg.profile = sp.profile;
             cfg.layout = sp.layout;
             cfg.k = sp.k;
@@ -1924,7 +1917,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                 uint32_t ring_cursor = (np > 1U) ? 1U : 0U;
 
                 for (size_t isa_idx = 0U; isa_idx < isas.size(); ++isa_idx) {
-                    const LynxCpuIsa isa = isas[isa_idx];
+                    const lynx_isa_t isa = isas[isa_idx];
                     lynx::cyclic::CyclicEnginePlan plan{};
                     const uint64_t p0 = steady_now_ns();
                     alloc_audit_begin();
@@ -2098,7 +2091,6 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                                     std::fprintf(stderr, "[bench_adapter_lynx] cyclic compute_leaf_digest FAILED %s\n", sp.variant);
                                     return false;
                                 }
-                                tauth.struct_size = sizeof(tauth);
                                 tauth.scheme = LYNX_LEAF_SHA256;
                                 tauth.stripe_id = 1ULL;
                                 tauth.generation = 1ULL;
@@ -2197,7 +2189,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                         }
                         std::vector<uint8_t*> rw_ptrs(n, nullptr);
                         uint64_t op_elapsed_ns = 0ULL;
-                        const uint32_t total_iters = (budget_ns > 0ULL && (sp.profile == LYNX_PROFILE_CYCLIC_F2_4369 || sp.profile == LYNX_PROFILE_CYCLIC_DFT_G4))
+                        const uint32_t total_iters = (budget_ns > 0ULL && (sp.profile == 213u || sp.profile == 202u))
                             ? cli.reps : (warmups + cli.reps);
                         const uint32_t w_eff = total_iters - cli.reps;
                         for (uint32_t it = 0U; it < total_iters; ++it) {
@@ -2258,7 +2250,6 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                     {
                         std::vector<uint8_t*> rw_ptrs(n, nullptr);
                         lynx_integrity_t sauth{};
-                        sauth.struct_size = sizeof(sauth);
                         sauth.scheme = LYNX_STRIPE_SHA256;
                         sauth.stripe_id = 1ULL;
                         sauth.generation = 1ULL;
@@ -2268,7 +2259,7 @@ bool run_family_cyclic(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_i
                         const uint32_t er0 = 0U;
 
                         uint64_t h_elapsed_ns = 0ULL;
-                        const uint32_t h_iters = (budget_ns > 0ULL && (sp.profile == LYNX_PROFILE_CYCLIC_F2_4369 || sp.profile == LYNX_PROFILE_CYCLIC_DFT_G4))
+                        const uint32_t h_iters = (budget_ns > 0ULL && (sp.profile == 213u || sp.profile == 202u))
                             ? cli.reps : (warmups + cli.reps);
                         const uint32_t h_weff = h_iters - cli.reps;
                         for (uint32_t it = 0U; it < h_iters; ++it) {
@@ -2498,7 +2489,7 @@ TargetRepairIoSummary lrc_repair_plan_to_io(
     return io;
 }
 
-bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas, ArenaOutputs& out) {
+bool run_family_lrc(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas, ArenaOutputs& out) {
     using namespace lynx_internal::lrc;
     static const LrcSpec specs[] = {
         {"lrc300_mr_sumrank",      "(12,2,2)", LRC_VAR_P300_SUMRANK, 12U, 2U, 2U, false},
@@ -2508,17 +2499,17 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
         {"lrc301_cauchy_opt_dist", "(16,2,4)", LRC_VAR_P301_CAUCHY,  16U, 2U, 4U, false}
     };
 
-    const LynxCpuIsa best_isa = lynx_detected_isa();
+    const lynx_isa_t best_isa = lynx_detected_isa();
     const lynx_internal::KernelTable* best_kt = lynx_internal::kernel_table_for_isa(best_isa);
     if (!best_kt || best_kt->isa != best_isa) {
         std::fprintf(stderr, "[bench_adapter_lynx] Missing best_isa kernel table\n");
         return false;
     }
     for (const auto& sp : specs) {
-        const std::vector<LynxCpuIsa> isas =
+        const std::vector<lynx_isa_t> isas =
             (cli.isa_sweep || (cli.smoke && sp.isa_smoke_rep))
                 ? host_isas
-                : std::vector<LynxCpuIsa>{best_isa};
+                : std::vector<lynx_isa_t>{best_isa};
 
         // Use canonical frozen C11 wire_hash for active persistent LRC profiles (300/301/305/308/309),
         // and deterministic domain-tagged SHA-256 for non-wire ARENA-PROMOTE challengers 1001..1009.
@@ -2526,17 +2517,14 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
         const bool is_active_lrc = (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P301_CAUCHY);
         if (is_active_lrc) {
             lynx_config_t wcfg{};
-            wcfg.struct_size = sizeof(wcfg);
-            wcfg.family = LYNX_CODE_LRC;
-            wcfg.profile = static_cast<LynxProfile>(static_cast<uint32_t>(sp.var));
+            wcfg.profile = static_cast<lynx_profile_t>(static_cast<uint32_t>(sp.var));
             wcfg.layout = LYNX_LAYOUT_AUTO;
             wcfg.k = sp.k;
             wcfg.l = sp.l;
             wcfg.r = sp.r;
             wcfg.shard_bytes = 0ULL;
             lynx_info_t winfo{};
-            winfo.struct_size = sizeof(winfo);
-            if (lynx_describe(&wcfg, nullptr, LYNX_ISA_AUTO, &winfo) != LYNX_SUCCESS) {
+            if (lynx_describe(&wcfg, LYNX_ISA_AUTO, &winfo) != LYNX_SUCCESS) {
                 std::fprintf(stderr, "[bench_adapter_lynx] lynx_describe failed for active LRC %s %s\n", sp.variant_name, sp.geom);
                 return false;
             }
@@ -2818,7 +2806,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                 uint32_t ring_cursor = (np > 1U) ? 1U : 0U;
 
                 for (size_t isa_idx = 0U; isa_idx < isas.size(); ++isa_idx) {
-                    const LynxCpuIsa isa = isas[isa_idx];
+                    const lynx_isa_t isa = isas[isa_idx];
                     const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(isa);
                     if (!kt || kt->isa != isa) {
                         std::fprintf(stderr, "[bench_adapter_lynx] LRC kernel_table_for_isa FAILED for %s isa=%s\n",
@@ -3013,7 +3001,6 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                     {
                         std::vector<lynx_rw_t> rw_views(n);
                         lynx_integrity_t sauth{};
-                        sauth.struct_size = sizeof(sauth);
                         sauth.scheme = LYNX_STRIPE_SHA256;
                         sauth.stripe_id = 1ULL;
                         sauth.generation = 1ULL;
@@ -3029,11 +3016,9 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
 
                         if (use_p308_e3 || use_auth_pmds || use_bdd) {
                             // Positive e=1 silent corruption heal rotating across pre-corrupted cold-ring slots!
-                            lynx_ec_t ec{};
-                            ec.struct_size = sizeof(ec);
+                            lynx_ec_request_t ec{};
                             ec.mode = use_auth_pmds ? LYNX_EC_AUTH_PMDS : LYNX_EC_BOUNDED_DISTANCE;
-                            ec.max_errors = 1U;
-                            ec.flags = 0U;
+                            ec.error_budget = 1U;
 
                             uint64_t h_elapsed_ns = 0ULL;
                             const uint32_t total_iters = warmups + cli.reps;
@@ -3046,8 +3031,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                                     rw_views[i] = lynx_rw_t{ref_shards[static_cast<size_t>(ps) * n + i].data(), static_cast<size_t>(s_eff)};
                                 }
                                 sauth.expected_digest = stripe_digests[ps];
-                                lynx_error_report_t report{};
-                                report.struct_size = sizeof(report);
+                                lynx_ec_result_t report{};
 
                                 alloc_audit_begin();
                                 const uint64_t h0 = steady_now_ns();
@@ -3096,10 +3080,9 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<LynxCpuIsa>& host_isas
                             for (uint32_t i = 0U; i < n; ++i) {
                                 std::memcpy(orig_snap[i].data(), rw_copy[i].data(), static_cast<size_t>(s_eff));
                             }
-                            lynx_error_report_t bad_rep{};
+                            lynx_ec_result_t bad_rep{};
                             std::memset(&bad_rep, 0x5A, sizeof(bad_rep));
-                            bad_rep.struct_size = sizeof(bad_rep);
-                            const lynx_error_report_t orig_rep = bad_rep;
+                            const lynx_ec_result_t orig_rep = bad_rep;
 
                             alloc_audit_begin();
                             const uint64_t f0 = steady_now_ns();
@@ -3260,7 +3243,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const std::vector<LynxCpuIsa> host_isas = discover_supported_host_isas();
+    const std::vector<lynx_isa_t> host_isas = discover_supported_host_isas();
 
     if (cli.fam_clay) {
 #if defined(LYNX_BENCH_HAS_CLAY_ENGINE) && LYNX_BENCH_HAS_CLAY_ENGINE
@@ -3298,19 +3281,16 @@ int main(int argc, char** argv) {
     // Verify public C11 ABI describe + wire roundtrip under zero-alloc audit.
     {
         lynx_config_t cfg{};
-        cfg.struct_size = sizeof(cfg);
-        cfg.family = LYNX_CODE_CLAY;
-        cfg.profile = LYNX_CLAY_SHARED16;
+        cfg.profile = LYNX_PROFILE_CLAY_SHARED16;
         cfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
         cfg.k = 10U;
         cfg.r = 4U;
         cfg.shard_bytes = 262144ULL;
         lynx_info_t info{};
-        info.struct_size = sizeof(info);
         lynx_wire_header_t hdr{};
-        lynx_wire_descriptor_t repacked{};
+        lynx_wire_t repacked{};
         alloc_audit_begin();
-        const LynxResult dr = lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info);
+        const LynxResult dr = lynx_describe(&cfg, LYNX_ISA_AUTO, &info);
         const LynxResult ur = (dr == LYNX_SUCCESS) ? lynx_wire_unpack(&info.wire, &hdr) : dr;
         const LynxResult pr = (ur == LYNX_SUCCESS) ? lynx_wire_pack(&hdr, &repacked) : ur;
         const AllocWindowCounts wc_abi = alloc_audit_end();

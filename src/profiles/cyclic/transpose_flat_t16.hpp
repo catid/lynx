@@ -32,7 +32,7 @@ static constexpr uint32_t kT16N           = 80u;
 static constexpr uint32_t kT16Alpha       = 16u;
 static constexpr uint32_t kT16SymbolBytes = 16u;
 
-// Compact caller-owned plan (<= 4096 B, fits comfortably inside frozen 8192 B LynxPlan).
+// Compact caller-owned plan (<= 4096 B, fits comfortably inside frozen 8192 B lynx_plan_t).
 struct FlatT16Plan {
     // V[p][alg_col] (16 x 80 over GF(2^8)): V[:, 0..15] = I_16, V[:, 16..79] = unit-col-sum Cauchy.
     uint8_t V[kT16R][kT16N];
@@ -53,7 +53,7 @@ struct FlatT16Plan {
 };
 
 static_assert(sizeof(FlatT16Plan) <= 4096u,
-              "FlatT16Plan must fit well inside frozen 8192 B LynxPlan");
+              "FlatT16Plan must fit well inside frozen 8192 B lynx_plan_t");
 
 // External Lynx node index <-> internal algebraic column index.
 static inline uint32_t t16_ext_to_alg(uint32_t ext_node) noexcept {
@@ -72,7 +72,7 @@ static inline uint32_t t16_ext_group(uint32_t ext_node) noexcept {
 // Accepts LYNX_LAYOUT_AUTO (resolves to LINEAR) and LYNX_LAYOUT_LINEAR.
 // Returns LYNX_UNSUPPORTED (bad profile/layout), LYNX_INVALID_GEOMETRY (bad k/r/l),
 // or LYNX_INVALID_SIZE (bad nonzero shard_bytes).
-LynxResult t16_validate_config(LynxProfile profile,
+LynxResult t16_validate_config(lynx_profile_t profile,
                                uint32_t k,
                                uint32_t r,
                                uint32_t l,

@@ -134,7 +134,7 @@ LynxResult verify_leaf_digests_for_isa(
     const lynx_range_t*     ranges,
     const lynx_ro_t*        payloads,
     std::size_t             count,
-    LynxCpuIsa              isa) noexcept;
+    lynx_isa_t              isa) noexcept;
 
 /*
  * Multi-buffer independent-leaf SHA-256 batch computer (16-lane AVX-512,
@@ -150,7 +150,7 @@ LynxResult compute_leaf_digests_batch(
     const lynx_ro_t*    payloads,
     std::size_t         count,
     lynx_hash_t*        out_digests,
-    LynxCpuIsa          isa) noexcept;
+    lynx_isa_t          isa) noexcept;
 
 /*
  * Multi-buffer independent-stripe SHA-256 batch computer & verifier:
@@ -183,7 +183,7 @@ LynxResult sha256_stripe_mb_init(
     std::size_t           count,
     std::size_t           k,
     std::size_t           shard_bytes,
-    LynxCpuIsa            isa) noexcept;
+    lynx_isa_t            isa) noexcept;
 
 LynxResult sha256_stripe_mb_update(
     Sha256StripeMbStream* mb,
@@ -203,7 +203,7 @@ LynxResult compute_stripe_digests_batch(
     std::size_t        k,
     std::size_t        shard_bytes,
     lynx_hash_t*       out_digests,
-    LynxCpuIsa         isa) noexcept;
+    lynx_isa_t         isa) noexcept;
 
 LynxResult verify_stripe_digests_batch(
     const lynx_hash_t&      wire_hash,
@@ -213,14 +213,11 @@ LynxResult verify_stripe_digests_batch(
     std::size_t             k,
     std::size_t             shard_bytes,
     bool*                   out_matches,
-    LynxCpuIsa              isa) noexcept;
+    lynx_isa_t              isa) noexcept;
 
 /*
- * Pre-read authentication gate for full-stripe silent-corruption decoding (lynx.h:590-620):
- *   - Under LYNX_EC_AUTH_PMDS or LYNX_EC_AUTH_MK: rejects NULL auth or non-
- *     LYNX_STRIPE_SHA256 scheme with LYNX_AUTH_REQUIRED (and bad struct_size
- *     with LYNX_ABI_MISMATCH, non-empty leaves with LYNX_INVALID_ARGUMENT)
- *     BEFORE touching any payload memory.
+ * Full-stripe authentication is checked before reading payloads.
+ *   - LYNX_EC_AUTH_PMDS requires LYNX_STRIPE_SHA256 with no leaves.
  *   - Under LYNX_EC_BOUNDED_DISTANCE: accepts NULL auth or validated
  *     LYNX_STRIPE_SHA256 auth (no leaves); rejects LYNX_LEAF_SHA256 or unknown
  *     scheme immediately with LYNX_INVALID_ARGUMENT.
@@ -243,7 +240,7 @@ LynxResult validate_ec_auth_preread(
  *      same-index alias dst[i] == staged[i]; rejecting conflicts with LYNX_OVERLAP).
  *   4. Verifies every non-commit surviving node in `staged_shards` matches
  *      `caller_shards` byte-for-byte (returns LYNX_INTEGRITY_FAILURE under
- *      LYNX_EC_AUTH_MK / LYNX_EC_AUTH_PMDS, or LYNX_UNCORRECTABLE under
+ *      LYNX_EC_AUTH_PMDS, or LYNX_UNCORRECTABLE under
  *      LYNX_EC_BOUNDED_DISTANCE, with zero caller bytes mutated).
  *   5. Invokes mandatory `parity_verify` callback on `staged_shards[0..n)` to
  *      confirm full-lane syndrome == 0 / parity re-encode BEFORE commit.
@@ -282,7 +279,7 @@ LynxResult verify_and_commit_leaves(
     const lynx_ro_t*        staged_payloads,
     const lynx_rw_t*        caller_outputs,
     std::size_t             count,
-    LynxCpuIsa              isa = LYNX_ISA_AUTO) noexcept;
+    lynx_isa_t              isa = LYNX_ISA_AUTO) noexcept;
 
 } // namespace integrity
 } // namespace lynx_internal

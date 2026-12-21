@@ -4,7 +4,7 @@
  *
  * clay_reference.cpp — Complete portable C++20 scalar reference engine for:
  *   - Profile 100 (LYNX_PROFILE_CLAY_STANDARD / LYNX_CLAY_MSR)
- *   - Profile 101 (LYNX_CLAY_SHARED16, Vandermonde H_{r,i} = i^r, c = 0x07, d(g) = g % 2)
+ *   - Profile 101 (LYNX_PROFILE_CLAY_SHARED16, Vandermonde H_{r,i} = i^r, c = 0x07, d(g) = g % 2)
  *
  * Strictly zero SIMD instructions, zero heap allocations (caller-owned workspace),
  * zero exceptions/RTTI, zero .init_array, zero COMDAT / WEAK FUNC symbols, and
@@ -306,7 +306,7 @@ bool ranges_overlap(
 }
 
 bool layout_is_node_dependent(LynxLayout lay) noexcept {
-    return (lay == LYNX_SHARED_ROTATE);
+    return (lay == LYNX_LAYOUT_SHARED_ROTATE);
 }
 
 bool plan_is_valid(const ClayPlan* plan) noexcept {
@@ -314,9 +314,9 @@ bool plan_is_valid(const ClayPlan* plan) noexcept {
         return false;
     }
     const ClayGeometry& g = plan->geom;
-    if (g.profile != LYNX_CLAY_SHARED16 || g.alpha != kShared16Alpha ||
+    if (g.profile != LYNX_PROFILE_CLAY_SHARED16 || g.alpha != kShared16Alpha ||
         g.r != 4u || g.coupling_c != kClayShared16C ||
-        (g.layout != LYNX_LAYOUT_LINEAR && g.layout != LYNX_SHARED_ROTATE) ||
+        (g.layout != LYNX_LAYOUT_LINEAR && g.layout != LYNX_LAYOUT_SHARED_ROTATE) ||
         g.layout_parameter != 0u ||
         g.n_real == 0u || g.n_mother > kClayMaxMotherN ||
         g.t < 2u || g.t > kClayMaxT) {
@@ -864,7 +864,7 @@ void build_single_repair_logical_mask(
     const uint32_t gf = mf / q;
     const uint32_t uf = mf % q;
 
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         const uint32_t mh = clay_external_to_mother(g, helper_node);
         const uint32_t gh = mh / q;
         const uint32_t uh = mh % q;
@@ -908,7 +908,7 @@ void mark_update_affected_logical(
     const uint32_t zd_d = plane_digit(plan, logical_z, g_d);
     const uint32_t g_par = geom.t - 1u;
 
-    if (geom.profile == LYNX_CLAY_SHARED16) {
+    if (geom.profile == LYNX_PROFILE_CLAY_SHARED16) {
         /*
          * Exact unit-impulse (delta = 0x01) parity transfer on SHARED16 (alpha = 16):
          * when d(g_d) == d(g_par), two coupled contributions to a parity slot can
@@ -1027,7 +1027,7 @@ LynxResult clay_plan_init(
     tmp.magic = kClayPlanMagic;
     tmp.geom  = g;
 
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         for (uint32_t grp = 0u; grp < g.t; ++grp) {
             tmp.dim_stride[grp] = ((grp & 1u) == 0u) ? 1u : 4u;
         }
@@ -1093,7 +1093,7 @@ std::size_t clay_workspace_bytes(
             return align_slack + map_bytes + align64(alpha) + align64(n_m * (alpha / r)) + align64(alpha) + 128u;
 
         case CLAY_OP_DECODE_MULTI:
-            if (g.profile == LYNX_CLAY_SHARED16) {
+            if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                 return align_slack + map_bytes + align64(64u * 128u) + align64(64u * 64u) +
                        align64(n_m * alpha) + 128u;
             }
@@ -1110,7 +1110,7 @@ std::size_t clay_workspace_bytes(
             return align_slack + map_bytes + align64(n_m * alpha) + 128u;
 
         case CLAY_OP_CORRECT:
-            if (g.profile == LYNX_CLAY_SHARED16) {
+            if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                 return align_slack + map_bytes + align64(64u * 128u) + 2u * align64(64u * 64u) +
                        2u * align64(n_m * alpha) + 256u;
             }
@@ -1959,7 +1959,7 @@ LynxResult clay_decode_erased(
     const uint32_t alpha = g.alpha;
     const uint32_t n_m   = g.n_mother;
 
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         uint8_t* aug_buf  = arena_alloc_bytes(arena, 64u * 128u);
         uint8_t* left_inv = arena_alloc_bytes(arena, 64u * 64u);
         uint8_t* a_lane   = arena_alloc_bytes(arena, static_cast<std::size_t>(n_m) * 16u);
@@ -2818,7 +2818,7 @@ LynxResult clay_locate_and_correct_bdd(
     uint8_t*  left_inv = nullptr;
     uint8_t*  left_null = nullptr;
 
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         aug_buf   = arena_alloc_bytes(arena, 64u * 128u);
         left_inv  = arena_alloc_bytes(arena, 64u * 64u);
         left_null = arena_alloc_bytes(arena, 64u * 64u);
@@ -2905,7 +2905,7 @@ LynxResult clay_locate_and_correct_bdd(
                 }
 
                 bool pre_ok = true;
-                if (g.profile == LYNX_CLAY_SHARED16) {
+                if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                     pre_ok = build_shared16_left_inverse(
                         plan, cand_u, u_cnt, aug_buf, left_inv, left_null);
                 } else {
@@ -2930,7 +2930,7 @@ LynxResult clay_locate_and_correct_bdd(
                                 map_l2p(maps, ext, z) * subpacket_bytes + wlane];
                         }
                     }
-                    if (g.profile == LYNX_CLAY_SHARED16) {
+                    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                         uint8_t syn[64];
                         compute_shared16_syndrome_lane(plan, a_rx, syn);
                         const uint32_t null_rows = 64u - 16u * u_cnt;
@@ -2979,7 +2979,7 @@ LynxResult clay_locate_and_correct_bdd(
                                 map_l2p(maps, ext, z) * subpacket_bytes + lane];
                         }
                     }
-                    if (g.profile == LYNX_CLAY_SHARED16) {
+                    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                         uint8_t syn[64];
                         compute_shared16_syndrome_lane(plan, a_rx, syn);
                         const uint32_t null_rows = 64u - 16u * u_cnt;
@@ -3078,7 +3078,7 @@ LynxResult clay_locate_and_correct_bdd(
                                 map_l2p(maps, ext, z) * subpacket_bytes + lane];
                         }
                     }
-                    if (g.profile == LYNX_CLAY_SHARED16) {
+                    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                         uint8_t syn[64];
                         compute_shared16_syndrome_lane(plan, a_rx, syn);
                         const uint32_t k_cols = 16u * u_cnt;

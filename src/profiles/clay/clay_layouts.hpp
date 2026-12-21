@@ -29,7 +29,7 @@ inline constexpr uint8_t  kClayShared16C    = 0x07u;
 
 /* Validated geometry and layout parameters for Clay (100) or SHARED16 (101). */
 struct ClayGeometry {
-    LynxProfile profile;
+    lynx_profile_t profile;
     LynxLayout  layout;
     uint32_t    layout_parameter;
     uint32_t    k;
@@ -110,7 +110,7 @@ const uint16_t* clay_layout_static_l2p(
 
 /*
  * Query physical slot for a single `(ext_node, logical_plane)` matching
- * `lynx_plane_slot` semantics.
+ * `lynx_plane_info` semantics.
  */
 LynxResult clay_layout_plane_slot(
     const ClayGeometry& geom,

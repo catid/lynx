@@ -40,9 +40,9 @@ enum CyclicEngineOp : uint32_t {
 // comfortably inside lynx_wire.cpp's 8,192 B plan_bytes arena).
 struct CyclicEnginePlan {
     uint32_t                          magic;
-    LynxProfile                       profile;
+    lynx_profile_t                       profile;
     LynxLayout                        layout;
-    LynxCpuIsa                        isa;
+    lynx_isa_t                        isa;
     uint32_t                          k;
     uint32_t                          r;
     uint32_t                          n;
@@ -50,7 +50,7 @@ struct CyclicEnginePlan {
     uint32_t                          symbol_bytes;
     uint32_t                          reserved;
     uint64_t                          bound_shard_bytes; // 0 if unbound
-    lynx_wire_descriptor_t            wire;
+    lynx_wire_t            wire;
     lynx_hash_t                       wire_hash;
     const lynx_internal::KernelTable* kt;
     union {
@@ -83,7 +83,7 @@ struct CyclicRepairPlanRequest {
 // on 230) so callers and reference tests can exercise arbitrary subpacket sizes.
 LynxResult cyclic_engine_init(CyclicEnginePlan*    plan,
                               const lynx_config_t* cfg,
-                              LynxCpuIsa           isa) noexcept;
+                              lynx_isa_t           isa) noexcept;
 
 // Query exact 64-byte-aligned caller workspace requirement for `op` at `shard_bytes`.
 // Zero hot-path heap allocations: callers supply a 64B-aligned workspace >= *out_bytes.

@@ -48,7 +48,7 @@ bool verify_piece_bijection(
             std::fprintf(stderr, "FAIL [%s]: invalid source %zu kind=%u\n", label, s, src.kind);
             return false;
         }
-        if (src.kind == LYNX_READ && src.region != LYNX_NONE) {
+        if (src.kind == LYNX_READ && src.region != UINT32_MAX) {
             if (src.region >= region_count || regions == nullptr) {
                 std::fprintf(stderr, "FAIL [%s]: source %zu region OOB\n", label, s);
                 return false;
@@ -109,7 +109,7 @@ bool verify_piece_bijection(
             }
             const uint64_t shard_off = ex.off + pc.slot_off;
             if (src.kind == LYNX_READ) {
-                if (src.region == LYNX_NONE) {
+                if (src.region == UINT32_MAX) {
                     if (src.off + pc.buffer_off != shard_off) {
                         std::fprintf(stderr, "FAIL [%s]: shard offset mismatch on slot %zu\n", label, slot);
                         return false;
@@ -221,7 +221,6 @@ bool test_policies_and_budgets() {
     /* 1. LYNX_IO_EXACT: 0 sector rounding, 0 overread. */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_EXACT;
         lim.sector_bytes = 4096u; /* ignored under EXACT */
         io::CoalesceOutputs out{};
@@ -238,7 +237,6 @@ bool test_policies_and_budgets() {
     /* 2. LYNX_IO_MIN_BYTES + max_extents_per_helper = 2: merges ONLY smaller 4096 gap -> 16384 B, 2 reads! */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = 4096u;
         lim.max_extents_per_helper = 2u;
@@ -258,7 +256,6 @@ bool test_policies_and_budgets() {
           MUST fail LYNX_IO_BUDGET_EXCEEDED with ZERO output mutation! */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = 4096u;
         lim.max_extents_per_helper = 1u;
@@ -295,7 +292,6 @@ bool test_policies_and_budgets() {
     /* 4. LYNX_IO_MIN_REQUESTS with max_gap = 8192 -> merges into 1 read of 24576 B. */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_REQUESTS;
         lim.sector_bytes = 4096u;
         lim.max_gap      = 8192u;
@@ -316,7 +312,6 @@ bool test_policies_and_budgets() {
         cost.request_ns    = 2000u;
         cost.bytes_per_sec = UINT64_C(3000000000);
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_ESTIMATED_TIME;
         lim.sector_bytes = 4096u;
         lim.costs        = &cost;
@@ -344,7 +339,6 @@ bool test_global_max_extents_picks_smallest_gap() {
         {1u, LYNX_STORED, 8192u,  64u}, /* sectors [0,4096) & [8192,12288)  -> gap 4096 */
     };
     lynx_io_limits_t lim{};
-    lim.struct_size  = sizeof(lim);
     lim.policy       = LYNX_IO_MIN_BYTES;
     lim.sector_bytes = 4096u;
     lim.max_extents  = 3u;
@@ -387,7 +381,6 @@ bool test_odirect_regions_and_subpacket_split() {
         0u, 20480u, 4096u
     };
     lynx_io_limits_t lim{};
-    lim.struct_size  = sizeof(lim);
     lim.policy       = LYNX_IO_MIN_BYTES;
     lim.sector_bytes = 4096u;
     lim.regions      = &reg_ok;
@@ -454,7 +447,6 @@ bool test_equal_packed_and_whole_helpers() {
     /* 1. LYNX_EQUAL_PACKED under LYNX_IO_MIN_BYTES equalizes Helper 1 to 8192 B! */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = 4096u;
         io::CoalesceRequest req{};
@@ -482,7 +474,6 @@ bool test_equal_packed_and_whole_helpers() {
     /* 2. LYNX_EQUAL_PACKED with tight overread_budget = 2048 MUST fail LYNX_IO_BUDGET_EXCEEDED. */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size     = sizeof(lim);
         lim.policy          = LYNX_IO_MIN_BYTES;
         lim.sector_bytes    = 4096u;
         lim.overread_budget = 2048u;
@@ -505,7 +496,6 @@ bool test_equal_packed_and_whole_helpers() {
     /* 3. LYNX_EQUAL_PACKED under LYNX_IO_EXACT with unequal helpers MUST fail LYNX_IO_BUDGET_EXCEEDED. */
     {
         lynx_io_limits_t lim{};
-        lim.struct_size = sizeof(lim);
         lim.policy      = LYNX_IO_EXACT;
         io::CoalesceRequest req{};
         req.ranges        = raw;
@@ -550,16 +540,15 @@ bool test_equal_packed_and_whole_helpers() {
 }
 
 bool test_resident_supplied_and_errors() {
-    /* Mix LYNX_STORED (partially resident) + LYNX_NEW_DATA (supplied). */
+    /* Mix LYNX_STORED (partially resident) + 1u (supplied). */
     const lynx_range_t raw[] = {
         {0u, LYNX_STORED,   0u,    12288u},
-        {0u, LYNX_NEW_DATA, 4096u, 4096u},
+        {0u, 1u, 4096u, 4096u},
     };
     const lynx_range_t resident[] = {
         {0u, LYNX_STORED, 4096u, 4096u}, /* middle 4 KiB cached -> splits into [0,4096) & [8192,12288) reads! */
     };
     lynx_io_limits_t lim{};
-    lim.struct_size    = sizeof(lim);
     lim.policy         = LYNX_IO_MIN_BYTES;
     lim.sector_bytes   = 4096u;
     lim.resident       = resident;
@@ -610,18 +599,10 @@ bool test_resident_supplied_and_errors() {
     }
     /* Non-power-of-two sector_bytes */
     lynx_io_limits_t bad_sec{};
-    bad_sec.struct_size  = sizeof(bad_sec);
     bad_sec.sector_bytes = 3000u;
     req.ranges = raw; req.range_count = 1u; req.limits = &bad_sec;
     if (io::coalesce_io_ranges(&req, scratch.ptr, scratch.bytes, &out) != LYNX_INVALID_ARGUMENT) {
         std::fprintf(stderr, "FAIL [non_pow2_sector]\n");
-        return false;
-    }
-    /* Bad ABI struct_size */
-    bad_sec.struct_size = 12u;
-    bad_sec.sector_bytes = 4096u;
-    if (io::coalesce_io_ranges(&req, scratch.ptr, scratch.bytes, &out) != LYNX_ABI_MISMATCH) {
-        std::fprintf(stderr, "FAIL [abi_mismatch]\n");
         return false;
     }
     /* Unaligned scratch pointer */
@@ -649,7 +630,6 @@ bool test_r2_regression_triggers() {
             {0u, LYNX_STORED, UINT64_MAX - 10u, 10u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_EXACT;
         lim.max_transfer = 8u;
         io::CoalesceRequest req{};
@@ -695,7 +675,6 @@ bool test_r2_regression_triggers() {
             {0u, LYNX_STORED, 0u, 1u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_EXACT;
         lim.max_transfer   = 1u;
         lim.resident       = res;
@@ -735,7 +714,6 @@ bool test_r2_regression_triggers() {
             res[i] = {0u, LYNX_STORED, 1u + 2u * i, 1u};
         }
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_MIN_BYTES;
         lim.sector_bytes   = 4096u;
         lim.max_transfer   = 4096u;
@@ -773,7 +751,6 @@ bool test_r2_regression_triggers() {
             {0u, LYNX_STORED, 6u * 4096u, 4096u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = 4096u;
         lim.max_transfer           = 4u * 4096u;
@@ -828,7 +805,6 @@ bool test_r2_regression_triggers() {
             {1u, LYNX_STORED, 0u, 4096u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = 4096u;
         lim.max_transfer = 4096u;
@@ -871,7 +847,6 @@ bool test_r2_regression_triggers() {
             {1u, LYNX_STORED, 16384u, 4096u},  /* 4 KiB in Region B (4 KiB spare) -> deficit 12 KiB */
         };
         lynx_io_limits_t lim_ma{};
-        lim_ma.struct_size  = sizeof(lim_ma);
         lim_ma.policy       = LYNX_IO_MIN_BYTES;
         lim_ma.sector_bytes = 4096u;
         lim_ma.regions      = regs;
@@ -917,7 +892,6 @@ bool test_r2_regression_triggers() {
     {
         const lynx_range_t raw[] = {{0u, LYNX_STORED, 0u, 4096u}};
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = 4096u;
         lim.max_read     = 1024u; /* Would fail late if scratch were touched! */
@@ -957,7 +931,6 @@ bool test_r2_regression_triggers() {
             {0u, LYNX_STORED, 0u, 4096u}, /* Helper 0 fully resident for its 4K request! */
         };
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_MIN_BYTES;
         lim.sector_bytes   = 4096u;
         lim.resident       = res;
@@ -1043,7 +1016,6 @@ bool test_r2_regression_triggers() {
         };
         const uint32_t node_racks[2] = {10u, 20u};
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_ESTIMATED_TIME;
         lim.sector_bytes = 4096u;
         lim.costs        = costs;
@@ -1094,7 +1066,6 @@ bool test_r2_regression_triggers() {
         }
         req.reserved = 0u;
         lynx_io_limits_t lim{};
-        lim.struct_size = sizeof(lim);
         lim.reserved    = 1u;
         req.limits = &lim;
         if (io::coalesce_io_ranges(&req, scratch.ptr, scratch.bytes, &out) != LYNX_INVALID_ARGUMENT) {
@@ -1128,7 +1099,6 @@ bool test_r3_a2_regressions() {
             {0u, LYNX_STORED, 0u, 16384u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_MIN_BYTES;
         lim.sector_bytes   = 4096u;
         lim.resident       = res;
@@ -1200,7 +1170,6 @@ bool test_r3_a2_regressions() {
             {1u, LYNX_STORED, 0u,     4u * B},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = static_cast<uint32_t>(B);
         lim.max_gap      = B;
@@ -1244,7 +1213,6 @@ bool test_r3_a2_regressions() {
             {0u, LYNX_STORED, 10u * B, B},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = static_cast<uint32_t>(B);
         lim.max_transfer           = 5u * B;
@@ -1291,7 +1259,6 @@ bool test_r3_a2_regressions() {
             {1u, LYNX_STORED, 6u * B, B},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_REQUESTS;
         lim.sector_bytes           = static_cast<uint32_t>(B);
         lim.max_extents_per_helper = 2u;
@@ -1323,7 +1290,6 @@ bool test_r3_a2_regressions() {
             {1u, LYNX_STORED, 0u,     2u * B},
         };
         lynx_io_limits_t lim_b{};
-        lim_b.struct_size  = sizeof(lim_b);
         lim_b.policy       = LYNX_IO_MIN_REQUESTS;
         lim_b.sector_bytes = static_cast<uint32_t>(B);
         lim_b.max_read     = 5u * B;
@@ -1350,7 +1316,6 @@ bool test_r3_a2_regressions() {
             {1u, LYNX_STORED, 0u,     4u * B},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = static_cast<uint32_t>(B);
         lim.max_transfer           = 2u * B;
@@ -1397,7 +1362,6 @@ bool test_r3_a2_regressions() {
                         0u, 384u * B, 0u, 0u, 384u * B, 0u});
 
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = static_cast<uint32_t>(B);
         lim.regions      = regs.data();
@@ -1437,7 +1401,6 @@ bool test_r3_a2_regressions() {
             {0u, LYNX_STORED, 2u * B, B},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_MIN_BYTES;
         lim.sector_bytes   = static_cast<uint32_t>(B);
         lim.resident       = res;
@@ -1533,7 +1496,6 @@ bool test_r3_a2_regressions() {
             {1u, 0u, 0u, 0u, 100000u, UINT64_C(1000000000)},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size     = sizeof(lim);
         lim.policy          = LYNX_IO_MIN_ESTIMATED_TIME;
         lim.sector_bytes    = static_cast<uint32_t>(B);
         lim.overread_budget = B;
@@ -1591,7 +1553,6 @@ bool test_r4_a2_regressions() {
             {2u, LYNX_STORED, 0u, 3u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = 1u;
         lim.regions      = regs;
@@ -1625,7 +1586,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 8u, 1u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = 1u;
         lim.max_transfer           = 4u;
@@ -1665,7 +1625,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 3u, 1u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_BYTES;
         lim.sector_bytes = 1u;
         lim.max_extents  = 3u;
@@ -1703,7 +1662,6 @@ bool test_r4_a2_regressions() {
             }
         }
         lynx_io_limits_t lim{};
-        lim.struct_size  = sizeof(lim);
         lim.policy       = LYNX_IO_MIN_REQUESTS;
         lim.sector_bytes = 1u;
         lim.max_gap      = 1u;
@@ -1741,7 +1699,6 @@ bool test_r4_a2_regressions() {
             raw.push_back({0u, LYNX_STORED, 28u + 6u * i, 1u});
         }
         lynx_io_limits_t lim{};
-        lim.struct_size     = sizeof(lim);
         lim.policy          = LYNX_IO_MIN_BYTES;
         lim.sector_bytes    = 1u;
         lim.max_transfer    = 7u;
@@ -1782,7 +1739,6 @@ bool test_r4_a2_regressions() {
             res.push_back({1u, LYNX_STORED, 2u * i + 1u, 1u});
         }
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_MIN_BYTES;
         lim.sector_bytes   = 1u;
         lim.resident       = res.data();
@@ -1819,7 +1775,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 1u, 1u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = 1u;
         lim.max_extents_per_helper = 1u;
@@ -1857,7 +1812,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u, 4u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size            = sizeof(lim);
         lim.policy                 = LYNX_IO_MIN_BYTES;
         lim.sector_bytes           = 1u;
         lim.max_gap                = 1u;
@@ -1901,7 +1855,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u,   2u},
         };
         lynx_io_limits_t lim_a{};
-        lim_a.struct_size  = sizeof(lim_a);
         lim_a.policy       = LYNX_IO_MIN_REQUESTS;
         lim_a.sector_bytes = 1u;
         lim_a.max_extents  = 4u;
@@ -1935,7 +1888,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u,            2u},
         };
         lynx_io_limits_t lim_b{};
-        lim_b.struct_size  = sizeof(lim_b);
         lim_b.policy       = LYNX_IO_MIN_REQUESTS;
         lim_b.sector_bytes = 1u;
         io::CoalesceRequest req_b{};
@@ -1960,7 +1912,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u, UINT64_MAX - UINT64_C(2)},
         };
         lynx_io_limits_t lim_c{};
-        lim_c.struct_size  = sizeof(lim_c);
         lim_c.policy       = LYNX_IO_MIN_REQUESTS;
         lim_c.sector_bytes = 1u;
         io::CoalesceRequest req_c{};
@@ -1987,7 +1938,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u, 2u},
         };
         lynx_io_limits_t lim_d{};
-        lim_d.struct_size  = sizeof(lim_d);
         lim_d.policy       = LYNX_IO_MIN_REQUESTS;
         lim_d.sector_bytes = 1u;
         lim_d.regions      = regs_d;
@@ -2042,7 +1992,6 @@ bool test_r4_a2_regressions() {
             {0u, 0u, 0u, 0u, (UINT64_C(1) << 62u) - UINT64_C(1), UINT64_C(1000000000)},
         };
         lynx_io_limits_t lim_c{};
-        lim_c.struct_size  = sizeof(lim_c);
         lim_c.policy       = LYNX_IO_MIN_ESTIMATED_TIME;
         lim_c.sector_bytes = 1u;
         lim_c.regions      = regs_c;
@@ -2087,7 +2036,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 0u, 2u},
         };
         lynx_io_limits_t lim_cap{};
-        lim_cap.struct_size    = sizeof(lim_cap);
         lim_cap.policy         = LYNX_IO_MIN_BYTES;
         lim_cap.sector_bytes   = 1u;
         lim_cap.max_read       = UINT64_MAX;
@@ -2122,7 +2070,6 @@ bool test_r4_a2_regressions() {
             {0u, 0u, 0u, 0u, UINT64_C(1), UINT64_C(2999999996)},
         };
         lynx_io_limits_t lim_rat{};
-        lim_rat.struct_size  = sizeof(lim_rat);
         lim_rat.policy       = LYNX_IO_MIN_ESTIMATED_TIME;
         lim_rat.sector_bytes = 1u;
         lim_rat.costs        = cost_rat;
@@ -2162,7 +2109,6 @@ bool test_r4_a2_regressions() {
             {0u, 0u, 0u, 0u, UINT64_C(1), UINT64_C(3000000000000000001)},
         };
         lynx_io_limits_t lim_rat2{};
-        lim_rat2.struct_size  = sizeof(lim_rat2);
         lim_rat2.policy       = LYNX_IO_MIN_ESTIMATED_TIME;
         lim_rat2.sector_bytes = 1u;
         lim_rat2.costs        = cost_rat2;
@@ -2202,7 +2148,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u, 1u},
         };
         lynx_io_limits_t lim{};
-        lim.struct_size    = sizeof(lim);
         lim.policy         = LYNX_IO_MIN_BYTES;
         lim.sector_bytes   = 1u;
         lim.max_extents    = 4u;
@@ -2249,7 +2194,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 10u, 1u},
         };
         lynx_io_limits_t lim_mr{};
-        lim_mr.struct_size    = sizeof(lim_mr);
         lim_mr.policy         = LYNX_IO_MIN_BYTES;
         lim_mr.sector_bytes   = 1u;
         lim_mr.max_extents    = 6u; /* Pass 1 allows nd0's 6<=6 & sets tier4_multi_used; nd1 hits 7>6 -> forced retry -> 5! */
@@ -2294,7 +2238,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 25163u, 1u},
         };
         lynx_io_limits_t lim_ws{};
-        lim_ws.struct_size    = sizeof(lim_ws);
         lim_ws.policy         = LYNX_IO_MIN_BYTES;
         lim_ws.sector_bytes   = 1u;
         lim_ws.max_transfer   = 100u;
@@ -2384,7 +2327,6 @@ bool test_r4_a2_regressions() {
             {1u, LYNX_STORED, 0u, 7u},
         };
         lynx_io_limits_t lim_brick{};
-        lim_brick.struct_size  = sizeof(lim_brick);
         lim_brick.policy       = LYNX_IO_MIN_BYTES;
         lim_brick.sector_bytes = 1u;
         lim_brick.max_extents  = 4u;
@@ -2461,7 +2403,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 21u, 1u},
         };
         lynx_io_limits_t lim_hole{};
-        lim_hole.struct_size    = sizeof(lim_hole);
         lim_hole.policy         = LYNX_IO_MIN_REQUESTS;
         lim_hole.sector_bytes   = 1u;
         lim_hole.max_extents    = 0u;
@@ -2504,7 +2445,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 11u, 1u},
         };
         lynx_io_limits_t lim_tie{};
-        lim_tie.struct_size    = sizeof(lim_tie);
         lim_tie.policy         = LYNX_IO_MIN_BYTES;
         lim_tie.sector_bytes   = 1u;
         lim_tie.max_extents    = 0u;
@@ -2587,7 +2527,6 @@ bool test_r4_a2_regressions() {
             {1u, 0u, 1u, 1u, 0u,  7u, 0u,  0u,  7u,  0u},
         };
         lynx_io_limits_t lim_uni{};
-        lim_uni.struct_size  = sizeof(lim_uni);
         lim_uni.policy       = LYNX_IO_MIN_BYTES;
         lim_uni.sector_bytes = 1u;
         lim_uni.max_extents  = 3u;
@@ -2629,7 +2568,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 20u, 3u},
         };
         lynx_io_limits_t lim_need{};
-        lim_need.struct_size    = sizeof(lim_need);
         lim_need.policy         = LYNX_IO_MIN_BYTES;
         lim_need.sector_bytes   = 1u;
         lim_need.max_extents    = 0u;
@@ -2681,7 +2619,6 @@ bool test_r4_a2_regressions() {
             {0u, LYNX_STORED, 0u, g30},
         };
         lynx_io_limits_t lim_31{};
-        lim_31.struct_size    = sizeof(lim_31);
         lim_31.policy         = LYNX_IO_MIN_BYTES;
         lim_31.sector_bytes   = 1u;
         lim_31.regions        = regs_31_neg;
@@ -2767,7 +2704,6 @@ bool test_exact_dp_16k_cell_capacity_regression() {
     for (unsigned round = 0u; round < 2u; ++round) {
         for (const LynxIoPolicy eq_pol : {LYNX_IO_MIN_ESTIMATED_TIME, LYNX_IO_MIN_REQUESTS}) {
             lynx_io_limits_t eq_lim{};
-            eq_lim.struct_size     = sizeof(eq_lim);
             eq_lim.policy          = eq_pol;
             eq_lim.sector_bytes    = static_cast<uint32_t>(kSec);
             eq_lim.overread_budget = 8u * kSec;
@@ -2797,7 +2733,6 @@ bool test_exact_dp_16k_cell_capacity_regression() {
 
         for (const LynxIoPolicy pol : {LYNX_IO_MIN_BYTES, LYNX_IO_MIN_REQUESTS}) {
             lynx_io_limits_t lim{};
-            lim.struct_size     = sizeof(lim);
             lim.policy          = pol;
             lim.sector_bytes    = static_cast<uint32_t>(kSec);
             lim.max_extents     = 5u;

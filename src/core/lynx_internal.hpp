@@ -85,8 +85,8 @@ bool       compute_x86_shani_from_cpuid(
     uint32_t leaf0_eax,
     uint32_t leaf1_ecx,
     uint32_t leaf7_ebx) noexcept;
-LynxCpuIsa detect_host_isa() noexcept;
-bool       isa_is_supported(LynxCpuIsa isa) noexcept;
+lynx_isa_t detect_host_isa() noexcept;
+bool       isa_is_supported(lynx_isa_t isa) noexcept;
 uint32_t   compute_x86_mask_from_cpuid(
     uint32_t leaf0_eax,
     uint32_t leaf1_ecx,
@@ -102,20 +102,16 @@ void sha256_bytes(const void* data, std::size_t len, uint8_t out[LYNX_HASH_BYTES
 
 LynxResult wire_pack_checked(
     const lynx_wire_header_t* hdr,
-    lynx_wire_descriptor_t*   out_wire) noexcept;
+    lynx_wire_t*   out_wire) noexcept;
 
 LynxResult wire_unpack_checked(
-    const lynx_wire_descriptor_t* wire,
+    const lynx_wire_t* wire,
     lynx_wire_header_t*           out_hdr) noexcept;
-
-LynxResult inspect_wire_to_config(
-    const lynx_wire_descriptor_t* wire,
-    lynx_config_t*                out_cfg) noexcept;
 
 LynxResult describe_config_or_wire(
     const lynx_config_t*          cfg,
-    const lynx_wire_descriptor_t* wire,
-    LynxCpuIsa                    isa,
+    const lynx_wire_t* wire,
+    lynx_isa_t                    isa,
     lynx_info_t*                  out_info) noexcept;
 
 LynxResult recommend_profile_impl(
@@ -476,7 +472,7 @@ static_assert(
     "z^16 + 1 = (z + 1)^16 must be rejected by Rabin test");
 
 struct KernelTable {
-    LynxCpuIsa            isa;
+    uint32_t              isa;
     xor_fn                xor_acc;
     xor_diff_fn           xor_diff;
     gf8_mul_fn            gf8_mul;
@@ -535,7 +531,7 @@ struct KernelTable {
 
 /* Kernel table lookup & runtime host-ISA dispatchers (src/kernels/kernels_dispatch.cpp). */
 const KernelTable& active_kernel_table() noexcept;
-const KernelTable* kernel_table_for_isa(LynxCpuIsa isa) noexcept;
+const KernelTable* kernel_table_for_isa(lynx_isa_t isa) noexcept;
 
 void xor_dispatch(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept;
 void xor_diff_dispatch(const uint8_t* a, const uint8_t* b, uint8_t* dst, std::size_t bytes) noexcept;
@@ -609,7 +605,7 @@ void soa16_to_aos16_dispatch(
     uint8_t* dst,
     std::size_t n_stripes) noexcept;
 void e16_coupled_pair_inv_shift_dispatch(
-    LynxCpuIsa     isa,
+    lynx_isa_t     isa,
     const uint8_t* a_src,
     const uint8_t* b_src,
     const uint8_t* dx_src,
@@ -618,7 +614,7 @@ void e16_coupled_pair_inv_shift_dispatch(
     uint8_t*       out_y,
     std::size_t    bytes) noexcept;
 bool gf16_lrc_fused_encode_fast(
-    LynxCpuIsa            isa,
+    lynx_isa_t            isa,
     const uint16_t*       matrix,
     std::size_t           rows,
     std::size_t           num_groups,
@@ -630,7 +626,7 @@ bool gf16_lrc_fused_encode_fast(
     uint8_t*              ws = nullptr,
     std::size_t           ws_bytes = 0u) noexcept;
 bool gf16_row1_ws_fast(
-    LynxCpuIsa            isa,
+    lynx_isa_t            isa,
     const uint16_t*       row,
     std::size_t           cols,
     const uint8_t* const* inputs,

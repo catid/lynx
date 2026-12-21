@@ -1549,9 +1549,7 @@ LynxResult init_active_plan(
         plan->base_field_bits = use_gf8 ? 8u : 16u;
         plan->distance        = r + 2u;
         plan->same_offset     = 1u;
-        plan->caps            = LYNX_CAP_MR | LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                LYNX_CAP_SAME_OFFSET | LYNX_CAP_BDD | LYNX_CAP_SCRUB |
-                                LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
+        plan->caps            = LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
 
         if (use_gf8) {
             const uint8_t gamma = 0x02u;
@@ -1668,9 +1666,7 @@ LynxResult init_active_plan(
         plan->base_field_bits = 8u;
         plan->distance        = r + 2u;
         plan->same_offset     = 1u;
-        plan->caps            = LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                LYNX_CAP_SAME_OFFSET | LYNX_CAP_BDD | LYNX_CAP_SCRUB |
-                                LYNX_CAP_LEAVES;
+        plan->caps            = LYNX_CAP_BDD | LYNX_CAP_LEAVES;
 
         const uint8_t k8 = static_cast<uint8_t>(k);
         for (uint32_t row = 0u; row < r; ++row) {
@@ -2617,6 +2613,119 @@ LynxResult repair_active_subpackets(
     return repair_active_subpackets_compact(
         plan, kt, rp.erased_nodes, rp.erased_count, gmask,
         helper_packets, out_recovered, shard_bytes, ws, ws_bytes);
+}
+
+// Reduce H on the unavailable columns, carrying the survivor columns through
+// the same row operations. A unit row on U gives H_U^T lambda = e_i. Its
+// survivor part is lambda^T H_S, even when the other losses are ambiguous.
+LynxResult plan_subset(const LrcPlan* plan, const uint32_t* unavailable, uint32_t losses,
+                       const uint32_t* wanted, uint32_t count, uint16_t* matrix,
+                       void* coefficients, LrcRepairPlan* repair) noexcept {
+    const uint32_t rows = plan->l + plan->r, n = plan->n, bits = plan->base_field_bits;
+    for (uint32_t r = 0; r < rows; ++r)
+        for (uint32_t c = 0; c < n; ++c)
+            matrix[r * n + c] = h_entry(plan, r, c);
+
+    uint32_t rank = 0;
+    for (uint32_t u = 0; u < losses && rank < rows; ++u) {
+        const uint32_t column = unavailable[u];
+        uint32_t pivot = rank;
+        while (pivot < rows && matrix[pivot * n + column] == 0u) ++pivot;
+        if (pivot == rows) continue;
+        auto* row = matrix + rank * n;
+        auto* src = matrix + pivot * n;
+        const auto inv = field_inv(src[column], bits);
+        for (uint32_t c = 0; c < n; ++c) {
+            const auto value = src[c];
+            src[c] = row[c];
+            row[c] = field_mul(value, inv, bits);
+        }
+        for (uint32_t r = 0; r < rows; ++r) {
+            auto* other = matrix + r * n;
+            const auto scale = other[column];
+            if (r == rank || scale == 0u) continue;
+            for (uint32_t c = 0; c < n; ++c) other[c] ^= field_mul(row[c], scale, bits);
+        }
+        ++rank;
+    }
+
+    std::memset(repair, 0, sizeof(*repair));
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint16_t* solution = nullptr;
+        for (uint32_t r = 0; r < rank; ++r) {
+            auto* row = matrix + r * n;
+            if (row[wanted[i]] != 1u) continue;
+            bool unit = true;
+            for (uint32_t u = 0; u < losses; ++u)
+                if (unavailable[u] != wanted[i] && row[unavailable[u]]) unit = false;
+            if (unit) {
+                solution = row;
+                break;
+            }
+        }
+        if (!solution) return LYNX_UNCORRECTABLE;
+        for (uint32_t c = 0; c < n; ++c) {
+            if (c == wanted[i] || !solution[c]) continue;
+            repair->helper_mask[c] = 1u;
+            if (c >= plan->k + plan->l) ++repair->remote_packets_read;
+            if (bits == 8u) static_cast<uint8_t*>(coefficients)[i * n + c] = static_cast<uint8_t>(solution[c]);
+            else static_cast<uint16_t*>(coefficients)[i * n + c] = solution[c];
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+namespace {
+struct SubsetTask {
+    const KernelTable& kt;
+    const void* matrix;
+    const uint8_t* const* inputs;
+    uint8_t* const* outputs;
+    uint32_t width, rows, cols;
+};
+
+void LYNX_CALL subset_task(void* opaque, uint32_t, size_t begin, size_t end) {
+    if (begin == end) return;
+    const auto& task = *static_cast<const SubsetTask*>(opaque);
+    // Bound each worker's input table independently of the stripe width.
+    // Accumulate successive batches directly into the staged destination.
+    constexpr uint32_t batch = 32;
+    const uint8_t* in[batch];
+    union { uint8_t c8[batch]; uint16_t c16[batch]; } coeff;
+    const size_t bytes = (end - begin) * 64u;
+    for (uint32_t r = 0; r < task.rows; ++r) {
+        auto* dst = task.outputs[r] + begin * 64u;
+        bool accumulate = false;
+        uint32_t c = 0;
+        while (c < task.cols) {
+            uint32_t used = 0;
+            for (; c < task.cols && used < batch; ++c) {
+                const uint32_t pos = r * task.cols + c;
+                const auto value = task.width == 1u ? static_cast<const uint8_t*>(task.matrix)[pos]
+                                                    : static_cast<const uint16_t*>(task.matrix)[pos];
+                if (!value) continue;
+                in[used] = task.inputs[c] + begin * 64u;
+                if (task.width == 1u) coeff.c8[used] = static_cast<uint8_t>(value);
+                else coeff.c16[used] = static_cast<uint16_t>(value);
+                ++used;
+            }
+            if (!used) break;
+            if (task.width == 1u) task.kt.gf8_matvec(coeff.c8, 1u, used, in, &dst, bytes, accumulate);
+            else task.kt.gf16_matvec(coeff.c16, 1u, used, in, &dst, bytes, accumulate);
+            accumulate = true;
+        }
+    }
+}
+} // namespace
+
+LynxResult repair_subset(const KernelTable& kt, uint32_t width, const void* matrix, uint32_t rows,
+                         const uint8_t* const* inputs, uint32_t cols, uint8_t* const* outputs,
+                         size_t bytes, const lynx_exec_t* exec) noexcept {
+    SubsetTask task{kt, matrix, inputs, outputs, width, rows, cols};
+    if (exec->workers > 1u)
+        exec->parallel_for(exec->ctx, exec->workers, bytes / 64u, subset_task, &task);
+    else subset_task(&task, 0, 0, bytes / 64u);
+    return LYNX_SUCCESS;
 }
 
 } // namespace lrc

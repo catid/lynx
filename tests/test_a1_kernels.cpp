@@ -75,7 +75,7 @@ bool check_canaries(const std::vector<uint8_t>& buf, std::size_t off, std::size_
     return true;
 }
 
-const char* isa_name(LynxCpuIsa isa) noexcept {
+const char* isa_name(lynx_isa_t isa) noexcept {
     switch (isa) {
         case LYNX_ISA_SCALAR:      return "SCALAR";
         case LYNX_ISA_SSSE3:       return "SSSE3";
@@ -1786,7 +1786,7 @@ int main() {
         return 2;
     }
 
-    const LynxCpuIsa all_isas[] = {
+    const lynx_isa_t all_isas[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -1797,7 +1797,7 @@ int main() {
     };
 
     unsigned tested_count = 0u;
-    for (const LynxCpuIsa isa : all_isas) {
+    for (const lynx_isa_t isa : all_isas) {
         const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(isa);
         if (!lynx_internal::isa_is_supported(isa)) {
             if (kt != nullptr) {

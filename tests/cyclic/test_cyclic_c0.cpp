@@ -2,7 +2,7 @@
 // BSD-3-Clause License — see License.md.
 //
 // Comprehensive standalone verification test suite for Lynx Wave-1 Track C (C0):
-//   - Profiles 201 (LYNX_PROFILE_CYCLIC_DFT_G3) & 202 (LYNX_PROFILE_CYCLIC_DFT_G4)
+//   - Profiles 201 (201u) & 202 (202u)
 //   - Profiles 211 (F2_255), 212 (F2_257), 213 (F2_4369)
 //   - Profile  230 (LYNX_PROFILE_TRANSPOSE_FLAT_T16)
 
@@ -234,26 +234,26 @@ int test_fields_and_grs() {
 // ============================================================================
 int test_transpose_flat_t16() {
     // Canonical wire geometry validation codes.
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
                               64u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_AUTO),
                               1024u) == LYNX_SUCCESS);
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
                               64u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR),
                               1024u) == LYNX_SUCCESS);
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16) + 0x10000u,
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16) + 0x10000u,
                               64u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR),
                               1024u) == LYNX_UNSUPPORTED);
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
-                              64u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_GRAY_BUCKET),
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
+                              64u, 16u, 0u, static_cast<LynxLayout>(5u),
                               1024u) == LYNX_UNSUPPORTED);
     // Combined invalid geometry + unsupported layout must match lynx_wire.cpp (geometry first!).
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
-                              32u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_GRAY_BUCKET),
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
+                              32u, 16u, 0u, static_cast<LynxLayout>(5u),
                               1024u) == LYNX_INVALID_GEOMETRY);
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
                               32u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR),
                               1024u) == LYNX_INVALID_GEOMETRY);
-    CHECK(t16_validate_config(static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
+    CHECK(t16_validate_config(static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16),
                               64u, 16u, 0u, static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR),
                               256u) == LYNX_INVALID_SIZE);
 

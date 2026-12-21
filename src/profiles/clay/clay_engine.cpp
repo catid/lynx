@@ -326,7 +326,7 @@ void arena_remaining(WorkspaceArena& a, void** out_ptr, std::size_t* out_bytes) 
 /* ========================================================================== */
 
 bool layout_is_node_dependent(LynxLayout lay) noexcept {
-    return (lay == LYNX_SHARED_ROTATE);
+    return (lay == LYNX_LAYOUT_SHARED_ROTATE);
 }
 
 uint32_t choose_strip_bytes(uint32_t alpha) noexcept {
@@ -347,8 +347,8 @@ bool engine_plan_is_valid(const ClayEnginePlan* plan) noexcept {
         return false;
     }
     const ClayGeometry& g = plan->base.geom;
-    if (g.profile != LYNX_CLAY_SHARED16 ||
-        (g.layout != LYNX_LAYOUT_LINEAR && g.layout != LYNX_SHARED_ROTATE) ||
+    if (g.profile != LYNX_PROFILE_CLAY_SHARED16 ||
+        (g.layout != LYNX_LAYOUT_LINEAR && g.layout != LYNX_LAYOUT_SHARED_ROTATE) ||
         g.layout_parameter != 0u) {
         return false;
     }
@@ -480,7 +480,7 @@ uint32_t map_l2p(const LayoutMaps& m, uint32_t ext_node, uint32_t z) noexcept {
 
 uint32_t plane_digit(const ClayPlan& plan, uint32_t z, uint32_t g) noexcept {
     if (plan.geom.r == 4u) {
-        const uint32_t sh = (plan.geom.profile == LYNX_CLAY_SHARED16)
+        const uint32_t sh = (plan.geom.profile == LYNX_PROFILE_CLAY_SHARED16)
                                 ? (2u * (g & 1u))
                                 : (2u * g);
         return (z >> sh) & 3u;
@@ -516,7 +516,7 @@ void build_single_repair_logical_mask(
     const uint32_t gf = mf / q;
     const uint32_t uf = mf % q;
 
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         const uint32_t mh = clay_external_to_mother(g, helper_node);
         const uint32_t gh = mh / q;
         const uint32_t uh = mh % q;
@@ -542,7 +542,7 @@ void build_single_repair_logical_mask(
 }
 
 std::size_t max_raw_repair_ranges(const ClayGeometry& g) noexcept {
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         const std::size_t per_h = 16u;
         return static_cast<std::size_t>(g.n_real) * per_h;
     }
@@ -2768,7 +2768,7 @@ inline bool is_single_repair_plane_q(
     if (full_shared16_helper) {
         return true;
     }
-    if (plan.geom.profile == LYNX_CLAY_SHARED16) {
+    if (plan.geom.profile == LYNX_PROFILE_CLAY_SHARED16) {
         return ((z >> (2u * (gf & 1u))) & 3u) == uf;
     }
     return plane_digit(plan, z, gf) == uf;
@@ -2810,7 +2810,7 @@ LYNX_NOINLINE LynxResult preflight_repair_single_subpackets(
             }
         }
         bool full_helper = false;
-        if (g.profile == LYNX_CLAY_SHARED16) {
+        if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
             const uint32_t mh = clay_external_to_mother(g, h);
             if (((mh / q) & 1u) == (gf & 1u) && (mh % q) == uf) {
                 full_helper = true;
@@ -2934,7 +2934,7 @@ LYNX_NOINLINE LynxResult validate_single_repair_exact_ranges(
                 mp.buffer != LYNX_ZERO && mp.buffer < source_buffer_count) {
                 const lynx_source_t& src = src_arr[mp.buffer];
                 if ((src.kind == LYNX_READ || src.kind == LYNX_RESIDENT) &&
-                    src.region == LYNX_NONE && src.len != 0u &&
+                    src.region == UINT32_MAX && src.len != 0u &&
                     src.off <= UINT64_MAX - src.len && src.node == h &&
                     mp.buffer_off <= src.len && mp.len <= src.len - mp.buffer_off &&
                     src.off <= UINT64_MAX - mp.buffer_off &&
@@ -2984,7 +2984,7 @@ LYNX_NOINLINE LynxResult validate_single_repair_exact_ranges(
 
     uint64_t req_bits[kClayMaxAlpha / 64u];
     uint64_t got_bits[kClayMaxAlpha / 64u];
-    const bool uniform_req = (!per_node && g.profile != LYNX_CLAY_SHARED16);
+    const bool uniform_req = (!per_node && g.profile != LYNX_PROFILE_CLAY_SHARED16);
     if (uniform_req) {
         std::memset(req_bits, 0, static_cast<std::size_t>(n_words) * sizeof(uint64_t));
         for (uint32_t hi = 0u; hi < alpha; hi += step_gf) {
@@ -3057,7 +3057,7 @@ LYNX_NOINLINE LynxResult validate_single_repair_exact_ranges(
             }
             std::memset(req_bits, 0, static_cast<std::size_t>(n_words) * sizeof(uint64_t));
             bool full_helper = false;
-            if (g.profile == LYNX_CLAY_SHARED16) {
+            if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                 const uint32_t mh = clay_external_to_mother(g, h);
                 if (((mh >> 2u) & 1u) == (gf & 1u) && (mh & 3u) == uf) {
                     full_helper = true;
@@ -3543,7 +3543,7 @@ LYNX_NOINLINE void repair_single_q4_buffered_impl(
     }
 
     /* Partition foreign groups into closed-fiber (other axis -> 1x read!) vs same-axis (SHARED16 only). */
-    const bool is_shared16 = (g.profile == LYNX_CLAY_SHARED16);
+    const bool is_shared16 = (g.profile == LYNX_PROFILE_CLAY_SHARED16);
     uint32_t closed_grps[kClayMaxQ4T];
     uint32_t closed_strides[kClayMaxQ4T];
     uint32_t n_closed = 0u;
@@ -3766,7 +3766,7 @@ void repair_single_q4_buffered(
     std::size_t            rs_strip,
     std::size_t            off_begin,
     std::size_t            off_end) noexcept {
-    if (plan->base.geom.profile == LYNX_CLAY_SHARED16) {
+    if (plan->base.geom.profile == LYNX_PROFILE_CLAY_SHARED16) {
         repair_single_q4_buffered_impl<4u, true>(
             plan, failed_node, helper_subpackets, whole_shards, out_repaired_shard,
             subpacket_bytes, maps, dual, mother_to_ext, gf, uf, b_failed_buf,
@@ -3816,12 +3816,12 @@ LYNX_NOINLINE void repair_single_q4_fast(
     const std::size_t denom = static_cast<std::size_t>(alpha_sub) * 4u;
     std::size_t rs_strip = (has_scratch && denom > 0u) ? (data_cap / denom) : 0u;
     rs_strip &= ~static_cast<std::size_t>(63u);
-    const std::size_t rs_cap = (g.profile == LYNX_CLAY_SHARED16) ? 2048u : 4096u;
+    const std::size_t rs_cap = (g.profile == LYNX_PROFILE_CLAY_SHARED16) ? 2048u : 4096u;
     if (rs_strip > rs_cap) {
         rs_strip = rs_cap;
     }
     const bool partial_zi = (zi_begin != 0u) || (eff_zi_end < alpha_sub);
-    if (g.profile == LYNX_CLAY_SHARED16 && !partial_zi) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16 && !partial_zi) {
         if (g.t <= 4u) {
             repair_single_q4_direct_1pass(
                 plan, failed_node, helper_subpackets, whole_shards,
@@ -4736,9 +4736,6 @@ LynxResult clay_vtc_parity_verify_cb(
 LynxResult precheck_leaf_auth(
     const lynx_integrity_t* auth,
     std::size_t             expected_count) noexcept {
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
     if (auth->scheme != LYNX_LEAF_SHA256) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -4997,7 +4994,7 @@ bool build_single_group_q4_canonical_inv(
     std::memset(out_m_inv, 0, 16u);
     std::memset(out_k_surv, 0, 16u);
 
-    if (use_full_4x4 || num_erased == 4u || base.geom.profile == LYNX_CLAY_SHARED16) {
+    if (use_full_4x4 || num_erased == 4u || base.geom.profile == LYNX_PROFILE_CLAY_SHARED16) {
         uint8_t m_e[16];
         for (uint32_t r = 0u; r < 4u; ++r) {
             for (uint32_t j = 0u; j < 4u; ++j) {
@@ -6949,7 +6946,7 @@ LYNX_NOINLINE void encode_range_with_maps(
 
         const std::size_t shared16_nt_min =
             (plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
-        if (g.profile == LYNX_CLAY_SHARED16 && shard_bytes >= shared16_nt_min) {
+        if (g.profile == LYNX_PROFILE_CLAY_SHARED16 && shard_bytes >= shared16_nt_min) {
             constexpr std::size_t cap_tile = 4096u;
             const std::size_t kL1Tile = (strip < cap_tile) ? strip : cap_tile;
             const std::size_t range_bytes = off_end - off_begin;
@@ -7495,9 +7492,6 @@ LynxResult clay_mt_validate_exec(const lynx_exec_t* exec, uint32_t* out_workers)
     if (!make_span(exec, sizeof(lynx_exec_t), &sp)) {
         return LYNX_OVERFLOW;
     }
-    if (exec->struct_size != sizeof(lynx_exec_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
     if (exec->workers == 0u) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -7542,7 +7536,7 @@ bool clay_mt_compute_geometry(
     }
 
     constexpr std::size_t kUnit = 64u;
-    const bool can_2d = (g.r == 4u && g.profile != LYNX_CLAY_SHARED16 && g.alpha >= 256u);
+    const bool can_2d = (g.r == 4u && g.profile != LYNX_PROFILE_CLAY_SHARED16 && g.alpha >= 256u);
     if (subpacket_bytes < (can_2d ? kUnit : (2u * kUnit))) {
         geom.use_mt          = false;
         geom.eff_workers     = 1u;
@@ -7554,7 +7548,7 @@ bool clay_mt_compute_geometry(
     }
 
     const bool shared16_l1_op =
-        (g.profile == LYNX_CLAY_SHARED16 && g.r == 4u &&
+        (g.profile == LYNX_PROFILE_CLAY_SHARED16 && g.r == 4u &&
          op == CLAY_ENGINE_OP_REPAIR_SINGLE);
     std::size_t max_strip = static_cast<std::size_t>(plan->strip_bytes);
     if (shared16_l1_op) {
@@ -7564,7 +7558,7 @@ bool clay_mt_compute_geometry(
     } else if (op == CLAY_ENGINE_OP_VERIFY) {
         max_strip = (g.r == 4u) ? 2048u : kVerifyStripBytes;
     } else if (op == CLAY_ENGINE_OP_DECODE) {
-        max_strip = (g.profile == LYNX_CLAY_SHARED16)
+        max_strip = (g.profile == LYNX_PROFILE_CLAY_SHARED16)
                         ? kShared16DecStrip
                         : static_cast<std::size_t>(plan->strip_bytes);
     }
@@ -7723,7 +7717,7 @@ bool clay_mt_compute_geometry(
             }
         }
     } else if (op == CLAY_ENGINE_OP_DECODE) {
-        if (g.profile == LYNX_CLAY_SHARED16) {
+        if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
             const std::size_t aug_a = align64_checked(64u * 128u);
             const std::size_t inv_a = align64_checked(64u * 64u);
             if (!checked_add_sz(shared_b, aug_a, &shared_b) ||
@@ -7789,7 +7783,7 @@ bool clay_mt_compute_geometry(
     }
 
     std::size_t status_b = 0u, all_w = 0u, exec_sc_b = 0u, mt_total = 0u;
-    if (op == CLAY_ENGINE_OP_DECODE && r == 4u && g.profile != LYNX_CLAY_SHARED16) {
+    if (op == CLAY_ENGINE_OP_DECODE && r == 4u && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
         if (!checked_mul_sz(static_cast<std::size_t>(eff_w), kClayQ4DecodeExecScratchBytes, &exec_sc_b)) {
             return false;
         }
@@ -8775,7 +8769,7 @@ void LYNX_CALL clay_mt_decode_task(
             wbase, wsc, strip, off_begin, off_end);
         return;
     }
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         decode_shared16_fast(
             ctx->plan, *ctx->s2_shared16, ctx->erased_nodes, ctx->in_shards, ctx->out_recovered,
             ctx->subpacket_bytes, *ctx->maps, ctx->mother_to_ext, ctx->is_erased_mother,
@@ -8820,7 +8814,7 @@ void LYNX_CALL clay_mt_decode_task(
 
 LynxResult clay_engine_init(
     const lynx_config_t* cfg,
-    LynxCpuIsa           isa,
+    lynx_isa_t           isa,
     ClayEnginePlan*      out_plan) noexcept {
     if (!cfg || !out_plan) {
         return LYNX_INVALID_ARGUMENT;
@@ -8842,7 +8836,6 @@ LynxResult clay_engine_init(
     }
 
     lynx_info_t info{};
-    info.struct_size = static_cast<uint32_t>(sizeof(lynx_info_t));
     const LynxResult info_rc = lynx_internal::describe_config_or_wire(cfg, nullptr, isa, &info);
     if (info_rc != LYNX_SUCCESS) {
         return info_rc;
@@ -8881,9 +8874,6 @@ std::size_t clay_engine_plan_repair_workspace_bytes(
     std::size_t res_cnt = 0u;
     std::size_t reg_cnt = 0u;
     if (limits != nullptr) {
-        if (limits->struct_size != sizeof(lynx_io_limits_t)) {
-            return 0u;
-        }
         res_cnt = limits->resident_count;
         reg_cnt = limits->region_count;
     }
@@ -9070,7 +9060,7 @@ std::size_t clay_engine_workspace_bytes(
             }
             if (r == 4u) {
                 std::size_t f_strip = (alpha >= 1024u) ? 1024u : strip;
-                if (g.profile == LYNX_CLAY_SHARED16 && alpha == 16u) {
+                if (g.profile == LYNX_PROFILE_CLAY_SHARED16 && alpha == 16u) {
                     f_strip = 2048u;
                 } else if (alpha < 1024u && f_strip > 512u) {
                     f_strip = 512u;
@@ -9134,7 +9124,7 @@ std::size_t clay_engine_workspace_bytes(
         }
 
         case CLAY_ENGINE_OP_DECODE: {
-            if (g.profile == LYNX_CLAY_SHARED16) {
+            if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                 const std::size_t parts[6] = {
                     slack,
                     maps_b,
@@ -9364,7 +9354,7 @@ namespace {
 static_assert(sizeof(ClayRepairPlanRequest) == 48u || sizeof(void*) != 8u,
               "ClayRepairPlanRequest size must remain 48 B on 64-bit targets");
 
-/* Exact 380 B minimum-nonzero 2-helper omission table for Profile 101 (16+4, LYNX_SHARED_ROTATE).
+/* Exact 380 B minimum-nonzero 2-helper omission table for Profile 101 (16+4, LYNX_LAYOUT_SHARED_ROTATE).
  * Auto-verified across all C(20, 4) = 4,845 quadruples over GF(2^8) 0x11D (190 pairs). */
 inline constexpr uint8_t kClay101Shared16PairOmit[190][2] = {
     {2u, 3u},   {1u, 3u},   {1u, 2u},   {8u, 12u},  {8u, 13u},  {8u, 14u},  {8u, 15u},  {1u, 9u},
@@ -9414,9 +9404,6 @@ LynxResult clay_engine_plan_repair(
     }
     if (req->limits != nullptr) {
         const lynx_io_limits_t* lim = req->limits;
-        if (lim->struct_size != sizeof(lynx_io_limits_t)) {
-            return LYNX_ABI_MISMATCH;
-        }
         if ((lim->regions == nullptr) != (lim->region_count == 0u) ||
             (lim->resident == nullptr) != (lim->resident_count == 0u) ||
             (lim->costs == nullptr) != (lim->cost_count == 0u)) {
@@ -9573,12 +9560,12 @@ LynxResult clay_engine_plan_repair(
                 stats.helpers.words[h >> 6u] |= (UINT64_C(1) << (h & 63u));
                 ++stats.helper_count;
 
-                if (g.profile == LYNX_CLAY_SHARED16) {
+                if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                     const uint32_t mh = clay_external_to_mother(g, h);
                     if ((((mh >> 2u) & 1u) == (gf & 1u)) && ((mh & 3u) == uf)) {
                         const uint64_t hi = (shard_u64 + kMask) & ~kMask;
                         exact_dst[ei] = { h, LYNX_STORED, 0u, shard_u64 };
-                        src_dst[si]   = { LYNX_READ, h, LYNX_NONE, static_cast<uint32_t>(kAlign), 0u, hi };
+                        src_dst[si]   = { LYNX_READ, h, UINT32_MAX, static_cast<uint32_t>(kAlign), 0u, hi };
                         map_dst[ei]   = { static_cast<uint32_t>(ei), static_cast<uint32_t>(si), 0u, 0u, shard_u64 };
                         ++ei;
                         ++si;
@@ -9651,7 +9638,7 @@ LynxResult clay_engine_plan_repair(
                             return;
                         }
                     }
-                    src_dst[si] = { LYNX_READ, h, LYNX_NONE, static_cast<uint32_t>(kAlign), lo, hi - lo };
+                    src_dst[si] = { LYNX_READ, h, UINT32_MAX, static_cast<uint32_t>(kAlign), lo, hi - lo };
                     h_phys += (hi - lo);
                     ++h_ext;
                     map_dst[ei] = {
@@ -9781,7 +9768,7 @@ LynxResult clay_engine_plan_repair(
                 if (h == failed_node) {
                     continue;
                 }
-                if (g.profile == LYNX_CLAY_SHARED16) {
+                if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                     const uint32_t mh = clay_external_to_mother(g, h);
                     if ((((mh >> 2u) & 1u) == (gf & 1u)) && ((mh & 3u) == uf)) {
                         if (raw_count >= max_raw) {
@@ -10093,7 +10080,7 @@ LynxResult clay_engine_plan_repair(
                 out_io->sources[si] = {
                     LYNX_READ,
                     ex.node,
-                    LYNX_NONE,
+                    UINT32_MAX,
                     static_cast<uint32_t>(kAlign),
                     lo,
                     hi - lo
@@ -10167,11 +10154,11 @@ LynxResult clay_engine_plan_pair16_repair(
     if (req->num_erased != 2u) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (g.profile != LYNX_CLAY_SHARED16 ||
+    if (g.profile != LYNX_PROFILE_CLAY_SHARED16 ||
         g.k != 16u ||
         g.r != 4u ||
         g.n_real != 20u ||
-        g.layout != LYNX_SHARED_ROTATE) {
+        g.layout != LYNX_LAYOUT_SHARED_ROTATE) {
         return LYNX_UNSUPPORTED;
     }
 
@@ -10223,9 +10210,6 @@ LynxResult clay_engine_plan_pair16_repair(
      * and limits->resident (handling fragmented/overlapping regions, hybrid resident+region
      * coverage, and sector/offset alignment via A2 coalesce_io_ranges). */
     if (req->limits != nullptr) {
-        if (req->limits->struct_size != sizeof(lynx_io_limits_t)) {
-            return LYNX_ABI_MISMATCH;
-        }
         if ((req->limits->region_count > 0u && req->limits->regions == nullptr) ||
             (req->limits->resident_count > 0u && req->limits->resident == nullptr) ||
             (req->limits->cost_count > 0u && req->limits->costs == nullptr)) {
@@ -10275,7 +10259,7 @@ LynxResult clay_engine_plan_pair16_repair(
                 const LynxResult prc = lynx_internal::io::coalesce_io_ranges(
                     &preq, workspace, workspace_bytes, &pout);
                 if (prc == LYNX_WORKSPACE_TOO_SMALL || prc == LYNX_STORAGE_TOO_SMALL ||
-                    prc == LYNX_ABI_MISMATCH || prc == LYNX_INVALID_ARGUMENT ||
+                    prc == LYNX_INVALID_ARGUMENT ||
                     prc == LYNX_OVERLAP || prc == LYNX_OVERFLOW) {
                     reset_out_io();
                     return prc;
@@ -10616,7 +10600,7 @@ LYNX_NOINLINE LynxResult validate_coalesced_map_regions(
             if (src.kind != LYNX_READ && src.kind != LYNX_RESIDENT) {
                 return LYNX_BAD_SLICE;
             }
-            if (src.kind == LYNX_RESIDENT && src.region != LYNX_NONE) {
+            if (src.kind == LYNX_RESIDENT && src.region != UINT32_MAX) {
                 return LYNX_BAD_SLICE;
             }
             if (src.len == 0u || src.off > UINT64_MAX - src.len) {
@@ -10634,7 +10618,7 @@ LYNX_NOINLINE LynxResult validate_coalesced_map_regions(
             }
             const uint64_t dev_pos = src.off + mp.buffer_off;
             const uint64_t log_pos = ex.off + mp.slot_off;
-            if (src.region == LYNX_NONE) {
+            if (src.region == UINT32_MAX) {
                 if (dev_pos != log_pos) {
                     return LYNX_BAD_SLICE;
                 }
@@ -11205,11 +11189,11 @@ LYNX_NOINLINE LynxResult prepare_clay_coalesced_multi_inputs(
     }
     const bool pair16_geom_ok =
         allow_pair16 &&
-        g.profile == LYNX_CLAY_SHARED16 &&
+        g.profile == LYNX_PROFILE_CLAY_SHARED16 &&
         g.k == 16u &&
         g.r == 4u &&
         g.n_real == 20u &&
-        g.layout == LYNX_SHARED_ROTATE &&
+        g.layout == LYNX_LAYOUT_SHARED_ROTATE &&
         num_erased == 2u;
     uint32_t omitted_surv_cnt = 0u;
     for (uint32_t h = 0u; h < g.n_real; ++h) {
@@ -11449,7 +11433,7 @@ std::size_t clay_engine_prepared_io_plan_bytes(
     if (!engine_plan_is_valid(plan)) {
         return 0u;
     }
-    if (plan->base.geom.profile != LYNX_CLAY_SHARED16 || plan->base.geom.r != 4u) {
+    if (plan->base.geom.profile != LYNX_PROFILE_CLAY_SHARED16 || plan->base.geom.r != 4u) {
         return 0u;
     }
     return align64_checked(sizeof(ClayShared16PreparedSinglePlan));
@@ -11520,16 +11504,16 @@ LynxResult clay_engine_prepare_io_plan(
         }
         const lynx_source_t& src = io_plan->sources[mp.buffer];
         if ((src.kind != LYNX_READ && src.kind != LYNX_RESIDENT) ||
-            (src.kind == LYNX_RESIDENT && src.region != LYNX_NONE) ||
+            (src.kind == LYNX_RESIDENT && src.region != UINT32_MAX) ||
             src.node != ex.node || src.len == 0u || src.off > UINT64_MAX - src.len ||
             mp.buffer_off > src.len || mp.len > src.len - mp.buffer_off) {
             return LYNX_SUCCESS;
         }
-        if (src.kind == LYNX_READ && src.region == LYNX_NONE) {
+        if (src.kind == LYNX_READ && src.region == UINT32_MAX) {
             if (src.off + mp.buffer_off != ex.off) {
                 return LYNX_SUCCESS;
             }
-        } else if (src.kind == LYNX_READ && src.region != LYNX_NONE) {
+        } else if (src.kind == LYNX_READ && src.region != UINT32_MAX) {
             const uint64_t dev_pos = src.off + mp.buffer_off;
             const uint64_t log_pos = ex.off;
             const bool     dev_ge  = (dev_pos >= log_pos);
@@ -11900,8 +11884,8 @@ LynxResult clay_engine_decode_core(
     uint32_t omitted_cnt = 0u;
     const bool allow_pair_omit =
         allow_pair16 && partial_read_only &&
-        g.profile == LYNX_CLAY_SHARED16 && g.k == 16u && g.r == 4u &&
-        g.layout == LYNX_SHARED_ROTATE && num_erased == 2u;
+        g.profile == LYNX_PROFILE_CLAY_SHARED16 && g.k == 16u && g.r == 4u &&
+        g.layout == LYNX_LAYOUT_SHARED_ROTATE && num_erased == 2u;
     rc = preflight_clay_decode_spans(
         plan, erased_nodes, num_erased, in_shards, out_recovered, shard_bytes,
         nullptr, workspace, workspace_bytes, is_erased_mother, erased_slot,
@@ -11950,7 +11934,7 @@ LynxResult clay_engine_decode_core(
                 single_erased_grp = grp;
             }
         }
-        bool all_par_avail = (g.profile == LYNX_CLAY_SHARED16 && omitted_cnt == 0u);
+        bool all_par_avail = (g.profile == LYNX_PROFILE_CLAY_SHARED16 && omitted_cnt == 0u);
         if (all_par_avail && num_erased < 4u) {
             for (uint32_t h = 0u; h < g.n_real; ++h) {
                 if (is_erased_mother[clay_external_to_mother(g, h)] == 0u && in_shards[h] == nullptr) {
@@ -11959,8 +11943,8 @@ LynxResult clay_engine_decode_core(
                 }
             }
         }
-        if (erased_grp_cnt == 1u && (all_par_avail || g.profile != LYNX_CLAY_SHARED16 || num_erased == 4u)) {
-            const std::size_t strip_a = (g.profile == LYNX_CLAY_SHARED16)
+        if (erased_grp_cnt == 1u && (all_par_avail || g.profile != LYNX_PROFILE_CLAY_SHARED16 || num_erased == 4u)) {
+            const std::size_t strip_a = (g.profile == LYNX_PROFILE_CLAY_SHARED16)
                                             ? kShared16DecStrip
                                             : static_cast<std::size_t>(plan->strip_bytes);
             const std::size_t sk_a    = (strip_a >= 1024u) ? 512u : 0u;
@@ -11982,7 +11966,7 @@ LynxResult clay_engine_decode_core(
             }
             return LYNX_SUCCESS;
         }
-        if (erased_grp_cnt == 2u && g.profile != LYNX_CLAY_SHARED16) {
+        if (erased_grp_cnt == 2u && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
             uint8_t* raw_2g = arena_alloc_bytes(arena, sizeof(ClayTwoGroupsQ4Plan));
             if (!raw_2g) {
                 return LYNX_WORKSPACE_TOO_SMALL;
@@ -12026,7 +12010,7 @@ LynxResult clay_engine_decode_core(
                 subpacket_bytes, maps, syn_buf_2g, wsc, strip_2g);
             return LYNX_SUCCESS;
         }
-        if (erased_grp_cnt >= 3u && g.profile != LYNX_CLAY_SHARED16) {
+        if (erased_grp_cnt >= 3u && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
             const std::size_t saved_off = arena.off;
             const std::size_t max_cols  = (alpha < 256u) ? 1024u : kMaxMgCols;
             uint8_t* raw_mg  = arena_alloc_bytes(arena, sizeof(ClayMultiGroupFrontierQ4Plan));
@@ -12062,7 +12046,7 @@ LynxResult clay_engine_decode_core(
     }
 
     /* ---------------- Profile 101: SHARED16 Sparse-Tiled 7-ISA Decode ---------------- */
-    if (g.profile == LYNX_CLAY_SHARED16) {
+    if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
         uint8_t* aug_buf  = arena_alloc_bytes(arena, 64u * 128u);
         uint8_t* left_inv = arena_alloc_bytes(arena, 64u * 64u);
         uint8_t* syn_buf  = arena_alloc_bytes(arena, 64u * kShared16DecStrip + kShared16FastScratchBytes);
@@ -12221,7 +12205,7 @@ LynxResult clay_engine_decode_vtc(
     }
 
     /*
-     * Clay 100 / SHARED16 101 do not advertise LYNX_CAP_AUTH_MK or
+     * Clay does not advertise
      * LYNX_CAP_AUTH_PMDS: reject authenticated beyond-radius EC modes cleanly
      * after the pre-read gate (zero caller mutation).
      */
@@ -12766,8 +12750,8 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
     uint32_t omitted_cnt = 0u;
     const bool allow_pair_omit =
         allow_pair16 && partial_read_only &&
-        g.profile == LYNX_CLAY_SHARED16 && g.k == 16u && g.r == 4u &&
-        g.layout == LYNX_SHARED_ROTATE && num_erased == 2u;
+        g.profile == LYNX_PROFILE_CLAY_SHARED16 && g.k == 16u && g.r == 4u &&
+        g.layout == LYNX_LAYOUT_SHARED_ROTATE && num_erased == 2u;
     rc = preflight_clay_decode_spans(
         plan, erased_nodes, num_erased, in_shards, out_recovered, shard_bytes,
         exec, workspace, workspace_bytes, is_erased_mother, erased_slot,
@@ -12798,7 +12782,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
     ClayMultiGroupFrontierQ4Plan* plan_mg_ptr         = nullptr;
     ClayFactoredStage2Plan16*     s2_sh16_ptr         = nullptr;
     uint8_t*                      worker_exec_scratch = nullptr;
-    if (g.r == 4u && g.profile != LYNX_CLAY_SHARED16) {
+    if (g.r == 4u && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
         std::size_t exec_sc_bytes = 0u;
         if (!checked_mul_sz(static_cast<std::size_t>(geom.eff_workers),
                             kClayQ4DecodeExecScratchBytes, &exec_sc_bytes)) {
@@ -12823,7 +12807,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
                 single_erased_grp = grp;
             }
         }
-        bool all_par_avail = (g.profile == LYNX_CLAY_SHARED16 && omitted_cnt == 0u);
+        bool all_par_avail = (g.profile == LYNX_PROFILE_CLAY_SHARED16 && omitted_cnt == 0u);
         if (all_par_avail && num_erased < 4u) {
             for (uint32_t h = 0u; h < g.n_real; ++h) {
                 if (is_erased_mother[clay_external_to_mother(g, h)] == 0u && in_shards[h] == nullptr) {
@@ -12832,7 +12816,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
                 }
             }
         }
-        if (erased_grp_cnt == 1u && (all_par_avail || g.profile != LYNX_CLAY_SHARED16 || num_erased == 4u)) {
+        if (erased_grp_cnt == 1u && (all_par_avail || g.profile != LYNX_PROFILE_CLAY_SHARED16 || num_erased == 4u)) {
             if (!build_single_group_q4_canonical_inv(
                     plan->base, single_erased_grp, erased_nodes, num_erased,
                     is_erased_mother, sg_m_inv, sg_k_surv, all_par_avail)) {
@@ -12840,7 +12824,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
             }
             single_group_fast = true;
             sg_use_full_4x4   = all_par_avail;
-        } else if (erased_grp_cnt == 2u && g.profile != LYNX_CLAY_SHARED16) {
+        } else if (erased_grp_cnt == 2u && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
             uint8_t* raw_2g = arena_alloc_bytes(arena, sizeof(ClayTwoGroupsQ4Plan));
             if (raw_2g) {
                 plan_2g_ptr = static_cast<ClayTwoGroupsQ4Plan*>(
@@ -12864,7 +12848,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
                 plan_2g_ptr = nullptr;
                 arena.off   = pre_plan_off;
             }
-        } else if (erased_grp_cnt >= 3u && g.profile != LYNX_CLAY_SHARED16) {
+        } else if (erased_grp_cnt >= 3u && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
             const std::size_t max_cols = (g.alpha < 256u) ? 1024u : kMaxMgCols;
             uint8_t* raw_mg = arena_alloc_bytes(arena, sizeof(ClayMultiGroupFrontierQ4Plan));
             uint8_t* col_w  = arena_alloc_bytes(arena, max_cols * 4u);
@@ -12903,7 +12887,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
 
     uint16_t* plane_order = nullptr;
     if (!single_group_fast && !two_groups_fast && !multigroup_frontier_fast) {
-        if (g.profile == LYNX_CLAY_SHARED16) {
+        if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
             uint8_t* aug_buf  = arena_alloc_bytes(arena, 64u * 128u);
             uint8_t* left_inv = arena_alloc_bytes(arena, 64u * 64u);
             if (!aug_buf || !left_inv) {
@@ -12959,7 +12943,7 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    if (!single_group_fast && !two_groups_fast && !multigroup_frontier_fast && g.profile != LYNX_CLAY_SHARED16) {
+    if (!single_group_fast && !two_groups_fast && !multigroup_frontier_fast && g.profile != LYNX_PROFILE_CLAY_SHARED16) {
         /* Verify MDS solvability upfront using worker 0's flag scratch BEFORE mutating outputs. */
         const std::size_t flg_a = align64_checked(static_cast<std::size_t>(g.r) * g.alpha);
         if (!clay100_dry_run_solvable(

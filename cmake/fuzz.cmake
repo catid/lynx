@@ -1,4 +1,4 @@
-# Clang libFuzzer targets for Lynx v1.0 (47/47 LYNX_1.0 C11 ABI exports).
+# Clang libFuzzer targets for the Lynx C11 v2 ABI.
 set(_lynx_fuzz_targets
     fuzz_lynx_wire_and_describe
     fuzz_lynx_a2_io

@@ -274,7 +274,7 @@ constinit const Gf8NibbleTables kGf8Tables = dispatch_build_gf8_tables();
 static_assert(dispatch_make_mul_mat_11d(0x01u) == 0x0102040810204080ULL, "GFNI 0x11D identity matrix");
 static_assert(dispatch_make_mul_mat_11d(0x02u) == 0x8001828488102040ULL, "GFNI 0x11D x*2 matrix");
 
-const KernelTable* kernel_table_for_isa(LynxCpuIsa isa) noexcept {
+const KernelTable* kernel_table_for_isa(lynx_isa_t isa) noexcept {
     if (isa == LYNX_ISA_AUTO) {
         isa = detect_host_isa();
     }
@@ -322,7 +322,7 @@ const KernelTable& active_kernel_table() noexcept {
 }
 
 void e16_coupled_pair_inv_shift_dispatch(
-    LynxCpuIsa     isa,
+    lynx_isa_t     isa,
     const uint8_t* a_src,
     const uint8_t* b_src,
     const uint8_t* dx_src,
@@ -374,7 +374,7 @@ void e16_coupled_pair_inv_shift_dispatch(
 }
 
 bool gf16_lrc_fused_encode_fast(
-    LynxCpuIsa            isa,
+    lynx_isa_t            isa,
     const uint16_t*       matrix,
     std::size_t           rows,
     std::size_t           num_groups,
@@ -400,7 +400,7 @@ bool gf16_lrc_fused_encode_fast(
 }
 
 bool gf16_row1_ws_fast(
-    LynxCpuIsa            isa,
+    lynx_isa_t            isa,
     const uint16_t*       row,
     std::size_t           cols,
     const uint8_t* const* inputs,

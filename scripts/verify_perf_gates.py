@@ -343,23 +343,17 @@ LYNX_NON_CONTENDER_VARIANTS: Set[str] = {
 }
 
 ACTIVE_4_PROFILES: Dict[int, str] = {
-    101: "LYNX_CLAY_SHARED16",
+    101: "LYNX_PROFILE_CLAY_SHARED16",
     230: "LYNX_PROFILE_TRANSPOSE_FLAT_T16",
-    300: "LYNX_LRC_MR_SUMRANK",
-    301: "LYNX_LRC_CAUCHY_OPT_DIST",
+    300: "LYNX_PROFILE_LRC_MR_SUMRANK",
+    301: "LYNX_PROFILE_LRC_CAUCHY_OPT",
 }
 
-RESERVED_RETIRED_PROFILES: Dict[int, str] = {
-    100: "LYNX_PROFILE_CLAY_STANDARD",
-    201: "LYNX_PROFILE_CYCLIC_DFT_G3",
-    202: "LYNX_PROFILE_CYCLIC_DFT_G4",
-    211: "LYNX_PROFILE_CYCLIC_F2_255",
-    212: "LYNX_PROFILE_CYCLIC_F2_257",
-    213: "LYNX_PROFILE_CYCLIC_F2_4369",
-    305: "LYNX_PROFILE_LRC_1BYTE_H3_CERTIFIED",
-    308: "LYNX_PROFILE_LRC_1BYTE_H4_ORBIT",
-    309: "LYNX_PROFILE_LRC_1BYTE_H4_SHIFT4",
-}
+RETIRED_WIRE_PROFILES: Tuple[int, ...] = (
+    100, 102, 103, 104, 200, 201, 202, 203, 204, 205, 210, 211, 212, 213,
+    220, 221, 222, 223, 224, 225, 231, 232, 302, 303, 304, 305, 306, 307,
+    308, 309, 310, 400, 401,
+)
 
 ACTIVE_2_LRC_VARIANTS: Dict[int, str] = {
     300: "LRC_VAR_P300_SUMRANK",
@@ -390,9 +384,9 @@ EXPECTED_PRUNED_KT_SLOTS: int = 23
 EXPECTED_PRUNED_CLAY_KT_SLOTS: int = 9
 
 # Additive r = 6 Exact-MDS Clay Profiles (105 = SHARED16_R6, 106 = FLAT64_R6).
-ACTIVE_CLAY_R6_PROFILES: Dict[int, Tuple[str, str]] = {
-    105: ("LYNX_PROFILE_SHARED16_R6", "LYNX_SHARED16_R6"),
-    106: ("LYNX_PROFILE_FLAT64_R6", "LYNX_FLAT64_R6"),
+ACTIVE_CLAY_R6_PROFILES: Dict[int, str] = {
+    105: "LYNX_PROFILE_SHARED16_R6",
+    106: "LYNX_PROFILE_FLAT64_R6",
 }
 EXPECTED_CLAY_R6_KT_SLOTS: int = 12
 EXPECTED_CLAY_R6_ISAS: Tuple[str, ...] = (
@@ -1717,11 +1711,15 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
         if not wired:
             errors.append(f"Active profile {sym} ({pid}) has 0 live production .cpp references in src/")
 
-    for rpid, rsym in sorted(RESERVED_RETIRED_PROFILES.items()):
-        if not re.search(r"\b" + re.escape(rsym) + r"\s*=\s*" + str(rpid) + r"(?:[uUlL]*)\b", lynx_h_act):
-            errors.append(
-                f"include/lynx/lynx.h missing reserved LYNX_1.0 ABI enum {rsym} = {rpid}"
-            )
+    expected_profiles = {"LYNX_PROFILE_AUTO", *ACTIVE_4_PROFILES.values(), *ACTIVE_CLAY_R6_PROFILES.values()}
+    public_profiles = re.findall(r"\b(LYNX_PROFILE_\w+)\s*=", lynx_h_act)
+    if (set(public_profiles) != expected_profiles or len(public_profiles) != len(expected_profiles)
+            or not re.search(r"\bLYNX_PROFILE_AUTO\s*=\s*0[uUlL]*\b", lynx_h_act)):
+        errors.append("Public profile enums must contain only AUTO and the six canonical active profiles")
+    wire_source = active_by_rel.get("src/wire/lynx_wire.cpp", "")
+    for rpid in RETIRED_WIRE_PROFILES:
+        if not re.search(rf"\bcase\s+{rpid}[uUlL]*\s*:", wire_source):
+            errors.append(f"Missing retired wire profile check for {rpid}")
 
     for lvid, lvsym in sorted(ACTIVE_2_LRC_VARIANTS.items()):
         if not re.search(r"\b" + re.escape(lvsym) + r"\s*=\s*" + str(lvid) + r"(?:[uUlL]*)\b", lrc_arena_hpp_act):
@@ -1923,10 +1921,9 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
     clay_r6_hpp_act = active_by_rel.get("src/profiles/clay_r6/clay_r6_kernels.hpp", "")
     clay_r6_disp_act = active_by_rel.get("src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp", "")
 
-    for pid, (canon_sym, alias_sym) in sorted(ACTIVE_CLAY_R6_PROFILES.items()):
-        for sym in (canon_sym, alias_sym):
-            if not re.search(r"\b" + re.escape(sym) + r"\s*=\s*" + str(pid) + r"(?:[uUlL]*)\b", lynx_h_act):
-                errors.append(f"include/lynx/lynx.h missing active Clay-r6 profile enum {sym} = {pid}")
+    for pid, canon_sym in sorted(ACTIVE_CLAY_R6_PROFILES.items()):
+        if not re.search(r"\b" + re.escape(canon_sym) + r"\s*=\s*" + str(pid) + r"(?:[uUlL]*)\b", lynx_h_act):
+            errors.append(f"include/lynx/lynx.h missing active Clay-r6 profile enum {canon_sym} = {pid}")
         if not re.search(r"\b" + re.escape(canon_sym) + r"\b", lynx_wire_act):
             errors.append(f"Active Clay-r6 profile {canon_sym} ({pid}) not dispatched in src/wire/lynx_wire.cpp")
         if not re.search(r"\b" + re.escape(canon_sym) + r"\b", clay_r6_engine_act):
@@ -4135,13 +4132,12 @@ def _build_synthetic_repo_vfs(
         }]
     })
     all_hdr_profiles = dict(ACTIVE_4_PROFILES)
-    all_hdr_profiles.update(RESERVED_RETIRED_PROFILES)
+    all_hdr_profiles[0] = "LYNX_PROFILE_AUTO"
     prof_lines = [f"    {sym} = {pid}," for pid, sym in sorted(all_hdr_profiles.items())]
-    for pid, (canon_sym, alias_sym) in sorted(ACTIVE_CLAY_R6_PROFILES.items()):
+    for pid, canon_sym in sorted(ACTIVE_CLAY_R6_PROFILES.items()):
         if pid == clay_r6_missing_profile:
             continue
         prof_lines.append(f"    {canon_sym} = {pid},")
-        prof_lines.append(f"    {alias_sym} = {pid},")
     prof_enums = "\n".join(prof_lines)
     vfs[f"{root}/include/lynx/lynx.h"] = f"enum {{\n{prof_enums}\n}};\n"
     lrc_vars = dict(ACTIVE_2_LRC_VARIANTS)
@@ -4301,11 +4297,13 @@ def _build_synthetic_repo_vfs(
     )
     wire_syms = [
         canon_sym
-        for pid, (canon_sym, _alias) in sorted(ACTIVE_CLAY_R6_PROFILES.items())
+        for pid, canon_sym in sorted(ACTIVE_CLAY_R6_PROFILES.items())
         if pid != clay_r6_missing_wire_dispatch
     ]
     vfs[f"{root}/src/wire/lynx_wire.cpp"] = (
-        "int wire_dispatch(int p) {\n"
+        "int wire_dispatch(int p) {\n    switch (p) {\n"
+        + "\n".join(f"    case {pid}: return -1;" for pid in RETIRED_WIRE_PROFILES)
+        + "\n    }\n"
         + "\n".join(f"    if (p == {sym}) return 1;" for sym in wire_syms)
         + "\n    return 0;\n}\n"
     )
@@ -5012,6 +5010,15 @@ def run_self_test() -> int:
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_r6_self", clay_r6_self_only_caller=True)
         errs_r6s = check_source_repo("/vfs/repo_r6_self", vfs=vfs)
         _expect(any("Dead ClayR6KernelTable slot 'dead_r6_slot'" in e for e in errs_r6s), "13c self-only clay_r6_kernels* caller fails", errs_r6s)
+
+        _build_synthetic_repo_vfs(vfs, "/vfs/repo_retired")
+        vfs["/vfs/repo_retired/include/lynx/lynx.h"] += "enum { LYNX_PROFILE_OLD = 100 };"
+        wire_path = "/vfs/repo_retired/src/wire/lynx_wire.cpp"
+        vfs[wire_path] = vfs[wire_path].replace("case 310:", "case 311:")
+        retired_errors = check_source_repo("/vfs/repo_retired", vfs=vfs)
+        _expect(any("Public profile enums" in e for e in retired_errors), "archived enum fails", retired_errors)
+        _expect(any("retired wire profile check for 310" in e for e in retired_errors),
+                "missing retired ID fails", retired_errors)
 
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_r6_m105", clay_r6_missing_profile=105)
         errs_m105 = check_source_repo("/vfs/repo_r6_m105", vfs=vfs)

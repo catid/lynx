@@ -6,7 +6,7 @@
 Hooks-OFF & C11 ABI auditor for Lynx.
 
 Verifies Lynx x86-64 ELF build artifacts against strict zero-SIGILL per-TU ISA
-isolation and 47-symbol C11 ABI export contracts:
+isolation and 40-symbol C11 ABI export contracts:
 
 1. Repo-relative manifest classification of every library object under
    ``CMakeFiles/{lynx,lynx_shared}.dir`` using ``lynx_add_sources(ISA ...)``
@@ -37,11 +37,11 @@ isolation and 47-symbol C11 ABI export contracts:
 5. Production Hooks-OFF symbol hygiene (``--hooks-off``).
 6. Fail-closed C11 ABI dynamic export verification on ``liblynx.so`` via
    ``readelf --dyn-syms -W`` and ``readelf -V -W``:
-   - Requires genuine ``.gnu.version_d`` defining ``LYNX_1.0`` (index >= 2) and
-     ``.gnu.version`` binding every exported function to default ``LYNX_1.0``.
-   - Requires all 47 ``lynx_*`` exports to be ``FUNC GLOBAL DEFAULT`` with
-     numeric section index and exact ``@@LYNX_1.0`` default version (rejects
-     ``STT_OBJECT`` in ``.text``, ``IFUNC``, ``WEAK``, hidden ``@LYNX_1.0``,
+   - Requires genuine ``.gnu.version_d`` defining ``LYNX_2.0`` (index >= 2) and
+     ``.gnu.version`` binding every exported function to default ``LYNX_2.0``.
+   - Requires all 40 ``lynx_*`` exports to be ``FUNC GLOBAL DEFAULT`` with
+     numeric section index and exact ``@@LYNX_2.0`` default version (rejects
+     ``STT_OBJECT`` in ``.text``, ``IFUNC``, ``WEAK``, hidden ``@LYNX_2.0``,
      unversioned names, and missing GNU version sections).
    - Zero C++ exception / RTTI / ``atomic_wait`` / static-guard dynamic imports.
 7. Section-aware linked-ELF verification (``--check-linked-elfs`` / additive
@@ -289,7 +289,49 @@ FORBIDDEN_SHARED_UNDEF_SUBSTRINGS = (
 
 IGNORED_LINKER_DATA_DYNSYMS = frozenset({"_edata", "_end", "__bss_start"})
 LINKER_DATA_READELF_TYPES = frozenset({"NOTYPE", "OBJECT"})
-EXPECTED_ELF_VERSION_NODE = "LYNX_1.0"
+EXPECTED_C_EXPORTS = frozenset({
+    "lynx_abi_version",
+    "lynx_alloc_aligned",
+    "lynx_correct_errors",
+    "lynx_correct_views",
+    "lynx_describe",
+    "lynx_detected_isa",
+    "lynx_digest",
+    "lynx_encode",
+    "lynx_encode_shards",
+    "lynx_free_aligned",
+    "lynx_inspect_wire",
+    "lynx_locate",
+    "lynx_node_info",
+    "lynx_plan_create",
+    "lynx_plan_destroy",
+    "lynx_plan_from_wire",
+    "lynx_plan_info",
+    "lynx_plan_init",
+    "lynx_plan_init_from_wire",
+    "lynx_plane_info",
+    "lynx_prepare_repair",
+    "lynx_rebind_io",
+    "lynx_rebind_sizes",
+    "lynx_recommend_profile",
+    "lynx_recover_erasures",
+    "lynx_repair_batch",
+    "lynx_repair_flat",
+    "lynx_repair_from_slices",
+    "lynx_repair_sizes",
+    "lynx_requirements",
+    "lynx_result_string",
+    "lynx_round_shard_bytes",
+    "lynx_schedule_create",
+    "lynx_schedule_destroy",
+    "lynx_schedule_info",
+    "lynx_verify",
+    "lynx_verify_shards",
+    "lynx_wire_pack",
+    "lynx_wire_unpack",
+    "lynx_xor_diff",
+})
+EXPECTED_ELF_VERSION_NODE = "LYNX_2.0"
 EXPECTED_DEFAULT_VERSION_SUFFIX = f"@@{EXPECTED_ELF_VERSION_NODE}"
 
 READELF_DYNSYM_RE = re.compile(
@@ -7711,7 +7753,7 @@ def parse_shared_readelf(
         if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
             continue
 
-        # Accept the ELF version definition marker symbol ONLY as OBJECT GLOBAL DEFAULT ABS LYNX_1.0.
+        # Accept the ELF version definition marker symbol ONLY as OBJECT GLOBAL DEFAULT ABS LYNX_2.0.
         if (
             ndx == "ABS"
             and sym_type == "OBJECT"
@@ -7733,8 +7775,8 @@ def parse_shared_readelf(
         #   - Bind == GLOBAL (rejects WEAK, LOCAL, UNIQUE)
         #   - Vis  == DEFAULT (rejects HIDDEN, PROTECTED, INTERNAL)
         #   - Ndx  is numeric section index (rejects ABS, COM, UND)
-        #   - Name == lynx_*@@LYNX_1.0 (default version, no extra '@')
-        #   - .gnu.version[sym_num] == (expected_ver_idx, hidden=False, "LYNX_1.0")
+        #   - Name == lynx_*@@LYNX_2.0 (default version, no extra '@')
+        #   - .gnu.version[sym_num] == (expected_ver_idx, hidden=False, "LYNX_2.0")
         if (
             sym_type == "FUNC"
             and bind == "GLOBAL"
@@ -8283,9 +8325,9 @@ def audit_mach_exports(path: Path, header: List[str], manifest: List[str], error
     trie = run_cmd(["xcrun", "llvm-objdump", "--macho", "--exports-trie", str(path)])
     entries = trie.partition("Exports trie:")[2].strip().splitlines()
     names = sorted(re.findall(r"^0x[0-9a-fA-F]+\s+_(lynx_\w+)$", "\n".join(entries), re.M))
-    if not (len(exports) == len(entries) == len(header) == 47 and names == text == header == manifest):
+    if not (len(exports) == len(entries) == len(header) == 40 and names == text == header == manifest):
         errors.append(
-            f"{path}: expected exactly 47 public C functions matching header and export map, "
+            f"{path}: expected exactly 40 public C functions matching header and export map, "
             f"got {len(exports)} symbols, {len(entries)} trie entries, diff={set(names) ^ set(header)}"
         )
     for sym in run_cmd(["nm", "-uj", str(path)]).splitlines():
@@ -8642,20 +8684,20 @@ def run_self_test() -> int:
     # 3. Fail-closed readelf --dyn-syms -W + readelf -V -W export & GNU version checks.
     re_ver_good = (
         "Version symbols section '.gnu.version' contains 5 entries:\n"
-        "  000:   0 (*local*)       3 (GLIBC_2.2.5)   2 (LYNX_1.0)      2 (LYNX_1.0)\n"
+        "  000:   0 (*local*)       3 (GLIBC_2.2.5)   2 (LYNX_2.0)      2 (LYNX_2.0)\n"
         "  004:   1 (*global*)\n"
         "\n"
         "Version definition section '.gnu.version_d' contains 2 entries:\n"
-        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: liblynx.so.1\n"
-        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LYNX_1.0\n"
+        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: liblynx.so.2\n"
+        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LYNX_2.0\n"
     )
     re_dynsym_good = (
         "Symbol table '.dynsym' contains 5 entries:\n"
         "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
         "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
         "     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND free@GLIBC_2.2.5 (3)\n"
-        "     2: 0000000000000000     0 OBJECT  GLOBAL DEFAULT  ABS LYNX_1.0\n"
-        "     3: 0000000000001100    32 FUNC    GLOBAL DEFAULT   15 lynx_abi_version@@LYNX_1.0\n"
+        "     2: 0000000000000000     0 OBJECT  GLOBAL DEFAULT  ABS LYNX_2.0\n"
+        "     3: 0000000000001100    32 FUNC    GLOBAL DEFAULT   15 lynx_abi_version@@LYNX_2.0\n"
         "     4: 0000000000002000     0 NOTYPE  GLOBAL DEFAULT   25 _end\n"
     )
     lynx_syms, non_lynx, bad_undef, has_verdef, ver_errs = parse_shared_readelf(re_dynsym_good, re_ver_good)
@@ -8665,7 +8707,16 @@ def run_self_test() -> int:
             f"bad_undef={bad_undef} has_verdef={has_verdef} ver_errs={ver_errs}"
         )
 
-    # Missing .gnu.version_d / .gnu.version MUST reject literal @@LYNX_1.0 names!
+    if len(EXPECTED_C_EXPORTS) != 40:
+        failures.append("Unexpected v2 C export count")
+    old_node = "LYNX_1.0"
+    old_exports, _, _, old_defined, _ = parse_shared_readelf(
+        re_dynsym_good.replace(EXPECTED_ELF_VERSION_NODE, old_node),
+        re_ver_good.replace(EXPECTED_ELF_VERSION_NODE, old_node))
+    if old_exports or old_defined:
+        failures.append("The retired ABI node was accepted as v2")
+
+    # Missing .gnu.version_d / .gnu.version MUST reject literal @@LYNX_2.0 names!
     lynx_syms_nv, non_lynx_nv, _, has_verdef_nv, ver_errs_nv = parse_shared_readelf(re_dynsym_good, "")
     if has_verdef_nv or not ver_errs_nv or lynx_syms_nv or not non_lynx_nv:
         failures.append(
@@ -8673,31 +8724,31 @@ def run_self_test() -> int:
             f"lynx={lynx_syms_nv} non_lynx={non_lynx_nv} ver_errs={ver_errs_nv}"
         )
 
-    # STT_OBJECT in .text, IFUNC, WEAK, FUNC _end, hidden @LYNX_1.0, unversioned, bad ABS, forbidden undef.
+    # STT_OBJECT in .text, IFUNC, WEAK, FUNC _end, hidden @LYNX_2.0, unversioned, bad ABS, forbidden undef.
     re_ver_bad = (
         "Version symbols section '.gnu.version' contains 11 entries:\n"
-        "  000:   0 (*local*)       1 (*global*)      2 (LYNX_1.0)      2 (LYNX_1.0)\n"
-        "  004:   2 (LYNX_1.0)      2 (LYNX_1.0)      2 (LYNX_1.0)      1 (*global*)\n"
-        "  008:   2h(LYNX_1.0)      1 (*global*)      2 (LYNX_1.0)\n"
+        "  000:   0 (*local*)       1 (*global*)      2 (LYNX_2.0)      2 (LYNX_2.0)\n"
+        "  004:   2 (LYNX_2.0)      2 (LYNX_2.0)      2 (LYNX_2.0)      1 (*global*)\n"
+        "  008:   2h(LYNX_2.0)      1 (*global*)      2 (LYNX_2.0)\n"
         "\n"
         "Version definition section '.gnu.version_d' contains 2 entries:\n"
-        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: liblynx.so.1\n"
-        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LYNX_1.0\n"
+        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: liblynx.so.2\n"
+        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: LYNX_2.0\n"
     )
     re_dynsym_bad = (
         "Symbol table '.dynsym' contains 11 entries:\n"
         "   Num:    Value          Size Type    Bind   Vis      Ndx Name\n"
         "     0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND\n"
         "     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __gxx_personality_v0\n"
-        "     2: 0000000000001100    32 FUNC    GLOBAL DEFAULT   15 lynx_abi_version@@LYNX_1.0\n"
-        "     3: 0000000000001200    16 OBJECT  GLOBAL DEFAULT   15 lynx_verify@@LYNX_1.0\n"
-        "     4: 0000000000001300    16 IFUNC   GLOBAL DEFAULT   15 lynx_locate@@LYNX_1.0\n"
-        "     5: 0000000000001400    16 FUNC    WEAK   DEFAULT   15 lynx_correct@@LYNX_1.0\n"
-        "     6: 0000000000001500    16 FUNC    GLOBAL DEFAULT   15 LYNX_extra@@LYNX_1.0\n"
+        "     2: 0000000000001100    32 FUNC    GLOBAL DEFAULT   15 lynx_abi_version@@LYNX_2.0\n"
+        "     3: 0000000000001200    16 OBJECT  GLOBAL DEFAULT   15 lynx_verify@@LYNX_2.0\n"
+        "     4: 0000000000001300    16 IFUNC   GLOBAL DEFAULT   15 lynx_locate@@LYNX_2.0\n"
+        "     5: 0000000000001400    16 FUNC    WEAK   DEFAULT   15 lynx_correct_views@@LYNX_2.0\n"
+        "     6: 0000000000001500    16 FUNC    GLOBAL DEFAULT   15 LYNX_extra@@LYNX_2.0\n"
         "     7: 0000000000001600    16 FUNC    GLOBAL DEFAULT   15 _end\n"
-        "     8: 0000000000001700    16 FUNC    GLOBAL DEFAULT   15 lynx_encode@LYNX_1.0\n"
+        "     8: 0000000000001700    16 FUNC    GLOBAL DEFAULT   15 lynx_encode@LYNX_2.0\n"
         "     9: 0000000000001800    16 FUNC    GLOBAL DEFAULT   15 lynx_digest\n"
-        "    10: 0000000000000000     0 OBJECT  GLOBAL DEFAULT  ABS LYNX_1.0@@WRONG\n"
+        "    10: 0000000000000000     0 OBJECT  GLOBAL DEFAULT  ABS LYNX_2.0@@WRONG\n"
     )
     lynx_syms_b, non_lynx_b, bad_undef_b, has_verdef_b, _ = parse_shared_readelf(re_dynsym_bad, re_ver_bad)
     if (
@@ -11023,7 +11074,7 @@ def run_self_test() -> int:
     print(
         "PASS: audit_isa.py --self-test clean (all 7 ISA tiers, strict 0-SIMD BASELINE/SCALAR, "
         "AVX-512CD/ER/PF/4FMAPS/4VNNIW/FP16-suffixes/AMD-XOP/AMX-tilecfg/emms, stepwise nested clone tiers, "
-        "readelf --dyn-syms/-V LYNX_1.0 checks, and config consistency verified)."
+        "readelf --dyn-syms/-V LYNX_2.0 checks, and config consistency verified)."
     )
     return 0
 
@@ -11266,6 +11317,11 @@ def run_audit(args: argparse.Namespace) -> int:
 
     header_exports = parse_header_c_exports(source_dir / "include" / "lynx" / "lynx.h")
     cmake_exports = parse_cmake_c_manifest(source_dir / "cmake" / "c_api.cmake")
+    for source, exports in (("lynx.h", header_exports), ("c_api.cmake", cmake_exports)):
+        if len(exports) != len(EXPECTED_C_EXPORTS) or set(exports) != EXPECTED_C_EXPORTS:
+            errors.append(f"{source} does not match the frozen v2 C export list: "
+                          f"missing={sorted(EXPECTED_C_EXPORTS.difference(exports))}, "
+                          f"unexpected={sorted(set(exports).difference(EXPECTED_C_EXPORTS))}")
     shared_export_count = 0
     linked_elfs_checked = 0
 
@@ -11341,7 +11397,7 @@ def run_audit(args: argparse.Namespace) -> int:
             f"linked_machos={linked_elfs_checked}, {total_insns:,} insns scanned.)"
         )
         return 0
-    abi_msg = f"liblynx.so={shared_export_count}/{len(header_exports)} exports (@@LYNX_1.0)" if so_path is not None else "liblynx.so=not_built"
+    abi_msg = f"liblynx.so={shared_export_count}/{len(header_exports)} exports (@@LYNX_2.0)" if so_path is not None else "liblynx.so=not_built"
     linked_msg = f"linked_elfs={linked_elfs_checked}" if args.check_linked_elfs else "linked_elfs=skipped"
     arm64_msg = (
         f", arm64_neon={len(args.arm64_obj)} objs ({arm64_insns:,} ARMv8.0-A insns)"

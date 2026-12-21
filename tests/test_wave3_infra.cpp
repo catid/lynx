@@ -21,6 +21,7 @@
 #include "../bench/common/lynx_bench_alloc_audit.hpp"
 
 #include "lynx/lynx.h"
+#include "device_regions.hpp"
 
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
@@ -83,7 +84,6 @@ uint64_t g_assertions = 0ULL;
 template <typename T>
 T init_abi() noexcept {
     T s{};
-    s.struct_size = static_cast<uint32_t>(sizeof(T));
     return s;
 }
 
@@ -221,7 +221,7 @@ public:
     }
 
     lynx_exec_t make_exec(void* ws, std::size_t ws_bytes, const lynx_integrity_t* auth = nullptr) noexcept {
-        lynx_exec_t ex  = init_abi<lynx_exec_t>();
+        lynx_exec_t ex  = lynx_exec_t{};
         ex.workers      = workers_;
         ex.workspace    = {ws, ws_bytes};
         ex.parallel_for = (workers_ > 1u) ? &FixedThreadPool::parallel_for_cb : nullptr;
@@ -339,7 +339,7 @@ struct ReverseAdversarialPool {
     }
 
     lynx_exec_t make_exec(void* ws, std::size_t ws_bytes, const lynx_integrity_t* auth = nullptr) noexcept {
-        lynx_exec_t ex  = init_abi<lynx_exec_t>();
+        lynx_exec_t ex  = lynx_exec_t{};
         ex.workers      = workers;
         ex.workspace    = {ws, ws_bytes};
         ex.parallel_for = &ReverseAdversarialPool::parallel_for_cb;
@@ -359,7 +359,7 @@ bool test_lx3_multibuffer_sha256() {
     lynx_hash_t wh{};
     fill_prng(wh.bytes, sizeof(wh.bytes), 0x51A25600ULL);
 
-    const LynxCpuIsa candidate_isas[] = {
+    const lynx_isa_t candidate_isas[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -368,8 +368,8 @@ bool test_lx3_multibuffer_sha256() {
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_NEON
     };
-    std::vector<LynxCpuIsa> host_isas;
-    for (LynxCpuIsa isa : candidate_isas) {
+    std::vector<lynx_isa_t> host_isas;
+    for (lynx_isa_t isa : candidate_isas) {
         if (lynx_internal::isa_is_supported(isa)) {
             host_isas.push_back(isa);
         }
@@ -411,14 +411,14 @@ bool test_lx3_multibuffer_sha256() {
                 leaves[i].digest     = ref_hashes[i];
             }
 
-            lynx_integrity_t auth = init_abi<lynx_integrity_t>();
+            lynx_integrity_t auth = lynx_integrity_t{};
             auth.scheme     = LYNX_LEAF_SHA256;
             auth.stripe_id  = 0x123456789ABCDEF0ULL;
             auth.generation = 200ULL;
             auth.leaves     = leaves;
             auth.leaf_count = cnt;
 
-            for (LynxCpuIsa isa : host_isas) {
+            for (lynx_isa_t isa : host_isas) {
                 lynx_hash_t got[kMaxBatch]{};
                 lynx_bench::alloc_audit_begin();
                 const LynxResult brc = compute_leaf_digests_batch(
@@ -467,13 +467,13 @@ bool test_lx3_multibuffer_sha256() {
             CHECK_TRUE(compute_stripe_digest(
                            wh, sids[b], sgens[b], &batch_ro[b * kK], kK, kShard, &ref_s[b]) == LYNX_SUCCESS,
                        "scalar sequential compute_stripe_digest");
-            sauths[b]                 = init_abi<lynx_integrity_t>();
+            sauths[b]                 = lynx_integrity_t{};
             sauths[b].scheme          = LYNX_STRIPE_SHA256;
             sauths[b].stripe_id       = sids[b];
             sauths[b].generation      = sgens[b];
             sauths[b].expected_digest = ref_s[b];
         }
-        for (LynxCpuIsa isa : host_isas) {
+        for (lynx_isa_t isa : host_isas) {
             lynx_hash_t got_s[kBatch]{};
             bool matches_clean[kBatch]{};
             bool matches_flip[kBatch]{};
@@ -512,7 +512,7 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
     struct ApiCase {
         const char* name;
         LynxCode    family;
-        LynxProfile profile;
+        lynx_profile_t profile;
         LynxLayout  layout;
         uint32_t    k;
         uint32_t    r;
@@ -522,15 +522,14 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
     };
 
     static const ApiCase cases[] = {
-        {"clay101_shared16_16_4",  LYNX_CODE_CLAY, LYNX_CLAY_SHARED16,                  LYNX_LAYOUT_SHARED_ROTATE,  16u,  4u, 0u, 32768ULL, true},
+        {"clay101_shared16_16_4",  LYNX_CODE_CLAY, LYNX_PROFILE_CLAY_SHARED16,                  LYNX_LAYOUT_SHARED_ROTATE,  16u,  4u, 0u, 32768ULL, true},
         {"wide230_flat_t16_64_16", LYNX_CODE_WIDE, LYNX_PROFILE_TRANSPOSE_FLAT_T16,     LYNX_LAYOUT_LINEAR,         64u, 16u, 0u, 65536ULL, true},
-        {"lrc300_sumrank_16_2_4",  LYNX_CODE_LRC,  LYNX_LRC_MR_SUMRANK,                 LYNX_LAYOUT_LINEAR,         16u,  4u, 2u, 32768ULL, false},
-        {"lrc301_cauchy_16_2_4",   LYNX_CODE_LRC,  LYNX_LRC_CAUCHY_OPT_DIST,            LYNX_LAYOUT_LINEAR,         16u,  4u, 2u, 32768ULL, false}
+        {"lrc300_sumrank_16_2_4",  LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR_SUMRANK,                 LYNX_LAYOUT_LINEAR,         16u,  4u, 2u, 32768ULL, false},
+        {"lrc301_cauchy_16_2_4",   LYNX_CODE_LRC,  LYNX_PROFILE_LRC_CAUCHY_OPT,            LYNX_LAYOUT_LINEAR,         16u,  4u, 2u, 32768ULL, false}
     };
 
     for (const auto& tc : cases) {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family      = tc.family;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile     = tc.profile;
         cfg.layout      = tc.layout;
         cfg.k           = tc.k;
@@ -538,22 +537,22 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
         cfg.l           = tc.l;
         cfg.shard_bytes = 0ULL;
 
-        lynx_info_t ginfo = init_abi<lynx_info_t>();
-        CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &ginfo) == LYNX_SUCCESS, tc.name);
+        lynx_info_t ginfo = lynx_info_t{};
+        CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &ginfo) == LYNX_SUCCESS, tc.name);
         const uint64_t mult = (ginfo.shard_multiple > 0ULL) ? ginfo.shard_multiple : 64ULL;
         uint64_t bound_s = (tc.shard_bytes > ginfo.min_shard_bytes) ? tc.shard_bytes : ginfo.min_shard_bytes;
         bound_s = ((bound_s + mult - 1ULL) / mult) * mult;
         cfg.shard_bytes = bound_s;
 
-        lynx_info_t dinfo = init_abi<lynx_info_t>();
-        CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &dinfo) == LYNX_SUCCESS, tc.name);
+        lynx_info_t dinfo = lynx_info_t{};
+        CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &dinfo) == LYNX_SUCCESS, tc.name);
 
         AlignedBuf plan_mem(static_cast<std::size_t>(dinfo.plan_bytes));
-        LynxPlan* plan = nullptr;
-        CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.bytes, &plan) == LYNX_SUCCESS && plan != nullptr,
+        lynx_plan_t* plan = nullptr;
+        CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.bytes, &plan) == LYNX_SUCCESS && plan != nullptr,
                    tc.name);
 
-        lynx_info_t pinfo = init_abi<lynx_info_t>();
+        lynx_info_t pinfo = lynx_info_t{};
         CHECK_TRUE(lynx_plan_info(plan, &pinfo) == LYNX_SUCCESS, tc.name);
         const std::size_t S = static_cast<std::size_t>(bound_s);
         const uint32_t k = tc.k;
@@ -582,24 +581,24 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
         }
 
         /* 1. Encode: 1T vs 4T vs 8T vs Adversarial-Reverse-4T (0 hot alloc). */
-        lynx_need_t need1 = init_abi<lynx_need_t>(), need4 = init_abi<lynx_need_t>(), need8 = init_abi<lynx_need_t>();
+        lynx_need_t need1 = lynx_need_t{}, need4 = lynx_need_t{}, need8 = lynx_need_t{};
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &need1) == LYNX_SUCCESS, tc.name);
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 4u, n, &need4) == LYNX_SUCCESS, tc.name);
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 8u, n, &need8) == LYNX_SUCCESS, tc.name);
 
         AlignedBuf ws1(need1.workspace_bytes), ws4(need4.workspace_bytes), ws8(need8.workspace_bytes);
-        lynx_in_t enc_in = init_abi<lynx_in_t>();
+        lynx_in_t enc_in = lynx_in_t{};
         enc_in.space   = LYNX_EXACT_SLOTS;
         enc_in.buffers = data_ro.data();
         enc_in.count   = k;
 
-        lynx_out_t out1 = init_abi<lynx_out_t>(), out4 = init_abi<lynx_out_t>(), out8 = init_abi<lynx_out_t>(), out_adv = init_abi<lynx_out_t>();
+        lynx_out_t out1 = lynx_out_t{}, out4 = lynx_out_t{}, out8 = lynx_out_t{}, out_adv = lynx_out_t{};
         out1.buffers = par_rw_1t.data();    out1.count = par_cnt;
         out4.buffers = par_rw_4t.data();    out4.count = par_cnt;
         out8.buffers = par_rw_8t.data();    out8.count = par_cnt;
         out_adv.buffers = par_rw_adv.data(); out_adv.count = par_cnt;
 
-        lynx_exec_t ex1 = init_abi<lynx_exec_t>();
+        lynx_exec_t ex1 = lynx_exec_t{};
         ex1.workers   = 1u;
         ex1.workspace = {ws1.ptr, ws1.bytes};
         lynx_exec_t ex4 = pool4.make_exec(ws4.ptr, ws4.bytes);
@@ -625,22 +624,22 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
                        pinfo.wire_hash, 77ULL, 2ULL, data_ro.data(), k, S, &stripe_dig) == LYNX_SUCCESS,
                    tc.name);
 
-        lynx_integrity_t sauth = init_abi<lynx_integrity_t>();
+        lynx_integrity_t sauth = lynx_integrity_t{};
         sauth.scheme          = LYNX_STRIPE_SHA256;
         sauth.stripe_id       = 77ULL;
         sauth.generation      = 2ULL;
         sauth.expected_digest = stripe_dig;
 
-        lynx_need_t vneed1 = init_abi<lynx_need_t>(), vneed8 = init_abi<lynx_need_t>();
+        lynx_need_t vneed1 = lynx_need_t{}, vneed8 = lynx_need_t{};
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 1u, n, &vneed1) == LYNX_SUCCESS, tc.name);
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 8u, n, &vneed8) == LYNX_SUCCESS, tc.name);
         AlignedBuf vws1(vneed1.workspace_bytes), vws8(vneed8.workspace_bytes);
-        lynx_in_t ver_in = init_abi<lynx_in_t>();
+        lynx_in_t ver_in = lynx_in_t{};
         ver_in.space   = LYNX_EXACT_SLOTS;
         ver_in.buffers = all_ro_1t.data();
         ver_in.count   = n;
 
-        lynx_exec_t vex1 = init_abi<lynx_exec_t>();
+        lynx_exec_t vex1 = lynx_exec_t{};
         vex1.workers   = 1u;
         vex1.workspace = {vws1.ptr, vws1.bytes};
         vex1.auth      = &sauth;
@@ -675,32 +674,29 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
         leaf_entry.generation = 2ULL;
         leaf_entry.digest     = leaf_dig;
 
-        lynx_integrity_t lauth = init_abi<lynx_integrity_t>();
+        lynx_integrity_t lauth = lynx_integrity_t{};
         lauth.scheme     = LYNX_LEAF_SHA256;
         lauth.stripe_id  = 77ULL;
         lauth.generation = 2ULL;
         lauth.leaves     = &leaf_entry;
         lauth.leaf_count = 1u;
 
-        lynx_repair_request_t rreq = init_abi<lynx_repair_request_t>();
+        lynx_repair_request_t rreq = lynx_repair_request_t{};
         rreq.method               = LYNX_REPAIR_AUTO;
         rreq.objective            = LYNX_MIN_BYTES;
         rreq.trust                = LYNX_TRUST_INPUTS;
         rreq.unavailable.words[0] = (UINT64_C(1) << failed_node);
         rreq.wanted.words[0]      = (UINT64_C(1) << failed_node);
 
-        lynx_build_t rb = init_abi<lynx_build_t>();
-        rb.mode = LYNX_BOUND;
-        CHECK_TRUE(lynx_plan_repair(plan, &rreq, nullptr, &rb) == LYNX_SUCCESS, tc.name);
+        lynx_repair_sizes_t rb{};
+        CHECK_TRUE(lynx_repair_sizes(plan, &rreq, nullptr, &rb) == LYNX_SUCCESS, tc.name);
         AlignedBuf r_mem(rb.storage_bytes), r_scr(rb.scratch_bytes);
-        rb.mode    = LYNX_BUILD;
-        rb.storage = {r_mem.ptr, r_mem.bytes};
-        rb.scratch = {r_scr.ptr, r_scr.bytes};
-        CHECK_TRUE(lynx_plan_repair(plan, &rreq, nullptr, &rb) == LYNX_SUCCESS && rb.plan != nullptr, tc.name);
-        lynx_io_plan_t* sched = rb.plan;
+        lynx_schedule_t* rb_plan = nullptr;
+        CHECK_TRUE(lynx_prepare_repair(plan, &rreq, nullptr, r_mem.ptr, r_mem.bytes, r_scr.ptr, r_scr.bytes, &rb_plan) == LYNX_SUCCESS && rb_plan != nullptr, tc.name);
+        lynx_schedule_t* sched = rb_plan;
 
-        lynx_io_info_t sinfo = init_abi<lynx_io_info_t>();
-        CHECK_TRUE(lynx_io_plan_info(sched, &sinfo) == LYNX_SUCCESS, tc.name);
+        lynx_schedule_info_t sinfo = lynx_schedule_info_t{};
+        CHECK_TRUE(lynx_schedule_info(sched, &sinfo) == LYNX_SUCCESS, tc.name);
         const lynx_hash_t sub_binding = sinfo.binding_hash;
 
         std::vector<AlignedBuf> src_bufs(sinfo.source_count);
@@ -718,13 +714,13 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
             src_ro[si] = {src_bufs[si].ptr, len};
         }
 
-        lynx_in_t rep_in = init_abi<lynx_in_t>();
+        lynx_in_t rep_in = lynx_in_t{};
         rep_in.space   = LYNX_SOURCE_SLOTS;
         rep_in.buffers = src_ro.data();
         rep_in.count   = sinfo.source_count;
         rep_in.binding = &sub_binding;
 
-        lynx_need_t rneed4 = init_abi<lynx_need_t>(), rneed8 = init_abi<lynx_need_t>();
+        lynx_need_t rneed4 = lynx_need_t{}, rneed8 = lynx_need_t{};
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_REPAIR, sched, nullptr, 4u,
                                      sinfo.source_count + 1u, &rneed4) == LYNX_SUCCESS, tc.name);
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_REPAIR, sched, nullptr, 8u,
@@ -733,7 +729,7 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
         AlignedBuf rws4(rneed4.workspace_bytes), rws8(rneed8.workspace_bytes);
         AlignedBuf rec4(S, 0x77u), rec8(S, 0x88u);
         lynx_rw_t rw4{rec4.ptr, S}, rw8{rec8.ptr, S};
-        lynx_out_t rout4 = init_abi<lynx_out_t>(), rout8 = init_abi<lynx_out_t>();
+        lynx_out_t rout4 = lynx_out_t{}, rout8 = lynx_out_t{};
         rout4.buffers = &rw4; rout4.count = 1u;
         rout8.buffers = &rw8; rout8.count = 1u;
 
@@ -751,7 +747,7 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
         /* Forged leaf digest under 8T MUST leave caller output buffer 100% untouched (0x99u)! */
         AlignedBuf rec_bad(S, 0x99u);
         lynx_rw_t rw_bad{rec_bad.ptr, S};
-        lynx_out_t rout_bad = init_abi<lynx_out_t>();
+        lynx_out_t rout_bad = lynx_out_t{};
         rout_bad.buffers = &rw_bad; rout_bad.count = 1u;
         leaf_entry.digest.bytes[0] ^= 0x01u;
         lynx_bench::alloc_audit_begin();
@@ -765,10 +761,11 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
             }
         }
 
-        /* 4. Optional lynx_correct under 8T (Clay post-BDD parallel verify + 230 parallel erasure decode). */
+        /* 4. Optional lynx_correct_views under 8T (Clay post-BDD parallel verify + 230 parallel erasure decode). */
         if (tc.test_ec_correct) {
-            lynx_ec_t ec = init_abi<lynx_ec_t>();
+            lynx_ec_request_t ec = lynx_ec_request_t{};
             ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+            ec.error_budget = tc.profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 ? 0u : LYNX_EC_MAX_RADIUS;
             const uint32_t e_a = 0u;
             const uint32_t e_b = k - 1u;
             const uint32_t e_c = k;
@@ -776,7 +773,7 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
             ec.erased.words[e_b >> 6u] |= (UINT64_C(1) << (e_b & 63u));
             ec.erased.words[e_c >> 6u] |= (UINT64_C(1) << (e_c & 63u));
 
-            lynx_need_t cneed8 = init_abi<lynx_need_t>();
+            lynx_need_t cneed8 = lynx_need_t{};
             CHECK_TRUE(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, 8u, n, &cneed8) == LYNX_SUCCESS, tc.name);
             AlignedBuf cws8(cneed8.workspace_bytes);
 
@@ -791,21 +788,21 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
                 }
                 crw[i] = {cbufs[i].ptr, S};
             }
-            lynx_out_t cout = init_abi<lynx_out_t>();
+            lynx_out_t cout = lynx_out_t{};
             cout.buffers = crw.data();
             cout.count   = n;
-            lynx_error_report_t crep = init_abi<lynx_error_report_t>();
+            lynx_ec_result_t crep = lynx_ec_result_t{};
             lynx_exec_t cex8 = pool8.make_exec(cws8.ptr, cws8.bytes, &sauth);
 
             lynx_bench::alloc_audit_begin();
-            CHECK_TRUE(lynx_correct(plan, &ec, &cout, &crep, &cex8) == LYNX_SUCCESS, "API 8T lynx_correct");
-            CHECK_TRUE(check_zero_hot_alloc(lynx_bench::alloc_audit_end(), "API 8T lynx_correct"), tc.name);
+            CHECK_TRUE(lynx_correct_views(plan, &ec, &cout, &crep, &cex8) == LYNX_SUCCESS, "API 8T lynx_correct_views");
+            CHECK_TRUE(check_zero_hot_alloc(lynx_bench::alloc_audit_end(), "API 8T lynx_correct_views"), tc.name);
             for (uint32_t i = 0u; i < n; ++i) {
-                CHECK_TRUE(std::memcmp(cbufs[i].ptr, shards_1t[i].ptr, S) == 0, "API 8T lynx_correct bit-exact");
+                CHECK_TRUE(std::memcmp(cbufs[i].ptr, shards_1t[i].ptr, S) == 0, "API 8T lynx_correct_views bit-exact");
             }
         }
 
-        lynx_io_plan_destroy(sched);
+        lynx_schedule_destroy(sched);
         lynx_plan_destroy(plan);
     }
 
@@ -813,7 +810,7 @@ bool test_lxmt_public_api(FixedThreadPool& pool4, FixedThreadPool& pool8, Revers
 }
 
 bool test_lxmt_all_29_contenders(FixedThreadPool& pool4, FixedThreadPool& pool8, ReverseAdversarialPool& adv4) {
-    const LynxCpuIsa isa = lynx_detected_isa();
+    const lynx_isa_t isa = lynx_detected_isa();
     const lynx_internal::KernelTable* kt = &lynx_internal::active_kernel_table();
     uint32_t contenders_tested = 0u;
 
@@ -821,20 +818,19 @@ bool test_lxmt_all_29_contenders(FixedThreadPool& pool4, FixedThreadPool& pool8,
     {
         struct ClaySpec {
             const char* name;
-            LynxProfile profile;
+            lynx_profile_t profile;
             LynxLayout  layout;
             uint32_t    k;
             uint32_t    r;
             uint64_t    s;
         };
         static const ClaySpec clay_specs[2] = {
-            {"clay101_shared16_10_4", LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 16384ULL},
-            {"clay101_shared16_16_4", LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 16384ULL}
+            {"clay101_shared16_10_4", LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 16384ULL},
+            {"clay101_shared16_16_4", LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 16384ULL}
         };
 
         for (const auto& sp : clay_specs) {
-            lynx_config_t cfg = init_abi<lynx_config_t>();
-            cfg.family      = LYNX_CODE_CLAY;
+            lynx_config_t cfg = lynx_config_t{};
             cfg.profile     = sp.profile;
             cfg.layout      = sp.layout;
             cfg.k           = sp.k;
@@ -934,7 +930,7 @@ bool test_lxmt_all_29_contenders(FixedThreadPool& pool4, FixedThreadPool& pool8,
     {
         struct WideSpec {
             const char* name;
-            LynxProfile profile;
+            lynx_profile_t profile;
             LynxLayout  layout;
             uint64_t    s;
         };
@@ -943,15 +939,14 @@ bool test_lxmt_all_29_contenders(FixedThreadPool& pool4, FixedThreadPool& pool8,
         };
 
         for (const auto& sp : wide_specs) {
-            lynx_config_t cfg = init_abi<lynx_config_t>();
-            cfg.family      = LYNX_CODE_WIDE;
+            lynx_config_t cfg = lynx_config_t{};
             cfg.profile     = sp.profile;
             cfg.layout      = sp.layout;
             cfg.k           = 64u;
             cfg.r           = 16u;
             cfg.shard_bytes = 0ULL;
-            lynx_info_t ginfo = init_abi<lynx_info_t>();
-            CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &ginfo) == LYNX_SUCCESS, sp.name);
+            lynx_info_t ginfo = lynx_info_t{};
+            CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &ginfo) == LYNX_SUCCESS, sp.name);
             const uint64_t mult = (ginfo.shard_multiple > 0ULL) ? ginfo.shard_multiple : 64ULL;
             uint64_t bound_s = (sp.s > ginfo.min_shard_bytes) ? sp.s : ginfo.min_shard_bytes;
             bound_s = ((bound_s + mult - 1ULL) / mult) * mult;
@@ -1221,22 +1216,21 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
     FixedThreadPool pool63(63u);
 
     /* ---------------------------------------------------------------------- */
-    /* BG-LX-03 & BG-LX-09: max_errors UINT32_MAX overflow & exact weight     */
+    /* BG-LX-03 & BG-LX-09: error_budget UINT32_MAX overflow & exact weight     */
     /* ---------------------------------------------------------------------- */
     {
         const uint32_t max_errs_list[] = {0u, 1u, 2u, 3u, 10u, UINT32_MAX - 2u, UINT32_MAX};
-        struct EcProf { LynxProfile prof; uint32_t k, l, r; bool has_auth_pmds; };
+        struct EcProf { lynx_profile_t prof; uint32_t k, l, r; bool has_auth_pmds; };
         const EcProf ec_profs[3] = {
-            {LYNX_LRC_MR_SUMRANK,      32u, 4u, 4u, true},
-            {LYNX_LRC_MR_SUMRANK,      12u, 2u, 2u, true},
-            {LYNX_LRC_CAUCHY_OPT_DIST, 16u, 2u, 4u, false}
+            {LYNX_PROFILE_LRC_MR_SUMRANK,      32u, 4u, 4u, true},
+            {LYNX_PROFILE_LRC_MR_SUMRANK,      12u, 2u, 2u, true},
+            {LYNX_PROFILE_LRC_CAUCHY_OPT, 16u, 2u, 4u, false}
         };
         constexpr std::size_t S = 256u;
 
         for (const auto& ep : ec_profs) {
             const uint32_t n = ep.k + ep.l + ep.r;
-            lynx_config_t cfg = init_abi<lynx_config_t>();
-            cfg.family = LYNX_CODE_LRC;
+            lynx_config_t cfg = lynx_config_t{};
             cfg.profile = ep.prof;
             cfg.layout = LYNX_LAYOUT_LINEAR;
             cfg.k = ep.k;
@@ -1244,11 +1238,11 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
             cfg.r = ep.r;
             cfg.shard_bytes = S;
 
-            lynx_info_t dinfo = init_abi<lynx_info_t>();
-            CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &dinfo) == LYNX_SUCCESS, "BG-LX-03 describe");
+            lynx_info_t dinfo = lynx_info_t{};
+            CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &dinfo) == LYNX_SUCCESS, "BG-LX-03 describe");
             AlignedBuf plan_mem(static_cast<std::size_t>(dinfo.plan_bytes));
-            LynxPlan* plan = nullptr;
-            CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.bytes, &plan) == LYNX_SUCCESS,
+            lynx_plan_t* plan = nullptr;
+            CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, plan_mem.ptr, plan_mem.bytes, &plan) == LYNX_SUCCESS,
                        "BG-LX-03 plan");
 
             std::vector<AlignedBuf> clean(n), work(n);
@@ -1263,21 +1257,21 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                     par_rw[i - ep.k] = {clean[i].ptr, S};
                 }
             }
-            lynx_need_t need_enc = init_abi<lynx_need_t>(), need_cor = init_abi<lynx_need_t>();
-            lynx_ec_t ec_probe = init_abi<lynx_ec_t>();
+            lynx_need_t need_enc = lynx_need_t{}, need_cor = lynx_need_t{};
+            lynx_ec_request_t ec_probe = lynx_ec_request_t{};
             ec_probe.mode = ep.has_auth_pmds ? LYNX_EC_AUTH_PMDS : LYNX_EC_BOUNDED_DISTANCE;
             CHECK_TRUE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &need_enc) == LYNX_SUCCESS, "BG-LX-03 req enc");
             CHECK_TRUE(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec_probe, 1u, n, &need_cor) == LYNX_SUCCESS, "BG-LX-03 req cor");
             AlignedBuf ws(need_cor.workspace_bytes > need_enc.workspace_bytes ? need_cor.workspace_bytes : need_enc.workspace_bytes);
 
-            lynx_in_t enc_in = init_abi<lynx_in_t>();
+            lynx_in_t enc_in = lynx_in_t{};
             enc_in.space = LYNX_EXACT_SLOTS;
             enc_in.buffers = data_ro.data();
             enc_in.count = ep.k;
-            lynx_out_t enc_out = init_abi<lynx_out_t>();
+            lynx_out_t enc_out = lynx_out_t{};
             enc_out.buffers = par_rw.data();
             enc_out.count = ep.l + ep.r;
-            lynx_exec_t ex = init_abi<lynx_exec_t>();
+            lynx_exec_t ex = lynx_exec_t{};
             ex.workers = 1u;
             ex.workspace = {ws.ptr, ws.bytes};
             CHECK_TRUE(lynx_encode(plan, &enc_in, &enc_out, &ex) == LYNX_SUCCESS, "BG-LX-03 encode");
@@ -1285,7 +1279,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
             lynx_hash_t sdig{};
             CHECK_TRUE(compute_stripe_digest(dinfo.wire_hash, 77ULL, 1ULL, data_ro.data(), ep.k, S, &sdig) == LYNX_SUCCESS,
                        "BG-LX-03 digest");
-            lynx_integrity_t auth = init_abi<lynx_integrity_t>();
+            lynx_integrity_t auth = lynx_integrity_t{};
             auth.scheme = LYNX_STRIPE_SHA256;
             auth.stripe_id = 77ULL;
             auth.generation = 1ULL;
@@ -1301,21 +1295,26 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                     std::memcpy(work[i].ptr, clean[i].ptr, S);
                     rw[i] = {work[i].ptr, S};
                 }
-                lynx_out_t cout = init_abi<lynx_out_t>();
+                lynx_out_t cout = lynx_out_t{};
                 cout.buffers = rw.data();
                 cout.count = n;
 
                 work[2].ptr[17] ^= 0x5Au;
-                lynx_ec_t ec_opt = init_abi<lynx_ec_t>();
+                lynx_ec_request_t ec_opt = lynx_ec_request_t{};
                 ec_opt.mode = LYNX_EC_BOUNDED_DISTANCE;
-                ec_opt.max_errors = me;
-                lynx_error_report_t rep = init_abi<lynx_error_report_t>();
+                ec_opt.error_budget = me;
+                lynx_ec_result_t rep = lynx_ec_result_t{};
                 ex.auth = &auth;
-                const LynxResult rc_bdd = lynx_correct(plan, &ec_opt, &cout, &rep, &ex);
-                CHECK_TRUE(rc_bdd == LYNX_SUCCESS, "BG-LX-03 BDD w=1 heal across all max_errors");
+                const LynxResult rc_bdd = lynx_correct_views(plan, &ec_opt, &cout, &rep, &ex);
+                if (me == 0u) {
+                    CHECK_TRUE(rc_bdd == LYNX_UNCORRECTABLE, "no silent correction with zero budget");
+                    CHECK_TRUE((work[2].ptr[17] ^ clean[2].ptr[17]) == 0x5Au, "no mutation");
+                } else {
+                    CHECK_TRUE(rc_bdd == LYNX_SUCCESS, "BG-LX-03 BDD w=1 heal across all error_budget");
                 CHECK_TRUE(rep.errors == 1u && mask_bit(rep.error_nodes, 2u),
                            "BG-LX-09 exact Hamming weight 1 reported");
                 CHECK_TRUE(std::memcmp(work[2].ptr, clean[2].ptr, S) == 0, "BG-LX-03 BDD healed exact");
+                }
 
                 for (uint32_t i = 0u; i < n; ++i) {
                     std::memcpy(work[i].ptr, clean[i].ptr, S);
@@ -1323,13 +1322,13 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                 work[0].ptr[9] ^= 0x33u;
                 work[1].ptr[9] ^= 0x77u;
                 ec_opt.mode = LYNX_EC_AUTH_PMDS;
-                ec_opt.max_errors = me;
-                lynx_error_report_t rep_auth = init_abi<lynx_error_report_t>();
-                const LynxResult rc_ap = lynx_correct(plan, &ec_opt, &cout, &rep_auth, &ex);
+                ec_opt.error_budget = me;
+                lynx_ec_result_t rep_auth = lynx_ec_result_t{};
+                const LynxResult rc_ap = lynx_correct_views(plan, &ec_opt, &cout, &rep_auth, &ex);
                 if (!ep.has_auth_pmds) {
                     CHECK_TRUE(rc_ap == LYNX_UNSUPPORTED, "BG-LX-09 frozen 308 AUTH_PMDS capability withheld");
-                } else if (me == 1u) {
-                    CHECK_TRUE(rc_ap == LYNX_UNCORRECTABLE, "BG-LX-03 max_errors=1 caps search below w=2");
+                } else if (me <= 1u) {
+                    CHECK_TRUE(rc_ap == LYNX_UNCORRECTABLE, "BG-LX-03 error_budget=1 caps search below w=2");
                     CHECK_TRUE((work[0].ptr[9] ^ clean[0].ptr[9]) == 0x33u, "BG-LX-03 0 B mutation on cap fail");
                 } else {
                     CHECK_TRUE(rc_ap == LYNX_SUCCESS, "BG-LX-03 AUTH_PMDS w=2 heal including UINT32_MAX");
@@ -1342,7 +1341,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                                "BG-LX-03 AUTH_PMDS healed exact");
                 }
 
-                if (ep.has_auth_pmds && (me == 0u || me >= 3u)) {
+                if (ep.has_auth_pmds && me >= 3u) {
                     const uint32_t g1_n0 = ep.k / ep.l;
                     for (uint32_t i = 0u; i < n; ++i) {
                         std::memcpy(work[i].ptr, clean[i].ptr, S);
@@ -1350,8 +1349,8 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                     work[0].ptr[5] ^= 0xA1u;
                     work[1].ptr[5] ^= 0xB2u;
                     work[g1_n0].ptr[5] ^= 0xC3u;
-                    lynx_error_report_t rep3 = init_abi<lynx_error_report_t>();
-                    const LynxResult rc3 = lynx_correct(plan, &ec_opt, &cout, &rep3, &ex);
+                    lynx_ec_result_t rep3 = lynx_ec_result_t{};
+                    const LynxResult rc3 = lynx_correct_views(plan, &ec_opt, &cout, &rep3, &ex);
                     CHECK_TRUE(rc3 == LYNX_SUCCESS, "BG-LX-03 AUTH_PMDS w=3 heal under UINT32_MAX");
                     CHECK_TRUE(rep3.errors == 3u, "BG-LX-09 exact w=3 reported");
                     for (uint32_t i = 0u; i < n; ++i) {
@@ -1366,8 +1365,8 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                     lynx_integrity_t forged = auth;
                     forged.expected_digest.bytes[0] ^= 0xFFu;
                     ex.auth = &forged;
-                    lynx_error_report_t rep_f = init_abi<lynx_error_report_t>();
-                    const LynxResult rcf = lynx_correct(plan, &ec_opt, &cout, &rep_f, &ex);
+                    lynx_ec_result_t rep_f = lynx_ec_result_t{};
+                    const LynxResult rcf = lynx_correct_views(plan, &ec_opt, &cout, &rep_f, &ex);
                     CHECK_TRUE(rcf == LYNX_INTEGRITY_FAILURE, "BG-LX-03 forged digest rejected");
                     CHECK_TRUE((work[0].ptr[11] ^ clean[0].ptr[11]) == 0x44u && rep_f.errors == 0u,
                                "BG-LX-03 0 B caller & report mutation on forged digest");
@@ -1423,7 +1422,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
         for (std::size_t b = 0u; b < kBatch; ++b) {
             sids[b] = b + 1ULL;
             sgens[b] = 1ULL;
-            auths[b] = init_abi<lynx_integrity_t>();
+            auths[b] = lynx_integrity_t{};
             auths[b].scheme = LYNX_STRIPE_SHA256;
             auths[b].stripe_id = sids[b];
             auths[b].generation = 1ULL;
@@ -1466,7 +1465,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                 else g[i - 18u] = sh[i].ptr;
             }
             AlignedBuf ws(lrc_workspace_bytes_mt(&pl, LRC_OP_DECODE, S, 4u));
-            lynx_exec_t bad_ex = init_abi<lynx_exec_t>();
+            lynx_exec_t bad_ex = lynx_exec_t{};
             bad_ex.workers = 4u;
             bad_ex.workspace = {ws.ptr, ws.bytes};
             bad_ex.parallel_for = &bad_worker_parallel_for;
@@ -1485,9 +1484,8 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                        "BG-LX-10 LRC repair_mt rejects bad worker ID");
         }
         {
-            lynx_config_t cfg = init_abi<lynx_config_t>();
-            cfg.family = LYNX_CODE_CLAY;
-            cfg.profile = LYNX_CLAY_SHARED16;
+            lynx_config_t cfg = lynx_config_t{};
+            cfg.profile = LYNX_PROFILE_CLAY_SHARED16;
             cfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
             cfg.k = 10u; cfg.r = 4u;
             lynx_clay::ClayEnginePlan eng{};
@@ -1502,7 +1500,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                 if (i < 10u) d[i] = sh[i].ptr; else p[i - 10u] = sh[i].ptr;
             }
             AlignedBuf ws(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, sub_b, 4u, 4u));
-            lynx_exec_t bad_ex = init_abi<lynx_exec_t>();
+            lynx_exec_t bad_ex = lynx_exec_t{};
             bad_ex.workers = 4u;
             bad_ex.workspace = {ws.ptr, ws.bytes};
             bad_ex.parallel_for = &bad_worker_parallel_for;
@@ -1518,7 +1516,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
             CHECK_TRUE(lynx_clay::clay_engine_decode_mt(&eng, er2, 2u, in2, outs, sub_b, &bad_ex, ws.ptr, ws.bytes) == LYNX_INVALID_ARGUMENT,
                        "BG-LX-10 Clay decode_mt rejects bad worker ID");
 
-            lynx_exec_t ov_ex = init_abi<lynx_exec_t>();
+            lynx_exec_t ov_ex = lynx_exec_t{};
             ov_ex.workers = 1u;
             ov_ex.workspace = {ws.ptr, ws.bytes};
             const lynx_exec_t ov_snap = ov_ex;
@@ -1531,8 +1529,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                        "BG-LX-10 Clay decode_mt serial fallback rejects *exec output overlap");
         }
         {
-            lynx_config_t cfg = init_abi<lynx_config_t>();
-            cfg.family = LYNX_CODE_WIDE;
+            lynx_config_t cfg = lynx_config_t{};
             cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
             cfg.layout = LYNX_LAYOUT_LINEAR;
             cfg.k = 64u; cfg.r = 16u; cfg.shard_bytes = 65536u;
@@ -1552,7 +1549,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
             CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes_mt(ceng, lynx::cyclic::CYCLIC_OP_DECODE_ERASURES, S, 4u, &wsb) == LYNX_SUCCESS,
                        "BG-LX-10 cyclic ws");
             AlignedBuf ws(wsb);
-            lynx_exec_t bad_ex = init_abi<lynx_exec_t>();
+            lynx_exec_t bad_ex = lynx_exec_t{};
             bad_ex.workers = 4u;
             bad_ex.workspace = {ws.ptr, ws.bytes};
             bad_ex.parallel_for = &bad_worker_parallel_for;
@@ -1605,15 +1602,15 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
             CHECK_TRUE(!sha256_update_checked(&c_ov, tail, 1u), "BG-LX-11 >2^61-1 B rejected");
         }
 
-        const LynxCpuIsa cand_isas[] = {
+        const lynx_isa_t cand_isas[] = {
             LYNX_ISA_SCALAR,
             LYNX_ISA_SSSE3,
             LYNX_ISA_AVX2,
             LYNX_ISA_AVX512,
             LYNX_ISA_NEON
         };
-        std::vector<LynxCpuIsa> host_isas;
-        for (LynxCpuIsa isa : cand_isas) {
+        std::vector<lynx_isa_t> host_isas;
+        for (lynx_isa_t isa : cand_isas) {
             if (lynx_internal::isa_is_supported(isa)) host_isas.push_back(isa);
         }
 
@@ -1634,7 +1631,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                 CHECK_TRUE(compute_leaf_digest(wh, 42ULL, gens[i], ranges[i], lbufs[i].ptr, len, &refs[i]) == LYNX_SUCCESS,
                            "BG-LX-11 scalar leaf 1..129");
             }
-            for (LynxCpuIsa isa : host_isas) {
+            for (lynx_isa_t isa : host_isas) {
                 lynx_hash_t got[16]{};
                 CHECK_TRUE(compute_leaf_digests_batch(wh, 42ULL, gens, ranges, payloads, 16u, got, isa) == LYNX_SUCCESS,
                            "BG-LX-11 batch leaf 1..129");
@@ -1657,7 +1654,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                 CHECK_TRUE(compute_leaf_digest(wh, 88ULL, gens[i], ranges[i], lbufs[i].ptr, mlen, &refs[i]) == LYNX_SUCCESS,
                            "BG-LX-11 mixed scalar leaf");
             }
-            for (LynxCpuIsa isa : host_isas) {
+            for (lynx_isa_t isa : host_isas) {
                 lynx_hash_t got[16]{};
                 CHECK_TRUE(compute_leaf_digests_batch(wh, 88ULL, gens, ranges, payloads, cnt, got, isa) == LYNX_SUCCESS,
                            "BG-LX-11 mixed batch leaf");
@@ -1683,7 +1680,7 @@ bool test_gate0_regressions(FixedThreadPool& pool4, FixedThreadPool& pool8) {
                     CHECK_TRUE(compute_stripe_digest(wh, sids[b], sgens[b], &batch_ro[b * kK], kK, sb, &refs[b]) == LYNX_SUCCESS,
                                "BG-LX-11 scalar stripe boundary");
                 }
-                for (LynxCpuIsa isa : host_isas) {
+                for (lynx_isa_t isa : host_isas) {
                     lynx_hash_t got[16]{};
                     CHECK_TRUE(compute_stripe_digests_batch(wh, sids, sgens, batch_ro, cnt, kK, sb, got, isa) == LYNX_SUCCESS,
                                "BG-LX-11 batch stripe boundary");
@@ -1705,8 +1702,7 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
      *    Y5 all 160 same-group pairs (60.625S), Y-CAT m_prime=0 parity-heavy & aligned shortcut,
      *    cross-ISA parity, 8T hoisted MT decode, and VTC residual Q_E corrupted-survivor rejection! */
     {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family  = LYNX_CODE_WIDE;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
         cfg.layout  = LYNX_LAYOUT_LINEAR;
         cfg.k       = 64u;
@@ -1734,7 +1730,7 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
                    "S2A Cyc230 encode");
 
         /* Cross-ISA encode + Y3 3/4/8-loss sub-K repair + strict logical-bytes-read check. */
-        const LynxCpuIsa cand_isas[6] = {
+        const lynx_isa_t cand_isas[6] = {
             LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2,
             LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI
         };
@@ -1744,7 +1740,7 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
             {{0u, 5u, 22u, 79u, 0u, 0u, 0u, 0u}, 4u, 496ULL},
             {{0u, 1u, 2u, 3u, 20u, 37u, 54u, 71u}, 8u, 832ULL}
         };
-        for (LynxCpuIsa isa : cand_isas) {
+        for (lynx_isa_t isa : cand_isas) {
             lynx::cyclic::CyclicEnginePlan eng{};
             if (lynx::cyclic::cyclic_engine_init(&eng, &cfg, isa) != LYNX_SUCCESS) continue;
 
@@ -1900,19 +1896,18 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
      *    C1/C2 3-/4-group frontier + 2D subpacket-split 16T MT at S = 64 KiB! */
     {
         FixedThreadPool pool16(16u);
-        struct ClaySpec { LynxProfile prof; LynxLayout lay; uint32_t k; std::size_t sub_b; };
+        struct ClaySpec { lynx_profile_t prof; LynxLayout lay; uint32_t k; std::size_t sub_b; };
         const ClaySpec specs[2] = {
-            {LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 10u, 256u}, /* S = 4 KiB shortened 10+4 */
-            {LYNX_CLAY_SHARED16, LYNX_SHARED_ROTATE, 16u, 256u}  /* S = 4 KiB Clay101 C3+C7 */
+            {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 10u, 256u}, /* S = 4 KiB shortened 10+4 */
+            {LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 256u}  /* S = 4 KiB Clay101 C3+C7 */
         };
-        const LynxCpuIsa isas[6] = {
+        const lynx_isa_t isas[6] = {
             LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2,
             LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI
         };
 
         for (const auto& sp : specs) {
-            lynx_config_t cfg = init_abi<lynx_config_t>();
-            cfg.family  = LYNX_CODE_CLAY;
+            lynx_config_t cfg = lynx_config_t{};
             cfg.profile = sp.prof;
             cfg.layout  = sp.lay;
             cfg.k       = sp.k;
@@ -1948,7 +1943,7 @@ bool test_sprint2a_regressions(FixedThreadPool& pool8) {
                 {pat0, 4u}, {pat1, 2u}, {pat2, 4u}, {pat3, 3u}, {pat4, 3u}, {pat5, 4u}
             };
 
-            for (LynxCpuIsa isa : isas) {
+            for (lynx_isa_t isa : isas) {
                 lynx_clay::ClayEnginePlan eng{};
                 if (lynx_clay::clay_engine_init(&cfg, isa, &eng) != LYNX_SUCCESS) continue;
 
@@ -2016,8 +2011,8 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
             CHECK_TRUE(compute_stripe_digest(wh, 42ULL, 7ULL, ro, 16u, kShB, &ref_dig[b]) == LYNX_SUCCESS, "C4 ref digest");
         }
         const std::size_t counts[5] = {1u, 3u, 7u, 8u, 16u};
-        const LynxCpuIsa sha_isas[4] = {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX512};
-        for (LynxCpuIsa isa : sha_isas) {
+        const lynx_isa_t sha_isas[4] = {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX512};
+        for (lynx_isa_t isa : sha_isas) {
             if (!lynx_internal::isa_is_supported(isa)) continue;
             for (std::size_t cnt : counts) {
                 Sha256StripeMbStream mb{};
@@ -2046,21 +2041,21 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
     }
     {
         for (uint32_t fam = 0u; fam < 2u; ++fam) {
-            lynx_config_t cfg = init_abi<lynx_config_t>();
+            lynx_config_t cfg = lynx_config_t{};
             const std::size_t Sc = 65536u;
             if (fam == 0) {
-                cfg.family = LYNX_CODE_CLAY; cfg.profile = LYNX_CLAY_SHARED16; cfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
+                cfg.profile = LYNX_PROFILE_CLAY_SHARED16; cfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
                 cfg.k = 16u; cfg.r = 4u; cfg.l = 0u;
             } else {
-                cfg.family = LYNX_CODE_LRC; cfg.profile = LYNX_LRC_CAUCHY_OPT_DIST; cfg.layout = LYNX_LAYOUT_LINEAR;
+                cfg.profile = LYNX_PROFILE_LRC_CAUCHY_OPT; cfg.layout = LYNX_LAYOUT_LINEAR;
                 cfg.k = 16u; cfg.r = 4u; cfg.l = 2u;
             }
             cfg.shard_bytes = Sc;
-            lynx_info_t dinfo = init_abi<lynx_info_t>();
-            CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &dinfo) == LYNX_SUCCESS, "C5 pub describe");
+            lynx_info_t dinfo = lynx_info_t{};
+            CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &dinfo) == LYNX_SUCCESS, "C5 pub describe");
             AlignedBuf pmem(static_cast<std::size_t>(dinfo.plan_bytes));
-            LynxPlan* pub = nullptr;
-            CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pub) == LYNX_SUCCESS && pub != nullptr,
+            lynx_plan_t* pub = nullptr;
+            CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pub) == LYNX_SUCCESS && pub != nullptr,
                        "C5 pub plan create");
             const uint32_t par_cnt = cfg.l + cfg.r;
             const uint32_t n = cfg.k + par_cnt;
@@ -2074,32 +2069,32 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
                 cor_rw[i] = {work[i].ptr, Sc};
                 if (i >= 16u) enc_rw[i - 16u] = {clean[i].ptr, Sc};
             }
-            lynx_need_t ne = init_abi<lynx_need_t>();
+            lynx_need_t ne = lynx_need_t{};
             CHECK_TRUE(lynx_requirements(pub, LYNX_OP_ENCODE, nullptr, nullptr, 8u, n, &ne) == LYNX_SUCCESS, "C5 req enc");
             AlignedBuf wse(ne.workspace_bytes);
-            lynx_in_t ein = init_abi<lynx_in_t>(); ein.space = LYNX_EXACT_SLOTS; ein.buffers = in_ro; ein.count = 16u;
-            lynx_out_t eout = init_abi<lynx_out_t>(); eout.buffers = enc_rw; eout.count = par_cnt;
+            lynx_in_t ein = lynx_in_t{}; ein.space = LYNX_EXACT_SLOTS; ein.buffers = in_ro; ein.count = 16u;
+            lynx_out_t eout = lynx_out_t{}; eout.buffers = enc_rw; eout.count = par_cnt;
             lynx_exec_t eex = pool8.make_exec(wse.ptr, wse.bytes);
             CHECK_TRUE(lynx_encode(pub, &ein, &eout, &eex) == LYNX_SUCCESS, "C5 pub enc");
 
             lynx_hash_t dig{};
-            lynx_info_t pinfo = init_abi<lynx_info_t>();
+            lynx_info_t pinfo = lynx_info_t{};
             CHECK_TRUE(lynx_plan_info(pub, &pinfo) == LYNX_SUCCESS, "C5 plan info");
             CHECK_TRUE(lynx_internal::integrity::compute_stripe_digest(
                            pinfo.wire_hash, 5ULL, 2ULL, in_ro, 16u, Sc, &dig) == LYNX_SUCCESS, "C5 stripe dig");
 
-            lynx_integrity_t auth = init_abi<lynx_integrity_t>();
+            lynx_integrity_t auth = lynx_integrity_t{};
             auth.scheme = LYNX_STRIPE_SHA256; auth.stripe_id = 5ULL; auth.generation = 2ULL; auth.expected_digest = dig;
 
-            lynx_ec_t ec = init_abi<lynx_ec_t>();
+            lynx_ec_request_t ec = lynx_ec_request_t{};
             ec.mode = LYNX_EC_BOUNDED_DISTANCE;
-            ec.max_errors = 0u;
+            ec.error_budget = 0u;
             ec.erased.words[0] = (1ULL << 1) | (1ULL << 17);
 
-            lynx_need_t nc8 = init_abi<lynx_need_t>();
+            lynx_need_t nc8 = lynx_need_t{};
             CHECK_TRUE(lynx_requirements(pub, LYNX_OP_CORRECT, nullptr, &ec, 8u, n, &nc8) == LYNX_SUCCESS, "C5 req cor 8T");
             AlignedBuf wsc(nc8.workspace_bytes);
-            lynx_out_t cout = init_abi<lynx_out_t>(); cout.buffers = cor_rw; cout.count = n;
+            lynx_out_t cout = lynx_out_t{}; cout.buffers = cor_rw; cout.count = n;
 
             /* (a) Pure erasures (e = 0, s = 2) with VTC auth at 8T */
             for (uint32_t i = 0u; i < n; ++i) std::memcpy(work[i].ptr, clean[i].ptr, Sc);
@@ -2107,8 +2102,8 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
             std::memset(work[17].ptr, 0xEEu, Sc);
             lynx_exec_t cex = pool8.make_exec(wsc.ptr, wsc.bytes);
             cex.auth = &auth;
-            lynx_error_report_t rep = init_abi<lynx_error_report_t>();
-            CHECK_TRUE(lynx_correct(pub, &ec, &cout, &rep, &cex) == LYNX_SUCCESS, "C5 8T lynx_correct pure erasures");
+            lynx_ec_result_t rep = lynx_ec_result_t{};
+            CHECK_TRUE(lynx_correct_views(pub, &ec, &cout, &rep, &cex) == LYNX_SUCCESS, "C5 8T lynx_correct_views pure erasures");
             CHECK_TRUE(rep.errors == 0u && rep.erasures == 2u && rep.authenticated == 1u, "C5 8T rep exact");
             for (uint32_t i = 0u; i < n; ++i) CHECK_TRUE(std::memcmp(work[i].ptr, clean[i].ptr, Sc) == 0, "C5 8T pure erasures healed");
 
@@ -2118,7 +2113,7 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
             lynx_integrity_t forged = auth;
             forged.expected_digest.bytes[31] ^= 0x01u;
             cex.auth = &forged;
-            CHECK_TRUE(lynx_correct(pub, &ec, &cout, &rep, &cex) == LYNX_INTEGRITY_FAILURE, "C5 8T forged VTC rejected");
+            CHECK_TRUE(lynx_correct_views(pub, &ec, &cout, &rep, &cex) == LYNX_INTEGRITY_FAILURE, "C5 8T forged VTC rejected");
             for (std::size_t b = 0u; b < Sc; ++b) {
                 if (work[1].ptr[b] != 0xABu || work[17].ptr[b] != 0xCDu) {
                     CHECK_TRUE(false, "C5 8T forged VTC mutated caller buffer!");
@@ -2126,14 +2121,15 @@ bool test_sprint2b_regressions(FixedThreadPool& pool8) {
                 }
             }
 
-            /* (c) 1 erasure + 1 silent corruption (e = 1, s = 1 <= d - 1, max_errors = 0) seamlessly falls back to 1T BDD! */
+            ec.error_budget = LYNX_EC_MAX_RADIUS;
+            /* (c) 1 erasure + 1 silent corruption (e = 1, s = 1 <= d - 1, full radius) seamlessly falls back to 1T BDD! */
             ec.erased.words[0] = (1ULL << 2);
             for (uint32_t i = 0u; i < n; ++i) std::memcpy(work[i].ptr, clean[i].ptr, Sc);
             std::memset(work[2].ptr, 0xEEu, Sc);
             work[9].ptr[333] ^= 0x5Au;
             cex.auth = &auth;
-            rep = init_abi<lynx_error_report_t>();
-            CHECK_TRUE(lynx_correct(pub, &ec, &cout, &rep, &cex) == LYNX_SUCCESS, "C5 8T e=1+s=1 BDD fallback");
+            rep = lynx_ec_result_t{};
+            CHECK_TRUE(lynx_correct_views(pub, &ec, &cout, &rep, &cex) == LYNX_SUCCESS, "C5 8T e=1+s=1 BDD fallback");
             CHECK_TRUE(rep.errors == 1u && rep.erasures == 1u, "C5 8T e=1+s=1 report");
             for (uint32_t i = 0u; i < n; ++i) CHECK_TRUE(std::memcmp(work[i].ptr, clean[i].ptr, Sc) == 0, "C5 8T e=1+s=1 healed");
 
@@ -2252,10 +2248,9 @@ bool stack128k_all_families_body(void*) noexcept {
     using namespace lynx_internal::lrc;
     /* 1. P1-LX-STK-01/02 (B-P1-3): Clay100 & Clay101 16+4 4-group frontier {0,4,8,12} on 128 KiB caller & 128 KiB workers! */
     for (uint32_t cidx = 0u; cidx < 2u; ++cidx) {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family  = LYNX_CODE_CLAY;
-        cfg.profile = LYNX_CLAY_SHARED16;
-        cfg.layout  = (cidx == 0u) ? LYNX_LAYOUT_LINEAR : LYNX_SHARED_ROTATE;
+        lynx_config_t cfg = lynx_config_t{};
+        cfg.profile = LYNX_PROFILE_CLAY_SHARED16;
+        cfg.layout  = (cidx == 0u) ? LYNX_LAYOUT_LINEAR : LYNX_LAYOUT_SHARED_ROTATE;
         cfg.k       = 16u;
         cfg.r       = 4u;
         lynx_clay::ClayEnginePlan eng{};
@@ -2272,7 +2267,7 @@ bool stack128k_all_families_body(void*) noexcept {
             else p_ptrs[i - 16u] = sh[i].ptr;
         }
         AlignedBuf wse(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_ENCODE, sub_b, 0u, 4u));
-        lynx_exec_t exe = init_abi<lynx_exec_t>();
+        lynx_exec_t exe = lynx_exec_t{};
         exe.workspace = {wse.ptr, wse.bytes}; exe.workers = 4u;
         exe.parallel_for = &parallel_for_128k_pthreads;
         if (lynx_clay::clay_engine_encode_mt(&eng, d_ptrs, p_ptrs, sub_b, &exe, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
@@ -2284,7 +2279,7 @@ bool stack128k_all_families_body(void*) noexcept {
         AlignedBuf o0(S), o1(S), o2(S), o3(S);
         uint8_t* outs[4] = {o0.ptr, o1.ptr, o2.ptr, o3.ptr};
         AlignedBuf wsd(lynx_clay::clay_engine_workspace_bytes_mt(&eng, lynx_clay::CLAY_ENGINE_OP_DECODE, sub_b, 4u, 4u));
-        lynx_exec_t exd = init_abi<lynx_exec_t>();
+        lynx_exec_t exd = lynx_exec_t{};
         exd.workspace = {wsd.ptr, wsd.bytes}; exd.workers = 4u;
         exd.parallel_for = &parallel_for_128k_pthreads;
         if (lynx_clay::clay_engine_decode_mt(&eng, er, 4u, in, outs, sub_b, &exd, wsd.ptr, wsd.bytes) != LYNX_SUCCESS) return false;
@@ -2295,8 +2290,7 @@ bool stack128k_all_families_body(void*) noexcept {
 
     /* 3. P1-LX-STK-05: Cyc230 compact stack verify (S=65,536, ws=64B) on 128 KiB worker stacks! */
     {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family  = LYNX_CODE_WIDE;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
         cfg.layout  = LYNX_LAYOUT_LINEAR;
         cfg.k       = 64u;
@@ -2318,7 +2312,7 @@ bool stack128k_all_families_body(void*) noexcept {
         if (lynx::cyclic::cyclic_engine_workspace_bytes_mt(eng, lynx::cyclic::CYCLIC_OP_VERIFY, S, 4u, &wsv_b) != LYNX_SUCCESS) return false;
         AlignedBuf wse(wse_b), wsv(wsv_b);
         if (lynx::cyclic::cyclic_engine_encode_mt(eng, d_ptrs, p_ptrs, S, nullptr, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
-        lynx_exec_t exv = init_abi<lynx_exec_t>();
+        lynx_exec_t exv = lynx_exec_t{};
         exv.workspace = {wsv.ptr, wsv.bytes}; exv.workers = 4u;
         exv.parallel_for = &parallel_for_128k_pthreads;
         if (lynx::cyclic::cyclic_engine_verify_stripe_mt(eng, all_ptrs, S, nullptr, &exv, wsv.ptr, wsv.bytes) != LYNX_SUCCESS) return false;
@@ -2343,7 +2337,7 @@ bool stack128k_all_families_body(void*) noexcept {
             else g_out[i - 36u] = sh[i].ptr;
         }
         AlignedBuf wse(lrc_workspace_bytes_mt(p300.get(), LRC_OP_ENCODE, S, 4u));
-        lynx_exec_t exe = init_abi<lynx_exec_t>();
+        lynx_exec_t exe = lynx_exec_t{};
         exe.workspace = {wse.ptr, wse.bytes}; exe.workers = 4u;
         exe.parallel_for = &parallel_for_128k_pthreads;
         if (lrc_encode_mt(p300.get(), kt, d_in, l_out, g_out, S, &exe, wse.ptr, wse.bytes) != LYNX_SUCCESS) return false;
@@ -2352,7 +2346,7 @@ bool stack128k_all_families_body(void*) noexcept {
         AlignedBuf r0(S), r1(S), r2(S);
         uint8_t* outs[3] = {r0.ptr, r1.ptr, r2.ptr};
         AlignedBuf wsd(lrc_workspace_bytes_mt(p300.get(), LRC_OP_DECODE, S, 4u));
-        lynx_exec_t exd = init_abi<lynx_exec_t>();
+        lynx_exec_t exd = lynx_exec_t{};
         exd.workspace = {wsd.ptr, wsd.bytes}; exd.workers = 4u;
         exd.parallel_for = &parallel_for_128k_pthreads;
         if (lrc_decode_erased_mt(p300.get(), kt, er3, 3u, dec_in, outs, S, &exd, wsd.ptr, wsd.bytes) != LYNX_SUCCESS) return false;
@@ -2360,23 +2354,22 @@ bool stack128k_all_families_body(void*) noexcept {
     }
 
     /* 5. P0-4 / P0-CARBON-01: Clay-r6 Exact-MDS Profiles 105 (SHARED16_R6) & 106 (FLAT64_R6) on 128 KiB caller + 128 KiB workers! */
-    const LynxProfile r6_profs[2] = {LYNX_PROFILE_SHARED16_R6, LYNX_PROFILE_FLAT64_R6};
+    const lynx_profile_t r6_profs[2] = {LYNX_PROFILE_SHARED16_R6, LYNX_PROFILE_FLAT64_R6};
     for (uint32_t pidx = 0u; pidx < 2u; ++pidx) {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family      = LYNX_CODE_CLAY;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile     = r6_profs[pidx];
-        cfg.layout      = (r6_profs[pidx] == LYNX_PROFILE_SHARED16_R6) ? LYNX_SHARED_ROTATE : LYNX_LAYOUT_LINEAR;
+        cfg.layout      = (r6_profs[pidx] == LYNX_PROFILE_SHARED16_R6) ? LYNX_LAYOUT_SHARED_ROTATE : LYNX_LAYOUT_LINEAR;
         cfg.k           = 10u;
         cfg.r           = 6u;
         cfg.l           = 0u;
         cfg.shard_bytes = 32768u;
         constexpr std::size_t S = 32768u;
 
-        lynx_info_t info = init_abi<lynx_info_t>();
-        if (lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) != LYNX_SUCCESS) return false;
+        lynx_info_t info = lynx_info_t{};
+        if (lynx_describe(&cfg, LYNX_ISA_AUTO, &info) != LYNX_SUCCESS) return false;
         AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
-        LynxPlan* plan = nullptr;
-        if (lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &plan) != LYNX_SUCCESS || plan == nullptr) {
+        lynx_plan_t* plan = nullptr;
+        if (lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &plan) != LYNX_SUCCESS || plan == nullptr) {
             return false;
         }
 
@@ -2393,30 +2386,30 @@ bool stack128k_all_families_body(void*) noexcept {
         }
 
         /* 4T encode + 4T verify on 128 KiB pthreads */
-        lynx_need_t ne = init_abi<lynx_need_t>();
+        lynx_need_t ne = lynx_need_t{};
         if (lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 4u, 16u, &ne) != LYNX_SUCCESS) {
             lynx_plan_destroy(plan); return false;
         }
         AlignedBuf wse(ne.workspace_bytes);
-        lynx_in_t ein = init_abi<lynx_in_t>(); ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro; ein.count = 10u;
-        lynx_out_t eout = init_abi<lynx_out_t>(); eout.buffers = p_rw; eout.count = 6u;
-        lynx_exec_t ex = init_abi<lynx_exec_t>();
+        lynx_in_t ein = lynx_in_t{}; ein.space = LYNX_EXACT_SLOTS; ein.buffers = d_ro; ein.count = 10u;
+        lynx_out_t eout = lynx_out_t{}; eout.buffers = p_rw; eout.count = 6u;
+        lynx_exec_t ex = lynx_exec_t{};
         ex.workspace = {wse.ptr, wse.bytes};
         ex.workers = 4u;
         ex.parallel_for = &parallel_for_128k_pthreads;
         if (lynx_encode(plan, &ein, &eout, &ex) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
 
-        lynx_need_t nv = init_abi<lynx_need_t>();
+        lynx_need_t nv = lynx_need_t{};
         if (lynx_requirements(plan, LYNX_OP_VERIFY, nullptr, nullptr, 4u, 16u, &nv) != LYNX_SUCCESS) {
             lynx_plan_destroy(plan); return false;
         }
         AlignedBuf wsv(nv.workspace_bytes);
-        lynx_in_t vin = init_abi<lynx_in_t>(); vin.space = LYNX_EXACT_SLOTS; vin.buffers = all_ro; vin.count = 16u;
+        lynx_in_t vin = lynx_in_t{}; vin.space = LYNX_EXACT_SLOTS; vin.buffers = all_ro; vin.count = 16u;
         ex.workspace = {wsv.ptr, wsv.bytes};
         if (lynx_verify(plan, &vin, &ex) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
 
         /* 4T 1-loss, 2-loss (fast & fallback), and 6-loss repair on 128 KiB pthreads */
-        lynx_need_t nw = init_abi<lynx_need_t>();
+        lynx_need_t nw = lynx_need_t{};
         if (lynx_requirements(plan, LYNX_OP_REPAIR, nullptr, nullptr, 4u, 16u, &nw) != LYNX_SUCCESS) {
             lynx_plan_destroy(plan); return false;
         }
@@ -2431,7 +2424,7 @@ bool stack128k_all_families_body(void*) noexcept {
         const LynxRepairMode methods[4] = {LYNX_SINGLE, LYNX_PAIR, LYNX_PAIR, LYNX_FULL};
 
         for (uint32_t ci = 0u; ci < 4u; ++ci) {
-            lynx_repair_request_t req = init_abi<lynx_repair_request_t>();
+            lynx_repair_request_t req = lynx_repair_request_t{};
             req.method    = methods[ci];
             req.objective = LYNX_MIN_BYTES;
             req.trust     = LYNX_TRUST_INPUTS;
@@ -2440,18 +2433,15 @@ bool stack128k_all_families_body(void*) noexcept {
                 req.unavailable.words[0] |= (UINT64_C(1) << nd);
                 req.wanted.words[0]      |= (UINT64_C(1) << nd);
             }
-            lynx_build_t bnd = init_abi<lynx_build_t>();
-            bnd.mode = LYNX_BOUND;
-            if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+            lynx_repair_sizes_t bnd{};
+            if (lynx_repair_sizes(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
             AlignedBuf stm(bnd.storage_bytes), scm(bnd.scratch_bytes);
-            bnd.mode = LYNX_BUILD;
-            bnd.storage = {stm.ptr, stm.bytes};
-            bnd.scratch = {scm.ptr, scm.bytes};
-            if (lynx_plan_repair(plan, &req, nullptr, &bnd) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
+            lynx_schedule_t* bnd_plan = nullptr;
+            if (lynx_prepare_repair(plan, &req, nullptr, stm.ptr, stm.bytes, scm.ptr, scm.bytes, &bnd_plan) != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
 
-            lynx_io_info_t ioi = init_abi<lynx_io_info_t>();
-            if (lynx_io_plan_info(bnd.plan, &ioi) != LYNX_SUCCESS) {
-                lynx_io_plan_destroy(bnd.plan); lynx_plan_destroy(plan); return false;
+            lynx_schedule_info_t ioi = lynx_schedule_info_t{};
+            if (lynx_schedule_info(bnd_plan, &ioi) != LYNX_SUCCESS) {
+                lynx_schedule_destroy(bnd_plan); lynx_plan_destroy(plan); return false;
             }
             std::vector<lynx_ro_t> sro(ioi.source_count);
             for (std::size_t s = 0u; s < ioi.source_count; ++s) {
@@ -2461,17 +2451,17 @@ bool stack128k_all_families_body(void*) noexcept {
             std::vector<AlignedBuf> outb(cnts[ci]);
             lynx_rw_t outrw[6]{};
             for (uint32_t j = 0u; j < cnts[ci]; ++j) {
-                if (!outb[j].alloc(S)) { lynx_io_plan_destroy(bnd.plan); lynx_plan_destroy(plan); return false; }
+                if (!outb[j].alloc(S)) { lynx_schedule_destroy(bnd_plan); lynx_plan_destroy(plan); return false; }
                 outrw[j] = {outb[j].ptr, S};
             }
-            lynx_in_t rin = init_abi<lynx_in_t>();
+            lynx_in_t rin = lynx_in_t{};
             rin.space = LYNX_SOURCE_SLOTS; rin.buffers = sro.data(); rin.count = sro.size();
             rin.binding = &ioi.binding_hash;
-            lynx_out_t rout = init_abi<lynx_out_t>();
+            lynx_out_t rout = lynx_out_t{};
             rout.buffers = outrw; rout.count = cnts[ci];
             ex.workspace = {wsr.ptr, wsr.bytes};
-            const LynxResult rrc = lynx_repair_from_slices(plan, bnd.plan, &rin, &rout, &ex);
-            lynx_io_plan_destroy(bnd.plan);
+            const LynxResult rrc = lynx_repair_from_slices(plan, bnd_plan, &rin, &rout, &ex);
+            lynx_schedule_destroy(bnd_plan);
             if (rrc != LYNX_SUCCESS) { lynx_plan_destroy(plan); return false; }
             for (uint32_t j = 0u; j < cnts[ci]; ++j) {
                 if (std::memcmp(outb[j].ptr, sh[cases[ci][j]].ptr, S) != 0) {
@@ -2481,10 +2471,11 @@ bool stack128k_all_families_body(void*) noexcept {
         }
 
         /* BDD silent corruption + erasure healing on 128 KiB caller stack */
-        lynx_ec_t ec = init_abi<lynx_ec_t>();
+        lynx_ec_request_t ec = lynx_ec_request_t{};
         ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+        ec.error_budget = LYNX_EC_MAX_RADIUS;
         ec.erased.words[0] = (UINT64_C(1) << 0) | (UINT64_C(1) << 11);
-        lynx_need_t nc = init_abi<lynx_need_t>();
+        lynx_need_t nc = lynx_need_t{};
         if (lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, 16u, &nc) != LYNX_SUCCESS) {
             lynx_plan_destroy(plan); return false;
         }
@@ -2499,11 +2490,11 @@ bool stack128k_all_families_body(void*) noexcept {
         std::memset(cwork[0].ptr, 0xEE, S);
         std::memset(cwork[11].ptr, 0xEE, S);
         cwork[5].ptr[137] ^= 0x5Au;
-        lynx_out_t cnodes = init_abi<lynx_out_t>(); cnodes.buffers = crw; cnodes.count = 16u;
-        lynx_error_report_t crep = init_abi<lynx_error_report_t>();
-        lynx_exec_t cex = init_abi<lynx_exec_t>();
+        lynx_out_t cnodes = lynx_out_t{}; cnodes.buffers = crw; cnodes.count = 16u;
+        lynx_ec_result_t crep = lynx_ec_result_t{};
+        lynx_exec_t cex = lynx_exec_t{};
         cex.workers = 1u; cex.workspace = {wsc.ptr, wsc.bytes};
-        if (lynx_correct(plan, &ec, &cnodes, &crep, &cex) != LYNX_SUCCESS || crep.errors != 1u || crep.erasures != 2u) {
+        if (lynx_correct_views(plan, &ec, &cnodes, &crep, &cex) != LYNX_SUCCESS || crep.errors != 1u || crep.erasures != 2u) {
             lynx_plan_destroy(plan); return false;
         }
         for (uint32_t i = 0u; i < 16u; ++i) {
@@ -2543,27 +2534,26 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
     using namespace lynx_internal::lrc;
     using namespace lynx_internal::integrity;
 
-    const LynxCpuIsa isas[6] = {
+    const lynx_isa_t isas[6] = {
         LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2,
         LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI
     };
 
     /* 1. A-P1-1: Profile 300 wide geometry (40+2+2) describe + plan_create + encode/repair parity & 16+1+4 non-mutation! */
     {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family      = LYNX_CODE_LRC;
-        cfg.profile     = LYNX_LRC_MR_SUMRANK;
+        lynx_config_t cfg = lynx_config_t{};
+        cfg.profile     = LYNX_PROFILE_LRC_MR_SUMRANK;
         cfg.layout      = LYNX_LAYOUT_LINEAR;
         cfg.k           = 40u;
         cfg.l           = 2u;
         cfg.r           = 2u;
         cfg.shard_bytes = 4096u;
 
-        lynx_info_t info = init_abi<lynx_info_t>();
-        CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "A-P1-1 40+2+2 describe");
+        lynx_info_t info = lynx_info_t{};
+        CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "A-P1-1 40+2+2 describe");
         AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
-        LynxPlan* plan = nullptr;
-        CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &plan) == LYNX_SUCCESS && plan != nullptr,
+        lynx_plan_t* plan = nullptr;
+        CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &plan) == LYNX_SUCCESS && plan != nullptr,
                    "A-P1-1 40+2+2 lynx_plan_create");
 
         std::vector<AlignedBuf> sh(44u);
@@ -2575,19 +2565,19 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             in_ro[i] = {sh[i].ptr, 4096u};
             if (i >= 40u) par_rw[i - 40u] = {sh[i].ptr, 4096u};
         }
-        lynx_need_t ne = init_abi<lynx_need_t>();
+        lynx_need_t ne = lynx_need_t{};
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 44u, &ne) == LYNX_SUCCESS, "A-P1-1 req enc");
         AlignedBuf wse(ne.workspace_bytes);
-        lynx_in_t ein = init_abi<lynx_in_t>(); ein.space = LYNX_EXACT_SLOTS; ein.buffers = in_ro; ein.count = 40u;
-        lynx_out_t eout = init_abi<lynx_out_t>(); eout.buffers = par_rw; eout.count = 4u;
-        lynx_exec_t eex = init_abi<lynx_exec_t>(); eex.workspace = {wse.ptr, wse.bytes}; eex.workers = 1u;
+        lynx_in_t ein = lynx_in_t{}; ein.space = LYNX_EXACT_SLOTS; ein.buffers = in_ro; ein.count = 40u;
+        lynx_out_t eout = lynx_out_t{}; eout.buffers = par_rw; eout.count = 4u;
+        lynx_exec_t eex = lynx_exec_t{}; eex.workspace = {wse.ptr, wse.bytes}; eex.workers = 1u;
         CHECK_TRUE(lynx_encode(plan, &ein, &eout, &eex) == LYNX_SUCCESS, "A-P1-1 40+2+2 encode");
 
-        lynx_ec_t ec = init_abi<lynx_ec_t>();
+        lynx_ec_request_t ec = lynx_ec_request_t{};
         ec.mode = LYNX_EC_BOUNDED_DISTANCE;
-        ec.max_errors = 0u;
+        ec.error_budget = LYNX_EC_MAX_RADIUS;
         ec.erased.words[0] = (1ULL << 0) | (1ULL << 19) | (1ULL << 25); /* 2 in group 0 + 1 in group 1! */
-        lynx_need_t nr = init_abi<lynx_need_t>();
+        lynx_need_t nr = lynx_need_t{};
         CHECK_TRUE(lynx_requirements(plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, 44u, &nr) == LYNX_SUCCESS, "A-P1-1 req cor");
         AlignedBuf wsr(nr.workspace_bytes);
         std::vector<AlignedBuf> work(44u);
@@ -2600,10 +2590,10 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         std::memset(work[0].ptr, 0xEEu, 4096u);
         std::memset(work[19].ptr, 0xEEu, 4096u);
         std::memset(work[25].ptr, 0xEEu, 4096u);
-        lynx_out_t cout = init_abi<lynx_out_t>(); cout.buffers = cor_rw; cout.count = 44u;
-        lynx_exec_t rex = init_abi<lynx_exec_t>(); rex.workspace = {wsr.ptr, wsr.bytes}; rex.workers = 1u;
-        lynx_error_report_t rep = init_abi<lynx_error_report_t>();
-        CHECK_TRUE(lynx_correct(plan, &ec, &cout, &rep, &rex) == LYNX_SUCCESS, "A-P1-1 40+2+2 correct");
+        lynx_out_t cout = lynx_out_t{}; cout.buffers = cor_rw; cout.count = 44u;
+        lynx_exec_t rex = lynx_exec_t{}; rex.workspace = {wsr.ptr, wsr.bytes}; rex.workers = 1u;
+        lynx_ec_result_t rep = lynx_ec_result_t{};
+        CHECK_TRUE(lynx_correct_views(plan, &ec, &cout, &rep, &rex) == LYNX_SUCCESS, "A-P1-1 40+2+2 correct");
         CHECK_TRUE(std::memcmp(work[0].ptr, sh[0].ptr, 4096u) == 0 &&
                    std::memcmp(work[19].ptr, sh[19].ptr, 4096u) == 0 &&
                    std::memcmp(work[25].ptr, sh[25].ptr, 4096u) == 0,
@@ -2633,8 +2623,8 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         fill_prng(lane0, sizeof(lane0), 0x101ULL);
         fill_prng(lane1, sizeof(lane1), 0x102ULL);
 
-        const LynxCpuIsa sha_isas[4] = {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX512};
-        for (LynxCpuIsa isa : sha_isas) {
+        const lynx_isa_t sha_isas[4] = {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX512};
+        for (lynx_isa_t isa : sha_isas) {
             if (!lynx_internal::isa_is_supported(isa)) continue;
 
             /* (a) Null active lane pointer rejected without mutating out_digests */
@@ -2700,8 +2690,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
 
     /* 3. B-P1-2: Cyc230 1,024 B shard ({0,17}, dd_mode==3) with 0xA5-poisoned workspace across SCALAR and all live ISAs! */
     {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family  = LYNX_CODE_WIDE;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
         cfg.layout  = LYNX_LAYOUT_LINEAR;
         cfg.k       = 64u;
@@ -2725,7 +2714,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         CHECK_TRUE(lynx::cyclic::cyclic_engine_encode(eng_sc, d_ptrs, p_ptrs, S, wse.ptr, wse.bytes) == LYNX_SUCCESS, "B-P1-2 enc");
 
         const uint32_t er[2] = {0u, 17u};
-        for (LynxCpuIsa isa : isas) {
+        for (lynx_isa_t isa : isas) {
             lynx::cyclic::CyclicEnginePlan eng{};
             if (lynx::cyclic::cyclic_engine_init(&eng, &cfg, isa) != LYNX_SUCCESS) continue;
             std::memset(wsd.ptr, 0xA5u, wsd.bytes); /* Poison full workspace including [n_st, soa_stride) padding! */
@@ -2763,7 +2752,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         for (uint32_t r = 0u; r < 4u; ++r) { g_ref[r].alloc(kBytes); gr_ptrs[r] = g_ref[r].ptr; }
         kt_sc->gf8_lrc_fused_encode(mat, 4u, 2u, gsz_wide, d_ptrs, lr_ptrs, gr_ptrs, kBytes, false);
 
-        for (LynxCpuIsa isa : isas) {
+        for (lynx_isa_t isa : isas) {
             if (!lynx_internal::isa_is_supported(isa)) continue;
             const auto* kti = lynx_internal::kernel_table_for_isa(isa);
             AlignedBuf lg[3], gg[5];
@@ -2830,8 +2819,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
 
     /* 5. B-P1-6 + B-P2-7: Direct Cyclic & Clay MT serial-fallback *exec overlap preflight! */
     {
-        lynx_config_t ccfg = init_abi<lynx_config_t>();
-        ccfg.family  = LYNX_CODE_WIDE;
+        lynx_config_t ccfg = lynx_config_t{};
         ccfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
         ccfg.layout  = LYNX_LAYOUT_LINEAR;
         ccfg.k       = 64u;
@@ -2851,7 +2839,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         CHECK_TRUE(lynx::cyclic::cyclic_engine_workspace_bytes(ceng, lynx::cyclic::CYCLIC_OP_VERIFY, S, &wsv_b) == LYNX_SUCCESS, "B-P1-6 wsv");
         AlignedBuf wsd(wsd_b), wsv(wsv_b);
 
-        lynx_exec_t ex1 = init_abi<lynx_exec_t>();
+        lynx_exec_t ex1 = lynx_exec_t{};
         ex1.workspace = {wsd.ptr, wsd.bytes}; ex1.workers = 1u; /* Serial fallback! */
         const uint32_t er1[1] = {0u};
         CHECK_TRUE(lynx::cyclic::cyclic_engine_decode_mt(ceng, io, er1, 1u, S, LYNX_EC_BOUNDED_DISTANCE, false, nullptr, &ex1, wsd.ptr, wsd.bytes, nullptr, &ex1.workers) == LYNX_OVERLAP,
@@ -2860,15 +2848,15 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
 
         AlignedBuf wsv_big(wsv_b + 256u);
         auto* ex_in_wsv = reinterpret_cast<lynx_exec_t*>(wsv_big.ptr);
-        *ex_in_wsv = init_abi<lynx_exec_t>();
+        *ex_in_wsv = lynx_exec_t{};
         ex_in_wsv->workspace = {wsv_big.ptr, wsv_big.bytes};
         ex_in_wsv->workers   = 1u; /* Serial fallback with *exec overlapping writable workspace! */
         CHECK_TRUE(lynx::cyclic::cyclic_engine_verify_stripe_mt(ceng, ro, S, nullptr, ex_in_wsv, wsv_big.ptr, wsv_big.bytes) == LYNX_OVERLAP,
                    "B-P1-6 verify_stripe_mt workers=1 rejects workspace overlapping *exec");
 
         /* B-P2-7: clay_engine_verify_stripe_mt short-subpacket serial fallback rejects *exec overlapping workspace! */
-        lynx_config_t clcfg = init_abi<lynx_config_t>();
-        clcfg.family = LYNX_CODE_CLAY; clcfg.profile = LYNX_CLAY_SHARED16; clcfg.layout = LYNX_SHARED_ROTATE;
+        lynx_config_t clcfg = lynx_config_t{};
+        clcfg.profile = LYNX_PROFILE_CLAY_SHARED16; clcfg.layout = LYNX_LAYOUT_SHARED_ROTATE;
         clcfg.k = 10u; clcfg.r = 4u;
         lynx_clay::ClayEnginePlan cleng{};
         CHECK_TRUE(lynx_clay::clay_engine_init(&clcfg, LYNX_ISA_AUTO, &cleng) == LYNX_SUCCESS, "B-P2-7 clay init");
@@ -2888,8 +2876,8 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         /* (a) B-P1-7 & A-P2-04: Clay101 10+4 erased {0,4} at kSub101=512 (>= 128 B MT threshold!), survivor node 1 plane 15 lane 0 = 0x01! */
         constexpr std::size_t kSub101 = 512u;
         constexpr std::size_t kS101   = 16u * kSub101;
-        lynx_config_t cfg101 = init_abi<lynx_config_t>();
-        cfg101.family = LYNX_CODE_CLAY; cfg101.profile = LYNX_CLAY_SHARED16; cfg101.layout = LYNX_SHARED_ROTATE;
+        lynx_config_t cfg101 = lynx_config_t{};
+        cfg101.profile = LYNX_PROFILE_CLAY_SHARED16; cfg101.layout = LYNX_LAYOUT_SHARED_ROTATE;
         cfg101.k = 10u; cfg101.r = 4u; cfg101.shard_bytes = kS101;
         lynx_clay::ClayPlan ref101{};
         CHECK_TRUE(lynx_clay::clay_plan_init(&cfg101, &ref101) == LYNX_SUCCESS, "B-P1-7 ref101 init");
@@ -2905,7 +2893,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         CHECK_TRUE(lynx_clay::clay_decode_erased(&ref101, er101, 2u, in101, r_outs101, kSub101, rws101.ptr, rws101.bytes) == LYNX_SUCCESS,
                    "B-P1-7 ref101 decode");
 
-        for (LynxCpuIsa isa : isas) {
+        for (lynx_isa_t isa : isas) {
             lynx_clay::ClayEnginePlan eng{};
             if (lynx_clay::clay_engine_init(&cfg101, isa, &eng) != LYNX_SUCCESS) continue;
             AlignedBuf eo0(kS101), eo1(kS101);
@@ -2940,19 +2928,17 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
     /* 8. Wave-1 R2 P1-1 & P1-2: Poisoned (0xA5) non-zeroed schedule MT LOCAL_XOR_1LOSS & GLOBAL_ROW_1LOSS
      *    plus exact-sized (256..4098 B) LRC300/LRC301(32,4,4) encode boundary checks under ASan/UBSan. */
     {
-        for (LynxProfile prof : {LYNX_LRC_MR_SUMRANK, LYNX_LRC_CAUCHY_OPT_DIST}) {
+        for (lynx_profile_t prof : {LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_PROFILE_LRC_CAUCHY_OPT}) {
             lynx_config_t cfg{};
-            cfg.struct_size = sizeof(cfg);
-            cfg.family      = LYNX_CODE_LRC;
             cfg.profile     = prof;
             cfg.layout      = LYNX_LAYOUT_LINEAR;
             cfg.k = 16u; cfg.r = 4u; cfg.l = 2u; cfg.shard_bytes = 65536u;
 
-            lynx_info_t info{}; info.struct_size = sizeof(info);
-            CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 describe");
+            lynx_info_t info{};
+            CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 describe");
             AlignedBuf pmem(info.plan_bytes);
-            LynxPlan* pl = nullptr;
-            CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
+            lynx_plan_t* pl = nullptr;
+            CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
                        "W1-R2 plan_create");
 
             const uint32_t n = info.n;
@@ -2966,73 +2952,67 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             for (uint32_t i = 0u; i < cfg.k; ++i) dro[i] = {sh[i].data(), 65536u};
             for (uint32_t i = 0u; i < par; ++i)   prw[i] = {sh[cfg.k + i].data(), 65536u};
 
-            lynx_need_t en{}; en.struct_size = sizeof(en);
+            lynx_need_t en{};
             CHECK_TRUE(lynx_requirements(pl, LYNX_OP_ENCODE, nullptr, nullptr, 8u, n, &en) == LYNX_SUCCESS, "W1-R2 enc req");
             AlignedBuf ews(en.workspace_bytes ? en.workspace_bytes : 64u);
             lynx_exec_t eex = pool8.make_exec(ews.ptr, ews.bytes);
-            lynx_in_t ein{sizeof(ein), LYNX_EXACT_SLOTS, dro.data(), cfg.k, nullptr, 0u, nullptr};
-            lynx_out_t eout{sizeof(eout), 0u, prw.data(), par, nullptr, 0u};
+            lynx_in_t ein{0u, LYNX_EXACT_SLOTS, dro.data(), cfg.k, nullptr, 0u, nullptr};
+            lynx_out_t eout{0u, 0u, prw.data(), par, nullptr, 0u};
             CHECK_TRUE(lynx_encode(pl, &ein, &eout, &eex) == LYNX_SUCCESS, "W1-R2 8T encode");
 
             /* Test both LOCAL_XOR_1LOSS (node 0) and GLOBAL_ROW_1LOSS (node k+l = 18) with 0xA5-poisoned storage! */
             for (uint32_t fnode : {0u, 18u}) {
                 lynx_repair_request_t rreq{};
-                rreq.struct_size = sizeof(rreq);
                 rreq.objective   = LYNX_MIN_BYTES;
                 rreq.trust       = LYNX_TRUST_INPUTS;
-                rreq.route       = LYNX_DIRECT;
                 rreq.unavailable.words[0] = (1ULL << fnode);
                 rreq.wanted.words[0]      = (1ULL << fnode);
 
-                lynx_build_t b{}; b.struct_size = sizeof(b); b.mode = LYNX_BOUND;
-                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, "W1-R2 BOUND");
+                lynx_repair_sizes_t b{};
+                CHECK_TRUE(lynx_repair_sizes(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, "W1-R2 BOUND");
                 AlignedBuf sc(b.scratch_bytes ? b.scratch_bytes : 64u);
                 std::memset(sc.ptr, 0xA5, sc.bytes);
-                b.mode = LYNX_MEASURE; b.scratch = {sc.ptr, b.scratch_bytes};
-                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, "W1-R2 MEASURE");
                 AlignedBuf st(b.storage_bytes ? b.storage_bytes : 64u);
                 std::memset(st.ptr, 0xA5, st.bytes); /* Non-zeroed poisoned schedule storage! */
                 std::memset(sc.ptr, 0x5A, sc.bytes);
-                b.mode = LYNX_BUILD; b.storage = {st.ptr, b.storage_bytes};
-                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS && b.plan != nullptr, "W1-R2 BUILD");
+                lynx_schedule_t* b_plan = nullptr;
+                CHECK_TRUE(lynx_prepare_repair(pl, &rreq, nullptr, st.ptr, b.storage_bytes, sc.ptr, b.scratch_bytes, &b_plan) == LYNX_SUCCESS && b_plan != nullptr, "W1-R2 BUILD");
 
-                lynx_io_info_t io{}; io.struct_size = sizeof(io);
-                CHECK_TRUE(lynx_io_plan_info(b.plan, &io) == LYNX_SUCCESS, "W1-R2 io_plan_info");
+                lynx_schedule_info_t io{};
+                CHECK_TRUE(lynx_schedule_info(b_plan, &io) == LYNX_SUCCESS, "W1-R2 io_plan_info");
                 std::vector<lynx_ro_t> sro(io.source_count);
                 for (std::size_t s = 0u; s < io.source_count; ++s) {
                     sro[s] = {sh[io.sources[s].node].data() + io.sources[s].off, static_cast<std::size_t>(io.sources[s].len)};
                 }
                 std::vector<uint8_t> rec(65536u, 0xEEu);
                 lynx_rw_t rrw{rec.data(), 65536u};
-                lynx_need_t rn{}; rn.struct_size = sizeof(rn);
-                CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, b.plan, nullptr, 8u, io.source_count + 1u, &rn) == LYNX_SUCCESS,
+                lynx_need_t rn{};
+                CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, b_plan, nullptr, 8u, io.source_count + 1u, &rn) == LYNX_SUCCESS,
                            "W1-R2 rep req");
                 AlignedBuf rws(rn.workspace_bytes ? rn.workspace_bytes : 64u);
                 std::memset(rws.ptr, 0xA5, rws.bytes);
                 lynx_exec_t rex = pool8.make_exec(rws.ptr, rws.bytes);
-                lynx_in_t rin{sizeof(rin), LYNX_SOURCE_SLOTS, sro.data(), sro.size(), nullptr, 0u, &io.binding_hash};
-                lynx_out_t rout{sizeof(rout), 0u, &rrw, 1u, nullptr, 0u};
-                CHECK_TRUE(lynx_repair_from_slices(pl, b.plan, &rin, &rout, &rex) == LYNX_SUCCESS, "W1-R2 poisoned 8T repair");
+                lynx_in_t rin{0u, LYNX_SOURCE_SLOTS, sro.data(), sro.size(), nullptr, 0u, &io.binding_hash};
+                lynx_out_t rout{0u, 0u, &rrw, 1u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(pl, b_plan, &rin, &rout, &rex) == LYNX_SUCCESS, "W1-R2 poisoned 8T repair");
                 CHECK_TRUE(rec == sh[fnode], "W1-R2 poisoned 8T repair bit-exact");
-                lynx_io_plan_destroy(b.plan);
+                lynx_schedule_destroy(b_plan);
             }
             lynx_plan_destroy(pl);
         }
 
         /* Exact-sized heap buffers (256 B, 640 B, 896 B, 4160 B non-256B tail) for P1-1 prefetch bounds! */
-        for (LynxProfile prof : {LYNX_LRC_MR_SUMRANK, LYNX_LRC_CAUCHY_OPT_DIST}) {
+        for (lynx_profile_t prof : {LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_PROFILE_LRC_CAUCHY_OPT}) {
             for (std::size_t sb : {std::size_t{256u}, std::size_t{640u}, std::size_t{896u}, std::size_t{4160u}}) {
                 lynx_config_t cfg{};
-                cfg.struct_size = sizeof(cfg);
-                cfg.family      = LYNX_CODE_LRC;
                 cfg.profile     = prof;
                 cfg.layout      = LYNX_LAYOUT_LINEAR;
                 cfg.k = 32u; cfg.r = 4u; cfg.l = 4u; cfg.shard_bytes = sb;
-                lynx_info_t info{}; info.struct_size = sizeof(info);
-                CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 exact describe");
+                lynx_info_t info{};
+                CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 exact describe");
                 AlignedBuf pmem(info.plan_bytes);
-                LynxPlan* pl = nullptr;
-                CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
+                lynx_plan_t* pl = nullptr;
+                CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
                            "W1-R2 exact plan");
                 std::vector<std::vector<uint8_t>> dsh(32u), psh(8u);
                 std::vector<lynx_ro_t> dro(32u);
@@ -3045,12 +3025,12 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     psh[i].resize(sb, 0xCCu);
                     prw[i] = {psh[i].data(), sb};
                 }
-                lynx_need_t en{}; en.struct_size = sizeof(en);
+                lynx_need_t en{};
                 CHECK_TRUE(lynx_requirements(pl, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 40u, &en) == LYNX_SUCCESS, "W1-R2 exact req");
                 AlignedBuf ews(en.workspace_bytes ? en.workspace_bytes : 64u);
-                lynx_exec_t eex{}; eex.struct_size = sizeof(eex); eex.workers = 1u; eex.workspace = {ews.ptr, ews.bytes};
-                lynx_in_t ein{sizeof(ein), LYNX_EXACT_SLOTS, dro.data(), 32u, nullptr, 0u, nullptr};
-                lynx_out_t eout{sizeof(eout), 0u, prw.data(), 8u, nullptr, 0u};
+                lynx_exec_t eex{}; eex.workers = 1u; eex.workspace = {ews.ptr, ews.bytes};
+                lynx_in_t ein{0u, LYNX_EXACT_SLOTS, dro.data(), 32u, nullptr, 0u, nullptr};
+                lynx_out_t eout{0u, 0u, prw.data(), 8u, nullptr, 0u};
                 CHECK_TRUE(lynx_encode(pl, &ein, &eout, &eex) == LYNX_SUCCESS, "W1-R2 exact encode");
                 lynx_plan_destroy(pl);
             }
@@ -3071,9 +3051,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         };
         for (const R3LrcCase& tc : r3_cases) {
             lynx_config_t cfg{};
-            cfg.struct_size = sizeof(cfg);
-            cfg.family      = LYNX_CODE_LRC;
-            cfg.profile     = LYNX_LRC_MR_SUMRANK;
+            cfg.profile     = LYNX_PROFILE_LRC_MR_SUMRANK;
             cfg.layout      = LYNX_LAYOUT_LINEAR;
             cfg.k = tc.k; cfg.l = tc.l; cfg.r = tc.r; cfg.shard_bytes = tc.sb;
 
@@ -3089,36 +3067,36 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             }
             std::vector<lynx_ro_t> dro(tc.k);
             for (uint32_t idx = 0u; idx < tc.k; ++idx) dro[idx] = {sh[idx].data(), tc.sb};
-            lynx_in_t ein{sizeof(ein), LYNX_EXACT_SLOTS, dro.data(), tc.k, nullptr, 0u, nullptr};
+            lynx_in_t ein{0u, LYNX_EXACT_SLOTS, dro.data(), tc.k, nullptr, 0u, nullptr};
 
             /* Reference scalar 1T encode */
-            lynx_info_t info_sc{}; info_sc.struct_size = sizeof(info_sc);
-            CHECK_TRUE(lynx_describe(&cfg, nullptr, LYNX_ISA_SCALAR, &info_sc) == LYNX_SUCCESS, tc.label);
+            lynx_info_t info_sc{};
+            CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_SCALAR, &info_sc) == LYNX_SUCCESS, tc.label);
             AlignedBuf pmem_sc(info_sc.plan_bytes);
-            LynxPlan* pl_sc = nullptr;
-            CHECK_TRUE(lynx_plan_create(&cfg, nullptr, LYNX_ISA_SCALAR, pmem_sc.ptr, pmem_sc.bytes, &pl_sc) == LYNX_SUCCESS, tc.label);
+            lynx_plan_t* pl_sc = nullptr;
+            CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_SCALAR, pmem_sc.ptr, pmem_sc.bytes, &pl_sc) == LYNX_SUCCESS, tc.label);
             std::vector<std::vector<uint8_t>> ref_p(tc.l + tc.r, std::vector<uint8_t>(tc.sb, 0xEEu));
             std::vector<lynx_rw_t> prw1(tc.l + tc.r);
             for (uint32_t idx = 0u; idx < tc.l + tc.r; ++idx) prw1[idx] = {ref_p[idx].data(), tc.sb};
-            lynx_need_t en1{}; en1.struct_size = sizeof(en1);
+            lynx_need_t en1{};
             CHECK_TRUE(lynx_requirements(pl_sc, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &en1) == LYNX_SUCCESS, tc.label);
             AlignedBuf ews1(en1.workspace_bytes ? en1.workspace_bytes : 64u);
-            lynx_exec_t eex1{}; eex1.struct_size = sizeof(eex1); eex1.workers = 1u; eex1.workspace = {ews1.ptr, ews1.bytes};
-            lynx_out_t eout1{sizeof(eout1), 0u, prw1.data(), tc.l + tc.r, nullptr, 0u};
+            lynx_exec_t eex1{}; eex1.workers = 1u; eex1.workspace = {ews1.ptr, ews1.bytes};
+            lynx_out_t eout1{0u, 0u, prw1.data(), tc.l + tc.r, nullptr, 0u};
             CHECK_TRUE(lynx_encode(pl_sc, &ein, &eout1, &eex1) == LYNX_SUCCESS, tc.label);
             lynx_plan_destroy(pl_sc);
 
             /* Exercise LYNX_ISA_AUTO (AVX-512 GFNI / NEON) and LYNX_ISA_AVX512 (R2 P0-2a reproducer ISA if available). */
-            for (LynxCpuIsa isa : {static_cast<LynxCpuIsa>(LYNX_ISA_AUTO), static_cast<LynxCpuIsa>(LYNX_ISA_AVX512)}) {
-                lynx_info_t info{}; info.struct_size = sizeof(info);
-                const LynxResult drc = lynx_describe(&cfg, nullptr, isa, &info);
+            for (lynx_isa_t isa : {static_cast<lynx_isa_t>(LYNX_ISA_AUTO), static_cast<lynx_isa_t>(LYNX_ISA_AVX512)}) {
+                lynx_info_t info{};
+                const LynxResult drc = lynx_describe(&cfg, isa, &info);
                 if (isa != LYNX_ISA_AUTO && drc == LYNX_PLATFORM_UNSUPPORTED) {
                     continue;
                 }
                 CHECK_TRUE(drc == LYNX_SUCCESS, tc.label);
                 AlignedBuf pmem(info.plan_bytes);
-                LynxPlan* pl = nullptr;
-                const LynxResult prc = lynx_plan_create(&cfg, nullptr, isa, pmem.ptr, pmem.bytes, &pl);
+                lynx_plan_t* pl = nullptr;
+                const LynxResult prc = lynx_plan_init(&cfg, isa, pmem.ptr, pmem.bytes, &pl);
                 if (isa != LYNX_ISA_AUTO && prc == LYNX_PLATFORM_UNSUPPORTED) {
                     continue;
                 }
@@ -3130,12 +3108,12 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     prw[idx] = {sh[tc.k + idx].data(), tc.sb};
                 }
                 /* Exact-sized advertised workspace on 8T pool! */
-                lynx_need_t en8{}; en8.struct_size = sizeof(en8);
+                lynx_need_t en8{};
                 CHECK_TRUE(lynx_requirements(pl, LYNX_OP_ENCODE, nullptr, nullptr, 8u, n, &en8) == LYNX_SUCCESS, tc.label);
                 AlignedBuf ews8(en8.workspace_bytes ? en8.workspace_bytes : 64u);
                 std::memset(ews8.ptr, 0xA5, ews8.bytes);
                 lynx_exec_t eex8 = pool8.make_exec(ews8.ptr, ews8.bytes);
-                lynx_out_t eout{sizeof(eout), 0u, prw.data(), tc.l + tc.r, nullptr, 0u};
+                lynx_out_t eout{0u, 0u, prw.data(), tc.l + tc.r, nullptr, 0u};
                 CHECK_TRUE(lynx_encode(pl, &ein, &eout, &eex8) == LYNX_SUCCESS, tc.label);
                 for (uint32_t idx = 0u; idx < tc.l + tc.r; ++idx) {
                     CHECK_TRUE(ref_p[idx] == sh[tc.k + idx], tc.label);
@@ -3144,42 +3122,38 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 /* Also verify 8T repair of global parity node k + l! */
                 const uint32_t gnode = tc.k + tc.l;
                 lynx_repair_request_t rreq{};
-                rreq.struct_size = sizeof(rreq);
                 rreq.objective   = LYNX_MIN_BYTES;
                 rreq.trust       = LYNX_TRUST_INPUTS;
-                rreq.route       = LYNX_DIRECT;
                 rreq.unavailable.words[gnode / 64u] = (1ULL << (gnode % 64u));
                 rreq.wanted.words[gnode / 64u]      = (1ULL << (gnode % 64u));
 
-                lynx_build_t b{}; b.struct_size = sizeof(b); b.mode = LYNX_BOUND;
-                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, tc.label);
+                lynx_repair_sizes_t b{};
+                CHECK_TRUE(lynx_repair_sizes(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, tc.label);
                 AlignedBuf sc(b.scratch_bytes ? b.scratch_bytes : 64u);
                 std::memset(sc.ptr, 0xA5, sc.bytes);
-                b.mode = LYNX_MEASURE; b.scratch = {sc.ptr, b.scratch_bytes};
-                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS, tc.label);
                 AlignedBuf st(b.storage_bytes ? b.storage_bytes : 64u);
                 std::memset(st.ptr, 0xA5, st.bytes);
-                b.mode = LYNX_BUILD; b.storage = {st.ptr, b.storage_bytes};
-                CHECK_TRUE(lynx_plan_repair(pl, &rreq, nullptr, &b) == LYNX_SUCCESS && b.plan != nullptr, tc.label);
+                lynx_schedule_t* b_plan = nullptr;
+                CHECK_TRUE(lynx_prepare_repair(pl, &rreq, nullptr, st.ptr, b.storage_bytes, sc.ptr, b.scratch_bytes, &b_plan) == LYNX_SUCCESS && b_plan != nullptr, tc.label);
 
-                lynx_io_info_t io{}; io.struct_size = sizeof(io);
-                CHECK_TRUE(lynx_io_plan_info(b.plan, &io) == LYNX_SUCCESS, tc.label);
+                lynx_schedule_info_t io{};
+                CHECK_TRUE(lynx_schedule_info(b_plan, &io) == LYNX_SUCCESS, tc.label);
                 std::vector<lynx_ro_t> sro(io.source_count);
                 for (std::size_t si = 0u; si < io.source_count; ++si) {
                     sro[si] = {sh[io.sources[si].node].data() + io.sources[si].off, static_cast<std::size_t>(io.sources[si].len)};
                 }
                 std::vector<uint8_t> rec(tc.sb, 0xAAu);
                 lynx_rw_t rrw{rec.data(), tc.sb};
-                lynx_need_t rn{}; rn.struct_size = sizeof(rn);
-                CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, b.plan, nullptr, 8u, io.source_count + 1u, &rn) == LYNX_SUCCESS, tc.label);
+                lynx_need_t rn{};
+                CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, b_plan, nullptr, 8u, io.source_count + 1u, &rn) == LYNX_SUCCESS, tc.label);
                 AlignedBuf rws(rn.workspace_bytes ? rn.workspace_bytes : 64u);
                 std::memset(rws.ptr, 0xA5, rws.bytes);
                 lynx_exec_t rex = pool8.make_exec(rws.ptr, rws.bytes);
-                lynx_in_t rin{sizeof(rin), LYNX_SOURCE_SLOTS, sro.data(), sro.size(), nullptr, 0u, &io.binding_hash};
-                lynx_out_t rout{sizeof(rout), 0u, &rrw, 1u, nullptr, 0u};
-                CHECK_TRUE(lynx_repair_from_slices(pl, b.plan, &rin, &rout, &rex) == LYNX_SUCCESS, tc.label);
+                lynx_in_t rin{0u, LYNX_SOURCE_SLOTS, sro.data(), sro.size(), nullptr, 0u, &io.binding_hash};
+                lynx_out_t rout{0u, 0u, &rrw, 1u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(pl, b_plan, &rin, &rout, &rex) == LYNX_SUCCESS, tc.label);
                 CHECK_TRUE(rec == sh[gnode], tc.label);
-                lynx_io_plan_destroy(b.plan);
+                lynx_schedule_destroy(b_plan);
 
                 /* R4 P0-A: Also exercise Stage 1+3 ({0, gnode}) and Stage 2 ({0, 1} when r >= 2) on wide k=80 8T! */
                 if (tc.k == 80u) {
@@ -3189,25 +3163,21 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                         const uint32_t e0 = pair_cases[pi][0];
                         const uint32_t e1 = pair_cases[pi][1];
                         lynx_repair_request_t prq{};
-                        prq.struct_size = sizeof(prq);
                         prq.objective   = LYNX_MIN_BYTES;
                         prq.trust       = LYNX_TRUST_INPUTS;
-                        prq.route       = LYNX_DIRECT;
                         prq.unavailable.words[e0 / 64u] |= (1ULL << (e0 % 64u));
                         prq.unavailable.words[e1 / 64u] |= (1ULL << (e1 % 64u));
                         prq.wanted = prq.unavailable;
 
-                        lynx_build_t pb{}; pb.struct_size = sizeof(pb); pb.mode = LYNX_BOUND;
-                        CHECK_TRUE(lynx_plan_repair(pl, &prq, nullptr, &pb) == LYNX_SUCCESS, tc.label);
+                        lynx_repair_sizes_t pb{};
+                        CHECK_TRUE(lynx_repair_sizes(pl, &prq, nullptr, &pb) == LYNX_SUCCESS, tc.label);
                         AlignedBuf psc(pb.scratch_bytes ? pb.scratch_bytes : 64u);
-                        pb.mode = LYNX_MEASURE; pb.scratch = {psc.ptr, pb.scratch_bytes};
-                        CHECK_TRUE(lynx_plan_repair(pl, &prq, nullptr, &pb) == LYNX_SUCCESS, tc.label);
                         AlignedBuf pst(pb.storage_bytes ? pb.storage_bytes : 64u);
-                        pb.mode = LYNX_BUILD; pb.storage = {pst.ptr, pb.storage_bytes};
-                        CHECK_TRUE(lynx_plan_repair(pl, &prq, nullptr, &pb) == LYNX_SUCCESS && pb.plan != nullptr, tc.label);
+                        lynx_schedule_t* pb_plan = nullptr;
+                        CHECK_TRUE(lynx_prepare_repair(pl, &prq, nullptr, pst.ptr, pb.storage_bytes, psc.ptr, pb.scratch_bytes, &pb_plan) == LYNX_SUCCESS && pb_plan != nullptr, tc.label);
 
-                        lynx_io_info_t pio{}; pio.struct_size = sizeof(pio);
-                        CHECK_TRUE(lynx_io_plan_info(pb.plan, &pio) == LYNX_SUCCESS, tc.label);
+                        lynx_schedule_info_t pio{};
+                        CHECK_TRUE(lynx_schedule_info(pb_plan, &pio) == LYNX_SUCCESS, tc.label);
                         std::vector<lynx_ro_t> psro(pio.source_count);
                         for (std::size_t si = 0u; si < pio.source_count; ++si) {
                             psro[si] = {sh[pio.sources[si].node].data() + pio.sources[si].off,
@@ -3215,17 +3185,17 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                         }
                         std::vector<uint8_t> rec0(tc.sb, 0x55u), rec1(tc.sb, 0xAAu);
                         lynx_rw_t prw2[2] = {{rec0.data(), tc.sb}, {rec1.data(), tc.sb}};
-                        lynx_need_t prn{}; prn.struct_size = sizeof(prn);
-                        CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, pb.plan, nullptr, 8u,
+                        lynx_need_t prn{};
+                        CHECK_TRUE(lynx_requirements(pl, LYNX_OP_REPAIR, pb_plan, nullptr, 8u,
                                                      pio.source_count + 2u, &prn) == LYNX_SUCCESS, tc.label);
                         AlignedBuf prws(prn.workspace_bytes ? prn.workspace_bytes : 64u);
                         std::memset(prws.ptr, 0xA5, prws.bytes);
                         lynx_exec_t prex = pool8.make_exec(prws.ptr, prws.bytes);
-                        lynx_in_t prin{sizeof(prin), LYNX_SOURCE_SLOTS, psro.data(), psro.size(), nullptr, 0u, &pio.binding_hash};
-                        lynx_out_t prout{sizeof(prout), 0u, prw2, 2u, nullptr, 0u};
-                        CHECK_TRUE(lynx_repair_from_slices(pl, pb.plan, &prin, &prout, &prex) == LYNX_SUCCESS, tc.label);
+                        lynx_in_t prin{0u, LYNX_SOURCE_SLOTS, psro.data(), psro.size(), nullptr, 0u, &pio.binding_hash};
+                        lynx_out_t prout{0u, 0u, prw2, 2u, nullptr, 0u};
+                        CHECK_TRUE(lynx_repair_from_slices(pl, pb_plan, &prin, &prout, &prex) == LYNX_SUCCESS, tc.label);
                         CHECK_TRUE(rec0 == sh[e0] && rec1 == sh[e1], tc.label);
-                        lynx_io_plan_destroy(pb.plan);
+                        lynx_schedule_destroy(pb_plan);
                     }
                 }
                 lynx_plan_destroy(pl);
@@ -3258,7 +3228,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             CHECK_TRUE(lynx_internal::lrc::encode_active(&raw_pl, *sc_kt, dptrs, rlp, rgp, kSb, wsb.ptr, wsb.bytes) == LYNX_SUCCESS,
                        "R4 reference ws encode_active");
 
-            for (LynxCpuIsa isa : {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX2_GFNI,
+            for (lynx_isa_t isa : {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX2_GFNI,
                                    LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI, LYNX_ISA_NEON}) {
                 const auto* kt = lynx_internal::kernel_table_for_isa(isa);
                 if (kt == nullptr) continue;
@@ -3275,8 +3245,6 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         /* R4 P0-B + R4-Nit-5: Synchronous Wide230(64,16) same-group {0, 16} direct AND split-piece assembled repair across SCALAR, AVX2_GFNI, and AUTO! */
         {
             lynx_config_t wcfg{};
-            wcfg.struct_size = sizeof(wcfg);
-            wcfg.family      = LYNX_CODE_WIDE;
             wcfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
             wcfg.layout      = LYNX_LAYOUT_LINEAR;
             wcfg.k = 64u; wcfg.r = 16u; wcfg.l = 0u; wcfg.shard_bytes = 4096u;
@@ -3286,48 +3254,44 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     wsh[d][b] = static_cast<uint8_t>(((b * 97u) ^ (d * 53u) ^ 0xA3u) & 0xFFu);
                 }
             }
-            for (LynxCpuIsa wisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AUTO}) {
-                lynx_info_t winfo{}; winfo.struct_size = sizeof(winfo);
-                const LynxResult wdrc = lynx_describe(&wcfg, nullptr, wisa, &winfo);
+            for (lynx_isa_t wisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AUTO}) {
+                lynx_info_t winfo{};
+                const LynxResult wdrc = lynx_describe(&wcfg, wisa, &winfo);
                 if (wisa != LYNX_ISA_AUTO && wisa != LYNX_ISA_SCALAR && wdrc == LYNX_PLATFORM_UNSUPPORTED) {
                     continue;
                 }
                 CHECK_TRUE(wdrc == LYNX_SUCCESS, "R4 Wide230 describe");
                 AlignedBuf wpm(winfo.plan_bytes);
-                LynxPlan* wpl = nullptr;
-                CHECK_TRUE(lynx_plan_create(&wcfg, nullptr, wisa, wpm.ptr, wpm.bytes, &wpl) == LYNX_SUCCESS,
+                lynx_plan_t* wpl = nullptr;
+                CHECK_TRUE(lynx_plan_init(&wcfg, wisa, wpm.ptr, wpm.bytes, &wpl) == LYNX_SUCCESS,
                            "R4 Wide230 plan_create");
                 std::vector<lynx_ro_t> wdro(64u);
                 for (uint32_t d = 0u; d < 64u; ++d) wdro[d] = {wsh[d].data(), 4096u};
                 std::vector<lynx_rw_t> wprw(16u);
                 for (uint32_t p = 0u; p < 16u; ++p) wprw[p] = {wsh[64u + p].data(), 4096u};
-                lynx_need_t wen{}; wen.struct_size = sizeof(wen);
+                lynx_need_t wen{};
                 CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 80u, &wen) == LYNX_SUCCESS,
                            "R4 Wide230 enc req");
                 AlignedBuf wews(wen.workspace_bytes ? wen.workspace_bytes : 64u);
-                lynx_exec_t weex{}; weex.struct_size = sizeof(weex); weex.workers = 1u; weex.workspace = {wews.ptr, wews.bytes};
-                lynx_in_t wein{sizeof(wein), LYNX_EXACT_SLOTS, wdro.data(), 64u, nullptr, 0u, nullptr};
-                lynx_out_t weout{sizeof(weout), 0u, wprw.data(), 16u, nullptr, 0u};
+                lynx_exec_t weex{}; weex.workers = 1u; weex.workspace = {wews.ptr, wews.bytes};
+                lynx_in_t wein{0u, LYNX_EXACT_SLOTS, wdro.data(), 64u, nullptr, 0u, nullptr};
+                lynx_out_t weout{0u, 0u, wprw.data(), 16u, nullptr, 0u};
                 CHECK_TRUE(lynx_encode(wpl, &wein, &weout, &weex) == LYNX_SUCCESS, "R4 Wide230 encode");
 
                 lynx_repair_request_t wrq{};
-                wrq.struct_size = sizeof(wrq);
                 wrq.objective   = LYNX_MIN_BYTES;
                 wrq.trust       = LYNX_TRUST_INPUTS;
-                wrq.route       = LYNX_DIRECT;
                 wrq.unavailable.words[0] = (1ULL << 0u) | (1ULL << 16u);
                 wrq.wanted = wrq.unavailable;
-                lynx_build_t wb{}; wb.struct_size = sizeof(wb); wb.mode = LYNX_BOUND;
-                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS, "R4 Wide230 bound");
+                lynx_repair_sizes_t wb{};
+                CHECK_TRUE(lynx_repair_sizes(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS, "R4 Wide230 bound");
                 AlignedBuf wsc(wb.scratch_bytes ? wb.scratch_bytes : 64u);
-                wb.mode = LYNX_MEASURE; wb.scratch = {wsc.ptr, wb.scratch_bytes};
-                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS, "R4 Wide230 measure");
                 AlignedBuf wst(wb.storage_bytes ? wb.storage_bytes : 64u);
-                wb.mode = LYNX_BUILD; wb.storage = {wst.ptr, wb.storage_bytes};
-                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, nullptr, &wb) == LYNX_SUCCESS && wb.plan != nullptr,
+                lynx_schedule_t* wb_plan = nullptr;
+                CHECK_TRUE(lynx_prepare_repair(wpl, &wrq, nullptr, wst.ptr, wb.storage_bytes, wsc.ptr, wb.scratch_bytes, &wb_plan) == LYNX_SUCCESS && wb_plan != nullptr,
                            "R4 Wide230 build");
-                lynx_io_info_t wio{}; wio.struct_size = sizeof(wio);
-                CHECK_TRUE(lynx_io_plan_info(wb.plan, &wio) == LYNX_SUCCESS, "R4 Wide230 io_info");
+                lynx_schedule_info_t wio{};
+                CHECK_TRUE(lynx_schedule_info(wb_plan, &wio) == LYNX_SUCCESS, "R4 Wide230 io_info");
                 std::vector<lynx_ro_t> wsro(wio.source_count);
                 for (std::size_t si = 0u; si < wio.source_count; ++si) {
                     wsro[si] = {wsh[wio.sources[si].node].data() + wio.sources[si].off,
@@ -3335,35 +3299,35 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 }
                 std::vector<uint8_t> wrec0(4096u, 0xCCu), wrec16(4096u, 0xDDu);
                 lynx_rw_t wrrw[2] = {{wrec0.data(), 4096u}, {wrec16.data(), 4096u}};
-                lynx_need_t wrn{}; wrn.struct_size = sizeof(wrn);
-                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_REPAIR, wb.plan, nullptr, 1u,
+                lynx_need_t wrn{};
+                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_REPAIR, wb_plan, nullptr, 1u,
                                              wio.source_count + 2u, &wrn) == LYNX_SUCCESS, "R4 Wide230 rep req");
                 AlignedBuf wrws(wrn.workspace_bytes ? wrn.workspace_bytes : 64u);
                 std::memset(wrws.ptr, 0xA5, wrws.bytes);
-                lynx_exec_t wrex{}; wrex.struct_size = sizeof(wrex); wrex.workers = 1u; wrex.workspace = {wrws.ptr, wrws.bytes};
-                lynx_in_t wrin{sizeof(wrin), LYNX_SOURCE_SLOTS, wsro.data(), wsro.size(), nullptr, 0u, &wio.binding_hash};
-                lynx_out_t wrout{sizeof(wrout), 0u, wrrw, 2u, nullptr, 0u};
-                CHECK_TRUE(lynx_repair_from_slices(wpl, wb.plan, &wrin, &wrout, &wrex) == LYNX_SUCCESS,
+                lynx_exec_t wrex{}; wrex.workers = 1u; wrex.workspace = {wrws.ptr, wrws.bytes};
+                lynx_in_t wrin{0u, LYNX_SOURCE_SLOTS, wsro.data(), wsro.size(), nullptr, 0u, &wio.binding_hash};
+                lynx_out_t wrout{0u, 0u, wrrw, 2u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(wpl, wb_plan, &wrin, &wrout, &wrex) == LYNX_SUCCESS,
                            "R4 Wide230 sync {0,16} direct repair");
                 CHECK_TRUE(wrec0 == wsh[0] && wrec16 == wsh[16], "R4 Wide230 sync {0,16} direct parity");
-                lynx_io_plan_destroy(wb.plan);
+                lynx_schedule_destroy(wb_plan);
 
                 /* R4-Nit-5: Force split-piece assembled route (max_transfer = 128 B < 256 B subpacket -> map_count > exact_count)! */
-                lynx_io_limits_t wlim{};
-                wlim.struct_size  = sizeof(wlim);
+                lynx_io_policy_t wlim{};
+                wlim.policy = LYNX_IO_DEVICE;
                 wlim.sector_bytes = 64u;
-                wlim.max_transfer = 128u;
-                lynx_build_t wba{}; wba.struct_size = sizeof(wba); wba.mode = LYNX_BOUND;
-                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS, "R5 Wide230 assembled bound");
+                auto transfer_regions = device_regions(80, 4096u, 128u);
+                wlim.regions = transfer_regions.data();
+                wlim.region_count = transfer_regions.size();
+                lynx_repair_sizes_t wba{};
+                CHECK_TRUE(lynx_repair_sizes(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS, "R5 Wide230 assembled bound");
                 AlignedBuf wsca(wba.scratch_bytes ? wba.scratch_bytes : 64u);
-                wba.mode = LYNX_MEASURE; wba.scratch = {wsca.ptr, wsca.bytes};
-                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS, "R5 Wide230 assembled measure");
                 AlignedBuf wsta(wba.storage_bytes ? wba.storage_bytes : 64u);
-                wba.mode = LYNX_BUILD; wba.storage = {wsta.ptr, wsta.bytes};
-                CHECK_TRUE(lynx_plan_repair(wpl, &wrq, &wlim, &wba) == LYNX_SUCCESS && wba.plan != nullptr,
+                lynx_schedule_t* wba_plan = nullptr;
+                CHECK_TRUE(lynx_prepare_repair(wpl, &wrq, &wlim, wsta.ptr, wsta.bytes, wsca.ptr, wsca.bytes, &wba_plan) == LYNX_SUCCESS && wba_plan != nullptr,
                            "R5 Wide230 assembled build");
-                lynx_io_info_t wioa{}; wioa.struct_size = sizeof(wioa);
-                CHECK_TRUE(lynx_io_plan_info(wba.plan, &wioa) == LYNX_SUCCESS, "R5 Wide230 assembled io_info");
+                lynx_schedule_info_t wioa{};
+                CHECK_TRUE(lynx_schedule_info(wba_plan, &wioa) == LYNX_SUCCESS, "R5 Wide230 assembled io_info");
                 CHECK_TRUE(wioa.map_count > wioa.exact_count,
                            "R5 Wide230 max_transfer=128 forces multi-piece assembled path (fast_all_direct == false)");
                 std::vector<lynx_ro_t> wsroa(wioa.source_count);
@@ -3373,19 +3337,19 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 }
                 std::fill(wrec0.begin(), wrec0.end(), 0xEEu);
                 std::fill(wrec16.begin(), wrec16.end(), 0xFFu);
-                lynx_need_t wrna{}; wrna.struct_size = sizeof(wrna);
-                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_REPAIR, wba.plan, nullptr, 1u,
+                lynx_need_t wrna{};
+                CHECK_TRUE(lynx_requirements(wpl, LYNX_OP_REPAIR, wba_plan, nullptr, 1u,
                                              wioa.source_count + 2u, &wrna) == LYNX_SUCCESS, "R5 Wide230 assembled req");
                 AlignedBuf wrwsa(wrna.workspace_bytes ? wrna.workspace_bytes : 64u);
                 std::memset(wrwsa.ptr, 0x5A, wrwsa.bytes);
-                lynx_exec_t wrexa{}; wrexa.struct_size = sizeof(wrexa); wrexa.workers = 1u;
+                lynx_exec_t wrexa{}; wrexa.workers = 1u;
                 wrexa.workspace = {wrwsa.ptr, wrwsa.bytes};
-                lynx_in_t wrina{sizeof(wrina), LYNX_SOURCE_SLOTS, wsroa.data(), wsroa.size(), nullptr, 0u, &wioa.binding_hash};
-                lynx_out_t wrouta{sizeof(wrouta), 0u, wrrw, 2u, nullptr, 0u};
-                CHECK_TRUE(lynx_repair_from_slices(wpl, wba.plan, &wrina, &wrouta, &wrexa) == LYNX_SUCCESS,
+                lynx_in_t wrina{0u, LYNX_SOURCE_SLOTS, wsroa.data(), wsroa.size(), nullptr, 0u, &wioa.binding_hash};
+                lynx_out_t wrouta{0u, 0u, wrrw, 2u, nullptr, 0u};
+                CHECK_TRUE(lynx_repair_from_slices(wpl, wba_plan, &wrina, &wrouta, &wrexa) == LYNX_SUCCESS,
                            "R5 Wide230 sync {0,16} assembled repair");
                 CHECK_TRUE(wrec0 == wsh[0] && wrec16 == wsh[16], "R5 Wide230 sync {0,16} assembled parity");
-                lynx_io_plan_destroy(wba.plan);
+                lynx_schedule_destroy(wba_plan);
                 lynx_plan_destroy(wpl);
             }
         }
@@ -3394,10 +3358,8 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         {
             static constexpr std::size_t kS256 = 256u;
             const uint32_t tgts8[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 23u};
-            for (LynxCpuIsa cisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AUTO}) {
+            for (lynx_isa_t cisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AUTO}) {
                 lynx_config_t ccfg{};
-                ccfg.struct_size = sizeof(ccfg);
-                ccfg.family      = LYNX_CODE_WIDE;
                 ccfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
                 ccfg.layout      = LYNX_LAYOUT_LINEAR;
                 ccfg.k           = 64u;
@@ -3433,7 +3395,6 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     rep_in[tgts8[u]] = nullptr;
                 }
                 lynx_exec_t ex2{};
-                ex2.struct_size  = sizeof(ex2);
                 ex2.workers      = 2u;
                 ex2.workspace    = {ws_r.ptr, ws_r.bytes};
                 ex2.parallel_for = &r5_inline_caller_parallel_for;
@@ -3456,16 +3417,14 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         {
             static constexpr std::size_t kS64K = 65536u;
             lynx_config_t icfg{};
-            icfg.struct_size = sizeof(icfg);
-            icfg.family      = LYNX_CODE_WIDE;
             icfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
             icfg.layout      = LYNX_LAYOUT_LINEAR;
             icfg.k = 64u; icfg.r = 16u; icfg.l = 0u; icfg.shard_bytes = kS64K;
-            lynx_info_t iinfo{}; iinfo.struct_size = sizeof(iinfo);
-            CHECK_TRUE(lynx_describe(&icfg, nullptr, LYNX_ISA_AUTO, &iinfo) == LYNX_SUCCESS, "R5 P0-6 describe");
+            lynx_info_t iinfo{};
+            CHECK_TRUE(lynx_describe(&icfg, LYNX_ISA_AUTO, &iinfo) == LYNX_SUCCESS, "R5 P0-6 describe");
             AlignedBuf ipm(iinfo.plan_bytes);
-            LynxPlan* ipl = nullptr;
-            CHECK_TRUE(lynx_plan_create(&icfg, nullptr, LYNX_ISA_AUTO, ipm.ptr, ipm.bytes, &ipl) == LYNX_SUCCESS,
+            lynx_plan_t* ipl = nullptr;
+            CHECK_TRUE(lynx_plan_init(&icfg, LYNX_ISA_AUTO, ipm.ptr, ipm.bytes, &ipl) == LYNX_SUCCESS,
                        "R5 P0-6 plan_create");
             std::vector<AlignedBuf> ish(80u);
             std::vector<lynx_ro_t> idro(64u);
@@ -3475,15 +3434,15 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 if (i < 64u) { fill_prng(ish[i].ptr, kS64K, 0x9600ULL + i); idro[i] = {ish[i].ptr, kS64K}; }
                 else { iprw[i - 64u] = {ish[i].ptr, kS64K}; }
             }
-            lynx_need_t ien{}; ien.struct_size = sizeof(ien);
+            lynx_need_t ien{};
             CHECK_TRUE(lynx_requirements(ipl, LYNX_OP_ENCODE, nullptr, nullptr, 2u, 80u, &ien) == LYNX_SUCCESS,
                        "R5 P0-6 enc req");
             AlignedBuf iews(ien.workspace_bytes ? ien.workspace_bytes : 64u);
-            lynx_exec_t ieex{}; ieex.struct_size = sizeof(ieex); ieex.workers = 2u;
+            lynx_exec_t ieex{}; ieex.workers = 2u;
             ieex.parallel_for = &r5_inline_caller_parallel_for;
             ieex.workspace    = {iews.ptr, iews.bytes};
-            lynx_in_t iein{sizeof(iein), LYNX_EXACT_SLOTS, idro.data(), 64u, nullptr, 0u, nullptr};
-            lynx_out_t ieout{sizeof(ieout), 0u, iprw.data(), 16u, nullptr, 0u};
+            lynx_in_t iein{0u, LYNX_EXACT_SLOTS, idro.data(), 64u, nullptr, 0u, nullptr};
+            lynx_out_t ieout{0u, 0u, iprw.data(), 16u, nullptr, 0u};
             CHECK_TRUE(lynx_encode(ipl, &iein, &ieout, &ieex) == LYNX_SUCCESS, "R5 P0-6 inline encode");
 
             const std::vector<std::vector<uint32_t>> icases = {
@@ -3493,25 +3452,21 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             };
             for (const auto& tgts : icases) {
                 lynx_repair_request_t irq{};
-                irq.struct_size = sizeof(irq);
                 irq.objective   = LYNX_MIN_BYTES;
                 irq.trust       = LYNX_TRUST_INPUTS;
-                irq.route       = LYNX_DIRECT;
                 for (uint32_t t : tgts) {
                     irq.unavailable.words[t / 64u] |= (1ULL << (t % 64u));
                 }
                 irq.wanted = irq.unavailable;
-                lynx_build_t ib{}; ib.struct_size = sizeof(ib); ib.mode = LYNX_BOUND;
-                CHECK_TRUE(lynx_plan_repair(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS, "R5 P0-6 bound");
+                lynx_repair_sizes_t ib{};
+                CHECK_TRUE(lynx_repair_sizes(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS, "R5 P0-6 bound");
                 AlignedBuf isc(ib.scratch_bytes ? ib.scratch_bytes : 64u);
-                ib.mode = LYNX_MEASURE; ib.scratch = {isc.ptr, isc.bytes};
-                CHECK_TRUE(lynx_plan_repair(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS, "R5 P0-6 measure");
                 AlignedBuf ist(ib.storage_bytes ? ib.storage_bytes : 64u);
-                ib.mode = LYNX_BUILD; ib.storage = {ist.ptr, ist.bytes};
-                CHECK_TRUE(lynx_plan_repair(ipl, &irq, nullptr, &ib) == LYNX_SUCCESS && ib.plan != nullptr,
+                lynx_schedule_t* ib_plan = nullptr;
+                CHECK_TRUE(lynx_prepare_repair(ipl, &irq, nullptr, ist.ptr, ist.bytes, isc.ptr, isc.bytes, &ib_plan) == LYNX_SUCCESS && ib_plan != nullptr,
                            "R5 P0-6 build");
-                lynx_io_info_t iio{}; iio.struct_size = sizeof(iio);
-                CHECK_TRUE(lynx_io_plan_info(ib.plan, &iio) == LYNX_SUCCESS, "R5 P0-6 io_info");
+                lynx_schedule_info_t iio{};
+                CHECK_TRUE(lynx_schedule_info(ib_plan, &iio) == LYNX_SUCCESS, "R5 P0-6 io_info");
                 std::vector<lynx_ro_t> isro(iio.source_count);
                 for (std::size_t si = 0u; si < iio.source_count; ++si) {
                     isro[si] = {ish[iio.sources[si].node].ptr + iio.sources[si].off,
@@ -3524,17 +3479,17 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     std::memset(irec[ui].ptr, 0xA7u, kS64K);
                     irrw[ui] = {irec[ui].ptr, kS64K};
                 }
-                lynx_need_t irn{}; irn.struct_size = sizeof(irn);
-                CHECK_TRUE(lynx_requirements(ipl, LYNX_OP_REPAIR, ib.plan, nullptr, 2u,
+                lynx_need_t irn{};
+                CHECK_TRUE(lynx_requirements(ipl, LYNX_OP_REPAIR, ib_plan, nullptr, 2u,
                                              iio.source_count + tgts.size(), &irn) == LYNX_SUCCESS, "R5 P0-6 req");
                 AlignedBuf irws(irn.workspace_bytes ? irn.workspace_bytes : 64u);
-                lynx_exec_t irex{}; irex.struct_size = sizeof(irex); irex.workers = 2u;
+                lynx_exec_t irex{}; irex.workers = 2u;
                 irex.parallel_for = &r5_inline_caller_parallel_for;
                 irex.workspace    = {irws.ptr, irws.bytes};
-                lynx_in_t irin{sizeof(irin), LYNX_SOURCE_SLOTS, isro.data(), isro.size(), nullptr, 0u, &iio.binding_hash};
-                lynx_out_t irout{sizeof(irout), 0u, irrw.data(), irrw.size(), nullptr, 0u};
+                lynx_in_t irin{0u, LYNX_SOURCE_SLOTS, isro.data(), isro.size(), nullptr, 0u, &iio.binding_hash};
+                lynx_out_t irout{0u, 0u, irrw.data(), irrw.size(), nullptr, 0u};
                 lynx_bench::alloc_audit_begin();
-                const LynxResult rrc = lynx_repair_from_slices(ipl, ib.plan, &irin, &irout, &irex);
+                const LynxResult rrc = lynx_repair_from_slices(ipl, ib_plan, &irin, &irout, &irex);
                 const auto ac = lynx_bench::alloc_audit_end();
                 CHECK_TRUE(rrc == LYNX_SUCCESS, "R5 P0-6 inline parallel_for repair_from_slices");
                 CHECK_TRUE(check_zero_hot_alloc(ac, "R5 P0-6 zero alloc"), "R5 P0-6 zero alloc");
@@ -3542,7 +3497,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     CHECK_TRUE(std::memcmp(irec[ui].ptr, ish[tgts[ui]].ptr, kS64K) == 0,
                                "R5 P0-6 inline parallel_for parity");
                 }
-                lynx_io_plan_destroy(ib.plan);
+                lynx_schedule_destroy(ib_plan);
             }
             lynx_plan_destroy(ipl);
         }
@@ -3596,7 +3551,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 }
             }
 
-            for (LynxCpuIsa lisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512_GFNI, LYNX_ISA_NEON}) {
+            for (lynx_isa_t lisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512_GFNI, LYNX_ISA_NEON}) {
                 const auto* kt = lynx_internal::kernel_table_for_isa(lisa);
                 if (kt == nullptr) continue;
 
@@ -3604,7 +3559,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 AlignedBuf lws_d1(lynx_internal::lrc::lrc_workspace_bytes(&lpl, lynx_internal::lrc::LRC_OP_DECODE, kS16K));
                 std::memset(rec0.ptr, 0xCCu, kS16K);
                 std::memset(rec1.ptr, 0xDDu, kS16K);
-                lynx_exec_t lex1{}; lex1.struct_size = sizeof(lex1); lex1.workers = 1u;
+                lynx_exec_t lex1{}; lex1.workers = 1u;
                 lex1.workspace = {lws_d1.ptr, lws_d1.bytes};
                 CHECK_TRUE(lynx_internal::lrc::lrc_decode_erased_mt(
                                &lpl, kt, er2, 2u, in_ptrs, out2, kS16K, &lex1, lws_d1.ptr, lws_d1.bytes) == LYNX_SUCCESS,
@@ -3617,7 +3572,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 AlignedBuf lws_d2(lynx_internal::lrc::lrc_workspace_bytes_mt(&lpl, lynx_internal::lrc::LRC_OP_DECODE, kS16K, 2u));
                 std::memset(rec0.ptr, 0x11u, kS16K);
                 std::memset(rec1.ptr, 0x22u, kS16K);
-                lynx_exec_t lex2{}; lex2.struct_size = sizeof(lex2); lex2.workers = 2u;
+                lynx_exec_t lex2{}; lex2.workers = 2u;
                 lex2.parallel_for = &r5_inline_caller_parallel_for;
                 lex2.workspace    = {lws_d2.ptr, lws_d2.bytes};
                 CHECK_TRUE(lynx_internal::lrc::lrc_decode_erased_mt(
@@ -3748,8 +3703,7 @@ bool test_track4_cyc230_upgrades(FixedThreadPool& pool4, FixedThreadPool& pool8)
     using namespace lynx::cyclic;
     using namespace lynx::cyclic::detail;
 
-    lynx_config_t cfg = init_abi<lynx_config_t>();
-    cfg.family      = LYNX_CODE_WIDE;
+    lynx_config_t cfg = lynx_config_t{};
     cfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
     cfg.layout      = LYNX_LAYOUT_LINEAR;
     cfg.k           = 64u;
@@ -4414,8 +4368,7 @@ bool run_r6_closure_regressions_body() noexcept {
     /* 1. R5-P0-3: Zero-erasure Wide230(64,16) 65,536 B 2-worker scalar inline-executor
      *    cyclic_engine_decode_mt parity replay (both valid and corrupted stripes)! */
     {
-        lynx_config_t cfg = init_abi<lynx_config_t>();
-        cfg.family      = LYNX_CODE_WIDE;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile     = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
         cfg.layout      = LYNX_LAYOUT_LINEAR;
         cfg.k           = 64u;
@@ -4444,7 +4397,6 @@ bool run_r6_closure_regressions_body() noexcept {
         for (uint32_t i = 0u; i < 80u; ++i) std::memcpy(work[i].ptr, clean[i].ptr, kS64K);
 
         lynx_exec_t ex2{};
-        ex2.struct_size  = sizeof(ex2);
         ex2.workers      = 2u;
         ex2.parallel_for = &r5_inline_caller_parallel_for;
         ex2.workspace    = {b_dec.ptr, b_dec.bytes};
@@ -4620,7 +4572,6 @@ bool run_r6_closure_regressions_body() noexcept {
                 for (uint32_t u : e8) std::memset(work[u].ptr, 0x44u, kS64K);
                 std::size_t sub_cnt = 0u;
                 lynx_exec_t ex_sh{};
-                ex_sh.struct_size  = sizeof(ex_sh);
                 ex_sh.workers      = 2u;
                 ex_sh.ctx     = &sub_cnt;
                 ex_sh.parallel_for = &r7_counting_inline_parallel_for;
@@ -4641,8 +4592,7 @@ bool run_r6_closure_regressions_body() noexcept {
      *    authenticated helper+target repair, clay_engine_repair_single_mt, AND sync/inline/2MiB
      *    clay_engine_encode_mt across SCALAR / AVX2 / AVX512 / NEON! */
     {
-        lynx_config_t ccfg = init_abi<lynx_config_t>();
-        ccfg.family      = LYNX_CODE_CLAY;
+        lynx_config_t ccfg = lynx_config_t{};
         ccfg.profile     = LYNX_PROFILE_CLAY_SHARED16;
         ccfg.layout      = LYNX_LAYOUT_LINEAR;
         ccfg.k           = 12u;
@@ -4652,7 +4602,7 @@ bool run_r6_closure_regressions_body() noexcept {
         ClayEnginePlan ref_plan{};
         CHECK_TRUE(clay_engine_init(&ccfg, LYNX_ISA_SCALAR, &ref_plan) == LYNX_SUCCESS, "R6 Clay101 scalar init");
 
-        for (LynxCpuIsa cisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2, LYNX_ISA_AVX512, LYNX_ISA_NEON}) {
+        for (lynx_isa_t cisa : {LYNX_ISA_SCALAR, LYNX_ISA_AVX2, LYNX_ISA_AVX512, LYNX_ISA_NEON}) {
             ClayEnginePlan cplan{};
             if (clay_engine_init(&ccfg, cisa, &cplan) != LYNX_SUCCESS) {
                 continue; /* ISA not supported on active CPU */
@@ -4686,7 +4636,6 @@ bool run_r6_closure_regressions_body() noexcept {
                 AlignedBuf ws_enc_mt(clay_engine_workspace_bytes_mt(&cplan, CLAY_ENGINE_OP_ENCODE, sub_b, 0u, 2u));
                 std::size_t enc_subs = 0u;
                 lynx_exec_t ex2{};
-                ex2.struct_size  = sizeof(ex2);
                 ex2.workers      = 2u;
                 ex2.ctx     = &enc_subs;
                 ex2.parallel_for = &r7_counting_inline_parallel_for;
@@ -4704,7 +4653,7 @@ bool run_r6_closure_regressions_body() noexcept {
 
                 /* R5-P0-4: Plan single-node repair for failed_node == 0 (exercises both same-axis & closed-fiber!) */
                 const uint32_t failed0 = 0u;
-                lynx_io_limits_t lim = init_abi<lynx_io_limits_t>();
+                lynx_io_limits_t lim = lynx_io_limits_t{};
                 lim.sector_bytes = 64u;
                 ClayRepairPlanRequest rreq{};
                 rreq.erased_nodes    = &failed0;
@@ -4756,7 +4705,6 @@ bool run_r6_closure_regressions_body() noexcept {
 
                 /* (b) Unprepared (prepared_io_plan == nullptr) 2T (MT-fallback at 64B, inline at 4096B!) */
                 lynx_exec_t ex_coal{};
-                ex_coal.struct_size  = sizeof(ex_coal);
                 ex_coal.workers      = 2u;
                 ex_coal.parallel_for = &r5_inline_caller_parallel_for;
                 ex_coal.workspace    = {ws_coal.ptr, ws_coal.bytes};
@@ -4803,7 +4751,7 @@ bool run_r6_closure_regressions_body() noexcept {
                                cplan.wire_hash, 0xCAFEBABE1234ULL, 77ULL, tgt_r,
                                ref_sh[0].ptr, shard_b, &t_leaf.digest) == LYNX_SUCCESS,
                            "R6 P0-4 target leaf digest");
-                lynx_integrity_t h_auth = init_abi<lynx_integrity_t>();
+                lynx_integrity_t h_auth = lynx_integrity_t{};
                 h_auth.scheme     = LYNX_LEAF_SHA256;
                 h_auth.stripe_id  = 0xCAFEBABE1234ULL;
                 h_auth.generation = 77ULL;
@@ -4882,9 +4830,9 @@ bool run_r6_closure_regressions_body() noexcept {
                 const std::size_t wv = clay_engine_workspace_bytes(&cplan, CLAY_ENGINE_OP_VERIFY, 0u);
                 AlignedBuf ws_big((w1 > w2 ? w1 : w2) > wv ? (w1 > w2 ? w1 : w2) : wv);
 
-                lynx_exec_t ex1{}; ex1.struct_size = sizeof(ex1); ex1.workers = 1u;
+                lynx_exec_t ex1{}; ex1.workers = 1u;
                 ex1.workspace = {ws_big.ptr, ws_big.bytes};
-                lynx_exec_t ex2{}; ex2.struct_size = sizeof(ex2); ex2.workers = 2u;
+                lynx_exec_t ex2{}; ex2.workers = 2u;
                 ex2.parallel_for = &r5_inline_caller_parallel_for;
                 ex2.workspace    = {ws_big.ptr, ws_big.bytes};
 
@@ -4925,7 +4873,6 @@ bool run_r6_closure_regressions_body() noexcept {
             AlignedBuf ws_e(we1 > we2 ? we1 : we2);
             std::size_t sub_e = 0u;
             lynx_exec_t lex{};
-            lex.struct_size  = sizeof(lex);
             lex.workers      = nworkers;
             lex.ctx     = &sub_e;
             lex.parallel_for = &r7_counting_inline_parallel_for;
@@ -4982,7 +4929,6 @@ bool run_r6_closure_regressions_body() noexcept {
             AlignedBuf ws_gv(lynx_internal::lrc::lrc_workspace_bytes(&l300_gf16, lynx_internal::lrc::LRC_OP_VERIFY, sb));
             std::size_t g_subs = 0u;
             lynx_exec_t gex{};
-            gex.struct_size  = sizeof(gex);
             gex.workers      = nworkers;
             gex.ctx     = &g_subs;
             gex.parallel_for = &r7_counting_inline_parallel_for;
@@ -5048,7 +4994,7 @@ bool run_r6_closure_regressions_body() noexcept {
             CHECK_TRUE(lynx_internal::lrc::encode_active(&spl, *sc_kt, dptrs.data(), rlp.data(), rgp.data(),
                                                          kSbSmall, wsb.ptr, wsb.bytes) == LYNX_SUCCESS,
                        "R6 P2-4 small-GF16 ws ref encode_active");
-            for (LynxCpuIsa isa : {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2,
+            for (lynx_isa_t isa : {LYNX_ISA_SCALAR, LYNX_ISA_SSSE3, LYNX_ISA_AVX2,
                                    LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512, LYNX_ISA_NEON}) {
                 const auto* kt = lynx_internal::kernel_table_for_isa(isa);
                 if (kt == nullptr) continue;
@@ -5085,6 +5031,59 @@ bool test_r6_closure_regressions() {
     return true;
 }
 
+bool test_placement_and_direct_ops() {
+    constexpr size_t sb = 4096;
+    const auto cfg = lynx_clay4(10, sb);
+    lynx_info_t info{};
+    AlignedBuf arena(LYNX_MAX_PLAN_BYTES), stripe(14 * sb);
+    lynx_plan_t* plan = nullptr;
+    lynx_repair_request_t req{};
+    req.wanted.words[0] = req.unavailable.words[0] = 1;
+    lynx_repair_sizes_t sizes{};
+    lynx_bench::alloc_audit_begin();
+    const auto desc = lynx_describe(&cfg, LYNX_ISA_AUTO, &info);
+    const auto init = lynx_plan_init(&cfg, LYNX_ISA_AUTO, arena.ptr, arena.bytes, &plan);
+    lynx_plan_destroy(plan);
+    const auto reopen = lynx_plan_init_from_wire(&info.wire, LYNX_ISA_AUTO, arena.ptr, arena.bytes, &plan);
+    const auto query = lynx_repair_sizes(plan, &req, nullptr, &sizes);
+    CHECK_TRUE(check_zero_hot_alloc(lynx_bench::alloc_audit_end(), "placement init"), "placement");
+    CHECK_TRUE(desc == LYNX_SUCCESS && init == LYNX_SUCCESS && reopen == LYNX_SUCCESS && query == LYNX_SUCCESS,
+               "v2 placement and size query");
+
+    AlignedBuf storage(sizes.storage_bytes), scratch(sizes.scratch_bytes);
+    lynx_schedule_t* sched = nullptr;
+    lynx_bench::alloc_audit_begin();
+    const auto built = lynx_prepare_repair(plan, &req, nullptr, storage.ptr, storage.bytes,
+                                          scratch.ptr, scratch.bytes, &sched);
+    CHECK_TRUE(check_zero_hot_alloc(lynx_bench::alloc_audit_end(), "placement schedule"), "prepare");
+    CHECK_TRUE(built == LYNX_SUCCESS, "placement schedule");
+    const void* ro[14];
+    void* rw[14];
+    for (size_t i = 0; i < 14; ++i) ro[i] = rw[i] = stripe.ptr + sb * i;
+    fill_prng(stripe.ptr, 10 * sb, 41);
+    lynx_ec_request_t ec{};
+    ec.erased = req.unavailable;
+    size_t bytes = 0;
+    for (LynxOperation op : {LYNX_OP_ENCODE, LYNX_OP_VERIFY, LYNX_OP_CORRECT}) {
+        lynx_need_t need{};
+        CHECK_TRUE(lynx_requirements(plan, op, nullptr, op == LYNX_OP_CORRECT ? &ec : nullptr,
+                                     1, 14, &need) == LYNX_SUCCESS, "direct sizing");
+        bytes = std::max(bytes, need.workspace_bytes);
+    }
+    AlignedBuf ws(bytes);
+    lynx_bench::alloc_audit_begin();
+    const auto encoded = lynx_encode_shards(plan, ro, rw + 10, ws.ptr, bytes, nullptr);
+    std::memset(rw[0], 0, sb);
+    const auto repaired = lynx_recover_erasures(plan, ec.erased, rw, ws.ptr, bytes, nullptr);
+    const auto verified = lynx_verify_shards(plan, ro, ws.ptr, bytes, nullptr);
+    lynx_schedule_destroy(sched);
+    lynx_plan_destroy(plan);
+    CHECK_TRUE(check_zero_hot_alloc(lynx_bench::alloc_audit_end(), "direct shard operations"), "direct");
+    CHECK_TRUE(encoded == LYNX_SUCCESS && repaired == LYNX_SUCCESS && verified == LYNX_SUCCESS,
+               "direct encode, erasure recovery and verification");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5114,6 +5113,7 @@ int main(int argc, char** argv) {
     FixedThreadPool pool8(8u);
     ReverseAdversarialPool adv4{4u};
 
+    if (!test_placement_and_direct_ops()) return 1;
     if (!test_lx3_multibuffer_sha256()) return 1;
     if (!test_lxmt_public_api(pool4, pool8, adv4)) return 1;
     if (!test_lxmt_all_29_contenders(pool4, pool8, adv4)) return 1;

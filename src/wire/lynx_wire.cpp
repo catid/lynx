@@ -1,38 +1,7 @@
-/*
- * lynx_wire.cpp — Canonical Little-Endian 64-Byte Wire Descriptor Packing,
- * Self-Contained FIPS 180-4 SHA-256, Castagnoli CRC32C Partition Tagging,
- * and Frozen 13-Profile Registry Discovery.
- *
- * Canonical 64-Byte Persistent Wire Construction Tags (offsets 0x28..0x37):
- *   0x28 field_tag     : Base finite-field polynomial (0x0000011D for all v1.0 profiles)
- *   0x2C ring_param    : 0 for F_8 non-ring profiles; 0x00000020 for F_16 tower (300);
- *                        SHARED16_R6 (105): E_2 a0 = 0x00000020 (k <= 10) or 0x0000002B (11 <= k <= 18);
- *                        FLAT64_R6 (106): (a0_4 << 16) | a0_6 = 0x00200020 (k <= 10),
- *                        0x0060002B (11 <= k <= 16), or (deg << 16) | c0 = 0x00040006 (17 <= k <= 24);
- *                        m = 15 for GROUPED_DFT (201/202); p in {255, 257, 4369} for
- *                        F2_EXP5 (211..213); a = 16 for Flat T16 (230); 4 for SHIFT4 (309)
- *   0x30 generator_tag : c = 0x02 (Clay 100); c = 0x07 (SHARED16 101);
- *                        SHARED16_R6 (105): 0x00060001 (k <= 10 Vandermonde) or 0x00060002 (k > 10 ASR-RS);
- *                        FLAT64_R6 (106): (p_start << 8) | recipe = 0x00000A01 (k <= 10),
- *                        0x00001002 (11 <= k <= 16 ASR-RS), or 0x00001802 (17 <= k <= 24 ASR-RS);
- *                        (eta_8 << 16) | gamma_8 = 0x00980002 (201/202 & 300 F_8 Q=16);
- *                        (eta_16 << 16) | gamma_16 = 0x00980104 (300 F_16 Q=16);
- *                        (gamma_8 << 16) | gamma_16 = 0x00020104 (300 F_16 Q=256 wide);
- *                        0x0002 / 0xA40F / 0x63F3 (211/212/213); 0x00060002 (230);
- *                        1 (301 Cauchy); 305 / 308 / 309 (certified recipes)
- *   0x34 group_tag     : Mother K_0 = R * (t - 1) for Clay (100 & 101);
- *                        Mother N_0 = 4 * t for SHARED16_R6 (105); 0x00060004 for FLAT64_R6 (106);
- *                        Castagnoli CRC32C (poly 0x82F63B78, init/xorout 0xFFFFFFFF)
- *                        over the little-endian uint32_t balanced partition sizes:
- *                          - LRC (300/301/305/308/309): l sizes partitioning K data nodes
- *                          - GROUPED_DFT (201/202):     g sizes partitioning K + R nodes
- *                          - Flat T16 (230):            16 sizes partitioning 80 nodes
- *                          - F2_EXP5 (211..213):        1 size [K + R]
- */
-
+/* Persistent 64-byte wire descriptors, profile selection and geometry. */
 #define LYNX_ENFORCE_BASELINE_TU 1
 #include "core/lynx_internal.hpp"
-#include "integrity/lynx_sha256_mb.hpp"
+#include "integrity/lynx_sha256.hpp"
 #include "profiles/clay_r6/clay_r6_engine.hpp"
 
 #include <cstdint>
@@ -76,17 +45,6 @@ uint64_t get_le64(const uint8_t* src) noexcept {
            (static_cast<uint64_t>(get_le32(src + 4)) << 32u);
 }
 
-void put_be32(uint8_t* dst, uint32_t v) noexcept {
-    dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
-    dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
-    dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
-    dst[3] = static_cast<uint8_t>(v & 0xFFu);
-}
-
-uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
-    return (x >> n) | (x << (32u - n));
-}
-
 uint32_t crc32c_bytes(const uint8_t* data, std::size_t len) noexcept {
     uint32_t crc = 0xFFFFFFFFu;
     for (std::size_t i = 0u; i < len; ++i) {
@@ -113,182 +71,25 @@ uint32_t balanced_partition_crc32c(uint32_t total_items, uint32_t groups) noexce
     return crc32c_bytes(buf, static_cast<std::size_t>(groups) * 4u);
 }
 
-struct Sha256State {
-    uint32_t h[8];
-    uint8_t  buf[64];
-    uint64_t total_bytes;
-};
-
-void sha256_init(Sha256State& s) noexcept {
-    s.h[0] = 0x6a09e667u; s.h[1] = 0xbb67ae85u;
-    s.h[2] = 0x3c6ef372u; s.h[3] = 0xa54ff53au;
-    s.h[4] = 0x510e527fu; s.h[5] = 0x9b05688cu;
-    s.h[6] = 0x1f83d9abu; s.h[7] = 0x5be0cd19u;
-    s.total_bytes = 0u;
-}
-
-void sha256_block(Sha256State& s, const uint8_t blk[64]) noexcept {
-#if defined(LYNX_HAS_X86_SHANI)
-    if (x86_has_shani()) {
-        integrity::sha256_x86_shani(s.h, blk, 1u);
-        return;
-    }
-#elif defined(LYNX_HAS_ARM_SHA2)
-    if (arm_has_sha2()) {
-        integrity::sha256_arm_sha2(s.h, blk, 1u);
-        return;
-    }
-#endif
-    static constexpr uint32_t k[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-    };
-    uint32_t w[64];
-    for (std::size_t i = 0u; i < 16u; ++i) {
-        w[i] = (static_cast<uint32_t>(blk[i * 4u]) << 24u) |
-               (static_cast<uint32_t>(blk[i * 4u + 1u]) << 16u) |
-               (static_cast<uint32_t>(blk[i * 4u + 2u]) << 8u) |
-               static_cast<uint32_t>(blk[i * 4u + 3u]);
-    }
-    for (std::size_t i = 16u; i < 64u; ++i) {
-        const uint32_t s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
-        const uint32_t s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
-        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-    }
-    uint32_t a = s.h[0], b = s.h[1], c = s.h[2], d = s.h[3];
-    uint32_t e = s.h[4], f = s.h[5], g = s.h[6], h = s.h[7];
-    for (std::size_t i = 0u; i < 64u; ++i) {
-        const uint32_t S1  = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
-        const uint32_t ch  = (e & f) ^ ((~e) & g);
-        const uint32_t t1  = h + S1 + ch + k[i] + w[i];
-        const uint32_t S0  = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t t2  = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    s.h[0] += a; s.h[1] += b; s.h[2] += c; s.h[3] += d;
-    s.h[4] += e; s.h[5] += f; s.h[6] += g; s.h[7] += h;
-}
-
-void sha256_update(Sha256State& s, const void* data, std::size_t len) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    std::size_t buf_len = static_cast<std::size_t>(s.total_bytes & 63u);
-    s.total_bytes += static_cast<uint64_t>(len);
-    while (len > 0u) {
-        std::size_t take = 64u - buf_len;
-        if (take > len) {
-            take = len;
-        }
-        std::memcpy(s.buf + buf_len, p, take);
-        buf_len += take;
-        p += take;
-        len -= take;
-        if (buf_len == 64u) {
-            sha256_block(s, s.buf);
-            buf_len = 0u;
-        }
-    }
-}
-
-void sha256_final(Sha256State& s, uint8_t out[LYNX_HASH_BYTES]) noexcept {
-    const uint64_t bits = s.total_bytes * 8u;
-    const uint8_t pad = 0x80u;
-    sha256_update(s, &pad, 1u);
-    const uint8_t zero = 0u;
-    while ((s.total_bytes & 63u) != 56u) {
-        sha256_update(s, &zero, 1u);
-    }
-    uint8_t len_be[8];
-    put_be32(len_be, static_cast<uint32_t>(bits >> 32u));
-    put_be32(len_be + 4, static_cast<uint32_t>(bits & 0xFFFFFFFFu));
-    sha256_update(s, len_be, 8u);
-    for (std::size_t i = 0u; i < 8u; ++i) {
-        put_be32(out + i * 4u, s.h[i]);
-    }
-}
-
-bool is_creation_selector(LynxProfile p) noexcept {
-    return p == LYNX_PROFILE_AUTO ||
-           p == LYNX_CYCLIC_GROUPED_DFT ||
-           p == LYNX_CYCLIC_F2_EXP5;
-}
-
-bool is_reserved_tier_b_profile(LynxProfile p) noexcept {
+bool retired_profile(lynx_profile_t p) noexcept {
     switch (p) {
-        case LYNX_PROFILE_CLAY_STANDARD:
-        case LYNX_PROFILE_CYCLIC_DFT_G3:
-        case LYNX_PROFILE_CYCLIC_DFT_G4:
-        case LYNX_PROFILE_CYCLIC_F2_255:
-        case LYNX_PROFILE_CYCLIC_F2_257:
-        case LYNX_PROFILE_CYCLIC_F2_4369:
-        case LYNX_PROFILE_LRC_1BYTE_H3_CERTIFIED:
-        case LYNX_PROFILE_LRC_1BYTE_H4_ORBIT:
-        case LYNX_PROFILE_LRC_1BYTE_H4_SHIFT4:
-        case LYNX_PROFILE_CLAY_DATA_ONLY:
-        case LYNX_PROFILE_CLAY_SHARED9:
-        case LYNX_PROFILE_CLAY_FOLDED16:
-        case LYNX_PROFILE_XOR8_G4:
-        case LYNX_PROFILE_XOR8_G5:
-        case LYNX_PROFILE_PIGGYBACK4:
-        case LYNX_PROFILE_BINARY4096:
-        case LYNX_PROFILE_BINARY5000:
-        case LYNX_PROFILE_O17:
-        case LYNX_PROFILE_MUTABLE19:
-        case LYNX_PROFILE_BINARY_O17:
-        case LYNX_PROFILE_MONO_SHIFT:
-        case LYNX_PROFILE_TRANSPOSE_RACK_T8:
-        case LYNX_PROFILE_PERM_ARRAY_A16:
-        case LYNX_PROFILE_MR_TOWER32:
-        case LYNX_PROFILE_MR_NORMALIZED:
-        case LYNX_PROFILE_MR_MIXED:
-        case LYNX_PROFILE_LRC_VECTOR_HITCHHIKER:
-        case LYNX_PROFILE_LRC_CAUCHY_GF16_TWISTED:
-        case LYNX_PROFILE_LRC_1BYTE_H2_HALF_SHIFT:
-        case LYNX_PROFILE_HYBRID_RACK:
-        case LYNX_PROFILE_RACK_8X10:
+        case 100: case 102: case 103: case 104:
+        case 200: case 201: case 202: case 203: case 204: case 205:
+        case 210: case 211: case 212: case 213:
+        case 220: case 221: case 222: case 223: case 224: case 225:
+        case 231: case 232:
+        case 302: case 303: case 304: case 305: case 306:
+        case 307: case 308: case 309: case 310:
+        case 400: case 401:
             return true;
         default:
             return false;
     }
 }
 
-bool is_reserved_tier_b_layout(LynxLayout l) noexcept {
-    return l == LYNX_LAYOUT_BALANCED ||
-           l == LYNX_LAYOUT_HOT_GROUP ||
-           l == LYNX_LAYOUT_SECTOR_AWARE ||
-           l == LYNX_LAYOUT_GRAY_BUCKET ||
-           l == LYNX_HELPER_MINIMAX ||
-           l == LYNX_LAYOUT_TILED_CUBE ||
-           l == LYNX_LAYOUT_WIDE_EQUALITY ||
-           l == LYNX_LAYOUT_G2_XOR;
-}
-
-LynxCode family_for_active_profile(LynxProfile p) noexcept {
-    switch (p) {
-        case LYNX_CLAY_SHARED16:
-        case LYNX_PROFILE_SHARED16_R6:
-        case LYNX_PROFILE_FLAT64_R6:
-            return LYNX_CODE_CLAY;
-        case LYNX_PROFILE_TRANSPOSE_FLAT_T16:
-            return LYNX_CODE_WIDE;
-        case LYNX_LRC_MR_SUMRANK:
-        case LYNX_LRC_CAUCHY_OPT_DIST:
-            return LYNX_CODE_LRC;
-        default:
-            return 0u;
-    }
-}
-
 struct ResolvedProfileSpec {
     LynxCode    family;
-    LynxProfile profile;
+    lynx_profile_t profile;
     LynxLayout  layout;
     uint32_t    layout_parameter;
     uint32_t    k;
@@ -311,67 +112,13 @@ LynxResult resolve_profile(
     const lynx_config_t& cfg,
     bool                 from_wire,
     ResolvedProfileSpec& out) noexcept {
-    if (cfg.family == LYNX_CODE_RACK) {
-        return LYNX_UNSUPPORTED;
-    }
-    if (cfg.family != 0u &&
-        cfg.family != LYNX_CODE_CLAY &&
-        cfg.family != LYNX_CODE_WIDE &&
-        cfg.family != LYNX_CODE_LRC) {
-        return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
-    }
-    if (is_reserved_tier_b_profile(cfg.profile) || is_reserved_tier_b_layout(cfg.layout)) {
-        return LYNX_UNSUPPORTED;
-    }
-    if (from_wire && (is_creation_selector(cfg.profile) || cfg.layout == LYNX_LAYOUT_AUTO)) {
+    if (retired_profile(cfg.profile)) return LYNX_UNSUPPORTED;
+    if (from_wire && (cfg.profile == LYNX_PROFILE_AUTO || cfg.layout == LYNX_LAYOUT_AUTO))
         return LYNX_WIRE_MISMATCH;
-    }
-    if (cfg.k == 0u || static_cast<uint64_t>(cfg.k) + cfg.r + cfg.l > LYNX_MAX_NODES) {
-        return LYNX_INVALID_GEOMETRY;
-    }
-    if (from_wire && cfg.shard_bytes == 0u) {
-        return LYNX_INVALID_GEOMETRY;
-    }
-
-    LynxCode    fam  = cfg.family;
-    LynxProfile prof = cfg.profile;
-    LynxLayout  lay  = cfg.layout;
-
-    /* Resolve creation-only selectors when cfg is not from a stored wire descriptor. */
-    if (!from_wire) {
-        if (fam == 0u) {
-            const LynxCode inferred = family_for_active_profile(prof);
-            if (inferred != 0u) {
-                fam = inferred;
-            } else if (cfg.l > 0u) {
-                fam = LYNX_CODE_LRC;
-            } else if (cfg.r >= 2u && cfg.r <= 4u && cfg.k >= 2u && cfg.k <= 20u) {
-                fam = LYNX_CODE_CLAY;
-            } else if (cfg.r == 6u && cfg.k >= 6u && cfg.k <= 24u) {
-                fam = LYNX_CODE_CLAY;
-            } else {
-                fam = LYNX_CODE_WIDE;
-            }
-        }
-        if (prof == LYNX_PROFILE_AUTO) {
-            if (fam == LYNX_CODE_CLAY) {
-                prof = (cfg.r == 6u)
-                           ? ((cfg.k <= 18u) ? LYNX_PROFILE_SHARED16_R6 : LYNX_PROFILE_FLAT64_R6)
-                           : LYNX_CLAY_SHARED16;
-            } else if (fam == LYNX_CODE_WIDE) {
-                prof = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
-            } else if (fam == LYNX_CODE_LRC) {
-                prof = LYNX_LRC_MR_SUMRANK;
-            }
-        }
-        if (prof == LYNX_CYCLIC_GROUPED_DFT || prof == LYNX_CYCLIC_F2_EXP5) {
-            if (fam != LYNX_CODE_WIDE) {
-                return LYNX_INVALID_ARGUMENT;
-            }
-            return LYNX_UNSUPPORTED;
-        }
-    }
-
+    if (cfg.k == 0u || static_cast<uint64_t>(cfg.k) + cfg.l + cfg.r > LYNX_MAX_NODES ||
+        (from_wire && cfg.shard_bytes == 0u)) return LYNX_INVALID_GEOMETRY;
+    const lynx_profile_t prof = cfg.profile;
+    LynxLayout lay = cfg.layout;
     std::memset(&out, 0, sizeof(out));
     out.k                = cfg.k;
     out.r                = cfg.r;
@@ -379,14 +126,13 @@ LynxResult resolve_profile(
     out.layout_parameter = cfg.layout_parameter;
 
     switch (prof) {
-        case LYNX_CLAY_SHARED16: {
-            if (fam != LYNX_CODE_CLAY) return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
+        case LYNX_PROFILE_CLAY_SHARED16: {
             if (cfg.l != 0u || cfg.r != 4u ||
                 (cfg.k != 6u && cfg.k != 10u && cfg.k != 12u && cfg.k != 16u && cfg.k != 20u)) {
                 return LYNX_INVALID_GEOMETRY;
             }
-            if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_SHARED_ROTATE;
-            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_SHARED_ROTATE) {
+            if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_SHARED_ROTATE;
+            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_SHARED_ROTATE) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_UNSUPPORTED;
             }
             if (cfg.layout_parameter != 0u) {
@@ -394,13 +140,12 @@ LynxResult resolve_profile(
             }
             const uint32_t t = (cfg.k + cfg.r + cfg.r - 1u) / cfg.r;
             out.family          = LYNX_CODE_CLAY;
-            out.profile         = LYNX_CLAY_SHARED16;
+            out.profile         = LYNX_PROFILE_CLAY_SHARED16;
             out.layout          = lay;
             out.alpha           = 16u;
             out.symbol_bytes    = 1u;
             out.distance        = 5u;
-            out.caps            = LYNX_CAP_MDS | LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                  LYNX_CAP_BDD | LYNX_CAP_SCRUB | LYNX_CAP_LEAVES;
+            out.caps            = LYNX_CAP_MDS | LYNX_CAP_BDD | LYNX_CAP_LEAVES;
             out.shard_multiple  = 1024u;
             out.min_shard_bytes = 1024u;
             out.plan_bytes      = 4096u;
@@ -411,12 +156,11 @@ LynxResult resolve_profile(
             break;
         }
         case LYNX_PROFILE_SHARED16_R6: {
-            if (fam != LYNX_CODE_CLAY) return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
             if (cfg.l != 0u || cfg.r != 6u || cfg.k < 6u || cfg.k > 18u) {
                 return LYNX_INVALID_GEOMETRY;
             }
-            if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_SHARED_ROTATE;
-            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_SHARED_ROTATE) {
+            if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_SHARED_ROTATE;
+            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_SHARED_ROTATE) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_UNSUPPORTED;
             }
             if (cfg.layout_parameter != 0u) {
@@ -430,8 +174,7 @@ LynxResult resolve_profile(
             out.alpha           = 16u;
             out.symbol_bytes    = 2u;
             out.distance        = 7u;
-            out.caps            = LYNX_CAP_MDS | LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                  LYNX_CAP_BDD | LYNX_CAP_SCRUB | LYNX_CAP_LEAVES;
+            out.caps            = LYNX_CAP_MDS | LYNX_CAP_BDD | LYNX_CAP_LEAVES;
             out.shard_multiple  = 2048u;
             out.min_shard_bytes = 2048u;
             out.plan_bytes      = 8192u;
@@ -442,7 +185,6 @@ LynxResult resolve_profile(
             break;
         }
         case LYNX_PROFILE_FLAT64_R6: {
-            if (fam != LYNX_CODE_CLAY) return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
             if (cfg.l != 0u || cfg.r != 6u || cfg.k < 6u || cfg.k > 24u) {
                 return LYNX_INVALID_GEOMETRY;
             }
@@ -467,8 +209,7 @@ LynxResult resolve_profile(
             out.alpha           = 10u;
             out.symbol_bytes    = (cfg.k <= 16u) ? 2u : 4u;
             out.distance        = 7u;
-            out.caps            = LYNX_CAP_MDS | LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                  LYNX_CAP_BDD | LYNX_CAP_SCRUB | LYNX_CAP_LEAVES;
+            out.caps            = LYNX_CAP_MDS | LYNX_CAP_BDD | LYNX_CAP_LEAVES;
             out.shard_multiple  = 512u;
             out.min_shard_bytes = 4096u;
             out.plan_bytes      = 8192u;
@@ -479,7 +220,6 @@ LynxResult resolve_profile(
             break;
         }
         case LYNX_PROFILE_TRANSPOSE_FLAT_T16: {
-            if (fam != LYNX_CODE_WIDE) return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
             if (cfg.l != 0u || cfg.k != 64u || cfg.r != 16u) return LYNX_INVALID_GEOMETRY;
             if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_LINEAR;
             if (lay != LYNX_LAYOUT_LINEAR) {
@@ -495,9 +235,8 @@ LynxResult resolve_profile(
             out.symbol_bytes    = 16u;
             out.distance        = 17u;
             /* General e = 8 BDD is unqualified on Flat T16. */
-            out.caps            = LYNX_CAP_MDS | LYNX_CAP_RANGE | LYNX_CAP_TILE |
-                                  LYNX_CAP_SCRUB | LYNX_CAP_LEAVES;
-            out.min_shard_bytes = 256u;
+            out.caps            = LYNX_CAP_MDS | LYNX_CAP_LEAVES;
+            out.min_shard_bytes = 1024u;
             out.shard_multiple  = 1024u;
             out.plan_bytes      = 8192u;
             out.field_tag       = 0x0000011Du;
@@ -506,8 +245,7 @@ LynxResult resolve_profile(
             out.group_tag       = balanced_partition_crc32c(80u, 16u);
             break;
         }
-        case LYNX_LRC_MR_SUMRANK: {
-            if (fam != LYNX_CODE_LRC) return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
+        case LYNX_PROFILE_LRC_MR_SUMRANK: {
             if (cfg.l == 0u || cfg.r == 0u || cfg.r > 4u || cfg.k < cfg.l) {
                 return LYNX_INVALID_GEOMETRY;
             }
@@ -533,14 +271,12 @@ LynxResult resolve_profile(
             }
             const bool gf8 = (cfg.r <= 2u && fits_q16);
             out.family          = LYNX_CODE_LRC;
-            out.profile         = LYNX_LRC_MR_SUMRANK;
+            out.profile         = LYNX_PROFILE_LRC_MR_SUMRANK;
             out.layout          = lay;
             out.alpha           = 1u;
             out.symbol_bytes    = gf8 ? 1u : 2u;
             out.distance        = cfg.r + 2u;
-            out.caps            = LYNX_CAP_MR | LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                  LYNX_CAP_SAME_OFFSET | LYNX_CAP_BDD | LYNX_CAP_SCRUB |
-                                  LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
+            out.caps            = LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
@@ -551,8 +287,7 @@ LynxResult resolve_profile(
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
             break;
         }
-        case LYNX_LRC_CAUCHY_OPT_DIST: {
-            if (fam != LYNX_CODE_LRC) return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
+        case LYNX_PROFILE_LRC_CAUCHY_OPT: {
             if (cfg.l == 0u || cfg.r == 0u || cfg.r > 4u || cfg.k < cfg.l ||
                 cfg.k + cfg.r + 1u > LYNX_MAX_NODES) {
                 return LYNX_INVALID_GEOMETRY;
@@ -565,14 +300,12 @@ LynxResult resolve_profile(
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
             }
             out.family          = LYNX_CODE_LRC;
-            out.profile         = LYNX_LRC_CAUCHY_OPT_DIST;
+            out.profile         = LYNX_PROFILE_LRC_CAUCHY_OPT;
             out.layout          = lay;
             out.alpha           = 1u;
             out.symbol_bytes    = 1u;
             out.distance        = cfg.r + 2u;
-            out.caps            = LYNX_CAP_RANGE | LYNX_CAP_TILE | LYNX_CAP_DELTA |
-                                  LYNX_CAP_SAME_OFFSET | LYNX_CAP_BDD | LYNX_CAP_SCRUB |
-                                  LYNX_CAP_LEAVES;
+            out.caps            = LYNX_CAP_BDD | LYNX_CAP_LEAVES;
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
@@ -595,7 +328,7 @@ LynxResult resolve_profile(
     return LYNX_SUCCESS;
 }
 
-void pack_wire_raw(const lynx_wire_header_t& h, lynx_wire_descriptor_t& out) noexcept {
+void pack_wire_raw(const lynx_wire_header_t& h, lynx_wire_t& out) noexcept {
     std::memcpy(out.bytes + LYNX_WIRE_OFF_MAGIC, h.magic, LYNX_WIRE_MAGIC_BYTES);
     put_le16(out.bytes + LYNX_WIRE_OFF_WIRE_VERSION,     h.wire_version);
     put_le16(out.bytes + LYNX_WIRE_OFF_FAMILY,           h.family);
@@ -615,7 +348,7 @@ void pack_wire_raw(const lynx_wire_header_t& h, lynx_wire_descriptor_t& out) noe
     put_le32(out.bytes + LYNX_WIRE_OFF_RESERVED1,        h.reserved1);
 }
 
-void unpack_wire_raw(const lynx_wire_descriptor_t& w, lynx_wire_header_t& out) noexcept {
+void unpack_wire_raw(const lynx_wire_t& w, lynx_wire_header_t& out) noexcept {
     std::memcpy(out.magic, w.bytes + LYNX_WIRE_OFF_MAGIC, LYNX_WIRE_MAGIC_BYTES);
     out.wire_version     = get_le16(w.bytes + LYNX_WIRE_OFF_WIRE_VERSION);
     out.family           = get_le16(w.bytes + LYNX_WIRE_OFF_FAMILY);
@@ -642,8 +375,6 @@ LynxResult validate_wire_header(const lynx_wire_header_t& h, ResolvedProfileSpec
         return LYNX_WIRE_MISMATCH;
     }
     lynx_config_t cfg{};
-    cfg.struct_size      = static_cast<uint32_t>(sizeof(cfg));
-    cfg.family           = h.family;
     cfg.profile          = h.profile;
     cfg.layout           = h.layout;
     cfg.layout_parameter = h.layout_parameter;
@@ -656,7 +387,7 @@ LynxResult validate_wire_header(const lynx_wire_header_t& h, ResolvedProfileSpec
     if (rc != LYNX_SUCCESS) {
         return rc;
     }
-    if (h.alpha != out_spec.alpha ||
+    if (h.family != out_spec.family || h.alpha != out_spec.alpha ||
         h.field_tag != out_spec.field_tag ||
         h.ring_param != out_spec.ring_param ||
         h.generator_tag != out_spec.generator_tag ||
@@ -666,58 +397,38 @@ LynxResult validate_wire_header(const lynx_wire_header_t& h, ResolvedProfileSpec
     return LYNX_SUCCESS;
 }
 
-void push_candidate(LynxProfile* arr, std::size_t& count, LynxProfile p) noexcept {
-    if (count < 16u) {
-        arr[count++] = p;
-    }
-}
+struct ProfileCandidates {
+    lynx_profile_t ids[2];
+    size_t count;
+};
 
-void push_clay_candidates(
-    LynxProfile* arr,
-    std::size_t& count,
-    uint32_t     r,
-    uint32_t     workload_kind) noexcept {
-    if (r == 6u) {
-        if (workload_kind == LYNX_MUTABLE) {
-            push_candidate(arr, count, LYNX_PROFILE_FLAT64_R6);
-            push_candidate(arr, count, LYNX_PROFILE_SHARED16_R6);
-        } else {
-            push_candidate(arr, count, LYNX_PROFILE_SHARED16_R6);
-            push_candidate(arr, count, LYNX_PROFILE_FLAT64_R6);
-        }
-    } else {
-        push_candidate(arr, count, LYNX_CLAY_SHARED16);
+ProfileCandidates profile_candidates(const lynx_config_t& cfg, uint32_t workload) noexcept {
+    if (cfg.profile != LYNX_PROFILE_AUTO) return {{cfg.profile}, 1};
+    const bool prefer_mutable = workload == LYNX_MUTABLE;
+    if (cfg.l) {
+        return prefer_mutable
+            ? ProfileCandidates{{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_PROFILE_LRC_MR_SUMRANK}, 2}
+            : ProfileCandidates{{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_PROFILE_LRC_CAUCHY_OPT}, 2};
     }
-}
-
-void push_wide_candidates(LynxProfile* arr, std::size_t& count) noexcept {
-    push_candidate(arr, count, LYNX_PROFILE_TRANSPOSE_FLAT_T16);
-}
-
-void push_lrc_candidates(LynxProfile* arr, std::size_t& count, uint32_t workload_kind) noexcept {
-    if (workload_kind == LYNX_MUTABLE) {
-        push_candidate(arr, count, LYNX_LRC_CAUCHY_OPT_DIST);
-        push_candidate(arr, count, LYNX_LRC_MR_SUMRANK);
-    } else {
-        push_candidate(arr, count, LYNX_LRC_MR_SUMRANK);
-        push_candidate(arr, count, LYNX_LRC_CAUCHY_OPT_DIST);
+    if (cfg.k == 64 && cfg.r == 16) return {{LYNX_PROFILE_TRANSPOSE_FLAT_T16}, 1};
+    if (cfg.r == 4) return {{LYNX_PROFILE_CLAY_SHARED16}, 1};
+    if (cfg.r == 6) {
+        return prefer_mutable
+            ? ProfileCandidates{{LYNX_PROFILE_FLAT64_R6, LYNX_PROFILE_SHARED16_R6}, 2}
+            : ProfileCandidates{{LYNX_PROFILE_SHARED16_R6, LYNX_PROFILE_FLAT64_R6}, 2};
     }
+    return {};
 }
 
 } // namespace
 
 void sha256_bytes(const void* data, std::size_t len, uint8_t out[LYNX_HASH_BYTES]) noexcept {
-    Sha256State s;
-    sha256_init(s);
-    if (len > 0u && data != nullptr) {
-        sha256_update(s, data, len);
-    }
-    sha256_final(s, out);
+    (void)integrity::sha256_oneshot(data, len, out);
 }
 
 LynxResult wire_pack_checked(
     const lynx_wire_header_t* hdr,
-    lynx_wire_descriptor_t*   out_wire) noexcept {
+    lynx_wire_t*   out_wire) noexcept {
     if (hdr == nullptr || out_wire == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -726,14 +437,14 @@ LynxResult wire_pack_checked(
     if (rc != LYNX_SUCCESS) {
         return rc;
     }
-    lynx_wire_descriptor_t tmp{};
+    lynx_wire_t tmp{};
     pack_wire_raw(*hdr, tmp);
     *out_wire = tmp;
     return LYNX_SUCCESS;
 }
 
 LynxResult wire_unpack_checked(
-    const lynx_wire_descriptor_t* wire,
+    const lynx_wire_t* wire,
     lynx_wire_header_t*           out_hdr) noexcept {
     if (wire == nullptr || out_hdr == nullptr) {
         return LYNX_INVALID_ARGUMENT;
@@ -749,47 +460,16 @@ LynxResult wire_unpack_checked(
     return LYNX_SUCCESS;
 }
 
-LynxResult inspect_wire_to_config(
-    const lynx_wire_descriptor_t* wire,
-    lynx_config_t*                out_cfg) noexcept {
-    if (wire == nullptr || out_cfg == nullptr) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (out_cfg->struct_size != sizeof(lynx_config_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
-    lynx_wire_header_t hdr{};
-    const LynxResult rc = wire_unpack_checked(wire, &hdr);
-    if (rc != LYNX_SUCCESS) {
-        return rc;
-    }
-    lynx_config_t tmp{};
-    tmp.struct_size      = static_cast<uint32_t>(sizeof(tmp));
-    tmp.family           = hdr.family;
-    tmp.profile          = hdr.profile;
-    tmp.layout           = hdr.layout;
-    tmp.layout_parameter = hdr.layout_parameter;
-    tmp.k                = hdr.k;
-    tmp.r                = hdr.r;
-    tmp.l                = hdr.l;
-    tmp.shard_bytes      = hdr.shard_bytes;
-    *out_cfg = tmp;
-    return LYNX_SUCCESS;
-}
-
 LynxResult describe_config_or_wire(
     const lynx_config_t*          cfg,
-    const lynx_wire_descriptor_t* wire,
-    LynxCpuIsa                    isa,
+    const lynx_wire_t* wire,
+    lynx_isa_t                    isa,
     lynx_info_t*                  out_info) noexcept {
     if (((cfg == nullptr) == (wire == nullptr)) || out_info == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (out_info->struct_size != sizeof(lynx_info_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
 
-    LynxCpuIsa resolved_isa = LYNX_ISA_SCALAR;
+    lynx_isa_t resolved_isa = LYNX_ISA_SCALAR;
     if (isa == LYNX_ISA_AUTO) {
         resolved_isa = detect_host_isa();
     } else if (isa <= LYNX_ISA_NEON) {
@@ -806,18 +486,18 @@ LynxResult describe_config_or_wire(
 
     if (wire != nullptr) {
         lynx_wire_header_t hdr{};
-        const LynxResult rc = wire_unpack_checked(wire, &hdr);
-        if (rc != LYNX_SUCCESS) {
-            return rc;
-        }
+        unpack_wire_raw(*wire, hdr);
         const LynxResult vrc = validate_wire_header(hdr, spec);
         if (vrc != LYNX_SUCCESS) {
             return vrc;
         }
         shard_bytes = hdr.shard_bytes;
     } else {
-        if (cfg->struct_size != sizeof(lynx_config_t)) {
-            return LYNX_ABI_MISMATCH;
+        lynx_config_t selected{};
+        if (cfg->profile == LYNX_PROFILE_AUTO) {
+            const LynxResult pick = recommend_profile_impl(cfg, nullptr, &selected);
+            if (pick != LYNX_SUCCESS) return pick;
+            cfg = &selected;
         }
         const LynxResult rc = resolve_profile(*cfg, false, spec);
         if (rc != LYNX_SUCCESS) {
@@ -850,7 +530,6 @@ LynxResult describe_config_or_wire(
     wire_hdr.reserved1        = 0u;
 
     lynx_info_t tmp{};
-    tmp.struct_size     = static_cast<uint32_t>(sizeof(tmp));
     tmp.n               = spec.k + spec.r + spec.l;
     tmp.alpha           = spec.alpha;
     tmp.symbol_bytes    = spec.symbol_bytes;
@@ -875,8 +554,11 @@ LynxResult describe_config_or_wire(
     tmp.min_shard_bytes = spec.min_shard_bytes;
     tmp.shard_multiple  = spec.shard_multiple;
     tmp.plan_bytes      = spec.plan_bytes;
-    pack_wire_raw(wire_hdr, tmp.wire);
-    sha256_bytes(tmp.wire.bytes, LYNX_WIRE_DESCRIPTOR_BYTES, tmp.wire_hash.bytes);
+    tmp.profile = spec.profile;
+    if (shard_bytes != 0u) {
+        pack_wire_raw(wire_hdr, tmp.wire);
+        sha256_bytes(tmp.wire.bytes, LYNX_WIRE_DESCRIPTOR_BYTES, tmp.wire_hash.bytes);
+    }
 
     *out_info = tmp;
     return LYNX_SUCCESS;
@@ -889,36 +571,7 @@ LynxResult recommend_profile_impl(
     if (requested == nullptr || out_cfg == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (requested->struct_size != sizeof(lynx_config_t) ||
-        out_cfg->struct_size != sizeof(lynx_config_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
-    if (workload != nullptr) {
-        if (workload->struct_size != sizeof(lynx_workload_t)) {
-            return LYNX_ABI_MISMATCH;
-        }
-        if (workload->workload > LYNX_RACK) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (workload->workload == LYNX_RACK ||
-            (workload->require_caps & LYNX_CAP_RACK_LOSS) != 0u) {
-            return LYNX_UNSUPPORTED;
-        }
-    }
-
-    if (requested->family == LYNX_CODE_RACK) {
-        return LYNX_UNSUPPORTED;
-    }
-    if (requested->family != 0u &&
-        requested->family != LYNX_CODE_CLAY &&
-        requested->family != LYNX_CODE_WIDE &&
-        requested->family != LYNX_CODE_LRC) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (is_reserved_tier_b_profile(requested->profile) ||
-        is_reserved_tier_b_layout(requested->layout)) {
-        return LYNX_UNSUPPORTED;
-    }
+    if (workload != nullptr && workload->workload > LYNX_ARCHIVE) return LYNX_INVALID_ARGUMENT;
     if (requested->k == 0u ||
         static_cast<uint64_t>(requested->k) + requested->r + requested->l > LYNX_MAX_NODES) {
         return LYNX_INVALID_GEOMETRY;
@@ -928,43 +581,11 @@ LynxResult recommend_profile_impl(
         return LYNX_INVALID_ARGUMENT;
     }
 
-    /*
-     * Phase-0 recommender ranking uses (workload kind, require_caps, min_distance,
-     * shard_bytes); sector_bytes, typical_get, and typical_write are currently
-     * inactive workload hints reserved for later I/O cost-model tuning.
-     */
     const uint64_t req_caps      = (workload != nullptr) ? workload->require_caps : 0u;
     const uint32_t min_dist      = (workload != nullptr) ? workload->min_distance : 0u;
     const uint32_t workload_kind = (workload != nullptr) ? workload->workload : 0u;
-    LynxProfile candidates[16];
-    std::size_t cand_count = 0u;
-
-    if (requested->profile == LYNX_CYCLIC_GROUPED_DFT ||
-        requested->profile == LYNX_CYCLIC_F2_EXP5) {
-        if (requested->family != 0u && requested->family != LYNX_CODE_WIDE) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        return LYNX_UNSUPPORTED;
-    } else if (requested->profile != LYNX_PROFILE_AUTO) {
-        push_candidate(candidates, cand_count, requested->profile);
-    } else if (requested->family == LYNX_CODE_CLAY) {
-        push_clay_candidates(candidates, cand_count, requested->r, workload_kind);
-    } else if (requested->family == LYNX_CODE_WIDE) {
-        push_wide_candidates(candidates, cand_count);
-    } else if (requested->family == LYNX_CODE_LRC) {
-        push_lrc_candidates(candidates, cand_count, workload_kind);
-    } else {
-        if (requested->l > 0u) {
-            push_lrc_candidates(candidates, cand_count, workload_kind);
-        } else if ((requested->r >= 2u && requested->r <= 4u && requested->k <= 20u) ||
-                   (requested->r == 6u && requested->k >= 6u && requested->k <= 24u)) {
-            push_clay_candidates(candidates, cand_count, requested->r, workload_kind);
-            push_wide_candidates(candidates, cand_count);
-        } else {
-            push_wide_candidates(candidates, cand_count);
-            push_clay_candidates(candidates, cand_count, requested->r, workload_kind);
-        }
-    }
+    const auto candidates = profile_candidates(*requested, workload_kind);
+    if (!candidates.count) return LYNX_INVALID_GEOMETRY;
 
     bool       saw_size_mismatch       = false;
     bool       saw_cap_unsupported     = false;
@@ -974,21 +595,14 @@ LynxResult recommend_profile_impl(
     LynxResult first_err               = LYNX_UNSUPPORTED;
     bool       has_first_err           = false;
 
-    for (std::size_t i = 0u; i < cand_count; ++i) {
+    for (std::size_t i = 0u; i < candidates.count; ++i) {
         lynx_config_t cand = *requested;
-        cand.profile       = candidates[i];
-        /* Preserve explicit family constraint when caller supplied one. */
-        if (requested->family == 0u) {
-            cand.family = family_for_active_profile(cand.profile);
-        }
-
+        cand.profile       = candidates.ids[i];
         ResolvedProfileSpec spec{};
         const LynxResult rc = resolve_profile(cand, false, spec);
         if (rc == LYNX_SUCCESS) {
             if ((spec.caps & req_caps) == req_caps && spec.distance >= min_dist) {
                 lynx_config_t tmp{};
-                tmp.struct_size      = static_cast<uint32_t>(sizeof(tmp));
-                tmp.family           = spec.family;
                 tmp.profile          = spec.profile;
                 tmp.layout           = spec.layout;
                 tmp.layout_parameter = spec.layout_parameter;
@@ -1042,7 +656,7 @@ LynxResult recommend_profile_impl(
         }
     }
 
-    if (cand_count == 1u && has_first_err) {
+    if (candidates.count == 1u && has_first_err) {
         return first_err;
     }
     if (saw_size_mismatch) {
@@ -1069,20 +683,19 @@ extern "C" {
 
 LYNX_API LynxResult LYNX_CALL lynx_wire_pack(
     const lynx_wire_header_t* hdr,
-    lynx_wire_descriptor_t*   out_wire) {
+    lynx_wire_t*   out_wire) {
     return lynx_internal::wire_pack_checked(hdr, out_wire);
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_wire_unpack(
-    const lynx_wire_descriptor_t* wire,
+    const lynx_wire_t* wire,
     lynx_wire_header_t*           out_hdr) {
     return lynx_internal::wire_unpack_checked(wire, out_hdr);
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_inspect_wire(
-    const lynx_wire_descriptor_t* wire,
-    lynx_config_t*                out_cfg) {
-    return lynx_internal::inspect_wire_to_config(wire, out_cfg);
+    const lynx_wire_t* wire, lynx_isa_t isa, lynx_info_t* out) {
+    return lynx_internal::describe_config_or_wire(nullptr, wire, isa, out);
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_recommend_profile(
@@ -1093,11 +706,37 @@ LYNX_API LynxResult LYNX_CALL lynx_recommend_profile(
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_describe(
-    const lynx_config_t*          cfg,
-    const lynx_wire_descriptor_t* wire,
-    LynxCpuIsa                    isa,
-    lynx_info_t*                  out_info) {
-    return lynx_internal::describe_config_or_wire(cfg, wire, isa, out_info);
+    const lynx_config_t* cfg, lynx_isa_t isa, lynx_info_t* out) {
+    return lynx_internal::describe_config_or_wire(cfg, nullptr, isa, out);
+}
+
+LYNX_API LynxResult LYNX_CALL lynx_round_shard_bytes(
+    const lynx_config_t* cfg, uint64_t requested, uint64_t* out) {
+    if (cfg == nullptr || out == nullptr) return LYNX_INVALID_ARGUMENT;
+    // AUTO can bind a smaller shard on its second candidate (e.g. 4608
+    // bytes on Flat64). Never round an already bindable size upward.
+    lynx_config_t probe = *cfg;
+    probe.shard_bytes = 0;
+    lynx_info_t info{};
+    const auto rc = lynx_describe(&probe, LYNX_ISA_SCALAR, &info);
+    if (rc != LYNX_SUCCESS) return rc;
+    const auto candidates = lynx_internal::profile_candidates(probe, 0);
+    uint64_t best = UINT64_MAX;
+    for (size_t i = 0; i < candidates.count; ++i) {
+        probe.profile = candidates.ids[i];
+        if (lynx_describe(&probe, LYNX_ISA_SCALAR, &info) != LYNX_SUCCESS) continue;
+        uint64_t value = requested < info.min_shard_bytes ? info.min_shard_bytes : requested;
+        const uint64_t remainder = value % info.shard_multiple;
+        if (remainder) {
+            const uint64_t delta = info.shard_multiple - remainder;
+            if (value > UINT64_MAX - delta) continue;
+            value += delta;
+        }
+        if (value < best) best = value;
+    }
+    if (best == UINT64_MAX) return LYNX_OVERFLOW;
+    *out = best;
+    return LYNX_SUCCESS;
 }
 
 } // extern "C"

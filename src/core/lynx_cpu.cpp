@@ -200,7 +200,7 @@ uint32_t host_isa_mask() noexcept {
 }
 #endif
 
-bool compiled_in(LynxCpuIsa isa) noexcept {
+bool compiled_in(lynx_isa_t isa) noexcept {
     switch (isa) {
         case LYNX_ISA_SCALAR:
             return true;
@@ -354,7 +354,7 @@ bool arm_has_sha2() noexcept  { return (host_isa_mask() & kArmSha2) != 0; }
 bool arm_has_sha3() noexcept  { return (host_isa_mask() & kArmSha3) != 0; }
 bool x86_has_shani() noexcept { return (host_isa_mask() & kX86ShaNi) != 0; }
 
-bool isa_is_supported(LynxCpuIsa isa) noexcept {
+bool isa_is_supported(lynx_isa_t isa) noexcept {
     if (isa < LYNX_ISA_SCALAR || isa > LYNX_ISA_NEON) {
         return false;
     }
@@ -364,8 +364,8 @@ bool isa_is_supported(LynxCpuIsa isa) noexcept {
     return (host_isa_mask() & (1u << isa)) != 0u;
 }
 
-LynxCpuIsa detect_host_isa() noexcept {
-    static constexpr LynxCpuIsa kPriority[] = {
+lynx_isa_t detect_host_isa() noexcept {
+    static constexpr lynx_isa_t kPriority[] = {
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_AVX512,
         LYNX_ISA_AVX2_GFNI,
@@ -374,7 +374,7 @@ LynxCpuIsa detect_host_isa() noexcept {
         LYNX_ISA_NEON,
         LYNX_ISA_SCALAR,
     };
-    for (const LynxCpuIsa isa : kPriority) {
+    for (const lynx_isa_t isa : kPriority) {
         if (isa_is_supported(isa)) {
             return isa;
         }
@@ -386,7 +386,7 @@ LynxCpuIsa detect_host_isa() noexcept {
 
 extern "C" {
 
-LYNX_API LynxCpuIsa LYNX_CALL lynx_detected_isa(void) {
+LYNX_API lynx_isa_t LYNX_CALL lynx_detected_isa(void) {
     return lynx_internal::detect_host_isa();
 }
 

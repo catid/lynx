@@ -30,7 +30,7 @@ bool layout_spans_overlap(
     return (a0 < b0 + b_bytes) && (b0 < a0 + a_bytes);
 }
 
-/* Base 16-pair sequence for LYNX_SHARED_ROTATE (d0 + 4*d1). */
+/* Base 16-pair sequence for LYNX_LAYOUT_SHARED_ROTATE (d0 + 4*d1). */
 constexpr uint8_t kShared16BaseD0[16] = {
     0u, 1u, 1u, 2u, 2u, 3u, 3u, 0u,
     0u, 3u, 3u, 2u, 2u, 1u, 1u, 0u,
@@ -78,32 +78,13 @@ LynxResult clay_resolve_geometry(
     if (!cfg || !out_geom) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (cfg->struct_size != sizeof(lynx_config_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
 
-    LynxCode    fam  = cfg->family;
-    LynxProfile prof = cfg->profile;
-    LynxLayout  lay  = cfg->layout;
-
-    if (fam == 0u) {
-        if (prof == LYNX_CLAY_SHARED16) {
-            fam = LYNX_CODE_CLAY;
-        } else if (prof == LYNX_PROFILE_AUTO &&
-                   cfg->l == 0u && cfg->r >= 2u && cfg->r <= 4u &&
-                   cfg->k >= 2u && cfg->k <= 20u) {
-            fam = LYNX_CODE_CLAY;
-        } else {
-            return LYNX_UNSUPPORTED;
-        }
-    }
-    if (fam != LYNX_CODE_CLAY) {
-        return LYNX_INVALID_ARGUMENT;
-    }
+    lynx_profile_t prof = cfg->profile;
+    LynxLayout lay = cfg->layout;
     if (prof == LYNX_PROFILE_AUTO) {
-        prof = LYNX_CLAY_SHARED16;
+        prof = LYNX_PROFILE_CLAY_SHARED16;
     }
-    if (prof != LYNX_CLAY_SHARED16) {
+    if (prof != LYNX_PROFILE_CLAY_SHARED16) {
         return LYNX_UNSUPPORTED;
     }
     if (cfg->l != 0u || cfg->r != 4u ||
@@ -115,9 +96,9 @@ LynxResult clay_resolve_geometry(
         if (cfg->layout_parameter != 0u) {
             return LYNX_INVALID_ARGUMENT;
         }
-        lay = LYNX_SHARED_ROTATE;
+        lay = LYNX_LAYOUT_SHARED_ROTATE;
     }
-    if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_SHARED_ROTATE) {
+    if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_SHARED_ROTATE) {
         return LYNX_UNSUPPORTED;
     }
     if (cfg->layout_parameter != 0u) {
@@ -126,7 +107,7 @@ LynxResult clay_resolve_geometry(
 
     const uint32_t t = (cfg->k + cfg->r + cfg->r - 1u) / cfg->r;
     ClayGeometry g{};
-    g.profile          = LYNX_CLAY_SHARED16;
+    g.profile          = LYNX_PROFILE_CLAY_SHARED16;
     g.layout           = lay;
     g.layout_parameter = 0u;
     g.k                = cfg->k;
@@ -163,14 +144,14 @@ uint32_t clay_external_to_mother(
 const uint16_t* clay_layout_static_p2l(
     const ClayGeometry& geom,
     uint32_t            ext_node) noexcept {
-    if (geom.profile != LYNX_CLAY_SHARED16 || geom.alpha != kShared16Alpha ||
+    if (geom.profile != LYNX_PROFILE_CLAY_SHARED16 || geom.alpha != kShared16Alpha ||
         ext_node >= geom.n_real) {
         return nullptr;
     }
     switch (geom.layout) {
         case LYNX_LAYOUT_LINEAR:
             return kStaticLayouts.linear;
-        case LYNX_SHARED_ROTATE: {
+        case LYNX_LAYOUT_SHARED_ROTATE: {
             const uint32_t m   = clay_external_to_mother(geom, ext_node);
             const uint32_t tid = (((m >> 2u) & 1u) << 2u) | (m & 3u);
             return kStaticLayouts.shared_rotate_p2l[tid];
@@ -183,14 +164,14 @@ const uint16_t* clay_layout_static_p2l(
 const uint16_t* clay_layout_static_l2p(
     const ClayGeometry& geom,
     uint32_t            ext_node) noexcept {
-    if (geom.profile != LYNX_CLAY_SHARED16 || geom.alpha != kShared16Alpha ||
+    if (geom.profile != LYNX_PROFILE_CLAY_SHARED16 || geom.alpha != kShared16Alpha ||
         ext_node >= geom.n_real) {
         return nullptr;
     }
     switch (geom.layout) {
         case LYNX_LAYOUT_LINEAR:
             return kStaticLayouts.linear;
-        case LYNX_SHARED_ROTATE: {
+        case LYNX_LAYOUT_SHARED_ROTATE: {
             const uint32_t m   = clay_external_to_mother(geom, ext_node);
             const uint32_t tid = (((m >> 2u) & 1u) << 2u) | (m & 3u);
             return kStaticLayouts.shared_rotate_l2p[tid];

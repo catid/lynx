@@ -161,7 +161,7 @@ struct ClayR6Rep2DagJob {
 };
 
 struct ClayR6KernelTable {
-    LynxCpuIsa isa;
+    uint32_t   isa;
 
     /* 20-multiply canonical 10 -> 6 XOR-Symmetric Consecutive Vandermonde (P@10..15). */
     void (*xorsym_20mul_10to6)(
@@ -320,9 +320,9 @@ using ClayR6AsrRsEncodeFn = void (*)(
     bool                  accumulate,
     bool                  stream_out) noexcept;
 
-const ClayR6KernelTable* clay_r6_kernel_table_for_isa(LynxCpuIsa isa) noexcept;
+const ClayR6KernelTable* clay_r6_kernel_table_for_isa(lynx_isa_t isa) noexcept;
 const ClayR6KernelTable& active_clay_r6_kernel_table() noexcept;
-ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(LynxCpuIsa isa) noexcept;
+ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(lynx_isa_t isa) noexcept;
 
 void clay_r6_xorsym_20mul_10to6_scalar(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_scalar(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;

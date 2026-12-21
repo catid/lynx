@@ -66,9 +66,9 @@ struct Prng {
 };
 
 /* Collect all host-supported ISAs for live multi-ISA differential testing */
-std::vector<LynxCpuIsa> supported_host_isas() {
-    std::vector<LynxCpuIsa> out;
-    static const LynxCpuIsa kAll[] = {
+std::vector<lynx_isa_t> supported_host_isas() {
+    std::vector<lynx_isa_t> out;
+    static const lynx_isa_t kAll[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -124,7 +124,7 @@ void verify_multi_isa_encode_and_decode(
     StripeBuf ref;
     ref.init(plan, shard_bytes, seed);
 
-    const std::vector<LynxCpuIsa> isas = supported_host_isas();
+    const std::vector<lynx_isa_t> isas = supported_host_isas();
     const std::size_t ws_enc = lrc_workspace_bytes(&plan, LRC_OP_ENCODE, shard_bytes);
     const std::size_t ws_ver = lrc_workspace_bytes(&plan, LRC_OP_VERIFY, shard_bytes);
     const std::size_t ws_dec = lrc_workspace_bytes(&plan, LRC_OP_DECODE, shard_bytes);
@@ -193,7 +193,7 @@ void verify_multi_isa_encode_and_decode(
 }
 
 /* ========================================================================== */
-/* Suite 1: Profile 300 (LYNX_LRC_MR_SUMRANK) Golden KATs & 6-ISA Diff        */
+/* Suite 1: Profile 300 (LYNX_PROFILE_LRC_MR_SUMRANK) Golden KATs & 6-ISA Diff        */
 /* ========================================================================== */
 
 void test_suite1_profile300() {
@@ -301,7 +301,6 @@ lynx_integrity_t make_stripe_auth(
     }
     lynx_integrity_t auth;
     std::memset(&auth, 0, sizeof(auth));
-    auth.struct_size = sizeof(lynx_integrity_t);
     auth.scheme      = LYNX_STRIPE_SHA256;
     auth.stripe_id   = stripe_id;
     auth.generation  = gen;
@@ -320,24 +319,22 @@ void test_suite7_e15_security_gate() {
         LrcPlan p300;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 32u, 4u, 4u, &wh, &p300) == LYNX_SUCCESS);
 
-        lynx_ec_t ec;
+        lynx_ec_request_t ec;
         std::memset(&ec, 0, sizeof(ec));
-        ec.struct_size = sizeof(ec);
         ec.mode        = LYNX_EC_AUTH_PMDS;
+        ec.error_budget = LYNX_EC_MAX_RADIUS;
 
         lynx_leaf_t leaf;
         std::memset(&leaf, 0, sizeof(leaf));
         lynx_integrity_t leaf_auth;
         std::memset(&leaf_auth, 0, sizeof(leaf_auth));
-        leaf_auth.struct_size = sizeof(leaf_auth);
         leaf_auth.scheme      = LYNX_LEAF_SHA256;
         leaf_auth.leaves      = &leaf;
         leaf_auth.leaf_count  = 1u;
 
-        lynx_error_report_t rep;
+        lynx_ec_result_t rep;
         std::memset(&rep, 0xAB, sizeof(rep));
-        rep.struct_size = sizeof(rep);
-        const lynx_error_report_t rep_snap = rep;
+        const lynx_ec_result_t rep_snap = rep;
 
         CHECK(lrc_locate_and_correct(&p300, nullptr, &ec, nullptr, nullptr, 0u, nullptr, 64u, &rep, true, nullptr, 0u) == LYNX_AUTH_REQUIRED);
         CHECK(lrc_locate_and_correct(&p300, nullptr, &ec, &leaf_auth, nullptr, 0u, nullptr, 64u, &rep, true, nullptr, 0u) == LYNX_AUTH_REQUIRED);
@@ -366,13 +363,12 @@ void test_suite7_e15_security_gate() {
             }
             std::vector<lynx_rw_t> rw(p300.n);
             for (uint32_t i = 0u; i < p300.n; ++i) { rw[i] = {work[i].data(), sb}; }
-            lynx_ec_t ec;
+            lynx_ec_request_t ec;
             std::memset(&ec, 0, sizeof(ec));
-            ec.struct_size = sizeof(ec);
             ec.mode        = LYNX_EC_AUTH_PMDS;
-            lynx_error_report_t rep;
+            ec.error_budget = LYNX_EC_MAX_RADIUS;
+            lynx_ec_result_t rep;
             std::memset(&rep, 0, sizeof(rep));
-            rep.struct_size = sizeof(rep);
             CHECK(lrc_locate_and_correct(&p300, nullptr, &ec, &auth, nullptr, 0u, rw.data(), sb, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
             CHECK(rep.errors == e_cnt && rep.authenticated == 1u);
             for (uint32_t i = 0u; i < p300.n; ++i) {
@@ -418,14 +414,13 @@ void test_suite7_e15_security_gate() {
 
         std::vector<lynx_rw_t> rw5(p300.n);
         for (uint32_t i = 0u; i < p300.n; ++i) { rw5[i] = {trap5[i].data(), sb}; }
-        lynx_ec_t ec_pmds;
+        lynx_ec_request_t ec_pmds;
         std::memset(&ec_pmds, 0, sizeof(ec_pmds));
-        ec_pmds.struct_size = sizeof(ec_pmds);
         ec_pmds.mode        = LYNX_EC_AUTH_PMDS;
-        lynx_error_report_t rep5;
+        ec_pmds.error_budget = LYNX_EC_MAX_RADIUS;
+        lynx_ec_result_t rep5;
         std::memset(&rep5, 0x55, sizeof(rep5));
-        rep5.struct_size = sizeof(rep5);
-        const lynx_error_report_t rep5_snap = rep5;
+        const lynx_ec_result_t rep5_snap = rep5;
 
         /* MUST reject with LYNX_INTEGRITY_FAILURE and 0 bytes mutated (even though parity re-encode would pass!) */
         CHECK(lrc_locate_and_correct(&p300, nullptr, &ec_pmds, &auth, nullptr, 0u, rw5.data(), sb, &rep5, true, ws.data(), ws.size()) == LYNX_INTEGRITY_FAILURE);
@@ -449,8 +444,9 @@ void test_suite7_e15_security_gate() {
         CHECK(lrc_verify(&p300, nullptr, forged_const.data(), sb, ws.data(), ws.size()) == LYNX_SUCCESS);
         /* MUST STILL be rejected under BOTH LYNX_EC_AUTH_PMDS AND LYNX_EC_BOUNDED_DISTANCE+auth! */
         CHECK(lrc_locate_and_correct(&p300, nullptr, &ec_pmds, &auth, nullptr, 0u, forged_rw.data(), sb, &rep5, true, ws.data(), ws.size()) == LYNX_INTEGRITY_FAILURE);
-        lynx_ec_t ec_bdd = ec_pmds;
+        lynx_ec_request_t ec_bdd = ec_pmds;
         ec_bdd.mode = LYNX_EC_BOUNDED_DISTANCE;
+        ec_bdd.error_budget = LYNX_EC_MAX_RADIUS;
         CHECK(lrc_locate_and_correct(&p300, nullptr, &ec_bdd, &auth, nullptr, 0u, forged_rw.data(), sb, &rep5, true, ws.data(), ws.size()) == LYNX_INTEGRITY_FAILURE);
         CHECK(forged == forged_snap);
 
@@ -511,13 +507,12 @@ void test_suite7_e15_security_gate() {
                 work[u1][5] ^= static_cast<uint8_t>(2u + s1 * 23u);
                 std::vector<lynx_rw_t> rw(p12.n);
                 for (uint32_t i = 0u; i < p12.n; ++i) { rw[i] = {work[i].data(), sb}; }
-                lynx_ec_t ec;
+                lynx_ec_request_t ec;
                 std::memset(&ec, 0, sizeof(ec));
-                ec.struct_size = sizeof(ec);
                 ec.mode        = LYNX_EC_AUTH_PMDS;
-                lynx_error_report_t rep;
+                ec.error_budget = LYNX_EC_MAX_RADIUS;
+                lynx_ec_result_t rep;
                 std::memset(&rep, 0, sizeof(rep));
-                rep.struct_size = sizeof(rep);
                 CHECK(lrc_locate_and_correct(&p12, nullptr, &ec, &auth, nullptr, 0u, rw.data(), sb, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
                 CHECK(rep.errors == 2u && rep.authenticated == 1u);
                 CHECK(work == clean.shards);
@@ -540,15 +535,15 @@ void test_suite7_e15_security_gate() {
         std::vector<std::vector<uint8_t>> clean_copy = clean.shards;
         std::vector<lynx_rw_t> rw_clean(22u);
         for (uint32_t i = 0u; i < 22u; ++i) { rw_clean[i] = {clean_copy[i].data(), sb}; }
-        lynx_ec_t ec_b, ec_p;
+        lynx_ec_request_t ec_b, ec_p;
         std::memset(&ec_b, 0, sizeof(ec_b));
-        ec_b.struct_size = sizeof(ec_b);
         ec_b.mode        = LYNX_EC_BOUNDED_DISTANCE;
+        ec_b.error_budget = LYNX_EC_MAX_RADIUS;
         ec_p             = ec_b;
         ec_p.mode        = LYNX_EC_AUTH_PMDS;
-        lynx_error_report_t rep_c;
+        ec_p.error_budget = LYNX_EC_MAX_RADIUS;
+        lynx_ec_result_t rep_c;
         std::memset(&rep_c, 0, sizeof(rep_c));
-        rep_c.struct_size = sizeof(rep_c);
         CHECK(lrc_locate_and_correct(&p301, nullptr, &ec_b, &auth, nullptr, 0u, rw_clean.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_SUCCESS);
         CHECK(rep_c.errors == 0u && rep_c.erasures == 0u && rep_c.authenticated == 1u);
         /* LYNX_EC_AUTH_PMDS withheld on non-PMDS 301 -> MUST return LYNX_UNSUPPORTED! */
@@ -583,16 +578,16 @@ void test_suite7_e15_security_gate() {
 
         lynx_integrity_t dummy_auth;
         std::memset(&dummy_auth, 0, sizeof(dummy_auth));
-        dummy_auth.struct_size = sizeof(dummy_auth);
         dummy_auth.scheme      = LYNX_STRIPE_SHA256;
 
-        lynx_ec_t ec_pmds;
+        lynx_ec_request_t ec_pmds;
         std::memset(&ec_pmds, 0, sizeof(ec_pmds));
-        ec_pmds.struct_size = sizeof(ec_pmds);
         ec_pmds.mode        = LYNX_EC_AUTH_PMDS;
+        ec_pmds.error_budget = LYNX_EC_MAX_RADIUS;
 
-        lynx_ec_t ec_bdd = ec_pmds;
+        lynx_ec_request_t ec_bdd = ec_pmds;
         ec_bdd.mode = LYNX_EC_BOUNDED_DISTANCE;
+        ec_bdd.error_budget = LYNX_EC_MAX_RADIUS;
 
         CHECK(lrc_locate_and_correct(&p301_s, nullptr, &ec_pmds, &dummy_auth, nullptr, 0u, nullptr, 64u, nullptr, true, nullptr, 0u) == LYNX_UNSUPPORTED);
 
@@ -620,8 +615,7 @@ void test_suite7_e15_security_gate() {
             for (uint32_t i = 0u; i < p301_unseeded.n; ++i) { rw301_u[i] = {st301_u.shards[i].data(), usb}; }
             std::vector<uint8_t> ws300_u(lrc_workspace_bytes(&p300_unseeded, LRC_OP_LOCATE_EC, usb), 0u);
             std::vector<uint8_t> ws301_u(lrc_workspace_bytes(&p301_unseeded, LRC_OP_LOCATE_EC, usb), 0u);
-            lynx_error_report_t rep_u{};
-            rep_u.struct_size = sizeof(rep_u);
+            lynx_ec_result_t rep_u{};
 
             CHECK(lrc_locate_and_correct(&p300_unseeded, nullptr, &ec_pmds, &auth300_zero, nullptr, 0u, rw300_u.data(), usb, &rep_u, true, ws300_u.data(), ws300_u.size()) == LYNX_INVALID_ARGUMENT);
             CHECK(lrc_locate_and_correct(&p300_unseeded, nullptr, &ec_bdd, &auth300_zero, nullptr, 0u, rw300_u.data(), usb, &rep_u, true, ws300_u.data(), ws300_u.size()) == LYNX_INVALID_ARGUMENT);
@@ -633,10 +627,9 @@ void test_suite7_e15_security_gate() {
             CHECK(lrc_locate_and_correct(&p301_s, nullptr, &ec_bdd, &auth301_seed, nullptr, 0u, rw301_u.data(), usb, &rep_u, true, ws301_u.data(), ws301_u.size()) == LYNX_SUCCESS);
         }
 
-        /* (b) Pre-read auth ordering: bad out_report->struct_size MUST NOT mask LYNX_AUTH_REQUIRED! */
-        lynx_error_report_t bad_rep;
+        /* (b) Pre-read auth ordering: invalid arguments MUST NOT mask LYNX_AUTH_REQUIRED! */
+        lynx_ec_result_t bad_rep;
         std::memset(&bad_rep, 0, sizeof(bad_rep));
-        bad_rep.struct_size = 4u;
         LrcPlan p300_s;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 32u, 4u, 4u, &wh, &p300_s) == LYNX_SUCCESS);
         CHECK(lrc_locate_and_correct(&p300_s, nullptr, &ec_pmds, nullptr, nullptr, 0u, nullptr, 64u, &bad_rep, true, nullptr, 0u) == LYNX_AUTH_REQUIRED);
@@ -656,8 +649,7 @@ void test_suite7_e15_security_gate() {
             work[35][6] ^= 0x47u; /* L3 @ sym 3 */
             std::vector<lynx_rw_t> rw(p300_s.n);
             for (uint32_t i = 0u; i < p300_s.n; ++i) { rw[i] = {work[i].data(), sb}; }
-            lynx_error_report_t rep{};
-            rep.struct_size = sizeof(rep);
+            lynx_ec_result_t rep{};
             CHECK(lrc_locate_and_correct(&p300_s, nullptr, &ec_pmds, &auth, nullptr, 0u, rw.data(), sb, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
             CHECK(rep.errors == 4u && rep.authenticated == 1u);
             CHECK(work == clean.shards);
@@ -727,8 +719,7 @@ void test_suite7_e15_security_gate() {
             std::vector<std::vector<uint8_t>> work = ambig;
             std::vector<lynx_rw_t> rw(p12.n);
             for (uint32_t i = 0u; i < p12.n; ++i) { rw[i] = {work[i].data(), sb}; }
-            lynx_error_report_t rep{};
-            rep.struct_size = sizeof(rep);
+            lynx_ec_result_t rep{};
             CHECK(lrc_locate_and_correct(&p12, nullptr, &ec_pmds, &auth, nullptr, 0u, rw.data(), sb, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
             CHECK(rep.errors == 2u && rep.authenticated == 1u && work == clean.shards);
 
@@ -740,8 +731,7 @@ void test_suite7_e15_security_gate() {
 
         /* (h) R3 [D-R2-P1-4] & [P2 #2]: Project-first basis saturation, Generalized MK & Complete Mixed e = 3 */
         {
-            lynx_error_report_t rep{};
-            rep.struct_size = sizeof(rep);
+            lynx_ec_result_t rep{};
 
             /* 1. (#2699) 300 (k=80, l=10, r=4): s=8 erased local parities L0..L7 in lanes 0..7 (verified rank 8!) + e=1 on L8 in lane 8 */
             {
@@ -1031,11 +1021,6 @@ void test_suite8_api_negative() {
     const uint32_t dup_er[2] = {4u, 4u};
     CHECK(lrc_plan_repair(&plan, dup_er, 2u, &rp) == LYNX_INVALID_ARGUMENT);
 
-    /* 5. Bad ec->struct_size -> LYNX_ABI_MISMATCH */
-    lynx_ec_t bad_ec;
-    std::memset(&bad_ec, 0, sizeof(bad_ec));
-    bad_ec.struct_size = 4u;
-    CHECK(lrc_locate_and_correct(&plan, nullptr, &bad_ec, nullptr, nullptr, 0u, nullptr, sb, nullptr, true, ws.data(), ws.size()) == LYNX_ABI_MISMATCH);
 
     /* 6. Overflow shard_bytes (SIZE_MAX - 63u) rejected cleanly across ALL entry points */
     const std::size_t huge_sb = SIZE_MAX - 63u;
@@ -1044,10 +1029,10 @@ void test_suite8_api_negative() {
     std::vector<const uint8_t*> all22(22u);
     for (uint32_t i = 0u; i < 22u; ++i) { all22[i] = st.shards[i].data(); }
     CHECK(lrc_verify(&plan, nullptr, all22.data(), huge_sb, ws.data(), ws.size()) == LYNX_INVALID_SIZE);
-    lynx_ec_t ok_ec;
+    lynx_ec_request_t ok_ec;
     std::memset(&ok_ec, 0, sizeof(ok_ec));
-    ok_ec.struct_size = sizeof(ok_ec);
     ok_ec.mode        = LYNX_EC_BOUNDED_DISTANCE;
+    ok_ec.error_budget = LYNX_EC_MAX_RADIUS;
     std::vector<lynx_rw_t> rw22(22u);
     for (uint32_t i = 0u; i < 22u; ++i) { rw22[i] = {st.shards[i].data(), sb}; }
     CHECK(lrc_locate_and_correct(&plan, nullptr, &ok_ec, nullptr, nullptr, 0u, rw22.data(), huge_sb, nullptr, true, ws.data(), ws.size()) == LYNX_INVALID_SIZE);
@@ -1084,11 +1069,10 @@ void test_suite8_api_negative() {
         w_work[31][2] ^= 0x82u;
         std::vector<lynx_rw_t> w_rw(wide300.n);
         for (uint32_t i = 0u; i < wide300.n; ++i) { w_rw[i] = {w_work[i].data(), 64u}; }
-        lynx_ec_t w_ec{};
-        w_ec.struct_size = sizeof(w_ec);
+        lynx_ec_request_t w_ec{};
         w_ec.mode        = LYNX_EC_AUTH_PMDS;
-        lynx_error_report_t w_rep{};
-        w_rep.struct_size = sizeof(w_rep);
+        w_ec.error_budget = LYNX_EC_MAX_RADIUS;
+        lynx_ec_result_t w_rep{};
         CHECK(lrc_locate_and_correct(&wide300, nullptr, &w_ec, &w_auth, nullptr, 0u, w_rw.data(), 64u, &w_rep, true, w_ws.data(), w_ws.size()) == LYNX_SUCCESS);
         CHECK(w_rep.errors == 2u && w_work == w300_st.shards);
     }
@@ -1254,7 +1238,7 @@ void test_suite9_cycle1_edge_coverage() {
         LrcPlan p300, p301;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 32u, 4u, 4u, nullptr, &p300) == LYNX_SUCCESS);
         CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY,  16u, 2u, 4u, nullptr, &p301) == LYNX_SUCCESS);
-        const std::vector<LynxCpuIsa> isas = supported_host_isas();
+        const std::vector<lynx_isa_t> isas = supported_host_isas();
         const LrcPlan* sep_plans[2] = {&p300, &p301};
         const std::size_t sep_sbs[2] = {16512u, 16512u};
         const uint32_t sep_globs[2][2] = {{36u, 39u}, {18u, 21u}};
@@ -1335,13 +1319,11 @@ void test_suite11_wide_mixed_e3_pmds() {
             rw[i] = { (i == erased_nd) ? work[i].data() : work[i].data(), sb };
         }
 
-        lynx_ec_t ec{};
-        ec.struct_size = sizeof(ec);
+        lynx_ec_request_t ec{};
         ec.mode        = LYNX_EC_AUTH_PMDS;
-        ec.max_errors  = 3u;
+        ec.error_budget  = 3u;
 
-        lynx_error_report_t rep{};
-        rep.struct_size = sizeof(rep);
+        lynx_ec_result_t rep{};
         const LynxResult rc = lrc_locate_and_correct(
             &plan, nullptr, &ec, &auth, &erased_nd, 1u,
             rw.data(), sb, &rep, true, ws.data(), ws.size());
@@ -1427,16 +1409,14 @@ void test_suite11_wide_mixed_e3_pmds() {
         for (uint32_t i = 0u; i < plan.n; ++i) {
             rw[i] = { work[i].data(), 128u };
         }
-        lynx_ec_t ec{};
-        ec.struct_size = sizeof(ec);
+        lynx_ec_request_t ec{};
         ec.mode        = LYNX_EC_AUTH_PMDS;
-        ec.max_errors  = 3u;
+        ec.error_budget  = 3u;
 
         /* Wrong digest exercises canonical sorted rejected-support cache ({0,8,9} -> [9,8] -> [8,9], {0,57,8,9} -> [8,9]) */
         lynx_integrity_t bad_auth = auth;
         bad_auth.expected_digest.bytes[0] ^= 0xFFu;
-        lynx_error_report_t bad_rep{};
-        bad_rep.struct_size = sizeof(bad_rep);
+        lynx_ec_result_t bad_rep{};
         LrcLocateStats bad_stats{};
         CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &bad_auth, &erased_nd, 1u,
                                      rw.data(), 128u, &bad_rep, true, ws.data(), ws.size(), &bad_stats) == LYNX_INTEGRITY_FAILURE);
@@ -1446,8 +1426,7 @@ void test_suite11_wide_mixed_e3_pmds() {
         CHECK(bad_stats.full_solves == bad_stats.sha_calls + bad_stats.rejected_cache_hits);
 
         /* Valid digest recovers exact clean stripe */
-        lynx_error_report_t rep{};
-        rep.struct_size = sizeof(rep);
+        lynx_ec_result_t rep{};
         LrcLocateStats ok_stats{};
         CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &auth, &erased_nd, 1u,
                                      rw.data(), 128u, &rep, true, ws.data(), ws.size(), &ok_stats) == LYNX_SUCCESS);
@@ -1493,12 +1472,10 @@ void test_suite12_palomar_splat_block3a() {
             for (uint32_t i = 0u; i < plan.n; ++i) {
                 rw[i] = { work[i].data(), sb };
             }
-            lynx_ec_t ec{};
-            ec.struct_size = sizeof(ec);
+            lynx_ec_request_t ec{};
             ec.mode        = LYNX_EC_AUTH_PMDS;
-            ec.max_errors  = 4u;
-            lynx_error_report_t rep{};
-            rep.struct_size = sizeof(rep);
+            ec.error_budget  = 4u;
+            lynx_ec_result_t rep{};
             CHECK(lrc_locate_and_correct(&plan, nullptr, &ec, &auth, nullptr, 0u,
                                          rw.data(), sb, &rep, true, ws.data(), ws.size()) == LYNX_SUCCESS);
             CHECK(rep.errors == 4u && rep.erasures == 0u && rep.authenticated == 1u);
@@ -1520,12 +1497,10 @@ void test_suite12_palomar_splat_block3a() {
         for (uint32_t i = 0u; i < plan.n; ++i) {
             rw[i] = { work[i].data(), sb };
         }
-        lynx_ec_t ec{};
-        ec.struct_size = sizeof(ec);
+        lynx_ec_request_t ec{};
         ec.mode        = LYNX_EC_AUTH_PMDS;
-        ec.max_errors  = 4u;
-        lynx_error_report_t rep{};
-        rep.struct_size = sizeof(rep);
+        ec.error_budget  = 4u;
+        lynx_ec_result_t rep{};
         const LynxResult rc = lrc_locate_and_correct(
             &plan, nullptr, &ec, &auth, nullptr, 0u,
             rw.data(), sb, &rep, true, ws.data(), ws.size());

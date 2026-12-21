@@ -13,6 +13,35 @@
 #include <cstddef>
 #include <cstdint>
 
+/* Internal device planner constraints, including the engine's optional
+ * coalescing strategies and geometry flags. */
+typedef uint32_t LynxIoPolicy;
+enum {
+    LYNX_IO_MIN_BYTES = LYNX_IO_DEVICE,
+    LYNX_IO_MIN_REQUESTS = 2, LYNX_IO_MIN_ESTIMATED_TIME = 3,
+    LYNX_WHOLE_HELPERS = 2, LYNX_EQUAL_PACKED = 4,
+    LYNX_NEW_DATA = 1, LYNX_DATA_XOR = 2, LYNX_PARITY_XOR = 3, LYNX_FRAME = 4, LYNX_SUPPLIED = 3
+};
+
+typedef struct lynx_io_limits_t {
+    LynxIoPolicy         policy;
+    uint32_t             sector_bytes;
+    uint32_t             max_extents_per_helper;
+    uint32_t             max_extents;
+    uint32_t             reserved;
+    uint64_t             max_transfer;
+    uint64_t             max_gap;
+    uint64_t             overread_budget;
+    uint64_t             max_read;
+    uint64_t             max_helper_read;
+    const lynx_region_t *regions;
+    size_t               region_count;
+    const lynx_range_t  *resident;
+    size_t               resident_count;
+    const lynx_cost_t   *costs;
+    size_t               cost_count;
+} lynx_io_limits_t;
+
 namespace lynx_internal {
 namespace io {
 

@@ -344,7 +344,7 @@ struct RegionEntry {
 struct ReadFragment {
     uint32_t exact_slot;
     uint32_t node;
-    uint32_t region_idx; /* LYNX_NONE if shard-offset space */
+    uint32_t region_idx; /* UINT32_MAX if shard-offset space */
     uint32_t mem_align;
     uint64_t slot_off;
     uint64_t len;
@@ -380,7 +380,7 @@ struct SuppliedFragment {
 
 struct PhysSpan {
     uint32_t node;
-    uint32_t region_idx; /* LYNX_NONE if shard-offset space */
+    uint32_t region_idx; /* UINT32_MAX if shard-offset space */
     uint32_t mem_align;
     uint32_t active;
     uint64_t lo;
@@ -1035,7 +1035,7 @@ LynxResult emit_need_read_interval(
         ReadFragment& f = ctx->read_frags[(*ctx->read_frag_count)++];
         f.exact_slot   = exact_slot;
         f.node         = node;
-        f.region_idx   = LYNX_NONE;
+        f.region_idx   = UINT32_MAX;
         f.mem_align    = static_cast<uint32_t>(ctx->base_align);
         f.slot_off     = slot_off;
         f.len          = seg_hi - seg_lo;
@@ -2651,11 +2651,11 @@ void grow_existing_spans_pass(
             if (spans_a[i].node != nd || spans_a[i].align != cur_align) {
                 continue;
             }
-            if (target_region_idx != LYNX_NONE && spans_a[i].region_idx != target_region_idx) {
+            if (target_region_idx != UINT32_MAX && spans_a[i].region_idx != target_region_idx) {
                 continue;
             }
             PhysSpan& sp = spans_a[i];
-            const RegionEntry* rg = (sp.region_idx == LYNX_NONE)
+            const RegionEntry* rg = (sp.region_idx == UINT32_MAX)
                 ? nullptr
                 : find_region_by_orig_idx(reg_buf, region_count, nd, sp.region_idx);
 
@@ -3470,11 +3470,11 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
                                 ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
-                                nd, cur_align, LYNX_NONE, true, true, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
+                                nd, cur_align, UINT32_MAX, true, true, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
                                 ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
-                                nd, cur_align, LYNX_NONE, true, false, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
+                                nd, cur_align, UINT32_MAX, true, false, &sub_def, &helper_bytes[nd], &packed_bytes[nd]);
                             if (sub_def > 0u && can_snap) {
                                 const uint64_t grew = give_free - sub_def;
                                 std::memcpy(ctx->spans_a + nd_span_lo, ctx->spans_b, grp_k * sizeof(PhysSpan));
@@ -3512,11 +3512,11 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
                                 ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
-                                nd, cur_align, LYNX_NONE, false, true, &deficit, &helper_bytes[nd], &packed_bytes[nd]);
+                                nd, cur_align, UINT32_MAX, false, true, &deficit, &helper_bytes[nd], &packed_bytes[nd]);
                             grow_existing_spans_pass(
                                 ctx->spans_a, orig_count, ctx->forbid_gap_after,
                                 ctx->reg_buf, ctx->region_count, ctx->res_buf, ctx->res_merged_count,
-                                nd, cur_align, LYNX_NONE, false, false, &deficit, &helper_bytes[nd], &packed_bytes[nd]);
+                                nd, cur_align, UINT32_MAX, false, false, &deficit, &helper_bytes[nd], &packed_bytes[nd]);
                         }
                     } else if (ctx->max_transfer_global == 0u || ctx->max_transfer_global >= ctx->base_align) {
                         const uint64_t al_hi = implicit_shard_bound_hi(ctx->req->shard_bytes, ctx->base_align);
@@ -3525,7 +3525,7 @@ LynxResult equalize_split_and_verify(FinalizeCtx* ctx) noexcept {
                         const LynxResult t4_rc = emit_tier4_padding_range(
                             ctx->spans_a, &span_count, ctx->work_span_cap,
                             ctx->res_buf + nd_res_lo, nd_res_hi - nd_res_lo,
-                            nd, LYNX_NONE, static_cast<uint32_t>(ctx->base_align),
+                            nd, UINT32_MAX, static_cast<uint32_t>(ctx->base_align),
                             UINT64_C(0), al_hi, ctx->base_align,
                             UINT64_C(0), al_hi, ctx->max_transfer_global,
                             ctx->max_extents_per_h, ctx->max_extents_global,
@@ -4225,9 +4225,6 @@ LynxResult coalesce_io_ranges(
 
     if (req->limits != nullptr) {
         const lynx_io_limits_t* lim = req->limits;
-        if (lim->struct_size != sizeof(lynx_io_limits_t)) {
-            return LYNX_ABI_MISMATCH;
-        }
         if (lim->reserved != 0u) {
             return LYNX_INVALID_ARGUMENT;
         }
@@ -4678,7 +4675,7 @@ LynxResult coalesce_io_ranges(
                 if (span_count >= work_span_cap) return LYNX_WORKSPACE_TOO_SMALL;
                 PhysSpan& sp = spans_a[span_count++];
                 sp.node         = nd;
-                sp.region_idx   = LYNX_NONE;
+                sp.region_idx   = UINT32_MAX;
                 sp.mem_align    = static_cast<uint32_t>(base_align);
                 sp.active       = 1u;
                 sp.lo           = 0u;
@@ -5144,7 +5141,7 @@ LynxResult coalesce_io_ranges(
         final_srcs[src_count++] = {
             LYNX_RESIDENT,
             res_frags[i].node,
-            LYNX_NONE,
+            UINT32_MAX,
             1u,
             res_frags[i].off,
             res_frags[i].len
@@ -5167,7 +5164,7 @@ LynxResult coalesce_io_ranges(
         final_srcs[src_count++] = {
             LYNX_RESIDENT,
             res_pads[i].node,
-            LYNX_NONE,
+            UINT32_MAX,
             1u,
             res_pads[i].off,
             res_pads[i].len
@@ -5186,7 +5183,7 @@ LynxResult coalesce_io_ranges(
         final_srcs[src_count++] = {
             LYNX_SUPPLIED,
             sup_frags[i].node,
-            LYNX_NONE,
+            UINT32_MAX,
             1u,
             sup_frags[i].off,
             sup_frags[i].len

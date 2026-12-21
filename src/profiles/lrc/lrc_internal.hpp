@@ -14,6 +14,10 @@
 namespace lynx_internal {
 namespace lrc {
 
+uint16_t field_mul(uint16_t a, uint16_t b, uint32_t bits) noexcept;
+uint16_t field_inv(uint16_t a, uint32_t bits) noexcept;
+uint16_t h_entry(const LrcPlan* plan, uint32_t row, uint32_t node) noexcept;
+
 uint8_t  gf8_mul_s(uint8_t a, uint8_t b) noexcept;
 uint8_t  gf8_inv_s(uint8_t a) noexcept;
 uint8_t  gf8_pow_s(uint8_t a, uint32_t e) noexcept;

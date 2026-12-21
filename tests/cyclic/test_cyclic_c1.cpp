@@ -154,7 +154,7 @@ void hash_shards_concat(const uint8_t* const* shards,
     sha256_to_hex(digest, out_hex);
 }
 
-const char* isa_name(LynxCpuIsa isa) noexcept {
+const char* isa_name(lynx_isa_t isa) noexcept {
     switch (isa) {
         case LYNX_ISA_SCALAR:      return "SCALAR";
         case LYNX_ISA_SSSE3:       return "SSSE3";
@@ -167,8 +167,8 @@ const char* isa_name(LynxCpuIsa isa) noexcept {
     }
 }
 
-std::vector<LynxCpuIsa> live_host_isas() {
-    static const LynxCpuIsa kAll[] = {
+std::vector<lynx_isa_t> live_host_isas() {
+    static const lynx_isa_t kAll[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -177,7 +177,7 @@ std::vector<LynxCpuIsa> live_host_isas() {
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_NEON,
     };
-    std::vector<LynxCpuIsa> out;
+    std::vector<lynx_isa_t> out;
     for (size_t i = 0u; i < sizeof(kAll) / sizeof(kAll[0]); ++i) {
         if (lynx_internal::isa_is_supported(kAll[i])) {
             out.push_back(kAll[i]);
@@ -186,14 +186,12 @@ std::vector<LynxCpuIsa> live_host_isas() {
     return out;
 }
 
-lynx_config_t make_cfg(LynxProfile profile,
+lynx_config_t make_cfg(lynx_profile_t profile,
                        LynxLayout  layout,
                        uint32_t    k,
                        uint32_t    r,
                        uint64_t    shard_bytes = 0u) noexcept {
     lynx_config_t cfg{};
-    cfg.struct_size      = static_cast<uint32_t>(sizeof(lynx_config_t));
-    cfg.family           = LYNX_CODE_WIDE;
     cfg.profile          = profile;
     cfg.layout           = layout;
     cfg.layout_parameter = 0u;
@@ -204,11 +202,11 @@ lynx_config_t make_cfg(LynxProfile profile,
     return cfg;
 }
 
-void test_golden_shas_all_isas(const std::vector<LynxCpuIsa>& isas) {
+void test_golden_shas_all_isas(const std::vector<lynx_isa_t>& isas) {
     printf("[Test 2] All 6/6 frozen golden parity SHA-256s across %zu live ISAs...\n", isas.size());
 
     // Helper: verify one golden profile across every live ISA using exact C0 seeds.
-    auto check_golden = [&](LynxProfile profile,
+    auto check_golden = [&](lynx_profile_t profile,
                             LynxLayout layout,
                             uint32_t k,
                             uint32_t r,
@@ -220,8 +218,7 @@ void test_golden_shas_all_isas(const std::vector<LynxCpuIsa>& isas) {
 
         // Verify wire descriptor & wire_hash match lynx_describe() bit-for-bit!
         lynx_info_t desc{};
-        desc.struct_size = static_cast<uint32_t>(sizeof(lynx_info_t));
-        CHECK_EQ(lynx_describe(&cfg, nullptr, LYNX_ISA_SCALAR, &desc), LYNX_SUCCESS);
+        CHECK_EQ(lynx_describe(&cfg, LYNX_ISA_SCALAR, &desc), LYNX_SUCCESS);
 
         for (size_t ii = 0u; ii < isas.size(); ++ii) {
             CyclicEnginePlan plan{};
@@ -285,11 +282,11 @@ void test_golden_shas_all_isas(const std::vector<LynxCpuIsa>& isas) {
     printf("  PASS: 6/6 frozen golden parity SHA-256s bit-exact on every live ISA.\n");
 }
 
-void test_differential_all_isas_and_sizes(const std::vector<LynxCpuIsa>& isas) {
+void test_differential_all_isas_and_sizes(const std::vector<lynx_isa_t>& isas) {
     printf("[Test 2b] Differential 7-ISA encode/repair/erasure/BDD vs C0...\n");
 
     struct Case {
-        LynxProfile profile;
+        lynx_profile_t profile;
         LynxLayout  layout;
         uint32_t    k;
         uint32_t    r;
@@ -658,7 +655,6 @@ void test_a2_coalesced_repairs() {
 
         // Mid-plane split max_transfer = 6144 B (sector = 2048 B) exercises multi-piece assembly!
         lynx_io_limits_t lim_split{};
-        lim_split.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
         lim_split.policy       = LYNX_IO_MIN_BYTES;
         lim_split.sector_bytes = 2048u;
         lim_split.max_transfer = 6144u;
@@ -688,13 +684,13 @@ void test_a3_vtc_zero_mutation() {
     };
 
     // Test Full-Stripe VTC on 201 (DFT_G3), 212 (F2_257), and 230 (Flat T16)
-    const LynxProfile vtc_profiles[1] = {
+    const lynx_profile_t vtc_profiles[1] = {
         LYNX_PROFILE_TRANSPOSE_FLAT_T16,
     };
     const size_t vtc_subs[1] = {256u};
 
     for (uint32_t pi = 0u; pi < 1u; ++pi) {
-        const LynxProfile prof = vtc_profiles[pi];
+        const lynx_profile_t prof = vtc_profiles[pi];
         const lynx_config_t cfg = make_cfg(prof, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
         CyclicEnginePlan plan{};
         CHECK_EQ(cyclic_engine_init(&plan, &cfg, LYNX_ISA_AUTO), LYNX_SUCCESS);
@@ -725,7 +721,6 @@ void test_a3_vtc_zero_mutation() {
             data_ro[d] = {shards[d].data(), sb};
         }
         lynx_integrity_t stripe_auth{};
-        stripe_auth.struct_size = static_cast<uint32_t>(sizeof(lynx_integrity_t));
         stripe_auth.scheme      = LYNX_STRIPE_SHA256;
         stripe_auth.stripe_id   = 0x123456789ABCDEF0ULL + pi;
         stripe_auth.generation  = 42u;
@@ -750,14 +745,10 @@ void test_a3_vtc_zero_mutation() {
         CHECK_EQ(cyclic_engine_verify_stripe(plan, all_ro.data(), sb, &wrong_scheme, ver_ws.ptr, ver_ws.bytes),
                  LYNX_AUTH_REQUIRED);
 
-        // 2) Pre-read auth gate on decode: AUTH_MK / AUTH_PMDS without auth -> LYNX_AUTH_REQUIRED
+        // 2) Pre-read auth gate on decode: AUTH_PMDS without auth -> LYNX_AUTH_REQUIRED
         std::vector<std::vector<uint8_t>> work = shards;
         std::vector<uint8_t*> rw_all(plan.n);
         for (uint32_t j = 0u; j < plan.n; ++j) rw_all[j] = work[j].data();
-        CHECK_EQ(cyclic_engine_decode(plan, rw_all.data(), nullptr, 0u, sb,
-                                      LYNX_EC_AUTH_MK, false, nullptr,
-                                      dec_ws.ptr, dec_ws.bytes, nullptr, nullptr),
-                 LYNX_AUTH_REQUIRED);
         CHECK_EQ(cyclic_engine_decode(plan, rw_all.data(), nullptr, 0u, sb,
                                       LYNX_EC_AUTH_PMDS, false, &wrong_scheme,
                                       dec_ws.ptr, dec_ws.bytes, nullptr, nullptr),
@@ -838,7 +829,6 @@ void test_a3_vtc_zero_mutation() {
                  LYNX_SUCCESS);
 
         lynx_integrity_t leaf_auth{};
-        leaf_auth.struct_size = static_cast<uint32_t>(sizeof(lynx_integrity_t));
         leaf_auth.scheme      = LYNX_LEAF_SHA256;
         leaf_auth.stripe_id   = stripe_auth.stripe_id;
         leaf_auth.generation  = 42u;
@@ -955,7 +945,6 @@ void test_a3_vtc_zero_mutation() {
                      LYNX_SUCCESS);
 
             lynx_integrity_t pair_auth{};
-            pair_auth.struct_size = static_cast<uint32_t>(sizeof(lynx_integrity_t));
             pair_auth.scheme      = LYNX_LEAF_SHA256;
             pair_auth.stripe_id   = stripe_auth.stripe_id;
             pair_auth.generation  = 42u;
@@ -1106,7 +1095,6 @@ void test_edge_and_hygiene_guards() {
         size_t me = 0u, ms = 0u, mm = 0u, pws = 0u;
         CHECK_EQ(cyclic_engine_plan_repair_bounds(plan, 1u, &me, &ms, &mm), LYNX_SUCCESS);
         lynx_io_limits_t olim{};
-        olim.struct_size    = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
         olim.policy         = LYNX_IO_MIN_BYTES;
         olim.sector_bytes   = 4096u;
         olim.resident_count = 1u;
@@ -1133,17 +1121,10 @@ void test_edge_and_hygiene_guards() {
         for (size_t i = 0u; i < 64u; ++i) CHECK_EQ(ows.u8()[i], 0x3Cu);
         for (size_t i = 64u + sizeof(lynx_range_t); i < ows.bytes; ++i) CHECK_EQ(ows.u8()[i], 0x3Cu);
 
-        // [C1-R1-P1-1] Truncated req->limits->struct_size -> LYNX_ABI_MISMATCH!
-        lynx_io_limits_t trunc_lim{};
-        trunc_lim.struct_size = 4u;
-        oreq.limits = &trunc_lim;
         size_t dummy_pws = 0u;
-        CHECK_EQ(cyclic_engine_plan_repair_workspace_bytes(plan, sb, &oreq, &dummy_pws), LYNX_ABI_MISMATCH);
-        CHECK_EQ(cyclic_engine_plan_repair(plan, sb, &oreq, ows.ptr, ows.bytes, &oout), LYNX_ABI_MISMATCH);
 
         // [C1-R1-P1-1] Huge max_transfer = UINT64_MAX must NOT wrap/overflow!
         lynx_io_limits_t huge_lim{};
-        huge_lim.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
         huge_lim.policy       = LYNX_IO_MIN_BYTES;
         huge_lim.sector_bytes = 4096u;
         huge_lim.max_transfer = UINT64_MAX;
@@ -1173,12 +1154,11 @@ void test_edge_and_hygiene_guards() {
     // [P2-2] cfg.family == 0 auto-resolves wide profile cleanly via describe_config_or_wire()!
     {
         lynx_config_t auto_fam = make_cfg(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
-        auto_fam.family = 0u;
         CyclicEnginePlan auto_plan{};
         CHECK_EQ(cyclic_engine_init(&auto_plan, &auto_fam, LYNX_ISA_AUTO), LYNX_SUCCESS);
-        CHECK_EQ(auto_plan.profile, static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16));
-        for (LynxProfile ret_p : {LYNX_PROFILE_CYCLIC_DFT_G3, LYNX_PROFILE_CYCLIC_DFT_G4,
-                                  LYNX_PROFILE_CYCLIC_F2_255, LYNX_PROFILE_CYCLIC_F2_257, LYNX_PROFILE_CYCLIC_F2_4369}) {
+        CHECK_EQ(auto_plan.profile, static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16));
+        for (lynx_profile_t ret_p : {201u, 202u,
+                                  211u, 212u, 213u}) {
             const lynx_config_t rcfg = make_cfg(ret_p, LYNX_LAYOUT_AUTO, 64u, 16u, 0u);
             CyclicEnginePlan rplan{};
             CHECK_EQ(cyclic_engine_init(&rplan, &rcfg, LYNX_ISA_AUTO), LYNX_UNSUPPORTED);
@@ -1254,7 +1234,7 @@ void test_edge_and_hygiene_guards() {
             for (size_t i = 0u; i < sb; ++i) CHECK_EQ(out_t[i], 0x7Eu);
         }
 
-        // (c) [P0-2] Shifted src.off (region == LYNX_NONE offset mismatch!) -> LYNX_BAD_SLICE!
+        // (c) [P0-2] Shifted src.off (region == UINT32_MAX offset mismatch!) -> LYNX_BAD_SLICE!
         {
             std::vector<lynx_source_t> sh_sr(sr.begin(), sr.begin() + static_cast<ptrdiff_t>(io_out.source_count));
             sh_sr[0].off += 64u;
@@ -1360,14 +1340,14 @@ void test_edge_and_hygiene_guards() {
 // ============================================================================
 // Test 6: Cycle-1 Deep Boundary, +0 B WS Contract, Partial-Tile & Flip Matrix
 // ============================================================================
-void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isas) {
+void test_cycle1_regressions_and_ws_contracts(const std::vector<lynx_isa_t>& isas) {
     printf("[Test 6] Cycle-1 +0 B WS contracts, partial tiles, r>16, & verify 1-bit flips across %zu ISAs...\n",
            isas.size());
 
     // 1. Frozen +0 B Workspace Size Contracts for all 6 canonical 64+16 profiles (backend + engine exact ==).
     {
         struct WsContract {
-            LynxProfile prof;
+            lynx_profile_t prof;
             LynxLayout  layout;
             size_t      shard_bytes;
             size_t      b_enc;
@@ -1505,7 +1485,6 @@ void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isa
         // 7a) Global non-multiple max_transfer = 6144 with sector_bytes = 4096 (effective chunk = 4096)
         {
             lynx_io_limits_t lim{};
-            lim.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
             lim.policy       = LYNX_IO_MIN_BYTES;
             lim.sector_bytes = 4096u;
             lim.max_transfer = 6144u;
@@ -1545,7 +1524,6 @@ void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isa
                 regs[j - 1u].max_transfer = 6144u;
             }
             lynx_io_limits_t lim{};
-            lim.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
             lim.policy       = LYNX_IO_MIN_BYTES;
             lim.sector_bytes = 4096u;
             lim.max_transfer = 0u;
@@ -1574,7 +1552,6 @@ void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isa
         // 7c) LYNX_IO_EXACT with max_transfer = 2048 (base_align == 1, NOT sector_bytes!)
         {
             lynx_io_limits_t lim{};
-            lim.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
             lim.policy       = LYNX_IO_EXACT;
             lim.sector_bytes = 4096u;
             lim.max_transfer = 2048u;
@@ -1603,7 +1580,7 @@ void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isa
     //    AND e = 1 decode shortcut (clean + corrupted survivor rejection) across 201 / 212 / 213 / 230!
     {
         // 8b) e = 1 decode shortcut (clean recovery + corrupted survivor -> LYNX_INTEGRITY_FAILURE, zero mutation!)
-        static const LynxProfile kE1Profs[1] = {
+        static const lynx_profile_t kE1Profs[1] = {
             LYNX_PROFILE_TRANSPOSE_FLAT_T16,
         };
         static const size_t kE1Subs[1] = {32u};
@@ -1656,7 +1633,7 @@ void test_cycle1_regressions_and_ws_contracts(const std::vector<LynxCpuIsa>& isa
 // Test 7: Cycle-2 Fast 4KiB Planner Parity, Direct Repair, T4/B_Q, Axis-Pruned
 //         DFT + PFA-15, Rader-NTT255, Paired-ZMM, spec_in_staged, & bp_8way Verify
 // ============================================================================
-void test_cycle2_optimizations_and_edge_cases(const std::vector<LynxCpuIsa>& isas) {
+void test_cycle2_optimizations_and_edge_cases(const std::vector<lynx_isa_t>& isas) {
     printf("[Test 7] Cycle-2 fast 4KiB planner parity, T4/B_Q, axis-pruned DFT, Rader-NTT255 & bp_8way...\n");
 
     // 7a) Bit-exact differential parity: default 4 KiB planner fast path (limits == nullptr)
@@ -1664,7 +1641,7 @@ void test_cycle2_optimizations_and_edge_cases(const std::vector<LynxCpuIsa>& isa
     //     across ALL 6 Cyclic profiles, multiple targets, and multiple shard sizes!
     {
         struct PlanCase {
-            LynxProfile prof;
+            lynx_profile_t prof;
             LynxLayout  layout;
             uint32_t    k;
             uint32_t    r;
@@ -1677,7 +1654,6 @@ void test_cycle2_optimizations_and_edge_cases(const std::vector<LynxCpuIsa>& isa
         };
 
         lynx_io_limits_t ref_lim{};
-        ref_lim.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
         ref_lim.policy       = LYNX_IO_MIN_BYTES;
         ref_lim.sector_bytes = 4096u;
         ref_lim.max_transfer = UINT64_MAX;
@@ -1897,7 +1873,7 @@ void test_cycle2_optimizations_and_edge_cases(const std::vector<LynxCpuIsa>& isa
 } // namespace
 
 int main() {
-    const std::vector<LynxCpuIsa> isas = live_host_isas();
+    const std::vector<lynx_isa_t> isas = live_host_isas();
     printf("test_cyclic_c1: host detected ISA=%s, live supported ISAs (%zu):",
            isa_name(lynx_detected_isa()), isas.size());
     for (size_t i = 0u; i < isas.size(); ++i) {

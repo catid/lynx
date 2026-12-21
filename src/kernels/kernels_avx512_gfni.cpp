@@ -4249,7 +4249,8 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
     uint8_t* const*       global_out,
     std::size_t           bytes,
     bool                  accumulate_globals) noexcept {
-    if (bytes == 0u || rows > 4u) {
+    constexpr std::size_t kMaxRows = 4u;
+    if (bytes == 0u || rows > kMaxRows) {
         return;
     }
     std::size_t total_k = 0u;
@@ -4290,7 +4291,7 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
         if (vec_end == bytes) {
             return;
         }
-    } else if (rows >= 1u && num_groups == 2u && group_sizes[0] == 8u && group_sizes[1] == 8u && bytes <= 32768u) {
+    } else if (num_groups == 2u && group_sizes[0] == 8u && group_sizes[1] == 8u && bytes <= 32768u) {
         vec_end = bytes & ~std::size_t(63u);
         constexpr std::size_t kL1Tile = 2048u;
         for (std::size_t t0 = 0u; t0 < vec_end; t0 += kL1Tile) {
@@ -4325,7 +4326,7 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
                 k_cnt += group_sizes[g_pos + g_cnt];
                 ++g_cnt;
             }
-            alignas(64) int64_t mat64[4u * 64u]{};
+            alignas(64) int64_t mat64[kMaxRows * 64u]{};
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) unroll(disable)
 #endif

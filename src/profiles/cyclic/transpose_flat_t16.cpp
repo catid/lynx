@@ -296,13 +296,13 @@ bool verify_stripe_full(const FlatT16Plan& plan,
 
 } // namespace
 
-LynxResult t16_validate_config(LynxProfile profile,
+LynxResult t16_validate_config(lynx_profile_t profile,
                                uint32_t k,
                                uint32_t r,
                                uint32_t l,
                                LynxLayout layout,
                                uint64_t shard_bytes) noexcept {
-    if (profile != static_cast<LynxProfile>(LYNX_PROFILE_TRANSPOSE_FLAT_T16)) {
+    if (profile != static_cast<lynx_profile_t>(LYNX_PROFILE_TRANSPOSE_FLAT_T16)) {
         return LYNX_UNSUPPORTED;
     }
     if (k != kT16K || r != kT16R || l != 0u) {
@@ -313,7 +313,7 @@ LynxResult t16_validate_config(LynxProfile profile,
         return LYNX_UNSUPPORTED;
     }
     if (shard_bytes != 0u) {
-        if (shard_bytes < 256u || (shard_bytes % 1024u) != 0u) {
+        if (shard_bytes < 1024u || (shard_bytes % 1024u) != 0u) {
             return LYNX_INVALID_SIZE;
         }
     }

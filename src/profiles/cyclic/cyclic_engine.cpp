@@ -70,7 +70,7 @@ bool is_aligned64(const void* ptr) noexcept {
 
 
 
-bool is_t16_profile(LynxProfile p) noexcept {
+bool is_t16_profile(lynx_profile_t p) noexcept {
     return p == LYNX_PROFILE_TRANSPOSE_FLAT_T16;
 }
 
@@ -263,9 +263,6 @@ LynxResult validate_leaf_auth_header(const lynx_integrity_t* auth,
     }
     if (!detail::addr_span_valid(auth, sizeof(lynx_integrity_t))) {
         return LYNX_OVERFLOW;
-    }
-    if (auth->struct_size != sizeof(lynx_integrity_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (auth->scheme != LYNX_LEAF_SHA256) {
         return LYNX_AUTH_REQUIRED;
@@ -480,9 +477,6 @@ LynxResult compute_plan_repair_ws_layout(const CyclicEnginePlan&        plan,
         if (req->limits != nullptr) {
             if (!detail::addr_span_valid(req->limits, sizeof(lynx_io_limits_t))) {
                 return LYNX_OVERFLOW;
-            }
-            if (req->limits->struct_size != sizeof(lynx_io_limits_t)) {
-                return LYNX_ABI_MISMATCH;
             }
         }
     }
@@ -798,7 +792,7 @@ LynxResult compute_from_sources_ws_layout(const CyclicEnginePlan&               
     }
 
     // Single pass over map[] to enforce bounds, physical-source identity binding
-    // (kind, node, off overflow, and region == LYNX_NONE shard-offset alignment),
+    // (kind, node, off overflow, and region == UINT32_MAX shard-offset alignment),
     // and detect split / zero-filled exact slots.
     bool fast_all_direct = (io_plan->map_count == io_plan->exact_count);
     for (size_t m = 0u; m < io_plan->map_count; ++m) {
@@ -823,7 +817,7 @@ LynxResult compute_from_sources_ws_layout(const CyclicEnginePlan&               
                 mp.len > src.len - mp.buffer_off) {
                 return LYNX_BAD_SLICE;
             }
-            if (src.region == LYNX_NONE) {
+            if (src.region == UINT32_MAX) {
                 if (src.off + mp.buffer_off != er.off + mp.slot_off) {
                     return LYNX_BAD_SLICE;
                 }
@@ -1003,7 +997,7 @@ LYNX_NOINLINE LynxResult fast_default_4k_coalesce(const lynx_range_t*           
             out->sources[si] = {
                 LYNX_READ,
                 ex.node,
-                LYNX_NONE,
+                UINT32_MAX,
                 static_cast<uint32_t>(kAlign),
                 lo,
                 hi - lo
@@ -1355,7 +1349,7 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
 
 LynxResult cyclic_engine_init(CyclicEnginePlan*    plan,
                               const lynx_config_t* cfg,
-                              LynxCpuIsa           isa) noexcept {
+                              lynx_isa_t           isa) noexcept {
     if (plan == nullptr || cfg == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -1366,45 +1360,18 @@ LynxResult cyclic_engine_init(CyclicEnginePlan*    plan,
     if (spans_overlap(plan, sizeof(CyclicEnginePlan), cfg, sizeof(lynx_config_t))) {
         return LYNX_OVERLAP;
     }
-    if (cfg->struct_size != sizeof(lynx_config_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
-    if (cfg->family != 0u && cfg->family != LYNX_CODE_WIDE) {
-        return LYNX_UNSUPPORTED;
-    }
 
     // Resolve geometry, wire descriptor, wire_hash, and host ISA via frozen A0 lynx_wire.cpp
     // so wire + wire_hash match lynx_describe() bit-for-bit.
     lynx_info_t info{};
-    info.struct_size = static_cast<uint32_t>(sizeof(lynx_info_t));
     const LynxResult d_rc = lynx_internal::describe_config_or_wire(cfg, nullptr, isa, &info);
     if (d_rc != LYNX_SUCCESS) {
         return d_rc;
     }
 
-    // Read canonical resolved fields directly from the little-endian wire descriptor
-    // packed by describe_config_or_wire (works for both unbound shard_bytes == 0 and bound > 0).
-    const uint8_t* wb = info.wire.bytes;
-    const uint16_t raw_profile = static_cast<uint16_t>(
-        static_cast<uint16_t>(wb[LYNX_WIRE_OFF_PROFILE]) |
-        (static_cast<uint16_t>(wb[LYNX_WIRE_OFF_PROFILE + 1u]) << 8u));
-    const uint16_t raw_layout = static_cast<uint16_t>(
-        static_cast<uint16_t>(wb[LYNX_WIRE_OFF_LAYOUT]) |
-        (static_cast<uint16_t>(wb[LYNX_WIRE_OFF_LAYOUT + 1u]) << 8u));
-    const uint32_t raw_k =
-        static_cast<uint32_t>(wb[LYNX_WIRE_OFF_K]) |
-        (static_cast<uint32_t>(wb[LYNX_WIRE_OFF_K + 1u]) << 8u) |
-        (static_cast<uint32_t>(wb[LYNX_WIRE_OFF_K + 2u]) << 16u) |
-        (static_cast<uint32_t>(wb[LYNX_WIRE_OFF_K + 3u]) << 24u);
-    const uint32_t raw_r =
-        static_cast<uint32_t>(wb[LYNX_WIRE_OFF_R]) |
-        (static_cast<uint32_t>(wb[LYNX_WIRE_OFF_R + 1u]) << 8u) |
-        (static_cast<uint32_t>(wb[LYNX_WIRE_OFF_R + 2u]) << 16u) |
-        (static_cast<uint32_t>(wb[LYNX_WIRE_OFF_R + 3u]) << 24u);
-
-    const LynxProfile resolved_profile = static_cast<LynxProfile>(raw_profile);
-    const LynxLayout  resolved_layout  = static_cast<LynxLayout>(raw_layout);
-    (void)resolved_layout;
+    const lynx_profile_t resolved_profile = info.profile;
+    const LynxLayout resolved_layout = LYNX_LAYOUT_LINEAR;
+    const uint32_t raw_k = cfg->k, raw_r = cfg->r;
     if (!is_t16_profile(resolved_profile)) {
         return LYNX_UNSUPPORTED;
     }
@@ -1711,9 +1678,6 @@ LynxResult cyclic_engine_verify_stripe_impl(const CyclicEnginePlan& plan,
     if (auth != nullptr) {
         if (!detail::addr_span_valid(auth, sizeof(lynx_integrity_t))) {
             return LYNX_OVERFLOW;
-        }
-        if (auth->struct_size != sizeof(lynx_integrity_t)) {
-            return LYNX_ABI_MISMATCH;
         }
         if (auth->scheme != LYNX_STRIPE_SHA256) {
             return LYNX_AUTH_REQUIRED;
@@ -2725,7 +2689,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
     if (auth_rc != LYNX_SUCCESS) {
         return auth_rc;
     }
-    if (ec_mode == LYNX_EC_AUTH_MK || ec_mode == LYNX_EC_AUTH_PMDS) {
+    if (ec_mode == LYNX_EC_AUTH_PMDS) {
         return LYNX_UNSUPPORTED;
     }
     if (allow_silent_errors && is_t16_profile(plan.profile)) {
@@ -2998,9 +2962,6 @@ LynxResult cyc_mt_validate_exec(const lynx_exec_t* exec, uint32_t* out_workers) 
     }
     if (!detail::addr_span_valid(exec, sizeof(lynx_exec_t))) {
         return LYNX_OVERFLOW;
-    }
-    if (exec->struct_size != sizeof(lynx_exec_t)) {
-        return LYNX_ABI_MISMATCH;
     }
     if (exec->workers == 0u) {
         return LYNX_INVALID_ARGUMENT;
@@ -3968,9 +3929,6 @@ static LYNX_NOINLINE LynxResult cyclic_engine_verify_stripe_mt_pool(
     if (auth != nullptr) {
         if (!detail::addr_span_valid(auth, sizeof(lynx_integrity_t))) {
             return LYNX_OVERFLOW;
-        }
-        if (auth->struct_size != sizeof(lynx_integrity_t)) {
-            return LYNX_ABI_MISMATCH;
         }
         if (auth->scheme != LYNX_STRIPE_SHA256) {
             return LYNX_AUTH_REQUIRED;
@@ -5075,7 +5033,7 @@ LynxResult cyclic_engine_decode_mt(
     if (auth_rc != LYNX_SUCCESS) {
         return auth_rc;
     }
-    if (ec_mode == LYNX_EC_AUTH_MK || ec_mode == LYNX_EC_AUTH_PMDS) {
+    if (ec_mode == LYNX_EC_AUTH_PMDS) {
         return LYNX_UNSUPPORTED;
     }
 

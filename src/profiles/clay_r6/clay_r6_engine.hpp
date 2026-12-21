@@ -41,9 +41,9 @@ enum ClayR6EngineOp : uint32_t {
 
 struct ClayR6EnginePlan {
     uint32_t                 magic;
-    LynxProfile              profile;
+    lynx_profile_t              profile;
     LynxLayout               layout;
-    LynxCpuIsa               isa;
+    lynx_isa_t               isa;
     uint32_t                 k;
     uint32_t                 r;
     uint32_t                 n;
@@ -82,7 +82,7 @@ struct ClayR6RepairPlanRequest {
     const lynx_io_limits_t* limits;
 };
 
-bool is_clay_r6_profile(LynxProfile profile) noexcept;
+bool is_clay_r6_profile(lynx_profile_t profile) noexcept;
 
 void clay_r6_split_flat64_sizes(
     uint64_t  shard_bytes,
@@ -92,6 +92,12 @@ void clay_r6_split_flat64_sizes(
 uint32_t clay_r6_external_to_mother(
     const ClayR6EnginePlan* plan,
     uint32_t                ext_node) noexcept;
+
+void slot_off_len(
+    const ClayR6EnginePlan* plan,
+    uint32_t                ps,
+    uint64_t*               out_off,
+    uint64_t*               out_len) noexcept;
 
 LynxResult clay_r6_plane_slot(
     const ClayR6EnginePlan* plan,
@@ -104,7 +110,7 @@ std::size_t clay_r6_max_raw_ranges(
 
 LynxResult clay_r6_engine_init(
     const lynx_config_t* cfg,
-    LynxCpuIsa           isa,
+    lynx_isa_t           isa,
     const lynx_hash_t&   wire_hash,
     ClayR6EnginePlan*    out_plan) noexcept;
 

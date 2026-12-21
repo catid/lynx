@@ -285,9 +285,6 @@ LynxResult validate_exec_workers(const lynx_exec_t* exec, uint32_t* out_workers)
         *out_workers = 1u;
         return LYNX_SUCCESS;
     }
-    if (exec->struct_size != sizeof(lynx_exec_t)) {
-        return LYNX_ABI_MISMATCH;
-    }
     if (exec->workers == 0u) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -5178,7 +5175,7 @@ struct alignas(64) ClayR6PreparedHeader {
 /* Public Engine API Entry Points (lynx_clay_r6 namespace)                    */
 /* ========================================================================== */
 
-bool is_clay_r6_profile(LynxProfile profile) noexcept {
+bool is_clay_r6_profile(lynx_profile_t profile) noexcept {
     return profile == LYNX_PROFILE_SHARED16_R6 ||
            profile == LYNX_PROFILE_FLAT64_R6;
 }
@@ -5226,6 +5223,23 @@ uint32_t clay_r6_external_to_mother(
     return ext_node;
 }
 
+void slot_off_len(
+    const ClayR6EnginePlan* plan,
+    uint32_t                ps,
+    uint64_t*               out_off,
+    uint64_t*               out_len) noexcept {
+    if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
+        *out_off = static_cast<uint64_t>(ps) * plan->L16;
+        *out_len = plan->L16;
+    } else if (ps < 6u) {
+        *out_off = static_cast<uint64_t>(ps) * plan->L6;
+        *out_len = plan->L6;
+    } else {
+        *out_off = 6u * plan->L6 + static_cast<uint64_t>(ps - 6u) * plan->L4;
+        *out_len = plan->L4;
+    }
+}
+
 LynxResult clay_r6_plane_slot(
     const ClayR6EnginePlan* plan,
     uint32_t                ext_node,
@@ -5251,15 +5265,14 @@ std::size_t clay_r6_max_raw_ranges(const ClayR6EnginePlan* plan) noexcept {
 
 LynxResult clay_r6_engine_init(
     const lynx_config_t* cfg,
-    LynxCpuIsa           isa,
+    lynx_isa_t           isa,
     const lynx_hash_t&   wire_hash,
     ClayR6EnginePlan*    out_plan) noexcept {
     if (cfg == nullptr || out_plan == nullptr) return LYNX_INVALID_ARGUMENT;
-    if (cfg->struct_size != sizeof(lynx_config_t)) return LYNX_ABI_MISMATCH;
     if (cfg->l != 0u || cfg->r != 6u || cfg->shard_bytes == 0u) return LYNX_INVALID_GEOMETRY;
     if (cfg->layout_parameter != 0u) return LYNX_INVALID_ARGUMENT;
 
-    LynxCpuIsa resolved_isa = isa;
+    lynx_isa_t resolved_isa = isa;
     if (resolved_isa == LYNX_ISA_AUTO) {
         resolved_isa = lynx_internal::detect_host_isa();
     }
@@ -5283,8 +5296,8 @@ LynxResult clay_r6_engine_init(
             return LYNX_INVALID_SIZE;
         }
         LynxLayout lay = cfg->layout;
-        if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_SHARED_ROTATE;
-        if (lay != LYNX_SHARED_ROTATE && lay != LYNX_LAYOUT_LINEAR) {
+        if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_SHARED_ROTATE;
+        if (lay != LYNX_LAYOUT_SHARED_ROTATE && lay != LYNX_LAYOUT_LINEAR) {
             return LYNX_UNSUPPORTED;
         }
         const uint32_t raw_t = (cfg->k + 6u + 3u) / 4u;
@@ -5731,23 +5744,6 @@ LynxResult clay_r6_encode_internal(
     return LYNX_SUCCESS;
 }
 
-void slot_off_len(
-    const ClayR6EnginePlan* plan,
-    uint32_t                ps,
-    uint64_t*               out_off,
-    uint64_t*               out_len) noexcept {
-    if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
-        *out_off = static_cast<uint64_t>(ps) * plan->L16;
-        *out_len = plan->L16;
-    } else if (ps < 6u) {
-        *out_off = static_cast<uint64_t>(ps) * plan->L6;
-        *out_len = plan->L6;
-    } else {
-        *out_off = 6u * plan->L6 + static_cast<uint64_t>(ps - 6u) * plan->L4;
-        *out_len = plan->L4;
-    }
-}
-
 bool try_bind_slot_meta(
     const lynx_internal::io::CoalesceOutputs* co,
     uint32_t                                  node,
@@ -6023,7 +6019,6 @@ LynxResult clay_r6_engine_plan_repair(
     lynx_io_limits_t default_non4k_limits{};
     const lynx_io_limits_t* eff_limits = req->limits;
     if (eff_limits == nullptr && (plan->shard_bytes & UINT64_C(4095)) != 0u) {
-        default_non4k_limits.struct_size  = static_cast<uint32_t>(sizeof(lynx_io_limits_t));
         default_non4k_limits.policy       = LYNX_IO_MIN_BYTES;
         default_non4k_limits.sector_bytes = static_cast<uint32_t>(
             plan->shard_bytes & (~plan->shard_bytes + UINT64_C(1)));

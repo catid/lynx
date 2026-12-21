@@ -235,7 +235,7 @@ struct ClayUncouplePairQ4Args {
 using clay_uncouple_pair_q4_fn = void (*)(const ClayUncouplePairQ4Args* args) noexcept;
 
 struct ClayKernelTable {
-    LynxCpuIsa                       isa;
+    uint32_t                         isa;
     clay_couple_pair_fn              couple_pair;
     clay_couple_one_fn               couple_one;
     clay_lincomb2_fn                 lincomb2;
@@ -249,7 +249,7 @@ struct ClayKernelTable {
 
 /* Strictly baseline runtime dispatcher (src/profiles/clay/clay_kernels_dispatch.cpp). */
 const ClayKernelTable& active_clay_kernel_table() noexcept;
-const ClayKernelTable* clay_kernel_table_for_isa(LynxCpuIsa isa) noexcept;
+const ClayKernelTable* clay_kernel_table_for_isa(lynx_isa_t isa) noexcept;
 
 #define LYNX_DECLARE_CLAY_KERNELS(suffix)                                      \
     void clay_couple_pair_##suffix(                                            \

@@ -1,9 +1,8 @@
-# Strict 47-symbol C11 Public ABI Export Manifest & Parity Verification for Lynx.
+# Strict 40-symbol C11 Public ABI Export Manifest & Parity Verification for Lynx.
 # Enforces 1-to-1 parity between include/lynx/lynx.h, _lynx_c_exported_symbols,
 # and the linker export map applied to liblynx.so / liblynx.dylib / lynx.dll.
 
 set(_lynx_c_exported_symbols
-    # Discovery, Wire Packing, Allocator, Lifecycle & Sizing (17)
     lynx_abi_version
     lynx_result_string
     lynx_detected_isa
@@ -11,49 +10,39 @@ set(_lynx_c_exported_symbols
     lynx_free_aligned
     lynx_wire_pack
     lynx_wire_unpack
-    lynx_inspect_wire
     lynx_recommend_profile
     lynx_describe
+    lynx_inspect_wire
+    lynx_round_shard_bytes
+    lynx_plan_create
+    lynx_plan_from_wire
+    lynx_plan_init
+    lynx_plan_init_from_wire
+    lynx_plan_destroy
     lynx_plan_info
     lynx_node_info
-    lynx_plane_slot
-    lynx_plan_destroy
-    lynx_io_plan_info
-    lynx_io_plan_destroy
-    lynx_requirements
-    # Layer 1 Core: 10-Function Ordinary Workflow (10)
-    lynx_plan_create
-    lynx_encode
-    lynx_plan_repair
-    lynx_repair_from_slices
-    lynx_plan_update
-    lynx_update_delta
-    lynx_plan_scrub
-    lynx_scrub
-    lynx_verify
-    lynx_correct
-    # Layer 2 Extended Local Operations (10)
-    lynx_plan_encode_range
+    lynx_plane_info
+    lynx_repair_sizes
+    lynx_prepare_repair
+    lynx_schedule_create
+    lynx_rebind_sizes
     lynx_rebind_io
-    lynx_encode_range
-    lynx_degraded_read_range
-    lynx_repair_private
-    lynx_xor_diff
-    lynx_locate
-    lynx_digest
-    lynx_repair_batch
+    lynx_schedule_info
+    lynx_schedule_destroy
+    lynx_requirements
+    lynx_encode_shards
+    lynx_verify_shards
+    lynx_recover_erasures
+    lynx_correct_errors
     lynx_repair_flat
-    # Layer 2 Extended Distributed Repair & LXRP Operations (10)
-    lynx_recipe_export
-    lynx_recipe_import
-    lynx_graph
-    lynx_helper_plan
-    lynx_helper_project
-    lynx_rack_aggregate
-    lynx_repair_begin
-    lynx_repair_accumulate
-    lynx_repair_finalize
-    lynx_repair_destroy
+    lynx_encode
+    lynx_verify
+    lynx_repair_from_slices
+    lynx_repair_batch
+    lynx_locate
+    lynx_correct_views
+    lynx_digest
+    lynx_xor_diff
 )
 
 # Configure-time 1:1 parity check against include/lynx/lynx.h
@@ -93,7 +82,7 @@ if(NOT _lynx_hdr_api_len EQUAL _lynx_hdr_call_len)
         "lynx.h has ${_lynx_hdr_call_len} LYNX_CALL lynx_* declarations but ${_lynx_hdr_api_len} LYNX_API declarations")
 endif()
 
-set(_lynx_frozen_v1_symbol_count 47)
+set(_lynx_frozen_v2_symbol_count 40)
 set(_lynx_header_sorted ${_lynx_header_symbols})
 set(_lynx_manifest_sorted ${_lynx_c_exported_symbols})
 list(SORT _lynx_header_sorted)
@@ -104,9 +93,9 @@ if(NOT "${_lynx_manifest_sorted}" STREQUAL "${_lynx_manifest_unique}")
     message(FATAL_ERROR "Duplicate symbol in _lynx_c_exported_symbols manifest")
 endif()
 list(LENGTH _lynx_manifest_unique _lynx_man_cnt)
-if(NOT _lynx_man_cnt EQUAL ${_lynx_frozen_v1_symbol_count})
+if(NOT _lynx_man_cnt EQUAL ${_lynx_frozen_v2_symbol_count})
     message(FATAL_ERROR
-        "Frozen v1.0 C11 ABI manifest must contain exact ${_lynx_frozen_v1_symbol_count} symbols (found ${_lynx_man_cnt})")
+        "Frozen v2.0 C11 ABI manifest must contain exact ${_lynx_frozen_v2_symbol_count} symbols (found ${_lynx_man_cnt})")
 endif()
 if(NOT "${_lynx_header_sorted}" STREQUAL "${_lynx_manifest_sorted}")
     list(LENGTH _lynx_header_sorted _hdr_len)
@@ -138,7 +127,7 @@ if(TARGET lynx_shared)
         target_sources(lynx_shared PRIVATE "${_lynx_def_file}")
     else()
         set(_lynx_ver_file "${CMAKE_CURRENT_BINARY_DIR}/lynx_exports.ver")
-        set(_lynx_ver_content "LYNX_1.0 {\n  global:\n")
+        set(_lynx_ver_content "LYNX_2.0 {\n  global:\n")
         foreach(_sym IN LISTS _lynx_manifest_sorted)
             string(APPEND _lynx_ver_content "    ${_sym};\n")
         endforeach()

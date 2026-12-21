@@ -9,11 +9,11 @@
  *   - Exercises ALL 29 Arena contenders across ALL host-supported ISA tiers:
  *       * 5 Clay contenders (100 minimax/sector_aware, 101 shared16) via lynx.hpp
  *       * 6 Cyclic contenders (201, 202, 211, 212, 213, 230) via lynx.hpp
- *       * 8 active v1.0 LRC contenders (300x3, 301x2, 305, 308, 309) via lynx.hpp
+ *       * 5 LRC contenders (300x3, 301x2) via lynx.hpp
  *       * 10 ARENA-PROMOTE LRC contenders (1001..1009, both 5B & 8B 1004) via
  *         src/profiles/lrc/lrc_arena.hpp
  *     plus A2 coalescer, A3 SHA-256 STRIPE/LEAF VTC, E-15 silent-EC locate/heal,
- *     wire pack/unpack, LXRP recipe export/import, and direct A1 kernel paths.
+ *     wire pack/unpack, and direct A1 kernel paths.
  *   - Peak RSS strictly bounded below 256 MiB (checked via getrusage on Unix).
  */
 
@@ -131,7 +131,7 @@ uint64_t current_peak_rss_kib() noexcept {
     return 0ull;
 }
 
-const char* isa_label(LynxCpuIsa isa) noexcept {
+const char* isa_label(lynx_isa_t isa) noexcept {
     switch (isa) {
         case LYNX_ISA_SCALAR:      return "SCALAR";
         case LYNX_ISA_SSSE3:       return "SSSE3";
@@ -144,17 +144,17 @@ const char* isa_label(LynxCpuIsa isa) noexcept {
     }
 }
 
-std::vector<LynxCpuIsa> discover_host_isas(bool smoke) {
-    const LynxCpuIsa best = lynx_detected_isa();
+std::vector<lynx_isa_t> discover_host_isas(bool smoke) {
+    const lynx_isa_t best = lynx_detected_isa();
     if (smoke) {
-        std::vector<LynxCpuIsa> out;
+        std::vector<lynx_isa_t> out;
         out.push_back(LYNX_ISA_SCALAR);
         if (best != LYNX_ISA_SCALAR) {
             out.push_back(best);
         }
         return out;
     }
-    const LynxCpuIsa candidates[] = {
+    const lynx_isa_t candidates[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -163,8 +163,8 @@ std::vector<LynxCpuIsa> discover_host_isas(bool smoke) {
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_NEON
     };
-    std::vector<LynxCpuIsa> out;
-    for (LynxCpuIsa isa : candidates) {
+    std::vector<lynx_isa_t> out;
+    for (lynx_isa_t isa : candidates) {
         const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(isa);
         if (kt != nullptr && kt->isa == isa) {
             out.push_back(isa);
@@ -188,33 +188,30 @@ struct PlanBundle {
     lynx_info_t     info{};
 };
 
-void create_plan(const lynx_config_t& cfg, LynxCpuIsa isa, PlanBundle& out) {
-    PGO_CHECK_OK(lynx::describe(&cfg, nullptr, out.info, isa));
+void create_plan(const lynx_config_t& cfg, lynx_isa_t isa, PlanBundle& out) {
+    PGO_CHECK_OK(lynx::describe(cfg, out.info, isa));
     PGO_CHECK_OK(out.arena.allocate(static_cast<std::size_t>(out.info.plan_bytes)));
-    PGO_CHECK_OK(lynx::create(out.plan, out.arena.borrow(), &cfg, nullptr, isa));
+    PGO_CHECK_OK(out.plan.init(cfg, out.arena.borrow(), isa));
 }
 
 struct SchedBundle {
     lynx::Workspace storage;
     lynx::Workspace scratch;
     lynx::Schedule  sched;
-    lynx_io_info_t  info{};
+    lynx_schedule_info_t  info{};
 };
 
 void build_repair_sched(
     const lynx::Plan&            plan,
     const lynx_repair_request_t& req,
-    const lynx_io_limits_t*      limits,
+    const lynx_io_policy_t*      limits,
     SchedBundle&                 out) {
-    std::size_t bound_st = 0u, bound_sc = 0u;
-    PGO_CHECK_OK(lynx::bound<lynx_plan_repair>(plan, req, limits, bound_st, bound_sc));
-    PGO_CHECK_OK(out.scratch.allocate(bound_sc));
-    std::size_t meas_st = 0u;
-    PGO_CHECK_OK(lynx::measure<lynx_plan_repair>(plan, req, limits, out.scratch.borrow(), meas_st));
-    PGO_CHECK_OK(out.storage.allocate(meas_st));
-    PGO_CHECK_OK(lynx::prepare<lynx_plan_repair>(
-        out.sched, plan, req, limits, out.storage.borrow(), out.scratch.borrow()));
-    PGO_CHECK_OK(lynx::io_plan_info(out.sched, out.info));
+    lynx_repair_sizes_t sizes{};
+    PGO_CHECK_OK(lynx_repair_sizes(plan.get(), &req, limits, &sizes));
+    PGO_CHECK_OK(out.scratch.allocate(sizes.scratch_bytes));
+    PGO_CHECK_OK(out.storage.allocate(sizes.storage_bytes));
+    PGO_CHECK_OK(out.sched.init(plan, req, out.storage.borrow(), out.scratch.borrow(), limits));
+    PGO_CHECK_OK(out.sched.info(out.info));
 }
 
 void ensure_ws(lynx::Workspace& ws, std::size_t bytes) {
@@ -234,13 +231,12 @@ void run_public_repair(
     lynx::Workspace&                         ws,
     bool                                     test_vtc_and_flat,
     uint32_t                                 iters) {
-    lynx_repair_request_t rreq = lynx::zero_init<lynx_repair_request_t>();
+    lynx_repair_request_t rreq = lynx_repair_request_t{};
     rreq.method      = method;
     rreq.objective   = LYNX_MIN_BYTES;
     rreq.unavailable = make_mask(erased);
     rreq.wanted      = rreq.unavailable;
     rreq.trust       = LYNX_TRUST_INPUTS;
-    rreq.route       = LYNX_DIRECT;
 
     SchedBundle sbund;
     build_repair_sched(plan, rreq, nullptr, sbund);
@@ -277,7 +273,7 @@ void run_public_repair(
     const lynx_out_t rep_out = lynx::outputs(rec_rw);
     const lynx_exec_t x = lynx::exec(ws.borrow());
     for (uint32_t it = 0u; it < iters; ++it) {
-        PGO_CHECK_OK(lynx::run(plan, sbund.sched, rep_in, rep_out, x));
+        PGO_CHECK_OK(sbund.sched.repair_into(plan, rep_in, rep_out, x));
     }
     for (std::size_t oi = 0u; oi < sbund.info.output_count; ++oi) {
         const uint32_t node = sbund.info.outputs[oi].node;
@@ -294,7 +290,7 @@ void run_public_repair(
             PGO_CHECK_OK(lynx::digest(plan, lynx::inputs(lb), 91u, 3u, &out_rng,
                                       leaves[oi].digest, lynx::exec(ws.borrow())));
         }
-        lynx_integrity_t lauth = lynx::zero_init<lynx_integrity_t>();
+        lynx_integrity_t lauth = lynx_integrity_t{};
         lauth.scheme     = LYNX_LEAF_SHA256;
         lauth.stripe_id  = 91u;
         lauth.generation = 3u;
@@ -304,13 +300,13 @@ void run_public_repair(
         for (std::size_t oi = 0u; oi < sbund.info.output_count; ++oi) {
             std::fill(rec[oi].begin(), rec[oi].end(), static_cast<uint8_t>(0xA5u));
         }
-        PGO_CHECK_OK(lynx::run(plan, sbund.sched, rep_in, rep_out, x_auth));
+        PGO_CHECK_OK(sbund.sched.repair_into(plan, rep_in, rep_out, x_auth));
         for (std::size_t oi = 0u; oi < sbund.info.output_count; ++oi) {
             const uint32_t node = sbund.info.outputs[oi].node;
             PGO_CHECK(std::memcmp(rec[oi].data(), shards[node].data(), sb) == 0);
         }
 
-        /* Flat pointer-free repair_flat + LXRP recipe export + rebind_io */
+        /* Flat pointer-free repair_flat + rebind_io */
         std::size_t total_src = 0u;
         for (const auto& s : src_storage) total_src += s.size();
         std::vector<uint8_t> flat_src(total_src, 0u);
@@ -334,51 +330,34 @@ void run_public_repair(
             out_pieces[oi].buffer_off = oi * sb;
             out_pieces[oi].len        = sb;
         }
-        PGO_CHECK_OK(lynx_repair_flat(
-            plan.get(), sbund.sched.get(), LYNX_SOURCE_SLOTS, &captured_binding,
-            flat_src.data(), flat_src.size(), in_pieces.data(), in_pieces.size(),
-            flat_dst.data(), flat_dst.size(), out_pieces.data(), out_pieces.size(),
-            ws.data(), ws.size(), 91u, 3u, leaves.data(), leaves.size(), nullptr));
+        lynx_flat_io_t flat{LYNX_SOURCE_SLOTS, 0, &captured_binding,
+                            flat_src.data(), flat_src.size(), in_pieces.data(), in_pieces.size(),
+                            flat_dst.data(), flat_dst.size(), out_pieces.data(), out_pieces.size()};
+        PGO_CHECK_OK(sbund.sched.repair_into(plan, flat, x_auth));
         for (std::size_t oi = 0u; oi < sbund.info.output_count; ++oi) {
             const uint32_t node = sbund.info.outputs[oi].node;
             PGO_CHECK(std::memcmp(flat_dst.data() + oi * sb, shards[node].data(), sb) == 0);
         }
 
-        /* LXRP export probe + rebind_io */
-        std::size_t rsz = 0u;
-        const LynxResult rx = lynx_recipe_export(sbund.sched.get(), nullptr, 0u, &rsz);
-        PGO_CHECK(rx == LYNX_SUCCESS || rx == LYNX_UNSUPPORTED);
-        if (rx == LYNX_SUCCESS && rsz > 0u) {
-            std::vector<uint8_t> rbuf(rsz, 0u);
-            std::size_t rwr = 0u;
-            PGO_CHECK_OK(lynx_recipe_export(sbund.sched.get(), rbuf.data(), rbuf.size(), &rwr));
-            PGO_CHECK(rwr == rsz);
-        }
-
-        lynx_io_limits_t lim = lynx::zero_init<lynx_io_limits_t>();
-        lim.policy       = LYNX_IO_MIN_BYTES;
+        lynx_io_policy_t lim{};
+        lim.policy = LYNX_IO_DEVICE;
         lim.sector_bytes = 4096u;
-        lim.max_gap      = 4096u;
-        lim.max_transfer = 131072u;
-        std::size_t rb_st = 0u, rb_sc = 0u;
-        PGO_CHECK_OK(lynx::rebind_io_bound(plan, sbund.sched, &lim, rb_st, rb_sc));
+        lynx_repair_sizes_t sizes{};
+        PGO_CHECK_OK(lynx_rebind_sizes(plan.get(), sbund.sched.get(), &lim, &sizes));
         lynx::Workspace rb_sc_ws, rb_st_ws;
-        PGO_CHECK_OK(rb_sc_ws.allocate(rb_sc));
-        std::size_t rb_meas = 0u;
-        PGO_CHECK_OK(lynx::rebind_io_measure(plan, sbund.sched, &lim, rb_sc_ws.borrow(), rb_meas));
-        PGO_CHECK_OK(rb_st_ws.allocate(rb_meas));
+        PGO_CHECK_OK(rb_sc_ws.allocate(sizes.scratch_bytes));
+        PGO_CHECK_OK(rb_st_ws.allocate(sizes.storage_bytes));
         lynx::Schedule rb_sched;
-        PGO_CHECK_OK(lynx::rebind_io(
-            rb_sched, plan, sbund.sched, &lim, rb_st_ws.borrow(), rb_sc_ws.borrow()));
+        PGO_CHECK_OK(rb_sched.rebind(plan, sbund.sched, &lim, rb_st_ws.borrow(), rb_sc_ws.borrow()));
     }
 }
 
 /* ========================================================================== */
 /* Family 1: ALL 5 Clay Contenders + clay_reference.cpp                       */
 /* ========================================================================== */
-void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
+void train_clay(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     struct ClaySpec {
-        LynxProfile profile;
+        lynx_profile_t profile;
         LynxLayout  layout;
         uint32_t    k;
         uint32_t    r;
@@ -386,15 +365,14 @@ void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
     };
     /* Sizes strictly disjoint from all Microscope requested & effective tiers! */
     const ClaySpec specs[] = {
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,  24576ull}, /* 6*4096  */
-        {LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  24576ull}  /* 6*4096  */
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,  24576ull}, /* 6*4096  */
+        {LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  24576ull}  /* 6*4096  */
     };
 
     /* Also exercise clay_reference.cpp directly once so every TU receives profile data. */
     {
-        lynx_config_t rcfg = lynx::zero_init<lynx_config_t>();
-        rcfg.family      = LYNX_CODE_CLAY;
-        rcfg.profile     = LYNX_CLAY_SHARED16;
+        lynx_config_t rcfg = lynx_config_t{};
+        rcfg.profile     = LYNX_PROFILE_CLAY_SHARED16;
         rcfg.layout      = LYNX_LAYOUT_SHARED_ROTATE;
         rcfg.k           = 10u;
         rcfg.r           = 4u;
@@ -423,8 +401,7 @@ void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
     for (std::size_t si = 0u; si < sizeof(specs) / sizeof(specs[0]); ++si) {
         ++g_contenders;
         const ClaySpec& sp = specs[si];
-        lynx_config_t cfg = lynx::zero_init<lynx_config_t>();
-        cfg.family      = LYNX_CODE_CLAY;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile     = sp.profile;
         cfg.layout      = sp.layout;
         cfg.k           = sp.k;
@@ -445,7 +422,7 @@ void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
         for (uint32_t i = 0u; i < n; ++i)    all_ro[i]  = {shards[i].data(), sb};
 
         for (std::size_t ii = 0u; ii < isas.size(); ++ii) {
-            const LynxCpuIsa isa = isas[ii];
+            const lynx_isa_t isa = isas[ii];
             PlanBundle pb;
             create_plan(cfg, isa, pb);
 
@@ -476,9 +453,9 @@ void train_clay(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
 /* ========================================================================== */
 /* Family 2: ALL 6 Cyclic Contenders (64+16)                                  */
 /* ========================================================================== */
-void train_cyclic(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
+void train_cyclic(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     struct CyclicSpec {
-        LynxProfile profile;
+        lynx_profile_t profile;
         LynxLayout  layout;
         uint32_t    k;
         uint32_t    r;
@@ -493,8 +470,7 @@ void train_cyclic(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
     for (std::size_t si = 0u; si < sizeof(specs) / sizeof(specs[0]); ++si) {
         ++g_contenders;
         const CyclicSpec& sp = specs[si];
-        lynx_config_t cfg = lynx::zero_init<lynx_config_t>();
-        cfg.family      = LYNX_CODE_WIDE;
+        lynx_config_t cfg = lynx_config_t{};
         cfg.profile     = sp.profile;
         cfg.layout      = sp.layout;
         cfg.k           = sp.k;
@@ -516,7 +492,7 @@ void train_cyclic(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
 
         const uint32_t cyc_iters = (sb >= 200000u) ? 1u : iters;
         for (std::size_t ii = 0u; ii < isas.size(); ++ii) {
-            const LynxCpuIsa isa = isas[ii];
+            const lynx_isa_t isa = isas[ii];
             PlanBundle pb;
             create_plan(cfg, isa, pb);
 
@@ -542,22 +518,22 @@ void train_cyclic(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
 }
 
 /* ========================================================================== */
-/* Family 3A: ALL 8 Active v1.0 LRC Contenders (via lynx.hpp)                 */
+/* Family 3A: Active LRC contenders (via lynx.hpp)                 */
 /* ========================================================================== */
-void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
+void train_lrc_active(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     struct ActiveLrcSpec {
-        LynxProfile profile;
+        lynx_profile_t profile;
         uint32_t    k;
         uint32_t    l;
         uint32_t    r;
         bool        auth_pmds;
     };
     const ActiveLrcSpec specs[] = {
-        {LYNX_LRC_MR_SUMRANK,                12u, 2u, 2u, true},
-        {LYNX_LRC_MR_SUMRANK,                16u, 2u, 4u, true},
-        {LYNX_LRC_MR_SUMRANK,                32u, 4u, 4u, true},
-        {LYNX_LRC_CAUCHY_OPT_DIST,           12u, 2u, 2u, false},
-        {LYNX_LRC_CAUCHY_OPT_DIST,           16u, 2u, 4u, false}
+        {LYNX_PROFILE_LRC_MR_SUMRANK,                12u, 2u, 2u, true},
+        {LYNX_PROFILE_LRC_MR_SUMRANK,                16u, 2u, 4u, true},
+        {LYNX_PROFILE_LRC_MR_SUMRANK,                32u, 4u, 4u, true},
+        {LYNX_PROFILE_LRC_CAUCHY_OPT,           12u, 2u, 2u, false},
+        {LYNX_PROFILE_LRC_CAUCHY_OPT,           16u, 2u, 4u, false}
     };
     /* Strictly holdout-disjoint sizes (never matching Microscope {4K,16K,64K,256K,1M,4M}). */
     const uint64_t sizes[] = {12288ull, 24576ull};
@@ -566,8 +542,7 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
         ++g_contenders;
         const ActiveLrcSpec& sp = specs[si];
         for (uint64_t s_req : sizes) {
-            lynx_config_t cfg = lynx::zero_init<lynx_config_t>();
-            cfg.family      = LYNX_CODE_LRC;
+            lynx_config_t cfg = lynx_config_t{};
             cfg.profile     = sp.profile;
             cfg.layout      = LYNX_LAYOUT_LINEAR;
             cfg.k           = sp.k;
@@ -589,7 +564,7 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
             for (uint32_t i = 0u; i < n; ++i) all_ro[i] = {shards[i].data(), sb};
 
             for (std::size_t ii = 0u; ii < isas.size(); ++ii) {
-                const LynxCpuIsa isa = isas[ii];
+                const lynx_isa_t isa = isas[ii];
                 if (isa == LYNX_ISA_SCALAR && s_req > 12288ull) {
                     continue;
                 }
@@ -623,15 +598,15 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
                 if (s_req == 12288ull && ii == isas.size() - 1u) {
                     lynx_hash_t sd{};
                     PGO_CHECK_OK(lynx::digest(pb.plan, lynx::inputs(data_ro), 55u, 2u, nullptr, sd, lynx::exec(ws.borrow())));
-                    lynx_integrity_t sauth = lynx::zero_init<lynx_integrity_t>();
+                    lynx_integrity_t sauth = lynx_integrity_t{};
                     sauth.scheme          = LYNX_STRIPE_SHA256;
                     sauth.stripe_id       = 55u;
                     sauth.generation      = 2u;
                     sauth.expected_digest = sd;
 
-                    lynx_ec_t ec = lynx::zero_init<lynx_ec_t>();
+                    lynx_ec_request_t ec = lynx_ec_request_t{};
                     ec.mode       = sp.auth_pmds ? LYNX_EC_AUTH_PMDS : LYNX_EC_BOUNDED_DISTANCE;
-                    ec.max_errors = 1u;
+                    ec.error_budget = 1u;
 
                     lynx_need_t need_ec{};
                     PGO_CHECK_OK(lynx::requirements(pb.plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, n, need_ec));
@@ -645,46 +620,16 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
                         mut_ro[i] = {mut[i].data(), sb};
                         mut_rw[i] = {mut[i].data(), sb};
                     }
-                    lynx_error_report_t rep = lynx::zero_init<lynx_error_report_t>();
+                    lynx_ec_result_t rep = lynx_ec_result_t{};
                     const lynx_exec_t x_ec = lynx::exec(ws.borrow(), 1u, nullptr, nullptr, &sauth, nullptr);
                     PGO_CHECK_OK(lynx::locate(pb.plan, ec, lynx::inputs(mut_ro), rep, x_ec));
                     PGO_CHECK(rep.errors == 1u);
-                    lynx_error_report_t rep2 = lynx::zero_init<lynx_error_report_t>();
+                    lynx_ec_result_t rep2 = lynx_ec_result_t{};
                     PGO_CHECK_OK(lynx::correct(pb.plan, ec, lynx::outputs(mut_rw), rep2, x_ec));
                     for (uint32_t i = 0u; i < n; ++i) {
                         PGO_CHECK(std::memcmp(mut[i].data(), shards[i].data(), sb) == 0);
                     }
 
-                    /* Scrub probe */
-                    lynx_scrub_request_t sreq = lynx::zero_init<lynx_scrub_request_t>();
-                    sreq.mode = LYNX_SCRUB_FULL;
-                    std::size_t sc_st = 0u, sc_sc = 0u;
-                    const LynxResult sc_rc = lynx::bound<lynx_plan_scrub>(pb.plan, sreq, nullptr, sc_st, sc_sc);
-                    PGO_CHECK(sc_rc == LYNX_SUCCESS || sc_rc == LYNX_UNSUPPORTED);
-                    if (sc_rc == LYNX_SUCCESS) {
-                        lynx::Workspace sc_sc_ws, sc_st_ws;
-                        PGO_CHECK_OK(sc_sc_ws.allocate(sc_sc));
-                        std::size_t sc_meas = 0u;
-                        PGO_CHECK_OK(lynx::measure<lynx_plan_scrub>(pb.plan, sreq, nullptr, sc_sc_ws.borrow(), sc_meas));
-                        PGO_CHECK_OK(sc_st_ws.allocate(sc_meas));
-                        lynx::Schedule sc_sched;
-                        PGO_CHECK_OK(lynx::prepare<lynx_plan_scrub>(
-                            sc_sched, pb.plan, sreq, nullptr, sc_st_ws.borrow(), sc_sc_ws.borrow()));
-                        lynx_io_info_t sc_info{};
-                        PGO_CHECK_OK(lynx::io_plan_info(sc_sched, sc_info));
-                        lynx_need_t need_sc{};
-                        PGO_CHECK_OK(lynx::requirements(pb.plan, LYNX_OP_SCRUB, &sc_sched, nullptr, 1u, sc_info.source_count, need_sc));
-                        ensure_ws(ws, need_sc.workspace_bytes);
-                        std::vector<lynx_ro_t> sc_ro(sc_info.source_count);
-                        for (std::size_t s = 0u; s < sc_info.source_count; ++s) {
-                            const lynx_source_t& src = sc_info.sources[s];
-                            sc_ro[s] = {shards[src.node].data() + static_cast<std::size_t>(src.off),
-                                        static_cast<std::size_t>(src.len)};
-                        }
-                        lynx_scrub_result_t sres = lynx::zero_init<lynx_scrub_result_t>();
-                        PGO_CHECK_OK(lynx::scrub(pb.plan, sc_sched, lynx::inputs(sc_ro), sres, lynx::exec(ws.borrow())));
-                        PGO_CHECK(sres.verdict == LYNX_PASS);
-                    }
                 }
             }
         }
@@ -695,31 +640,29 @@ void train_lrc_active(const std::vector<LynxCpuIsa>& isas, uint32_t iters) {
 /* Family 3B: ALL 10 ARENA-PROMOTE LRC Contenders (1001..1009, 5B & 8B 1004)  */
 /* ========================================================================== */
 /* ========================================================================== */
-void train_direct_kernels_and_wire(const std::vector<LynxCpuIsa>& isas) {
+void train_direct_kernels_and_wire(const std::vector<lynx_isa_t>& isas) {
     /* Public wire & helper coverage */
     {
         PGO_CHECK(lynx_abi_version() == LYNX_ABI_VERSION);
-        lynx_config_t req = lynx::zero_init<lynx_config_t>();
-        req.family      = LYNX_CODE_LRC;
+        lynx_config_t req = lynx_config_t{};
         req.k           = 16u;
         req.l           = 2u;
         req.r           = 4u;
         req.shard_bytes = 49152ull; /* holdout-disjoint */
-        lynx_workload_t wl = lynx::zero_init<lynx_workload_t>();
+        lynx_workload_t wl = lynx_workload_t{};
         wl.workload     = LYNX_OBJECT;
-        wl.sector_bytes = 4096u;
-        lynx_config_t rec = lynx::zero_init<lynx_config_t>();
+        lynx_config_t rec = lynx_config_t{};
         PGO_CHECK_OK(lynx_recommend_profile(&req, &wl, &rec));
 
-        lynx_info_t info = lynx::zero_init<lynx_info_t>();
-        PGO_CHECK_OK(lynx_describe(&rec, nullptr, LYNX_ISA_AUTO, &info));
+        lynx_info_t info = lynx_info_t{};
+        PGO_CHECK_OK(lynx_describe(&rec, LYNX_ISA_AUTO, &info));
         lynx_wire_header_t hdr{};
         PGO_CHECK_OK(lynx_wire_unpack(&info.wire, &hdr));
-        lynx_wire_descriptor_t repacked{};
+        lynx_wire_t repacked{};
         PGO_CHECK_OK(lynx_wire_pack(&hdr, &repacked));
         PGO_CHECK(std::memcmp(info.wire.bytes, repacked.bytes, LYNX_WIRE_DESCRIPTOR_BYTES) == 0);
-        lynx_config_t insp = lynx::zero_init<lynx_config_t>();
-        PGO_CHECK_OK(lynx_inspect_wire(&info.wire, &insp));
+        lynx_info_t insp{};
+        PGO_CHECK_OK(lynx_inspect_wire(&info.wire, LYNX_ISA_AUTO, &insp));
 
         std::vector<uint8_t> a(6144u), b(6144u), d(6144u);
         fill_bytes(a.data(), a.size(), kSeedBase + 9001u);
@@ -759,7 +702,7 @@ void train_direct_kernels_and_wire(const std::vector<LynxCpuIsa>& isas) {
         soa_r[i] = soa[i].data();
     }
 
-    for (LynxCpuIsa isa : isas) {
+    for (lynx_isa_t isa : isas) {
         const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(isa);
         PGO_CHECK(kt != nullptr);
 
@@ -823,7 +766,7 @@ int main(int argc, char** argv) {
         iters = 1u;
     }
 
-    const std::vector<LynxCpuIsa> isas = discover_host_isas(smoke);
+    const std::vector<lynx_isa_t> isas = discover_host_isas(smoke);
     std::printf("[pgo_train_lynx] mode=%s iters=%u isas=%zu (",
                 smoke ? "smoke" : "full", iters, isas.size());
     for (std::size_t i = 0u; i < isas.size(); ++i) {

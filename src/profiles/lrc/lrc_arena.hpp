@@ -23,8 +23,8 @@ constexpr uint32_t kLrcMaxGlobalR = 8u;
 constexpr uint32_t kLrcMaxAlpha   = 8u;
 
 enum LrcArenaVariant : uint32_t {
-    LRC_VAR_P300_SUMRANK = 300u, /* LYNX_LRC_MR_SUMRANK (r <= 4, GF8 / GF16) */
-    LRC_VAR_P301_CAUCHY  = 301u  /* LYNX_LRC_CAUCHY_OPT_DIST (r <= 4, GF8, d = r + 2) */
+    LRC_VAR_P300_SUMRANK = 300u, /* LYNX_PROFILE_LRC_MR_SUMRANK (r <= 4, GF8 / GF16) */
+    LRC_VAR_P301_CAUCHY  = 301u  /* LYNX_PROFILE_LRC_CAUCHY_OPT (r <= 4, GF8, d = r + 2) */
 };
 
 enum LrcOp : uint32_t {
@@ -82,6 +82,14 @@ struct LrcRepairPlan {
     uint32_t reserved;
     uint8_t  helper_mask[kLrcMaxNodes * kLrcMaxAlpha];
 };
+
+LynxResult plan_subset(const LrcPlan* plan, const uint32_t* unavailable, uint32_t losses,
+                       const uint32_t* wanted, uint32_t count, uint16_t* matrix,
+                       void* coefficients, LrcRepairPlan* repair) noexcept;
+
+LynxResult repair_subset(const KernelTable& kt, uint32_t width, const void* matrix, uint32_t rows,
+                         const uint8_t* const* inputs, uint32_t cols, uint8_t* const* outputs,
+                         size_t bytes, const lynx_exec_t* exec) noexcept;
 
 LynxResult lrc_plan_init(
     LrcArenaVariant    variant,
@@ -224,13 +232,13 @@ struct LrcLocateStats {
 LynxResult lrc_locate_and_correct(
     const LrcPlan*          plan,
     const KernelTable*      kt,
-    const lynx_ec_t*        ec,
+    const lynx_ec_request_t*        ec,
     const lynx_integrity_t* auth,
     const uint32_t*         erased_nodes,
     uint32_t                erased_count,
     const lynx_rw_t*        caller_shards,
     std::size_t             shard_bytes,
-    lynx_error_report_t*    out_report,
+    lynx_ec_result_t*    out_report,
     bool                    apply_correction,
     void*                   workspace,
     std::size_t             workspace_bytes,

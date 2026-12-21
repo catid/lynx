@@ -94,15 +94,13 @@ struct XorShift64 {
 };
 
 lynx_config_t make_cfg(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
     uint64_t    shard_bytes = 0u,
     uint32_t    layout_param = 0u) {
     lynx_config_t cfg{};
-    cfg.struct_size      = static_cast<uint32_t>(sizeof(cfg));
-    cfg.family           = LYNX_CODE_CLAY;
     cfg.profile          = profile;
     cfg.layout           = layout;
     cfg.layout_parameter = layout_param;
@@ -113,8 +111,8 @@ lynx_config_t make_cfg(
     return cfg;
 }
 
-std::vector<LynxCpuIsa> collect_live_isas() {
-    const LynxCpuIsa all[] = {
+std::vector<lynx_isa_t> collect_live_isas() {
+    const lynx_isa_t all[] = {
         LYNX_ISA_SCALAR,
         LYNX_ISA_SSSE3,
         LYNX_ISA_AVX2,
@@ -123,8 +121,8 @@ std::vector<LynxCpuIsa> collect_live_isas() {
         LYNX_ISA_AVX512_GFNI,
         LYNX_ISA_NEON,
     };
-    std::vector<LynxCpuIsa> live;
-    for (LynxCpuIsa isa : all) {
+    std::vector<lynx_isa_t> live;
+    for (lynx_isa_t isa : all) {
         if (lynx_internal::isa_is_supported(isa) &&
             lynx_internal::kernel_table_for_isa(isa) != nullptr &&
             clay_kernel_table_for_isa(isa) != nullptr) {
@@ -134,7 +132,7 @@ std::vector<LynxCpuIsa> collect_live_isas() {
     return live;
 }
 
-const char* isa_name(LynxCpuIsa isa) {
+const char* isa_name(lynx_isa_t isa) {
     switch (isa) {
         case LYNX_ISA_AUTO:        return "AUTO";
         case LYNX_ISA_SCALAR:      return "SCALAR";
@@ -161,7 +159,7 @@ void hex_of_hash(const uint8_t h[32], char out[65]) {
 /* Suite 1: 7-ISA Coupled-Pair & Lincomb2 Kernel Differential & Aliasing      */
 /* ========================================================================== */
 
-void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_1_kernels(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 1] 7-ISA clay_couple_pair / clay_couple_one / clay_lincomb2 (%zu live ISAs)...\n",
                 live_isas.size());
     REQUIRE(!live_isas.empty());
@@ -232,7 +230,7 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
         }
     }
 
-    for (LynxCpuIsa isa : live_isas) {
+    for (lynx_isa_t isa : live_isas) {
         const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
         REQUIRE(kt != nullptr && kt->isa == isa);
 
@@ -335,12 +333,12 @@ void suite_1_kernels(const std::vector<LynxCpuIsa>& live_isas) {
 /* ========================================================================== */
 
 void test_encode_case(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
     std::size_t subpacket_bytes,
-    const std::vector<LynxCpuIsa>& live_isas,
+    const std::vector<lynx_isa_t>& live_isas,
     uint64_t    seed,
     uint32_t    layout_param = 0u) {
     lynx_config_t cfg = make_cfg(profile, layout, k, r, 0u, layout_param);
@@ -368,7 +366,7 @@ void test_encode_case(
                 &ref_plan, d_ptrs.data(), rp_ptrs.data(),
                 subpacket_bytes, ref_ws.data(), ref_ws.size()) == LYNX_SUCCESS);
 
-    for (LynxCpuIsa isa : live_isas) {
+    for (lynx_isa_t isa : live_isas) {
         ClayEnginePlan eng{};
         REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
         CHECK(eng.isa == isa);
@@ -389,44 +387,44 @@ void test_encode_case(
     }
 }
 
-void suite_2_encode_and_kats(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_2_encode_and_kats(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 2] 7-ISA encode differential vs B0 reference & frozen KAT SHA-256 digests...\n");
 
     const std::size_t odd_sbs[] = { 1u, 15u, 16u, 17u, 31u, 32u, 63u, 64u, 65u, 129u, 513u, 2049u };
     for (std::size_t sb : odd_sbs) {
-        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, sb, live_isas, 0x201u + sb);
-        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, sb, live_isas, 0x202u + sb);
-        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, sb, live_isas, 0x203u + sb);
+        test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, sb, live_isas, 0x201u + sb);
+        test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, sb, live_isas, 0x202u + sb);
+        test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, sb, live_isas, 0x203u + sb);
     }
 
     /* All 5 SHARED16 geometries across LINEAR & SHARED_ROTATE, plus retired Clay 100 rejection. */
     {
-        const lynx_config_t retired100 = make_cfg(LYNX_PROFILE_CLAY_STANDARD, LYNX_LAYOUT_LINEAR, 10u, 4u, 0u);
+        const lynx_config_t retired100 = make_cfg(100u, LYNX_LAYOUT_LINEAR, 10u, 4u, 0u);
         ClayEnginePlan retired_eng{};
         CHECK(clay_engine_init(&retired100, LYNX_ISA_AUTO, &retired_eng) == LYNX_UNSUPPORTED);
     }
     const uint32_t s16_ks[5] = { 6u, 10u, 12u, 16u, 20u };
     for (uint32_t k : s16_ks) {
-        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        k, 4u, 193u, live_isas, 0x210u + k);
-        test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, k, 4u, 193u, live_isas, 0x220u + k);
+        test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        k, 4u, 193u, live_isas, 0x210u + k);
+        test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, k, 4u, 193u, live_isas, 0x220u + k);
     }
-    test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, 2500u, live_isas, 0x234u);
-    test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u, 2500u, live_isas, 0x235u);
-    test_encode_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 4096u, live_isas, 0x242u);
+    test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, 2500u, live_isas, 0x234u);
+    test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u, 2500u, live_isas, 0x235u);
+    test_encode_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 4096u, live_isas, 0x242u);
 
     /* Frozen 1 B/subpacket KATs matching B0 wire-order SHA-256 digests across all 5 SHARED16 geometries. */
     struct KatSpec {
-        LynxProfile profile;
+        lynx_profile_t profile;
         LynxLayout  layout;
         uint32_t    k;
         const char* expected_sha64;
     };
     const KatSpec kats[] = {
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952fa14ae77cb163fb0cff8a035a2782f2c5" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037ad93d3289b113e50acb1cad0e7f50f1c0" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d293514fe4620cc42dcf87736d73b59ed1fd8f" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  16u, "8a6880f89a3bf5591036bb1ad4907c73cc1f108276bcc7ed270026e18df190a3" },
-        { LYNX_CLAY_SHARED16,         LYNX_SHARED_ROTATE,  20u, "807a94c7b87559ce1e6fc221ee9aaf113072833a563325bb1b362964b37664c1" },
+        { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,   6u, "323dab7aa1eb82234def9cf9e04b952fa14ae77cb163fb0cff8a035a2782f2c5" },
+        { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, "c6da5dac165814e33ad4ac3ebeae037ad93d3289b113e50acb1cad0e7f50f1c0" },
+        { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  12u, "bdac6cd77c095673b296660b77d293514fe4620cc42dcf87736d73b59ed1fd8f" },
+        { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, "8a6880f89a3bf5591036bb1ad4907c73cc1f108276bcc7ed270026e18df190a3" },
+        { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  20u, "807a94c7b87559ce1e6fc221ee9aaf113072833a563325bb1b362964b37664c1" },
     };
 
     for (const KatSpec& kat : kats) {
@@ -452,7 +450,7 @@ void suite_2_encode_and_kats(const std::vector<LynxCpuIsa>& live_isas) {
         std::vector<uint8_t> b0_ws(clay_workspace_bytes(&bp, CLAY_OP_ENCODE));
         REQUIRE(clay_encode(&bp, d_ptrs.data(), rp.data(), 1u, b0_ws.data(), b0_ws.size()) == LYNX_SUCCESS);
 
-        for (LynxCpuIsa isa : live_isas) {
+        for (lynx_isa_t isa : live_isas) {
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
             std::vector<std::vector<uint8_t>> got_p(4u, std::vector<uint8_t>(alpha, 0xCCu));
@@ -480,13 +478,13 @@ void suite_2_encode_and_kats(const std::vector<LynxCpuIsa>& live_isas) {
 /* ========================================================================== */
 
 void test_single_repair_case(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
     std::size_t subpacket_bytes,
     const std::vector<uint32_t>& nodes_to_test,
-    const std::vector<LynxCpuIsa>& live_isas,
+    const std::vector<lynx_isa_t>& live_isas,
     uint64_t    seed,
     uint32_t    layout_param = 0u) {
     lynx_config_t cfg = make_cfg(profile, layout, k, r, 0u, layout_param);
@@ -547,7 +545,7 @@ void test_single_repair_case(
             }
         }
 
-        for (LynxCpuIsa isa : live_isas) {
+        for (lynx_isa_t isa : live_isas) {
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
             std::vector<uint8_t> ws(clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_REPAIR_SINGLE, 0u));
@@ -581,17 +579,17 @@ void test_single_repair_case(
     }
 }
 
-void suite_3_single_repair(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_3_single_repair(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 3] 7-ISA nullptr-poisoned & whole-shard single-node repair...\n");
 
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u,   19u, {0u, 3u, 6u, 9u}, live_isas, 0x301u);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,         6u, 4u,  131u, {0u, 5u, 6u, 9u}, live_isas, 0x302u);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 4163u, {0u, 4u, 9u, 10u, 13u}, live_isas, 0x305u);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u,  257u, {0u, 5u, 10u, 13u}, live_isas, 0x30Bu);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 12u, 4u,   83u, {0u, 7u, 12u, 15u}, live_isas, 0x303u);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 5000u, {0u, 5u, 12u, 16u, 19u}, live_isas, 0x306u);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        16u, 4u,  513u, {1u, 9u, 16u, 19u}, live_isas, 0x30Cu);
-    test_single_repair_case(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u,  129u, {0u, 8u, 19u, 20u, 23u}, live_isas, 0x308u);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u,   19u, {0u, 3u, 6u, 9u}, live_isas, 0x301u);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,         6u, 4u,  131u, {0u, 5u, 6u, 9u}, live_isas, 0x302u);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 4163u, {0u, 4u, 9u, 10u, 13u}, live_isas, 0x305u);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u,  257u, {0u, 5u, 10u, 13u}, live_isas, 0x30Bu);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 12u, 4u,   83u, {0u, 7u, 12u, 15u}, live_isas, 0x303u);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 5000u, {0u, 5u, 12u, 16u, 19u}, live_isas, 0x306u);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        16u, 4u,  513u, {1u, 9u, 16u, 19u}, live_isas, 0x30Cu);
+    test_single_repair_case(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u,  129u, {0u, 8u, 19u, 20u, 23u}, live_isas, 0x308u);
 }
 
 /* ========================================================================== */
@@ -599,13 +597,13 @@ void suite_3_single_repair(const std::vector<LynxCpuIsa>& live_isas) {
 /* ========================================================================== */
 
 void test_multi_decode_case(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
     std::size_t subpacket_bytes,
     const std::vector<std::vector<uint32_t>>& erasure_sets,
-    const std::vector<LynxCpuIsa>& live_isas,
+    const std::vector<lynx_isa_t>& live_isas,
     uint64_t    seed,
     uint32_t    layout_param = 0u) {
     lynx_config_t cfg = make_cfg(profile, layout, k, r, 0u, layout_param);
@@ -642,7 +640,7 @@ void test_multi_decode_case(
             in_ptrs[e] = nullptr;
         }
 
-        for (LynxCpuIsa isa : live_isas) {
+        for (lynx_isa_t isa : live_isas) {
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
             std::vector<std::vector<uint8_t>> rec(ne, std::vector<uint8_t>(shard_bytes, 0xCCu));
@@ -662,7 +660,7 @@ void test_multi_decode_case(
 
 }
 
-void suite_4_multi_decode(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_4_multi_decode(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 4] 7-ISA multi-node MDS decode (1..R erasures, P0-FIX-2, SHARED16)...\n");
 
     const std::vector<std::vector<uint32_t>> er_10_4 = {
@@ -675,20 +673,20 @@ void suite_4_multi_decode(const std::vector<LynxCpuIsa>& live_isas) {
         {1u, 6u, 9u, 13u},      /* Mixed 3D+1P P0-FIX-2 */
         {3u, 10u, 11u, 13u},    /* Mixed 1D+3P P0-FIX-2 */
     };
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u,   17u, {{0u, 6u}, {0u, 3u, 7u, 9u}, {6u, 7u, 8u, 9u}}, live_isas, 0x401u);
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 12u, 4u,  389u, {{0u, 12u}, {1u, 5u, 11u, 15u}, {12u, 13u, 14u, 15u}}, live_isas, 0x402u);
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,   65u, er_10_4, live_isas, 0x403u);
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  257u, er_10_4, live_isas, 0x40Bu);
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 2500u, er_10_4, live_isas, 0x404u);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  6u, 4u,   17u, {{0u, 6u}, {0u, 3u, 7u, 9u}, {6u, 7u, 8u, 9u}}, live_isas, 0x401u);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 12u, 4u,  389u, {{0u, 12u}, {1u, 5u, 11u, 15u}, {12u, 13u, 14u, 15u}}, live_isas, 0x402u);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,   65u, er_10_4, live_isas, 0x403u);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  257u, er_10_4, live_isas, 0x40Bu);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 2500u, er_10_4, live_isas, 0x404u);
 
     const std::vector<std::vector<uint32_t>> er_16_4 = {
         {0u}, {19u}, {0u, 16u}, {3u, 7u, 11u}, {0u, 5u, 12u, 18u}, {16u, 17u, 18u, 19u}
     };
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 2501u, er_16_4, live_isas, 0x407u);
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,        16u, 4u,  513u, er_16_4, live_isas, 0x40Cu);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 2501u, er_16_4, live_isas, 0x407u);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,        16u, 4u,  513u, er_16_4, live_isas, 0x40Cu);
 
     /* Shortened virtual groups + q=2 + q=3 (R=3). */
-    test_multi_decode_case(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u,   73u, {{0u, 8u, 20u, 23u}, {4u, 12u, 21u}}, live_isas, 0x408u);
+    test_multi_decode_case(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE, 20u, 4u,   73u, {{0u, 8u, 20u, 23u}, {4u, 12u, 21u}}, live_isas, 0x408u);
 }
 
 /* ========================================================================== */
@@ -724,7 +722,7 @@ SimulatedReads simulate_physical_reads(
 }
 
 void test_a2_roundtrip(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
@@ -732,7 +730,7 @@ void test_a2_roundtrip(
     const std::vector<uint32_t>& erased,
     uint32_t    req_flags,
     const lynx_io_limits_t* limits,
-    const std::vector<LynxCpuIsa>& live_isas,
+    const std::vector<lynx_isa_t>& live_isas,
     uint64_t    seed,
     bool        expect_split,
     uint64_t    min_blocks_per_helper,
@@ -843,7 +841,7 @@ void test_a2_roundtrip(
         }
     }
 
-    for (LynxCpuIsa isa : live_isas) {
+    for (lynx_isa_t isa : live_isas) {
         ClayEnginePlan eng{};
         CHECK(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
         const uint32_t ne = static_cast<uint32_t>(erased.size());
@@ -865,43 +863,42 @@ void test_a2_roundtrip(
     }
 }
 
-void suite_5_a2_coalescer(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_5_a2_coalescer(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 5] Frozen A2 4 KiB-aligned coalescing & max_transfer split-stitching...\n");
 
     /* 10+4 & 16+4 SHARED16 SHARED_ROTATE at 64 KiB (exact 4 KiB subpackets) & 16 KiB (1 KiB subpackets -> real 4 KiB over-read coalescing!). */
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u,
                       {0u}, 0u, nullptr, live_isas, 0x501u, false, 4u, 16u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u,
                       {12u}, 0u, nullptr, live_isas, 0x502u, false, 4u, 16u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 16384u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 16384u,
                       {3u}, 0u, nullptr, live_isas, 0x503u, false, 1u, 4u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        16u, 4u, 16384u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        16u, 4u, 16384u,
                       {18u}, 0u, nullptr, live_isas, 0x504u, false, 4u, 4u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
                       {2u}, 0u, nullptr, live_isas, 0x505u, false, 4u, 16u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
                       {17u}, 0u, nullptr, live_isas, 0x506u, false, 4u, 16u);
 
     /* max_transfer splitting: force multi-piece split on single-node AND multi-node repairs! */
     lynx_io_limits_t split_lim{};
-    split_lim.struct_size  = static_cast<uint32_t>(sizeof(split_lim));
     split_lim.policy       = LYNX_IO_MIN_BYTES;
     split_lim.sector_bytes = 4096u;
     split_lim.max_transfer = 8192u; /* Splits contiguous 16 KiB..64 KiB runs! */
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 262144u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 262144u,
                       {4u}, 0u, &split_lim, live_isas, 0x507u, true, 16u, 64u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
                       {1u, 7u, 18u}, 0u, &split_lim, live_isas, 0x508u, true, 0u, 0u);
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR,        10u, 4u, 65536u,
                       {0u, 5u, 10u, 13u}, 0u, &split_lim, live_isas, 0x509u, true, 0u, 0u);
 
     /* LYNX_WHOLE_HELPERS | LYNX_EQUAL_PACKED flag roundtrip. */
-    test_a2_roundtrip(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
+    test_a2_roundtrip(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u,
                       {5u}, LYNX_WHOLE_HELPERS | LYNX_EQUAL_PACKED, nullptr, live_isas, 0x50Au, false, 16u, 16u);
 
     /* Unsorted reversed map[] + LYNX_ZERO known-zero piece stitching on a NONZERO patterned stripe! */
     {
-        lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u);
+        lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 65536u);
         ClayEnginePlan eng{};
         REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
         const std::size_t sb = 65536u;
@@ -994,7 +991,7 @@ void suite_5_a2_coalescer(const std::vector<LynxCpuIsa>& live_isas) {
 /* ========================================================================== */
 
 void test_a3_leaf_vtc(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
@@ -1021,7 +1018,6 @@ void test_a3_leaf_vtc(
     }
 
     lynx_io_limits_t lim{};
-    lim.struct_size  = static_cast<uint32_t>(sizeof(lim));
     lim.policy       = LYNX_IO_MIN_BYTES;
     lim.sector_bytes = 4096u;
     lim.max_transfer = 8192u;
@@ -1058,7 +1054,6 @@ void test_a3_leaf_vtc(
                     &h_leaves[s].digest) == LYNX_SUCCESS);
     }
     lynx_integrity_t helper_auth{};
-    helper_auth.struct_size = static_cast<uint32_t>(sizeof(helper_auth));
     helper_auth.scheme      = LYNX_LEAF_SHA256;
     helper_auth.stripe_id   = stripe_id;
     helper_auth.generation  = gen;
@@ -1078,7 +1073,6 @@ void test_a3_leaf_vtc(
                     &t_leaves[i].digest) == LYNX_SUCCESS);
     }
     lynx_integrity_t target_auth{};
-    target_auth.struct_size = static_cast<uint32_t>(sizeof(target_auth));
     target_auth.scheme      = LYNX_LEAF_SHA256;
     target_auth.stripe_id   = stripe_id;
     target_auth.generation  = gen;
@@ -1203,12 +1197,12 @@ void test_a3_leaf_vtc(
 }
 
 void test_a3_stripe_vtc(
-    LynxProfile profile,
+    lynx_profile_t profile,
     LynxLayout  layout,
     uint32_t    k,
     uint32_t    r,
     uint64_t    bound_shard_bytes,
-    const std::vector<LynxCpuIsa>& live_isas,
+    const std::vector<lynx_isa_t>& live_isas,
     uint64_t    seed) {
     lynx_config_t cfg = make_cfg(profile, layout, k, r, bound_shard_bytes);
     ClayEnginePlan eng_auto{};
@@ -1236,7 +1230,6 @@ void test_a3_stripe_vtc(
         data_ro[i].bytes = sb;
     }
     lynx_integrity_t stripe_auth{};
-    stripe_auth.struct_size = static_cast<uint32_t>(sizeof(stripe_auth));
     stripe_auth.scheme      = LYNX_STRIPE_SHA256;
     stripe_auth.stripe_id   = UINT64_C(0x1122334455667788);
     stripe_auth.generation  = 7u;
@@ -1247,7 +1240,7 @@ void test_a3_stripe_vtc(
     /* Verify clean stripe across ALL live ISAs (with and without auth). */
     std::vector<const uint8_t*> all_ro(n);
     for (uint32_t i = 0u; i < n; ++i) all_ro[i] = clean_shards[i].data();
-    for (LynxCpuIsa isa : live_isas) {
+    for (lynx_isa_t isa : live_isas) {
         ClayEnginePlan eng{};
         REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
         std::vector<uint8_t> vws(clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_VERIFY, 0u));
@@ -1276,23 +1269,16 @@ void test_a3_stripe_vtc(
     /* Pre-read auth gate BEFORE reading caller_shards! */
     {
         lynx_integrity_t leaf_wrong{};
-        leaf_wrong.struct_size = static_cast<uint32_t>(sizeof(leaf_wrong));
         leaf_wrong.scheme      = LYNX_LEAF_SHA256;
-        lynx_integrity_t bad_abi{};
-        bad_abi.struct_size    = 8u;
-        bad_abi.scheme         = LYNX_STRIPE_SHA256;
-        CHECK(clay_engine_decode_vtc(&eng_auto, LYNX_EC_AUTH_MK,   nullptr,     nullptr, 0u, nullptr, sub, nullptr, 0u) == LYNX_AUTH_REQUIRED);
         CHECK(clay_engine_decode_vtc(&eng_auto, LYNX_EC_AUTH_PMDS, nullptr,     nullptr, 0u, nullptr, sub, nullptr, 0u) == LYNX_AUTH_REQUIRED);
-        CHECK(clay_engine_decode_vtc(&eng_auto, LYNX_EC_AUTH_MK,   &leaf_wrong, nullptr, 0u, nullptr, sub, nullptr, 0u) == LYNX_AUTH_REQUIRED);
         CHECK(clay_engine_decode_vtc(&eng_auto, LYNX_EC_AUTH_PMDS, &leaf_wrong, nullptr, 0u, nullptr, sub, nullptr, 0u) == LYNX_AUTH_REQUIRED);
-        CHECK(clay_engine_decode_vtc(&eng_auto, LYNX_EC_AUTH_PMDS, &bad_abi,    nullptr, 0u, nullptr, sub, nullptr, 0u) == LYNX_ABI_MISMATCH);
     }
 
-    /* Clay 100 / SHARED16 101 do not advertise CAP_AUTH_MK/PMDS: valid stripe auth under AUTH_MK/AUTH_PMDS -> LYNX_UNSUPPORTED (0 mutation!). */
+    /* Clay 100 / SHARED16 101 do not advertise LYNX_CAP_AUTH_PMDS: valid stripe auth under AUTH_PMDS -> LYNX_UNSUPPORTED (0 mutation!). */
     {
         const uint32_t er1[1] = {2u};
         std::vector<uint8_t> dws(clay_engine_decode_vtc_workspace_bytes(&eng_auto, sub, 1u));
-        const LynxEcMode unsup_modes[2] = { LYNX_EC_AUTH_MK, LYNX_EC_AUTH_PMDS };
+        const LynxEcMode unsup_modes[1] = { LYNX_EC_AUTH_PMDS };
         for (LynxEcMode mode : unsup_modes) {
             std::vector<std::vector<uint8_t>> work = clean_shards;
             std::fill(work[2].begin(), work[2].end(), 0xEEu);
@@ -1373,37 +1359,33 @@ void test_a3_stripe_vtc(
     }
 }
 
-void suite_6_a3_vtc(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_6_a3_vtc(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 6] Frozen A3 LYNX-LEAF-V1 & LYNX-STRIPE-V1 VTC (0 mutation on 1-bit flip)...\n");
 
     /* Leaf VTC on Clay 100 (1-node + 2-node unsorted) and SHARED16 (1-node + 3-node unsorted). */
-    test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, {2u}, 0x601u);
-    test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,  65536u, {11u, 1u}, 0x602u);
-    test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, {4u}, 0x603u);
-    test_a3_leaf_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, {18u, 7u, 0u}, 0x604u);
+    test_a3_leaf_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, {2u}, 0x601u);
+    test_a3_leaf_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u,  65536u, {11u, 1u}, 0x602u);
+    test_a3_leaf_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, {4u}, 0x603u);
+    test_a3_leaf_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, {18u, 7u, 0u}, 0x604u);
 
     /* Full-stripe VTC on Clay 100 and SHARED16. */
-    test_a3_stripe_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, live_isas, 0x605u);
-    test_a3_stripe_vtc(LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, live_isas, 0x606u);
+    test_a3_stripe_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, live_isas, 0x605u);
+    test_a3_stripe_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u,  65536u, live_isas, 0x606u);
 }
 
 /* ========================================================================== */
 /* Suite 7: Odd-Aligned Workspaces, Overlap/ABI/Slice/Capacity Error Hygiene  */
 /* ========================================================================== */
 
-void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_7_adversarial_and_alignment(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 7] Odd-aligned workspaces (ws+1), ABI/ISA/overlap/slice/capacity & R2 P0/P1 guards...\n");
 
-    lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u);
+    lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u);
     ClayEnginePlan eng{};
     REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
 
-    /* Bad struct_size -> LYNX_ABI_MISMATCH; unsupported ISA -> LYNX_PLATFORM_UNSUPPORTED; bad ISA -> LYNX_INVALID_ARGUMENT. */
     {
-        lynx_config_t bad_cfg = cfg;
-        bad_cfg.struct_size = 4u;
         ClayEnginePlan tmp{};
-        CHECK(clay_engine_init(&bad_cfg, LYNX_ISA_AUTO, &tmp) == LYNX_ABI_MISMATCH);
         CHECK(clay_engine_init(&cfg, 99u, &tmp) == LYNX_INVALID_ARGUMENT);
 #if defined(__x86_64__) || defined(_M_X64)
         CHECK(clay_engine_init(&cfg, LYNX_ISA_NEON, &tmp) == LYNX_PLATFORM_UNSUPPORTED);
@@ -1473,7 +1455,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
         CHECK(clay_engine_encode(&bad, d_ptrs.data(), p_ptrs.data(), sub, ws.data(), ws.size()) == LYNX_NOT_INITIALIZED);
 
         if (live_isas.size() > 1u) {
-            LynxCpuIsa other = (live_isas[0] == eng.isa) ? live_isas[1] : live_isas[0];
+            lynx_isa_t other = (live_isas[0] == eng.isa) ? live_isas[1] : live_isas[0];
             bad = eng;
             bad.kt = lynx_internal::kernel_table_for_isa(other);
             CHECK(clay_engine_encode(&bad, d_ptrs.data(), p_ptrs.data(), sub, ws.data(), ws.size()) == LYNX_NOT_INITIALIZED);
@@ -1491,7 +1473,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
         CHECK(clay_engine_encode(&bad, d_ptrs.data(), p_ptrs.data(), sub, ws.data(), ws.size()) == LYNX_NOT_INITIALIZED);
 
         ClayEnginePlan forged100 = eng;
-        forged100.base.geom.profile = LYNX_PROFILE_CLAY_STANDARD;
+        forged100.base.geom.profile = 100u;
         CHECK(clay_engine_workspace_bytes(&forged100, CLAY_ENGINE_OP_ENCODE, 0u) == 0u);
     }
 
@@ -1533,7 +1515,6 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             std::memcpy(slab.data() + 384u, &cost,  sizeof(cost));
             std::memcpy(slab.data() + 512u, racks,  sizeof(racks));
             lynx_io_limits_t lim_in{};
-            lim_in.struct_size    = static_cast<uint32_t>(sizeof(lim_in));
             lim_in.policy         = LYNX_IO_MIN_BYTES;
             lim_in.sector_bytes   = 4096u;
             std::memcpy(slab.data() + 640u, &lim_in, sizeof(lim_in));
@@ -1662,7 +1643,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             CHECK(canary == snap);
             io.map[0].buffer = orig_buf;
 
-            /* Wrong source offset (with region == LYNX_NONE) -> LYNX_BAD_SLICE! */
+            /* Wrong source offset (with region == UINT32_MAX) -> LYNX_BAD_SLICE! */
             const uint64_t orig_off = io.sources[orig_buf].off;
             io.sources[orig_buf].off = orig_off + 4096u;
             CHECK(clay_engine_repair_from_coalesced(
@@ -1680,7 +1661,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             CHECK(canary == snap);
             io.sources[orig_buf].kind = orig_kind;
 
-            /* [B1-R2-P1-2a] LYNX_RESIDENT with region != LYNX_NONE -> LYNX_BAD_SLICE (0 mutation)! */
+            /* [B1-R2-P1-2a] LYNX_RESIDENT with region != UINT32_MAX -> LYNX_BAD_SLICE (0 mutation)! */
             const uint32_t orig_reg = io.sources[orig_buf].region;
             io.sources[orig_buf].kind   = LYNX_RESIDENT;
             io.sources[orig_buf].region = 0u;
@@ -1691,7 +1672,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             io.sources[orig_buf].kind   = orig_kind;
             io.sources[orig_buf].region = orig_reg;
 
-            /* [B1-R2-P1-2b] Region-backed LYNX_READ (region != LYNX_NONE):
+            /* [B1-R2-P1-2b] Region-backed LYNX_READ (region != UINT32_MAX):
              * - Duplicate buffer_off=0 on split pieces [0,4096) & [4096,8192) -> LYNX_BAD_SLICE (0 mutation)!
              * - Consistent affine translation (dev_pos - log_pos = +1 MiB) -> LYNX_SUCCESS & exact recovery! */
             std::size_t multi_slot = SIZE_MAX;
@@ -1778,7 +1759,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             }
             REQUIRE(unreq_slot != UINT32_MAX);
             ex_plus.push_back({0u, LYNX_STORED, static_cast<uint64_t>(unreq_slot) * sub, sub});
-            sr_plus.push_back({LYNX_READ, 0u, LYNX_NONE, 4096u, static_cast<uint64_t>(unreq_slot) * sub, sub});
+            sr_plus.push_back({LYNX_READ, 0u, UINT32_MAX, 4096u, static_cast<uint64_t>(unreq_slot) * sub, sub});
             mp_plus.push_back({static_cast<uint32_t>(ex_plus.size() - 1u), static_cast<uint32_t>(sr_plus.size() - 1u), 0u, 0u, sub});
             rv_plus.push_back({extra_buf.data(), sub});
             lynx_internal::io::CoalesceOutputs io_plus = io;
@@ -1803,7 +1784,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
                 const uint64_t elen = (h == 1u) ? sub : sb; /* Partial on helper 1! */
                 const uint32_t idx = static_cast<uint32_t>(ex_m.size());
                 ex_m.push_back({h, LYNX_STORED, 0u, elen});
-                sr_m.push_back({LYNX_READ, h, LYNX_NONE, 4096u, 0u, elen});
+                sr_m.push_back({LYNX_READ, h, UINT32_MAX, 4096u, 0u, elen});
                 mp_m.push_back({idx, idx, 0u, 0u, elen});
                 rv_m.push_back({shards[h].data(), static_cast<std::size_t>(elen)});
             }
@@ -1948,7 +1929,6 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
 
             /* auth placed inside caller_shards[0].data -> LYNX_OVERLAP! */
             lynx_integrity_t auth_in{};
-            auth_in.struct_size = static_cast<uint32_t>(sizeof(auth_in));
             auth_in.scheme      = LYNX_STRIPE_SHA256;
             std::memcpy(ov_work[0].data() + 1024u, &auth_in, sizeof(auth_in));
             ov_snap = ov_work;
@@ -1966,7 +1946,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
             CHECK(clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_DECODE_VTC, sb * r) ==
                   clay_engine_decode_vtc_workspace_bytes(&eng, sub, r));
 
-            lynx_config_t odd_cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 0u);
+            lynx_config_t odd_cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 0u);
             ClayEnginePlan eng_odd{};
             REQUIRE(clay_engine_init(&odd_cfg, LYNX_ISA_AUTO, &eng_odd) == LYNX_SUCCESS);
             const std::size_t odd_subs[2] = { 1u, 17u };
@@ -2007,7 +1987,7 @@ void suite_7_adversarial_and_alignment(const std::vector<LynxCpuIsa>& live_isas)
 /* Suite 8: Cycle-1 Fused 7-ISA Kernels & Bit-Exact plan_repair Fast Path     */
 /* ========================================================================== */
 
-void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_8_cycle1_fused_kernels_and_planner(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 8] Cycle-1 fused 7-ISA kernels (all modes/tails/NT) & bit-exact plan_repair...\n");
     const ClayKernelTable* ref_kt = clay_kernel_table_for_isa(LYNX_ISA_SCALAR);
     REQUIRE(ref_kt != nullptr);
@@ -2090,7 +2070,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                     rargs.b_par = ref_bpar.data() + 1u;
                     ref_kt->encode_group_q4(&rargs);
 
-                    for (LynxCpuIsa isa : live_isas) {
+                    for (lynx_isa_t isa : live_isas) {
                         const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                         REQUIRE(kt != nullptr);
                         std::vector<uint8_t> got_bpar = init_bpar;
@@ -2150,7 +2130,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                 std::size_t ref_off = 0u;
                 run_unc(ref_kt, ref_outs, ref_off);
 
-                for (LynxCpuIsa isa : live_isas) {
+                for (lynx_isa_t isa : live_isas) {
                     const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                     REQUIRE(kt != nullptr);
                     std::vector<std::vector<uint8_t>> got_outs;
@@ -2231,7 +2211,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
 
                         std::vector<std::vector<uint8_t>> ref_o;
                         run_cm(ref_kt, ref_o);
-                        for (LynxCpuIsa isa : live_isas) {
+                        for (lynx_isa_t isa : live_isas) {
                             const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                             REQUIRE(kt != nullptr);
                             std::vector<std::vector<uint8_t>> got_o;
@@ -2256,7 +2236,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                 for (uint32_t nr : {1u, 2u, 3u, 4u}) {
                     for (uint32_t flip = 0u; flip < 2u; ++flip) {
                         zbuf[1u + len - 1u] = (flip == 0u) ? 0u : 0x01u;
-                        for (LynxCpuIsa isa : live_isas) {
+                        for (lynx_isa_t isa : live_isas) {
                             const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                             uint32_t nz = 0u;
                             ClayCoupleMatvecR4Args job{};
@@ -2302,7 +2282,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                     for (uint32_t r = 0u; r < 4u; ++r) rt.out_ptrs[r] = ref_o[r].data() + 1u;
                     ref_kt->sparse_matvec_4row_batch(&rt, 1u, len);
 
-                    for (LynxCpuIsa isa : live_isas) {
+                    for (lynx_isa_t isa : live_isas) {
                         const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                         std::vector<std::vector<uint8_t>> got_o(4u, std::vector<uint8_t>(len + 4u, 0xEEu));
                         ClaySparse4RowTile gt = rt;
@@ -2321,7 +2301,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
      *     + atomic LYNX_STORAGE_TOO_SMALL zero-mutation check across all layouts & geometries! */
     {
         struct PlanCase {
-            LynxProfile prof;
+            lynx_profile_t prof;
             LynxLayout  lay;
             uint32_t    k;
             uint32_t    r;
@@ -2330,14 +2310,14 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
             uint32_t    failed;
         };
         const PlanCase cases[] = {
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,          6u, 4u, 0u,  16384u,  0u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u, 0u,  65536u, 11u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  12u, 4u, 0u,  65536u, 14u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         16u, 4u, 0u,  16384u,  7u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,   6u, 4u, 0u,  65536u,  2u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 0u,  16384u,  9u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 0u,  65536u, 17u },
-            { LYNX_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  20u, 4u, 0u, 262144u,  4u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,          6u, 4u, 0u,  16384u,  0u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u, 0u,  65536u, 11u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  12u, 4u, 0u,  65536u, 14u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         16u, 4u, 0u,  16384u,  7u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,   6u, 4u, 0u,  65536u,  2u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  10u, 4u, 0u,  16384u,  9u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  16u, 4u, 0u,  65536u, 17u },
+            { LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_SHARED_ROTATE,  20u, 4u, 0u, 262144u,  4u },
         };
         for (const PlanCase& tc : cases) {
             const lynx_config_t cfg = make_cfg(tc.prof, tc.lay, tc.k, tc.r, tc.shard_bytes, tc.lparam);
@@ -2376,12 +2356,12 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                 if (h == tc.failed) continue;
                 REQUIRE(clay_layout_logical_to_phys(g, h, l2p.data(), g.alpha) == LYNX_SUCCESS);
                 bool full_h = false;
-                if (g.profile == LYNX_CLAY_SHARED16) {
+                if (g.profile == LYNX_PROFILE_CLAY_SHARED16) {
                     const uint32_t mh = clay_external_to_mother(g, h);
                     if (((mh >> 2u) & 1u) == (gf & 1u) && (mh & 3u) == uf) full_h = true;
                 }
                 for (uint32_t z = 0u; z < g.alpha; ++z) {
-                    const uint32_t d = (g.profile == LYNX_CLAY_SHARED16)
+                    const uint32_t d = (g.profile == LYNX_PROFILE_CLAY_SHARED16)
                         ? ((z >> (2u * (gf & 1u))) & 3u)
                         : ((z / eng.base.dim_stride[gf]) % g.r);
                     if (full_h || d == uf) {
@@ -2469,7 +2449,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
 
             /* P1-2a: {mode=2 nonzero out_nonzero=nullptr, mode=2 nonzero out_nonzero=&flag} -> flag == 1 on ALL ISAs */
             for (uint32_t nr = 1u; nr <= 4u; ++nr) {
-                for (LynxCpuIsa isa : live_isas) {
+                for (lynx_isa_t isa : live_isas) {
                     const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                     REQUIRE(kt != nullptr);
                     uint32_t flag = 0u;
@@ -2568,7 +2548,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
                 uint32_t ref_nz = 0u;
                 run_mixed(ref_kt, ref_o, ref_sent, ref_nz);
                 CHECK(ref_nz == 1u);
-                for (LynxCpuIsa isa : live_isas) {
+                for (lynx_isa_t isa : live_isas) {
                     const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                     REQUIRE(kt != nullptr);
                     std::vector<std::vector<uint8_t>> got_o;
@@ -2591,7 +2571,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
         /* P1-3: aggregate uint64_t logical/physical overflow in 4 KiB default planner fast path */
         if (sizeof(std::size_t) >= 8u) {
             const lynx_config_t cfg = make_cfg(
-                LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 0u, 0u);
+                LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 16u, 4u, 0u, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const uint32_t erased4[4] = { 0u, 1u, 2u, 3u };
@@ -2644,7 +2624,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
         /* P1-4: validate_single_repair_exact_ranges LYNX_BAD_SLICE precedes LYNX_NEED_MORE_DATA */
         {
             const lynx_config_t cfg = make_cfg(
-                LYNX_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 10u, 4u, 65536u, 0u);
+                LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_LINEAR, 10u, 4u, 65536u, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
@@ -2713,7 +2693,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
             };
             for (int li = 0; li < 2; ++li) {
                 const lynx_config_t cfg = make_cfg(
-                    LYNX_CLAY_SHARED16, dyn_cases[li].layout, dyn_cases[li].k, 4u, 65536u, dyn_cases[li].param);
+                    LYNX_PROFILE_CLAY_SHARED16, dyn_cases[li].layout, dyn_cases[li].k, 4u, 65536u, dyn_cases[li].param);
                 ClayEnginePlan eng{};
                 REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
                 CHECK(clay_layout_static_l2p(eng.base.geom, 0u) != nullptr);
@@ -2783,7 +2763,7 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
         /* Optional P2 (#2833): SIZE_MAX workspace_bytes in repair_single returns LYNX_OVERFLOW cleanly */
         {
             const lynx_config_t cfg = make_cfg(
-                LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u, 0u);
+                LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, 10u, 4u, 65536u, 0u);
             ClayEnginePlan eng{};
             REQUIRE(clay_engine_init(&cfg, LYNX_ISA_AUTO, &eng) == LYNX_SUCCESS);
             const std::size_t sub = 65536u / static_cast<std::size_t>(eng.base.geom.alpha);
@@ -2801,9 +2781,9 @@ void suite_8_cycle1_fused_kernels_and_planner(const std::vector<LynxCpuIsa>& liv
 /*  Suite 9: Cycle-2 fast paths, consteval tables, 1-pass planner & guards    */
 /* ========================================================================== */
 
-void suite_10_shared16_fused_pair_q4_dispatch(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_10_shared16_fused_pair_q4_dispatch(const std::vector<lynx_isa_t>& live_isas) {
     /*
-     * Differential multi-ISA coverage for Clay101 (LYNX_CLAY_SHARED16, alpha == 16)
+     * Differential multi-ISA coverage for Clay101 (LYNX_PROFILE_CLAY_SHARED16, alpha == 16)
      * grouped stage-1 fused tail dispatch (encode_fused_pair_q4: subpacket strip len <= 256 B),
      * including small full shards (subpacket_bytes in {1, 17, 64, 128, 192, 256}) and
      * multi-strip tail subpackets (subpacket_bytes == 2304 = 2048 + 256) across encode,
@@ -2814,7 +2794,7 @@ void suite_10_shared16_fused_pair_q4_dispatch(const std::vector<LynxCpuIsa>& liv
     XorShift64 rng(0x516A2E16F05ED101ULL);
 
     for (uint32_t k : k_list) {
-        const lynx_config_t cfg = make_cfg(LYNX_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, k, 4u);
+        const lynx_config_t cfg = make_cfg(LYNX_PROFILE_CLAY_SHARED16, LYNX_LAYOUT_SHARED_ROTATE, k, 4u);
         ClayEnginePlan eng_ref{};
         REQUIRE(clay_engine_init(&cfg, LYNX_ISA_SCALAR, &eng_ref) == LYNX_SUCCESS);
         const uint32_t alpha = eng_ref.base.geom.alpha;
@@ -2844,7 +2824,7 @@ void suite_10_shared16_fused_pair_q4_dispatch(const std::vector<LynxCpuIsa>& liv
                 all_const_ref[idx] = shards_ref[idx].data();
             }
 
-            for (LynxCpuIsa isa : live_isas) {
+            for (lynx_isa_t isa : live_isas) {
                 ClayEnginePlan eng{};
                 REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
 
@@ -2907,7 +2887,7 @@ void suite_10_shared16_fused_pair_q4_dispatch(const std::vector<LynxCpuIsa>& liv
     }
 }
 
-void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live_isas) {
+void suite_9_cycle2_regression_and_fastpaths(const std::vector<lynx_isa_t>& live_isas) {
     std::printf("[Suite 9] Cycle-2 SHARED16 single-group decode, small-len kernels, 1-pass ctz64 planner & fused guards...\n");
     XorShift64 rng(UINT64_C(0xC2C1A7F00D512009));
 
@@ -2958,7 +2938,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
                 all_ptrs[i] = shards[i].data();
             }
 
-            for (LynxCpuIsa isa : live_isas) {
+            for (lynx_isa_t isa : live_isas) {
                 ClayEnginePlan eng{};
                 REQUIRE(clay_engine_init(&cfg, isa, &eng) == LYNX_SUCCESS);
                 const std::size_t dws_b = clay_engine_workspace_bytes(&eng, CLAY_ENGINE_OP_DECODE, 0u);
@@ -3022,7 +3002,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
                 }
                 skt->couple_pair(oa.data(), ob.data(), a.data(), b.data(), cv, len);
                 CHECK(oa == ra && ob == rb);
-                for (LynxCpuIsa isa : live_isas) {
+                for (lynx_isa_t isa : live_isas) {
                     const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                     std::fill(oa.begin(), oa.end(), 0xAAu);
                     std::fill(ob.begin(), ob.end(), 0x55u);
@@ -3100,7 +3080,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
             const std::uintptr_t co_addr = (reinterpret_cast<std::uintptr_t>(cmp_out.data()) + (kBufAlign - 1u)) & ~std::uintptr_t{kBufAlign - 1u};
             uint8_t* const co_base = reinterpret_cast<uint8_t*>(co_addr);
 
-            for (LynxCpuIsa isa : live_isas) {
+            for (lynx_isa_t isa : live_isas) {
                 const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                 std::fill(cmp_out.begin(), cmp_out.end(), 0xCCu);
                 ClayCoupleMatvecR4Args cmp_jobs[2];
@@ -3179,7 +3159,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
             ClayCoupleMatvecR4Args rj[8];
             make_mixed(ref_b.data(), rj);
             skt->couple_matvec_r4_batch(rj, 8u);
-            for (LynxCpuIsa isa : live_isas) {
+            for (lynx_isa_t isa : live_isas) {
                 const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                 std::fill(cmp_b.begin(), cmp_b.end(), 0x44u);
                 ClayCoupleMatvecR4Args cj[8];
@@ -3193,7 +3173,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
     /* [C2-3] 1-pass ctz64 zero-copy plan_repair vs tight-cap 2-pass vs general A2 coalescer (bit-exact across all layouts!). */
     {
         struct PlanCase {
-            LynxProfile profile;
+            lynx_profile_t profile;
             LynxLayout  layout;
             uint32_t    k;
             uint32_t    param;
@@ -3248,7 +3228,6 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
 
                 /* (C) Explicit default 4 KiB limits -> forces generic A2 coalesce_io_ranges! */
                 lynx_io_limits_t lim{};
-                lim.struct_size  = static_cast<uint32_t>(sizeof(lim));
                 lim.policy       = LYNX_IO_MIN_BYTES;
                 lim.sector_bytes = 4096u;
                 ClayRepairPlanRequest reqC = req;
@@ -3330,7 +3309,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
             uint8_t* out_p[1] = { rec.data() };
 
             /* 1) Happy canonical all_whole_shard fast path across all live ISAs. */
-            for (LynxCpuIsa isa : live_isas) {
+            for (lynx_isa_t isa : live_isas) {
                 ClayEnginePlan eng_i{};
                 REQUIRE(clay_engine_init(&cfg, isa, &eng_i) == LYNX_SUCCESS);
                 std::fill(rec.begin(), rec.end(), 0x7Au);
@@ -3501,7 +3480,7 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
                                 a.b_par = bp_ref.data();
                                 skt->encode_group_q4(&a);
 
-                                for (LynxCpuIsa isa : live_isas) {
+                                for (lynx_isa_t isa : live_isas) {
                                     const ClayKernelTable* kt = clay_kernel_table_for_isa(isa);
                                     std::vector<uint8_t> bp_cmp = init_bp;
                                     a.b_par = bp_cmp.data();
@@ -3520,10 +3499,10 @@ void suite_9_cycle2_regression_and_fastpaths(const std::vector<LynxCpuIsa>& live
 } // namespace
 
 int main() {
-    const std::vector<LynxCpuIsa> live_isas = collect_live_isas();
+    const std::vector<lynx_isa_t> live_isas = collect_live_isas();
     std::printf("test_clay_b1: active host ISA = %s, live ISAs (%zu):",
                 isa_name(active_clay_kernel_table().isa), live_isas.size());
-    for (LynxCpuIsa isa : live_isas) {
+    for (lynx_isa_t isa : live_isas) {
         std::printf(" %s", isa_name(isa));
     }
     std::printf("\n");

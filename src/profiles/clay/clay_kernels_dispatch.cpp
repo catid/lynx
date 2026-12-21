@@ -125,7 +125,7 @@ constexpr ClayKernelTable kClayKernelTableNeon = {
 
 } // namespace
 
-const ClayKernelTable* clay_kernel_table_for_isa(LynxCpuIsa isa) noexcept {
+const ClayKernelTable* clay_kernel_table_for_isa(lynx_isa_t isa) noexcept {
     if (isa == LYNX_ISA_AUTO) {
         isa = lynx_internal::detect_host_isa();
     }
