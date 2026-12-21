@@ -82,7 +82,7 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 	}
 
 	// 1. Sub-K minimum-I/O single-node repair (both slice-planned and lynx_repair_flat!).
-	sched, err := plan.PlanRepair([]uint32{singleLost}, []uint32{singleLost}, lynx.RepairAuto)
+	sched, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{singleLost}, Wanted: []uint32{singleLost}}, lynx.ExactReads())
 	if err != nil {
 		t.Fatalf("%s: PlanRepair single: %v", name, err)
 	}
@@ -106,7 +106,7 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 	}
 
 	outSingle := [][]byte{bytes.Repeat([]byte{0xCC}, s)}
-	if err := plan.RepairShards(sched, shards, outSingle, ws); err != nil {
+	if err := sched.RepairShards(shards, outSingle, ws); err != nil {
 		t.Fatalf("%s: RepairShards single: %v", name, err)
 	}
 	if !bytes.Equal(outSingle[0], shards[singleLost]) {
@@ -131,7 +131,7 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 	}
 	flatDst := bytes.Repeat([]byte{0x55}, s)
 	outPcs := []lynx.Piece{{Slot: 0, Buffer: 0, SlotOff: 0, BufferOff: 0, Len: uint64(s)}}
-	if err := plan.RepairFlat(sched, flatSrc, inPcs, flatDst, outPcs, ws); err != nil {
+	if err := sched.RepairFlat(flatSrc, inPcs, flatDst, outPcs, ws); err != nil {
 		t.Fatalf("%s: RepairFlat: %v", name, err)
 	}
 	if !bytes.Equal(flatDst, shards[singleLost]) {
@@ -142,7 +142,7 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 	}
 
 	// 2. Multi-node repair check.
-	schedM, err := plan.PlanRepair(multiLost, multiLost, lynx.RepairAuto)
+	schedM, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: multiLost, Wanted: multiLost}, lynx.ExactReads())
 	if err != nil {
 		t.Fatalf("%s: PlanRepair multi: %v", name, err)
 	}
@@ -150,7 +150,7 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 	for i := range outMulti {
 		outMulti[i] = bytes.Repeat([]byte{0xAA}, s)
 	}
-	if err := plan.RepairShards(schedM, shards, outMulti, ws); err != nil {
+	if err := schedM.RepairShards(shards, outMulti, ws); err != nil {
 		t.Fatalf("%s: RepairShards multi: %v", name, err)
 	}
 	for i, node := range multiLost {
@@ -172,14 +172,14 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 		if err := plan.Verify(corrupted, auth, ws); err == nil {
 			t.Fatalf("%s: Verify unexpectedly succeeded on corrupted stripe", name)
 		}
-		loc, err := plan.Locate(lynx.EcBoundedDistance, lynx.NodeMask{}, corrupted, auth, ws)
+		loc, err := plan.Locate(lynx.EcBoundedDistance, nil, lynx.MaxRadius, corrupted, auth, ws)
 		if err != nil {
 			t.Fatalf("%s: Locate: %v", name, err)
 		}
 		if loc.Errors != 1 || !loc.ErrorNodes.Contains(uint32(corruptNode)) || !loc.Authenticated {
 			t.Fatalf("%s: Locate report unexpected: %+v", name, loc)
 		}
-		cor, err := plan.Correct(lynx.EcBoundedDistance, lynx.NodeMask{}, corrupted, auth, ws)
+		cor, err := plan.CorrectErrors(lynx.EcBoundedDistance, nil, lynx.MaxRadius, corrupted, auth, ws)
 		if err != nil {
 			t.Fatalf("%s: Correct: %v", name, err)
 		}
@@ -222,36 +222,36 @@ func TestABIAndHelpers(t *testing.T) {
 }
 
 func TestWinnerClay101Shared16(t *testing.T) {
-	runWinnerSuite(t, "Clay101 Shared16 10+4", lynx.ClayShared16Config(10, 4, 65536), 0, []uint32{0, 3, 7, 12}, 2)
+	runWinnerSuite(t, "Clay101 Shared16 10+4", lynx.Clay4Config(10, 65536), 0, []uint32{0, 3, 7, 12}, 2)
 }
 
 func TestWinnerShared16R6(t *testing.T) {
-	runWinnerSuite(t, "Shared16-r6 10+6", lynx.Shared16R6Config(10, 65536), 12, []uint32{3, 6, 7, 10, 12, 13}, 2)
+	runWinnerSuite(t, "Shared16-r6 10+6", lynx.Shared6Config(10, 65536), 12, []uint32{3, 6, 7, 10, 12, 13}, 2)
 }
 
 func TestNon4KShardBytesR6(t *testing.T) {
 	for _, sb := range []uint64{2048, 6144} {
-		runWinnerSuite(t, "Shared16-r6 non-4K", lynx.Shared16R6Config(10, sb), 0, []uint32{1, 10}, -1)
+		runWinnerSuite(t, "Shared16-r6 non-4K", lynx.Shared6Config(10, sb), 0, []uint32{1, 10}, -1)
 	}
 	for _, sb := range []uint64{4608, 5120, 6144, 33280, 65024, 66048} {
-		runWinnerSuite(t, "Flat64-r6 non-4K", lynx.Flat64R6Config(10, sb), 1, []uint32{0, 5}, -1)
+		runWinnerSuite(t, "Flat64-r6 non-4K", lynx.Flat6Config(10, sb), 1, []uint32{0, 5}, -1)
 	}
 }
 
 func TestWinnerFlat64R6(t *testing.T) {
-	runWinnerSuite(t, "Flat64-r6 10+6", lynx.Flat64R6Config(10, 32768), 3, []uint32{0, 1, 2, 5, 6, 7}, 4)
+	runWinnerSuite(t, "Flat64-r6 10+6", lynx.Flat6Config(10, 32768), 3, []uint32{0, 1, 2, 5, 6, 7}, 4)
 }
 
 func TestWinnerCyc230FlatT16(t *testing.T) {
-	runWinnerSuite(t, "Cyc230 Flat-T16 64+16", lynx.TransposeFlatT16Config(64, 16, 65536), 0, []uint32{0, 17, 45, 70}, -1)
+	runWinnerSuite(t, "Cyc230 Flat-T16 64+16", lynx.Wide16Config(65536), 0, []uint32{0, 17, 45, 70}, -1)
 }
 
 func TestWinnerLRC300MRSumrank(t *testing.T) {
-	runWinnerSuite(t, "LRC300 MR-SumRank (12,2,2)", lynx.LRCMRSumrankConfig(12, 2, 2, 4096), 0, []uint32{1, 8, 14}, 3)
+	runWinnerSuite(t, "LRC300 MR-SumRank (12,2,2)", lynx.LrcMRConfig(12, 2, 2, 4096), 0, []uint32{1, 8, 14}, 3)
 }
 
 func TestWinnerLRC301Cauchy(t *testing.T) {
-	runWinnerSuite(t, "LRC301 Cauchy (12,2,2)", lynx.LRCCauchyConfig(12, 2, 2, 4096), 0, []uint32{0, 7, 15}, 4)
+	runWinnerSuite(t, "LRC301 Cauchy (12,2,2)", lynx.LrcCauchyConfig(12, 2, 2, 4096), 0, []uint32{0, 7, 15}, 4)
 }
 
 // TestEmbeddedStructCGOCheck2AndRace proves pointer-bearing Go struct buffers
@@ -261,7 +261,7 @@ func TestEmbeddedStructCGOCheck2AndRace(t *testing.T) {
 		next *pktNode
 		buf  [4096]byte
 	}
-	plan, err := lynx.NewPlan(lynx.LRCMRSumrankConfig(12, 2, 2, 4096), lynx.ISAAuto)
+	plan, err := lynx.NewPlan(lynx.LrcMRConfig(12, 2, 2, 4096), lynx.ISAAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestEmbeddedStructCGOCheck2AndRace(t *testing.T) {
 	if err := plan.Encode(shards[:plan.DataShards()], shards[plan.DataShards():], nil); err != nil {
 		t.Fatalf("Encode embedded: %v", err)
 	}
-	sched, err := plan.PlanRepair([]uint32{0}, []uint32{0}, lynx.RepairAuto)
+	sched, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{0}, Wanted: []uint32{0}}, lynx.ExactReads())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestEmbeddedStructCGOCheck2AndRace(t *testing.T) {
 			defer ws.Close()
 			outNode := &pktNode{next: anchor}
 			for iter := 0; iter < 5; iter++ {
-				if err := plan.RepairShards(sched, shards, [][]byte{outNode.buf[:]}, ws); err != nil {
+				if err := sched.RepairShards(shards, [][]byte{outNode.buf[:]}, ws); err != nil {
 					errCh <- err
 					return
 				}
@@ -316,8 +316,8 @@ func TestEmbeddedStructCGOCheck2AndRace(t *testing.T) {
 
 func TestP0R2TruncatedAndEmptyHelpersRejected(t *testing.T) {
 	cfgs := []lynx.Config{
-		lynx.Shared16R6Config(10, 6144),
-		lynx.Flat64R6Config(10, 6144),
+		lynx.Shared6Config(10, 6144),
+		lynx.Flat6Config(10, 6144),
 	}
 	lossCases := [][]uint32{
 		{0},
@@ -346,7 +346,7 @@ func TestP0R2TruncatedAndEmptyHelpersRejected(t *testing.T) {
 		}
 
 		for _, erased := range lossCases {
-			sched, err := plan.PlanRepair(erased, erased, lynx.RepairAuto)
+			sched, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: erased, Wanted: erased}, lynx.ExactReads())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -380,7 +380,7 @@ func TestP0R2TruncatedAndEmptyHelpersRejected(t *testing.T) {
 				for i := range outputs {
 					outputs[i] = bytes.Repeat([]byte{0xA5}, sb)
 				}
-				rerr := plan.RepairShards(sched, bad, outputs, ws)
+				rerr := sched.RepairShards(bad, outputs, ws)
 				if rerr == nil {
 					t.Fatalf("expected LYNX_INVALID_SIZE for helper len=%d (sb=%d)", len(badHelper), sb)
 				}
@@ -409,9 +409,9 @@ func TestP0R2TruncatedAndEmptyHelpersRejected(t *testing.T) {
 
 func TestP0R2Sector4096RoundedTailPositive(t *testing.T) {
 	cfgs := []lynx.Config{
-		lynx.Shared16R6Config(10, 6144),
-		lynx.Flat64R6Config(10, 4608),
-		lynx.Flat64R6Config(10, 6144),
+		lynx.Shared6Config(10, 6144),
+		lynx.Flat6Config(10, 4608),
+		lynx.Flat6Config(10, 6144),
 	}
 	lossCases := [][]uint32{
 		{0},
@@ -439,7 +439,7 @@ func TestP0R2Sector4096RoundedTailPositive(t *testing.T) {
 		}
 
 		for _, erased := range lossCases {
-			sched, err := plan.PlanRepairSector(erased, erased, lynx.RepairAuto, 4096)
+			sched, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: erased, Wanted: erased}, lynx.DeviceReads(4096))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -454,8 +454,8 @@ func TestP0R2Sector4096RoundedTailPositive(t *testing.T) {
 					break
 				}
 			}
-			if !crossed {
-				t.Fatalf("expected sectorBytes=4096 schedule to cross shardBytes=%d", sb)
+			if crossed {
+				t.Fatalf("sectorBytes=4096 schedule crossed shardBytes=%d", sb)
 			}
 
 			partial := make([][]byte, n)
@@ -467,7 +467,7 @@ func TestP0R2Sector4096RoundedTailPositive(t *testing.T) {
 			for i := range outputs {
 				outputs[i] = bytes.Repeat([]byte{0xEE}, sb)
 			}
-			if err := plan.RepairShards(sched, partial, outputs, ws); err != nil {
+			if err := sched.RepairShards(partial, outputs, ws); err != nil {
 				t.Fatalf("RepairShards sectorBytes=4096 failed: %v", err)
 			}
 			for i, e := range erased {
@@ -482,6 +482,175 @@ func TestP0R2Sector4096RoundedTailPositive(t *testing.T) {
 		ws.Close()
 		if err := plan.Close(); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestInvalidNodesAndSectors(t *testing.T) {
+	p, err := lynx.NewPlan(lynx.LrcMRConfig(12, 2, 2, 64), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	invalid := func(err error) {
+		t.Helper()
+		if !errors.Is(err, lynx.ErrInvalidArgument) {
+			t.Fatalf("want INVALID_ARGUMENT, got %v", err)
+		}
+	}
+	for _, n := range []uint32{300, 0xffffffff, 256, 255, 16} {
+		nodes := []uint32{0, n}
+		if n >= lynx.MaxNodes {
+			_, err := lynx.MaskFromNodesChecked(nodes...)
+			invalid(err)
+		}
+		_, err = p.PrepareRepair(lynx.RepairRequest{Unavailable: nodes, Wanted: []uint32{0}}, lynx.ExactReads())
+		invalid(err)
+		_, err = p.Locate(lynx.EcBoundedDistance, nodes, lynx.MaxRadius, nil, nil, nil)
+		invalid(err)
+		invalid(p.RecoverErasures(nodes, nil, nil))
+		_, err = p.CorrectErrors(lynx.EcBoundedDistance, nodes, lynx.MaxRadius, nil, nil, nil)
+		invalid(err)
+	}
+	for _, sector := range []int64{-1, 0, 3, 1 << 32, (1 << 32) + 4096} {
+		if int64(int(sector)) != sector {
+			continue
+		}
+		_, err = p.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{0}, Wanted: []uint32{0}}, lynx.DeviceReads(int(sector)))
+		invalid(err)
+	}
+}
+
+func TestExactReadsAndWorkspaceClose(t *testing.T) {
+	cfg := lynx.LrcMRConfig(12, 2, 2, 64)
+	if size, err := cfg.RoundShardBytes(63); err != nil || size != 64 {
+		t.Fatal(size, err)
+	}
+	p, err := lynx.NewPlan(cfg, lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if plane, err := p.PlaneInfo(0, 0); err != nil || plane.Length != 64 {
+		t.Fatal(plane, err)
+	}
+	sched, err := p.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{0}, Wanted: []uint32{0}}, lynx.ExactReads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Close()
+	if sched.PhysicalBytes() != 384 || sched.LogicalBytes() != 384 {
+		t.Fatal(sched.PhysicalBytes(), sched.LogicalBytes())
+	}
+	rebound, err := sched.RebindIO(lynx.DeviceReads(4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rebound.Close()
+	if sched.Recipe() != rebound.Recipe() {
+		t.Fatal("recipe changed")
+	}
+	ws := lynx.NewWorkspace()
+	shards := make([][]byte, 16)
+	for i := range shards {
+		shards[i] = makePattern(i+1, 64)
+	}
+	if err = p.Encode(shards[:12], shards[12:], ws); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*lynx.Schedule{sched, rebound} {
+		var src [][]byte
+		for _, r := range s.Sources() {
+			src = append(src, shards[r.Node][r.Off:r.Off+r.Len])
+		}
+		out := [][]byte{make([]byte, s.Outputs()[0].Len)}
+		if err = s.RepairInto(src, out, ws); err != nil || !bytes.Equal(shards[0], out[0]) {
+			t.Fatal("repair", err)
+		}
+	}
+	for _, w := range []*lynx.Workspace{ws, lynx.NewWorkspace()} {
+		w.Close()
+		if err = p.Verify(shards, nil, w); !errors.Is(err, lynx.ErrClosed) {
+			t.Fatal("closed workspace", err)
+		}
+	}
+}
+
+func TestWorkersAndBudget(t *testing.T) {
+	cfg := lynx.Shared6Config(10, 262144)
+	p, err := lynx.NewPlan(cfg, lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	info, err := p.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt, err := lynx.NewPlanFromWire(info.Wire, lynx.ISAAuto, lynx.ExecOptions{Workers: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mt.Close()
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+	shards := make([][]byte, 16)
+	for i := range shards {
+		shards[i] = makePattern(i+1, 262144)
+	}
+	if err = p.Encode(shards[:10], shards[10:], ws); err != nil {
+		t.Fatal(err)
+	}
+	parity := make([][]byte, 6)
+	for i := range parity {
+		parity[i] = make([]byte, 262144)
+	}
+	if err = mt.Encode(shards[:10], parity, ws); err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range parity {
+		if !bytes.Equal(b, shards[i+10]) {
+			t.Fatal("MT parity mismatch")
+		}
+	}
+	original := shards[0]
+	shards[0] = make([]byte, len(original))
+	if err = mt.RecoverErasures([]uint32{0}, shards, ws); err != nil || !bytes.Equal(shards[0], original) {
+		t.Fatal("erasure", err)
+	}
+	shards[0][0] ^= 1
+	if _, err = mt.CorrectErrors(lynx.EcBoundedDistance, nil, 0, shards, nil, ws); err == nil {
+		t.Fatal("zero budget accepted corruption")
+	}
+	if _, err = mt.CorrectErrors(lynx.EcBoundedDistance, nil, lynx.MaxRadius, shards, nil, ws); err != nil || !bytes.Equal(shards[0], original) {
+		t.Fatal("correction", err)
+	}
+}
+
+func TestRebindChangesOnlyPhysicalReads(t *testing.T) {
+	p, err := lynx.NewPlan(lynx.Shared6Config(10, 4096), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	req := lynx.RepairRequest{Unavailable: []uint32{0}, Wanted: []uint32{0}}
+	exact, err := p.PrepareRepair(req, lynx.ExactReads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exact.Close()
+	device, err := exact.RebindIO(lynx.DeviceReads(4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	if exact.LogicalBytes() != exact.PhysicalBytes() || device.PhysicalBytes() <= exact.PhysicalBytes() ||
+		exact.Recipe() != device.Recipe() || device.LogicalBytes() != exact.LogicalBytes() {
+		t.Fatal("unexpected device binding")
+	}
+	for _, r := range device.Sources() {
+		if r.Off%4096 != 0 || r.Len%4096 != 0 {
+			t.Fatalf("unaligned source: %+v", r)
 		}
 	}
 }

@@ -1,18 +1,9 @@
-//! Safe, idiomatic Rust bindings for **Lynx v1.0** (`LYNX_1.0`) storage-native
-//! erasure coding with explicit physical I/O scheduling.
-//!
-//! Focuses cleanly on Lynx's 4 orthogonal production winners:
-//! - [`Config::clay_shared16`] (`Clay101 Shared16`, e.g. `10+4`, minimum-I/O MDS)
-//! - [`Config::transpose_flat_t16`] (`Cyc230 Flat-T16`, e.g. `64+16`, wide-stripe MDS)
-//! - [`Config::lrc_mr_sumrank`] (`LRC300`, e.g. `(12,2,2)`, maximally recoverable LRC)
-//! - [`Config::lrc_cauchy`] (`LRC301`, e.g. `(12,2,2)`, fast Cauchy LRC)
-
+//! Storage erasure coding and physical repair schedules over Lynx 2.0.
+mod pool;
 use core::ffi::{c_void, CStr};
 use core::fmt;
-use core::marker::PhantomData;
-use core::mem::{size_of, zeroed};
-use core::ptr::{self, NonNull};
-
+use core::mem::{zeroed, MaybeUninit};
+use core::ptr;
 pub use lynx_sys as sys;
 
 /// Error returned by Lynx C11 ABI entry points.
@@ -63,29 +54,18 @@ fn check(rc: sys::LynxResult) -> Result<()> {
     }
 }
 
-/// Lynx code family selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum CodeFamily {
-    Auto = 0,
-    Clay = sys::LYNX_CODE_CLAY,
-    Wide = sys::LYNX_CODE_WIDE,
-    Lrc = sys::LYNX_CODE_LRC,
-}
-
 /// Lynx codec profile selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile(pub u32);
 
 impl Profile {
     pub const AUTO: Self = Self(sys::LYNX_PROFILE_AUTO);
-    pub const CLAY_STANDARD: Self = Self(sys::LYNX_PROFILE_CLAY_STANDARD);
     pub const CLAY_SHARED16: Self = Self(sys::LYNX_PROFILE_CLAY_SHARED16);
     pub const SHARED16_R6: Self = Self(sys::LYNX_PROFILE_SHARED16_R6);
     pub const FLAT64_R6: Self = Self(sys::LYNX_PROFILE_FLAT64_R6);
     pub const TRANSPOSE_FLAT_T16: Self = Self(sys::LYNX_PROFILE_TRANSPOSE_FLAT_T16);
-    pub const LRC_MR_SUMRANK: Self = Self(sys::LYNX_LRC_MR_SUMRANK);
-    pub const LRC_CAUCHY_OPT_DIST: Self = Self(sys::LYNX_LRC_CAUCHY_OPT_DIST);
+    pub const LRC_MR_SUMRANK: Self = Self(sys::LYNX_PROFILE_LRC_MR_SUMRANK);
+    pub const LRC_CAUCHY_OPT: Self = Self(sys::LYNX_PROFILE_LRC_CAUCHY_OPT);
 }
 
 /// Subpacket storage layout selector.
@@ -95,10 +75,6 @@ pub struct Layout(pub u32);
 impl Layout {
     pub const AUTO: Self = Self(sys::LYNX_LAYOUT_AUTO);
     pub const LINEAR: Self = Self(sys::LYNX_LAYOUT_LINEAR);
-    pub const BALANCED: Self = Self(sys::LYNX_LAYOUT_BALANCED);
-    pub const HOT_GROUP: Self = Self(sys::LYNX_LAYOUT_HOT_GROUP);
-    pub const SECTOR_AWARE: Self = Self(sys::LYNX_LAYOUT_SECTOR_AWARE);
-    pub const HELPER_MINIMAX: Self = Self(sys::LYNX_LAYOUT_HELPER_MINIMAX);
     pub const SHARED_ROTATE: Self = Self(sys::LYNX_LAYOUT_SHARED_ROTATE);
 }
 
@@ -143,25 +119,11 @@ pub enum RepairMode {
     LocalGroup = sys::LYNX_LOCAL_GROUP,
     Multi = sys::LYNX_MULTI,
 }
-
-/// Scrub planning mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum ScrubMode {
-    Target = sys::LYNX_SCRUB_TARGET,
-    Plane = sys::LYNX_SCRUB_PLANE,
-    Local = sys::LYNX_SCRUB_LOCAL,
-    Row = sys::LYNX_SCRUB_ROW,
-    Digit = sys::LYNX_SCRUB_DIGIT,
-    Full = sys::LYNX_SCRUB_FULL,
-}
-
 /// Silent-corruption error-correction mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum EcMode {
     BoundedDistance = sys::LYNX_EC_BOUNDED_DISTANCE,
-    AuthMk = sys::LYNX_EC_AUTH_MK,
     AuthPmds = sys::LYNX_EC_AUTH_PMDS,
 }
 
@@ -196,12 +158,12 @@ pub struct WireDescriptor(pub [u8; sys::LYNX_WIRE_DESCRIPTOR_BYTES]);
 
 impl WireDescriptor {
     #[must_use]
-    pub const fn to_raw(self) -> sys::lynx_wire_descriptor_t {
-        sys::lynx_wire_descriptor_t { bytes: self.0 }
+    pub const fn to_raw(self) -> sys::lynx_wire_t {
+        sys::lynx_wire_t { bytes: self.0 }
     }
 
     #[must_use]
-    pub const fn from_raw(raw: sys::lynx_wire_descriptor_t) -> Self {
+    pub const fn from_raw(raw: sys::lynx_wire_t) -> Self {
         Self(raw.bytes)
     }
 
@@ -215,20 +177,33 @@ impl WireDescriptor {
 
     /// Pack a host-endian [`sys::lynx_wire_header_t`] into canonical 64-byte form.
     pub fn pack(hdr: &sys::lynx_wire_header_t) -> Result<Self> {
-        let mut out: sys::lynx_wire_descriptor_t = unsafe { zeroed() };
+        let mut out: sys::lynx_wire_t = unsafe { zeroed() };
         check(unsafe { sys::lynx_wire_pack(hdr, &mut out) })?;
         Ok(Self::from_raw(out))
     }
 
-    /// Inspect a stored wire descriptor back into a [`Config`].
     pub fn inspect(&self) -> Result<Config> {
-        let raw = self.to_raw();
-        let mut cfg: sys::lynx_config_t = unsafe { zeroed() };
-        cfg.struct_size = size_of::<sys::lynx_config_t>() as u32;
-        check(unsafe { sys::lynx_inspect_wire(&raw, &mut cfg) })?;
-        Ok(Config::from_raw(cfg))
+        describe_wire(self, Isa::Auto)?;
+        let h = self.unpack()?;
+        Ok(Config {
+            profile: Profile(h.profile.into()),
+            layout: Layout(h.layout.into()),
+            layout_parameter: h.layout_parameter,
+            k: h.k,
+            r: h.r,
+            l: h.l,
+            shard_bytes: h.shard_bytes,
+        })
     }
 }
+
+const INVALID: Error = Error {
+    code: sys::LYNX_INVALID_ARGUMENT,
+};
+const SIZE: Error = Error {
+    code: sys::LYNX_INVALID_SIZE,
+};
+pub const MAX_RADIUS: u32 = sys::LYNX_EC_MAX_RADIUS;
 
 /// 256-node bitmask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -240,23 +215,20 @@ impl NodeMask {
         Self([0; 4])
     }
 
-    #[must_use]
-    pub fn from_nodes(nodes: &[u32]) -> Self {
-        let mut m = Self::empty();
-        for &n in nodes {
-            m.insert(n);
+    pub fn try_from_nodes(nodes: &[u32]) -> Result<Self> {
+        let mut mask = Self::empty();
+        for &node in nodes {
+            mask.insert(node)?;
         }
-        m
+        Ok(mask)
     }
-
-    pub fn insert(&mut self, node: u32) {
-        if (node as usize) < sys::LYNX_MAX_NODES {
-            let word = (node as usize) >> 6;
-            let bit = node & 63;
-            self.0[word] |= 1u64 << bit;
+    pub fn insert(&mut self, node: u32) -> Result<()> {
+        if node >= sys::LYNX_MAX_NODES as u32 {
+            return Err(INVALID);
         }
+        self.0[(node >> 6) as usize] |= 1 << (node & 63);
+        Ok(())
     }
-
     #[must_use]
     pub const fn contains(self, node: u32) -> bool {
         if (node as usize) >= sys::LYNX_MAX_NODES {
@@ -281,7 +253,6 @@ impl NodeMask {
 /// Codec geometry and profile configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    pub family: CodeFamily,
     pub profile: Profile,
     pub layout: Layout,
     pub layout_parameter: u32,
@@ -292,108 +263,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// **Winner 1 — Clay101 Shared16 (`LYNX_PROFILE_CLAY_SHARED16`):**
-    /// Minimum-I/O MDS coupled-layer code (`alpha = 16`, e.g. `10+4`, `16+4`).
-    #[must_use]
-    pub const fn clay_shared16(k: u32, r: u32, shard_bytes: u64) -> Self {
+    const fn geometry(profile: Profile, k: u32, l: u32, r: u32, shard_bytes: u64) -> Self {
         Self {
-            family: CodeFamily::Clay,
-            profile: Profile::CLAY_SHARED16,
-            layout: Layout::SHARED_ROTATE,
-            layout_parameter: 0,
-            k,
-            r,
-            l: 0,
-            shard_bytes,
-        }
-    }
-
-    /// **Additive r=6 Winner A — Shared16-r6 (`LYNX_PROFILE_SHARED16_R6`):**
-    /// All-node optimal `r = 6` Exact-MDS regenerating coupled-layer code (`alpha = 16`, `k in [6, 18]`).
-    #[must_use]
-    pub const fn shared16_r6(k: u32, shard_bytes: u64) -> Self {
-        Self {
-            family: CodeFamily::Clay,
-            profile: Profile::SHARED16_R6,
-            layout: Layout::SHARED_ROTATE,
-            layout_parameter: 0,
-            k,
-            r: 6,
-            l: 0,
-            shard_bytes,
-        }
-    }
-
-    /// **Additive r=6 Winner B — Flat64-r6 (`LYNX_PROFILE_FLAT64_R6`):**
-    /// Compute-optimal `r = 6` Exact-MDS `alpha = 6 + 4` direct-sum code (`k in [6, 24]`).
-    #[must_use]
-    pub const fn flat64_r6(k: u32, shard_bytes: u64) -> Self {
-        Self {
-            family: CodeFamily::Clay,
-            profile: Profile::FLAT64_R6,
-            layout: Layout::LINEAR,
-            layout_parameter: 0,
-            k,
-            r: 6,
-            l: 0,
-            shard_bytes,
-        }
-    }
-
-    /// **Winner 2 — Cyc230 Flat-T16 (`LYNX_PROFILE_TRANSPOSE_FLAT_T16`):**
-    /// Wide-stripe MDS transposed array code (`alpha = 16`, e.g. `64+16`).
-    #[must_use]
-    pub const fn transpose_flat_t16(k: u32, r: u32, shard_bytes: u64) -> Self {
-        Self {
-            family: CodeFamily::Wide,
-            profile: Profile::TRANSPOSE_FLAT_T16,
-            layout: Layout::LINEAR,
-            layout_parameter: 0,
-            k,
-            r,
-            l: 0,
-            shard_bytes,
-        }
-    }
-
-    /// **Winner 3 — LRC300 (`LYNX_LRC_MR_SUMRANK`):**
-    /// Maximally recoverable sum-rank LRC (e.g. `(12, 2, 2)`, `(16, 2, 4)`).
-    #[must_use]
-    pub const fn lrc_mr_sumrank(k: u32, l: u32, r: u32, shard_bytes: u64) -> Self {
-        Self {
-            family: CodeFamily::Lrc,
-            profile: Profile::LRC_MR_SUMRANK,
-            layout: Layout::LINEAR,
-            layout_parameter: 0,
-            k,
-            r,
-            l,
-            shard_bytes,
-        }
-    }
-
-    /// **Winner 4 — LRC301 (`LYNX_LRC_CAUCHY_OPT_DIST`):**
-    /// Optimal-distance Cauchy LRC (e.g. `(12, 2, 2)`, `(16, 2, 4)`).
-    #[must_use]
-    pub const fn lrc_cauchy(k: u32, l: u32, r: u32, shard_bytes: u64) -> Self {
-        Self {
-            family: CodeFamily::Lrc,
-            profile: Profile::LRC_CAUCHY_OPT_DIST,
-            layout: Layout::LINEAR,
-            layout_parameter: 0,
-            k,
-            r,
-            l,
-            shard_bytes,
-        }
-    }
-
-    /// Auto-selected profile configuration (`LYNX_PROFILE_AUTO`).
-    #[must_use]
-    pub const fn auto(k: u32, l: u32, r: u32, shard_bytes: u64) -> Self {
-        Self {
-            family: CodeFamily::Auto,
-            profile: Profile::AUTO,
+            profile,
             layout: Layout::AUTO,
             layout_parameter: 0,
             k,
@@ -402,7 +274,30 @@ impl Config {
             shard_bytes,
         }
     }
-
+    pub const fn clay4(k: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::CLAY_SHARED16, k, 0, 4, bytes)
+    }
+    pub const fn shared6(k: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::SHARED16_R6, k, 0, 6, bytes)
+    }
+    pub const fn flat6(k: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::FLAT64_R6, k, 0, 6, bytes)
+    }
+    pub const fn wide16(bytes: u64) -> Self {
+        Self::geometry(Profile::TRANSPOSE_FLAT_T16, 64, 0, 16, bytes)
+    }
+    pub const fn lrc_mr(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::LRC_MR_SUMRANK, k, groups, globals, bytes)
+    }
+    pub const fn lrc_cauchy(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::LRC_CAUCHY_OPT, k, groups, globals, bytes)
+    }
+    pub const fn auto(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::AUTO, k, groups, globals, bytes)
+    }
+    pub fn round_shard_bytes(&self, requested: u64) -> Result<u64> {
+        round_shard_bytes(self, requested)
+    }
     #[must_use]
     pub const fn with_layout(mut self, layout: Layout) -> Self {
         self.layout = layout;
@@ -418,8 +313,6 @@ impl Config {
     #[must_use]
     pub const fn to_raw(self) -> sys::lynx_config_t {
         sys::lynx_config_t {
-            struct_size: size_of::<sys::lynx_config_t>() as u32,
-            family: self.family as u32,
             profile: self.profile.0,
             layout: self.layout.0,
             layout_parameter: self.layout_parameter,
@@ -432,14 +325,7 @@ impl Config {
 
     #[must_use]
     pub const fn from_raw(raw: sys::lynx_config_t) -> Self {
-        let family = match raw.family {
-            sys::LYNX_CODE_CLAY => CodeFamily::Clay,
-            sys::LYNX_CODE_WIDE => CodeFamily::Wide,
-            sys::LYNX_CODE_LRC => CodeFamily::Lrc,
-            _ => CodeFamily::Auto,
-        };
         Self {
-            family,
             profile: Profile(raw.profile),
             layout: Layout(raw.layout),
             layout_parameter: raw.layout_parameter,
@@ -454,6 +340,7 @@ impl Config {
 /// Resolved plan geometry, alignment grid, capabilities, and canonical wire descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanInfo {
+    pub profile: Profile,
     pub n: u32,
     pub alpha: u32,
     pub symbol_bytes: u32,
@@ -471,6 +358,7 @@ pub struct PlanInfo {
 impl PlanInfo {
     fn from_raw(raw: sys::lynx_info_t) -> Self {
         Self {
+            profile: Profile(raw.profile),
             n: raw.n,
             alpha: raw.alpha,
             symbol_bytes: raw.symbol_bytes,
@@ -498,26 +386,10 @@ pub struct NodeInfo {
     pub caps: u64,
 }
 
-/// Physical read/resident/supplied source slot from a schedule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SourceSlot {
-    pub kind: u32,
-    pub node: u32,
-    pub region: u32,
-    pub mem_align: u32,
-    pub off: u64,
-    pub len: u64,
-}
-
-/// Logical byte range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Range {
-    pub node: u32,
-    pub role: u32,
-    pub off: u64,
-    pub len: u64,
-}
-
+pub use sys::{
+    lynx_piece_t as Piece, lynx_plane_extent_t as PlaneExtent, lynx_range_t as Range,
+    lynx_source_t as SourceSlot,
+};
 /// Owned introspection summary of an immutable Lynx I/O schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoInfo {
@@ -532,6 +404,8 @@ pub struct IoInfo {
     pub output_bytes: u64,
     pub sources: Vec<SourceSlot>,
     pub outputs: Vec<Range>,
+    pub exact: Vec<Range>,
+    pub map: Vec<Piece>,
     pub wire_hash: Hash,
     pub recipe_hash: Hash,
     pub binding_hash: Hash,
@@ -548,7 +422,7 @@ pub struct StripeAuth {
 impl StripeAuth {
     fn to_raw(self) -> sys::lynx_integrity_t {
         sys::lynx_integrity_t {
-            struct_size: size_of::<sys::lynx_integrity_t>() as u32,
+            reserved: 0,
             scheme: sys::LYNX_STRIPE_SHA256,
             stripe_id: self.stripe_id,
             generation: self.generation,
@@ -559,7 +433,7 @@ impl StripeAuth {
     }
 }
 
-/// Silent-corruption error report from `locate` / `correct`.
+/// Silent-corruption error report from `locate` / `correct_errors`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorReport {
     pub mode: u32,
@@ -569,18 +443,6 @@ pub struct ErrorReport {
     pub authenticated: bool,
     pub error_nodes: NodeMask,
     pub erased_nodes: NodeMask,
-}
-
-/// Scrub verdict and coverage report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScrubResult {
-    pub coverage_model: u32,
-    pub passed: bool,
-    pub mode: u32,
-    pub tested_bytes: u64,
-    pub equations: u64,
-    pub read_nodes: NodeMask,
-    pub possibly_blind: NodeMask,
 }
 
 /// 64-byte aligned arena allocated via `lynx_alloc_aligned` / `lynx_free_aligned`.
@@ -670,7 +532,7 @@ impl Workspace {
     }
 }
 
-/// Return the compiled library ABI version (`0x0001_0000` for v1.0).
+/// Return the compiled library ABI version (`0x0002_0000` for v2.0).
 #[must_use]
 pub fn abi_version() -> u32 {
     unsafe { sys::lynx_abi_version() }
@@ -686,8 +548,7 @@ pub fn detected_isa() -> Isa {
 pub fn describe(cfg: &Config, isa: Isa) -> Result<PlanInfo> {
     let raw_cfg = cfg.to_raw();
     let mut info: sys::lynx_info_t = unsafe { zeroed() };
-    info.struct_size = size_of::<sys::lynx_info_t>() as u32;
-    check(unsafe { sys::lynx_describe(&raw_cfg, ptr::null(), isa as u32, &mut info) })?;
+    check(unsafe { sys::lynx_describe(&raw_cfg, isa as u32, &mut info) })?;
     Ok(PlanInfo::from_raw(info))
 }
 
@@ -695,8 +556,7 @@ pub fn describe(cfg: &Config, isa: Isa) -> Result<PlanInfo> {
 pub fn describe_wire(wire: &WireDescriptor, isa: Isa) -> Result<PlanInfo> {
     let raw_wire = wire.to_raw();
     let mut info: sys::lynx_info_t = unsafe { zeroed() };
-    info.struct_size = size_of::<sys::lynx_info_t>() as u32;
-    check(unsafe { sys::lynx_describe(ptr::null(), &raw_wire, isa as u32, &mut info) })?;
+    check(unsafe { sys::lynx_inspect_wire(&raw_wire, isa as u32, &mut info) })?;
     Ok(PlanInfo::from_raw(info))
 }
 
@@ -707,7 +567,6 @@ pub fn recommend_profile(
 ) -> Result<Config> {
     let raw_req = requested.to_raw();
     let mut out: sys::lynx_config_t = unsafe { zeroed() };
-    out.struct_size = size_of::<sys::lynx_config_t>() as u32;
     let wl_ptr = workload.map_or(ptr::null(), |w| w as *const sys::lynx_workload_t);
     check(unsafe { sys::lynx_recommend_profile(&raw_req, wl_ptr, &mut out) })?;
     Ok(Config::from_raw(out))
@@ -722,203 +581,152 @@ pub fn xor_diff(old_data: &[u8], new_data: &[u8], diff: &mut [u8]) -> Result<()>
     }
     check(unsafe {
         sys::lynx_xor_diff(
-            old_data.as_ptr().cast(),
-            new_data.as_ptr().cast(),
-            diff.as_mut_ptr().cast(),
+            slice_ptr(old_data).cast(),
+            slice_ptr(new_data).cast(),
+            slice_mut_ptr(diff).cast(),
             old_data.len(),
         )
     })
 }
 
-/// Immutable, placement-constructed Lynx codec plan.
+pub fn round_shard_bytes(cfg: &Config, requested: u64) -> Result<u64> {
+    let mut size = 0;
+    check(unsafe { sys::lynx_round_shard_bytes(&cfg.to_raw(), requested, &mut size) })?;
+    Ok(size)
+}
+fn slice_ptr<T>(s: &[T]) -> *const T {
+    if s.is_empty() {
+        ptr::null()
+    } else {
+        s.as_ptr()
+    }
+}
+fn slice_mut_ptr<T>(s: &mut [T]) -> *mut T {
+    if s.is_empty() {
+        ptr::null_mut()
+    } else {
+        s.as_mut_ptr()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RepairRequest {
+    pub unavailable: NodeMask,
+    pub wanted: NodeMask,
+    pub slow: NodeMask,
+    pub method: RepairMode,
+    pub objective: u32,
+    pub trust: u32,
+    pub max_helpers: u32,
+}
+impl RepairRequest {
+    pub fn new(unavailable: &[u32], wanted: &[u32]) -> Result<Self> {
+        Ok(Self {
+            unavailable: NodeMask::try_from_nodes(unavailable)?,
+            wanted: NodeMask::try_from_nodes(wanted)?,
+            slow: NodeMask::empty(),
+            method: RepairMode::Auto,
+            objective: 0,
+            trust: 0,
+            max_helpers: 0,
+        })
+    }
+    fn raw(&self) -> sys::lynx_repair_request_t {
+        sys::lynx_repair_request_t {
+            unavailable: self.unavailable.to_raw(),
+            wanted: self.wanted.to_raw(),
+            slow: self.slow.to_raw(),
+            method: self.method as u32,
+            objective: self.objective,
+            trust: self.trust,
+            max_helpers: self.max_helpers,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ReadPolicy {
+    #[default]
+    Exact,
+    Device(u32),
+}
+impl ReadPolicy {
+    pub const fn exact_reads() -> Self {
+        Self::Exact
+    }
+    pub const fn device_reads(sector_bytes: u32) -> Self {
+        Self::Device(sector_bytes)
+    }
+    fn raw(self) -> Result<sys::lynx_io_policy_t> {
+        let mut io = sys::lynx_io_policy_t::default();
+        if let Self::Device(bytes) = self {
+            if !bytes.is_power_of_two() {
+                return Err(INVALID);
+            }
+            io.policy = sys::LYNX_IO_DEVICE;
+            io.sector_bytes = bytes;
+        }
+        Ok(io)
+    }
+}
+
 pub struct Plan {
-    ptr: NonNull<sys::LynxPlan>,
-    _arena: AlignedArena,
+    ptr: *mut sys::lynx_plan_t,
     k: usize,
     n: usize,
     shard_bytes: usize,
+    workers: u32,
+    pool: Option<pool::Pool>,
 }
-
-// SAFETY: `LynxPlan` is immutable after construction and thread-safe for concurrent reads.
+// SAFETY: Lynx plans are immutable, workspaces exclusive, pool dispatch synchronized.
 unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
-
 impl Drop for Plan {
     fn drop(&mut self) {
-        // Run in-place C++ destructor BEFORE `_arena` drops and frees the 64B-aligned storage.
-        unsafe { sys::lynx_plan_destroy(self.ptr.as_ptr()) };
-    }
-}
-
-/// Immutable slice-planned repair schedule borrowing its parent [`Plan`].
-pub struct RepairSchedule<'a> {
-    ptr: NonNull<sys::lynx_io_plan_t>,
-    _arena: AlignedArena,
-    _parent: PhantomData<&'a Plan>,
-}
-
-unsafe impl Send for RepairSchedule<'_> {}
-unsafe impl Sync for RepairSchedule<'_> {}
-
-impl Drop for RepairSchedule<'_> {
-    fn drop(&mut self) {
-        unsafe { sys::lynx_io_plan_destroy(self.ptr.as_ptr()) };
-    }
-}
-
-/// Immutable scrub schedule borrowing its parent [`Plan`].
-pub struct ScrubSchedule<'a> {
-    ptr: NonNull<sys::lynx_io_plan_t>,
-    _arena: AlignedArena,
-    _parent: PhantomData<&'a Plan>,
-}
-
-unsafe impl Send for ScrubSchedule<'_> {}
-unsafe impl Sync for ScrubSchedule<'_> {}
-
-impl Drop for ScrubSchedule<'_> {
-    fn drop(&mut self) {
-        unsafe { sys::lynx_io_plan_destroy(self.ptr.as_ptr()) };
-    }
-}
-
-fn read_io_info(sched: *const sys::lynx_io_plan_t) -> Result<IoInfo> {
-    let mut raw: sys::lynx_io_info_t = unsafe { zeroed() };
-    raw.struct_size = size_of::<sys::lynx_io_info_t>() as u32;
-    check(unsafe { sys::lynx_io_plan_info(sched, &mut raw) })?;
-
-    let sources = if raw.source_count == 0 || raw.sources.is_null() {
-        Vec::new()
-    } else {
-        let sl = unsafe { core::slice::from_raw_parts(raw.sources, raw.source_count) };
-        sl.iter()
-            .map(|s| SourceSlot {
-                kind: s.kind,
-                node: s.node,
-                region: s.region,
-                mem_align: s.mem_align,
-                off: s.off,
-                len: s.len,
-            })
-            .collect()
-    };
-
-    let outputs = if raw.output_count == 0 || raw.outputs.is_null() {
-        Vec::new()
-    } else {
-        let sl = unsafe { core::slice::from_raw_parts(raw.outputs, raw.output_count) };
-        sl.iter()
-            .map(|r| Range {
-                node: r.node,
-                role: r.role,
-                off: r.off,
-                len: r.len,
-            })
-            .collect()
-    };
-
-    Ok(IoInfo {
-        op: raw.op,
-        method: raw.method,
-        helper_count: raw.helper_count,
-        read_count: raw.read_count,
-        helpers: NodeMask::from_raw(raw.helpers),
-        logical_bytes: raw.logical_bytes,
-        physical_bytes: raw.physical_bytes,
-        overread_bytes: raw.overread_bytes,
-        output_bytes: raw.output_bytes,
-        sources,
-        outputs,
-        wire_hash: Hash::from_raw(raw.wire_hash),
-        recipe_hash: Hash::from_raw(raw.recipe_hash),
-        binding_hash: Hash::from_raw(raw.binding_hash),
-    })
-}
-
-impl RepairSchedule<'_> {
-    /// Inspect physical sources, outputs, byte savings, and binding/recipe hashes.
-    pub fn io_info(&self) -> Result<IoInfo> {
-        read_io_info(self.ptr.as_ptr())
-    }
-}
-
-impl ScrubSchedule<'_> {
-    /// Inspect physical sources and byte accounting for this scrub schedule.
-    pub fn io_info(&self) -> Result<IoInfo> {
-        read_io_info(self.ptr.as_ptr())
+        unsafe { sys::lynx_plan_destroy(self.ptr) }
     }
 }
 
 impl Plan {
-    /// Placement-construct a new [`Plan`] from a [`Config`].
     pub fn new(cfg: &Config, isa: Isa) -> Result<Self> {
-        let info = describe(cfg, isa)?;
-        let plan_bytes = usize::try_from(info.plan_bytes).map_err(|_| Error {
-            code: sys::LYNX_OVERFLOW,
-        })?;
-        let arena = AlignedArena::new(plan_bytes)?;
-        let raw_cfg = cfg.to_raw();
-        let mut out_plan: *mut sys::LynxPlan = ptr::null_mut();
-        check(unsafe {
-            sys::lynx_plan_create(
-                &raw_cfg,
-                ptr::null(),
-                isa as u32,
-                arena.ptr,
-                arena.len,
-                &mut out_plan,
-            )
-        })?;
-        let ptr = NonNull::new(out_plan).ok_or(Error {
-            code: sys::LYNX_INTERNAL_ERROR,
-        })?;
-        let shard_bytes = usize::try_from(cfg.shard_bytes).map_err(|_| Error {
-            code: sys::LYNX_OVERFLOW,
-        })?;
-        Ok(Self {
-            ptr,
-            _arena: arena,
-            k: cfg.k as usize,
-            n: info.n as usize,
-            shard_bytes,
-        })
+        let mut plan = Self::empty(cfg)?;
+        check(unsafe { sys::lynx_plan_create(&cfg.to_raw(), isa as u32, &mut plan.ptr) })?;
+        plan.n = plan.info()?.n as usize;
+        Ok(plan)
     }
-
-    /// Reconstruct a [`Plan`] directly from a stored 64-byte [`WireDescriptor`].
     pub fn from_wire(wire: &WireDescriptor, isa: Isa) -> Result<Self> {
-        let cfg = wire.inspect()?;
-        let info = describe_wire(wire, isa)?;
-        let plan_bytes = usize::try_from(info.plan_bytes).map_err(|_| Error {
-            code: sys::LYNX_OVERFLOW,
-        })?;
-        let arena = AlignedArena::new(plan_bytes)?;
-        let raw_wire = wire.to_raw();
-        let mut out_plan: *mut sys::LynxPlan = ptr::null_mut();
-        check(unsafe {
-            sys::lynx_plan_create(
-                ptr::null(),
-                &raw_wire,
-                isa as u32,
-                arena.ptr,
-                arena.len,
-                &mut out_plan,
-            )
-        })?;
-        let ptr = NonNull::new(out_plan).ok_or(Error {
-            code: sys::LYNX_INTERNAL_ERROR,
-        })?;
-        let shard_bytes = usize::try_from(cfg.shard_bytes).map_err(|_| Error {
-            code: sys::LYNX_OVERFLOW,
-        })?;
+        let mut plan = Self::empty(&wire.inspect()?)?;
+        check(unsafe { sys::lynx_plan_from_wire(&wire.to_raw(), isa as u32, &mut plan.ptr) })?;
+        plan.n = plan.info()?.n as usize;
+        Ok(plan)
+    }
+    fn empty(cfg: &Config) -> Result<Self> {
         Ok(Self {
-            ptr,
-            _arena: arena,
+            ptr: ptr::null_mut(),
             k: cfg.k as usize,
-            n: info.n as usize,
-            shard_bytes,
+            n: 0,
+            shard_bytes: usize::try_from(cfg.shard_bytes).map_err(|_| Error {
+                code: sys::LYNX_OVERFLOW,
+            })?,
+            workers: 1,
+            pool: None,
         })
     }
-
+    /// Use a persistent pool of 1 to 256 workers, including the calling thread.
+    pub fn with_workers(mut self, workers: u32) -> Result<Self> {
+        if !(1..=256).contains(&workers) {
+            return Err(INVALID);
+        }
+        self.pool = if workers > 1 {
+            Some(pool::Pool::new(workers)?)
+        } else {
+            None
+        };
+        self.workers = workers;
+        Ok(self)
+    }
+    pub fn workers(&self) -> u32 {
+        self.workers
+    }
     #[must_use]
     pub const fn data_shards(&self) -> usize {
         self.k
@@ -942,16 +750,14 @@ impl Plan {
     /// Query resolved [`PlanInfo`].
     pub fn info(&self) -> Result<PlanInfo> {
         let mut raw: sys::lynx_info_t = unsafe { zeroed() };
-        raw.struct_size = size_of::<sys::lynx_info_t>() as u32;
-        check(unsafe { sys::lynx_plan_info(self.ptr.as_ptr(), &mut raw) })?;
+        check(unsafe { sys::lynx_plan_info(self.ptr, &mut raw) })?;
         Ok(PlanInfo::from_raw(raw))
     }
 
     /// Query per-node topology information.
     pub fn node_info(&self, node_index: u32) -> Result<NodeInfo> {
         let mut raw: sys::lynx_node_info_t = unsafe { zeroed() };
-        raw.struct_size = size_of::<sys::lynx_node_info_t>() as u32;
-        check(unsafe { sys::lynx_node_info(self.ptr.as_ptr(), node_index, &mut raw) })?;
+        check(unsafe { sys::lynx_node_info(self.ptr, node_index, &mut raw) })?;
         let kind = match raw.kind {
             sys::LYNX_DATA => NodeKind::Data,
             sys::LYNX_LOCAL => NodeKind::LocalParity,
@@ -967,114 +773,101 @@ impl Plan {
             caps: raw.caps,
         })
     }
-
-    /// Map `(node_index, logical_plane)` to its physical subpacket slot.
-    pub fn plane_slot(&self, node_index: u32, logical_plane: u32) -> Result<u32> {
-        let mut slot = 0u32;
-        check(unsafe {
-            sys::lynx_plane_slot(self.ptr.as_ptr(), node_index, logical_plane, &mut slot)
-        })?;
-        Ok(slot)
+    pub fn plane_info(&self, node: u32, logical_plane: u32) -> Result<PlaneExtent> {
+        let mut out = PlaneExtent::default();
+        check(unsafe { sys::lynx_plane_info(self.ptr, node, logical_plane, &mut out) })?;
+        Ok(out)
     }
 
-    fn ensure_workspace(
+    fn need(
         &self,
-        op: sys::LynxOperation,
-        schedule: *const sys::lynx_io_plan_t,
-        ec: *const sys::lynx_ec_t,
-        descriptors: usize,
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        let mut need: sys::lynx_need_t = unsafe { zeroed() };
-        need.struct_size = size_of::<sys::lynx_need_t>() as u32;
+        op: u32,
+        schedule: *const sys::lynx_schedule_t,
+        ec: Option<&sys::lynx_ec_request_t>,
+        count: usize,
+    ) -> Result<usize> {
+        let mut need = sys::lynx_need_t::default();
         check(unsafe {
             sys::lynx_requirements(
-                self.ptr.as_ptr(),
+                self.ptr,
                 op,
                 schedule,
-                ec,
-                1,
-                descriptors,
+                ec.map_or(ptr::null(), ptr::from_ref),
+                self.workers,
+                count,
                 &mut need,
             )
         })?;
-        ws.ensure(need.workspace_bytes)
+        Ok(need.workspace_bytes)
     }
-
-    fn make_exec(ws: &mut Workspace, auth: Option<&sys::lynx_integrity_t>) -> sys::lynx_exec_t {
-        sys::lynx_exec_t {
-            struct_size: size_of::<sys::lynx_exec_t>() as u32,
-            workers: 1,
+    fn exec(
+        &self,
+        ws: &mut Workspace,
+        bytes: usize,
+        auth: Option<&sys::lynx_integrity_t>,
+    ) -> Result<sys::lynx_exec_t> {
+        ws.ensure(bytes)?;
+        let mut x = sys::lynx_exec_t {
+            workers: self.workers,
             workspace: ws.arena.as_rw(),
-            parallel_for: None,
-            ctx: ptr::null_mut(),
-            auth: auth.map_or(ptr::null(), |a| a as *const sys::lynx_integrity_t),
-            diag: ptr::null_mut(),
+            auth: auth.map_or(ptr::null(), ptr::from_ref),
+            ..Default::default()
+        };
+        if let Some(pool) = &self.pool {
+            pool.bind(&mut x)
         }
+        Ok(x)
     }
 
-    /// Systematic full-stripe encode: writes all `N - K` parity shards from `K` data shards.
     pub fn encode<T: AsRef<[u8]>, U: AsMut<[u8]>>(
         &self,
         data: &[T],
         parity: &mut [U],
         ws: &mut Workspace,
     ) -> Result<()> {
-        if data.len() != self.k || parity.len() != self.parity_shards() {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let in_bufs: Vec<sys::lynx_ro_t> = data
-            .iter()
-            .map(|s| {
-                let b = s.as_ref();
-                sys::lynx_ro_t {
-                    data: b.as_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-        let out_bufs: Vec<sys::lynx_rw_t> = parity
-            .iter_mut()
-            .map(|s| {
-                let b = s.as_mut();
-                sys::lynx_rw_t {
-                    data: b.as_mut_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-
-        self.ensure_workspace(
-            sys::LYNX_OP_ENCODE,
-            ptr::null(),
-            ptr::null(),
-            in_bufs.len() + out_bufs.len(),
+        let mut inputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let mut outputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let inputs = fill(&mut inputs, data.iter(), self.k, |s| {
+            Ok(slice_ptr(sized(s.as_ref(), self.shard_bytes)?).cast())
+        })?;
+        let outputs = write_ptrs(&mut outputs, parity, self.n - self.k, self.shard_bytes)?;
+        let x = self.exec(
             ws,
+            self.need(sys::LYNX_OP_ENCODE, ptr::null(), None, self.n)?,
+            None,
         )?;
-        let in_view = sys::lynx_in_t {
-            struct_size: size_of::<sys::lynx_in_t>() as u32,
-            space: sys::LYNX_EXACT_SLOTS,
-            buffers: in_bufs.as_ptr(),
-            count: in_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-            binding: ptr::null(),
-        };
-        let out_view = sys::lynx_out_t {
-            struct_size: size_of::<sys::lynx_out_t>() as u32,
-            flags: 0,
-            buffers: out_bufs.as_ptr(),
-            count: out_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-        };
-        let exec = Self::make_exec(ws, None);
-        check(unsafe { sys::lynx_encode(self.ptr.as_ptr(), &in_view, &out_view, &exec) })
+        check(unsafe {
+            sys::lynx_encode_shards(
+                self.ptr,
+                inputs,
+                outputs,
+                x.workspace.data,
+                x.workspace.bytes,
+                &x,
+            )
+        })
+    }
+    pub fn verify<T: AsRef<[u8]>>(
+        &self,
+        shards: &[T],
+        auth: Option<StripeAuth>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let mut inputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let inputs = fill(&mut inputs, shards.iter(), self.n, |s| {
+            Ok(slice_ptr(sized(s.as_ref(), self.shard_bytes)?).cast())
+        })?;
+        let auth = auth.map(StripeAuth::to_raw);
+        let x = self.exec(
+            ws,
+            self.need(sys::LYNX_OP_VERIFY, ptr::null(), None, self.n)?,
+            auth.as_ref(),
+        )?;
+        check(unsafe {
+            sys::lynx_verify_shards(self.ptr, inputs, x.workspace.data, x.workspace.bytes, &x)
+        })
     }
 
-    /// Compute the domain-separated `"LYNX-STRIPE-V1\0"` SHA-256 digest over the `K` data shards.
     pub fn stripe_digest<T: AsRef<[u8]>>(
         &self,
         data: &[T],
@@ -1082,569 +875,443 @@ impl Plan {
         generation: u64,
         ws: &mut Workspace,
     ) -> Result<Hash> {
-        if data.len() != self.k {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let in_bufs: Vec<sys::lynx_ro_t> = data
-            .iter()
-            .map(|s| {
-                let b = s.as_ref();
-                sys::lynx_ro_t {
-                    data: b.as_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-        self.ensure_workspace(
-            sys::LYNX_OP_DIGEST,
-            ptr::null(),
-            ptr::null(),
-            in_bufs.len(),
+        let mut bufs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let input = read_view(&mut bufs, data, self.k, self.shard_bytes)?;
+        let mut out = sys::lynx_hash_t::default();
+        let x = self.exec(
             ws,
+            self.need(sys::LYNX_OP_DIGEST, ptr::null(), None, self.k)?,
+            None,
         )?;
-        let in_view = sys::lynx_in_t {
-            struct_size: size_of::<sys::lynx_in_t>() as u32,
-            space: sys::LYNX_EXACT_SLOTS,
-            buffers: in_bufs.as_ptr(),
-            count: in_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-            binding: ptr::null(),
-        };
-        let exec = Self::make_exec(ws, None);
-        let mut out_hash: sys::lynx_hash_t = unsafe { zeroed() };
         check(unsafe {
             sys::lynx_digest(
-                self.ptr.as_ptr(),
-                &in_view,
+                self.ptr,
+                &input,
                 stripe_id,
                 generation,
                 ptr::null(),
-                &mut out_hash,
-                &exec,
+                &mut out,
+                &x,
             )
         })?;
-        Ok(Hash::from_raw(out_hash))
+        Ok(Hash::from_raw(out))
     }
 
-    /// Verify all `N` stripe shards against parity equations and optional full-stripe SHA-256.
-    pub fn verify<T: AsRef<[u8]>>(
-        &self,
-        shards: &[T],
-        auth: Option<StripeAuth>,
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        if shards.len() != self.n {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let in_bufs: Vec<sys::lynx_ro_t> = shards
-            .iter()
-            .map(|s| {
-                let b = s.as_ref();
-                sys::lynx_ro_t {
-                    data: b.as_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-        self.ensure_workspace(
-            sys::LYNX_OP_VERIFY,
-            ptr::null(),
-            ptr::null(),
-            in_bufs.len(),
-            ws,
-        )?;
-        let in_view = sys::lynx_in_t {
-            struct_size: size_of::<sys::lynx_in_t>() as u32,
-            space: sys::LYNX_EXACT_SLOTS,
-            buffers: in_bufs.as_ptr(),
-            count: in_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-            binding: ptr::null(),
-        };
-        let raw_auth = auth.map(StripeAuth::to_raw);
-        let exec = Self::make_exec(ws, raw_auth.as_ref());
-        check(unsafe { sys::lynx_verify(self.ptr.as_ptr(), &in_view, &exec) })
-    }
-
-    /// Build an immutable slice-planned repair schedule for `wanted` nodes given `unavailable` nodes.
-    pub fn plan_repair(
-        &self,
-        unavailable: &[u32],
-        wanted: &[u32],
-        mode: RepairMode,
-    ) -> Result<RepairSchedule<'_>> {
-        self.plan_repair_sector(unavailable, wanted, mode, 0)
-    }
-
-    /// Build an immutable slice-planned repair schedule with optional physical `sector_bytes` rounding (`0` = exact).
-    pub fn plan_repair_sector(
-        &self,
-        unavailable: &[u32],
-        wanted: &[u32],
-        mode: RepairMode,
-        sector_bytes: u32,
-    ) -> Result<RepairSchedule<'_>> {
-        let mut req: sys::lynx_repair_request_t = unsafe { zeroed() };
-        req.struct_size = size_of::<sys::lynx_repair_request_t>() as u32;
-        req.method = mode as u32;
-        req.objective = sys::LYNX_MIN_BYTES;
-        req.unavailable = NodeMask::from_nodes(unavailable).to_raw();
-        req.wanted = NodeMask::from_nodes(wanted).to_raw();
-        req.trust = sys::LYNX_TRUST_INPUTS;
-        req.route = sys::LYNX_DIRECT;
-
-        let mut lim: sys::lynx_io_limits_t = unsafe { zeroed() };
-        let lim_ptr: *const sys::lynx_io_limits_t = if sector_bytes > 0 {
-            lim.struct_size = size_of::<sys::lynx_io_limits_t>() as u32;
-            lim.policy = sys::LYNX_IO_MIN_BYTES;
-            lim.sector_bytes = sector_bytes;
-            &lim
-        } else {
-            ptr::null()
-        };
-
-        let mut build: sys::lynx_build_t = unsafe { zeroed() };
-        build.struct_size = size_of::<sys::lynx_build_t>() as u32;
-        build.mode = sys::LYNX_BOUND;
-        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, lim_ptr, &mut build) })?;
-
-        let mut scratch = AlignedArena::new(build.scratch_bytes)?;
-        build.mode = sys::LYNX_MEASURE;
-        build.scratch = scratch.as_rw();
-        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, lim_ptr, &mut build) })?;
-
-        let mut storage = AlignedArena::new(build.storage_bytes)?;
-        build.mode = sys::LYNX_BUILD;
-        build.storage = storage.as_rw();
-        check(unsafe { sys::lynx_plan_repair(self.ptr.as_ptr(), &req, lim_ptr, &mut build) })?;
-
-        let ptr = NonNull::new(build.plan).ok_or(Error {
-            code: sys::LYNX_INTERNAL_ERROR,
-        })?;
-        Ok(RepairSchedule {
-            ptr,
-            _arena: storage,
-            _parent: PhantomData,
-        })
-    }
-
-    /// Execute a slice-planned repair using exact source slices matching `schedule.io_info().sources`.
-    pub fn repair_from_slices<T: AsRef<[u8]>, U: AsMut<[u8]>>(
-        &self,
-        schedule: &RepairSchedule<'_>,
-        sources: &[T],
-        outputs: &mut [U],
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        let info = schedule.io_info()?;
-        if sources.len() != info.sources.len() || outputs.len() != info.outputs.len() {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let in_bufs: Vec<sys::lynx_ro_t> = sources
-            .iter()
-            .map(|s| {
-                let b = s.as_ref();
-                sys::lynx_ro_t {
-                    data: b.as_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-        let out_bufs: Vec<sys::lynx_rw_t> = outputs
-            .iter_mut()
-            .map(|s| {
-                let b = s.as_mut();
-                sys::lynx_rw_t {
-                    data: b.as_mut_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-
-        self.ensure_workspace(
-            sys::LYNX_OP_REPAIR,
-            schedule.ptr.as_ptr(),
-            ptr::null(),
-            in_bufs.len() + out_bufs.len(),
-            ws,
-        )?;
-        let raw_binding = info.binding_hash.to_raw();
-        let in_view = sys::lynx_in_t {
-            struct_size: size_of::<sys::lynx_in_t>() as u32,
-            space: sys::LYNX_SOURCE_SLOTS,
-            buffers: in_bufs.as_ptr(),
-            count: in_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-            binding: &raw_binding,
-        };
-        let out_view = sys::lynx_out_t {
-            struct_size: size_of::<sys::lynx_out_t>() as u32,
-            flags: 0,
-            buffers: out_bufs.as_ptr(),
-            count: out_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-        };
-        let exec = Self::make_exec(ws, None);
-        check(unsafe {
-            sys::lynx_repair_from_slices(
-                self.ptr.as_ptr(),
-                schedule.ptr.as_ptr(),
-                &in_view,
-                &out_view,
-                &exec,
-            )
-        })
-    }
-
-    /// Convenience helper: extract ONLY the required helper byte slices from `all_shards`
-    /// according to `schedule.io_info().sources` and repair into `outputs`.
-    pub fn repair_shards<T: AsRef<[u8]>, U: AsMut<[u8]>>(
-        &self,
-        schedule: &RepairSchedule<'_>,
-        all_shards: &[T],
-        outputs: &mut [U],
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        if all_shards.len() != self.n {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let info = schedule.io_info()?;
-        let mut padded_tail: Vec<Vec<u8>> = Vec::new();
-        let mut refs: Vec<Result<&[u8]>> = Vec::with_capacity(info.sources.len());
-        let mut pad_indices: Vec<(usize, usize)> = Vec::new();
-        for (idx, src) in info.sources.iter().enumerate() {
-            let shard = all_shards
-                .get(src.node as usize)
-                .ok_or(Error {
-                    code: sys::LYNX_INVALID_ARGUMENT,
-                })?
-                .as_ref();
-            if shard.len() != self.shard_bytes {
-                return Err(Error {
-                    code: sys::LYNX_INVALID_SIZE,
-                });
-            }
-            let off = usize::try_from(src.off).map_err(|_| Error {
-                code: sys::LYNX_OVERFLOW,
-            })?;
-            let len = usize::try_from(src.len).map_err(|_| Error {
-                code: sys::LYNX_OVERFLOW,
-            })?;
-            let end = off.checked_add(len).ok_or(Error {
-                code: sys::LYNX_OVERFLOW,
-            })?;
-            if off > self.shard_bytes {
-                return Err(Error {
-                    code: sys::LYNX_BAD_SLICE,
-                });
-            }
-            if end <= self.shard_bytes {
-                refs.push(Ok(&shard[off..end]));
-            } else {
-                // Zero-pad exclusively beyond plan.shard_bytes on sector-rounded tail reads!
-                let mut buf = vec![0u8; len];
-                let avail = self.shard_bytes - off;
-                buf[..avail].copy_from_slice(&shard[off..self.shard_bytes]);
-                let p_idx = padded_tail.len();
-                padded_tail.push(buf);
-                refs.push(Err(Error { code: 0 }));
-                pad_indices.push((idx, p_idx));
-            }
-        }
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(info.sources.len());
-        let mut pad_cur = 0usize;
-        for (idx, item) in refs.into_iter().enumerate() {
-            match item {
-                Ok(sl) => slices.push(sl),
-                Err(_) => {
-                    let (eidx, p_idx) = pad_indices[pad_cur];
-                    debug_assert_eq!(eidx, idx);
-                    pad_cur += 1;
-                    slices.push(padded_tail[p_idx].as_slice());
-                }
-            }
-        }
-        self.repair_from_slices(schedule, &slices, outputs, ws)
-    }
-
-    /// Execute flat single-buffer repair via `lynx_repair_flat`.
-    pub fn repair_flat(
-        &self,
-        schedule: &RepairSchedule<'_>,
-        src_data: &[u8],
-        input_pieces: &[sys::lynx_piece_t],
-        dst_data: &mut [u8],
-        output_pieces: &[sys::lynx_piece_t],
-        ws: &mut Workspace,
-    ) -> Result<()> {
-        let info = schedule.io_info()?;
-        let descriptors = 2 + input_pieces.len() + output_pieces.len();
-        self.ensure_workspace(
-            sys::LYNX_OP_REPAIR,
-            schedule.ptr.as_ptr(),
-            ptr::null(),
-            descriptors,
-            ws,
-        )?;
-        let raw_binding = info.binding_hash.to_raw();
-        let ws_rw = ws.arena.as_rw();
-        check(unsafe {
-            sys::lynx_repair_flat(
-                self.ptr.as_ptr(),
-                schedule.ptr.as_ptr(),
-                sys::LYNX_SOURCE_SLOTS,
-                &raw_binding,
-                src_data.as_ptr().cast(),
-                src_data.len(),
-                input_pieces.as_ptr(),
-                input_pieces.len(),
-                dst_data.as_mut_ptr().cast(),
-                dst_data.len(),
-                output_pieces.as_ptr(),
-                output_pieces.len(),
-                ws_rw.data,
-                ws_rw.bytes,
-                0,
-                0,
-                ptr::null(),
-                0,
-                ptr::null_mut(),
-            )
-        })
-    }
-
-    /// Build an immutable scrub schedule.
-    pub fn plan_scrub(&self, mode: ScrubMode, index: u32) -> Result<ScrubSchedule<'_>> {
-        let mut req: sys::lynx_scrub_request_t = unsafe { zeroed() };
-        req.struct_size = size_of::<sys::lynx_scrub_request_t>() as u32;
-        req.mode = mode as u32;
-        req.index = index;
-
-        let mut build: sys::lynx_build_t = unsafe { zeroed() };
-        build.struct_size = size_of::<sys::lynx_build_t>() as u32;
-        build.mode = sys::LYNX_BOUND;
-        check(unsafe { sys::lynx_plan_scrub(self.ptr.as_ptr(), &req, ptr::null(), &mut build) })?;
-
-        let mut scratch = AlignedArena::new(build.scratch_bytes)?;
-        build.mode = sys::LYNX_MEASURE;
-        build.scratch = scratch.as_rw();
-        check(unsafe { sys::lynx_plan_scrub(self.ptr.as_ptr(), &req, ptr::null(), &mut build) })?;
-
-        let mut storage = AlignedArena::new(build.storage_bytes)?;
-        build.mode = sys::LYNX_BUILD;
-        build.storage = storage.as_rw();
-        check(unsafe { sys::lynx_plan_scrub(self.ptr.as_ptr(), &req, ptr::null(), &mut build) })?;
-
-        let ptr = NonNull::new(build.plan).ok_or(Error {
-            code: sys::LYNX_INTERNAL_ERROR,
-        })?;
-        Ok(ScrubSchedule {
-            ptr,
-            _arena: storage,
-            _parent: PhantomData,
-        })
-    }
-
-    /// Execute a scrub schedule against `all_shards`.
-    pub fn scrub_shards<T: AsRef<[u8]>>(
-        &self,
-        schedule: &ScrubSchedule<'_>,
-        all_shards: &[T],
-        ws: &mut Workspace,
-    ) -> Result<ScrubResult> {
-        if all_shards.len() != self.n {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let info = schedule.io_info()?;
-        let mut in_bufs: Vec<sys::lynx_ro_t> = Vec::with_capacity(info.sources.len());
-        for src in &info.sources {
-            let shard = all_shards
-                .get(src.node as usize)
-                .ok_or(Error {
-                    code: sys::LYNX_INVALID_ARGUMENT,
-                })?
-                .as_ref();
-            let off = usize::try_from(src.off).map_err(|_| Error {
-                code: sys::LYNX_OVERFLOW,
-            })?;
-            let len = usize::try_from(src.len).map_err(|_| Error {
-                code: sys::LYNX_OVERFLOW,
-            })?;
-            let end = off.checked_add(len).ok_or(Error {
-                code: sys::LYNX_OVERFLOW,
-            })?;
-            let slice = shard.get(off..end).ok_or(Error {
-                code: sys::LYNX_BAD_SLICE,
-            })?;
-            in_bufs.push(sys::lynx_ro_t {
-                data: slice.as_ptr().cast(),
-                bytes: slice.len(),
-            });
-        }
-        self.ensure_workspace(
-            sys::LYNX_OP_SCRUB,
-            schedule.ptr.as_ptr(),
-            ptr::null(),
-            in_bufs.len(),
-            ws,
-        )?;
-        let raw_binding = info.binding_hash.to_raw();
-        let in_view = sys::lynx_in_t {
-            struct_size: size_of::<sys::lynx_in_t>() as u32,
-            space: sys::LYNX_SOURCE_SLOTS,
-            buffers: in_bufs.as_ptr(),
-            count: in_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-            binding: &raw_binding,
-        };
-        let exec = Self::make_exec(ws, None);
-        let mut out_res: sys::lynx_scrub_result_t = unsafe { zeroed() };
-        out_res.struct_size = size_of::<sys::lynx_scrub_result_t>() as u32;
-        check(unsafe {
-            sys::lynx_scrub(
-                self.ptr.as_ptr(),
-                schedule.ptr.as_ptr(),
-                &in_view,
-                &mut out_res,
-                &exec,
-            )
-        })?;
-        Ok(ScrubResult {
-            coverage_model: out_res.coverage_model,
-            passed: out_res.verdict == sys::LYNX_PASS,
-            mode: out_res.mode,
-            tested_bytes: out_res.tested_bytes,
-            equations: out_res.equations,
-            read_nodes: NodeMask::from_raw(out_res.read_nodes),
-            possibly_blind: NodeMask::from_raw(out_res.possibly_blind),
-        })
-    }
-
-    /// Read-only silent-corruption location across all `N` shards.
     pub fn locate<T: AsRef<[u8]>>(
         &self,
         mode: EcMode,
         erased: NodeMask,
+        error_budget: u32,
         shards: &[T],
         auth: Option<StripeAuth>,
         ws: &mut Workspace,
     ) -> Result<ErrorReport> {
-        if shards.len() != self.n {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let in_bufs: Vec<sys::lynx_ro_t> = shards
-            .iter()
-            .map(|s| {
-                let b = s.as_ref();
-                sys::lynx_ro_t {
-                    data: b.as_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-        let ec = sys::lynx_ec_t {
-            struct_size: size_of::<sys::lynx_ec_t>() as u32,
+        let ec = sys::lynx_ec_request_t {
             mode: mode as u32,
-            max_errors: 0,
-            flags: 0,
             erased: erased.to_raw(),
+            error_budget,
         };
-        self.ensure_workspace(sys::LYNX_OP_LOCATE, ptr::null(), &ec, in_bufs.len(), ws)?;
-        let in_view = sys::lynx_in_t {
-            struct_size: size_of::<sys::lynx_in_t>() as u32,
-            space: sys::LYNX_EXACT_SLOTS,
-            buffers: in_bufs.as_ptr(),
-            count: in_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
-            binding: ptr::null(),
+        let mut bufs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let input = read_view(&mut bufs, shards, self.n, self.shard_bytes)?;
+        let auth = auth.map(StripeAuth::to_raw);
+        let x = self.exec(
+            ws,
+            self.need(sys::LYNX_OP_LOCATE, ptr::null(), Some(&ec), self.n)?,
+            auth.as_ref(),
+        )?;
+        let mut report = sys::lynx_ec_result_t::default();
+        check(unsafe { sys::lynx_locate(self.ptr, &ec, &input, &mut report, &x) })?;
+        Ok(report.into())
+    }
+
+    pub fn recover_erasures<U: AsMut<[u8]>>(
+        &self,
+        erased: NodeMask,
+        shards: &mut [U],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let ec = sys::lynx_ec_request_t {
+            erased: erased.to_raw(),
+            ..Default::default()
         };
-        let raw_auth = auth.map(StripeAuth::to_raw);
-        let exec = Self::make_exec(ws, raw_auth.as_ref());
-        let mut rep: sys::lynx_error_report_t = unsafe { zeroed() };
-        rep.struct_size = size_of::<sys::lynx_error_report_t>() as u32;
-        check(unsafe { sys::lynx_locate(self.ptr.as_ptr(), &ec, &in_view, &mut rep, &exec) })?;
-        Ok(ErrorReport {
-            mode: rep.mode,
-            errors: rep.errors,
-            erasures: rep.erasures,
-            rank: rep.rank,
-            authenticated: rep.authenticated != 0,
-            error_nodes: NodeMask::from_raw(rep.error_nodes),
-            erased_nodes: NodeMask::from_raw(rep.erased_nodes),
+        let mut outputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let outputs = write_ptrs(&mut outputs, shards, self.n, self.shard_bytes)?;
+        let x = self.exec(
+            ws,
+            self.need(sys::LYNX_OP_CORRECT, ptr::null(), Some(&ec), self.n)?,
+            None,
+        )?;
+        check(unsafe {
+            sys::lynx_recover_erasures(
+                self.ptr,
+                ec.erased,
+                outputs,
+                x.workspace.data,
+                x.workspace.bytes,
+                &x,
+            )
         })
     }
 
-    /// Transactional in-place silent-corruption and erasure healing across all `N` shards.
-    pub fn correct<U: AsMut<[u8]>>(
+    /// Zero allows erasures only. MAX_RADIUS selects the full bounded-distance radius.
+    pub fn correct_errors<U: AsMut<[u8]>>(
         &self,
         mode: EcMode,
         erased: NodeMask,
+        error_budget: u32,
         shards: &mut [U],
         auth: Option<StripeAuth>,
         ws: &mut Workspace,
     ) -> Result<ErrorReport> {
-        if shards.len() != self.n {
-            return Err(Error {
-                code: sys::LYNX_INVALID_SIZE,
-            });
-        }
-        let out_bufs: Vec<sys::lynx_rw_t> = shards
-            .iter_mut()
-            .map(|s| {
-                let b = s.as_mut();
-                sys::lynx_rw_t {
-                    data: b.as_mut_ptr().cast(),
-                    bytes: b.len(),
-                }
-            })
-            .collect();
-        let ec = sys::lynx_ec_t {
-            struct_size: size_of::<sys::lynx_ec_t>() as u32,
+        let ec = sys::lynx_ec_request_t {
             mode: mode as u32,
-            max_errors: 0,
-            flags: 0,
             erased: erased.to_raw(),
+            error_budget,
         };
-        self.ensure_workspace(sys::LYNX_OP_CORRECT, ptr::null(), &ec, out_bufs.len(), ws)?;
-        let out_view = sys::lynx_out_t {
-            struct_size: size_of::<sys::lynx_out_t>() as u32,
-            flags: 0,
-            buffers: out_bufs.as_ptr(),
-            count: out_bufs.len(),
-            pieces: ptr::null(),
-            piece_count: 0,
+        let mut outputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let outputs = write_ptrs(&mut outputs, shards, self.n, self.shard_bytes)?;
+        let auth = auth.map(StripeAuth::to_raw);
+        let x = self.exec(
+            ws,
+            self.need(sys::LYNX_OP_CORRECT, ptr::null(), Some(&ec), self.n)?,
+            auth.as_ref(),
+        )?;
+        let mut report = sys::lynx_ec_result_t::default();
+        check(unsafe {
+            sys::lynx_correct_errors(
+                self.ptr,
+                &ec,
+                outputs,
+                x.workspace.data,
+                x.workspace.bytes,
+                &mut report,
+                &x,
+            )
+        })?;
+        Ok(report.into())
+    }
+
+    pub fn prepare_repair(
+        &self,
+        request: &RepairRequest,
+        policy: ReadPolicy,
+    ) -> Result<Schedule<'_>> {
+        let mut handle = ScheduleHandle::default();
+        check(unsafe {
+            sys::lynx_schedule_create(self.ptr, &request.raw(), &policy.raw()?, &mut handle.ptr)
+        })?;
+        Schedule::new(self, handle)
+    }
+}
+
+fn sized(s: &[u8], size: usize) -> Result<&[u8]> {
+    if s.len() != size {
+        return Err(SIZE);
+    }
+    Ok(s)
+}
+
+// The caller keeps both the table and backing slices alive through the synchronous
+// call. The C API reads only the initialized prefix of each table.
+fn fill<I: ExactSizeIterator, T>(
+    table: &mut [MaybeUninit<T>],
+    items: I,
+    count: usize,
+    mut convert: impl FnMut(I::Item) -> Result<T>,
+) -> Result<*const T> {
+    if items.len() != count || table.len() < count {
+        return Err(SIZE);
+    }
+    for (dst, s) in table.iter_mut().zip(items) {
+        dst.write(convert(s)?);
+    }
+    Ok(slice_ptr(&table[..count]).cast())
+}
+fn write_ptrs<U: AsMut<[u8]>>(
+    table: &mut [MaybeUninit<*mut c_void>],
+    shards: &mut [U],
+    n: usize,
+    size: usize,
+) -> Result<*const *mut c_void> {
+    fill(table, shards.iter_mut(), n, |s| {
+        let b = s.as_mut();
+        if b.len() != size {
+            return Err(SIZE);
+        }
+        Ok(slice_mut_ptr(b).cast())
+    })
+}
+fn ro(b: &[u8]) -> sys::lynx_ro_t {
+    sys::lynx_ro_t {
+        data: slice_ptr(b).cast(),
+        bytes: b.len(),
+    }
+}
+fn read_view<T: AsRef<[u8]>>(
+    table: &mut [MaybeUninit<sys::lynx_ro_t>],
+    shards: &[T],
+    count: usize,
+    size: usize,
+) -> Result<sys::lynx_in_t> {
+    let buffers = fill(table, shards.iter(), count, |s| {
+        Ok(ro(sized(s.as_ref(), size)?))
+    })?;
+    Ok(sys::lynx_in_t {
+        buffers,
+        count,
+        ..Default::default()
+    })
+}
+impl From<sys::lynx_ec_result_t> for ErrorReport {
+    fn from(r: sys::lynx_ec_result_t) -> Self {
+        Self {
+            mode: r.mode,
+            errors: r.errors,
+            erasures: r.erasures,
+            rank: r.rank,
+            authenticated: r.authenticated != 0,
+            error_nodes: NodeMask::from_raw(r.error_nodes),
+            erased_nodes: NodeMask::from_raw(r.erased_nodes),
+        }
+    }
+}
+
+// Keep placement storage attached even if introspection fails during construction.
+// Drop runs before Rust releases the fields.
+#[derive(Default)]
+struct ScheduleHandle {
+    ptr: *mut sys::lynx_schedule_t,
+    storage: Option<AlignedArena>,
+}
+impl Drop for ScheduleHandle {
+    fn drop(&mut self) {
+        unsafe { sys::lynx_schedule_destroy(self.ptr) }
+    }
+}
+
+pub struct Schedule<'a> {
+    plan: &'a Plan,
+    handle: ScheduleHandle,
+    info: IoInfo,
+    binding: sys::lynx_hash_t,
+    workspace_bytes: usize,
+}
+// SAFETY: All metadata is immutable. Each execution has an exclusive workspace.
+unsafe impl Send for Schedule<'_> {}
+unsafe impl Sync for Schedule<'_> {}
+
+impl<'a> Schedule<'a> {
+    fn new(plan: &'a Plan, handle: ScheduleHandle) -> Result<Self> {
+        let mut i = sys::lynx_schedule_info_t::default();
+        check(unsafe { sys::lynx_schedule_info(handle.ptr, &mut i) })?;
+        let bytes = plan.need(
+            sys::LYNX_OP_REPAIR,
+            handle.ptr,
+            None,
+            i.source_count + i.output_count,
+        )?;
+        // SAFETY: The handle owns these arrays for at least the duration of the copies.
+        unsafe fn copy<T: Copy>(p: *const T, n: usize) -> Vec<T> {
+            if n == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(p, n) }.to_vec()
+            }
+        }
+        let info = unsafe {
+            IoInfo {
+                op: i.op,
+                method: i.method,
+                helper_count: i.helper_count,
+                read_count: i.read_count,
+                helpers: NodeMask::from_raw(i.helpers),
+                logical_bytes: i.logical_bytes,
+                physical_bytes: i.physical_bytes,
+                overread_bytes: i.overread_bytes,
+                output_bytes: i.output_bytes,
+                sources: copy(i.sources, i.source_count),
+                outputs: copy(i.outputs, i.output_count),
+                exact: copy(i.exact, i.exact_count),
+                map: copy(i.map, i.map_count),
+                wire_hash: Hash::from_raw(i.wire_hash),
+                recipe_hash: Hash::from_raw(i.recipe_hash),
+                binding_hash: Hash::from_raw(i.binding_hash),
+            }
         };
-        let raw_auth = auth.map(StripeAuth::to_raw);
-        let exec = Self::make_exec(ws, raw_auth.as_ref());
-        let mut rep: sys::lynx_error_report_t = unsafe { zeroed() };
-        rep.struct_size = size_of::<sys::lynx_error_report_t>() as u32;
-        check(unsafe { sys::lynx_correct(self.ptr.as_ptr(), &ec, &out_view, &mut rep, &exec) })?;
-        Ok(ErrorReport {
-            mode: rep.mode,
-            errors: rep.errors,
-            erasures: rep.erasures,
-            rank: rep.rank,
-            authenticated: rep.authenticated != 0,
-            error_nodes: NodeMask::from_raw(rep.error_nodes),
-            erased_nodes: NodeMask::from_raw(rep.erased_nodes),
+        Ok(Self {
+            plan,
+            handle,
+            info,
+            binding: i.binding_hash,
+            workspace_bytes: bytes,
+        })
+    }
+
+    pub fn io_info(&self) -> &IoInfo {
+        &self.info
+    }
+    pub fn sources(&self) -> &[SourceSlot] {
+        &self.info.sources
+    }
+    pub fn outputs(&self) -> &[Range] {
+        &self.info.outputs
+    }
+    /// Logical recipe hash. Rebinding can change the physical binding hash.
+    pub fn recipe(&self) -> Hash {
+        self.info.recipe_hash
+    }
+    pub fn logical_bytes(&self) -> u64 {
+        self.info.logical_bytes
+    }
+    pub fn physical_bytes(&self) -> u64 {
+        self.info.physical_bytes
+    }
+    pub fn workspace_bytes(&self) -> usize {
+        self.workspace_bytes
+    }
+
+    pub fn rebind_io(&self, policy: ReadPolicy) -> Result<Self> {
+        let io = policy.raw()?;
+        let mut sizes = sys::lynx_repair_sizes_t::default();
+        check(unsafe { sys::lynx_rebind_sizes(self.plan.ptr, self.handle.ptr, &io, &mut sizes) })?;
+        let storage = AlignedArena::new(sizes.storage_bytes)?;
+        let scratch = AlignedArena::new(sizes.scratch_bytes)?;
+        let mut handle = ScheduleHandle::default();
+        check(unsafe {
+            sys::lynx_rebind_io(
+                self.plan.ptr,
+                self.handle.ptr,
+                &io,
+                storage.ptr,
+                storage.len,
+                scratch.ptr,
+                scratch.len,
+                &mut handle.ptr,
+            )
+        })?;
+        handle.storage = Some(storage);
+        Self::new(self.plan, handle)
+    }
+
+    pub fn repair_into<T: AsRef<[u8]>, U: AsMut<[u8]>>(
+        &self,
+        sources: &[T],
+        outputs: &mut [U],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        if sources.len() != self.sources().len() {
+            return Err(SIZE);
+        }
+        self.repair(
+            |i, s| sized(sources[i].as_ref(), s.len as usize),
+            outputs,
+            ws,
+        )
+    }
+    /// Select scheduled source extents from whole shards, ignoring missing nodes.
+    pub fn repair_shards<T: AsRef<[u8]>, U: AsMut<[u8]>>(
+        &self,
+        shards: &[T],
+        outputs: &mut [U],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        if shards.len() != self.plan.n {
+            return Err(SIZE);
+        }
+        self.repair(
+            |_, s| {
+                let b = sized(shards[s.node as usize].as_ref(), self.plan.shard_bytes)?;
+                b.get(s.off as usize..(s.off + s.len) as usize).ok_or(SIZE)
+            },
+            outputs,
+            ws,
+        )
+    }
+    fn repair<'b, U: AsMut<[u8]>>(
+        &self,
+        source: impl Fn(usize, &SourceSlot) -> Result<&'b [u8]>,
+        outputs: &mut [U],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let mut inputs = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let mut dests = [MaybeUninit::uninit(); sys::LYNX_MAX_NODES];
+        let count = self.sources().len();
+        let inputs = fill(
+            &mut inputs,
+            self.sources().iter().enumerate(),
+            count,
+            |(i, s)| Ok(ro(source(i, s)?)),
+        )?;
+        let dests = fill(
+            &mut dests,
+            outputs.iter_mut().enumerate(),
+            self.outputs().len(),
+            |(i, out)| {
+                let b = out.as_mut();
+                if b.len() != self.outputs()[i].len as usize {
+                    return Err(SIZE);
+                }
+                Ok(sys::lynx_rw_t {
+                    data: slice_mut_ptr(b).cast(),
+                    bytes: b.len(),
+                })
+            },
+        )?;
+        let input = sys::lynx_in_t {
+            space: sys::LYNX_SOURCE_SLOTS,
+            binding: &self.binding,
+            buffers: inputs,
+            count,
+            ..Default::default()
+        };
+        let output = sys::lynx_out_t {
+            buffers: dests,
+            count: outputs.len(),
+            ..Default::default()
+        };
+        let x = self.plan.exec(ws, self.workspace_bytes, None)?;
+        check(unsafe {
+            sys::lynx_repair_from_slices(self.plan.ptr, self.handle.ptr, &input, &output, &x)
+        })
+    }
+
+    pub fn repair_flat(
+        &self,
+        src: &[u8],
+        input: &[Piece],
+        dst: &mut [u8],
+        output: &[Piece],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        let io = sys::lynx_flat_io_t {
+            space: sys::LYNX_SOURCE_SLOTS,
+            binding: &self.binding,
+            src_data: slice_ptr(src).cast(),
+            src_bytes: src.len(),
+            input_pieces: slice_ptr(input),
+            input_piece_count: input.len(),
+            dst_data: slice_mut_ptr(dst).cast(),
+            dst_bytes: dst.len(),
+            output_pieces: slice_ptr(output),
+            output_piece_count: output.len(),
+            ..Default::default()
+        };
+        let bytes = self.plan.need(
+            sys::LYNX_OP_REPAIR,
+            self.handle.ptr,
+            None,
+            2 + input.len() + output.len(),
+        )?;
+        let x = self.plan.exec(ws, bytes, None)?;
+        check(unsafe {
+            sys::lynx_repair_flat(
+                self.plan.ptr,
+                self.handle.ptr,
+                &io,
+                x.workspace.data,
+                x.workspace.bytes,
+                &x,
+            )
         })
     }
 }
@@ -1710,9 +1377,12 @@ mod tests {
 
         // 1. Minimum-I/O single-node repair via slice schedule AND via lynx_repair_flat!
         let sched1 = plan
-            .plan_repair(&[single_missing], &[single_missing], RepairMode::Auto)
-            .unwrap_or_else(|e| panic!("{name}: plan_repair single: {e}"));
-        let io1 = sched1.io_info().unwrap();
+            .prepare_repair(
+                &RepairRequest::new(&[single_missing], &[single_missing]).unwrap(),
+                ReadPolicy::Exact,
+            )
+            .unwrap_or_else(|e| panic!("{name}: prepare_repair single: {e}"));
+        let io1 = sched1.io_info();
         if expect_sub_k_io {
             let full_rs = (k as u64) * (s as u64);
             let phys_cap = if s >= 16384 || cfg.l > 0 {
@@ -1732,7 +1402,8 @@ mod tests {
         }
 
         let mut recovered = vec![vec![0xCCu8; s]];
-        plan.repair_shards(&sched1, &shards, &mut recovered, &mut ws)
+        sched1
+            .repair_shards(&shards, &mut recovered, &mut ws)
             .unwrap_or_else(|e| panic!("{name}: repair_shards single: {e}"));
         assert_eq!(
             recovered[0], shards[single_missing as usize],
@@ -1769,7 +1440,8 @@ mod tests {
             buffer_off: 0,
             len: s as u64,
         }];
-        plan.repair_flat(&sched1, &flat_src, &in_pcs, &mut flat_dst, &out_pcs, &mut ws)
+        sched1
+            .repair_flat(&flat_src, &in_pcs, &mut flat_dst, &out_pcs, &mut ws)
             .unwrap_or_else(|e| panic!("{name}: repair_flat: {e}"));
         assert_eq!(
             flat_dst, shards[single_missing as usize],
@@ -1778,10 +1450,14 @@ mod tests {
 
         // 2. Multi-erasure repair check.
         let sched_m = plan
-            .plan_repair(multi_missing, multi_missing, RepairMode::Auto)
-            .unwrap_or_else(|e| panic!("{name}: plan_repair multi: {e}"));
+            .prepare_repair(
+                &RepairRequest::new(multi_missing, multi_missing).unwrap(),
+                ReadPolicy::Exact,
+            )
+            .unwrap_or_else(|e| panic!("{name}: prepare_repair multi: {e}"));
         let mut rec_m: Vec<Vec<u8>> = (0..multi_missing.len()).map(|_| vec![0xAAu8; s]).collect();
-        plan.repair_shards(&sched_m, &shards, &mut rec_m, &mut ws)
+        sched_m
+            .repair_shards(&shards, &mut rec_m, &mut ws)
             .unwrap_or_else(|e| panic!("{name}: repair_shards multi: {e}"));
         for (idx, &node) in multi_missing.iter().enumerate() {
             assert_eq!(
@@ -1790,16 +1466,7 @@ mod tests {
             );
         }
 
-        // 3. Scrub schedule check (v1.0 returns LYNX_UNSUPPORTED or executes cleanly if implemented).
-        match plan.plan_scrub(ScrubMode::Full, 0) {
-            Ok(scrub_sched) => {
-                let sres = plan.scrub_shards(&scrub_sched, &shards, &mut ws).unwrap();
-                assert!(sres.passed, "{name}: full scrub failed");
-            }
-            Err(e) => assert_eq!(e.code(), sys::LYNX_UNSUPPORTED, "{name}: unexpected plan_scrub err {e}"),
-        }
-
-        // 4. 1-bit silent corruption locate + transactional correct (when supported).
+        // 3. 1-bit silent corruption locate + transactional correct (when supported).
         if let Some(bad_node) = test_ec_corrupt_node {
             if (info.caps & sys::LYNX_CAP_BDD) != 0 {
                 let mut corrupted = shards.clone();
@@ -1810,6 +1477,7 @@ mod tests {
                     .locate(
                         EcMode::BoundedDistance,
                         NodeMask::empty(),
+                        MAX_RADIUS,
                         &corrupted,
                         Some(auth),
                         &mut ws,
@@ -1820,9 +1488,10 @@ mod tests {
                 assert!(loc.authenticated);
 
                 let cor = plan
-                    .correct(
+                    .correct_errors(
                         EcMode::BoundedDistance,
                         NodeMask::empty(),
+                        MAX_RADIUS,
                         &mut corrupted,
                         Some(auth),
                         &mut ws,
@@ -1849,7 +1518,7 @@ mod tests {
         }
 
         // Invalid geometry rejected cleanly with typed error.
-        let bad = Config::clay_shared16(0, 4, 4096);
+        let bad = Config::clay4(0, 4096);
         let err = Plan::new(&bad, Isa::Auto).err().expect("expected error");
         assert_ne!(err.code(), sys::LYNX_SUCCESS);
         assert!(!err.name().is_empty());
@@ -1859,7 +1528,7 @@ mod tests {
     fn winner_clay101_shared16_10_4() {
         run_winner_roundtrip(
             "Clay101 Shared16 10+4",
-            Config::clay_shared16(10, 4, 65536),
+            Config::clay4(10, 65536),
             0,
             &[0, 3, 7, 12],
             true,
@@ -1871,7 +1540,7 @@ mod tests {
     fn winner_shared16_r6_10_6() {
         run_winner_roundtrip(
             "Shared16-r6 10+6",
-            Config::shared16_r6(10, 65536),
+            Config::shared6(10, 65536),
             12,
             &[3, 6, 7, 10, 12, 13],
             true,
@@ -1884,7 +1553,7 @@ mod tests {
         for &sb in &[2048u64, 6144] {
             run_winner_roundtrip(
                 "Shared16-r6 non-4K",
-                Config::shared16_r6(10, sb),
+                Config::shared6(10, sb),
                 0,
                 &[1, 10],
                 true,
@@ -1894,7 +1563,7 @@ mod tests {
         for &sb in &[4608u64, 5120, 6144, 33280, 65024, 66048] {
             run_winner_roundtrip(
                 "Flat64-r6 non-4K",
-                Config::flat64_r6(10, sb),
+                Config::flat6(10, sb),
                 1,
                 &[0, 5],
                 true,
@@ -1907,7 +1576,7 @@ mod tests {
     fn winner_flat64_r6_10_6() {
         run_winner_roundtrip(
             "Flat64-r6 10+6",
-            Config::flat64_r6(10, 32768),
+            Config::flat6(10, 32768),
             3,
             &[0, 1, 2, 5, 6, 7],
             true,
@@ -1919,7 +1588,7 @@ mod tests {
     fn winner_cyc230_flat_t16_64_16() {
         run_winner_roundtrip(
             "Cyc230 Flat-T16 64+16",
-            Config::transpose_flat_t16(64, 16, 65536),
+            Config::wide16(65536),
             0,
             &[0, 17, 45, 70],
             true,
@@ -1931,7 +1600,7 @@ mod tests {
     fn winner_lrc300_mr_sumrank_12_2_2() {
         run_winner_roundtrip(
             "LRC300 MR-SumRank (12,2,2)",
-            Config::lrc_mr_sumrank(12, 2, 2, 4096),
+            Config::lrc_mr(12, 2, 2, 4096),
             0,
             &[1, 8, 14],
             true,
@@ -1953,10 +1622,7 @@ mod tests {
 
     #[test]
     fn p0_r2_2_truncated_and_empty_helpers_rejected() {
-        let cfgs = [
-            Config::shared16_r6(10, 6144),
-            Config::flat64_r6(10, 6144),
-        ];
+        let cfgs = [Config::shared6(10, 6144), Config::flat6(10, 6144)];
         let loss_cases: [&[u32]; 3] = [&[0], &[0, 5], &[0, 1, 2, 5, 10, 13]];
         for cfg in &cfgs {
             let plan = Plan::new(cfg, Isa::Auto).unwrap();
@@ -1964,7 +1630,13 @@ mod tests {
             let n = plan.total_shards();
             let sb = plan.shard_bytes();
             let mut shards: Vec<Vec<u8>> = (0..n)
-                .map(|i| if i < k { fill_pattern(i + 3, sb) } else { vec![0u8; sb] })
+                .map(|i| {
+                    if i < k {
+                        fill_pattern(i + 3, sb)
+                    } else {
+                        vec![0u8; sb]
+                    }
+                })
                 .collect();
             let mut ws = Workspace::new();
             {
@@ -1973,8 +1645,13 @@ mod tests {
             }
 
             for erased in &loss_cases {
-                let sched = plan.plan_repair(erased, erased, RepairMode::Auto).unwrap();
-                let info = sched.io_info().unwrap();
+                let sched = plan
+                    .prepare_repair(
+                        &RepairRequest::new(erased, erased).unwrap(),
+                        ReadPolicy::Exact,
+                    )
+                    .unwrap();
+                let info = sched.io_info();
                 assert!(!info.sources.is_empty());
                 let helper_node = info.sources[0].node as usize;
 
@@ -1989,13 +1666,17 @@ mod tests {
                     if bad_len > sb {
                         bad[helper_node].push(0u8);
                     }
-                    let mut outputs: Vec<Vec<u8>> = (0..erased.len()).map(|_| vec![0xA5u8; sb]).collect();
-                    let err = plan
-                        .repair_shards(&sched, &bad, &mut outputs, &mut ws)
+                    let mut outputs: Vec<Vec<u8>> =
+                        (0..erased.len()).map(|_| vec![0xA5u8; sb]).collect();
+                    let err = sched
+                        .repair_shards(&bad, &mut outputs, &mut ws)
                         .expect_err("expected LYNX_INVALID_SIZE on malformed participating helper");
                     assert_eq!(err.code(), sys::LYNX_INVALID_SIZE);
                     for out in &outputs {
-                        assert!(out.iter().all(|&b| b == 0xA5u8), "outputs mutated on helper validation error");
+                        assert!(
+                            out.iter().all(|&b| b == 0xA5u8),
+                            "outputs mutated on helper validation error"
+                        );
                     }
                 }
             }
@@ -2005,9 +1686,9 @@ mod tests {
     #[test]
     fn p0_r2_2_sector_4096_rounded_tail_positive() {
         let cfgs = [
-            Config::shared16_r6(10, 6144),
-            Config::flat64_r6(10, 4608),
-            Config::flat64_r6(10, 6144),
+            Config::shared6(10, 6144),
+            Config::flat6(10, 4608),
+            Config::flat6(10, 6144),
         ];
         let loss_cases: [&[u32]; 2] = [&[0], &[0, 1]];
         for cfg in &cfgs {
@@ -2016,7 +1697,13 @@ mod tests {
             let n = plan.total_shards();
             let sb = plan.shard_bytes();
             let mut shards: Vec<Vec<u8>> = (0..n)
-                .map(|i| if i < k { fill_pattern(i + 29, sb) } else { vec![0u8; sb] })
+                .map(|i| {
+                    if i < k {
+                        fill_pattern(i + 29, sb)
+                    } else {
+                        vec![0u8; sb]
+                    }
+                })
                 .collect();
             let mut ws = Workspace::new();
             {
@@ -2025,22 +1712,161 @@ mod tests {
             }
 
             for erased in &loss_cases {
-                let sched = plan.plan_repair_sector(erased, erased, RepairMode::Auto, 4096).unwrap();
-                let info = sched.io_info().unwrap();
+                let sched = plan
+                    .prepare_repair(
+                        &RepairRequest::new(erased, erased).unwrap(),
+                        ReadPolicy::Device(4096),
+                    )
+                    .unwrap();
+                let info = sched.io_info();
                 assert!(
-                    info.sources.iter().any(|s| (s.off + s.len) as usize > sb),
-                    "expected sector_bytes=4096 schedule to cross shard_bytes={sb}"
+                    info.sources.iter().all(|s| (s.off + s.len) as usize <= sb
+                        && s.off % (sb & sb.wrapping_neg()).min(4096) as u64 == 0),
+                    "expected sector_bytes=4096 schedule to stay inside shard_bytes={sb}"
                 );
                 let mut partial = shards.clone();
                 for &e in *erased {
                     partial[e as usize].clear();
                 }
-                let mut outputs: Vec<Vec<u8>> = (0..erased.len()).map(|_| vec![0xEEu8; sb]).collect();
-                plan.repair_shards(&sched, &partial, &mut outputs, &mut ws).unwrap();
+                let mut outputs: Vec<Vec<u8>> =
+                    (0..erased.len()).map(|_| vec![0xEEu8; sb]).collect();
+                sched
+                    .repair_shards(&partial, &mut outputs, &mut ws)
+                    .unwrap();
                 for (idx, &e) in erased.iter().enumerate() {
                     assert_eq!(outputs[idx], shards[e as usize]);
                 }
             }
         }
+    }
+
+    #[test]
+    fn invalid_nodes_and_empty_slices() {
+        for node in [300, u32::MAX] {
+            assert_eq!(NodeMask::try_from_nodes(&[0, node]), Err(INVALID));
+            assert_eq!(RepairRequest::new(&[0, node], &[0]).unwrap_err(), INVALID);
+        }
+        assert!(slice_ptr::<Piece>(&[]).is_null());
+        assert!(slice_mut_ptr::<u8>(&mut []).is_null());
+        xor_diff(&[], &[], &mut []).unwrap();
+        let plan = Plan::new(&Config::lrc_mr(12, 2, 2, 64), Isa::Auto).unwrap();
+        let mut ws = Workspace::new();
+        let schedule = plan
+            .prepare_repair(&RepairRequest::new(&[0], &[0]).unwrap(), ReadPolicy::Exact)
+            .unwrap();
+        assert!(schedule
+            .repair_flat(&[], &[], &mut [], &[], &mut ws)
+            .is_err());
+        assert!(plan
+            .encode::<Vec<u8>, Vec<u8>>(&[], &mut [], &mut ws)
+            .is_err());
+    }
+    #[test]
+    fn exact_reads_and_rebind() {
+        let cfg = Config::lrc_mr(12, 2, 2, 64);
+        assert_eq!(cfg.round_shard_bytes(63).unwrap(), 64);
+        let plan = Plan::new(&cfg, Isa::Auto).unwrap();
+        assert_eq!(plan.plane_info(0, 0).unwrap().length, 64);
+        let schedule = plan
+            .prepare_repair(&RepairRequest::new(&[0], &[0]).unwrap(), ReadPolicy::Exact)
+            .unwrap();
+        assert_eq!(
+            (schedule.logical_bytes(), schedule.physical_bytes()),
+            (384, 384)
+        );
+        let rebound = schedule.rebind_io(ReadPolicy::Device(4096)).unwrap();
+        assert_eq!(rebound.recipe(), schedule.recipe());
+        assert!(schedule.rebind_io(ReadPolicy::Device(0)).is_err());
+        let mut ws = Workspace::new();
+        let mut shards = vec![vec![0; 64]; 16];
+        shards[0].fill(3);
+        let (d, p) = shards.split_at_mut(12);
+        plan.encode(d, p, &mut ws).unwrap();
+        for s in [&schedule, &rebound] {
+            let src: Vec<_> = s
+                .sources()
+                .iter()
+                .map(|r| &shards[r.node as usize])
+                .collect();
+            let mut out = [[0u8; 64]];
+            s.repair_into(&src, &mut out, &mut ws).unwrap();
+            assert_eq!(out[0].as_slice(), shards[0]);
+        }
+    }
+    #[test]
+    fn rebind_changes_only_physical_reads() {
+        let plan = Plan::new(&Config::shared6(10, 4096), Isa::Auto).unwrap();
+        let req = RepairRequest::new(&[0], &[0]).unwrap();
+        let exact = plan.prepare_repair(&req, ReadPolicy::Exact).unwrap();
+        let device = exact.rebind_io(ReadPolicy::Device(4096)).unwrap();
+        assert_eq!(exact.logical_bytes(), exact.physical_bytes());
+        assert!(device.physical_bytes() > exact.physical_bytes());
+        assert_eq!(device.logical_bytes(), exact.logical_bytes());
+        assert_eq!(device.recipe(), exact.recipe());
+        assert_ne!(device.io_info().binding_hash, exact.io_info().binding_hash);
+        assert!(device
+            .sources()
+            .iter()
+            .all(|s| s.off % 4096 == 0 && s.len % 4096 == 0));
+    }
+
+    #[test]
+    fn workers_and_error_budget() {
+        let cfg = Config::shared6(10, 262144);
+        let serial = Plan::new(&cfg, Isa::Auto).unwrap();
+        let mt = Plan::from_wire(&serial.info().unwrap().wire, Isa::Auto)
+            .unwrap()
+            .with_workers(4)
+            .unwrap();
+        let mut ws = Workspace::new();
+        let mut shards: Vec<_> = (0..16).map(|i| fill_pattern(i, 262144)).collect();
+        let (d, p) = shards.split_at_mut(10);
+        serial.encode(d, p, &mut ws).unwrap();
+        let mut got = vec![vec![0; 262144]; 6];
+        mt.encode(d, &mut got, &mut ws).unwrap();
+        assert_eq!(p, got);
+        mt.verify(&shards, None, &mut ws).unwrap();
+        let req = RepairRequest::new(&[0], &[0]).unwrap();
+        let sched = mt.prepare_repair(&req, ReadPolicy::Exact).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut local = Workspace::new();
+                    let mut out = vec![vec![0; mt.shard_bytes()]];
+                    sched.repair_shards(&shards, &mut out, &mut local).unwrap();
+                    assert_eq!(out[0], shards[0]);
+                });
+            }
+        });
+        let expected = shards.clone();
+        shards[0].fill(0);
+        mt.recover_erasures(
+            NodeMask::try_from_nodes(&[0]).unwrap(),
+            &mut shards,
+            &mut ws,
+        )
+        .unwrap();
+        assert_eq!(shards, expected);
+        shards[1][7] ^= 1;
+        assert!(mt
+            .correct_errors(
+                EcMode::BoundedDistance,
+                NodeMask::empty(),
+                0,
+                &mut shards,
+                None,
+                &mut ws
+            )
+            .is_err());
+        mt.correct_errors(
+            EcMode::BoundedDistance,
+            NodeMask::empty(),
+            MAX_RADIUS,
+            &mut shards,
+            None,
+            &mut ws,
+        )
+        .unwrap();
+        assert_eq!(shards, expected);
     }
 }

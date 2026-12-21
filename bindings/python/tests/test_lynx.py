@@ -39,7 +39,7 @@ class TestLynxBindings(unittest.TestCase):
             plan.verify(shards, auth=auth, ws=ws)
 
             # 1. Sub-K minimum-I/O single-node repair (both repair_shards and repair_flat)
-            with plan.plan_repair([single_lost], [single_lost]) as sched:
+            with plan.prepare_repair(lynx.RepairRequest([single_lost], [single_lost])) as sched:
                 with self.assertRaises(lynx.LynxError):
                     plan.close()
                 io = sched.io_info()
@@ -48,15 +48,15 @@ class TestLynxBindings(unittest.TestCase):
                 self.assertLess(io.logical_bytes, full_rs, f"{name}: logical I/O not sub-K")
                 self.assertLess(io.physical_bytes, phys_cap, f"{name}: physical I/O not sub-K")
 
-                rec = plan.repair_shards(sched, shards, ws=ws)
+                rec = sched.repair_shards(shards, ws=ws)
                 self.assertEqual(rec[0], shards[single_lost], f"{name}: repair_shards mismatch")
 
-                rec_flat = plan.repair_flat(sched, shards, ws=ws)
+                rec_flat = sched.repair_flat(shards, ws=ws)
                 self.assertEqual(rec_flat[0], shards[single_lost], f"{name}: repair_flat mismatch")
 
             # 2. Multi-erasure repair
-            with plan.plan_repair(multi_lost, multi_lost) as sched_m:
-                rec_m = plan.repair_shards(sched_m, shards, ws=ws)
+            with plan.prepare_repair(lynx.RepairRequest(multi_lost, multi_lost)) as sched_m:
+                rec_m = sched_m.repair_shards(shards, ws=ws)
                 for got, node in zip(rec_m, multi_lost):
                     self.assertEqual(got, shards[node], f"{name}: multi repair mismatch at {node}")
 
@@ -67,12 +67,12 @@ class TestLynxBindings(unittest.TestCase):
                 with self.assertRaises(lynx.LynxError):
                     plan.verify(corrupted, auth=auth, ws=ws)
 
-                loc = plan.locate(lynx.EcMode.BOUNDED_DISTANCE, corrupted, auth=auth, ws=ws)
+                loc = plan.locate(lynx.EcMode.BOUNDED_DISTANCE, corrupted, auth=auth, error_budget=lynx.MAX_RADIUS, ws=ws)
                 self.assertEqual(loc.errors, 1)
                 self.assertIn(corrupt_node, loc.error_nodes)
                 self.assertTrue(loc.authenticated)
 
-                cor = plan.correct(lynx.EcMode.BOUNDED_DISTANCE, corrupted, auth=auth, ws=ws)
+                cor = plan.correct_errors(lynx.EcMode.BOUNDED_DISTANCE, corrupted, auth=auth, error_budget=lynx.MAX_RADIUS, ws=ws)
                 self.assertEqual(cor.errors, 1)
                 self.assertIn(corrupt_node, cor.error_nodes)
                 self.assertEqual(corrupted, shards)
@@ -86,36 +86,36 @@ class TestLynxBindings(unittest.TestCase):
         diff = lynx.xor_diff(a, b)
         self.assertEqual(diff, bytes(x ^ y for x, y in zip(a, b)))
 
-        plan = lynx.Plan(lynx.Config.lrc_mr_sumrank(12, 2, 2, 4096))
+        plan = lynx.Plan(lynx.Config.lrc_mr(12, groups=2, globals=2, shard_bytes=4096))
         plan.close()
         with self.assertRaises(RuntimeError):
             plan.info()
 
     def test_winner_clay101_shared16_10_4(self) -> None:
-        self._run_winner("Clay101 Shared16 10+4", lynx.Config.clay_shared16(10, 4, 65536), 0, (0, 3, 7, 12), 2)
+        self._run_winner("Clay101 Shared16 10+4", lynx.Config.clay4(10, 65536), 0, (0, 3, 7, 12), 2)
 
     def test_winner_shared16_r6_10_6(self) -> None:
-        self._run_winner("Shared16-r6 10+6", lynx.Config.shared16_r6(10, 65536), 12, (3, 6, 7, 10, 12, 13), 2)
+        self._run_winner("Shared16-r6 10+6", lynx.Config.shared6(10, 65536), 12, (3, 6, 7, 10, 12, 13), 2)
 
     def test_non_4k_shard_bytes_r6(self) -> None:
         for sb in (2048, 6144):
-            self._run_winner(f"Shared16-r6 {sb}B", lynx.Config.shared16_r6(10, sb), 0, (1, 10), None)
+            self._run_winner(f"Shared16-r6 {sb}B", lynx.Config.shared6(10, sb), 0, (1, 10), None)
         for sb in (4608, 5120, 6144, 33280, 65024, 66048):
-            self._run_winner(f"Flat64-r6 {sb}B", lynx.Config.flat64_r6(10, sb), 1, (0, 5), None)
+            self._run_winner(f"Flat64-r6 {sb}B", lynx.Config.flat6(10, sb), 1, (0, 5), None)
 
     def test_winner_flat64_r6_10_6(self) -> None:
-        self._run_winner("Flat64-r6 10+6", lynx.Config.flat64_r6(10, 32768), 3, (0, 1, 2, 5, 6, 7), 4)
+        self._run_winner("Flat64-r6 10+6", lynx.Config.flat6(10, 32768), 3, (0, 1, 2, 5, 6, 7), 4)
 
     def test_winner_cyc230_flat_t16_64_16(self) -> None:
-        self._run_winner("Cyc230 Flat-T16 64+16", lynx.Config.transpose_flat_t16(64, 16, 65536), 0, (0, 17, 45, 70), None)
+        self._run_winner("Cyc230 Flat-T16 64+16", lynx.Config.wide16(65536), 0, (0, 17, 45, 70), None)
 
     def test_winner_lrc300_mr_sumrank_12_2_2(self) -> None:
-        self._run_winner("LRC300 MR-SumRank (12,2,2)", lynx.Config.lrc_mr_sumrank(12, 2, 2, 4096), 0, (1, 8, 14), 3)
+        self._run_winner("LRC300 MR-SumRank (12,2,2)", lynx.Config.lrc_mr(12, groups=2, globals=2, shard_bytes=4096), 0, (1, 8, 14), 3)
 
     def test_winner_lrc301_cauchy_12_2_2(self) -> None:
-        self._run_winner("LRC301 Cauchy (12,2,2)", lynx.Config.lrc_cauchy(12, 2, 2, 4096), 0, (0, 7, 15), 4)
+        self._run_winner("LRC301 Cauchy (12,2,2)", lynx.Config.lrc_cauchy(12, groups=2, globals=2, shard_bytes=4096), 0, (0, 7, 15), 4)
 
-    def test_ffi_all_30_status_codes(self) -> None:
+    def test_ffi_all_25_status_codes(self) -> None:
         from lynx import _ffi
 
         expected = {
@@ -140,15 +140,10 @@ class TestLynxBindings(unittest.TestCase):
             "LYNX_INTEGRITY_FAILURE": -18,
             "LYNX_OUT_OF_MEMORY": -19,
             "LYNX_INTERNAL_ERROR": -20,
-            "LYNX_ABI_MISMATCH": -21,
             "LYNX_AUTH_REQUIRED": -22,
-            "LYNX_BYZANTINE_HELPER_DETECTED": -23,
             "LYNX_STALE": -24,
             "LYNX_DUPLICATE": -25,
             "LYNX_BAD_STATE": -26,
-            "LYNX_BAD_RECIPE": -27,
-            "LYNX_AMBIGUOUS": -28,
-            "LYNX_SEARCH_LIMIT": -29,
         }
         lib = _ffi.load_lib()
         for name, val in expected.items():
@@ -161,8 +156,8 @@ class TestLynxBindings(unittest.TestCase):
         from lynx import _ffi
 
         cfgs = (
-            lynx.Config.shared16_r6(10, 6144),
-            lynx.Config.flat64_r6(10, 6144),
+            lynx.Config.shared6(10, 6144),
+            lynx.Config.flat6(10, 6144),
         )
         loss_cases = (
             (0,),
@@ -176,7 +171,7 @@ class TestLynxBindings(unittest.TestCase):
                 shards = [bytes(x) for x in (data + par)]
 
                 for erased in loss_cases:
-                    with plan.plan_repair(erased, erased) as sched:
+                    with plan.prepare_repair(lynx.RepairRequest(erased, erased)) as sched:
                         io = sched.io_info()
                         self.assertGreater(len(io.sources), 0)
                         helper_node = io.sources[0].node
@@ -185,8 +180,8 @@ class TestLynxBindings(unittest.TestCase):
                         valid_partial = list(shards)
                         for e in erased:
                             valid_partial[e] = b""
-                        rec_s = plan.repair_shards(sched, valid_partial, ws=ws)
-                        rec_f = plan.repair_flat(sched, valid_partial, ws=ws)
+                        rec_s = sched.repair_shards(valid_partial, ws=ws)
+                        rec_f = sched.repair_flat(valid_partial, ws=ws)
                         for idx, e in enumerate(erased):
                             self.assertEqual(bytes(rec_s[idx]), shards[e])
                             self.assertEqual(bytes(rec_f[idx]), shards[e])
@@ -196,17 +191,17 @@ class TestLynxBindings(unittest.TestCase):
                             bad = list(valid_partial)
                             bad[helper_node] = bad_bytes
                             with self.assertRaises(lynx.LynxError) as ctx_s:
-                                plan.repair_shards(sched, bad, ws=ws)
+                                sched.repair_shards(bad, ws=ws)
                             self.assertEqual(ctx_s.exception.code, _ffi.LYNX_INVALID_SIZE)
                             with self.assertRaises(lynx.LynxError) as ctx_f:
-                                plan.repair_flat(sched, bad, ws=ws)
+                                sched.repair_flat(bad, ws=ws)
                             self.assertEqual(ctx_f.exception.code, _ffi.LYNX_INVALID_SIZE)
 
     def test_p0_r2_2_sector_4096_rounded_tail_positive(self) -> None:
         cfgs = (
-            lynx.Config.shared16_r6(10, 6144),
-            lynx.Config.flat64_r6(10, 4608),
-            lynx.Config.flat64_r6(10, 6144),
+            lynx.Config.shared6(10, 6144),
+            lynx.Config.flat6(10, 4608),
+            lynx.Config.flat6(10, 6144),
         )
         for cfg in cfgs:
             with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
@@ -216,16 +211,16 @@ class TestLynxBindings(unittest.TestCase):
                 shards = [bytes(x) for x in (data + par)]
 
                 for erased in ((0,), (0, 1)):
-                    with plan.plan_repair(erased, erased, sector_bytes=4096) as sched:
+                    with plan.prepare_repair(lynx.RepairRequest(erased, erased), lynx.DeviceReads(4096)) as sched:
                         io = sched.io_info()
                         crossed = any((src.off + src.length) > sb for src in io.sources)
-                        self.assertTrue(crossed)
+                        self.assertFalse(crossed)
 
                         partial = list(shards)
                         for e in erased:
                             partial[e] = b""
-                        rec_s = plan.repair_shards(sched, partial, ws=ws)
-                        rec_f = plan.repair_flat(sched, partial, ws=ws)
+                        rec_s = sched.repair_shards(partial, ws=ws)
+                        rec_f = sched.repair_flat(partial, ws=ws)
                         for idx, e in enumerate(erased):
                             self.assertEqual(bytes(rec_s[idx]), shards[e])
                             self.assertEqual(bytes(rec_f[idx]), shards[e])
@@ -233,11 +228,11 @@ class TestLynxBindings(unittest.TestCase):
     def test_multithreaded_shared_plan_schedule_and_workspace_safety(self) -> None:
         from lynx import _ffi
 
-        cfg_small = lynx.Config.shared16_r6(10, 4096)
-        cfg_large = lynx.Config.shared16_r6(10, 65536)
+        cfg_small = lynx.Config.shared6(10, 4096)
+        cfg_large = lynx.Config.shared6(10, 65536)
         with (
             lynx.Plan(cfg_small) as plan_s,
-            lynx.Plan(cfg_large) as plan_l,
+            lynx.Plan(cfg_large, workers=4) as plan_l,
             lynx.Workspace(0) as shared_ws,
         ):
             data_s = [make_shard(i + 1, 4096) for i in range(10)]
@@ -249,15 +244,16 @@ class TestLynxBindings(unittest.TestCase):
             shards_l = [bytes(x) for x in (data_l + par_l)]
 
             with (
-                plan_s.plan_repair((0, 5), (0, 5)) as sched_s,
-                plan_l.plan_repair((2, 11), (2, 11)) as sched_l,
+                plan_s.prepare_repair(lynx.RepairRequest((0, 5), (0, 5))) as sched_s,
+                plan_l.prepare_repair(lynx.RepairRequest((2, 11), (2, 11))) as sched_l,
             ):
                 # Cross-plan schedule misuse rejected cleanly
                 with self.assertRaises(lynx.LynxError) as ctx_cross:
-                    plan_s.repair_shards(sched_l, shards_s, ws=shared_ws)
+                    with sched_l._pin(expected_parent=plan_s):
+                        self.fail("accepted foreign plan")
                 self.assertEqual(ctx_cross.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
-                # In-flight pin prevents Plan.close() and RepairSchedule.close() from UAF
+                # In-flight pin prevents Plan.close() and Schedule.close() from UAF
                 with plan_l._pin(), sched_l._pin(expected_parent=plan_l):
                     with self.assertRaises(lynx.LynxError) as ctx_pc:
                         plan_l.close()
@@ -277,11 +273,11 @@ class TestLynxBindings(unittest.TestCase):
                             if ((tid + it) & 1) == 0:
                                 p = plan_s.encode(data_s, ws=shared_ws)
                                 self.assertEqual([bytes(x) for x in p], shards_s[10:])
-                                rec = plan_s.repair_shards(sched_s, shards_s, ws=shared_ws)
+                                rec = sched_s.repair_shards(shards_s, ws=shared_ws)
                                 self.assertEqual(bytes(rec[0]), shards_s[0])
                                 self.assertEqual(bytes(rec[1]), shards_s[5])
                             else:
-                                rec_l = plan_l.repair_flat(sched_l, shards_l, ws=shared_ws)
+                                rec_l = sched_l.repair_flat(shards_l, ws=shared_ws)
                                 self.assertEqual(bytes(rec_l[0]), shards_l[2])
                                 self.assertEqual(bytes(rec_l[1]), shards_l[11])
                                 plan_l.verify(shards_l, ws=shared_ws)
@@ -303,9 +299,9 @@ class TestLynxBindings(unittest.TestCase):
     def test_ownership_copy_narrowing_buffer_release_and_fork(self) -> None:
         from lynx import _ffi
 
-        cfg = lynx.Config.shared16_r6(10, 4096)
+        cfg = lynx.Config.shared6(10, 4096)
         with lynx.Plan(cfg) as plan, lynx.Workspace(4096) as ws:
-            with plan.plan_repair((0,), (0,)) as sched:
+            with plan.prepare_repair(lynx.RepairRequest((0,), (0,))) as sched:
                 for obj in (plan, ws, sched):
                     with self.assertRaises(TypeError):
                         copy.copy(obj)
@@ -316,15 +312,15 @@ class TestLynxBindings(unittest.TestCase):
 
             # Reject ctypes 2**32 / 2**64 modular truncation, negative sizes, booleans, and out-of-range node indices
             with self.assertRaises(lynx.LynxError) as c_k:
-                lynx.describe(lynx.Config.shared16_r6(10 + (1 << 32), 4096))
+                lynx.describe(lynx.Config.shared6(10 + (1 << 32), 4096))
             self.assertEqual(c_k.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
             with self.assertRaises(lynx.LynxError) as c_sb:
-                lynx.describe(lynx.Config.shared16_r6(10, 4096 + (1 << 64)))
+                lynx.describe(lynx.Config.shared6(10, 4096 + (1 << 64)))
             self.assertEqual(c_sb.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
             with self.assertRaises(TypeError):
-                lynx.describe(lynx.Config.shared16_r6(True, 4096))  # type: ignore[arg-type]
+                lynx.describe(lynx.Config.shared6(True, 4096))  # type: ignore[arg-type]
 
             with self.assertRaises(lynx.LynxError) as c_ws:
                 ws.ensure(-1)
@@ -334,23 +330,23 @@ class TestLynxBindings(unittest.TestCase):
                 ws.ensure(True)  # type: ignore[arg-type]
 
             with self.assertRaises(lynx.LynxError) as c_mask_neg:
-                plan.plan_repair((-1,), (0,))
+                plan.prepare_repair(lynx.RepairRequest((-1,), (0,)))
             self.assertEqual(c_mask_neg.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
             with self.assertRaises(lynx.LynxError) as c_mask_hi:
-                plan.plan_repair((256,), (0,))
+                plan.prepare_repair(lynx.RepairRequest((256,), (0,)))
             self.assertEqual(c_mask_hi.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
             # Plan-scoped node masks must also reject indices >= plan.n (e.g. 16 and 255 on a 16-node plan)
             for oob_node in (plan.n, 255):
                 with self.assertRaises(lynx.LynxError) as c_oob1:
-                    plan.plan_repair((oob_node,), (0,))
+                    plan.prepare_repair(lynx.RepairRequest((oob_node,), (0,)))
                 self.assertEqual(c_oob1.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
                 with self.assertRaises(lynx.LynxError) as c_oob2:
-                    plan.locate(lynx.EcMode.BOUNDED_DISTANCE, [make_shard(i, 4096) for i in range(plan.n)], erased=(oob_node,), ws=ws)
+                    plan.locate(lynx.EcMode.BOUNDED_DISTANCE, [make_shard(i, 4096) for i in range(plan.n)], erased=(oob_node,), error_budget=lynx.MAX_RADIUS, ws=ws)
                 self.assertEqual(c_oob2.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
                 with self.assertRaises(lynx.LynxError) as c_oob3:
-                    plan.correct(lynx.EcMode.BOUNDED_DISTANCE, [make_shard(i, 4096) for i in range(plan.n)], erased=(oob_node,), ws=ws)
+                    plan.correct_errors(lynx.EcMode.BOUNDED_DISTANCE, [make_shard(i, 4096) for i in range(plan.n)], erased=(oob_node,), error_budget=lynx.MAX_RADIUS, ws=ws)
                 self.assertEqual(c_oob3.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
             # Reject 2**32 / 2**32+1 narrowing on ISA (describe, Plan, Plan.from_wire) and repair/locate/correct modes!
@@ -366,25 +362,25 @@ class TestLynxBindings(unittest.TestCase):
                     lynx.Plan.from_wire(wire_bytes, isa=bad_enum)  # type: ignore[arg-type]
                 self.assertEqual(e_w.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
                 with self.assertRaises(lynx.LynxError) as e_rm:
-                    plan.plan_repair((0,), (0,), mode=bad_enum)  # type: ignore[arg-type]
+                    plan.prepare_repair(lynx.RepairRequest((0,), (0,), method=bad_enum))  # type: ignore[arg-type]
                 self.assertEqual(e_rm.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
                 with self.assertRaises(lynx.LynxError) as e_lm:
-                    plan.locate(bad_enum, [make_shard(i, 4096) for i in range(plan.n)], ws=ws)  # type: ignore[arg-type]
+                    plan.locate(bad_enum, [make_shard(i, 4096) for i in range(plan.n)], error_budget=lynx.MAX_RADIUS, ws=ws)  # type: ignore[arg-type]
                 self.assertEqual(e_lm.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
                 with self.assertRaises(lynx.LynxError) as e_cm:
-                    plan.correct(bad_enum, [make_shard(i, 4096) for i in range(plan.n)], ws=ws)  # type: ignore[arg-type]
+                    plan.correct_errors(bad_enum, [make_shard(i, 4096) for i in range(plan.n)], error_budget=lynx.MAX_RADIUS, ws=ws)  # type: ignore[arg-type]
                 self.assertEqual(e_cm.exception.code, _ffi.LYNX_INVALID_ARGUMENT)
 
             with self.assertRaises(lynx.LynxError):
                 lynx.StripeAuth(1 << 64, 1, b"\x00" * 32)._to_c()
 
-            # Failed Plan.correct() must immediately release writable ctypes buffer exports on ALL shards (0..n-1)
+            # Failed Plan.correct_errors() must immediately release writable ctypes buffer exports on ALL shards (0..n-1)
             # even while the exception and its __traceback__ remain retained!
             bad_shards = [make_shard(i + 1, 2048) for i in range(plan.n)]  # wrong shard size -> LYNX_INVALID_SIZE
             caught: lynx.LynxError | None = None
             retained_tb = None
             try:
-                plan.correct(lynx.EcMode.BOUNDED_DISTANCE, bad_shards, ws=ws)
+                plan.correct_errors(lynx.EcMode.BOUNDED_DISTANCE, bad_shards, error_budget=lynx.MAX_RADIUS, ws=ws)
             except lynx.LynxError as exc:
                 caught = exc
                 retained_tb = exc.__traceback__
@@ -414,6 +410,100 @@ class TestLynxBindings(unittest.TestCase):
                     os._exit(ok)
                 _, status = os.waitpid(pid, 0)
                 self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
+
+
+    def test_exact_and_device_reads(self):
+        cfg = lynx.Config.lrc_mr(12, groups=2, globals=2, shard_bytes=64)
+        self.assertEqual(cfg.round_shard_bytes(63), 64)
+        with self.assertRaises(TypeError):
+            lynx.Config.lrc_mr(12, 2, 2, 64)
+        with self.assertRaises(TypeError):
+            lynx.Config.lrc_cauchy(12, 2, 2, 64)
+        with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
+            self.assertEqual(plan.plane_info(0, 0).length, 64)
+            data = [bytes(make_shard(i, 64)) for i in range(12)]
+            shards = data + plan.encode(data, ws)
+            req = lynx.RepairRequest([0], [0])
+            with plan.prepare_repair(req, lynx.ExactReads()) as sched:
+                self.assertEqual((sched.logical_bytes(), sched.physical_bytes()), (384, 384))
+                with sched.rebind_io(lynx.DeviceReads(4096)) as rebound:
+                    self.assertEqual(sched.recipe(), rebound.recipe())
+                    for s in (sched, rebound):
+                        src = [shards[r.node][r.off:r.off + r.length] for r in s.sources()]
+                        dst = [bytearray(r.length) for r in s.outputs()]
+                        s.repair_into(src, dst, ws)
+                        self.assertEqual(dst, [data[0]])
+            for size in (0, -1, 3, 1 << 32):
+                with self.assertRaises(lynx.LynxError):
+                    plan.prepare_repair(req, lynx.DeviceReads(size))
+            for n in (300, 0xffffffff):
+                with self.assertRaises(lynx.LynxError) as exc:
+                    plan.prepare_repair(lynx.RepairRequest([0, n], [0]))
+                self.assertEqual(exc.exception.code, -1)
+
+    def test_pin_release_with_retained_native_and_validation_errors(self):
+        with lynx.Plan(lynx.Config.shared6(10, 4096)) as plan:
+            data = [make_shard(i, 4096) for i in range(10)]
+            parity = plan.encode(data)
+            shards = data + parity
+            shards[0][17] ^= 1
+            try:
+                plan.correct_errors(lynx.EcMode.BOUNDED_DISTANCE, shards, error_budget=0)
+            except lynx.LynxError as exc:
+                self.assertIsNotNone(exc.__traceback__)
+                for b in shards:
+                    b.append(1)
+                    b.clear()
+            else:
+                self.fail("accepted corruption with zero budget")
+            data = [bytearray(4096) for _ in range(10)]
+            parity = [bytearray(4096) for _ in range(5)] + [bytearray(1)]
+            try:
+                plan.encode_into(data, parity)
+            except lynx.LynxError as exc:
+                self.assertEqual(exc.code, -2)
+                for b in data + parity:
+                    b.clear()
+            else:
+                self.fail("accepted short parity")
+            with plan.prepare_repair(lynx.RepairRequest([0], [0])) as sched:
+                sources = [bytearray(r.length) for r in sched.sources()]
+                with self.assertRaises(BufferError):
+                    sched.repair_into(sources, [bytes(4096)])
+                for b in sources:
+                    b.append(1)
+
+    def test_rebind_changes_only_physical_reads(self):
+        req = lynx.RepairRequest([0], [0])
+        with lynx.Plan(lynx.Config.shared6(10, 4096)) as p, p.prepare_repair(req) as exact:
+            with exact.rebind_io(lynx.DeviceReads(4096)) as device:
+                self.assertEqual(exact.logical_bytes(), exact.physical_bytes())
+                self.assertGreater(device.physical_bytes(), exact.physical_bytes())
+                self.assertEqual(device.logical_bytes(), exact.logical_bytes())
+                self.assertEqual(device.recipe(), exact.recipe())
+                self.assertNotEqual(device.io_info().binding_hash, exact.io_info().binding_hash)
+                for r in device.sources():
+                    self.assertEqual((r.off % 4096, r.length % 4096), (0, 0))
+
+    def test_workers_and_error_budget(self):
+        cfg = lynx.Config.shared6(10, 262144)
+        with lynx.Plan(cfg) as serial, lynx.Workspace() as ws:
+            data = [bytearray([i + 3]) * cfg.shard_bytes for i in range(10)]
+            expected = serial.encode(data, ws)
+            with lynx.Plan.from_wire(serial.info().wire, workers=4) as mt:
+                parity = mt.encode(data, ws)
+                self.assertEqual(expected, parity)
+                shards = data + parity
+                original = bytes(shards[0])
+                shards[0][:] = bytes(cfg.shard_bytes)
+                mt.recover_erasures(shards, [0], ws)
+                self.assertEqual(original, shards[0])
+                shards[0][8] ^= 1
+                with self.assertRaises(lynx.LynxError):
+                    mt.correct_errors(lynx.EcMode.BOUNDED_DISTANCE, shards, error_budget=0, ws=ws)
+                mt.correct_errors(lynx.EcMode.BOUNDED_DISTANCE, shards, error_budget=lynx.MAX_RADIUS, ws=ws)
+                self.assertEqual(original, shards[0])
+                mt.verify(shards, ws=ws)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-CMake shared library builder for lynx/_liblynx.so (47/47 LYNX_1.0 exports)."""
+"""Zero-CMake shared library builder for lynx/_liblynx.so (40/40 LYNX_2.0 exports)."""
 from __future__ import annotations
 
 import concurrent.futures
@@ -66,8 +66,8 @@ def parse_exports(root: Path) -> list[str]:
     if not m:
         raise SystemExit("Failed to parse _lynx_c_exported_symbols from cmake/c_api.cmake")
     syms = sorted(set(m.group(1).split()))
-    if len(syms) != 47:
-        raise SystemExit(f"Expected 47 LYNX_1.0 symbols, parsed {len(syms)}")
+    if len(syms) != 40:
+        raise SystemExit(f"Expected 40 LYNX_2.0 symbols, parsed {len(syms)}")
     return syms
 
 
@@ -246,11 +246,13 @@ def main() -> None:
             link_cmd += [f"-Wl,-exported_symbols_list,{exp}"]
         else:
             ver = tmp / "lynx.ver"
-            body = "LYNX_1.0 {\n  global:\n" + "".join(f"    {s};\n" for s in exports) + "  local:\n    *;\n};\n"
+            body = "LYNX_2.0 {\n  global:\n" + "".join(f"    {s};\n" for s in exports) + "  local:\n    *;\n};\n"
             ver.write_text(body)
             link_cmd += [f"-Wl,--version-script={ver}", "-Wl,--exclude-libs,ALL", "-Wl,--no-undefined", "-Wl,-z,relro,-z,now"]
 
         subprocess.run(link_cmd, check=True, env=clean_env)
+    from lynx import _workers
+    _workers.build()
     print(f"Built {out_so} ({len(objs)} TUs, {len(exports)} exports)")
 
 

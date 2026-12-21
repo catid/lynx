@@ -50,7 +50,7 @@ func runDemo(label string, cfg lynx.Config, lost uint32) error {
 		return err
 	}
 
-	sched, err := plan.PlanRepair([]uint32{lost}, []uint32{lost}, lynx.RepairAuto)
+	sched, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{lost}, Wanted: []uint32{lost}}, lynx.ExactReads())
 	if err != nil {
 		return err
 	}
@@ -60,7 +60,7 @@ func runDemo(label string, cfg lynx.Config, lost uint32) error {
 		return err
 	}
 	recovered := [][]byte{make([]byte, s)}
-	if err := plan.RepairShards(sched, shards, recovered, ws); err != nil {
+	if err := sched.RepairShards(shards, recovered, ws); err != nil {
 		return err
 	}
 	if !bytes.Equal(recovered[0], shards[lost]) {
@@ -79,10 +79,10 @@ func main() {
 		label string
 		cfg   lynx.Config
 	}{
-		{"Clay101 Shared16 (10+4)", lynx.ClayShared16Config(10, 4, 65536)},
-		{"Cyc230 Flat-T16 (64+16)", lynx.TransposeFlatT16Config(64, 16, 65536)},
-		{"LRC300 MR-SumRank (12,2,2)", lynx.LRCMRSumrankConfig(12, 2, 2, 4096)},
-		{"LRC301 Cauchy (12,2,2)", lynx.LRCCauchyConfig(12, 2, 2, 4096)},
+		{"Clay101 Shared16 (10+4)", lynx.Clay4Config(10, 65536)},
+		{"Cyc230 Flat-T16 (64+16)", lynx.Wide16Config(65536)},
+		{"LRC300 MR-SumRank (12,2,2)", lynx.LrcMRConfig(12, 2, 2, 4096)},
+		{"LRC301 Cauchy (12,2,2)", lynx.LrcCauchyConfig(12, 2, 2, 4096)},
 	}
 	for _, tc := range cases {
 		if err := runDemo(tc.label, tc.cfg, 0); err != nil {

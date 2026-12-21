@@ -1,415 +1,39 @@
-// Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
-// BSD-3-Clause License — see License.md.
-
-//go:generate ../build_native.sh
-
-// Package lynx provides idiomatic, race-safe, cgocheck2-clean Go (cgo)
-// bindings for Lynx v1.0 (LYNX_1.0) storage-native erasure coding.
-//
-// Focuses cleanly on Lynx's 4 orthogonal production winners:
-//   - ClayShared16Config (Clay101 Shared16, e.g. 10+4, minimum-I/O MDS)
-//   - TransposeFlatT16Config (Cyc230 Flat-T16, e.g. 64+16, wide-stripe MDS)
-//   - LRCMRSumrankConfig (LRC300, e.g. (12,2,2), maximally recoverable LRC)
-//   - LRCCauchyConfig (LRC301, e.g. (12,2,2), optimal-distance Cauchy LRC)
+// Package lynx binds the Lynx 2.0 C API.
 package lynx
 
 /*
+#cgo CFLAGS: -pthread
+#cgo LDFLAGS: -pthread
 #include <lynx/lynx.h>
-#include <stdlib.h>
-#include <string.h>
+#include "workers.h"
 
-static inline LynxResult lynx_go_xor_diff(
-	const uint8_t *old_data,
-	const uint8_t *new_data,
-	uint8_t       *diff,
-	size_t         bytes
-) {
-	return lynx_xor_diff((const void *)old_data, (const void *)new_data, (void *)diff, bytes);
+static LynxParallelForFn pool_callback(void) { return binding_parallel_for; }
+
+// Construct nested pointer-bearing views on the C stack. Their backing
+// buffers are pinned until the synchronous call returns.
+static LynxResult repair_slices(const lynx_plan_t *p, const lynx_schedule_t *s,
+        const lynx_ro_t *src, size_t n, const lynx_rw_t *dst, size_t m,
+        lynx_hash_t binding, const lynx_exec_t *x) {
+    lynx_in_t in = {.space=LYNX_SOURCE_SLOTS, .buffers=src, .count=n, .binding=&binding};
+    lynx_out_t out = {.buffers=dst, .count=m};
+    return lynx_repair_from_slices(p,s,&in,&out,x);
 }
-
-static inline LynxResult lynx_go_encode(
-	const LynxPlan  *plan,
-	const lynx_ro_t *in_bufs,
-	size_t           in_count,
-	const lynx_rw_t *out_bufs,
-	size_t           out_count,
-	void            *ws_ptr,
-	size_t           ws_bytes
-) {
-	lynx_in_t in_v;
-	memset(&in_v, 0, sizeof(in_v));
-	in_v.struct_size = (uint32_t)sizeof(in_v);
-	in_v.space       = LYNX_EXACT_SLOTS;
-	in_v.buffers     = in_bufs;
-	in_v.count       = in_count;
-
-	lynx_out_t out_v;
-	memset(&out_v, 0, sizeof(out_v));
-	out_v.struct_size = (uint32_t)sizeof(out_v);
-	out_v.buffers     = out_bufs;
-	out_v.count       = out_count;
-
-	lynx_exec_t ex;
-	memset(&ex, 0, sizeof(ex));
-	ex.struct_size     = (uint32_t)sizeof(ex);
-	ex.workers         = 1u;
-	ex.workspace.data  = ws_ptr;
-	ex.workspace.bytes = ws_bytes;
-
-	return lynx_encode(plan, &in_v, &out_v, &ex);
+static LynxResult repair_flat(const lynx_plan_t *p, const lynx_schedule_t *s,
+        const uint8_t *src, size_t n, const lynx_piece_t *in, size_t ni,
+        uint8_t *dst, size_t m, const lynx_piece_t *out, size_t no,
+        lynx_hash_t binding, const lynx_exec_t *x) {
+    lynx_flat_io_t io = {LYNX_SOURCE_SLOTS,0,&binding,src,n,in,ni,dst,m,out,no};
+    return lynx_repair_flat(p,s,&io,x->workspace.data,x->workspace.bytes,x);
 }
-
-static inline LynxResult lynx_go_stripe_digest(
-	const LynxPlan  *plan,
-	const lynx_ro_t *in_bufs,
-	size_t           in_count,
-	uint64_t         stripe_id,
-	uint64_t         generation,
-	lynx_hash_t     *out_hash,
-	void            *ws_ptr,
-	size_t           ws_bytes
-) {
-	lynx_in_t in_v;
-	memset(&in_v, 0, sizeof(in_v));
-	in_v.struct_size = (uint32_t)sizeof(in_v);
-	in_v.space       = LYNX_EXACT_SLOTS;
-	in_v.buffers     = in_bufs;
-	in_v.count       = in_count;
-
-	lynx_exec_t ex;
-	memset(&ex, 0, sizeof(ex));
-	ex.struct_size     = (uint32_t)sizeof(ex);
-	ex.workers         = 1u;
-	ex.workspace.data  = ws_ptr;
-	ex.workspace.bytes = ws_bytes;
-
-	return lynx_digest(plan, &in_v, stripe_id, generation, NULL, out_hash, &ex);
+static LynxResult locate(const lynx_plan_t *p, const lynx_ec_request_t *ec,
+        const lynx_ro_t *src, size_t n, lynx_ec_result_t *report, const lynx_exec_t *x) {
+    lynx_in_t in = {.buffers=src,.count=n};
+    return lynx_locate(p,ec,&in,report,x);
 }
-
-static inline LynxResult lynx_go_verify(
-	const LynxPlan    *plan,
-	const lynx_ro_t   *in_bufs,
-	size_t             in_count,
-	int                has_auth,
-	uint64_t           stripe_id,
-	uint64_t           generation,
-	const lynx_hash_t *expected_digest,
-	void              *ws_ptr,
-	size_t             ws_bytes
-) {
-	lynx_in_t in_v;
-	memset(&in_v, 0, sizeof(in_v));
-	in_v.struct_size = (uint32_t)sizeof(in_v);
-	in_v.space       = LYNX_EXACT_SLOTS;
-	in_v.buffers     = in_bufs;
-	in_v.count       = in_count;
-
-	lynx_integrity_t auth;
-	memset(&auth, 0, sizeof(auth));
-	if (has_auth) {
-		auth.struct_size     = (uint32_t)sizeof(auth);
-		auth.scheme          = LYNX_STRIPE_SHA256;
-		auth.stripe_id       = stripe_id;
-		auth.generation      = generation;
-		auth.expected_digest = *expected_digest;
-	}
-
-	lynx_exec_t ex;
-	memset(&ex, 0, sizeof(ex));
-	ex.struct_size     = (uint32_t)sizeof(ex);
-	ex.workers         = 1u;
-	ex.workspace.data  = ws_ptr;
-	ex.workspace.bytes = ws_bytes;
-	ex.auth            = has_auth ? &auth : NULL;
-
-	return lynx_verify(plan, &in_v, &ex);
-}
-
-static inline LynxResult lynx_go_repair_from_slices(
-	const LynxPlan       *plan,
-	const lynx_io_plan_t *sched,
-	const lynx_hash_t    *binding,
-	const lynx_ro_t      *in_bufs,
-	size_t                in_count,
-	const lynx_rw_t      *out_bufs,
-	size_t                out_count,
-	void                 *ws_ptr,
-	size_t                ws_bytes
-) {
-	lynx_in_t in_v;
-	memset(&in_v, 0, sizeof(in_v));
-	in_v.struct_size = (uint32_t)sizeof(in_v);
-	in_v.space       = LYNX_SOURCE_SLOTS;
-	in_v.buffers     = in_bufs;
-	in_v.count       = in_count;
-	in_v.binding     = binding;
-
-	lynx_out_t out_v;
-	memset(&out_v, 0, sizeof(out_v));
-	out_v.struct_size = (uint32_t)sizeof(out_v);
-	out_v.buffers     = out_bufs;
-	out_v.count       = out_count;
-
-	lynx_exec_t ex;
-	memset(&ex, 0, sizeof(ex));
-	ex.struct_size     = (uint32_t)sizeof(ex);
-	ex.workers         = 1u;
-	ex.workspace.data  = ws_ptr;
-	ex.workspace.bytes = ws_bytes;
-
-	return lynx_repair_from_slices(plan, sched, &in_v, &out_v, &ex);
-}
-
-static inline LynxResult lynx_go_repair_flat(
-	const LynxPlan       *plan,
-	const lynx_io_plan_t *sched,
-	const lynx_hash_t    *binding,
-	const uint8_t        *src_data,
-	size_t                src_bytes,
-	const lynx_piece_t   *in_pcs,
-	size_t                in_pc_count,
-	uint8_t              *dst_data,
-	size_t                dst_bytes,
-	const lynx_piece_t   *out_pcs,
-	size_t                out_pc_count,
-	void                 *ws_ptr,
-	size_t                ws_bytes
-) {
-	return lynx_repair_flat(
-		plan, sched, LYNX_SOURCE_SLOTS, binding,
-		(const void *)src_data, src_bytes, in_pcs, in_pc_count,
-		(void *)dst_data, dst_bytes, out_pcs, out_pc_count,
-		ws_ptr, ws_bytes, 0u, 0u, NULL, 0u, NULL);
-}
-
-static inline LynxResult lynx_go_locate(
-	const LynxPlan      *plan,
-	LynxEcMode           mode,
-	lynx_mask_t          erased,
-	const lynx_ro_t     *in_bufs,
-	size_t               in_count,
-	int                  has_auth,
-	uint64_t             stripe_id,
-	uint64_t             generation,
-	const lynx_hash_t   *expected_digest,
-	lynx_error_report_t *out_report,
-	void                *ws_ptr,
-	size_t               ws_bytes
-) {
-	lynx_ec_t ec;
-	memset(&ec, 0, sizeof(ec));
-	ec.struct_size = (uint32_t)sizeof(ec);
-	ec.mode        = mode;
-	ec.erased      = erased;
-
-	lynx_in_t in_v;
-	memset(&in_v, 0, sizeof(in_v));
-	in_v.struct_size = (uint32_t)sizeof(in_v);
-	in_v.space       = LYNX_EXACT_SLOTS;
-	in_v.buffers     = in_bufs;
-	in_v.count       = in_count;
-
-	lynx_integrity_t auth;
-	memset(&auth, 0, sizeof(auth));
-	if (has_auth) {
-		auth.struct_size     = (uint32_t)sizeof(auth);
-		auth.scheme          = LYNX_STRIPE_SHA256;
-		auth.stripe_id       = stripe_id;
-		auth.generation      = generation;
-		auth.expected_digest = *expected_digest;
-	}
-
-	lynx_exec_t ex;
-	memset(&ex, 0, sizeof(ex));
-	ex.struct_size     = (uint32_t)sizeof(ex);
-	ex.workers         = 1u;
-	ex.workspace.data  = ws_ptr;
-	ex.workspace.bytes = ws_bytes;
-	ex.auth            = has_auth ? &auth : NULL;
-
-	memset(out_report, 0, sizeof(*out_report));
-	out_report->struct_size = (uint32_t)sizeof(*out_report);
-	return lynx_locate(plan, &ec, &in_v, out_report, &ex);
-}
-
-static inline LynxResult lynx_go_correct(
-	const LynxPlan      *plan,
-	LynxEcMode           mode,
-	lynx_mask_t          erased,
-	const lynx_rw_t     *out_bufs,
-	size_t               out_count,
-	int                  has_auth,
-	uint64_t             stripe_id,
-	uint64_t             generation,
-	const lynx_hash_t   *expected_digest,
-	lynx_error_report_t *out_report,
-	void                *ws_ptr,
-	size_t               ws_bytes
-) {
-	lynx_ec_t ec;
-	memset(&ec, 0, sizeof(ec));
-	ec.struct_size = (uint32_t)sizeof(ec);
-	ec.mode        = mode;
-	ec.erased      = erased;
-
-	lynx_out_t out_v;
-	memset(&out_v, 0, sizeof(out_v));
-	out_v.struct_size = (uint32_t)sizeof(out_v);
-	out_v.buffers     = out_bufs;
-	out_v.count       = out_count;
-
-	lynx_integrity_t auth;
-	memset(&auth, 0, sizeof(auth));
-	if (has_auth) {
-		auth.struct_size     = (uint32_t)sizeof(auth);
-		auth.scheme          = LYNX_STRIPE_SHA256;
-		auth.stripe_id       = stripe_id;
-		auth.generation      = generation;
-		auth.expected_digest = *expected_digest;
-	}
-
-	lynx_exec_t ex;
-	memset(&ex, 0, sizeof(ex));
-	ex.struct_size     = (uint32_t)sizeof(ex);
-	ex.workers         = 1u;
-	ex.workspace.data  = ws_ptr;
-	ex.workspace.bytes = ws_bytes;
-	ex.auth            = has_auth ? &auth : NULL;
-
-	memset(out_report, 0, sizeof(*out_report));
-	out_report->struct_size = (uint32_t)sizeof(*out_report);
-	return lynx_correct(plan, &ec, &out_v, out_report, &ex);
-}
-
-static inline LynxResult lynx_go_build_repair_schedule(
-	const LynxPlan              *plan,
-	const lynx_repair_request_t *req,
-	uint32_t                     sector_bytes,
-	void                       **out_storage,
-	lynx_io_plan_t             **out_sched
-) {
-	*out_storage = NULL;
-	*out_sched   = NULL;
-
-	lynx_io_limits_t lim;
-	const lynx_io_limits_t *lim_ptr = NULL;
-	if (sector_bytes > 0u) {
-		memset(&lim, 0, sizeof(lim));
-		lim.struct_size  = (uint32_t)sizeof(lim);
-		lim.policy       = LYNX_IO_MIN_BYTES;
-		lim.sector_bytes = sector_bytes;
-		lim_ptr          = &lim;
-	}
-
-	lynx_build_t build;
-	memset(&build, 0, sizeof(build));
-	build.struct_size = (uint32_t)sizeof(build);
-	build.mode        = LYNX_BOUND;
-	LynxResult rc = lynx_plan_repair(plan, req, lim_ptr, &build);
-	if (rc != LYNX_SUCCESS) return rc;
-
-	void *scratch = NULL;
-	if (build.scratch_bytes > 0u) {
-		scratch = lynx_alloc_aligned(build.scratch_bytes);
-		if (scratch == NULL) return LYNX_OUT_OF_MEMORY;
-	}
-
-	build.mode          = LYNX_MEASURE;
-	build.scratch.data  = scratch;
-	build.scratch.bytes = build.scratch_bytes;
-	rc = lynx_plan_repair(plan, req, lim_ptr, &build);
-	if (rc != LYNX_SUCCESS) {
-		lynx_free_aligned(scratch);
-		return rc;
-	}
-
-	void *storage = NULL;
-	if (build.storage_bytes > 0u) {
-		storage = lynx_alloc_aligned(build.storage_bytes);
-		if (storage == NULL) {
-			lynx_free_aligned(scratch);
-			return LYNX_OUT_OF_MEMORY;
-		}
-	}
-
-	build.mode          = LYNX_BUILD;
-	build.storage.data  = storage;
-	build.storage.bytes = build.storage_bytes;
-	rc = lynx_plan_repair(plan, req, lim_ptr, &build);
-	lynx_free_aligned(scratch);
-	if (rc != LYNX_SUCCESS) {
-		lynx_free_aligned(storage);
-		return rc;
-	}
-	if (build.plan == NULL) {
-		lynx_free_aligned(storage);
-		return LYNX_INTERNAL_ERROR;
-	}
-	*out_storage = storage;
-	*out_sched   = build.plan;
-	return LYNX_SUCCESS;
-}
-
-static inline LynxResult lynx_go_plan_create_cfg(
-	const lynx_config_t *cfg,
-	LynxCpuIsa           isa,
-	void               **out_arena,
-	LynxPlan           **out_plan,
-	lynx_info_t         *out_info
-) {
-	*out_arena = NULL;
-	*out_plan  = NULL;
-	memset(out_info, 0, sizeof(*out_info));
-	out_info->struct_size = (uint32_t)sizeof(*out_info);
-	LynxResult rc = lynx_describe(cfg, NULL, isa, out_info);
-	if (rc != LYNX_SUCCESS) return rc;
-
-	size_t bytes = (size_t)out_info->plan_bytes;
-	void *arena = lynx_alloc_aligned(bytes);
-	if (arena == NULL) return LYNX_OUT_OF_MEMORY;
-
-	rc = lynx_plan_create(cfg, NULL, isa, arena, bytes, out_plan);
-	if (rc != LYNX_SUCCESS || *out_plan == NULL) {
-		lynx_free_aligned(arena);
-		*out_plan = NULL;
-		return rc != LYNX_SUCCESS ? rc : LYNX_INTERNAL_ERROR;
-	}
-	*out_arena = arena;
-	return LYNX_SUCCESS;
-}
-
-static inline LynxResult lynx_go_plan_create_wire(
-	const lynx_wire_descriptor_t *wire,
-	LynxCpuIsa                    isa,
-	void                        **out_arena,
-	LynxPlan                    **out_plan,
-	lynx_info_t                  *out_info,
-	lynx_config_t                *out_cfg
-) {
-	*out_arena = NULL;
-	*out_plan  = NULL;
-	memset(out_cfg, 0, sizeof(*out_cfg));
-	out_cfg->struct_size = (uint32_t)sizeof(*out_cfg);
-	LynxResult rc = lynx_inspect_wire(wire, out_cfg);
-	if (rc != LYNX_SUCCESS) return rc;
-
-	memset(out_info, 0, sizeof(*out_info));
-	out_info->struct_size = (uint32_t)sizeof(*out_info);
-	rc = lynx_describe(NULL, wire, isa, out_info);
-	if (rc != LYNX_SUCCESS) return rc;
-
-	size_t bytes = (size_t)out_info->plan_bytes;
-	void *arena = lynx_alloc_aligned(bytes);
-	if (arena == NULL) return LYNX_OUT_OF_MEMORY;
-
-	rc = lynx_plan_create(NULL, wire, isa, arena, bytes, out_plan);
-	if (rc != LYNX_SUCCESS || *out_plan == NULL) {
-		lynx_free_aligned(arena);
-		*out_plan = NULL;
-		return rc != LYNX_SUCCESS ? rc : LYNX_INTERNAL_ERROR;
-	}
-	*out_arena = arena;
-	return LYNX_SUCCESS;
+static LynxResult digest(const lynx_plan_t *p, const lynx_ro_t *src, size_t n,
+        uint64_t stripe, uint64_t generation, lynx_hash_t *hash, const lynx_exec_t *x) {
+    lynx_in_t in = {.buffers=src,.count=n};
+    return lynx_digest(p,&in,stripe,generation,NULL,hash,x);
 }
 */
 import "C"
@@ -417,7 +41,9 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -433,24 +59,12 @@ const (
 
 // Capability bitmasks.
 const (
-	CapMDS        uint64 = C.LYNX_CAP_MDS
-	CapMR         uint64 = C.LYNX_CAP_MR
-	CapRange      uint64 = C.LYNX_CAP_RANGE
-	CapDelta      uint64 = C.LYNX_CAP_DELTA
-	CapSameOffset uint64 = C.LYNX_CAP_SAME_OFFSET
-	CapBDD        uint64 = C.LYNX_CAP_BDD
-	CapScrub      uint64 = C.LYNX_CAP_SCRUB
-	CapAuthPMDS   uint64 = C.LYNX_CAP_AUTH_PMDS
-)
-
-// CodeFamily identifies the Lynx code family.
-type CodeFamily uint32
-
-const (
-	FamilyAuto CodeFamily = 0
-	FamilyClay CodeFamily = C.LYNX_CODE_CLAY
-	FamilyWide CodeFamily = C.LYNX_CODE_WIDE
-	FamilyLRC  CodeFamily = C.LYNX_CODE_LRC
+	CapMDS      uint64 = C.LYNX_CAP_MDS
+	CapMR       uint64 = C.LYNX_CAP_MR
+	CapLeaves   uint64 = C.LYNX_CAP_LEAVES
+	MaxRadius   uint32 = C.LYNX_EC_MAX_RADIUS
+	CapBDD      uint64 = C.LYNX_CAP_BDD
+	CapAuthPMDS uint64 = C.LYNX_CAP_AUTH_PMDS
 )
 
 // Profile identifies a Lynx codec profile.
@@ -458,13 +72,12 @@ type Profile uint32
 
 const (
 	ProfileAuto             Profile = C.LYNX_PROFILE_AUTO
-	ProfileClayStandard     Profile = C.LYNX_PROFILE_CLAY_STANDARD
 	ProfileClayShared16     Profile = C.LYNX_PROFILE_CLAY_SHARED16
 	ProfileShared16R6       Profile = C.LYNX_PROFILE_SHARED16_R6
 	ProfileFlat64R6         Profile = C.LYNX_PROFILE_FLAT64_R6
 	ProfileTransposeFlatT16 Profile = C.LYNX_PROFILE_TRANSPOSE_FLAT_T16
-	ProfileLRCMRSumrank     Profile = C.LYNX_LRC_MR_SUMRANK
-	ProfileLRCCauchyOptDist Profile = C.LYNX_LRC_CAUCHY_OPT_DIST
+	ProfileLRCMRSumrank     Profile = C.LYNX_PROFILE_LRC_MR_SUMRANK
+	ProfileLRCCauchyOpt     Profile = C.LYNX_PROFILE_LRC_CAUCHY_OPT
 )
 
 // Layout identifies a subpacket storage layout.
@@ -473,9 +86,6 @@ type Layout uint32
 const (
 	LayoutAuto         Layout = C.LYNX_LAYOUT_AUTO
 	LayoutLinear       Layout = C.LYNX_LAYOUT_LINEAR
-	LayoutBalanced     Layout = C.LYNX_LAYOUT_BALANCED
-	LayoutHotGroup     Layout = C.LYNX_LAYOUT_HOT_GROUP
-	LayoutSectorAware  Layout = C.LYNX_LAYOUT_SECTOR_AWARE
 	LayoutSharedRotate Layout = C.LYNX_LAYOUT_SHARED_ROTATE
 )
 
@@ -533,7 +143,6 @@ type EcMode uint32
 
 const (
 	EcBoundedDistance EcMode = C.LYNX_EC_BOUNDED_DISTANCE
-	EcAuthMK          EcMode = C.LYNX_EC_AUTH_MK
 	EcAuthPMDS        EcMode = C.LYNX_EC_AUTH_PMDS
 )
 
@@ -567,20 +176,31 @@ type WireDescriptor [WireDescriptorBytes]byte
 // NodeMask is a 256-node bitmask.
 type NodeMask [4]uint64
 
-// MaskFromNodes constructs a NodeMask with the listed node indices set.
-func MaskFromNodes(nodes ...uint32) NodeMask {
+var ErrInvalidArgument = &Error{Op: "argument", Code: C.LYNX_INVALID_ARGUMENT}
+
+func (e *Error) Is(target error) bool {
+	t, ok := target.(*Error)
+	return ok && e.Code == t.Code
+}
+
+func MaskFromNodesChecked(nodes ...uint32) (NodeMask, error) {
+	return checkedMask(nodes, MaxNodes)
+}
+
+func checkedMask(nodes []uint32, limit uint32) (NodeMask, error) {
 	var m NodeMask
 	for _, n := range nodes {
-		if int(n) < MaxNodes {
-			m[n>>6] |= 1 << (n & 63)
+		if n >= uint32(MaxNodes) || n >= limit {
+			return NodeMask{}, ErrInvalidArgument
 		}
+		m[n>>6] |= 1 << (n & 63)
 	}
-	return m
+	return m, nil
 }
 
 // Contains reports whether node is set in the mask.
 func (m NodeMask) Contains(node uint32) bool {
-	if int(node) >= MaxNodes {
+	if node >= uint32(MaxNodes) {
 		return false
 	}
 	return (m[node>>6] & (1 << (node & 63))) != 0
@@ -618,15 +238,15 @@ func hashFromC(c C.lynx_hash_t) Hash {
 	return h
 }
 
-func wireToC(w WireDescriptor) C.lynx_wire_descriptor_t {
-	var out C.lynx_wire_descriptor_t
+func wireToC(w WireDescriptor) C.lynx_wire_t {
+	var out C.lynx_wire_t
 	for i := 0; i < WireDescriptorBytes; i++ {
 		out.bytes[i] = C.uint8_t(w[i])
 	}
 	return out
 }
 
-func wireFromC(c C.lynx_wire_descriptor_t) WireDescriptor {
+func wireFromC(c C.lynx_wire_t) WireDescriptor {
 	var w WireDescriptor
 	for i := 0; i < WireDescriptorBytes; i++ {
 		w[i] = byte(c.bytes[i])
@@ -636,7 +256,6 @@ func wireFromC(c C.lynx_wire_descriptor_t) WireDescriptor {
 
 // Config configures a Lynx codec plan.
 type Config struct {
-	Family          CodeFamily
 	Profile         Profile
 	Layout          Layout
 	LayoutParameter uint32
@@ -646,85 +265,27 @@ type Config struct {
 	ShardBytes      uint64
 }
 
-// ClayShared16Config returns Winner 1: Clay101 Shared16 (minimum-I/O MDS, alpha=16).
-func ClayShared16Config(k, r uint32, shardBytes uint64) Config {
-	return Config{
-		Family:     FamilyClay,
-		Profile:    ProfileClayShared16,
-		Layout:     LayoutSharedRotate,
-		K:          k,
-		R:          r,
-		ShardBytes: shardBytes,
-	}
+func Clay4Config(k uint32, bytes uint64) Config {
+	return Config{Profile: ProfileClayShared16, K: k, R: 4, ShardBytes: bytes}
 }
-
-// Shared16R6Config returns additive r=6 Exact-MDS Shared16-r6 (all-node sub-K repair, alpha=16, k in [6,18]).
-func Shared16R6Config(k uint32, shardBytes uint64) Config {
-	return Config{
-		Family:     FamilyClay,
-		Profile:    ProfileShared16R6,
-		Layout:     LayoutSharedRotate,
-		K:          k,
-		R:          6,
-		ShardBytes: shardBytes,
-	}
+func Shared6Config(k uint32, bytes uint64) Config {
+	return Config{Profile: ProfileShared16R6, K: k, R: 6, ShardBytes: bytes}
 }
-
-// Flat64R6Config returns additive r=6 Exact-MDS Flat64-r6 (compute-optimal alpha=6+4, k in [6,24]).
-func Flat64R6Config(k uint32, shardBytes uint64) Config {
-	return Config{
-		Family:     FamilyClay,
-		Profile:    ProfileFlat64R6,
-		Layout:     LayoutLinear,
-		K:          k,
-		R:          6,
-		ShardBytes: shardBytes,
-	}
+func Flat6Config(k uint32, bytes uint64) Config {
+	return Config{Profile: ProfileFlat64R6, K: k, R: 6, ShardBytes: bytes}
 }
-
-// TransposeFlatT16Config returns Winner 2: Cyc230 Flat-T16 (wide-stripe MDS, alpha=16).
-func TransposeFlatT16Config(k, r uint32, shardBytes uint64) Config {
-	return Config{
-		Family:     FamilyWide,
-		Profile:    ProfileTransposeFlatT16,
-		Layout:     LayoutLinear,
-		K:          k,
-		R:          r,
-		ShardBytes: shardBytes,
-	}
+func Wide16Config(bytes uint64) Config {
+	return Config{Profile: ProfileTransposeFlatT16, K: 64, R: 16, ShardBytes: bytes}
 }
-
-// LRCMRSumrankConfig returns Winner 3: LRC300 MR-SumRank (maximally recoverable LRC).
-func LRCMRSumrankConfig(k, l, r uint32, shardBytes uint64) Config {
-	return Config{
-		Family:     FamilyLRC,
-		Profile:    ProfileLRCMRSumrank,
-		Layout:     LayoutLinear,
-		K:          k,
-		R:          r,
-		L:          l,
-		ShardBytes: shardBytes,
-	}
+func LrcMRConfig(k, groups, globals uint32, bytes uint64) Config {
+	return Config{Profile: ProfileLRCMRSumrank, K: k, L: groups, R: globals, ShardBytes: bytes}
 }
-
-// LRCCauchyConfig returns Winner 4: LRC301 Cauchy (optimal-distance Cauchy LRC).
-func LRCCauchyConfig(k, l, r uint32, shardBytes uint64) Config {
-	return Config{
-		Family:     FamilyLRC,
-		Profile:    ProfileLRCCauchyOptDist,
-		Layout:     LayoutLinear,
-		K:          k,
-		R:          r,
-		L:          l,
-		ShardBytes: shardBytes,
-	}
+func LrcCauchyConfig(k, groups, globals uint32, bytes uint64) Config {
+	return Config{Profile: ProfileLRCCauchyOpt, K: k, L: groups, R: globals, ShardBytes: bytes}
 }
-
 func (c Config) toC() C.lynx_config_t {
 	var out C.lynx_config_t
-	out.struct_size = C.uint32_t(unsafe.Sizeof(out))
-	out.family = C.LynxCode(c.Family)
-	out.profile = C.LynxProfile(c.Profile)
+	out.profile = C.lynx_profile_t(c.Profile)
 	out.layout = C.LynxLayout(c.Layout)
 	out.layout_parameter = C.uint32_t(c.LayoutParameter)
 	out.k = C.uint32_t(c.K)
@@ -734,21 +295,9 @@ func (c Config) toC() C.lynx_config_t {
 	return out
 }
 
-func configFromC(c C.lynx_config_t) Config {
-	return Config{
-		Family:          CodeFamily(c.family),
-		Profile:         Profile(c.profile),
-		Layout:          Layout(c.layout),
-		LayoutParameter: uint32(c.layout_parameter),
-		K:               uint32(c.k),
-		R:               uint32(c.r),
-		L:               uint32(c.l),
-		ShardBytes:      uint64(c.shard_bytes),
-	}
-}
-
 // PlanInfo holds resolved Lynx plan metadata and canonical wire descriptor.
 type PlanInfo struct {
+	Profile        Profile
 	N              uint32
 	Alpha          uint32
 	SymbolBytes    uint32
@@ -765,6 +314,7 @@ type PlanInfo struct {
 
 func infoFromC(c C.lynx_info_t) PlanInfo {
 	return PlanInfo{
+		Profile:        Profile(c.profile),
 		N:              uint32(c.n),
 		Alpha:          uint32(c.alpha),
 		SymbolBytes:    uint32(c.symbol_bytes),
@@ -832,7 +382,7 @@ type StripeAuth struct {
 	ExpectedDigest Hash
 }
 
-// ErrorReport holds the result of Locate or Correct.
+// ErrorReport holds the result of Locate or CorrectErrors.
 type ErrorReport struct {
 	Mode          EcMode
 	Errors        uint32
@@ -843,7 +393,7 @@ type ErrorReport struct {
 	ErasedNodes   NodeMask
 }
 
-// ABIVersion returns the compiled library ABI version (0x00010000).
+// ABIVersion returns the compiled library ABI version (0x00020000).
 func ABIVersion() uint32 {
 	return uint32(C.lynx_abi_version())
 }
@@ -857,22 +407,33 @@ func DetectedISA() ISA {
 func Describe(cfg Config, isa ISA) (PlanInfo, error) {
 	cCfg := cfg.toC()
 	var cInfo C.lynx_info_t
-	cInfo.struct_size = C.uint32_t(unsafe.Sizeof(cInfo))
-	if err := checkRC("Describe", C.lynx_describe(&cCfg, nil, C.LynxCpuIsa(isa), &cInfo)); err != nil {
+	if err := checkRC("Describe", C.lynx_describe(&cCfg, C.lynx_isa_t(isa), &cInfo)); err != nil {
 		return PlanInfo{}, err
 	}
 	return infoFromC(cInfo), nil
 }
 
-// InspectWire decodes a 64-byte wire descriptor into a Config.
+func RoundShardBytes(cfg Config, requested uint64) (uint64, error) {
+	c := cfg.toC()
+	var value C.uint64_t
+	err := checkRC("RoundShardBytes", C.lynx_round_shard_bytes(&c, C.uint64_t(requested), &value))
+	return uint64(value), err
+}
+func (cfg Config) RoundShardBytes(requested uint64) (uint64, error) {
+	return RoundShardBytes(cfg, requested)
+}
+
 func InspectWire(wire WireDescriptor) (Config, error) {
-	cWire := wireToC(wire)
-	var cCfg C.lynx_config_t
-	cCfg.struct_size = C.uint32_t(unsafe.Sizeof(cCfg))
-	if err := checkRC("InspectWire", C.lynx_inspect_wire(&cWire, &cCfg)); err != nil {
+	w := wireToC(wire)
+	var info C.lynx_info_t
+	if err := checkRC("InspectWire", C.lynx_inspect_wire(&w, C.LYNX_ISA_AUTO, &info)); err != nil {
 		return Config{}, err
 	}
-	return configFromC(cCfg), nil
+	var h C.lynx_wire_header_t
+	if err := checkRC("WireUnpack", C.lynx_wire_unpack(&w, &h)); err != nil {
+		return Config{}, err
+	}
+	return Config{Profile: Profile(h.profile), Layout: Layout(h.layout), LayoutParameter: uint32(h.layout_parameter), K: uint32(h.k), L: uint32(h.l), R: uint32(h.r), ShardBytes: uint64(h.shard_bytes)}, nil
 }
 
 // XORDiff computes diff[i] = oldData[i] ^ newData[i] using Lynx's multi-ISA XOR kernel.
@@ -883,12 +444,7 @@ func XORDiff(oldData, newData, diff []byte) error {
 	if len(oldData) == 0 {
 		return nil
 	}
-	rc := C.lynx_go_xor_diff(
-		(*C.uint8_t)(unsafe.Pointer(&oldData[0])),
-		(*C.uint8_t)(unsafe.Pointer(&newData[0])),
-		(*C.uint8_t)(unsafe.Pointer(&diff[0])),
-		C.size_t(len(oldData)),
-	)
+	rc := C.lynx_xor_diff(unsafe.Pointer(&oldData[0]), unsafe.Pointer(&newData[0]), unsafe.Pointer(&diff[0]), C.size_t(len(diff)))
 	runtime.KeepAlive(oldData)
 	runtime.KeepAlive(newData)
 	runtime.KeepAlive(diff)
@@ -896,9 +452,16 @@ func XORDiff(oldData, newData, diff []byte) error {
 }
 
 type workspaceState struct {
-	mu  sync.Mutex
-	ptr unsafe.Pointer
-	cap int
+	mu        sync.Mutex
+	ptr       unsafe.Pointer
+	cap       int
+	closed    bool
+	temporary bool
+	auth      *C.lynx_integrity_t
+	// Each Pinner can keep five pointers inline on 64-bit Go. Reuse them across
+	// calls while this workspace is exclusively locked.
+	pins [2*MaxNodes/5 + 1]runtime.Pinner
+	used int
 }
 
 func (st *workspaceState) finalize() {
@@ -935,6 +498,7 @@ func (w *Workspace) Close() error {
 		st.ptr = nil
 		st.cap = 0
 	}
+	st.closed = true
 	runtime.SetFinalizer(st, nil)
 	st.mu.Unlock()
 	runtime.KeepAlive(st)
@@ -942,6 +506,9 @@ func (w *Workspace) Close() error {
 }
 
 func (w *Workspace) ensureLocked(needed int) (unsafe.Pointer, int, error) {
+	if w.state.closed {
+		return nil, 0, ErrClosed
+	}
 	if needed <= w.state.cap {
 		return w.state.ptr, w.state.cap, nil
 	}
@@ -957,106 +524,146 @@ func (w *Workspace) ensureLocked(needed int) (unsafe.Pointer, int, error) {
 	return p, needed, nil
 }
 
-type planState struct {
-	mu              sync.RWMutex
-	ptr             *C.LynxPlan
-	arena           unsafe.Pointer
-	activeSchedules int64
-	k               int
-	n               int
-	shardBytes      int
+func (st *workspaceState) pin(ptr unsafe.Pointer) unsafe.Pointer {
+	st.pins[st.used/5].Pin(ptr)
+	st.used++
+	return ptr
 }
 
-func (st *planState) finalize() {
-	st.mu.Lock()
-	if st.ptr != nil {
-		C.lynx_plan_destroy(st.ptr)
-		st.ptr = nil
+func (w *Workspace) acquire(size C.size_t) (*workspaceState, error) {
+	if uint64(size) > math.MaxInt {
+		return nil, &Error{"workspace", C.LYNX_OVERFLOW}
 	}
-	if st.arena != nil {
-		C.lynx_free_aligned(st.arena)
-		st.arena = nil
+	if w == nil {
+		w = &Workspace{state: &workspaceState{temporary: true}}
+	}
+	if w.state == nil {
+		return nil, ErrClosed
+	}
+	st := w.state
+	st.mu.Lock()
+	if _, _, err := w.ensureLocked(int(size)); err != nil {
+		st.mu.Unlock()
+		return nil, err
+	}
+	return st, nil
+}
+
+func (st *workspaceState) release() {
+	for i := 0; i < st.used; i += 5 {
+		st.pins[i/5].Unpin()
+	}
+	st.used = 0
+	if st.temporary {
+		C.lynx_free_aligned(st.ptr)
 	}
 	st.mu.Unlock()
+	runtime.KeepAlive(st)
 }
 
-// Plan is an immutable, placement-constructed Lynx codec plan.
-// Safe for concurrent read-only operations across goroutines.
-type Plan struct {
-	state *planState
+// ExecOptions configures a persistent worker pool. Omit it for serial execution.
+type ExecOptions struct{ Workers int }
+type planState struct {
+	mu               sync.RWMutex
+	ptr              *C.lynx_plan_t
+	activeSchedules  int
+	k, n, shardBytes int
+	pool             *C.binding_pool
+	exec             C.lynx_exec_t
 }
+type Plan struct{ state *planState }
 
-// NewPlan creates a Plan from cfg and isa.
-func NewPlan(cfg Config, isa ISA) (*Plan, error) {
-	cCfg := cfg.toC()
-	var arena unsafe.Pointer
-	var raw *C.LynxPlan
-	var cInfo C.lynx_info_t
-	rc := C.lynx_go_plan_create_cfg(&cCfg, C.LynxCpuIsa(isa), &arena, &raw, &cInfo)
+func NewPlan(cfg Config, isa ISA, opts ...ExecOptions) (*Plan, error) {
+	return newPlan(cfg, nil, isa, opts)
+}
+func NewPlanFromWire(wire WireDescriptor, isa ISA, opts ...ExecOptions) (*Plan, error) {
+	cfg, err := InspectWire(wire)
+	if err != nil {
+		return nil, err
+	}
+	w := wireToC(wire)
+	return newPlan(cfg, &w, isa, opts)
+}
+func newPlan(cfg Config, wire *C.lynx_wire_t, isa ISA, opts []ExecOptions) (*Plan, error) {
+	workers := 1
+	if len(opts) > 1 {
+		return nil, ErrInvalidArgument
+	}
+	if len(opts) == 1 {
+		workers = opts[0].Workers
+	}
+	if workers < 1 || workers > 256 {
+		return nil, ErrInvalidArgument
+	}
+	if cfg.ShardBytes > math.MaxInt {
+		return nil, &Error{"NewPlan", C.LYNX_OVERFLOW}
+	}
+	var raw *C.lynx_plan_t
+	var rc C.LynxResult
+	if wire == nil {
+		c := cfg.toC()
+		rc = C.lynx_plan_create(&c, C.lynx_isa_t(isa), &raw)
+	} else {
+		rc = C.lynx_plan_from_wire(wire, C.lynx_isa_t(isa), &raw)
+	}
 	if err := checkRC("NewPlan", rc); err != nil {
 		return nil, err
 	}
-	st := &planState{
-		ptr:        raw,
-		arena:      arena,
-		k:          int(cfg.K),
-		n:          int(cInfo.n),
-		shardBytes: int(cfg.ShardBytes),
-	}
-	runtime.SetFinalizer(st, (*planState).finalize)
-	return &Plan{state: st}, nil
-}
-
-// NewPlanFromWire reconstructs a Plan from a stored 64-byte WireDescriptor.
-func NewPlanFromWire(wire WireDescriptor, isa ISA) (*Plan, error) {
-	cWire := wireToC(wire)
-	var arena unsafe.Pointer
-	var raw *C.LynxPlan
-	var cInfo C.lynx_info_t
-	var cCfg C.lynx_config_t
-	rc := C.lynx_go_plan_create_wire(&cWire, C.LynxCpuIsa(isa), &arena, &raw, &cInfo, &cCfg)
-	if err := checkRC("NewPlanFromWire", rc); err != nil {
+	var info C.lynx_info_t
+	if err := checkRC("Plan.Info", C.lynx_plan_info(raw, &info)); err != nil {
+		C.lynx_plan_destroy(raw)
 		return nil, err
 	}
-	st := &planState{
-		ptr:        raw,
-		arena:      arena,
-		k:          int(cCfg.k),
-		n:          int(cInfo.n),
-		shardBytes: int(cCfg.shard_bytes),
+	st := &planState{ptr: raw, k: int(cfg.K), n: int(info.n), shardBytes: int(cfg.ShardBytes)}
+	st.exec.workers = C.uint32_t(workers)
+	if workers > 1 {
+		st.pool = C.binding_pool_create(C.uint32_t(workers))
+		if st.pool == nil {
+			C.lynx_plan_destroy(raw)
+			return nil, &Error{"worker pool", C.LYNX_OUT_OF_MEMORY}
+		}
+		st.exec.parallel_for = C.pool_callback()
+		st.exec.ctx = unsafe.Pointer(st.pool)
 	}
 	runtime.SetFinalizer(st, (*planState).finalize)
 	return &Plan{state: st}, nil
 }
-
-// Close destroys the Plan and frees its 64-byte aligned arena.
-// Fails with LYNX_BAD_STATE if any child RepairSchedule is still open.
+func (st *planState) finalize() {
+	C.binding_pool_destroy(st.pool)
+	C.lynx_plan_destroy(st.ptr)
+	st.ptr = nil
+	st.pool = nil
+}
 func (p *Plan) Close() error {
 	if p == nil || p.state == nil {
 		return nil
 	}
 	st := p.state
 	st.mu.Lock()
-	defer func() {
-		st.mu.Unlock()
-		runtime.KeepAlive(st)
-	}()
+	defer st.mu.Unlock()
 	if st.ptr == nil {
 		return nil
 	}
 	if st.activeSchedules > 0 {
-		return &Error{Op: "Plan.Close", Code: C.LYNX_BAD_STATE}
-	}
-	C.lynx_plan_destroy(st.ptr)
-	st.ptr = nil
-	if st.arena != nil {
-		C.lynx_free_aligned(st.arena)
-		st.arena = nil
+		return &Error{"Plan.Close", C.LYNX_BAD_STATE}
 	}
 	runtime.SetFinalizer(st, nil)
+	st.finalize()
 	return nil
 }
-
+func (p *Plan) lock() (*planState, error) {
+	if p == nil || p.state == nil {
+		return nil, ErrClosed
+	}
+	st := p.state
+	st.mu.RLock()
+	if st.ptr == nil {
+		st.mu.RUnlock()
+		return nil, ErrClosed
+	}
+	return st, nil
+}
+func (st *planState) unlock() { st.mu.RUnlock(); runtime.KeepAlive(st) }
 func (p *Plan) DataShards() int {
 	if p == nil || p.state == nil {
 		return 0
@@ -1100,345 +707,304 @@ func (p *Plan) Info() (PlanInfo, error) {
 		return PlanInfo{}, ErrClosed
 	}
 	var cInfo C.lynx_info_t
-	cInfo.struct_size = C.uint32_t(unsafe.Sizeof(cInfo))
 	if err := checkRC("Plan.Info", C.lynx_plan_info(st.ptr, &cInfo)); err != nil {
 		return PlanInfo{}, err
 	}
 	return infoFromC(cInfo), nil
 }
 
-func (st *planState) requireWorkspace(op C.LynxOperation, sched *C.lynx_io_plan_t, ec *C.lynx_ec_t, descriptors int, ws *Workspace) (unsafe.Pointer, int, func(), error) {
+type PlaneExtent struct {
+	Offset, Length         uint64
+	Component, RepairGroup uint32
+}
+
+func (p *Plan) PlaneInfo(node, plane uint32) (PlaneExtent, error) {
+	st, err := p.lock()
+	if err != nil {
+		return PlaneExtent{}, err
+	}
+	defer st.unlock()
+	var r C.lynx_plane_extent_t
+	err = checkRC("PlaneInfo", C.lynx_plane_info(st.ptr, C.uint32_t(node), C.uint32_t(plane), &r))
+	return PlaneExtent{uint64(r.offset), uint64(r.length), uint32(r.component), uint32(r.repair_group)}, err
+}
+func (st *planState) need(op C.LynxOperation, s *C.lynx_schedule_t, ec *C.lynx_ec_request_t, n int) (C.size_t, error) {
 	var need C.lynx_need_t
-	need.struct_size = C.uint32_t(unsafe.Sizeof(need))
-	if err := checkRC("requirements", C.lynx_requirements(st.ptr, op, sched, ec, 1, C.size_t(descriptors), &need)); err != nil {
-		return nil, 0, nil, err
-	}
-	reqBytes := int(need.workspace_bytes)
-	if ws != nil && ws.state != nil {
-		ws.state.mu.Lock()
-		ptr, capBytes, err := ws.ensureLocked(reqBytes)
-		if err != nil {
-			ws.state.mu.Unlock()
-			return nil, 0, nil, err
-		}
-		return ptr, capBytes, func() {
-			ws.state.mu.Unlock()
-			runtime.KeepAlive(ws.state)
-		}, nil
-	}
-	if reqBytes == 0 {
-		return nil, 0, func() {}, nil
-	}
-	tmp := C.lynx_alloc_aligned(C.size_t(reqBytes))
-	if tmp == nil {
-		return nil, 0, nil, &Error{Op: "workspace", Code: C.LYNX_OUT_OF_MEMORY}
-	}
-	return tmp, reqBytes, func() { C.lynx_free_aligned(tmp) }, nil
+	err := checkRC("requirements", C.lynx_requirements(st.ptr, op, s, ec, st.exec.workers, C.size_t(n), &need))
+	return need.workspace_bytes, err
 }
-
-func allocRoTable(pinner *runtime.Pinner, slices [][]byte) (*C.lynx_ro_t, func(), error) {
-	if len(slices) == 0 {
-		return nil, func() {}, nil
-	}
-	raw := C.calloc(C.size_t(len(slices)), C.size_t(unsafe.Sizeof(C.lynx_ro_t{})))
-	if raw == nil {
-		return nil, nil, &Error{Op: "allocRoTable", Code: C.LYNX_OUT_OF_MEMORY}
-	}
-	tbl := unsafe.Slice((*C.lynx_ro_t)(raw), len(slices))
-	for i, s := range slices {
-		if len(s) > 0 {
-			pinner.Pin(&s[0])
-			tbl[i].data = unsafe.Pointer(&s[0])
-			tbl[i].bytes = C.size_t(len(s))
-		}
-	}
-	return (*C.lynx_ro_t)(raw), func() { C.free(raw) }, nil
-}
-
-func allocRwTable(pinner *runtime.Pinner, slices [][]byte) (*C.lynx_rw_t, func(), error) {
-	if len(slices) == 0 {
-		return nil, func() {}, nil
-	}
-	raw := C.calloc(C.size_t(len(slices)), C.size_t(unsafe.Sizeof(C.lynx_rw_t{})))
-	if raw == nil {
-		return nil, nil, &Error{Op: "allocRwTable", Code: C.LYNX_OUT_OF_MEMORY}
-	}
-	tbl := unsafe.Slice((*C.lynx_rw_t)(raw), len(slices))
-	for i, s := range slices {
-		if len(s) > 0 {
-			pinner.Pin(&s[0])
-			tbl[i].data = unsafe.Pointer(&s[0])
-			tbl[i].bytes = C.size_t(len(s))
-		}
-	}
-	return (*C.lynx_rw_t)(raw), func() { C.free(raw) }, nil
-}
-
-// Encode writes all N-K parity shards from K data shards. ws may be nil.
-func (p *Plan) Encode(data, parity [][]byte, ws *Workspace) error {
-	if p == nil || p.state == nil {
-		return ErrClosed
-	}
-	st := p.state
-	st.mu.RLock()
-	defer func() {
-		st.mu.RUnlock()
-		runtime.KeepAlive(st)
-	}()
-	if st.ptr == nil {
-		return ErrClosed
-	}
-	if len(data) != st.k || len(parity) != st.n-st.k {
-		return &Error{Op: "Plan.Encode", Code: C.LYNX_INVALID_SIZE}
-	}
-	wsPtr, wsBytes, releaseWS, err := st.requireWorkspace(C.LYNX_OP_ENCODE, nil, nil, len(data)+len(parity), ws)
+func (st *planState) workspace(ws *Workspace, op C.LynxOperation, ec *C.lynx_ec_request_t, n int) (*workspaceState, error) {
+	size, err := st.need(op, nil, ec, n)
 	if err != nil {
-		return err
-	}
-	defer releaseWS()
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	inTbl, freeIn, err := allocRoTable(&pinner, data)
-	if err != nil {
-		return err
-	}
-	defer freeIn()
-	outTbl, freeOut, err := allocRwTable(&pinner, parity)
-	if err != nil {
-		return err
-	}
-	defer freeOut()
-
-	rc := C.lynx_go_encode(st.ptr, inTbl, C.size_t(len(data)), outTbl, C.size_t(len(parity)), wsPtr, C.size_t(wsBytes))
-	runtime.KeepAlive(data)
-	runtime.KeepAlive(parity)
-	return checkRC("Plan.Encode", rc)
-}
-
-// StripeDigest computes the domain-separated "LYNX-STRIPE-V1\0" SHA-256 over the K data shards.
-func (p *Plan) StripeDigest(data [][]byte, stripeID, generation uint64, ws *Workspace) (Hash, error) {
-	if p == nil || p.state == nil {
-		return Hash{}, ErrClosed
-	}
-	st := p.state
-	st.mu.RLock()
-	defer func() {
-		st.mu.RUnlock()
-		runtime.KeepAlive(st)
-	}()
-	if st.ptr == nil {
-		return Hash{}, ErrClosed
-	}
-	if len(data) != st.k {
-		return Hash{}, &Error{Op: "Plan.StripeDigest", Code: C.LYNX_INVALID_SIZE}
-	}
-	wsPtr, wsBytes, releaseWS, err := st.requireWorkspace(C.LYNX_OP_DIGEST, nil, nil, len(data), ws)
-	if err != nil {
-		return Hash{}, err
-	}
-	defer releaseWS()
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	inTbl, freeIn, err := allocRoTable(&pinner, data)
-	if err != nil {
-		return Hash{}, err
-	}
-	defer freeIn()
-
-	var outHash C.lynx_hash_t
-	rc := C.lynx_go_stripe_digest(st.ptr, inTbl, C.size_t(len(data)), C.uint64_t(stripeID), C.uint64_t(generation), &outHash, wsPtr, C.size_t(wsBytes))
-	runtime.KeepAlive(data)
-	if err := checkRC("Plan.StripeDigest", rc); err != nil {
-		return Hash{}, err
-	}
-	return hashFromC(outHash), nil
-}
-
-// Verify checks all N stripe shards against parity equations and optional StripeAuth.
-func (p *Plan) Verify(shards [][]byte, auth *StripeAuth, ws *Workspace) error {
-	if p == nil || p.state == nil {
-		return ErrClosed
-	}
-	st := p.state
-	st.mu.RLock()
-	defer func() {
-		st.mu.RUnlock()
-		runtime.KeepAlive(st)
-	}()
-	if st.ptr == nil {
-		return ErrClosed
-	}
-	if len(shards) != st.n {
-		return &Error{Op: "Plan.Verify", Code: C.LYNX_INVALID_SIZE}
-	}
-	wsPtr, wsBytes, releaseWS, err := st.requireWorkspace(C.LYNX_OP_VERIFY, nil, nil, len(shards), ws)
-	if err != nil {
-		return err
-	}
-	defer releaseWS()
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	inTbl, freeIn, err := allocRoTable(&pinner, shards)
-	if err != nil {
-		return err
-	}
-	defer freeIn()
-
-	var hasAuth C.int
-	var sID, gen C.uint64_t
-	var cHash C.lynx_hash_t
-	if auth != nil {
-		hasAuth = 1
-		sID = C.uint64_t(auth.StripeID)
-		gen = C.uint64_t(auth.Generation)
-		cHash = hashToC(auth.ExpectedDigest)
-	}
-	rc := C.lynx_go_verify(st.ptr, inTbl, C.size_t(len(shards)), hasAuth, sID, gen, &cHash, wsPtr, C.size_t(wsBytes))
-	runtime.KeepAlive(shards)
-	return checkRC("Plan.Verify", rc)
-}
-
-type repairScheduleState struct {
-	mu     sync.RWMutex
-	ptr    *C.lynx_io_plan_t
-	arena  unsafe.Pointer
-	parent *planState
-}
-
-func (st *repairScheduleState) finalize() {
-	st.mu.Lock()
-	if st.ptr != nil {
-		C.lynx_io_plan_destroy(st.ptr)
-		st.ptr = nil
-	}
-	if st.arena != nil {
-		C.lynx_free_aligned(st.arena)
-		st.arena = nil
-	}
-	parent := st.parent
-	st.parent = nil
-	if parent != nil {
-		parent.mu.Lock()
-		parent.activeSchedules--
-		parent.mu.Unlock()
-		runtime.KeepAlive(parent)
-	}
-	st.mu.Unlock()
-}
-
-// RepairSchedule is an immutable slice-planned repair schedule borrowing a Plan.
-type RepairSchedule struct {
-	state *repairScheduleState
-}
-
-// Close destroys the schedule and releases its borrow on the parent Plan.
-// Linearizable across concurrent callers (strict lock DAG: schedule.mu -> plan.mu).
-func (s *RepairSchedule) Close() error {
-	if s == nil || s.state == nil {
-		return nil
-	}
-	st := s.state
-	st.mu.Lock()
-	if st.ptr != nil {
-		C.lynx_io_plan_destroy(st.ptr)
-		st.ptr = nil
-	}
-	if st.arena != nil {
-		C.lynx_free_aligned(st.arena)
-		st.arena = nil
-	}
-	parent := st.parent
-	st.parent = nil
-	runtime.SetFinalizer(st, nil)
-	if parent != nil {
-		parent.mu.Lock()
-		parent.activeSchedules--
-		parent.mu.Unlock()
-		runtime.KeepAlive(parent)
-	}
-	st.mu.Unlock()
-	runtime.KeepAlive(st)
-	return nil
-}
-
-// PlanRepair constructs an immutable repair schedule for wanted nodes given unavailable nodes.
-func (p *Plan) PlanRepair(unavailable, wanted []uint32, mode RepairMode) (*RepairSchedule, error) {
-	return p.PlanRepairSector(unavailable, wanted, mode, 0)
-}
-
-// PlanRepairSector constructs an immutable repair schedule with optional physical sectorBytes rounding (0 = exact).
-func (p *Plan) PlanRepairSector(unavailable, wanted []uint32, mode RepairMode, sectorBytes uint32) (*RepairSchedule, error) {
-	if p == nil || p.state == nil {
-		return nil, ErrClosed
-	}
-	st := p.state
-	st.mu.Lock()
-	if st.ptr == nil {
-		st.mu.Unlock()
-		return nil, ErrClosed
-	}
-	planPtr := st.ptr
-	st.activeSchedules++
-	st.mu.Unlock()
-
-	borrowHeld := true
-	defer func() {
-		if borrowHeld {
-			st.mu.Lock()
-			st.activeSchedules--
-			st.mu.Unlock()
-			runtime.KeepAlive(st)
-		}
-	}()
-
-	var req C.lynx_repair_request_t
-	req.struct_size = C.uint32_t(unsafe.Sizeof(req))
-	req.method = C.LynxRepairMode(mode)
-	req.objective = C.LYNX_MIN_BYTES
-	req.unavailable = MaskFromNodes(unavailable...).toC()
-	req.wanted = MaskFromNodes(wanted...).toC()
-	req.trust = C.LYNX_TRUST_INPUTS
-	req.route = C.LYNX_DIRECT
-
-	var storage unsafe.Pointer
-	var schedPtr *C.lynx_io_plan_t
-	rc := C.lynx_go_build_repair_schedule(planPtr, &req, C.uint32_t(sectorBytes), &storage, &schedPtr)
-	runtime.KeepAlive(st)
-	if err := checkRC("Plan.PlanRepair", rc); err != nil {
 		return nil, err
 	}
-	schedSt := &repairScheduleState{
-		ptr:    schedPtr,
-		arena:  storage,
-		parent: st,
+	return ws.acquire(size)
+}
+func (w *workspaceState) execution(st *planState, a *StripeAuth) C.lynx_exec_t {
+	x := st.exec
+	x.workspace = C.lynx_rw_t{data: w.ptr, bytes: C.size_t(w.cap)}
+	if a != nil {
+		if w.auth == nil {
+			w.auth = new(C.lynx_integrity_t)
+		}
+		*w.auth = C.lynx_integrity_t{scheme: C.LYNX_STRIPE_SHA256, stripe_id: C.uint64_t(a.StripeID), generation: C.uint64_t(a.Generation), expected_digest: hashToC(a.ExpectedDigest)}
+		w.pin(unsafe.Pointer(w.auth))
+		x.auth = w.auth
 	}
-	runtime.SetFinalizer(schedSt, (*repairScheduleState).finalize)
-	borrowHeld = false
-	return &RepairSchedule{state: schedSt}, nil
+	return x
 }
 
-// IoInfo returns physical source slices, outputs, byte savings, and hashes.
-func (s *RepairSchedule) IoInfo() (IoInfo, error) {
-	if s == nil || s.state == nil {
-		return IoInfo{}, ErrClosed
+func (w *workspaceState) pointers(out []unsafe.Pointer, shards [][]byte, size int) error {
+	for i, b := range shards {
+		if len(b) != size {
+			return &Error{"shard", C.LYNX_INVALID_SIZE}
+		}
+		out[i] = w.pin(unsafe.Pointer(&b[0]))
 	}
-	st := s.state
-	st.mu.RLock()
-	defer func() {
-		st.mu.RUnlock()
-		runtime.KeepAlive(st)
-	}()
+	return nil
+}
+func (w *workspaceState) views(out []C.lynx_ro_t, shards [][]byte, size int) error {
+	for i, b := range shards {
+		if len(b) != size {
+			return &Error{"shard", C.LYNX_INVALID_SIZE}
+		}
+		out[i] = C.lynx_ro_t{data: w.pin(unsafe.Pointer(&b[0])), bytes: C.size_t(size)}
+	}
+	return nil
+}
+func (p *Plan) Encode(data, parity [][]byte, ws *Workspace) error {
+	st, err := p.lock()
+	if err != nil {
+		return err
+	}
+	defer st.unlock()
+	if len(data) != st.k || len(parity) != st.n-st.k {
+		return &Error{"Encode", C.LYNX_INVALID_SIZE}
+	}
+	w, err := st.workspace(ws, C.LYNX_OP_ENCODE, nil, st.n)
+	if err != nil {
+		return err
+	}
+	defer w.release()
+	var table [MaxNodes]unsafe.Pointer
+	if err = w.pointers(table[:], data, st.shardBytes); err != nil {
+		return err
+	}
+	if err = w.pointers(table[st.k:], parity, st.shardBytes); err != nil {
+		return err
+	}
+	x := w.execution(st, nil)
+	return checkRC("Encode", C.lynx_encode_shards(st.ptr, tablePtr(table[:st.k]), tablePtr(table[st.k:]), w.ptr, C.size_t(w.cap), &x))
+}
+
+func (p *Plan) Verify(shards [][]byte, auth *StripeAuth, ws *Workspace) error {
+	st, err := p.lock()
+	if err != nil {
+		return err
+	}
+	defer st.unlock()
+	if len(shards) != st.n {
+		return &Error{"Verify", C.LYNX_INVALID_SIZE}
+	}
+	w, err := st.workspace(ws, C.LYNX_OP_VERIFY, nil, st.n)
+	if err != nil {
+		return err
+	}
+	defer w.release()
+	var table [MaxNodes]unsafe.Pointer
+	if err = w.pointers(table[:], shards, st.shardBytes); err != nil {
+		return err
+	}
+	x := w.execution(st, auth)
+	return checkRC("Verify", C.lynx_verify_shards(st.ptr, tablePtr(table[:]), w.ptr, C.size_t(w.cap), &x))
+}
+
+func (p *Plan) StripeDigest(data [][]byte, stripeID, generation uint64, ws *Workspace) (Hash, error) {
+	st, err := p.lock()
+	if err != nil {
+		return Hash{}, err
+	}
+	defer st.unlock()
+	if len(data) != st.k {
+		return Hash{}, &Error{"StripeDigest", C.LYNX_INVALID_SIZE}
+	}
+	w, err := st.workspace(ws, C.LYNX_OP_DIGEST, nil, st.k)
+	if err != nil {
+		return Hash{}, err
+	}
+	defer w.release()
+	var table [MaxNodes]C.lynx_ro_t
+	if err = w.views(table[:], data, st.shardBytes); err != nil {
+		return Hash{}, err
+	}
+	var hash C.lynx_hash_t
+	x := w.execution(st, nil)
+	err = checkRC("StripeDigest", C.digest(st.ptr, tablePtr(table[:]), C.size_t(st.k), C.uint64_t(stripeID), C.uint64_t(generation), &hash, &x))
+	return hashFromC(hash), err
+}
+
+func (p *Plan) Locate(mode EcMode, erased []uint32, errorBudget uint32, shards [][]byte, auth *StripeAuth, ws *Workspace) (ErrorReport, error) {
+	return p.ec("Locate", mode, erased, errorBudget, shards, auth, ws)
+}
+func (p *Plan) CorrectErrors(mode EcMode, erased []uint32, errorBudget uint32, shards [][]byte, auth *StripeAuth, ws *Workspace) (ErrorReport, error) {
+	return p.ec("CorrectErrors", mode, erased, errorBudget, shards, auth, ws)
+}
+func (p *Plan) RecoverErasures(erased []uint32, shards [][]byte, ws *Workspace) error {
+	_, err := p.ec("RecoverErasures", EcBoundedDistance, erased, 0, shards, nil, ws)
+	return err
+}
+func (p *Plan) ec(op string, mode EcMode, erased []uint32, budget uint32, shards [][]byte, auth *StripeAuth, ws *Workspace) (ErrorReport, error) {
+	st, err := p.lock()
+	if err != nil {
+		return ErrorReport{}, err
+	}
+	defer st.unlock()
+	mask, err := checkedMask(erased, uint32(st.n))
+	if err != nil {
+		return ErrorReport{}, err
+	}
+	if len(shards) != st.n {
+		return ErrorReport{}, &Error{op, C.LYNX_INVALID_SIZE}
+	}
+	ec := C.lynx_ec_request_t{mode: C.LynxEcMode(mode), error_budget: C.uint32_t(budget), erased: mask.toC()}
+	operation := C.LynxOperation(C.LYNX_OP_CORRECT)
+	if op == "Locate" {
+		operation = C.LYNX_OP_LOCATE
+	}
+	w, err := st.workspace(ws, operation, &ec, st.n)
+	if err != nil {
+		return ErrorReport{}, err
+	}
+	defer w.release()
+	x := w.execution(st, auth)
+	var result C.lynx_ec_result_t
+	var rc C.LynxResult
+	if op == "Locate" {
+		var table [MaxNodes]C.lynx_ro_t
+		if err = w.views(table[:], shards, st.shardBytes); err != nil {
+			return ErrorReport{}, err
+		}
+		rc = C.locate(st.ptr, &ec, tablePtr(table[:]), C.size_t(st.n), &result, &x)
+	} else {
+		var table [MaxNodes]unsafe.Pointer
+		if err = w.pointers(table[:], shards, st.shardBytes); err != nil {
+			return ErrorReport{}, err
+		}
+		if op == "RecoverErasures" {
+			rc = C.lynx_recover_erasures(st.ptr, ec.erased, tablePtr(table[:]), w.ptr, C.size_t(w.cap), &x)
+		} else {
+			rc = C.lynx_correct_errors(st.ptr, &ec, tablePtr(table[:]), w.ptr, C.size_t(w.cap), &result, &x)
+		}
+	}
+	if err = checkRC(op, rc); err != nil {
+		return ErrorReport{}, err
+	}
+	return ErrorReport{EcMode(result.mode), uint32(result.errors), uint32(result.erasures), uint32(result.rank), result.authenticated != 0, maskFromC(result.error_nodes), maskFromC(result.erased_nodes)}, nil
+}
+
+// RepairRequest selects unavailable nodes and the subset to reconstruct.
+type RepairRequest struct {
+	Unavailable, Wanted, Slow    []uint32
+	Method                       RepairMode
+	Objective, Trust, MaxHelpers uint32
+}
+
+func (r RepairRequest) raw(n uint32) (C.lynx_repair_request_t, error) {
+	var req C.lynx_repair_request_t
+	for _, pair := range []struct {
+		nodes []uint32
+		dst   *C.lynx_mask_t
+	}{
+		{r.Unavailable, &req.unavailable}, {r.Wanted, &req.wanted}, {r.Slow, &req.slow},
+	} {
+		mask, err := checkedMask(pair.nodes, n)
+		if err != nil {
+			return req, err
+		}
+		*pair.dst = mask.toC()
+	}
+	req.method = C.LynxRepairMode(r.Method)
+	req.objective = C.uint32_t(r.Objective)
+	req.trust = C.uint32_t(r.Trust)
+	req.max_helpers = C.uint32_t(r.MaxHelpers)
+	return req, nil
+}
+
+// ReadPolicy selects exact extents or power-of-two device sectors.
+type ReadPolicy struct {
+	device      bool
+	sectorBytes int
+}
+
+func ExactReads() ReadPolicy                 { return ReadPolicy{} }
+func DeviceReads(sectorBytes int) ReadPolicy { return ReadPolicy{true, sectorBytes} }
+func (r ReadPolicy) raw() (C.lynx_io_policy_t, error) {
+	if !r.device {
+		return C.lynx_io_policy_t{policy: C.LYNX_IO_EXACT}, nil
+	}
+	sectorBytes := r.sectorBytes
+	if sectorBytes <= 0 || uint64(sectorBytes) > math.MaxUint32 || (sectorBytes&(sectorBytes-1)) != 0 {
+		return C.lynx_io_policy_t{}, ErrInvalidArgument
+	}
+	return C.lynx_io_policy_t{policy: C.LYNX_IO_DEVICE, sector_bytes: C.uint32_t(sectorBytes)}, nil
+}
+
+type Schedule struct{ state *scheduleState }
+type scheduleState struct {
+	mu      sync.RWMutex
+	parent  *planState
+	ptr     *C.lynx_schedule_t
+	arena   unsafe.Pointer
+	info    IoInfo
+	size    C.size_t
+	binding C.lynx_hash_t
+}
+
+func (p *Plan) PrepareRepair(req RepairRequest, policy ReadPolicy) (*Schedule, error) {
+	if p == nil || p.state == nil {
+		return nil, ErrClosed
+	}
+	st := p.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.ptr == nil {
-		return IoInfo{}, ErrClosed
+		return nil, ErrClosed
 	}
-	var raw C.lynx_io_info_t
-	raw.struct_size = C.uint32_t(unsafe.Sizeof(raw))
-	if err := checkRC("RepairSchedule.IoInfo", C.lynx_io_plan_info(st.ptr, &raw)); err != nil {
-		return IoInfo{}, err
+	raw, err := req.raw(uint32(st.n))
+	if err != nil {
+		return nil, err
 	}
+	io, err := policy.raw()
+	if err != nil {
+		return nil, err
+	}
+	var sched *C.lynx_schedule_t
+	if err = checkRC("PrepareRepair", C.lynx_schedule_create(st.ptr, &raw, &io, &sched)); err != nil {
+		return nil, err
+	}
+	return st.schedule(sched, nil)
+}
+
+// schedule takes ownership of ptr and any placement arena under the plan lock.
+func (st *planState) schedule(ptr *C.lynx_schedule_t, arena unsafe.Pointer) (*Schedule, error) {
+	var raw C.lynx_schedule_info_t
+	err := checkRC("Schedule.Info", C.lynx_schedule_info(ptr, &raw))
+	var size C.size_t
+	if err == nil {
+		size, err = st.need(C.LYNX_OP_REPAIR, ptr, nil, int(raw.source_count+raw.output_count))
+	}
+	if err != nil {
+		C.lynx_schedule_destroy(ptr)
+		C.lynx_free_aligned(arena)
+		return nil, err
+	}
+	state := &scheduleState{ptr: ptr, parent: st, arena: arena, size: size, info: ioInfo(raw), binding: raw.binding_hash}
+	st.activeSchedules++
+	runtime.SetFinalizer(state, (*scheduleState).finalize)
+	return &Schedule{state}, nil
+}
+
+func ioInfo(raw C.lynx_schedule_info_t) IoInfo {
 	var sources []SourceSlot
 	if raw.source_count > 0 && raw.sources != nil {
 		cSrcs := unsafe.Slice(raw.sources, int(raw.source_count))
@@ -1482,316 +1048,177 @@ func (s *RepairSchedule) IoInfo() (IoInfo, error) {
 		WireHash:      hashFromC(raw.wire_hash),
 		RecipeHash:    hashFromC(raw.recipe_hash),
 		BindingHash:   hashFromC(raw.binding_hash),
-	}, nil
+	}
+}
+func (st *scheduleState) finalize() {
+	C.lynx_schedule_destroy(st.ptr)
+	C.lynx_free_aligned(st.arena)
+	st.ptr = nil
+	st.arena = nil
+	st.parent.mu.Lock()
+	st.parent.activeSchedules--
+	st.parent.mu.Unlock()
+}
+func (s *Schedule) Close() error {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	st := s.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.ptr != nil {
+		runtime.SetFinalizer(st, nil)
+		st.finalize()
+	}
+	return nil
 }
 
-// RepairFromSlices executes a slice-planned repair using exact helper byte slices.
-func (p *Plan) RepairFromSlices(sched *RepairSchedule, sources, outputs [][]byte, ws *Workspace) error {
-	if p == nil || p.state == nil || sched == nil || sched.state == nil {
-		return ErrClosed
+func (s *Schedule) lock() (*scheduleState, error) {
+	if s == nil || s.state == nil {
+		return nil, ErrClosed
 	}
-	// Strict lock DAG: schedule.mu -> plan.mu -> ws.mu.
-	sSt := sched.state
-	sSt.mu.RLock()
-	defer func() {
-		sSt.mu.RUnlock()
-		runtime.KeepAlive(sSt)
-	}()
-	if sSt.ptr == nil {
-		return ErrClosed
+	st := s.state
+	st.mu.RLock()
+	if st.ptr == nil {
+		st.mu.RUnlock()
+		return nil, ErrClosed
 	}
-	pSt := p.state
-	pSt.mu.RLock()
-	defer func() {
-		pSt.mu.RUnlock()
-		runtime.KeepAlive(pSt)
-	}()
-	if pSt.ptr == nil {
-		return ErrClosed
-	}
+	return st, nil
+}
+func (st *scheduleState) unlock() { st.mu.RUnlock(); runtime.KeepAlive(st) }
 
-	var rawInfo C.lynx_io_info_t
-	rawInfo.struct_size = C.uint32_t(unsafe.Sizeof(rawInfo))
-	if err := checkRC("Plan.RepairFromSlices", C.lynx_io_plan_info(sSt.ptr, &rawInfo)); err != nil {
-		return err
-	}
-	if len(sources) != int(rawInfo.source_count) || len(outputs) != int(rawInfo.output_count) {
-		return &Error{Op: "Plan.RepairFromSlices", Code: C.LYNX_INVALID_SIZE}
-	}
-
-	wsPtr, wsBytes, releaseWS, err := pSt.requireWorkspace(C.LYNX_OP_REPAIR, sSt.ptr, nil, len(sources)+len(outputs), ws)
+func (s *Schedule) RebindIO(policy ReadPolicy) (*Schedule, error) {
+	st, err := s.lock()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer releaseWS()
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	inTbl, freeIn, err := allocRoTable(&pinner, sources)
+	defer st.unlock()
+	io, err := policy.raw()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer freeIn()
-	outTbl, freeOut, err := allocRwTable(&pinner, outputs)
-	if err != nil {
-		return err
+	p := st.parent
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var sizes C.lynx_repair_sizes_t
+	if err = checkRC("RebindSizes", C.lynx_rebind_sizes(p.ptr, st.ptr, &io, &sizes)); err != nil {
+		return nil, err
 	}
-	defer freeOut()
-
-	binding := rawInfo.binding_hash
-	rc := C.lynx_go_repair_from_slices(pSt.ptr, sSt.ptr, &binding, inTbl, C.size_t(len(sources)), outTbl, C.size_t(len(outputs)), wsPtr, C.size_t(wsBytes))
-	runtime.KeepAlive(sources)
-	runtime.KeepAlive(outputs)
-	return checkRC("Plan.RepairFromSlices", rc)
+	scratch := C.lynx_alloc_aligned(sizes.scratch_bytes)
+	if scratch == nil && sizes.scratch_bytes > 0 {
+		return nil, &Error{"RebindIO", C.LYNX_OUT_OF_MEMORY}
+	}
+	defer C.lynx_free_aligned(scratch)
+	arena := C.lynx_alloc_aligned(sizes.storage_bytes)
+	if arena == nil {
+		return nil, &Error{"RebindIO", C.LYNX_OUT_OF_MEMORY}
+	}
+	var out *C.lynx_schedule_t
+	if err = checkRC("RebindIO", C.lynx_rebind_io(p.ptr, st.ptr, &io, arena, sizes.storage_bytes, scratch, sizes.scratch_bytes, &out)); err != nil {
+		C.lynx_free_aligned(arena)
+		return nil, err
+	}
+	return p.schedule(out, arena)
 }
 
-// RepairShards slices only the helper ranges required by sched from allShards and repairs into outputs.
-func (p *Plan) RepairShards(sched *RepairSchedule, allShards, outputs [][]byte, ws *Workspace) error {
-	if p == nil || p.state == nil {
-		return ErrClosed
+// Return copies so callers cannot mutate the cached slot validation data.
+func (s *Schedule) Sources() []SourceSlot { return slices.Clone(s.state.info.Sources) }
+func (s *Schedule) Outputs() []Range      { return slices.Clone(s.state.info.Outputs) }
+
+// Recipe returns the logical recipe hash, independent of the physical binding.
+func (s *Schedule) Recipe() Hash           { return s.state.info.RecipeHash }
+func (s *Schedule) LogicalBytes() uint64   { return s.state.info.LogicalBytes }
+func (s *Schedule) PhysicalBytes() uint64  { return s.state.info.PhysicalBytes }
+func (s *Schedule) WorkspaceBytes() uint64 { return uint64(s.state.size) }
+func (s *Schedule) IoInfo() (IoInfo, error) {
+	st, err := s.lock()
+	if err != nil {
+		return IoInfo{}, err
 	}
-	info, err := sched.IoInfo()
+	defer st.unlock()
+	info := st.info
+	info.Sources = s.Sources()
+	info.Outputs = s.Outputs()
+	return info, nil
+}
+
+func (s *Schedule) RepairInto(sources, outputs [][]byte, ws *Workspace) error {
+	return s.repair(sources, outputs, false, ws)
+}
+func (s *Schedule) RepairShards(shards, outputs [][]byte, ws *Workspace) error {
+	return s.repair(shards, outputs, true, ws)
+}
+func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
+	st, err := s.lock()
 	if err != nil {
 		return err
 	}
-	tot := p.TotalShards()
-	sbInt := p.ShardBytes()
-	if tot == 0 || sbInt == 0 {
-		return ErrClosed
+	defer st.unlock()
+	p := st.parent
+	n, m := len(st.info.Sources), len(st.info.Outputs)
+	bad := func() error { return &Error{"RepairInto", C.LYNX_INVALID_SIZE} }
+	if (whole && len(src) != p.n) || (!whole && len(src) != n) || len(dst) != m || n > MaxNodes || m > MaxNodes {
+		return bad()
 	}
-	if len(allShards) != tot {
-		return &Error{Op: "Plan.RepairShards", Code: C.LYNX_INVALID_SIZE}
+	w, err := ws.acquire(st.size)
+	if err != nil {
+		return err
 	}
-	sb := uint64(sbInt)
-	slices := make([][]byte, len(info.Sources))
-	for i, src := range info.Sources {
-		if int(src.Node) >= len(allShards) {
-			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_INVALID_ARGUMENT}
-		}
-		shard := allShards[src.Node]
-		if uint64(len(shard)) != sb {
-			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_INVALID_SIZE}
-		}
-		end := src.Off + src.Len
-		if end < src.Off || src.Off > sb {
-			return &Error{Op: "Plan.RepairShards", Code: C.LYNX_BAD_SLICE}
-		}
-		if end <= sb {
-			slices[i] = shard[src.Off:end]
+	defer w.release()
+	var inputs [MaxNodes]C.lynx_ro_t
+	var outputs [MaxNodes]C.lynx_rw_t
+	for i, r := range st.info.Sources {
+		var b []byte
+		if whole {
+			b = src[r.Node]
+			if len(b) != p.shardBytes || r.Off+r.Len > uint64(len(b)) {
+				return bad()
+			}
+			b = b[r.Off : r.Off+r.Len]
 		} else {
-			// Zero-pad exclusively beyond plan.ShardBytes() on sector-rounded tail reads!
-			pad := make([]byte, src.Len)
-			copy(pad, shard[src.Off:sb])
-			slices[i] = pad
+			b = src[i]
 		}
+		if uint64(len(b)) != r.Len {
+			return bad()
+		}
+		inputs[i] = C.lynx_ro_t{data: w.pin(unsafe.Pointer(&b[0])), bytes: C.size_t(len(b))}
 	}
-	return p.RepairFromSlices(sched, slices, outputs, ws)
+	for i, b := range dst {
+		if uint64(len(b)) != st.info.Outputs[i].Len {
+			return bad()
+		}
+		outputs[i] = C.lynx_rw_t{data: w.pin(unsafe.Pointer(&b[0])), bytes: C.size_t(len(b))}
+	}
+	x := w.execution(p, nil)
+	return checkRC("RepairInto", C.repair_slices(p.ptr, st.ptr, tablePtr(inputs[:]), C.size_t(n), tablePtr(outputs[:]), C.size_t(m), st.binding, &x))
 }
 
-// RepairFlat executes flat single-buffer cgo-native repair via lynx_repair_flat.
-func (p *Plan) RepairFlat(sched *RepairSchedule, srcData []byte, inPieces []Piece, dstData []byte, outPieces []Piece, ws *Workspace) error {
-	if p == nil || p.state == nil || sched == nil || sched.state == nil {
-		return ErrClosed
-	}
-	sSt := sched.state
-	sSt.mu.RLock()
-	defer func() {
-		sSt.mu.RUnlock()
-		runtime.KeepAlive(sSt)
-	}()
-	if sSt.ptr == nil {
-		return ErrClosed
-	}
-	pSt := p.state
-	pSt.mu.RLock()
-	defer func() {
-		pSt.mu.RUnlock()
-		runtime.KeepAlive(pSt)
-	}()
-	if pSt.ptr == nil {
-		return ErrClosed
-	}
-
-	var rawInfo C.lynx_io_info_t
-	rawInfo.struct_size = C.uint32_t(unsafe.Sizeof(rawInfo))
-	if err := checkRC("Plan.RepairFlat", C.lynx_io_plan_info(sSt.ptr, &rawInfo)); err != nil {
-		return err
-	}
-	wsPtr, wsBytes, releaseWS, err := pSt.requireWorkspace(C.LYNX_OP_REPAIR, sSt.ptr, nil, 2+len(inPieces)+len(outPieces), ws)
+func (s *Schedule) RepairFlat(src []byte, in []Piece, dst []byte, out []Piece, ws *Workspace) error {
+	st, err := s.lock()
 	if err != nil {
 		return err
 	}
-	defer releaseWS()
-
-	cIn := make([]C.lynx_piece_t, len(inPieces))
-	for i, pc := range inPieces {
-		cIn[i] = C.lynx_piece_t{
-			slot:       C.uint32_t(pc.Slot),
-			buffer:     C.uint32_t(pc.Buffer),
-			slot_off:   C.uint64_t(pc.SlotOff),
-			buffer_off: C.uint64_t(pc.BufferOff),
-			len:        C.uint64_t(pc.Len),
-		}
+	defer st.unlock()
+	p := st.parent
+	size, err := p.need(C.LYNX_OP_REPAIR, st.ptr, nil, len(in)+len(out)+2)
+	if err != nil {
+		return err
 	}
-	cOut := make([]C.lynx_piece_t, len(outPieces))
-	for i, pc := range outPieces {
-		cOut[i] = C.lynx_piece_t{
-			slot:       C.uint32_t(pc.Slot),
-			buffer:     C.uint32_t(pc.Buffer),
-			slot_off:   C.uint64_t(pc.SlotOff),
-			buffer_off: C.uint64_t(pc.BufferOff),
-			len:        C.uint64_t(pc.Len),
-		}
+	w, err := ws.acquire(size)
+	if err != nil {
+		return err
 	}
-
-	var srcPtr, dstPtr *C.uint8_t
-	if len(srcData) > 0 {
-		srcPtr = (*C.uint8_t)(unsafe.Pointer(&srcData[0]))
-	}
-	if len(dstData) > 0 {
-		dstPtr = (*C.uint8_t)(unsafe.Pointer(&dstData[0]))
-	}
-	var inPcPtr, outPcPtr *C.lynx_piece_t
-	if len(cIn) > 0 {
-		inPcPtr = &cIn[0]
-	}
-	if len(cOut) > 0 {
-		outPcPtr = &cOut[0]
-	}
-	binding := rawInfo.binding_hash
-	rc := C.lynx_go_repair_flat(
-		pSt.ptr, sSt.ptr, &binding,
-		srcPtr, C.size_t(len(srcData)), inPcPtr, C.size_t(len(cIn)),
-		dstPtr, C.size_t(len(dstData)), outPcPtr, C.size_t(len(cOut)),
-		wsPtr, C.size_t(wsBytes),
-	)
-	runtime.KeepAlive(srcData)
-	runtime.KeepAlive(dstData)
-	runtime.KeepAlive(cIn)
-	runtime.KeepAlive(cOut)
-	return checkRC("Plan.RepairFlat", rc)
+	defer w.release()
+	x := w.execution(p, nil)
+	return checkRC("RepairFlat", C.repair_flat(p.ptr, st.ptr, (*C.uint8_t)(unsafe.Pointer(tablePtr(src))), C.size_t(len(src)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(in))), C.size_t(len(in)),
+		(*C.uint8_t)(unsafe.Pointer(tablePtr(dst))), C.size_t(len(dst)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(out))), C.size_t(len(out)), st.binding, &x))
 }
 
-// Locate performs read-only silent-corruption location across all N shards.
-func (p *Plan) Locate(mode EcMode, erased NodeMask, shards [][]byte, auth *StripeAuth, ws *Workspace) (ErrorReport, error) {
-	if p == nil || p.state == nil {
-		return ErrorReport{}, ErrClosed
+// Pass a pointer to the descriptor table. Only the pinned byte ranges are
+// visible to C, including when a byte array is a field of a larger Go object.
+func tablePtr[T any](table []T) *T {
+	if len(table) == 0 {
+		return nil
 	}
-	st := p.state
-	st.mu.RLock()
-	defer func() {
-		st.mu.RUnlock()
-		runtime.KeepAlive(st)
-	}()
-	if st.ptr == nil {
-		return ErrorReport{}, ErrClosed
-	}
-	if len(shards) != st.n {
-		return ErrorReport{}, &Error{Op: "Plan.Locate", Code: C.LYNX_INVALID_SIZE}
-	}
-	var cEc C.lynx_ec_t
-	cEc.struct_size = C.uint32_t(unsafe.Sizeof(cEc))
-	cEc.mode = C.LynxEcMode(mode)
-	cEc.erased = erased.toC()
-
-	wsPtr, wsBytes, releaseWS, err := st.requireWorkspace(C.LYNX_OP_LOCATE, nil, &cEc, len(shards), ws)
-	if err != nil {
-		return ErrorReport{}, err
-	}
-	defer releaseWS()
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	inTbl, freeIn, err := allocRoTable(&pinner, shards)
-	if err != nil {
-		return ErrorReport{}, err
-	}
-	defer freeIn()
-
-	var hasAuth C.int
-	var sID, gen C.uint64_t
-	var cHash C.lynx_hash_t
-	if auth != nil {
-		hasAuth = 1
-		sID = C.uint64_t(auth.StripeID)
-		gen = C.uint64_t(auth.Generation)
-		cHash = hashToC(auth.ExpectedDigest)
-	}
-	var rep C.lynx_error_report_t
-	rc := C.lynx_go_locate(st.ptr, C.LynxEcMode(mode), erased.toC(), inTbl, C.size_t(len(shards)), hasAuth, sID, gen, &cHash, &rep, wsPtr, C.size_t(wsBytes))
-	runtime.KeepAlive(shards)
-	if err := checkRC("Plan.Locate", rc); err != nil {
-		return ErrorReport{}, err
-	}
-	return ErrorReport{
-		Mode:          EcMode(rep.mode),
-		Errors:        uint32(rep.errors),
-		Erasures:      uint32(rep.erasures),
-		Rank:          uint32(rep.rank),
-		Authenticated: rep.authenticated != 0,
-		ErrorNodes:    maskFromC(rep.error_nodes),
-		ErasedNodes:   maskFromC(rep.erased_nodes),
-	}, nil
-}
-
-// Correct performs transactional in-place silent-corruption and erasure healing.
-func (p *Plan) Correct(mode EcMode, erased NodeMask, shards [][]byte, auth *StripeAuth, ws *Workspace) (ErrorReport, error) {
-	if p == nil || p.state == nil {
-		return ErrorReport{}, ErrClosed
-	}
-	st := p.state
-	st.mu.RLock()
-	defer func() {
-		st.mu.RUnlock()
-		runtime.KeepAlive(st)
-	}()
-	if st.ptr == nil {
-		return ErrorReport{}, ErrClosed
-	}
-	if len(shards) != st.n {
-		return ErrorReport{}, &Error{Op: "Plan.Correct", Code: C.LYNX_INVALID_SIZE}
-	}
-	var cEc C.lynx_ec_t
-	cEc.struct_size = C.uint32_t(unsafe.Sizeof(cEc))
-	cEc.mode = C.LynxEcMode(mode)
-	cEc.erased = erased.toC()
-
-	wsPtr, wsBytes, releaseWS, err := st.requireWorkspace(C.LYNX_OP_CORRECT, nil, &cEc, len(shards), ws)
-	if err != nil {
-		return ErrorReport{}, err
-	}
-	defer releaseWS()
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	outTbl, freeOut, err := allocRwTable(&pinner, shards)
-	if err != nil {
-		return ErrorReport{}, err
-	}
-	defer freeOut()
-
-	var hasAuth C.int
-	var sID, gen C.uint64_t
-	var cHash C.lynx_hash_t
-	if auth != nil {
-		hasAuth = 1
-		sID = C.uint64_t(auth.StripeID)
-		gen = C.uint64_t(auth.Generation)
-		cHash = hashToC(auth.ExpectedDigest)
-	}
-	var rep C.lynx_error_report_t
-	rc := C.lynx_go_correct(st.ptr, C.LynxEcMode(mode), erased.toC(), outTbl, C.size_t(len(shards)), hasAuth, sID, gen, &cHash, &rep, wsPtr, C.size_t(wsBytes))
-	runtime.KeepAlive(shards)
-	if err := checkRC("Plan.Correct", rc); err != nil {
-		return ErrorReport{}, err
-	}
-	return ErrorReport{
-		Mode:          EcMode(rep.mode),
-		Errors:        uint32(rep.errors),
-		Erasures:      uint32(rep.erasures),
-		Rank:          uint32(rep.rank),
-		Authenticated: rep.authenticated != 0,
-		ErrorNodes:    maskFromC(rep.error_nodes),
-		ErasedNodes:   maskFromC(rep.erased_nodes),
-	}, nil
+	return &table[0]
 }

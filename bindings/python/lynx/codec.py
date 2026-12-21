@@ -1,40 +1,34 @@
-"""Idiomatic Python wrapper for Lynx v1.0 (LYNX_1.0)."""
+"""Storage erasure coding and physical repair schedules over Lynx 2.0."""
 from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
+import sys
 import threading
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Iterator, Sequence
 
-from . import _ffi
+from . import _ffi, _workers
+from ._buffers import buffers
 
-
-class CodeFamily(IntEnum):
-    AUTO = 0
-    CLAY = 1
-    WIDE = 2
-    LRC = 3
+MAX_RADIUS = _ffi.LYNX_EC_MAX_RADIUS
 
 
 class Profile(IntEnum):
     AUTO = 0
-    CLAY_STANDARD = 100
     CLAY_SHARED16 = 101
     SHARED16_R6 = 105
     FLAT64_R6 = 106
     TRANSPOSE_FLAT_T16 = 230
     LRC_MR_SUMRANK = 300
-    LRC_CAUCHY_OPT_DIST = 301
+    LRC_CAUCHY_OPT = 301
 
 
 class Layout(IntEnum):
     AUTO = 0
     LINEAR = 1
-    BALANCED = 2
-    HOT_GROUP = 3
-    SECTOR_AWARE = 4
     SHARED_ROTATE = 7
 
 
@@ -60,7 +54,6 @@ class RepairMode(IntEnum):
 
 class EcMode(IntEnum):
     BOUNDED_DISTANCE = 0
-    AUTH_MK = 1
     AUTH_PMDS = 2
 
 
@@ -125,61 +118,97 @@ def _nodes_from_mask(m: _ffi.LynxMask) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class Config:
-    family: int
-    profile: int
-    layout: int
+    profile: Profile
     k: int
     r: int
     l: int
     shard_bytes: int
+    layout: Layout = Layout.AUTO
     layout_parameter: int = 0
 
     @classmethod
-    def clay_shared16(cls, k: int, r: int, shard_bytes: int) -> Config:
-        """Winner 1: Clay101 Shared16 (minimum-I/O MDS, alpha=16)."""
-        return cls(CodeFamily.CLAY, Profile.CLAY_SHARED16, Layout.SHARED_ROTATE, k, r, 0, shard_bytes)
+    def clay4(cls, k: int, shard_bytes: int) -> Config:
+        return cls(Profile.CLAY_SHARED16, k, 4, 0, shard_bytes)
 
     @classmethod
-    def shared16_r6(cls, k: int, shard_bytes: int) -> Config:
-        """Additive r=6 Exact-MDS Shared16-r6 (all-node sub-K repair, alpha=16, k in [6,18])."""
-        return cls(CodeFamily.CLAY, Profile.SHARED16_R6, Layout.SHARED_ROTATE, k, 6, 0, shard_bytes)
+    def shared6(cls, k: int, shard_bytes: int) -> Config:
+        return cls(Profile.SHARED16_R6, k, 6, 0, shard_bytes)
 
     @classmethod
-    def flat64_r6(cls, k: int, shard_bytes: int) -> Config:
-        """Additive r=6 Exact-MDS Flat64-r6 (compute-optimal alpha=6+4, k in [6,24])."""
-        return cls(CodeFamily.CLAY, Profile.FLAT64_R6, Layout.LINEAR, k, 6, 0, shard_bytes)
+    def flat6(cls, k: int, shard_bytes: int) -> Config:
+        return cls(Profile.FLAT64_R6, k, 6, 0, shard_bytes)
 
     @classmethod
-    def transpose_flat_t16(cls, k: int, r: int, shard_bytes: int) -> Config:
-        """Winner 2: Cyc230 Flat-T16 (wide-stripe MDS, alpha=16)."""
-        return cls(CodeFamily.WIDE, Profile.TRANSPOSE_FLAT_T16, Layout.LINEAR, k, r, 0, shard_bytes)
+    def wide16(cls, shard_bytes: int) -> Config:
+        return cls(Profile.TRANSPOSE_FLAT_T16, 64, 16, 0, shard_bytes)
 
     @classmethod
-    def lrc_mr_sumrank(cls, k: int, l: int, r: int, shard_bytes: int) -> Config:
-        """Winner 3: LRC300 MR-SumRank (maximally recoverable LRC)."""
-        return cls(CodeFamily.LRC, Profile.LRC_MR_SUMRANK, Layout.LINEAR, k, r, l, shard_bytes)
+    def lrc_mr(cls, k: int, *, groups: int, globals: int, shard_bytes: int) -> Config:
+        return cls(Profile.LRC_MR_SUMRANK, k, globals, groups, shard_bytes)
 
     @classmethod
-    def lrc_cauchy(cls, k: int, l: int, r: int, shard_bytes: int) -> Config:
-        """Winner 4: LRC301 Cauchy (optimal-distance Cauchy LRC)."""
-        return cls(CodeFamily.LRC, Profile.LRC_CAUCHY_OPT_DIST, Layout.LINEAR, k, r, l, shard_bytes)
+    def lrc_cauchy(cls, k: int, *, groups: int, globals: int, shard_bytes: int) -> Config:
+        return cls(Profile.LRC_CAUCHY_OPT, k, globals, groups, shard_bytes)
 
     def _to_c(self) -> _ffi.LynxConfig:
-        c = _ffi.LynxConfig()
-        c.struct_size = ctypes.sizeof(_ffi.LynxConfig)
-        c.family = _check_u32("Config.family", self.family)
-        c.profile = _check_u32("Config.profile", self.profile)
-        c.layout = _check_u32("Config.layout", self.layout)
-        c.layout_parameter = _check_u32("Config.layout_parameter", self.layout_parameter)
-        c.k = _check_u32("Config.k", self.k)
-        c.r = _check_u32("Config.r", self.r)
-        c.l = _check_u32("Config.l", self.l)
-        c.shard_bytes = _check_u64("Config.shard_bytes", self.shard_bytes)
-        return c
+        return _ffi.LynxConfig(
+            _check_u32("profile", self.profile), _check_u32("layout", self.layout),
+            _check_u32("layout_parameter", self.layout_parameter), _check_u32("k", self.k),
+            _check_u32("r", self.r), _check_u32("l", self.l), _check_u64("shard_bytes", self.shard_bytes),
+        )
+
+    def round_shard_bytes(self, requested: int) -> int:
+        return round_shard_bytes(self, requested)
+
+
+@dataclass(frozen=True)
+class RepairRequest:
+    unavailable: Sequence[int]
+    wanted: Sequence[int]
+    slow: Sequence[int] = ()
+    method: RepairMode = RepairMode.AUTO
+    objective: int = 0
+    trust: int = 0
+    max_helpers: int = 0
+
+    def _to_c(self, n: int) -> _ffi.LynxRepairRequest:
+        return _ffi.LynxRepairRequest(
+            _mask_from_nodes("unavailable", self.unavailable, n),
+            _mask_from_nodes("wanted", self.wanted, n),
+            _mask_from_nodes("slow", self.slow, n),
+            _check_u32("method", self.method), _check_u32("objective", self.objective),
+            _check_u32("trust", self.trust), _check_u32("max_helpers", self.max_helpers),
+        )
+
+
+@dataclass(frozen=True)
+class ExactReads:
+    def _to_c(self) -> _ffi.LynxIoPolicy:
+        return _ffi.LynxIoPolicy(policy=_ffi.LYNX_IO_EXACT)
+
+
+@dataclass(frozen=True)
+class DeviceReads:
+    sector_bytes: int
+
+    def _to_c(self) -> _ffi.LynxIoPolicy:
+        size = _check_u32("sector_bytes", self.sector_bytes)
+        if not size or size & (size - 1):
+            raise LynxError("sector_bytes", _ffi.LYNX_INVALID_ARGUMENT)
+        return _ffi.LynxIoPolicy(policy=_ffi.LYNX_IO_DEVICE, sector_bytes=size)
+
+
+@dataclass(frozen=True)
+class PlaneExtent:
+    offset: int
+    length: int
+    component: int
+    repair_group: int
 
 
 @dataclass(frozen=True)
 class PlanInfo:
+    profile: Profile
     n: int
     alpha: int
     symbol_bytes: int
@@ -239,11 +268,10 @@ class StripeAuth:
         if len(self.expected_digest) != _ffi.LYNX_HASH_BYTES:
             raise ValueError("expected_digest must be 32 bytes")
         a = _ffi.LynxIntegrity()
-        a.struct_size = ctypes.sizeof(_ffi.LynxIntegrity)
         a.scheme = _ffi.LYNX_STRIPE_SHA256
         a.stripe_id = _check_u64("StripeAuth.stripe_id", self.stripe_id)
         a.generation = _check_u64("StripeAuth.generation", self.generation)
-        ctypes.memmove(a.expected_digest.bytes, self.expected_digest, _ffi.LYNX_HASH_BYTES)
+        a.expected_digest.bytes[:] = self.expected_digest
         return a
 
 
@@ -268,6 +296,7 @@ def detected_isa() -> Isa:
 
 def _info_from_c(raw: _ffi.LynxInfo) -> PlanInfo:
     return PlanInfo(
+        profile=Profile(raw.profile),
         n=int(raw.n),
         alpha=int(raw.alpha),
         symbol_bytes=int(raw.symbol_bytes),
@@ -288,44 +317,49 @@ def describe(cfg: Config, isa: Isa = Isa.AUTO) -> PlanInfo:
     lib = _ffi.load_lib()
     c_cfg = cfg._to_c()
     raw = _ffi.LynxInfo()
-    raw.struct_size = ctypes.sizeof(_ffi.LynxInfo)
-    _check("describe", lib.lynx_describe(ctypes.byref(c_cfg), None, isa_u32, ctypes.byref(raw)))
+    _check("describe", lib.lynx_describe(ctypes.byref(c_cfg), isa_u32, ctypes.byref(raw)))
     return _info_from_c(raw)
 
 
-def inspect_wire(wire: bytes) -> Config:
-    if len(wire) != _ffi.LYNX_WIRE_DESCRIPTOR_BYTES:
-        raise ValueError("wire descriptor must be 64 bytes")
-    lib = _ffi.load_lib()
-    c_wire = _ffi.LynxWireDescriptor()
-    ctypes.memmove(c_wire.bytes, wire, _ffi.LYNX_WIRE_DESCRIPTOR_BYTES)
-    c_cfg = _ffi.LynxConfig()
-    c_cfg.struct_size = ctypes.sizeof(_ffi.LynxConfig)
-    _check("inspect_wire", lib.lynx_inspect_wire(ctypes.byref(c_wire), ctypes.byref(c_cfg)))
-    return Config(
-        family=int(c_cfg.family),
-        profile=int(c_cfg.profile),
-        layout=int(c_cfg.layout),
-        k=int(c_cfg.k),
-        r=int(c_cfg.r),
-        l=int(c_cfg.l),
-        shard_bytes=int(c_cfg.shard_bytes),
-        layout_parameter=int(c_cfg.layout_parameter),
-    )
+def round_shard_bytes(cfg: Config, requested: int) -> int:
+    size = ctypes.c_uint64()
+    _check("round_shard_bytes", _ffi.load_lib().lynx_round_shard_bytes(
+        cfg._to_c(), _check_u64("requested", requested), ctypes.byref(size)))
+    return size.value
+
+
+def _wire(wire: bytes) -> _ffi.LynxWire:
+    with buffers(1) as pin:
+        view = pin(wire)
+        if view.len != _ffi.LYNX_WIRE_DESCRIPTOR_BYTES:
+            raise ValueError("wire descriptor must be 64 bytes")
+        raw = _ffi.LynxWire()
+        ctypes.memmove(raw.bytes, view.buf, view.len)
+        return raw
+
+
+def _config_from_wire(raw: _ffi.LynxWire) -> Config:
+    h = _ffi.LynxWireHeader()
+    _check("wire_unpack", _ffi.load_lib().lynx_wire_unpack(raw, ctypes.byref(h)))
+    return Config(Profile(h.profile), h.k, h.r, h.l, h.shard_bytes, Layout(h.layout), h.layout_parameter)
+
+
+def inspect_wire(wire: bytes, isa: Isa = Isa.AUTO) -> Config:
+    raw = _wire(wire)
+    info = _ffi.LynxInfo()
+    _check("inspect_wire", _ffi.load_lib().lynx_inspect_wire(raw, _check_u32("isa", isa), ctypes.byref(info)))
+    return _config_from_wire(raw)
 
 
 def xor_diff(old_data: bytes | bytearray, new_data: bytes | bytearray) -> bytes:
-    if len(old_data) != len(new_data):
-        raise LynxError("xor_diff", _ffi.LYNX_INVALID_SIZE)
-    n = len(old_data)
-    if n == 0:
-        return b""
-    lib = _ffi.load_lib()
-    b1 = (ctypes.c_uint8 * n).from_buffer_copy(old_data)
-    b2 = (ctypes.c_uint8 * n).from_buffer_copy(new_data)
-    out = (ctypes.c_uint8 * n)()
-    _check("xor_diff", lib.lynx_xor_diff(b1, b2, out, n))
-    return bytes(out)
+    with buffers(3) as pin:
+        a, b = pin(old_data), pin(new_data)
+        if a.len != b.len:
+            raise LynxError("xor_diff", _ffi.LYNX_INVALID_SIZE)
+        result = bytearray(a.len)
+        out = pin(result, True)
+        _check("xor_diff", _ffi.load_lib().lynx_xor_diff(a.buf, b.buf, out.buf, a.len))
+        return bytes(result)
 
 
 class Workspace:
@@ -338,7 +372,7 @@ class Workspace:
         self._cap: int = 0
         if isinstance(initial_bytes, bool) or not isinstance(initial_bytes, int):
             raise TypeError(f"lynx.Workspace: expected int, got {type(initial_bytes).__name__}")
-        if initial_bytes < 0 or initial_bytes > 0x7FFFFFFFFFFFFFFF:
+        if initial_bytes < 0 or initial_bytes > sys.maxsize:
             raise LynxError("Workspace.__init__", _ffi.LYNX_INVALID_SIZE)
         if initial_bytes > 0:
             self.ensure(initial_bytes)
@@ -358,7 +392,7 @@ class Workspace:
     def ensure(self, needed: int) -> None:
         if isinstance(needed, bool) or not isinstance(needed, int):
             raise TypeError(f"lynx.Workspace.ensure: expected int, got {type(needed).__name__}")
-        if needed < 0 or needed > 0x7FFFFFFFFFFFFFFF:
+        if needed < 0 or needed > sys.maxsize:
             raise LynxError("Workspace.ensure", _ffi.LYNX_INVALID_SIZE)
         with self._lock:
             if needed <= self._cap:
@@ -391,37 +425,101 @@ class Workspace:
             pass
 
 
-class RepairSchedule:
-    """Immutable slice-planned repair schedule borrowing its parent Plan."""
+def _check_count(op: str, items: Sequence, expected: int) -> None:
+    if len(items) != expected:
+        raise LynxError(op, _ffi.LYNX_INVALID_SIZE)
 
-    def __init__(self, parent: Plan, sched_ptr: int, arena_ptr: int | None) -> None:
+
+def _table(pin, shards: Sequence, count: int, size: int, *, writable=False, views=False):
+    _check_count("shards", shards, count)
+    table = ((_ffi.LynxRo if views else ctypes.c_void_p) * count)()
+    for i in range(count):
+        buf = pin(shards[i], writable)
+        if buf.len != size:
+            raise LynxError("shard_bytes", _ffi.LYNX_INVALID_SIZE)
+        table[i] = _ffi.LynxRo(buf.buf, size) if views else buf.buf
+    return table
+
+
+class Plan:
+    """Immutable plan. With workers > 1 the calling thread participates as worker zero."""
+
+    def __init__(self, cfg: Config, isa: Isa = Isa.AUTO, *, workers: int = 1) -> None:
+        self._init(cfg, isa, workers, None)
+
+    @classmethod
+    def from_wire(cls, wire: bytes, isa: Isa = Isa.AUTO, *, workers: int = 1) -> Plan:
+        obj = cls.__new__(cls)
+        raw = _wire(wire)
+        obj._init(_config_from_wire(raw), isa, workers, raw)
+        return obj
+
+    def _init(self, cfg: Config, isa: Isa, workers: int, wire: _ffi.LynxWire | None) -> None:
         self._lock = threading.Lock()
-        self._inflight = 0
-        self._registered = False
+        self._inflight = self._active_schedules = 0
         self._lib = _ffi.load_lib()
-        self._parent: Plan | None = parent
-        self._ptr: int | None = sched_ptr
-        self._arena: int | None = arena_ptr
+        self._ptr = self._pool = None
+        self._workers = _check_u32("workers", workers)
+        if not 1 <= workers <= 256:
+            raise LynxError("workers", _ffi.LYNX_INVALID_ARGUMENT)
+        tier = _check_u32("isa", isa)
+        out = ctypes.c_void_p()
+        if wire is None:
+            _check("plan_create", self._lib.lynx_plan_create(cfg._to_c(), tier, ctypes.byref(out)))
+        else:
+            _check("plan_from_wire", self._lib.lynx_plan_from_wire(wire, tier, ctypes.byref(out)))
+        self._ptr = out.value
+        try:
+            self._k = cfg.k
+            self._n = self.info().n
+            self._size = cfg.shard_bytes
+            if workers > 1:
+                self._pid = os.getpid()
+                self._adapter = _workers.load()
+                self._pool = self._adapter.binding_pool_create(workers)
+                if not self._pool:
+                    raise LynxError("worker pool", _ffi.LYNX_OUT_OF_MEMORY)
+        except BaseException:
+            self.close()
+            raise
 
-    def __copy__(self) -> RepairSchedule:
-        raise TypeError("cannot copy lynx.RepairSchedule")
+    @property
+    def workers(self) -> int:
+        return self._workers
 
-    def __deepcopy__(self, memo: object) -> RepairSchedule:
-        raise TypeError("cannot deepcopy lynx.RepairSchedule")
+    @property
+    def k(self) -> int:
+        return self._k
+
+    @property
+    def n(self) -> int:
+        return self._n
+
+    @property
+    def parity_shards(self) -> int:
+        return self._n - self._k
+
+    @property
+    def shard_bytes(self) -> int:
+        return self._size
+
+    def __copy__(self) -> Plan:
+        raise TypeError("cannot copy lynx.Plan")
+
+    def __deepcopy__(self, memo: object) -> Plan:
+        raise TypeError("cannot deepcopy lynx.Plan")
 
     def __reduce__(self) -> object:
-        raise TypeError("cannot pickle lynx.RepairSchedule")
+        raise TypeError("cannot pickle lynx.Plan")
 
     def __reduce_ex__(self, _protocol: int) -> object:
-        raise TypeError("cannot pickle lynx.RepairSchedule")
+        raise TypeError("cannot pickle lynx.Plan")
 
     @contextlib.contextmanager
-    def _pin(self, expected_parent: Plan | None = None) -> Iterator[int]:
+    def _pin(self) -> Iterator[int]:
         with self._lock:
             if not self._ptr:
-                raise RuntimeError("lynx.RepairSchedule is closed")
-            if expected_parent is not None and self._parent is not expected_parent:
-                raise LynxError("RepairSchedule", _ffi.LYNX_INVALID_ARGUMENT)
+                raise RuntimeError("lynx.Plan is closed")
             self._inflight += 1
             ptr = self._ptr
         try:
@@ -430,11 +528,200 @@ class RepairSchedule:
             with self._lock:
                 self._inflight -= 1
 
-    def io_info(self) -> IoInfo:
+    def close(self) -> None:
+        with self._lock:
+            if self._inflight > 0 or self._active_schedules > 0:
+                raise LynxError("Plan.close", _ffi.LYNX_BAD_STATE)
+            ptr = self._ptr
+            pool = self._pool
+            self._ptr = self._pool = None
+        if pool and self._pid == os.getpid():
+            self._adapter.binding_pool_destroy(pool)
+        if ptr:
+            self._lib.lynx_plan_destroy(ptr)
+
+    def __enter__(self) -> Plan:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def info(self) -> PlanInfo:
         with self._pin() as ptr:
-            raw = _ffi.LynxIoInfo()
-            raw.struct_size = ctypes.sizeof(_ffi.LynxIoInfo)
-            _check("RepairSchedule.io_info", self._lib.lynx_io_plan_info(ptr, ctypes.byref(raw)))
+            raw = _ffi.LynxInfo()
+            _check("Plan.info", self._lib.lynx_plan_info(ptr, ctypes.byref(raw)))
+            return _info_from_c(raw)
+
+    def plane_info(self, node: int, logical_plane: int) -> PlaneExtent:
+        with self._pin() as ptr:
+            raw = _ffi.LynxPlaneExtent()
+            _check("plane_info", self._lib.lynx_plane_info(
+                ptr, _check_u32("node", node), _check_u32("logical_plane", logical_plane), ctypes.byref(raw)))
+            return PlaneExtent(raw.offset, raw.length, raw.component, raw.repair_group)
+
+    def _need(self, ptr, op, count, schedule=None, ec=None) -> int:
+        need = _ffi.LynxNeed()
+        _check("requirements", self._lib.lynx_requirements(
+            ptr, op, schedule, ec, self.workers, count, ctypes.byref(need)))
+        return need.workspace_bytes
+
+    @contextlib.contextmanager
+    def _exec(self, size: int, ws: Workspace | None, auth: StripeAuth | None = None) -> Iterator[_ffi.LynxExec]:
+        owned = ws is None
+        if ws is None:
+            ws = Workspace()
+        try:
+            with ws._lock:
+                ws.ensure(size)
+                x = _ffi.LynxExec(workers=self.workers, workspace=_ffi.LynxRw(ws._ptr, ws._cap))
+                if auth is not None:
+                    x.auth = ctypes.pointer(auth._to_c())
+                if self._pool:
+                    if self._pid != os.getpid():
+                        raise LynxError("inherited worker pool", _ffi.LYNX_BAD_STATE)
+                    x.parallel_for = self._adapter.parallel_for
+                    x.ctx = self._pool
+                yield x
+        finally:
+            if owned:
+                ws.close()
+
+    def encode(self, data_shards: Sequence, ws: Workspace | None = None) -> list[bytearray]:
+        parity = [bytearray(self.shard_bytes) for _ in range(self.parity_shards)]
+        self.encode_into(data_shards, parity, ws)
+        return parity
+
+    def encode_into(self, data_shards: Sequence, parity_shards: Sequence, ws: Workspace | None = None) -> None:
+        with self._pin() as ptr, buffers(self.n) as pin:
+            data = _table(pin, data_shards, self.k, self.shard_bytes)
+            parity = _table(pin, parity_shards, self.parity_shards, self.shard_bytes, writable=True)
+            with self._exec(self._need(ptr, _ffi.LYNX_OP_ENCODE, self.n), ws) as x:
+                _check("encode", self._lib.lynx_encode_shards(
+                    ptr, data, parity, x.workspace.data, x.workspace.bytes, x))
+
+    def verify(self, shards: Sequence, auth: StripeAuth | None = None, ws: Workspace | None = None) -> None:
+        with self._pin() as ptr, buffers(self.n) as pin:
+            table = _table(pin, shards, self.n, self.shard_bytes)
+            with self._exec(self._need(ptr, _ffi.LYNX_OP_VERIFY, self.n), ws, auth) as x:
+                _check("verify", self._lib.lynx_verify_shards(ptr, table, x.workspace.data, x.workspace.bytes, x))
+
+    def stripe_digest(self, data_shards: Sequence, stripe_id: int, generation: int,
+                      ws: Workspace | None = None) -> bytes:
+        with self._pin() as ptr, buffers(self.k) as pin:
+            table = _table(pin, data_shards, self.k, self.shard_bytes, views=True)
+            src = _ffi.LynxIn(buffers=table, count=self.k)
+            digest = _ffi.LynxHash()
+            with self._exec(self._need(ptr, _ffi.LYNX_OP_DIGEST, self.k), ws) as x:
+                _check("digest", self._lib.lynx_digest(
+                    ptr, src, _check_u64("stripe_id", stripe_id), _check_u64("generation", generation),
+                    None, ctypes.byref(digest), x))
+            return bytes(digest.bytes)
+
+    def prepare_repair(self, request: RepairRequest, read_policy: ExactReads | DeviceReads = ExactReads()) -> Schedule:
+        with self._pin() as ptr:
+            raw = ctypes.c_void_p()
+            _check("prepare_repair", self._lib.lynx_schedule_create(
+                ptr, request._to_c(self.n), read_policy._to_c(), ctypes.byref(raw)))
+            return Schedule(self, raw.value)
+
+    def recover_erasures(self, shards: Sequence, erased: Sequence[int], ws: Workspace | None = None) -> None:
+        with self._pin() as ptr, buffers(self.n) as pin:
+            mask = _mask_from_nodes("erased", erased, self.n)
+            ec = _ffi.LynxEcRequest(erased=mask)
+            table = _table(pin, shards, self.n, self.shard_bytes, writable=True)
+            with self._exec(self._need(ptr, _ffi.LYNX_OP_CORRECT, self.n, ec=ec), ws) as x:
+                _check("recover_erasures", self._lib.lynx_recover_erasures(
+                    ptr, mask, table, x.workspace.data, x.workspace.bytes, x))
+
+    def locate(self, mode: EcMode, shards: Sequence, *, error_budget: int, erased: Sequence[int] = (),
+               auth: StripeAuth | None = None, ws: Workspace | None = None) -> ErrorReport:
+        return self._ec(False, mode, shards, error_budget, erased, auth, ws)
+
+    def correct_errors(self, mode: EcMode, shards: Sequence, *, error_budget: int, erased: Sequence[int] = (),
+                       auth: StripeAuth | None = None, ws: Workspace | None = None) -> ErrorReport:
+        """Use zero for known erasures only or MAX_RADIUS for the full BDD radius."""
+        return self._ec(True, mode, shards, error_budget, erased, auth, ws)
+
+    def _ec(self, correct, mode, shards, budget, erased, auth, ws) -> ErrorReport:
+        with self._pin() as ptr, buffers(self.n) as pin:
+            ec = _ffi.LynxEcRequest(_check_u32("mode", mode), _check_u32("error_budget", budget),
+                                    _mask_from_nodes("erased", erased, self.n))
+            op = _ffi.LYNX_OP_CORRECT if correct else _ffi.LYNX_OP_LOCATE
+            result = _ffi.LynxEcResult()
+            table = _table(pin, shards, self.n, self.shard_bytes, writable=correct, views=not correct)
+            with self._exec(self._need(ptr, op, self.n, ec=ec), ws, auth) as x:
+                if correct:
+                    _check("correct_errors", self._lib.lynx_correct_errors(
+                        ptr, ec, table, x.workspace.data, x.workspace.bytes, ctypes.byref(result), x))
+                else:
+                    src = _ffi.LynxIn(buffers=table, count=self.n)
+                    _check("locate", self._lib.lynx_locate(ptr, ec, src, ctypes.byref(result), x))
+            return ErrorReport(EcMode(result.mode), result.errors, result.erasures, result.rank,
+                               bool(result.authenticated), _nodes_from_mask(result.error_nodes),
+                               _nodes_from_mask(result.erased_nodes))
+
+
+class Schedule:
+    """An owned repair schedule retaining its plan and immutable metadata."""
+
+    def __init__(self, parent: Plan, sched_ptr: int, arena_ptr: int | None = None) -> None:
+        self._lock = threading.Lock()
+        self._inflight = 0
+        self._registered = False
+        self._lib = parent._lib
+        self._parent = parent
+        self._ptr = sched_ptr
+        self._arena = arena_ptr
+        try:
+            self._info = self._read_info()
+            self._binding = _ffi.LynxHash()
+            self._binding.bytes[:] = self._info.binding_hash
+            count = len(self._info.sources) + len(self._info.outputs)
+            self._size = parent._need(parent._ptr, _ffi.LYNX_OP_REPAIR, count, sched_ptr)
+            with parent._lock:
+                parent._active_schedules += 1
+                self._registered = True
+        except BaseException:
+            self.close()
+            raise
+
+    def __copy__(self) -> Schedule:
+        raise TypeError("cannot copy lynx.Schedule")
+
+    def __deepcopy__(self, memo: object) -> Schedule:
+        raise TypeError("cannot deepcopy lynx.Schedule")
+
+    def __reduce__(self) -> object:
+        raise TypeError("cannot pickle lynx.Schedule")
+
+    def __reduce_ex__(self, _protocol: int) -> object:
+        raise TypeError("cannot pickle lynx.Schedule")
+
+    @contextlib.contextmanager
+    def _pin(self, expected_parent: Plan | None = None) -> Iterator[int]:
+        with self._lock:
+            if not self._ptr:
+                raise RuntimeError("lynx.Schedule is closed")
+            if expected_parent is not None and self._parent is not expected_parent:
+                raise LynxError("Schedule", _ffi.LYNX_INVALID_ARGUMENT)
+            self._inflight += 1
+            ptr = self._ptr
+        try:
+            yield ptr
+        finally:
+            with self._lock:
+                self._inflight -= 1
+
+    def _read_info(self) -> IoInfo:
+        with self._pin() as ptr:
+            raw = _ffi.LynxScheduleInfo()
+            _check("Schedule.io_info", self._lib.lynx_schedule_info(ptr, ctypes.byref(raw)))
             sources = tuple(
                 SourceSlot(
                     kind=int(raw.sources[i].kind),
@@ -474,24 +761,23 @@ class RepairSchedule:
     def close(self) -> None:
         with self._lock:
             if self._inflight > 0:
-                raise LynxError("RepairSchedule.close", _ffi.LYNX_BAD_STATE)
+                raise LynxError("Schedule.close", _ffi.LYNX_BAD_STATE)
             ptr = self._ptr
             arena = self._arena
             parent = self._parent
             was_reg = self._registered
             self._ptr = None
             self._arena = None
-            self._parent = None
             self._registered = False
         if ptr:
-            self._lib.lynx_io_plan_destroy(ptr)
+            self._lib.lynx_schedule_destroy(ptr)
         if arena:
             self._lib.lynx_free_aligned(arena)
         if parent is not None and was_reg:
             with parent._lock:
                 parent._active_schedules -= 1
 
-    def __enter__(self) -> RepairSchedule:
+    def __enter__(self) -> Schedule:
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -503,552 +789,123 @@ class RepairSchedule:
         except Exception:
             pass
 
+    def io_info(self) -> IoInfo:
+        with self._pin():
+            return self._info
 
-class Plan:
-    """Immutable, placement-constructed Lynx codec plan (thread-safe via in-flight pinning)."""
+    def sources(self) -> tuple[SourceSlot, ...]:
+        return self._info.sources
 
-    def __init__(self, cfg: Config, isa: Isa = Isa.AUTO) -> None:
-        self._lock = threading.Lock()
-        self._inflight = 0
-        self._active_schedules = 0
-        self._lib = _ffi.load_lib()
-        self._ptr: int | None = None
-        self._arena: int | None = None
+    def outputs(self) -> tuple[Range, ...]:
+        return self._info.outputs
 
-        isa_u32 = _check_u32("Plan.__init__.isa", isa)
-        info = describe(cfg, isa)
-        arena = self._lib.lynx_alloc_aligned(info.plan_bytes)
-        if not arena:
-            raise LynxError("Plan.__init__", _ffi.LYNX_OUT_OF_MEMORY)
-        c_cfg = cfg._to_c()
-        out_plan = ctypes.c_void_p()
-        rc = self._lib.lynx_plan_create(
-            ctypes.byref(c_cfg), None, isa_u32, arena, info.plan_bytes, ctypes.byref(out_plan)
-        )
-        if rc != _ffi.LYNX_SUCCESS or not out_plan.value:
-            self._lib.lynx_free_aligned(arena)
-            raise LynxError("Plan.__init__", rc if rc != _ffi.LYNX_SUCCESS else _ffi.LYNX_INTERNAL_ERROR)
+    def recipe(self) -> bytes:
+        """Return the logical recipe hash, which stays stable across I/O rebinding."""
+        return self._info.recipe_hash
 
-        self._ptr = int(out_plan.value)
-        self._arena = arena
-        self.k = cfg.k
-        self.n = info.n
-        self.parity_shards = info.n - cfg.k
-        self.shard_bytes = cfg.shard_bytes
+    def logical_bytes(self) -> int:
+        return self._info.logical_bytes
 
-    @classmethod
-    def from_wire(cls, wire: bytes, isa: Isa = Isa.AUTO) -> Plan:
-        isa_u32 = _check_u32("Plan.from_wire.isa", isa)
-        cfg = inspect_wire(wire)
-        obj = cls.__new__(cls)
-        obj._lock = threading.Lock()
-        obj._inflight = 0
-        obj._active_schedules = 0
-        obj._lib = _ffi.load_lib()
-        obj._ptr = None
-        obj._arena = None
+    def physical_bytes(self) -> int:
+        return self._info.physical_bytes
 
-        c_wire = _ffi.LynxWireDescriptor()
-        ctypes.memmove(c_wire.bytes, wire, _ffi.LYNX_WIRE_DESCRIPTOR_BYTES)
-        raw_info = _ffi.LynxInfo()
-        raw_info.struct_size = ctypes.sizeof(_ffi.LynxInfo)
-        _check("Plan.from_wire", obj._lib.lynx_describe(None, ctypes.byref(c_wire), isa_u32, ctypes.byref(raw_info)))
-        info = _info_from_c(raw_info)
+    def workspace_bytes(self) -> int:
+        return self._size
 
-        arena = obj._lib.lynx_alloc_aligned(info.plan_bytes)
-        if not arena:
-            raise LynxError("Plan.from_wire", _ffi.LYNX_OUT_OF_MEMORY)
-        out_plan = ctypes.c_void_p()
-        rc = obj._lib.lynx_plan_create(
-            None, ctypes.byref(c_wire), isa_u32, arena, info.plan_bytes, ctypes.byref(out_plan)
-        )
-        if rc != _ffi.LYNX_SUCCESS or not out_plan.value:
-            obj._lib.lynx_free_aligned(arena)
-            raise LynxError("Plan.from_wire", rc if rc != _ffi.LYNX_SUCCESS else _ffi.LYNX_INTERNAL_ERROR)
+    def rebind_io(self, read_policy: ExactReads | DeviceReads) -> Schedule:
+        with self._pin() as sched, self._parent._pin() as ptr:
+            io = read_policy._to_c()
+            sizes = _ffi.LynxRepairSizes()
+            _check("rebind_sizes", self._lib.lynx_rebind_sizes(ptr, sched, io, ctypes.byref(sizes)))
+            out = ctypes.c_void_p()
+            with Workspace(sizes.scratch_bytes) as scratch:
+                arena = self._lib.lynx_alloc_aligned(sizes.storage_bytes)
+                if not arena:
+                    raise LynxError("rebind_io", _ffi.LYNX_OUT_OF_MEMORY)
+                try:
+                    _check("rebind_io", self._lib.lynx_rebind_io(
+                        ptr, sched, io, arena, sizes.storage_bytes, scratch._ptr, scratch._cap, ctypes.byref(out)))
+                except BaseException:
+                    self._lib.lynx_free_aligned(arena)
+                    raise
+            return Schedule(self._parent, out.value, arena)
 
-        obj._ptr = int(out_plan.value)
-        obj._arena = arena
-        obj.k = cfg.k
-        obj.n = info.n
-        obj.parity_shards = info.n - cfg.k
-        obj.shard_bytes = cfg.shard_bytes
-        return obj
+    def repair_into(self, sources: Sequence, outputs: Sequence, workspace: Workspace | None = None) -> None:
+        """Consume source extents and fill writable outputs in schedule order."""
+        self._repair(sources, outputs, workspace, whole=False)
 
-    def __copy__(self) -> Plan:
-        raise TypeError("cannot copy lynx.Plan")
+    def repair_shards(self, shards: Sequence, ws: Workspace | None = None) -> list[bytearray]:
+        outputs = [bytearray(r.length) for r in self.outputs()]
+        self._repair(shards, outputs, ws, whole=True)
+        return outputs
 
-    def __deepcopy__(self, memo: object) -> Plan:
-        raise TypeError("cannot deepcopy lynx.Plan")
+    def _source(self, pin, sources, i, r, whole) -> int:
+        view = pin(sources[r.node if whole else i])
+        if view.len != (self._parent.shard_bytes if whole else r.length):
+            raise LynxError("repair source", _ffi.LYNX_INVALID_SIZE)
+        off = r.off if whole else 0
+        if off + r.length > view.len:
+            raise LynxError("repair source", _ffi.LYNX_BAD_SLICE)
+        return view.buf + off
 
-    def __reduce__(self) -> object:
-        raise TypeError("cannot pickle lynx.Plan")
+    def _repair(self, sources, outputs, ws, whole) -> None:
+        plan = self._parent
+        n, m = len(self.sources()), len(self.outputs())
+        with self._pin() as sched, plan._pin() as ptr, buffers(n + m) as pin:
+            _check_count("sources", sources, plan.n if whole else n)
+            _check_count("outputs", outputs, m)
+            src, dst = (_ffi.LynxRo * n)(), (_ffi.LynxRw * m)()
+            for i, r in enumerate(self.sources()):
+                src[i] = _ffi.LynxRo(self._source(pin, sources, i, r, whole), r.length)
+            for i, r in enumerate(self.outputs()):
+                buf = pin(outputs[i], True)
+                if buf.len != r.length:
+                    raise LynxError("repair output", _ffi.LYNX_INVALID_SIZE)
+                dst[i] = _ffi.LynxRw(buf.buf, buf.len)
+            inputs = _ffi.LynxIn(space=_ffi.LYNX_SOURCE_SLOTS, buffers=src, count=n,
+                                 binding=ctypes.pointer(self._binding))
+            outputs_view = _ffi.LynxOut(buffers=dst, count=m)
+            with plan._exec(self._size, ws) as x:
+                _check("repair_into", self._lib.lynx_repair_from_slices(ptr, sched, inputs, outputs_view, x))
 
-    def __reduce_ex__(self, _protocol: int) -> object:
-        raise TypeError("cannot pickle lynx.Plan")
+    def repair_flat(self, shards: Sequence, ws: Workspace | None = None) -> list[bytearray]:
+        """Pack whole shards for the one-buffer API. repair_into accepts separate extents directly."""
+        with self._pin(), buffers(len(self.sources()) + 1) as pin:
+            _check_count("shards", shards, self._parent.n)
+            packed = bytearray(sum(r.length for r in self.sources()))
+            base = pin(packed, True).buf
+            pos = 0
+            for i, r in enumerate(self.sources()):
+                ctypes.memmove(base + pos, self._source(pin, shards, i, r, True), r.length)
+                pos += r.length
+        result = bytearray(self._info.output_bytes)
+        self.repair_flat_into(packed, result, ws)
+        outputs = []
+        pos = 0
+        for r in self.outputs():
+            outputs.append(result[pos:pos + r.length])
+            pos += r.length
+        return outputs
 
-    @contextlib.contextmanager
-    def _pin(self) -> Iterator[int]:
-        with self._lock:
-            if not self._ptr:
-                raise RuntimeError("lynx.Plan is closed")
-            self._inflight += 1
-            ptr = self._ptr
-        try:
-            yield ptr
-        finally:
-            with self._lock:
-                self._inflight -= 1
+    def repair_flat_into(self, src, dst, workspace: Workspace | None = None) -> None:
+        """Read and write packed extents in slot order without copying."""
 
-    def close(self) -> None:
-        with self._lock:
-            if self._inflight > 0 or self._active_schedules > 0:
-                raise LynxError("Plan.close", _ffi.LYNX_BAD_STATE)
-            ptr = self._ptr
-            arena = self._arena
-            self._ptr = None
-            self._arena = None
-        if ptr:
-            self._lib.lynx_plan_destroy(ptr)
-        if arena:
-            self._lib.lynx_free_aligned(arena)
+        def pieces(slots, length):
+            table = (_ffi.LynxPiece * len(slots))()
+            pos = 0
+            for i, slot in enumerate(slots):
+                table[i] = _ffi.LynxPiece(i, 0, 0, pos, slot.length)
+                pos += slot.length
+            if pos != length:
+                raise LynxError("repair_flat_into", _ffi.LYNX_INVALID_SIZE)
+            return table
 
-    def __enter__(self) -> Plan:
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
-
-    def info(self) -> PlanInfo:
-        with self._pin() as ptr:
-            raw = _ffi.LynxInfo()
-            raw.struct_size = ctypes.sizeof(_ffi.LynxInfo)
-            _check("Plan.info", self._lib.lynx_plan_info(ptr, ctypes.byref(raw)))
-            return _info_from_c(raw)
-
-    @contextlib.contextmanager
-    def _borrow_ws(
-        self,
-        ptr: int,
-        op: int,
-        sched_ptr: int | None,
-        ec_ref: object,
-        descriptors: int,
-        ws: Workspace | None,
-    ) -> Iterator[Workspace]:
-        need = _ffi.LynxNeed()
-        need.struct_size = ctypes.sizeof(_ffi.LynxNeed)
-        _check(
-            "requirements",
-            self._lib.lynx_requirements(ptr, op, sched_ptr, ec_ref, 1, descriptors, ctypes.byref(need)),
-        )
-        req_bytes = int(need.workspace_bytes)
-        if ws is not None:
-            with ws._lock:
-                ws.ensure(req_bytes)
-                yield ws
-        else:
-            owned_ws = Workspace(req_bytes)
-            try:
-                with owned_ws._lock:
-                    yield owned_ws
-            finally:
-                owned_ws.close()
-
-    def encode(self, data_shards: Sequence[bytes | bytearray], ws: Workspace | None = None) -> list[bytearray]:
-        with self._pin() as ptr:
-            if len(data_shards) != self.k:
-                raise LynxError("Plan.encode", _ffi.LYNX_INVALID_SIZE)
-
-            in_keep = [(ctypes.c_uint8 * len(s)).from_buffer_copy(s) for s in data_shards]
-            in_arr = (_ffi.LynxRo * self.k)()
-            for i, buf in enumerate(in_keep):
-                in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
-
-            out_bufs = [bytearray(self.shard_bytes) for _ in range(self.parity_shards)]
-            out_views = [(ctypes.c_uint8 * self.shard_bytes).from_buffer(b) for b in out_bufs]
-            out_arr = (_ffi.LynxRw * self.parity_shards)()
-            for i, buf in enumerate(out_views):
-                out_arr[i] = _ffi.LynxRw(ctypes.addressof(buf), len(buf))
-
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_ENCODE, None, None, self.k + self.parity_shards, ws) as use_ws:
-                in_v = _ffi.LynxIn(ctypes.sizeof(_ffi.LynxIn), _ffi.LYNX_EXACT_SLOTS, in_arr, self.k, None, 0, None)
-                out_v = _ffi.LynxOut(ctypes.sizeof(_ffi.LynxOut), 0, out_arr, self.parity_shards, None, 0)
-                ex = _ffi.LynxExec(
-                    ctypes.sizeof(_ffi.LynxExec), 1, _ffi.LynxRw(use_ws._ptr, use_ws._cap), None, None, None, None
-                )
-                _check("Plan.encode", self._lib.lynx_encode(ptr, ctypes.byref(in_v), ctypes.byref(out_v), ctypes.byref(ex)))
-                return out_bufs
-
-    def stripe_digest(
-        self, data_shards: Sequence[bytes | bytearray], stripe_id: int, generation: int, ws: Workspace | None = None
-    ) -> bytes:
-        stripe_id = _check_u64("Plan.stripe_digest.stripe_id", stripe_id)
-        generation = _check_u64("Plan.stripe_digest.generation", generation)
-        with self._pin() as ptr:
-            if len(data_shards) != self.k:
-                raise LynxError("Plan.stripe_digest", _ffi.LYNX_INVALID_SIZE)
-            in_keep = [(ctypes.c_uint8 * len(s)).from_buffer_copy(s) for s in data_shards]
-            in_arr = (_ffi.LynxRo * self.k)()
-            for i, buf in enumerate(in_keep):
-                in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
-
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_DIGEST, None, None, self.k, ws) as use_ws:
-                in_v = _ffi.LynxIn(ctypes.sizeof(_ffi.LynxIn), _ffi.LYNX_EXACT_SLOTS, in_arr, self.k, None, 0, None)
-                ex = _ffi.LynxExec(
-                    ctypes.sizeof(_ffi.LynxExec), 1, _ffi.LynxRw(use_ws._ptr, use_ws._cap), None, None, None, None
-                )
-                out_h = _ffi.LynxHash()
-                _check(
-                    "Plan.stripe_digest",
-                    self._lib.lynx_digest(
-                        ptr, ctypes.byref(in_v), stripe_id, generation, None, ctypes.byref(out_h), ctypes.byref(ex)
-                    ),
-                )
-                return bytes(out_h.bytes)
-
-    def verify(
-        self, shards: Sequence[bytes | bytearray], auth: StripeAuth | None = None, ws: Workspace | None = None
-    ) -> None:
-        with self._pin() as ptr:
-            if len(shards) != self.n:
-                raise LynxError("Plan.verify", _ffi.LYNX_INVALID_SIZE)
-            in_keep = [(ctypes.c_uint8 * len(s)).from_buffer_copy(s) for s in shards]
-            in_arr = (_ffi.LynxRo * self.n)()
-            for i, buf in enumerate(in_keep):
-                in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
-
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_VERIFY, None, None, self.n, ws) as use_ws:
-                in_v = _ffi.LynxIn(ctypes.sizeof(_ffi.LynxIn), _ffi.LYNX_EXACT_SLOTS, in_arr, self.n, None, 0, None)
-                c_auth = auth._to_c() if auth is not None else None
-                ex = _ffi.LynxExec(
-                    ctypes.sizeof(_ffi.LynxExec),
-                    1,
-                    _ffi.LynxRw(use_ws._ptr, use_ws._cap),
-                    None,
-                    None,
-                    ctypes.pointer(c_auth) if c_auth is not None else None,
-                    None,
-                )
-                _check("Plan.verify", self._lib.lynx_verify(ptr, ctypes.byref(in_v), ctypes.byref(ex)))
-
-    def plan_repair(
-        self,
-        unavailable: Sequence[int],
-        wanted: Sequence[int],
-        mode: RepairMode = RepairMode.AUTO,
-        *,
-        sector_bytes: int = 0,
-    ) -> RepairSchedule:
-        sector_bytes = _check_u32("Plan.plan_repair.sector_bytes", sector_bytes)
-        mode_u32 = _check_u32("Plan.plan_repair.mode", mode)
-        with self._pin() as ptr:
-            req = _ffi.LynxRepairRequest()
-            req.struct_size = ctypes.sizeof(_ffi.LynxRepairRequest)
-            req.method = mode_u32
-            req.objective = _ffi.LYNX_MIN_BYTES
-            req.unavailable = _mask_from_nodes("Plan.plan_repair", unavailable, self.n)
-            req.wanted = _mask_from_nodes("Plan.plan_repair", wanted, self.n)
-            req.trust = _ffi.LYNX_TRUST_INPUTS
-            req.route = _ffi.LYNX_DIRECT
-
-            lim = None
-            lim_ptr = None
-            if sector_bytes > 0:
-                lim = _ffi.LynxIoLimits()
-                lim.struct_size = ctypes.sizeof(_ffi.LynxIoLimits)
-                lim.policy = _ffi.LYNX_IO_MIN_BYTES
-                lim.sector_bytes = sector_bytes
-                lim_ptr = ctypes.byref(lim)
-
-            build = _ffi.LynxBuild()
-            build.struct_size = ctypes.sizeof(_ffi.LynxBuild)
-            build.mode = _ffi.LYNX_BOUND
-            _check(
-                "Plan.plan_repair(BOUND)",
-                self._lib.lynx_plan_repair(ptr, ctypes.byref(req), lim_ptr, ctypes.byref(build)),
-            )
-
-            scratch = self._lib.lynx_alloc_aligned(build.scratch_bytes) if build.scratch_bytes else None
-            if build.scratch_bytes and not scratch:
-                raise LynxError("Plan.plan_repair", _ffi.LYNX_OUT_OF_MEMORY)
-            storage = None
-            built_plan_ptr = 0
-            try:
-                build.mode = _ffi.LYNX_MEASURE
-                build.scratch = _ffi.LynxRw(scratch, build.scratch_bytes)
-                _check(
-                    "Plan.plan_repair(MEASURE)",
-                    self._lib.lynx_plan_repair(ptr, ctypes.byref(req), lim_ptr, ctypes.byref(build)),
-                )
-
-                storage = self._lib.lynx_alloc_aligned(build.storage_bytes) if build.storage_bytes else None
-                if build.storage_bytes and not storage:
-                    raise LynxError("Plan.plan_repair", _ffi.LYNX_OUT_OF_MEMORY)
-                build.mode = _ffi.LYNX_BUILD
-                build.storage = _ffi.LynxRw(storage, build.storage_bytes)
-                _check(
-                    "Plan.plan_repair(BUILD)",
-                    self._lib.lynx_plan_repair(ptr, ctypes.byref(req), lim_ptr, ctypes.byref(build)),
-                )
-                if not build.plan:
-                    raise LynxError("Plan.plan_repair", _ffi.LYNX_INTERNAL_ERROR)
-                built_plan_ptr = int(build.plan)
-                sched = RepairSchedule(self, built_plan_ptr, storage)
-                built_plan_ptr = 0
-                storage = None
-                with self._lock:
-                    self._active_schedules += 1
-                sched._registered = True
-                return sched
-            finally:
-                if scratch:
-                    self._lib.lynx_free_aligned(scratch)
-                if built_plan_ptr:
-                    self._lib.lynx_io_plan_destroy(built_plan_ptr)
-                if storage:
-                    self._lib.lynx_free_aligned(storage)
-
-    def repair_shards(
-        self, sched: RepairSchedule, all_shards: Sequence[bytes | bytearray], ws: Workspace | None = None
-    ) -> list[bytearray]:
-        with self._pin() as ptr, sched._pin(expected_parent=self) as sptr:
-            if len(all_shards) != self.n:
-                raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_SIZE)
-
-            io = sched.io_info()
-            in_keep = []
-            sb = self.shard_bytes
-            for src in io.sources:
-                if src.node < 0 or src.node >= len(all_shards):
-                    raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_ARGUMENT)
-                sh = all_shards[src.node]
-                if len(sh) != sb:
-                    raise LynxError("Plan.repair_shards", _ffi.LYNX_INVALID_SIZE)
-                if src.off < 0 or src.length < 0 or src.off > sb:
-                    raise LynxError("Plan.repair_shards", _ffi.LYNX_BAD_SLICE)
-                end = src.off + src.length
-                if end <= sb:
-                    chunk = sh[src.off:end]
-                else:
-                    # Zero-pad exclusively beyond plan.shard_bytes on sector-rounded tail reads!
-                    chunk = bytearray(src.length)
-                    avail = sb - src.off
-                    chunk[:avail] = sh[src.off:sb]
-                in_keep.append((ctypes.c_uint8 * src.length).from_buffer_copy(chunk))
-            in_arr = (_ffi.LynxRo * len(in_keep))()
-            for i, buf in enumerate(in_keep):
-                in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
-
-            out_bufs = [bytearray(o.length) for o in io.outputs]
-            out_views = [(ctypes.c_uint8 * o.length).from_buffer(b) for o, b in zip(io.outputs, out_bufs)]
-            out_arr = (_ffi.LynxRw * len(out_views))()
-            for i, buf in enumerate(out_views):
-                out_arr[i] = _ffi.LynxRw(ctypes.addressof(buf), len(buf))
-
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_REPAIR, sptr, None, len(in_keep) + len(out_views), ws) as use_ws:
-                c_bind = _ffi.LynxHash()
-                ctypes.memmove(c_bind.bytes, io.binding_hash, _ffi.LYNX_HASH_BYTES)
-                in_v = _ffi.LynxIn(
-                    ctypes.sizeof(_ffi.LynxIn),
-                    _ffi.LYNX_SOURCE_SLOTS,
-                    in_arr,
-                    len(in_keep),
-                    None,
-                    0,
-                    ctypes.pointer(c_bind),
-                )
-                out_v = _ffi.LynxOut(ctypes.sizeof(_ffi.LynxOut), 0, out_arr, len(out_views), None, 0)
-                ex = _ffi.LynxExec(
-                    ctypes.sizeof(_ffi.LynxExec), 1, _ffi.LynxRw(use_ws._ptr, use_ws._cap), None, None, None, None
-                )
-                _check(
-                    "Plan.repair_shards",
-                    self._lib.lynx_repair_from_slices(
-                        ptr, sptr, ctypes.byref(in_v), ctypes.byref(out_v), ctypes.byref(ex)
-                    ),
-                )
-                return out_bufs
-
-    def repair_flat(
-        self, sched: RepairSchedule, all_shards: Sequence[bytes | bytearray], ws: Workspace | None = None
-    ) -> list[bytearray]:
-        with self._pin() as ptr, sched._pin(expected_parent=self) as sptr:
-            if len(all_shards) != self.n:
-                raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_SIZE)
-            io = sched.io_info()
-
-            src_blob = bytearray()
-            in_pcs = (_ffi.LynxPiece * len(io.sources))()
-            sb = self.shard_bytes
-            for i, src in enumerate(io.sources):
-                if src.node < 0 or src.node >= len(all_shards):
-                    raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_ARGUMENT)
-                sh = all_shards[src.node]
-                if len(sh) != sb:
-                    raise LynxError("Plan.repair_flat", _ffi.LYNX_INVALID_SIZE)
-                if src.off < 0 or src.length < 0 or src.off > sb:
-                    raise LynxError("Plan.repair_flat", _ffi.LYNX_BAD_SLICE)
-                off = len(src_blob)
-                end = src.off + src.length
-                if end <= sb:
-                    src_blob.extend(sh[src.off:end])
-                else:
-                    # Zero-pad exclusively beyond plan.shard_bytes on sector-rounded tail reads!
-                    avail = sb - src.off
-                    src_blob.extend(sh[src.off:sb])
-                    src_blob.extend(b"\x00" * (src.length - avail))
-                in_pcs[i] = _ffi.LynxPiece(i, 0, 0, off, src.length)
-
-            total_out = sum(o.length for o in io.outputs)
-            dst_blob = bytearray(total_out)
-            out_pcs = (_ffi.LynxPiece * len(io.outputs))()
-            cur = 0
-            for i, o in enumerate(io.outputs):
-                out_pcs[i] = _ffi.LynxPiece(i, 0, 0, cur, o.length)
-                cur += o.length
-
-            src_view = (ctypes.c_uint8 * len(src_blob)).from_buffer(src_blob)
-            dst_view = (ctypes.c_uint8 * len(dst_blob)).from_buffer(dst_blob)
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_REPAIR, sptr, None, 2 + len(io.sources) + len(io.outputs), ws) as use_ws:
-                c_bind = _ffi.LynxHash()
-                ctypes.memmove(c_bind.bytes, io.binding_hash, _ffi.LYNX_HASH_BYTES)
-                _check(
-                    "Plan.repair_flat",
-                    self._lib.lynx_repair_flat(
-                        ptr,
-                        sptr,
-                        _ffi.LYNX_SOURCE_SLOTS,
-                        ctypes.byref(c_bind),
-                        ctypes.addressof(src_view),
-                        len(src_blob),
-                        in_pcs,
-                        len(io.sources),
-                        ctypes.addressof(dst_view),
-                        len(dst_blob),
-                        out_pcs,
-                        len(io.outputs),
-                        use_ws._ptr,
-                        use_ws._cap,
-                        0,
-                        0,
-                        None,
-                        0,
-                        None,
-                    ),
-                )
-                results: list[bytearray] = []
-                cur = 0
-                for o in io.outputs:
-                    results.append(bytearray(dst_blob[cur : cur + o.length]))
-                    cur += o.length
-                return results
-
-    def locate(
-        self,
-        mode: EcMode,
-        shards: Sequence[bytes | bytearray],
-        erased: Sequence[int] = (),
-        auth: StripeAuth | None = None,
-        ws: Workspace | None = None,
-    ) -> ErrorReport:
-        with self._pin() as ptr:
-            if len(shards) != self.n:
-                raise LynxError("Plan.locate", _ffi.LYNX_INVALID_SIZE)
-            in_keep = [(ctypes.c_uint8 * len(s)).from_buffer_copy(s) for s in shards]
-            in_arr = (_ffi.LynxRo * self.n)()
-            for i, buf in enumerate(in_keep):
-                in_arr[i] = _ffi.LynxRo(ctypes.addressof(buf), len(buf))
-
-            mode_u32 = _check_u32("Plan.ec.mode", mode)
-            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), mode_u32, 0, 0, _mask_from_nodes("Plan.ec", erased, self.n))
-            with self._borrow_ws(ptr, _ffi.LYNX_OP_LOCATE, None, ctypes.byref(ec), self.n, ws) as use_ws:
-                in_v = _ffi.LynxIn(ctypes.sizeof(_ffi.LynxIn), _ffi.LYNX_EXACT_SLOTS, in_arr, self.n, None, 0, None)
-                c_auth = auth._to_c() if auth is not None else None
-                ex = _ffi.LynxExec(
-                    ctypes.sizeof(_ffi.LynxExec),
-                    1,
-                    _ffi.LynxRw(use_ws._ptr, use_ws._cap),
-                    None,
-                    None,
-                    ctypes.pointer(c_auth) if c_auth is not None else None,
-                    None,
-                )
-                rep = _ffi.LynxErrorReport()
-                rep.struct_size = ctypes.sizeof(_ffi.LynxErrorReport)
-                _check(
-                    "Plan.locate",
-                    self._lib.lynx_locate(ptr, ctypes.byref(ec), ctypes.byref(in_v), ctypes.byref(rep), ctypes.byref(ex)),
-                )
-                return ErrorReport(
-                    mode=EcMode(int(rep.mode)),
-                    errors=int(rep.errors),
-                    erasures=int(rep.erasures),
-                    rank=int(rep.rank),
-                    authenticated=bool(rep.authenticated),
-                    error_nodes=_nodes_from_mask(rep.error_nodes),
-                    erased_nodes=_nodes_from_mask(rep.erased_nodes),
-                )
-
-    def correct(
-        self,
-        mode: EcMode,
-        shards: Sequence[bytearray],
-        erased: Sequence[int] = (),
-        auth: StripeAuth | None = None,
-        ws: Workspace | None = None,
-    ) -> ErrorReport:
-        with self._pin() as ptr:
-            if len(shards) != self.n:
-                raise LynxError("Plan.correct", _ffi.LYNX_INVALID_SIZE)
-            mode_u32 = _check_u32("Plan.ec.mode", mode)
-            ec = _ffi.LynxEc(ctypes.sizeof(_ffi.LynxEc), mode_u32, 0, 0, _mask_from_nodes("Plan.ec", erased, self.n))
-            c_auth = auth._to_c() if auth is not None else None
-            out_views: list[ctypes.Array[ctypes.c_uint8]] | None = None
-            out_arr = None
-            out_v = None
-            buf = None
-            try:
-                out_views = [(ctypes.c_uint8 * len(b)).from_buffer(b) for b in shards]
-                out_arr = (_ffi.LynxRw * self.n)()
-                for i, buf in enumerate(out_views):
-                    out_arr[i] = _ffi.LynxRw(ctypes.addressof(buf), len(buf))
-                buf = None
-                with self._borrow_ws(ptr, _ffi.LYNX_OP_CORRECT, None, ctypes.byref(ec), self.n, ws) as use_ws:
-                    out_v = _ffi.LynxOut(ctypes.sizeof(_ffi.LynxOut), 0, out_arr, self.n, None, 0)
-                    ex = _ffi.LynxExec(
-                        ctypes.sizeof(_ffi.LynxExec),
-                        1,
-                        _ffi.LynxRw(use_ws._ptr, use_ws._cap),
-                        None,
-                        None,
-                        ctypes.pointer(c_auth) if c_auth is not None else None,
-                        None,
-                    )
-                    rep = _ffi.LynxErrorReport()
-                    rep.struct_size = ctypes.sizeof(_ffi.LynxErrorReport)
-                    rc = self._lib.lynx_correct(
-                        ptr, ctypes.byref(ec), ctypes.byref(out_v), ctypes.byref(rep), ctypes.byref(ex)
-                    )
-            finally:
-                buf = None
-                out_v = None
-                out_arr = None
-                if out_views is not None:
-                    out_views.clear()
-                out_views = None
-            _check("Plan.correct", rc)
-            return ErrorReport(
-                mode=EcMode(int(rep.mode)),
-                errors=int(rep.errors),
-                erasures=int(rep.erasures),
-                rank=int(rep.rank),
-                authenticated=bool(rep.authenticated),
-                error_nodes=_nodes_from_mask(rep.error_nodes),
-                erased_nodes=_nodes_from_mask(rep.erased_nodes),
-            )
+        plan = self._parent
+        with self._pin() as sched, plan._pin() as ptr, buffers(2) as pin:
+            a, b = pin(src), pin(dst, True)
+            inputs, outputs = pieces(self.sources(), a.len), pieces(self.outputs(), b.len)
+            io = _ffi.LynxFlatIo(_ffi.LYNX_SOURCE_SLOTS, 0, ctypes.pointer(self._binding),
+                                 a.buf, a.len, inputs, len(inputs), b.buf, b.len, outputs, len(outputs))
+            need = plan._need(ptr, _ffi.LYNX_OP_REPAIR, len(inputs) + len(outputs) + 2, sched)
+            with plan._exec(need, workspace) as x:
+                _check("repair_flat", self._lib.lynx_repair_flat(ptr, sched, io, x.workspace.data, x.workspace.bytes, x))

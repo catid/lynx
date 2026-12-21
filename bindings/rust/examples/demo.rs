@@ -1,4 +1,6 @@
-use lynx::{abi_version, detected_isa, Config, Isa, Plan, RepairMode, StripeAuth, Workspace};
+use lynx::{
+    abi_version, detected_isa, Config, Isa, Plan, ReadPolicy, RepairRequest, StripeAuth, Workspace,
+};
 
 fn make_shard(seed: usize, len: usize) -> Vec<u8> {
     (0..len)
@@ -14,7 +16,13 @@ fn demo_profile(label: &str, cfg: Config, lost: u32) -> lynx::Result<()> {
     let s = plan.shard_bytes();
 
     let mut shards: Vec<Vec<u8>> = (0..n)
-        .map(|i| if i < k { make_shard(i + 1, s) } else { vec![0u8; s] })
+        .map(|i| {
+            if i < k {
+                make_shard(i + 1, s)
+            } else {
+                vec![0u8; s]
+            }
+        })
         .collect();
     let mut ws = Workspace::new();
     {
@@ -33,10 +41,10 @@ fn demo_profile(label: &str, cfg: Config, lost: u32) -> lynx::Result<()> {
         &mut ws,
     )?;
 
-    let sched = plan.plan_repair(&[lost], &[lost], RepairMode::Auto)?;
-    let io = sched.io_info()?;
+    let sched = plan.prepare_repair(&RepairRequest::new(&[lost], &[lost])?, ReadPolicy::Exact)?;
+    let io = sched.io_info();
     let mut recovered = vec![vec![0u8; s]];
-    plan.repair_shards(&sched, &shards, &mut recovered, &mut ws)?;
+    sched.repair_shards(&shards, &mut recovered, &mut ws)?;
     assert_eq!(recovered[0], shards[lost as usize]);
 
     let full_rs_bytes = (k as u64) * (s as u64);
@@ -54,9 +62,17 @@ fn main() -> lynx::Result<()> {
         abi_version(),
         detected_isa()
     );
-    demo_profile("Clay101 Shared16 (10+4)", Config::clay_shared16(10, 4, 65536), 0)?;
-    demo_profile("Cyc230 Flat-T16 (64+16)", Config::transpose_flat_t16(64, 16, 65536), 0)?;
-    demo_profile("LRC300 MR-SumRank (12,2,2)", Config::lrc_mr_sumrank(12, 2, 2, 4096), 0)?;
-    demo_profile("LRC301 Cauchy (12,2,2)", Config::lrc_cauchy(12, 2, 2, 4096), 0)?;
+    demo_profile("Clay101 Shared16 (10+4)", Config::clay4(10, 65536), 0)?;
+    demo_profile("Cyc230 Flat-T16 (64+16)", Config::wide16(65536), 0)?;
+    demo_profile(
+        "LRC300 MR-SumRank (12,2,2)",
+        Config::lrc_mr(12, 2, 2, 4096),
+        0,
+    )?;
+    demo_profile(
+        "LRC301 Cauchy (12,2,2)",
+        Config::lrc_cauchy(12, 2, 2, 4096),
+        0,
+    )?;
     Ok(())
 }
