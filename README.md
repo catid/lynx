@@ -51,18 +51,18 @@ Measured on an idle **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `GCC 13.3 
 
 ![Lynx r = 6 10+6 Cold-DRAM Shootout](docs/charts/lynx_r6_shootout.png)
 
-CPU goodput in GB/s counts the whole data stripe, $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$. Reconstructed-byte throughput counts only the $`e`$ rebuilt shards, $`e S / t`$. For example, `56.24 GB/s` of CPU goodput for one loss in `10+6` means `5.624 GB/s` of rebuilt data before transfer time.
+CPU goodput in GB/s counts the whole data stripe, $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$. Reconstructed-byte throughput counts only the $`e`$ rebuilt shards, $`e S / t`$. For example, `56.43 GB/s` of CPU goodput for one loss in `10+6` means `5.643 GB/s` of rebuilt data before transfer time.
 
 The GbE rows give a **serialized CPU-plus-link estimate** of $`e S / (t_{\mathrm{CPU}} + B_{\mathrm{read}}/R)`$ in MB/s. The model transfers all helper bytes over a link of rate $`R`$ bytes/s with no overlap.
 
 | `10+6` Operation (`1 MiB`, Cold DRAM) | Lynx `FLAT64_R6` | Lynx `SHARED16_R6` | Intel ISA-L RS | Cheetah RS |
 | :--- | :---: | :---: | :---: | :---: |
-| **`1T` Encode** | 15.04 GB/s | 13.83 GB/s | 12.02 GB/s | **19.34 GB/s** |
-| **`1T` 1-Drive Rebuild (Data)** | **56.24 GB/s** (`-66%` I/O) | 41.62 GB/s (`-65%` I/O) | 19.36 GB/s | 23.28 GB/s |
-| **`1T` 1-Drive Rebuild (Parity)** | 20.04 GB/s | **41.71 GB/s** (`-65%` I/O) | 19.36 GB/s‡ | 23.28 GB/s‡ |
-| **`1T` 2-Drive Rebuild** | **40.69 GB/s** (`-40%` I/O) | 38.05 GB/s (`-40%` I/O) | 19.82 GB/s | 16.35 GB/s |
-| **`1T` `25 GbE` Rebuild (1L / 2L)** | **799 / 919 MB/s** | 735 / 916 MB/s | 269 / 540 MB/s | 276 / 525 MB/s |
-| **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,241 / 2,746 MB/s** | 1,922 / 2,692 MB/s | 760 / 1,533 MB/s | 813 / 1,417 MB/s |
+| **`1T` Encode** | 14.39 GB/s | 13.70 GB/s | 11.89 GB/s | **18.46 GB/s** |
+| **`1T` 1-Drive Rebuild (Data)** | **56.43 GB/s** (`-66%` I/O) | 41.00 GB/s (`-65%` I/O) | 18.91 GB/s | 23.48 GB/s |
+| **`1T` 1-Drive Rebuild (Parity)** | 19.95 GB/s | **41.15 GB/s** (`-65%` I/O) | 18.91 GB/s‡ | 23.48 GB/s‡ |
+| **`1T` 2-Drive Rebuild** | **41.86 GB/s** (`-40%` I/O) | 37.75 GB/s (`-40%` I/O) | 19.70 GB/s | 16.23 GB/s |
+| **`1T` `25 GbE` Rebuild (1L / 2L)** | **799 / 922 MB/s** | 733 / 915 MB/s | 268 / 539 MB/s | 276 / 524 MB/s |
+| **`1T` `100 GbE` Rebuild (1L / 2L)** | **2,244 / 2,773 MB/s** | 1,909 / 2,685 MB/s | 753 / 1,530 MB/s | 816 / 1,412 MB/s |
 | **`8T` Encode** | **75.32 GB/s** | 71.32 GB/s | 49.17 GB/s | 18.79 GB/s |
 | **`8T` 1-Drive Rebuild (Data / Par)** | **299.05** / 98.25 GB/s | 249.88 / **244.17 GB/s** | 152.18 GB/s‡ | 23.54 GB/s‡ |
 | **`8T` 2-Drive Rebuild** | 135.87 GB/s | **166.03 GB/s** | 124.45 GB/s | 16.41 GB/s |
