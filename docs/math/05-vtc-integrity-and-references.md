@@ -3,27 +3,45 @@
 > **Navigation:** [5-Min Overview](../../math.md) · [Chapter Index](../../math_details.md) · [Prev: Ch. 4](04-lrc-sumrank-and-cauchy.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** How Lynx binds algebraic decoding to domain-separated `SHA-256` commitments (`"LYNX-STRIPE-V1\0"` and `"LYNX-LEAF-V1\0"`), pre-read vs. post-read authentication validation, bounded-distance and `LYNX_EC_AUTH_PMDS` capability boundaries, deterministic Vandermonde basis-lane probing, Verify-Then-Commit (VTC) contracts across API modes, all 7 per-TU ISA backends, and primary references.
+> **In this chapter** we cover V2 stripe commitments, authenticated range reads, schedule hashes, error-correction limits and the seven execution backends.
 
----
+## 5.1 Domain-separated SHA-256 commitments
 
-## 5.1 Domain-Separated `SHA-256` Commitments
+Let $`H`$ denote [SHA-256](#ref-fips180), $`W_{32}`$ the hash of the canonical 64-byte `lynx_wire_t`, and $`\Vert`$ byte concatenation. Each quoted domain ends in one NUL byte. The caller must protect the expected digest and its metadata externally. An unkeyed digest alone cannot establish who supplied them.
 
-Every persistent stripe descriptor (`lynx_wire_descriptor_t`, 64 bytes) hashes via `SHA-256` ([NIST FIPS 180-4](05-vtc-integrity-and-references.md#ref-fips180)) to a 32-byte wire digest $`W_{32}`$. Lynx defines two explicit, NUL-terminated domain-separated `SHA-256` preimages (`include/lynx/lynx.h`, `src/integrity/lynx_sha256.cpp`, max preimage length $`2^{61} - 1`$ bytes):
+### Whole stripes
 
-- **Full-stripe commitment (`15`-byte domain prefix `"LYNX-STRIPE-V1\0"`):**
-
-```math
-H_S = \operatorname{SHA256}\!\big( \texttt{"LYNX-STRIPE-V1}\backslash\texttt{0"} \;\Vert\; W_{32} \;\Vert\; \operatorname{LE64}(\mathrm{stripeId}) \;\Vert\; \operatorname{LE64}(\mathrm{generation}) \;\Vert\; D_0 \;\Vert\; \cdots \;\Vert\; D_{k - 1} \big).
-```
-
-  Only the $`k`$ systematic data shards enter $`H_S`$; in full-stripe `lynx_correct` VTC, parity shards are verified by replaying the algebraic parity equations over all lanes before acceptance. (An unkeyed `SHA-256` digest provides integrity verification when the caller stores and authenticates the expected digest and generation metadata externally; it is not a cryptographic signature.)
-
-- **Stored-leaf commitment (`13`-byte domain prefix `"LYNX-LEAF-V1\0"`):**
+`LYNX_STRIPE_SHA256` uses a **two-level Merkle vector commitment**. First hash each data shard with its index under `"LYNX-SHARD-V2\0"` (14 B). Then hash the ordered vector of 32-byte digests under `"LYNX-STRIPE-V2\0"` (15 B).
 
 ```math
-H_L = \operatorname{SHA256}\!\big( \texttt{"LYNX-LEAF-V1}\backslash\texttt{0"} \;\Vert\; W_{32} \;\Vert\; \operatorname{LE64}(\mathrm{stripeId}) \;\Vert\; \operatorname{LE64}(\mathrm{leafGeneration}) \;\Vert\; \operatorname{LE32}(\mathrm{node}) \;\Vert\; \operatorname{LE64}(\mathrm{offset}) \;\Vert\; \operatorname{LE64}(\mathrm{length}) \;\Vert\; \mathrm{storedBytes} \big).
+\begin{aligned}
+M(g) &= W_{32} \Vert \operatorname{LE64}(\mathrm{stripeId}) \Vert \operatorname{LE64}(g), \\
+h_i &= H(\texttt{"LYNX-SHARD-V2}\backslash\texttt{0"} \Vert M(g) \Vert \operatorname{LE32}(i) \Vert D_i), \\
+H_S &= H(\texttt{"LYNX-STRIPE-V2}\backslash\texttt{0"} \Vert M(g) \Vert h_0 \Vert \cdots \Vert h_{k-1}).
+\end{aligned}
 ```
+
+Here $`g`$ is the stripe generation. The shard header takes 66 bytes and the root preimage takes $`63+32k`$ bytes. Only the $`k`$ systematic shards enter the vector. Full-stripe correction checks parity equations separately. Recompute old V1 stripe digests before using V2. The persistent wire descriptor remains version 1.
+
+### Stored ranges
+
+Both repair schemes use `"LYNX-LEAF-V1\0"` (13 B) with the individual leaf generation $`g_L`$. Each 81-byte header binds the exact stored interval.
+
+```math
+\begin{aligned}
+A &= \texttt{"LYNX-LEAF-V1}\backslash\texttt{0"} \Vert M(g_L) \Vert \operatorname{LE32}(\mathrm{node}),\\
+H_L &= H(A \Vert \operatorname{LE64}(\mathrm{offset}) \Vert \operatorname{LE64}(\mathrm{length}) \Vert \mathrm{storedBytes}).
+\end{aligned}
+```
+
+- `LYNX_LEAF_SHA256` takes one leaf per wanted output in schedule order.
+- `LYNX_HELPER_AND_TARGET_SHA256` takes `exact_count + output_count` leaves. Supply the exact logical helper ranges in `schedule_info.exact` order, followed by the target ranges in `outputs` order. Verify helpers before decoding and targets before commit. Device padding and bridged gaps are outside these commitments. Both schemes satisfy `LYNX_REQUIRE_LEAVES`.
+
+### Logical recipes and physical bindings
+
+`compute_recipe_hash` in `src/api/lynx_api.cpp` uses **`"LYNX-RECIPE-V2\0"` (15 B)**. The earlier `"LYNX-RECIPE-V1\0"` (15 B) domain is incompatible. The recipe hashes the wire hash, operation, resolved and requested methods, objective, trust, helper cap, interleaved unavailable/wanted/slow masks, decode erasure list, exact ranges and outputs. Fixed-width integers use little-endian order.
+
+`compute_binding_hash` uses **`"LYNX-BINDING-V1\0"` (16 B)** followed by the recipe hash and the counted region, source and piece-map arrays. `lynx_rebind_io` preserves the logical recipe. Pass the current `binding_hash` with `LYNX_SOURCE_SLOTS` or a stale submission returns `LYNX_STALE`. `LYNX_EXACT_SLOTS` uses a null binding.
 
 ---
 
@@ -35,12 +53,11 @@ H_L = \operatorname{SHA256}\!\big( \texttt{"LYNX-LEAF-V1}\backslash\texttt{0"} \
 
 | Mode & Condition | Returned Error Code |
 | :--- | :--- |
-| `LYNX_EC_AUTH_PMDS` / `LYNX_EC_AUTH_MK`: missing `auth` or `scheme != LYNX_STRIPE_SHA256` | `LYNX_AUTH_REQUIRED` |
+| `LYNX_EC_AUTH_PMDS`: missing `auth` or `scheme != LYNX_STRIPE_SHA256` | `LYNX_AUTH_REQUIRED` |
 | `LYNX_EC_BOUNDED_DISTANCE` (`BDD`): `auth == NULL` | `LYNX_SUCCESS` *(unauthenticated BDD allowed)* |
 | `LYNX_EC_BOUNDED_DISTANCE` (`BDD`): `auth != NULL` with `scheme != LYNX_STRIPE_SHA256` | `LYNX_INVALID_ARGUMENT` |
-| Any mode: incorrect `auth->struct_size` | `LYNX_ABI_MISMATCH` |
 | Any full-stripe EC mode: nonempty leaf descriptors (`leaves != NULL` or `leaf_count != 0`) | `LYNX_INVALID_ARGUMENT` |
-| Profile lacks requested capability (e.g., `LYNX_EC_AUTH_MK`, non-`LRC300` `AUTH_PMDS`, or `Profile 230` with `max_errors > 0`) | `LYNX_UNSUPPORTED` |
+| `LYNX_EC_AUTH_PMDS` outside profile 300, or a positive `error_budget` with erasures on 230 | `LYNX_UNSUPPORTED` |
 
 ### Phase 2 — Post-Read Verification (Before Committing Caller Buffers)
 
@@ -71,7 +88,8 @@ Let $`e`$ be the count of unknown corrupted nodes, $`s`$ the count of known eras
   together with pure-erasure recovery up to $`\Delta(S) \le h`$ and an authenticated pure-global-error path when $`S = \varnothing`$ and systematic data are intact (`src/profiles/lrc/lrc_ec.cpp`).
 - **Explicit Locator & Profile Boundaries:**
   - `LRC300` guarantees unconditional MR *erasure* recovery for all $`\Delta(S) \le h`$, while authenticated silent-error healing additionally depends on locator coverage: generalized multi-column syndrome localization (MK) handles full-rank error rows across up to 8 independent syndrome columns, whereas low-weight support search ($`w \le 3`$) and projected syndrome matching plus the `(32,4,4)` inverse-Frobenius locator cover additional rank-deficient cases. Rank-deficient 4-error patterns outside specialized locators (e.g., identical-value rank-1 corruption on `{0, 1, 2, 8}` in `(16,2,4)` with $`\Delta = 2 \le 3`$) fail safely without committing wrong data (`LYNX_UNCORRECTABLE` / `LYNX_INTEGRITY_FAILURE`).
-  - `Flat-T16` (`Profile 230`) rejects `ec->max_errors > 0` (`LYNX_UNSUPPORTED`), providing erasure recovery and integrity verification rather than silent-error location/correction. Public `LYNX_EC_AUTH_MK` is currently unsupported.
+  - **Flat-T16 (230)** supports single-error localization and correction ($`e=1,\ s=0`$). At the first nonzero syndrome position, `t16_locate_one` tests each candidate column $`c`$ against $`S_{p,t}=V_{p,c}x_t+[t=c\bmod 16]\gamma x_p`$. The engine stages erasure recovery for the matching node and checks the full result. For known erasures set `error_budget=0`. The five-moment rack theorem in Lean describes a separate construction.
+  - **R6 (105 and 106)** supports $`2e+s\le6`$. After singleton and pair searches, the $`e=3,\ s=0`$ pass uses a deterministic **300-set covering**. Ten six-node blocks translated by all 30 cyclic shifts cover every triple on 30 nodes. For shorter stripes, intersect with real nodes, discard sets smaller than three and pad the rest to six distinct nodes. A set containing the true triple leaves a clean decoding basis. The decoder checks candidate discrepancies and the error budget before accepting.
 
 ---
 
@@ -102,22 +120,22 @@ N_{\mathrm{probes}}(m) = \begin{cases} 1 & m = 1, \\ 19 & 2 \le m \le 4, \\ 29 &
 
 ## 5.5 Integrity Contracts Across API Modes
 
-Lynx separates integrity enforcement cleanly across its three execution contracts (`include/lynx/lynx.h`, `src/api/lynx_api.cpp`):
+Lynx separates integrity enforcement cleanly across its execution contracts (`include/lynx/lynx.h`, `src/api/lynx_api.cpp`):
 
-1. **Full-Stripe Verify-Then-Commit (`lynx_correct` with `LYNX_STRIPE_SHA256`):** Executes a six-step commit barrier inside caller scratch memory before mutating caller shard output buffers: (1) validate `auth`, capabilities, dimensions, workspace, and non-overlap; (2) stage survivors and reconstruct candidate errors/erasures; (3) verify unchanged survivors byte-for-byte; (4) replay complete parity equations across all lanes; (5) verify the trusted full-stripe `SHA-256` digest $`H_S`$ unconditionally — **even at zero algebraic syndrome**; (6) commit recovered shards via non-failing memory copies. Any rejection in steps 1–5 aborts before Step 6 with zero mutation of caller shard output buffers:
+1. **Full-Stripe Verify-Then-Commit (`lynx_correct_errors` or `lynx_correct_views` with `LYNX_STRIPE_SHA256`):** Executes a six-step commit barrier inside caller scratch memory before mutating caller shard output buffers: (1) validate `auth`, capabilities, dimensions, workspace, and non-overlap; (2) stage survivors and reconstruct candidate errors/erasures; (3) verify unchanged survivors byte-for-byte; (4) replay complete parity equations across all lanes; (5) verify the trusted full-stripe `SHA-256` digest $`H_S`$ unconditionally — **even at zero algebraic syndrome**; (6) commit recovered shards via non-failing memory copies. Any rejection in steps 1–5 aborts before Step 6 with zero mutation of caller shard output buffers:
 
 ```math
 \Delta_{\text{caller shard bytes}} = 0.
 ```
 
-2. **Target-Leaf Authentication on Partial Repair (`lynx_repair_from_slices` with `LYNX_REQUIRE_LEAVES` + `LYNX_LEAF_SHA256`):** Because partial sub-shard repair intentionally reads only a subset of helper slices rather than the full stripe, it authenticates the reconstructed target leaves against caller-supplied `LYNX-LEAF-V1\0` digests before committing caller shard output buffers ($`\Delta_{\text{caller shard bytes}} = 0`$ on leaf mismatch).
+2. **Partial repair** with `lynx_repair_from_slices` can require authenticated leaves. Target-only verification checks the staged output. Helper-and-target verification also checks every exact input range before algebraic recovery. Either failure leaves caller output unchanged.
 3. **Optional-Digest BDD & Trusted-Input Repair (`LYNX_TRUST_INPUTS` with `exec.auth == NULL`):** When caller infrastructure already guarantees storage integrity (and passes `exec.auth == NULL` in trusted-input repair or unauthenticated BDD), Lynx skips cryptographic hashing and executes pure algebraic recovery. *(If leaf authentication is attached to `exec.auth` alongside trusted-input planning, `lynx_api.cpp` still validates it.)*
 
 ---
 
 ## 5.6 Per-TU ISA Kernel Isolation (7 Core Backends + Hardware Crypto/EOR3 Leaves)
 
-All `23` `KernelTable` slots, `9` `ClayKernelTable` slots, `12` `ClayR6KernelTable` slots, and optional hardware crypto/EOR3 leaves (`X86_SHANI`, `ARM_SHA2`, `ARM_SHA3`) compile into isolated per-ISA translation units (`src/kernels/kernels_*.cpp`, `src/profiles/clay/clay_kernels_*.cpp`, `src/profiles/clay_r6/clay_r6_kernels_*.cpp`, `src/integrity/lynx_sha256*.cpp`) with `-fno-exceptions -fno-rtti -fno-lto`, audited by `tests/audit_isa.py` for `0` x86 `%zmm` and ARM64 Q-register spills in hot loops, `0` `.text` COMDAT leaks, exact `47/47 @@LYNX_1.0` ABI exports, and strict baseline `ARMv8.0-A` NEON ISA isolation:
+The three tables have **44 live slots** (23 `KernelTable` + 9 `ClayKernelTable` + 12 `ClayR6KernelTable`). SHA-256 dispatches to scalar compression, SIMD multi-buffer kernels, x86 SHA-NI or ARMv8 SHA2 according to CPU and batch size. The backends and optional hardware crypto/EOR3 leaves (`X86_SHANI`, `ARM_SHA2`, `ARM_SHA3`) compile into isolated per-ISA translation units (`src/kernels/kernels_*.cpp`, `src/profiles/clay/clay_kernels_*.cpp`, `src/profiles/clay_r6/clay_r6_kernels_*.cpp`, `src/integrity/lynx_sha256*.cpp`) with `-fno-exceptions -fno-rtti -fno-lto`, audited by `tests/audit_isa.py` for `0` x86 `%zmm` and ARM64 Q-register spills in hot loops, `0` `.text` COMDAT leaks, exact `40/40 @@LYNX_2.0` ABI exports, and strict baseline `ARMv8.0-A` NEON ISA isolation:
 
 | Backend | Vector Width | Primary $`\mathbb{F}_{2^8}`$ (`0x11D`) & $`\mathbb{F}_{2^{16}}`$ Primitive |
 | :--- | :---: | :--- |

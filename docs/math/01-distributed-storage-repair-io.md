@@ -9,7 +9,7 @@
 
 ## 1.1 Logical MSR Cut-Set Bound & Shard Alignment Rules
 
-Consider an $`(n, k)`$ MDS array code with $`k`$ systematic data nodes, $`r = n - k`$ parity nodes, effective shard size $`S`$ bytes, and sub-packetization $`\alpha \ge 1`$ (each shard splits into $`\alpha`$ subpackets of $`L = S / \alpha`$ bytes).
+Consider an $`(n, k)`$ MDS array code with $`k`$ systematic data nodes, $`r = n - k`$ parity nodes, effective shard size $`S`$ bytes, and sub-packetization $`\alpha \ge 1`$. Uniform planes have size $`L=S/\alpha`$. Flat64 uses two plane sizes.
 
 Under MDS reconstruction, symmetric helper transmission, and divisible symbol units (byte-granular systems take a ceiling; non-MDS LRCs obey separate locality bounds), when a single node fails and $`d_{\mathrm{help}}`$ surviving helper nodes ($`k \le d_{\mathrm{help}} \le n - 1`$) each transmit $`\beta`$ bytes of repair data, the Dimakis et al. Minimum-Storage Regenerating (MSR) cut-set lower bound ([Dimakis et al., 2010](05-vtc-integrity-and-references.md#ref-dimakis2010)) gives:
 
@@ -27,13 +27,24 @@ For example, `10+4` has $`\mathrm{Cut}_{\max} = 40 / 13 \approx 3.077\times`$, `
 
 ### Profile Alignment Grid (`LYNX_INVALID_SIZE`) & Caller Padding
 
-SIMD kernels across `AVX-512+GFNI`, `AVX2`, `SSSE3`, and `NEON` operate on aligned 64-byte cachelines, so each profile requires `shard_bytes` to be a nonzero multiple of $`64\alpha`$ bytes (`1024 B` for `Clay101` and `Flat-T16`, `64 B` for `LRC300` and `LRC301`). The public API does **not** silently pad arbitrary lengths: passing a nonzero `shard_bytes` outside the profile grid returns **`LYNX_INVALID_SIZE`** (`src/wire/lynx_wire.cpp`). Callers and benchmark harnesses normalize arbitrary logical lengths $`S_{\mathrm{req}}`$ by padding to
+For each resolved profile, `lynx_describe` reports the minimum $`m`$ (`min_shard_bytes`) and multiple $`b`$ (`shard_multiple`) in bytes. Use `lynx_round_shard_bytes` and pad each shard before binding the plan.
 
 ```math
-S_{\mathrm{eff}} = 64 \alpha \left\lceil \frac{S_{\mathrm{req}}}{64 \alpha} \right\rceil, \qquad L = \frac{S_{\mathrm{eff}}}{\alpha} = 64 \left\lceil \frac{S_{\mathrm{req}}}{64 \alpha} \right\rceil.
+S_{\mathrm{eff}} = b \left\lceil \frac{\max(S_{\mathrm{req}}, m)}{b} \right\rceil
 ```
 
-Because $`64 \alpha \in \{64, 1024\}`$ bytes across all four active profiles, every `4 KiB`-aligned shard size (including `64 KiB`, `256 KiB`, `1 MiB`, `4 MiB`) satisfies the grid with **zero padding inflation** ($`S_{\mathrm{eff}} = S_{\mathrm{req}}`$).
+| Profile | $`m`$ | $`b`$ | `subpacket_bytes` for stored size $`S=S_{\mathrm{eff}}`$ |
+| :--- | ---: | ---: | :--- |
+| 101 Clay101 | 1024 | 1024 | $`S/16`$ |
+| 105 Shared16 R6 | 2048 | 2048 | $`S/16`$ |
+| 106 Flat64 R6 | 4096 | 512 | $`\gcd(L_6,L_4)`$ |
+| 230 Flat-T16 | 1024 | 1024 | $`S/16`$ |
+| 300 MR Sum-Rank | 64 | 64 | $`S`$ |
+| 301 Cauchy | 64 | 64 | $`S`$ |
+
+All six active production profiles accept positive multiples of `4 KiB` without padding. A zero size queries geometry without producing a stored descriptor. An explicit off-grid nonzero size returns `LYNX_INVALID_SIZE`. For Flat64 the plane quantum describes the split $`S=6L_6+4L_4`$ and can differ from the binding multiple.
+
+Clay101 (101) and Shared16 R6 (105) are reduced-subpacketization coupled-layer MDS codes. Their uniform-target means of $`5.95 S`$ on `16+4` and $`3.50 S`$ on `10+6` exceed the all-helper MSR cut-set bounds of $`4.75 S`$ and $`2.50 S`$, respectively.
 
 ---
 
@@ -68,15 +79,19 @@ For subpacket reads to incur **zero `4 KiB` sector overread**, $`L \ge 4096`$ al
 - **Tiny shards ($`S = 4\text{ KiB}`$, $`L = 256`$ B):** Every contacted helper touches its single `4 KiB` sector, so contacting $`n - 1 \gt k`$ helpers drives planned `4 KiB` cuts below `1.00×` (`0.77×` on `10+4`, `0.84×` on `16+4`, `0.81×` on `64+16`), whereas scalar LRC ($`\alpha = 1`$) preserves full `4 KiB` locality down to `S = 4 KiB`.
 - **High-sub-packetization CLAY:** In the `1 MiB` linear-LSB reference of classical `16+4` CLAY ($`\alpha = 4^5 = 1024 \Rightarrow L = 1\text{ KiB}`$), scattered reads touch up to `64` disjoint extents per helper and drop worst-target physical cut to `0.84×`.
 
-When $`65536 \mid S_{\mathrm{eff}}`$ (`64 KiB`, `256 KiB`, `1 MiB`, `4 MiB`), all five wire-supported `Clay101` geometries (`6+4: 2.11×`, `10+4: 2.57×`, `12+4: 2.67×`, `16+4: 2.69×`, `20+4: 2.76×`), `Flat-T16`, and `LRC300`/`LRC301` achieve zero sector overread:
+The table uses aligned `256 KiB` shards and the default layouts. For uniform 16-plane profiles, multiples of `64 KiB` suffice for sector-aligned planes. Flat64 requires $`4096 \mid \gcd(L_6,L_4)`$ to align every plane. Its `10+6` data targets at `256 KiB` read 169–219 sectors and parity targets read 640. Mean cuts use all targets unless marked otherwise.
 
 | Profile & Geometry | $`\alpha`$ | Subpacket $`L`$ at `256 KiB` | Mean `4 KiB` Cut $`C_{\mathrm{physical}}`$ | Worst-Target `4 KiB` Cut | Max Extents / Helper |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Clay101 Shared16`** (`6+4` .. `20+4`) | `16` | `16 KiB` | **`2.11×–2.76×`** (`10+4`: `2.57×`, `16+4`: `2.69×`) | `2.50×` (`10+4`), `2.56×` (`16+4`) | `2` |
+| **`Clay101 Shared16`** (`k = 6, 10, 12, 16, 20`) | `16` | `16 KiB` | **`2.11×–2.76×`** (`10+4`: `2.57×`, `16+4`: `2.69×`) | `2.50×` (`10+4`), `2.56×` (`16+4`) | `2` |
+| **`SHARED16_R6`** (105, `10+6`) | `16` | `16 KiB` | **`2.86×`** (224 sectors) | `2.86×` | `2` |
+| **`FLAT64_R6`** (106, `10+6`) | `6+4` | `40 / 4 KiB` | **`1.73×`** (`3.08×` data only) | `1.00×` (parity), `2.92×` (data) | `2` |
 | **`Cyc230 Flat-T16`** (`64+16`) | `16` | `16 KiB` | **`7.37×`** (`1024/139 ≈ 7.3669×`) | `7.37×` | **`1`** |
 | **`LRC300` / `LRC301`** `(12,2,2)` | `1` | `256 KiB` | **`1.78×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
 | **`LRC300` / `LRC301`** `(16,2,4)` | `1` | `256 KiB` | **`1.69×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
 | **`LRC300`** `(32,4,4)` | `1` | `256 KiB` | **`3.08×`** (`4.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
+
+At `1 MiB` per shard, Shared16 R6 still cuts reads by `2.86×` (896 sectors). Flat64 R6 reads 649–859 sectors for data and 2,560 for parity. Its 815.8-sector data mean yields a `3.14×` cut. Averaging over all 16 targets gives `1.74×`.
 
 ---
 
@@ -88,7 +103,7 @@ Beyond total bytes read, random `pread` / NVMe command count dominates tail late
 R = m_0 + \sum_{p = 1}^{\alpha - 1} m_p (1 - m_{p - 1}).
 ```
 
-Every `0 -> 1` transition opens a new extent. Across Lynx's four active profiles, `Flat-T16` single-node repair and LRC local repair always issue **`R = 1`** contiguous read per helper, and `Clay101 Shared16` under `Shared-Rotate` guarantees **`R <= 2`**.
+Every `0 -> 1` transition opens a new extent. Across the six profiles, `Flat-T16` single-node repair and LRC local repair always issue **`R = 1`** contiguous read per helper, and the two Shared16 profiles under `Shared-Rotate` use at most two for the aligned examples above. Flat64 can select a separate run in each component.
 
 ---
 
@@ -99,23 +114,17 @@ Lynx separates algebraic repair planning from block-device I/O scheduling via a 
 | Level | Exact Responsibility |
 | :---: | :--- |
 | **Level 1** | Sort and merge overlapping or adjacent logical ranges per `(node, role)`. |
-| **Level 2** | Exclude already resident/supplied bytes, map onto device regions, align outward by $`Q = 4096`$, union physical spans, apply policy-controlled gap bridging and optional equal-size alignment, and split spans exceeding device max-transfer limits. |
+| **Level 2** | Exclude already resident/supplied bytes, map onto device regions, align outward per policy and region, union physical spans, bridge gaps when policy permits, and split spans exceeding device max-transfer limits. |
 | **Level 3** | Build explicit many-to-many `lynx_piece_t` gather tables mapping fetched physical extents back to exact logical subpacket offsets — ensuring `0` unchecked overread bytes enter the decoder. |
 
-### `LynxIoPolicy` Constants & Gap-Bridging Threshold
+### Choosing a physical read policy
 
-`<lynx/lynx.h>` defines five `LynxIoPolicy` identifiers governing Level 2 (`LYNX_IO_MIN_BYTES` is the default when `limits == NULL`):
+`lynx_io_policy_t` selects the base alignment. An explicit region can raise the effective alignment to $`\max(\text{base alignment},\text{offset alignment})`$.
 
-- **`LYNX_IO_EXACT` (`0`):** Defaults to byte alignment (no forced `4 KiB` outward sector expansion unless requested via `sector_bytes`) and never bridges gaps.
-- **`LYNX_IO_MIN_BYTES` (`1`, default) / `LYNX_IO_MIN_BYTES_UNDER_REQUEST_LIMIT` (`1`, frozen alias):** Minimize physical `4 KiB` bytes read; bridge smallest gaps only if required to stay within caller `max_extents` / `max_extents_per_helper` limits (`include/lynx/lynx.h`).
-- **`LYNX_IO_MIN_REQUESTS` (`2`):** Coalesce extents aggressively to minimize request count within caller byte/transfer budgets.
-- **`LYNX_IO_MIN_ESTIMATED_TIME` (`3`):** Bridge a gap of $`G`$ unneeded bytes saving $`m \ge 1`$ NVMe requests on a device with per-request latency $`t_{\mathrm{ns}}`$ and sequential bandwidth $`v`$ whenever $`G / v \le m \cdot t_{\mathrm{ns}} \cdot 10^{-9}`$, i.e., in exact integer arithmetic:
+- **`LYNX_IO_EXACT` (0)** always uses base alignment 1, even with a nonzero `sector_bytes`. A null policy selects the same default. Exact reads never bridge gaps. An explicit region’s `offset_align` still applies.
+- **`LYNX_IO_DEVICE` (1)** uses the specified power-of-two `sector_bytes`, defaulting to 4096 and capped by the largest power of two dividing the shard size. It can bridge gaps to satisfy `max_extents_per_helper` within the read and overread budgets.
 
-```math
-10^9 G \le m\, t_{\mathrm{ns}}\, v.
-```
-
-Under optional `LYNX_IO_MIN_ESTIMATED_TIME` with default NVMe cost parameters ($`t_{\mathrm{ns}} = 10{,}000\text{ ns/req}`$, $`v = 3.5 \times 10^9\text{ B/s}`$), saving $`m = 1`$ request justifies bridging any gap up to $`G_{\max}(1) = 35{,}000`$ bytes. Any schedule violating caller byte or request caps fails explicitly with `LYNX_IO_BUDGET_EXCEEDED`.
+The separate `lynx_repair_request_t.objective` ranks candidate schedules by bytes (`LYNX_MIN_BYTES`, default), helpers (`LYNX_MIN_FANOUT`), cost (`LYNX_MIN_COST`) or time (`LYNX_MIN_TIME`). On `16+4` with two losses and no slow or resident helpers, automatic byte and fanout selection both choose Pair16 with 16 full helpers. Explicit `LYNX_FULL` reads all 18 survivors. Three and four losses use 17 and 16 survivors.
 
 ---
 
@@ -127,6 +136,17 @@ In-place updates to a single aligned `4 KiB` sector on one data shard ($`\Delta 
 \mathrm{Amp}_{\mathrm{total}} = \frac{b_P}{R_{\mathrm{total}}}, \qquad \mathrm{Amp}_{\mathrm{touched}} = \frac{b_P}{R_{\mathrm{touched}}}.
 ```
 
-- **Standard RS ($`\alpha = 1`$):** $`b_P = r`$ ($`\mathrm{Amp}_{\mathrm{total}} = 1.00\times`$).
-- **`LRC300` / `LRC301` ($`\alpha = 1`$):** $`b_P = h + 1`$ (`1` local parity + `h` global parities: $`b_P = 3`$ on `(12,2,2)`, $`b_P = 5`$ on `(16,2,4)` and `(32,4,4)`).
-- **Sub-packetized MDS at $`S = 1\text{ MiB}`$:** On the benchmark overwrite probe (`node 0, offset 0`), `Clay101 Shared16` updates $`b_P = 7`$ parity sectors (`1.75×` across 4 parity drives), while other aligned data-plane impulses across the stripe modify `7`, `11`, or `14` parity sectors (for example, at `1 MiB`, `node 0, offset 65,536` modifies `14` parity sectors in `10+4` and `11` in `16+4`). `Flat-T16` (`64+16`) updates $`16 + 15 = 31`$ parity sectors (`1.94×` across 16 parity drives).
+For the `1 MiB` overwrite probe, change the first `4 KiB` of data node 0 and compare the parity sectors before and after re-encoding. These counts describe the default layouts at that position.
+
+| Profile | Geometry | $`b_P`$ sectors | $`\mathrm{Amp}_{\mathrm{total}}`$ |
+| :--- | :--- | ---: | ---: |
+| Standard RS | $`k+r`$ | $`r`$ | 1.00× |
+| 101 Clay101 | `10+4`, `16+4` | 7 | 1.75× |
+| 105 `SHARED16_R6` | `10+6` | 27 | 4.50× |
+| 106 `FLAT64_R6` | `10+6` | 6 | 1.00× |
+| 230 Flat-T16 | `64+16` | 31 | 1.94× |
+| 300 / 301 LRC | `(12,2,2)` | 3 | 0.75× |
+| 300 / 301 LRC | `(16,2,4)` | 5 | 0.83× |
+| 300 LRC | `(32,4,4)` | 5 | 0.625× |
+
+LRC touches one local parity and all $`h`$ globals, giving $`b_P=h+1`$. Coupled codes can vary with the plane. At offset 65,536 on node 0, Clay101 modifies 14 sectors in `10+4` and 11 in `16+4`.

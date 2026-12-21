@@ -2,6 +2,7 @@ package lynx_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"sync"
 	"testing"
@@ -191,6 +192,31 @@ func runWinnerSuite(t *testing.T, name string, cfg lynx.Config, singleLost uint3
 				t.Fatalf("%s: healed shard %d mismatch", name, i)
 			}
 		}
+	}
+}
+
+func TestStripeV2Vector(t *testing.T) {
+	plan, err := lynx.NewPlan(lynx.Clay4Config(6, 1024), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+	data := make([][]byte, 6)
+	for i := range data {
+		data[i] = bytes.Repeat([]byte{byte(i)}, 1024)
+	}
+	got, err := plan.StripeDigest(data, 42, 7, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "d22542798fb20b8f3f992368a3cdb8cdd41a9be59cab5f331ca52727c01901f2"
+	if hex.EncodeToString(got[:]) != want {
+		t.Fatalf("V2 stripe digest = %x, want %s", got, want)
+	}
+	if lynx.HelperAndTargetSha256 != 3 {
+		t.Fatal("unexpected helper and target scheme")
 	}
 }
 

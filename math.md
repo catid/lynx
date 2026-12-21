@@ -4,34 +4,50 @@
 
 Standard Reed–Solomon (RS) erasure codes treat each storage shard as one indivisible symbol ($`\alpha = 1`$). Rebuilding a single failed drive in a $`(k + r)`$ RS stripe therefore reads $`k`$ full surviving shards across the cluster — $`16\text{ MiB}`$ of disk and network I/O to rebuild one $`1\text{ MiB}`$ shard in `16+4`, or $`64\text{ MiB}`$ in `64+16`.
 
-**Lynx (`LYNX_1.0`)** replaces standard RS with **six storage-native codes** co-designed around **`4 KiB` physical block-device alignment**, **contiguous NVMe extent coalescing**, and **Verify-Then-Commit (VTC) cryptographic integrity**:
+Lynx (`LYNX_2.0`) gives the caller a repair schedule that names the exact byte ranges needed from each helper. Its six active production profiles use the following strategies to reduce those reads.
 
-1. **`Clay101 Shared16` (`Profile 101`, `6+4` .. `20+4`):** Cuts planned `4 KiB` single-disk repair I/O by **`2.11×–2.76×`** across all five supported geometries (`2.57×` on `10+4`, `2.69×` on `16+4`, for sector-aligned shards with $`65536 \mid S_{\mathrm{eff}}`$) in $`\le 2`$ contiguous extents per helper, using **`152.6 KiB`** single-worker encode plan + workspace (excluding stripe payload) while preserving exact 4-failure Maximum Distance Separable (MDS) fault tolerance.
-2. **`SHARED16_R6` (`Profile 105`, `6+6..18+6`, $`\alpha = 16`$) & `FLAT64_R6` (`Profile 106`, `6+6..24+6`, $`\alpha = 6 + 4`$):** Exact six-parity (`r = 6`) MDS regenerating codes over Consecutive Vandermonde (`20`-mul XOR-symmetric `10+6` encode for $`k \le 10`$) + `ASR-RS` ($`3 k_{\mathrm{outer}} + 4`$ nontrivial / $`3 k_{\mathrm{outer}} + 5`$ literal multiplies for $`k \gt 10`$) and extension-field twists ($`E_2`$ `0x20`/`0x2B`/`0x60` and quartic $`E_4`$ `0x06`), cutting `4 KiB` single-disk reads by **`65%–69%`** (`-40%..-44%` on dual-disk repair; `SHARED16_R6` cuts data & parity symmetrically, `FLAT64_R6` scales across every width `6+6..24+6`).
-3. **`Cyc230 Flat-T16` (`Profile 230`, wide `64+16`):** Avoids the $`r^{\lceil n/r \rceil}`$ sub-packetization explosion of classical all-helper CLAY on 80-node stripes, reaching a planned **`1024/139 ≈ 7.37×` (`B/S = 139/16 = 8.6875`) `4 KiB` repair cut in `1` contiguous extent per helper** with exact 16-failure MDS tolerance backed by **19 machine-checked Lean 4 theorems** (symbolic MDS/repair proofs and existential $`\mathbb{F}_{2^8}`$ witnesses; concrete normalized-Cauchy tables and SIMD kernels are verified empirically by CTest).
-4. **`LRC300 MR-SumRank` (`Profile 300`) & `LRC301 Cauchy Opt` (`Profile 301`):** Rebuild single data or local-parity failures inside local XOR groups (`1` extent per helper — `2.0×–4.0×` less data-disk repair I/O on the showcased `(12,2,2)`, `(16,2,4)`, and `(32,4,4)` geometries; global parity rebuilds read all $`k`$ data shards) while global parities recover multi-disk failures (`LRC300` guarantees unconditional Maximal Recoverability for erasures and adds locator-coverage-qualified `LYNX_EC_AUTH_PMDS` authenticated silent-corruption healing; `LRC301` stays in 1-byte $`\mathbb{F}_{2^8}`$ for faster `(16,2,4)` encode and multi-erasure decode).
+- **Clay101 (101)** repairs a `16+4` shard with a uniform-target mean of $`5.95 S`$, ranging from $`5.5 S`$ to $`6.25 S`$. Supported data widths are 6, 10, 12, 16 and 20.
+- **Shared16 R6 (105)** reads $`3.50 S`$ for every `10+6` target, data or parity. Both Shared16 codes use reduced-subpacketization coupled-layer MDS. They keep the plane count at 16 and exceed the theoretical all-helper MSR cut-set minima of $`4.75 S`$ and $`2.50 S`$, respectively.
+- **Flat64 R6 (106)** optimizes data repair up to `24+6`. At `10+6` with `1 MiB` shards, its ten data targets average $`3.1867 S`$. A parity repair reads all ten data shards.
+- **Flat-T16 (230)** repairs any one node of a `64+16` stripe from $`8.6875 S`$, one extent per helper.
+- **MR Sum-Rank (300) and Cauchy (301)** use local XOR groups for small objects. Only profile 300 guarantees recovery of every erasure pattern allowed by the locality constraints.
 
 ---
 
 ## 1. Logical Cut vs. True `4 KiB` Physical Sector Cut
 
-In an $`\alpha`$-sub-packetized $`(k, r)`$ MDS array code ($`n = k + r`$), each aligned shard of $`S`$ bytes splits into $`\alpha`$ subpackets of $`L = S / \alpha`$ bytes. Under MDS reconstruction with symmetric helper transmission and divisible symbol units, the Dimakis et al. Minimum-Storage Regenerating (MSR) cut-set lower bound for contacting all $`d_{\mathrm{help}} = n - 1`$ surviving helpers is
+For each resolved profile, `lynx_describe` reports the minimum $`m`$ (`min_shard_bytes`) and multiple $`b`$ (`shard_multiple`) in bytes. Use `lynx_round_shard_bytes` and pad each shard before binding the plan.
+
+```math
+S_{\mathrm{eff}} = b \left\lceil \frac{\max(S_{\mathrm{req}}, m)}{b} \right\rceil
+```
+
+| Profile | $`m`$ | $`b`$ | `subpacket_bytes` for stored size $`S=S_{\mathrm{eff}}`$ |
+| :--- | ---: | ---: | :--- |
+| 101 Clay101 | 1024 | 1024 | $`S/16`$ |
+| 105 Shared16 R6 | 2048 | 2048 | $`S/16`$ |
+| 106 Flat64 R6 | 4096 | 512 | $`\gcd(L_6,L_4)`$ |
+| 230 Flat-T16 | 1024 | 1024 | $`S/16`$ |
+| 300 MR Sum-Rank | 64 | 64 | $`S`$ |
+| 301 Cauchy | 64 | 64 | $`S`$ |
+
+In a uniformly $`\alpha`$-sub-packetized $`(k, r)`$ MDS array code ($`n = k + r`$), each aligned shard of $`S`$ bytes splits into $`\alpha`$ subpackets of $`L = S / \alpha`$ bytes. Under MDS reconstruction with symmetric helper transmission and divisible symbol units, the Dimakis et al. Minimum-Storage Regenerating (MSR) cut-set lower bound for contacting all $`d_{\mathrm{help}} = n - 1`$ surviving helpers is
 
 ```math
 B_{\min} = \frac{n - 1}{r}\, S \implies \mathrm{Cut}_{\max} = \frac{k r}{n - 1}.
 ```
 
-Real NVMe SSDs and HDDs address storage in aligned $`Q = 4096`$-byte physical sectors. Rounding each helper's requested byte interval $`I = [a, b)`$ outward to $`A_{4096}([a, b)) = [4096 \lfloor a / 4096 \rfloor, 4096 \lceil b / 4096 \rceil)`$ and taking the per-helper union yields the planned physical read volume:
+Model the device with aligned $`Q = 4096`$-byte sectors. Rounding each helper's requested byte interval $`I = [a, b)`$ outward to $`A_{4096}([a, b)) = [4096 \lfloor a / 4096 \rfloor, 4096 \lceil b / 4096 \rceil)`$ and taking the per-helper union yields the planned physical read volume:
 
 ```math
 B_{4\mathrm{K}} = \sum_{i} \left\lvert \bigcup_{I \in \mathcal{R}_i} A_{4096}(I) \right\rvert, \qquad C_{\mathrm{physical}} = \frac{k S_{\mathrm{req}}}{\overline{B}_{4\mathrm{K}}}.
 ```
 
-When subpackets shrink below `4 KiB` — as in the `1 MiB` linear-LSB in-tree reference of classical `16+4` CLAY ($`\alpha = 4^5 = 1024 \Rightarrow L = 1\text{ KiB}`$) — scattered reads touch whole `4 KiB` sectors around tiny subpackets, fragmenting I/O into up to **`64` disjoint extents per helper** and dropping worst-target physical cut to **`0.84×`**. Lynx avoids sub-sector overread by capping sub-packetization at **$`\alpha = 16`$** (`Clay101`, `SHARED16_R6`, `Flat-T16`), **$`\alpha = 6 + 4`$** (`FLAT64_R6`), or **$`\alpha = 1`$** (`LRC300`, `LRC301`), guaranteeing zero sector overread whenever shard bases are sector-aligned and $`4096 \mid L`$ ($`65536 \mid S_{\mathrm{eff}}`$ for $`\alpha = 16`$; smaller or non-multiple subpackets such as $`S = 68\text{ KiB}`$ or $`S = 4\text{ KiB}`$ incur outward-rounding overread). Every profile pairs with a three-level NVMe coalescer defaulting to **`LYNX_IO_MIN_BYTES`**, with optional **`LYNX_IO_MIN_ESTIMATED_TIME`** cost-based gap bridging (`35,000 B` break-even per saved request under default cost parameters) ([Ch. 1](docs/math/01-distributed-storage-repair-io.md)).
+At `1 MiB`, classical `16+4` CLAY has 1,024 subpackets of `1 KiB` each. In the linear-LSB reference, a helper can need 64 separate reads, reducing the worst-target physical cut to `0.84×`. With aligned shard bases, $`4096\mid L`$ avoids sector overread for uniform planes. For Flat64 check both $`L_6`$ and $`L_4`$. `LYNX_IO_EXACT` uses base alignment 1. Explicit regions can raise alignment, and `LYNX_IO_DEVICE` requests sector rounding ([Ch. 1](docs/math/01-distributed-storage-repair-io.md)).
 
 ---
 
-## 2. `Clay101 Shared16` (`6+4` .. `20+4`, $`\alpha = 16`$)
+## 2. `Clay101 Shared16` (`k = 6, 10, 12, 16, 20`, $`\alpha = 16`$)
 
 `Profile 101` operates over the primitive Reed–Solomon field $`\mathbb{F}_{2^8} = \mathbb{F}_2[x]/(x^8 + x^4 + x^3 + x^2 + 1)`$ (`0x11D`, generator `0x02`) and couples subpacket pairs $`(a, b)`$ via the exact involutory pairwise transform with $`c = \mathtt{0x07}`$:
 
@@ -45,16 +61,19 @@ By fixing $`r = 4`$ and folding all $`t = \lceil (k + 4) / 4 \rceil`$ groups ont
 B_{101} = \left( s_f + \frac{n - 1 - s_f}{4} \right) S.
 ```
 
-Whenever $`65536 \mid S_{\mathrm{eff}}`$ (so $`4096 \mid L`$), pairing `Profile 101` with the quaternary Gray **`Shared-Rotate`** layout (`layout = 7`) delivers **`2.11×–2.76×`** planned physical `4 KiB` cuts across all five wire-supported geometries (`2.57×` on `10+4`, `2.69×` on `16+4`; `2.50×`/`2.56×` worst-target) in **`≤ 2` extents per helper** and **`152.6 KiB`** single-worker encode plan + workspace ([Ch. 2](docs/math/02-clay-shared16-and-layouts.md)).
+Whenever $`65536 \mid S_{\mathrm{eff}}`$ (so $`4096 \mid L`$), pairing `Profile 101` with the quaternary Gray **`Shared-Rotate`** layout (`layout = 7`) delivers **`2.11×–2.76×`** planned physical `4 KiB` cuts across all five wire-supported geometries (`2.57×` on `10+4`, `2.69×` on `16+4`; `2.50×`/`2.56×` worst-target) in **`≤ 2` extents per helper** with **`158.5625 KiB`** of plan and encode workspace at `16+4` ([Ch. 2](docs/math/02-clay-shared16-and-layouts.md)).
 
 ---
 
 ## 3. Exact-MDS `r = 6` Regenerating Codes (`SHARED16_R6` & `FLAT64_R6`)
 
-Lifting `Clay101` to six parities ($`r = 6`$) with a base-field coupling scalar fails MDS (at `10+6`, 1-byte $`c = \mathtt{0x07}`$ drops to rank `95 < 96`). Lynx solves $`r = 6`$ with two complementary exact-MDS profiles combining a **prefix-shortened Consecutive Vandermonde** outer code $`G = V_P^{-1} V_D`$ for $`k \le 10`$ (`20`-mul bit-0 XOR-symmetric `10+6` encode) with **Augmented Self-Reciprocal RS (`ASR-RS`)** for $`k \gt 10`$ ($`3 k_{\mathrm{outer}} + 4`$ nontrivial multiplies; evaluated at mother width $`k_0 \in \{14, 18\}`$ on shortened `SHARED16_R6` and directly at stripe width $`k`$ on `FLAT64_R6`):
+Simply reusing Clay101’s `0x07` coupling at `10+6` gives a singular six-loss system of rank 95 out of 96. Both six-parity profiles instead use extension-field coefficients. They share a consecutive Vandermonde outer code through $`k=10`$ and Jeff Reid’s Augmented Self-Reciprocal Reed–Solomon generator at larger widths.
 
-- **`SHARED16_R6` (`Profile 105`, `6+6..18+6`, $`\alpha = 16`$):** Lifts payload symbols to $`E_2 = \mathbb{F}_{2^8}[z]/(z^2 + z + a_0)`$ ($`a_0 = \mathtt{0x20}`$ for $`k \le 10`$, $`\mathtt{0x2B}`$ for $`11 \le k \le 18`$) and applies **Half-Multiply involutory pairwise coupling** $`T_z(A, B) = (A \oplus z(A \oplus B),\; B \oplus z(A \oplus B))`$ (`0.5` muls/byte, $`T_z^2 = I`$). Eliminates every rank cancellation across all $`\binom{20}{6} = 38{,}760`$ (`14+6`) and $`\binom{24}{6} = 134{,}596`$ (`18+6`) patterns, cutting `10+6` `4 KiB` reads symmetrically for **both data and parity** 1-loss to `3.50 S` (**`-65.0%`**, `<= 2` extents/helper under `Shared-Rotate`) and 2-loss to `6.00 S` (**`-40.0%`**).
-- **`FLAT64_R6` (`Profile 106`, `6+6..24+6`, heterogeneous $`\alpha = 6 + 4`$):** Splits each shard with zero padding tail into $`S = 6 L_6 + 4 L_4`$ ($`L_4 = 4\text{ KiB}`$ whenever $`S \ge 17{,}920`$ and $`1536 \mid (S - 16384)`$, covering `64 KiB`, `256 KiB`, `1 MiB`) and applies additive transposed parity twists over $`E_2`$ ($`(\mathtt{0x20}, \mathtt{0x20})`$ for $`k \le 10`$; $`(\mathtt{0x2B}, \mathtt{0x60})`$ across all $`225{,}709`$ $`11 \le k \le 16`$ patterns) or quartic $`E_4 = \mathbb{F}_{2^8}[u]/(u^4 + u^3 + u^2 + \mathtt{0x06})`$ (`0.25` muls/byte for $`17 \le k \le 24`$, MDS across all $`\binom{30}{6} = 593{,}775`$ `24+6` patterns). Cuts `4 KiB` data 1-loss reads by **`-66.4%`** (`10+6`) to **`-69.2%`** (`24+6`) and 2-loss reads by **`-39.7%`** to **`-44.1%`**, accelerated by `3`-mul Karatsuba $`E_2`$ linear combinations (`e2_lincomb_128`) across all 7 ISAs ([Ch. 6](docs/math/06-clay-r6-exact-mds.md)).
+**`SHARED16_R6` (105, `6+6..18+6`)** pairs planes over the quadratic field $`E_2 = \mathbb{F}_{2^8}[z]/(z^2+z+a_0)`$. For $`\Delta=A\oplus B`$, the transform $`T_z(A,B)=(A\oplus z\Delta,B\oplus z\Delta)`$ preserves the XOR difference. Applying it twice restores the original pair. At `10+6`, a single repair reads half a shard from one helper and a quarter from twelve others. Rebuilding `{0,1}` reads `6.00 S`, compared with `6.33 S` averaged over all pairs.
+
+**`FLAT64_R6` (106, `6+6..24+6`)** splits the entire shard into $`S=6 L_6+4 L_4`$. For `1 MiB` shards, $`L_6=168\text{ KiB}`$ and $`L_4=4\text{ KiB}`$. Each component uses a transposed parity term. A data rebuild needs one plane from most helpers and the full component from peers in the same group. At `10+6` this takes 649–859 sectors of `4 KiB`, averaging 815.8. Node 0 ties the worst data case.
+
+The Flat64 twist uses a quadratic extension through $`k=16`$ and a quartic extension at $`17\le k\le24`$. The quartic rank certificate covers 2,384,418 six-loss supports including 593,775 at `24+6`. [Chapter 6](docs/math/06-clay-r6-exact-mds.md) gives the generators, exact plane sizes and determinant checks.
 
 ---
 
@@ -81,7 +100,30 @@ An $`(k, \ell, h)`$ LRC ($`n = k + \ell + h`$; `cfg.k` = $`k`$, `cfg.l` = $`\ell
 
 ## 6. Authenticated Verify-Then-Commit (VTC) Integrity
 
-Algebraic bounded-distance decoding ($`2e + s \le d_{\min} - 1`$) alone cannot stop out-of-radius Byzantine corruptions from returning a wrong codeword. Lynx pairs algebraic error locators (`BDD` on `Clay101`/`LRC300`/`LRC301`, plus locator-coverage-qualified `LYNX_EC_AUTH_PMDS` on `LRC300` with candidate budget $`\Delta(E \cup S) \le h - 1`$ and deterministic **Vandermonde basis-lane probing** $`v(x) = \sum_{j=0}^{m-1} x^j b_j`$, upper-bound schedules `1/19` mixed and `1/19/29` no-erasure; Profile `230` supports erasure recovery + integrity verification without silent-error correction) with domain-separated `SHA-256` commitments (`"LYNX-STRIPE-V1\0"` for full-stripe `lynx_correct` VTC; `"LYNX-LEAF-V1\0"` for `LYNX_REQUIRE_LEAVES` partial repair). On rejected authenticated calls, execution aborts in scratch memory before writing caller shard output buffers, guaranteeing **$`\Delta_{\text{caller shard bytes}} = 0`$** ([Ch. 5](docs/math/05-vtc-integrity-and-references.md)).
+Bounded-distance decoding ($`2e+s\le d_{\min}-1`$) cannot exclude a wrong codeword outside its radius. R6 uses a deterministic 300-set cover for three errors. Flat-T16 supports one unknown error with no erasures. Profile 300 also provides locator-qualified `LYNX_EC_AUTH_PMDS`.
+
+For authenticated correction, `LYNX-STRIPE-V2` commits to the ordered `LYNX-SHARD-V2` data digests. Partial repairs use `LYNX-LEAF-V1` for targets or, with `LYNX_HELPER_AND_TARGET_SHA256`, for exact helper ranges followed by targets. Protect the expected digests and generations separately. A rejection leaves caller shard outputs unchanged ([Ch. 5](docs/math/05-vtc-integrity-and-references.md)).
+
+## 7. Direct-shard encode memory
+
+**Plan + Enc WS** (Live Mem) is `lynx_describe`’s `info.plan_bytes` plus `need.workspace_bytes` from `lynx_requirements` with `LYNX_OP_ENCODE`, `workers=1` and `descriptors=0`. The `LYNX_2.0` Release library returned identical byte counts at **256 KiB and 1 MiB** per shard with automatic ISA selection. These totals exclude shard buffers and repair storage.
+
+| Profile | Geometry | Plan (B) | Enc WS (B) | Total (B) | Total (KiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| 101 | `6+4` | 4,096 | 157,824 | 161,920 | 158.125 |
+| 101 | `10+4` | 4,096 | 158,016 | 162,112 | 158.3125 |
+| 101 | `12+4` | 4,096 | 158,080 | 162,176 | 158.375 |
+| 101 | `16+4` | 4,096 | 158,272 | 162,368 | 158.5625 |
+| 101 | `20+4` | 4,096 | 158,464 | 162,560 | 158.75 |
+| 105 | `10+6` | 8,192 | 1,182,400 | 1,190,592 | 1162.6875 |
+| 106 | `10+6` | 8,192 | 39,104 | 47,296 | 46.1875 |
+| 106 | `24+6` | 8,192 | 39,808 | 48,000 | 46.875 |
+| 230 | `64+16` | 8,192 | 401,600 | 409,792 | 400.1875 |
+| 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
+| 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
+| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
 
 ---
 

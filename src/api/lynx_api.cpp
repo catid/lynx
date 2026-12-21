@@ -3,6 +3,9 @@
  * BSD-3-Clause License — see License.md.
  *
  * Lynx C11 ABI v2. Only owning factories acquire storage.
+ * The six profiles are Clay (101, 105, 106), Wide (230) and LRC (300, 301).
+ * Plans bind the resolved wire grid. Call lynx_round_shard_bytes for
+ * b * ceil(max(requested, min_shard_bytes) / b), b = shard_multiple.
  *
  * Strictly BASELINE ISA (#define LYNX_ENFORCE_BASELINE_TU 1): literal 0 SIMD,
  * 0 .text COMDAT groups, 0 WEAK/UNIQUE FUNC symbols, 0 .init_array, 0 hidden
@@ -2806,7 +2809,7 @@ LynxResult execute_repair_core(
                 sub_ws_bytes);
         }
     } else {
-        /* Active LRC (300, 301, 305, 308, 309): stitch exact ranges into None-poisoned grid. */
+        /* LRC (300, 301): stitch exact ranges into the sparse input grid. */
         const auto* lrc_plan = &as_lrc_plan(plan)->engine;
 
         const std::size_t ex_cnt = co_view.exact_count;
@@ -5578,7 +5581,7 @@ LYNX_API LynxResult LYNX_CALL lynx_verify(
             as_cyclic_plan(plan)->engine, ptrs, shard_bytes, exec->auth, exec, sub_ws, sub_ws_bytes);
     }
 
-    /* Active LRC: full parity verify + mandatory A3 stripe SHA-256 when auth != NULL. */
+    /* LRC: verify all parities and check the V2 stripe digest when auth != NULL. */
     const auto* lrc_plan = &as_lrc_plan(plan)->engine;
     void* sub_ws = nullptr;
     std::size_t sub_ws_bytes = 0u;

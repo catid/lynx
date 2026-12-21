@@ -10,6 +10,10 @@ cargo run --example demo
 
 Choose `Config::clay4`, `shared6`, `flat6`, `wide16`, `lrc_mr`, or `lrc_cauchy`. Use `cfg.round_shard_bytes(requested)?` to find a bindable size and `plan.plane_info(node, plane)?` to locate a plane.
 
+The six production profiles use these byte grids `(minimum, multiple)`. Clay4 (101) and Wide16 (230) use `(1024, 1024)`, Shared6 (105) uses `(2048, 2048)`, Flat6 (106) uses `(4096, 512)`, and both LRCs (300, 301) use `(64, 64)`. Pad to $`b\lceil\max(S_{\mathrm{req}},m)/b\rceil`$ for minimum $`m`$ and multiple $`b`$. Flat6 reports $`\gcd(L_6,L_4)`$ as its plane quantum. [Shard sizing](../../docs/math/01-distributed-storage-repair-io.md) explains padding and Flat6 plane sizes.
+
+`StripeAuth` expects a V2 stripe digest. Recompute older roots from the ordered data shards. The [C integrity schemes](../../docs/math/05-vtc-integrity-and-references.md) include helper and target leaves for partial repairs. The high-level repair methods use trusted inputs.
+
 ```rust
 let cfg = Config::shared6(10, 1 << 20);
 let plan = Plan::new(&cfg, Isa::Auto)?.with_workers(4)?;

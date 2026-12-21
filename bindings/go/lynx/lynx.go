@@ -67,7 +67,22 @@ const (
 	CapAuthPMDS uint64 = C.LYNX_CAP_AUTH_PMDS
 )
 
-// Profile identifies a Lynx codec profile.
+// IntegrityScheme identifies the C API commitment used for verification.
+type IntegrityScheme uint32
+
+const (
+	StripeSha256          IntegrityScheme = C.LYNX_STRIPE_SHA256
+	LeafSha256            IntegrityScheme = C.LYNX_LEAF_SHA256
+	HelperAndTargetSha256 IntegrityScheme = C.LYNX_HELPER_AND_TARGET_SHA256
+)
+
+// Profile selects a codec. Six production profiles use byte grids (minimum m, multiple b).
+// 101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
+// 300 and 301 (64, 64). Pad to b * ceil(max(requested, m) / b).
+// For Flat64 (106) the plane quantum is gcd(L6, L4).
+// Clay101 (k = 6, 10, 12, 16, 20) and Shared16 R6 use reduced-subpacketization
+// coupled-layer MDS. Uniform single-target reads average 5.95 S at 16+4
+// and 3.50 S at 10+6 respectively, above the MSR cut-set bounds.
 type Profile uint32
 
 const (
@@ -375,7 +390,7 @@ type IoInfo struct {
 	BindingHash   Hash
 }
 
-// StripeAuth carries full-stripe SHA-256 integrity binding (LYNX_STRIPE_SHA256).
+// StripeAuth binds the ordered V2 data shard digests to a stripe and generation.
 type StripeAuth struct {
 	StripeID       uint64
 	Generation     uint64

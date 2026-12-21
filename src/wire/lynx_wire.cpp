@@ -1,4 +1,7 @@
-/* Persistent 64-byte wire descriptors, profile selection and geometry. */
+/* Persistent 64-byte wire descriptors for six profiles: Clay (101, 105, 106),
+ * Wide (230) and LRC (300, 301). resolve_profile defines each byte grid
+ * (m, b). Round to b * ceil(max(requested, m) / b) before binding.
+ * Flat64's gcd(L6, L4) describes its planes, independently of this grid. */
 #define LYNX_ENFORCE_BASELINE_TU 1
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"

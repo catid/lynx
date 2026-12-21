@@ -17,6 +17,15 @@ MAX_RADIUS = _ffi.LYNX_EC_MAX_RADIUS
 
 
 class Profile(IntEnum):
+    """Six production profiles use byte grids (minimum m, multiple b).
+    101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
+    300 and 301 (64, 64). Pad to b * ceil(max(requested, m) / b).
+    For Flat64 (106) the plane quantum is gcd(L6, L4).
+    Clay101 (k = 6, 10, 12, 16, 20) and Shared16 R6 use reduced-subpacketization
+    coupled-layer MDS. Uniform single-target reads average 5.95 S at 16+4
+    and 3.50 S at 10+6 respectively, above the MSR cut-set bounds.
+    """
+
     AUTO = 0
     CLAY_SHARED16 = 101
     SHARED16_R6 = 105
@@ -24,6 +33,14 @@ class Profile(IntEnum):
     TRANSPOSE_FLAT_T16 = 230
     LRC_MR_SUMRANK = 300
     LRC_CAUCHY_OPT = 301
+
+
+class IntegrityScheme(IntEnum):
+    """C integrity scheme identifiers. Range schemes apply to repair only."""
+
+    STRIPE_SHA256 = _ffi.LYNX_STRIPE_SHA256
+    LEAF_SHA256 = _ffi.LYNX_LEAF_SHA256
+    HELPER_AND_TARGET_SHA256 = _ffi.LYNX_HELPER_AND_TARGET_SHA256
 
 
 class Layout(IntEnum):
@@ -260,6 +277,8 @@ class IoInfo:
 
 @dataclass(frozen=True)
 class StripeAuth:
+    """V2 commitment to ordered data shard digests for this stripe and generation."""
+
     stripe_id: int
     generation: int
     expected_digest: bytes
@@ -268,7 +287,7 @@ class StripeAuth:
         if len(self.expected_digest) != _ffi.LYNX_HASH_BYTES:
             raise ValueError("expected_digest must be 32 bytes")
         a = _ffi.LynxIntegrity()
-        a.scheme = _ffi.LYNX_STRIPE_SHA256
+        a.scheme = IntegrityScheme.STRIPE_SHA256
         a.stripe_id = _check_u64("StripeAuth.stripe_id", self.stripe_id)
         a.generation = _check_u64("StripeAuth.generation", self.generation)
         a.expected_digest.bytes[:] = self.expected_digest

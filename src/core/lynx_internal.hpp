@@ -145,11 +145,6 @@ extern const Gf8NibbleTables kGf8Tables;
 /*               For GF(2^16) routines, `bytes` is the buffer byte length     */
 /*               (processing `bytes & ~size_t(1)` bytes = `bytes / 2` elems;  */
 /*               any trailing odd byte is neither read nor written).          */
-/*   - GF(2^32): Artin-Schreier tower GF(2^16)[v] / (v^2 + v + 0x2000):       */
-/*               * gf32_split_matvec operates on `num_blocks` consecutive     */
-/*                 split-plane blocks `[lo16(plane_bytes) | hi16(plane_bytes)]`*/
-/*                 (each half processes `plane_bytes & ~size_t(1)` bytes;     */
-/*                 stride between blocks is `2 * plane_bytes`).               */
 /*                                                                            */
 /* Aliasing & sparse-column preconditions (identical across all 7 ISAs):      */
 /*   - xor_acc, xor_diff, gf8_mul, gf8_muladd, gf8_muladd_2way,               */
@@ -159,14 +154,13 @@ extern const Gf8NibbleTables kGf8Tables;
 /*     (dst == srcs[0]) is permitted; for src_count >= 2, dst MUST NOT        */
 /*     overlap any srcs[0..src_count) (all ISAs accumulate in 8-source chunks */
 /*     that mutate dst between chunks).                                       */
-/*   - gf8_matvec, gf16_matvec, gf8_lincomb, gf16_lincomb,                    */
-/*     gf8_mul_add_batch, gf16_mul_add_batch,                                 */
-/*     gf32_split_matvec: all outputs[0..rows) (or dst for *_lincomb) MUST be */
-/*     pairwise disjoint, disjoint from all referenced inputs[0..cols) /      */
+/*   - gf8_matvec, gf16_matvec, gf8_lincomb, gf8_mul_add_batch and           */
+/*     gf16_mul_add_batch: all outputs[0..rows) (or dst for gf8_lincomb)     */
+/*     MUST be pairwise disjoint, disjoint from all referenced inputs /      */
 /*     srcs[0..src_count), AND disjoint from live metadata storage (selected  */
 /*     KernelTable, matrix, coeffs, inputs/srcs, outputs). Disjointness       */
 /*     applies across the full supplied byte span (including trailing         */
-/*     sub-symbol bytes on gf16_*, gf32_*, and gf32_split_matvec) so trailing */
+/*     sub-symbol bytes on gf16_*) so trailing                               */
 /*     bytes are never overwritten by another output. Any column `c` / source */
 /*     `k` whose coefficient(s) are all zero (`coeffs[k] == 0` or             */
 /*     `matrix[r*cols + c] == 0` for all 0 <= r < rows) is NEVER dereferenced */
@@ -501,7 +495,7 @@ struct KernelTable {
     e16_aos_unary_fn      e16_mul_gamma_aos;
     e16_aos_unary_fn      e16_mul_gamma_inv_aos;
     e16_aos_unary_fn      e16_mul_z_inv_aos;
-    /* Sprint 2B L12 non-GFNI order-15 subfield transform (15-scale / 19-scale) & L8 136-prod prep. */
+    /* Fuse local XOR parities and GF(256) global parity rows in one data pass. */
     void (*gf8_lrc_fused_encode)(
         const uint8_t*        matrix,
         std::size_t           rows,

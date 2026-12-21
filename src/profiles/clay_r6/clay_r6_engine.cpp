@@ -5164,7 +5164,7 @@ void clay_r6_split_flat64_sizes(
         *out_L4 = 0u;
         return;
     }
-    /* Prefer 4 KiB L4 when >= 64 KiB and (S - 16 KiB) is divisible by 6 * 256 B: */
+    /* Prefer 4 KiB L4 when S >= 17,920 B and (S - 16 KiB) is divisible by 6 * 256 B. */
     if (shard_bytes >= (4u * 4096u + 6u * 256u) &&
         ((shard_bytes - 4u * 4096u) % (6u * 256u)) == 0u) {
         *out_L4 = 4096u;

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import pickle
+import struct
 import threading
 import unittest
 
 import lynx
+from lynx import _ffi
 
 
 def make_shard(seed: int, n: int) -> bytearray:
@@ -76,6 +79,19 @@ class TestLynxBindings(unittest.TestCase):
                 self.assertEqual(cor.errors, 1)
                 self.assertIn(corrupt_node, cor.error_nodes)
                 self.assertEqual(corrupted, shards)
+
+    def test_stripe_v2_vector(self) -> None:
+        with lynx.Plan(lynx.Config.clay4(6, 1024)) as plan:
+            data = [bytes([i]) * 1024 for i in range(6)]
+            meta = plan.info().wire_hash + struct.pack("<QQ", 42, 7)
+            hashes = [
+                hashlib.sha256(_ffi.LYNX_SHARD_DIGEST_DOMAIN + b"\0" + meta + struct.pack("<I", i) + d).digest()
+                for i, d in enumerate(data)
+            ]
+            root = hashlib.sha256(_ffi.LYNX_STRIPE_DIGEST_DOMAIN + b"\0" + meta + b"".join(hashes))
+            self.assertEqual(root.hexdigest(), "d22542798fb20b8f3f992368a3cdb8cdd41a9be59cab5f331ca52727c01901f2")
+            self.assertEqual(plan.stripe_digest(data, 42, 7), root.digest())
+            self.assertEqual(lynx.IntegrityScheme.HELPER_AND_TARGET_SHA256, 3)
 
     def test_abi_and_helpers(self) -> None:
         self.assertEqual(lynx.abi_version(), lynx.LYNX_ABI_VERSION)

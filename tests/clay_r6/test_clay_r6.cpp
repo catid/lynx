@@ -3334,18 +3334,17 @@ void test_exhaustive_all_mothers_mds_certificate() {
                 grand_total, wide_841744, ghex);
     REQUIRE(std::strcmp(ghex, kExpectedGlobalMdsCertSha256) == 0);
 
-    /*
-     * R3-B2: Exhaustive all-width FLAT64_R6 k = 6..16 certification (244,365 / 244,365 patterns,
-     * including all 225,709 / 225,709 ASR-RS k = 11..16 patterns with 0 singular supports).
-     */
+    // Certify each width's actual systematic matrix and both component twists.
+    // A mother-code check alone misses changes to the intermediate ASR-RS matrices.
     lynx_internal::integrity::Sha256Ctx allw_sha{};
     lynx_internal::integrity::sha256_init(&allw_sha);
     std::size_t allw_total = 0u;
     std::size_t allw_11_16 = 0u;
-    const std::size_t kExpectedFlat64ByK[11] = {
-        924u, 1716u, 3003u, 5005u, 8008u, 12376u, 18564u, 27132u, 38760u, 54264u, 74613u
+    constexpr std::size_t kExpectedFlat64ByK[] = {
+        924u, 1716u, 3003u, 5005u, 8008u, 12376u, 18564u, 27132u, 38760u, 54264u, 74613u,
+        100947u, 134596u, 177100u, 230230u, 296010u, 376740u, 475020u, 593775u
     };
-    for (uint32_t k = 6u; k <= 16u; ++k) {
+    for (uint32_t k = 6u; k <= 24u; ++k) {
         const uint32_t n = k + 6u;
         const lynx_config_t cfg = lynx::flat6(k, 32768u);
         lynx_info_t info = lynx_info_t{};
@@ -3353,6 +3352,7 @@ void test_exhaustive_all_mothers_mds_certificate() {
         lynx_clay_r6::ClayR6EnginePlan eplan{};
         REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg, LYNX_ISA_AUTO, info.wire_hash, &eplan) == LYNX_SUCCESS);
 
+        REQUIRE(eplan.k == k && eplan.n == n && eplan.symbol_bytes == (k <= 16u ? 2u : 4u));
         std::vector<uint32_t> pats;
         pats.reserve(kExpectedFlat64ByK[k - 6u] * 6u);
         for (uint32_t e0 = 0u; e0 + 5u < n; ++e0)
@@ -3405,22 +3405,31 @@ void test_exhaustive_all_mothers_mds_certificate() {
             lynx_internal::integrity::sha256_update(&allw_sha, rec, sizeof(rec));
         }
         allw_total += total;
-        if (k >= 11u) allw_11_16 += total;
-    }
-    REQUIRE(allw_11_16 == 225709u);
-    REQUIRE(allw_total == 244365u);
+        if (k >= 11u && k <= 16u) allw_11_16 += total;
+        if (k != 16u && k != 24u) continue;
 
-    uint8_t amd[32]{};
-    lynx_internal::integrity::sha256_final(&allw_sha, amd);
-    char ahex[65]{};
-    for (uint32_t b_i = 0u; b_i < 32u; ++b_i) {
-        std::snprintf(&ahex[2u * b_i], 3u, "%02x", amd[b_i]);
+        // Keep the original E2 certificate independent of the new E4 sweep.
+        if (k == 16u) {
+            REQUIRE(allw_11_16 == 225709u);
+            REQUIRE(allw_total == 244365u);
+        } else {
+            REQUIRE(allw_total == 2384418u);
+        }
+        uint8_t amd[32]{};
+        lynx_internal::integrity::sha256_final(&allw_sha, amd);
+        char ahex[65]{};
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            std::snprintf(&ahex[2u * i], 3u, "%02x", amd[i]);
+        }
+        const char* expected = k == 16u
+            ? "19b8c31bfdd7be0f9237df10432ddfbf490cf1d7d8966b262781ecee56a7dcff"
+            : "a388f389acaafd7b82e7c79b6b819c0f26b313355b75c50e2ceec826c518a223";
+        std::printf("  [MDS-CERT] FLAT64 k=%u..%u VERIFIED (%zu full-rank, 0 singular) | cert_sha256=%s\n",
+                    k == 16u ? 6u : 17u, k, allw_total, ahex);
+        REQUIRE(std::strcmp(ahex, expected) == 0);
+        lynx_internal::integrity::sha256_init(&allw_sha);
+        allw_total = 0u;
     }
-    static constexpr const char* kExpectedAllWidthFlat64CertSha256 =
-        "19b8c31bfdd7be0f9237df10432ddfbf490cf1d7d8966b262781ecee56a7dcff";
-    std::printf("  [MDS-CERT] FLAT64 ALL-WIDTH k=6..16 VERIFIED (%zu total, %zu k=11..16) | cert_sha256=%s\n",
-                allw_total, allw_11_16, ahex);
-    REQUIRE(std::strcmp(ahex, kExpectedAllWidthFlat64CertSha256) == 0);
 }
 
 

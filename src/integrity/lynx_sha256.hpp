@@ -1,6 +1,6 @@
 /*
- * lynx_sha256.hpp — Portable Zero-SIMD FIPS 180-4 SHA-256 &
- * Atomic Verify-Then-Commit (VTC) Integrity Engine.
+ * lynx_sha256.hpp — FIPS 180-4 SHA-256 with scalar, SIMD multi-buffer,
+ * x86 SHA-NI and ARMv8 SHA2 backends for Verify-Then-Commit (VTC).
  *
  * Strictly zero inline definitions or templates in this header so every
  * library TU emits 0 .text COMDAT groups and 0 WEAK/UNIQUE FUNC symbols at -O0.
@@ -51,7 +51,7 @@ using ParityVerifyFn = LynxResult (*)(
     std::size_t      n,
     std::size_t      shard_bytes) noexcept;
 
-/* Core portable SHA-256 primitives (strictly BASELINE ISA, 0 SIMD, 0 SHA-NI). */
+/* Streaming SHA-256 with runtime dispatch and a portable scalar fallback. */
 void sha256_init(Sha256Ctx* ctx) noexcept;
 bool sha256_update_checked(Sha256Ctx* ctx, const void* data, std::size_t len) noexcept;
 bool sha256_final_checked(Sha256Ctx* ctx, uint8_t out[LYNX_HASH_BYTES]) noexcept;

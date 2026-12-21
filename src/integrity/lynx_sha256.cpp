@@ -1,9 +1,8 @@
 /*
- * lynx_sha256.cpp — Strictly Baseline Portable FIPS 180-4 SHA-256 &
- * Atomic Verify-Then-Commit (VTC) Integrity Engine.
- *
- * Zero SIMD, zero SHA-NI/MOVBE/BMI/POPCNT, zero hidden malloc,
- * zero COMDATs, zero .init_array.
+ * lynx_sha256.cpp — FIPS 180-4 SHA-256 and Verify-Then-Commit (VTC).
+ * This baseline TU provides scalar compression and runtime dispatch to
+ * isolated SIMD multi-buffer, x86 SHA-NI and ARMv8 SHA2 implementations.
+ * No hidden allocations, COMDATs or .init_array entries.
  */
 
 #define LYNX_ENFORCE_BASELINE_TU 1

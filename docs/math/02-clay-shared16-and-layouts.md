@@ -37,7 +37,7 @@ Because $`T_c`$ is self-inverse and requires only one field multiply and three X
 
 The classical all-helper Coupled-Layer (CLAY) construction ([Vajha et al., FAST '18](05-vtc-integrity-and-references.md#ref-clay2018)) assigns each group of $`q = r`$ nodes its own base-$`q`$ digit dimension, causing sub-packetization $`\alpha = q^t`$ ($`t = \lceil (k + r) / r \rceil`$) to grow to $`\alpha = 4^5 = 1024`$ on `16+4` (`1 KiB` subpackets on `1 MiB` shards).
 
-**`LYNX_CLAY_SHARED16` (`Profile 101`, `src/profiles/clay/clay_engine.cpp`, `clay_reference.cpp`)** bounds sub-packetization by fixing parity count **$`q = r = 4`$** and **$`\alpha = 4^2 = 16`$** across all five wire-supported geometries $`k \in \{6, 10, 12, 16, 20\}`$:
+**`LYNX_PROFILE_CLAY_SHARED16` (`Profile 101`, `src/profiles/clay/clay_engine.cpp`, `clay_reference.cpp`)** is a reduced-subpacketization coupled-layer MDS code with parity count **$`q = r = 4`$** and **$`\alpha = 4^2 = 16`$** across all five wire-supported geometries $`k \in \{6, 10, 12, 16, 20\}`$:
 
 ### Mother-Code Coordinates & Shortening
 
@@ -90,7 +90,28 @@ Across all five wire-supported geometries (assuming sector-aligned shard bases a
 | **`20+4`** | `6` | `2` | `7.25 S` | **`2.76×`** | `2.76×` |
 
 > [!IMPORTANT]
-> **Why `Shared16` wins on real `4 KiB` drives:** Logically, `16+4` classical all-helper CLAY reaches the MSR cut-set volume $`4.75 S`$ (`3.37×`), whereas `Shared16` reads $`5.95 S`$ (`2.69×`). On the `1 MiB` linear-LSB in-tree reference (`ceph_clay_is_repair_msb`, $`\alpha = 1024, L = 1\text{ KiB}`$), sub-sector overread reduces planned `4 KiB` cut to `2.11×` mean / `0.84×` worst-target with up to `64` disjoint extents per helper (and `20 MiB` full-stripe reference buffer footprint; the balanced in-tree reference `clay_balanced_c4_c5` reaches `2.13×` mean / `1.83×` worst-target at `1 MiB`, still with `64` extents). `Shared16` keeps $`4096 \mid L`$ for every $`65536 \mid S_{\mathrm{eff}}`$, achieving **`2.69×` mean / `2.56×` worst-target planned `4 KiB` cut** in **`≤ 2` extents per helper** (under `Shared-Rotate`, pre-split) and **`152.6 KiB`** measured single-worker encode plan + workspace (excluding stripe payload; public repair workspace adds target/input staging).
+> **Why `Shared16` wins on real `4 KiB` drives:** Logically, `16+4` classical all-helper CLAY reaches the MSR cut-set volume $`4.75 S`$ (`3.37×`), whereas `Shared16` averages $`5.95 S`$ uniformly over all targets (`2.69×`). On the `1 MiB` linear-LSB in-tree reference (`ceph_clay_is_repair_msb`, $`\alpha = 1024, L = 1\text{ KiB}`$), sub-sector overread reduces planned `4 KiB` cut to `2.11×` mean / `0.84×` worst-target with up to `64` disjoint extents per helper (and `20 MiB` full-stripe reference buffer footprint; the balanced in-tree reference `clay_balanced_c4_c5` reaches `2.13×` mean / `1.83×` worst-target at `1 MiB`, still with `64` extents). `Shared16` keeps $`4096 \mid L`$ for every $`65536 \mid S_{\mathrm{eff}}`$, achieving **`2.69×` mean / `2.56×` worst-target planned `4 KiB` cut** in **`≤ 2` extents per helper** (under `Shared-Rotate`, pre-split) with **`158.5625 KiB`** of plan and encode workspace on `16+4`. Repair has separate staging requirements.
+
+### Direct-shard encode memory
+
+**Plan + Enc WS** (Live Mem) is `lynx_describe`’s `info.plan_bytes` plus `need.workspace_bytes` from `lynx_requirements` with `LYNX_OP_ENCODE`, `workers=1` and `descriptors=0`. The `LYNX_2.0` Release library returned identical byte counts at **256 KiB and 1 MiB** per shard with automatic ISA selection. These totals exclude shard buffers and repair storage.
+
+| Profile | Geometry | Plan (B) | Enc WS (B) | Total (B) | Total (KiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| 101 | `6+4` | 4,096 | 157,824 | 161,920 | 158.125 |
+| 101 | `10+4` | 4,096 | 158,016 | 162,112 | 158.3125 |
+| 101 | `12+4` | 4,096 | 158,080 | 162,176 | 158.375 |
+| 101 | `16+4` | 4,096 | 158,272 | 162,368 | 158.5625 |
+| 101 | `20+4` | 4,096 | 158,464 | 162,560 | 158.75 |
+| 105 | `10+6` | 8,192 | 1,182,400 | 1,190,592 | 1162.6875 |
+| 106 | `10+6` | 8,192 | 39,104 | 47,296 | 46.1875 |
+| 106 | `24+6` | 8,192 | 39,808 | 48,000 | 46.875 |
+| 230 | `64+16` | 8,192 | 401,600 | 409,792 | 400.1875 |
+| 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
+| 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
+| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
 
 ---
 
@@ -99,7 +120,7 @@ Across all five wire-supported geometries (assuming sector-aligned shard bases a
 A physical layout assigns each helper $`h`$ a bijection $`\pi_h : \{0, \dots, 15\} \to \{0, \dots, 15\}`$ mapping logical plane $`z`$ to physical slot $`p = \pi_h(z)`$ (`shared_rotate_l2p`), with inverse $`z = \pi_h^{-1}(p)`$ (`shared_rotate_p2l`) giving the logical plane stored at physical slot $`p`$ (`src/profiles/clay/clay_layouts.cpp`). Re-indexing planes leaves the algebraic code unchanged while controlling helper extent count $`R`$:
 
 1. **`LYNX_LAYOUT_LINEAR` (`layout = 1`):** Identity permutation $`p = z`$. Helpers selecting digit $`1`$ ($`z_1 = j`$) read `1` contiguous run of 4 planes, while helpers selecting digit $`0`$ ($`z_0 = j`$) read `4` disjoint runs of 1 plane (`R <= 4`).
-2. **`LYNX_SHARED_ROTATE` (`layout = 7`, default via `LYNX_LAYOUT_AUTO`):** Uses a 16-entry quaternary Gray base sequence $`(d_0[p], d_1[p])`$ indexed by **physical slot** $`p = 0, \dots, 15`$. For mother node $`m_h = 4 g_h + j_h`$, table index $`\mathrm{tid} = ((g_h \bmod 2) \ll 2) \mid j_h`$ rotates the first Gray digit by $`+j_h \bmod 4`$ and swaps $`(z_0, z_1)`$ for odd groups $`g_h`$:
+2. **`LYNX_LAYOUT_SHARED_ROTATE` (`layout = 7`, default via `LYNX_LAYOUT_AUTO`):** Uses a 16-entry quaternary Gray base sequence $`(d_0[p], d_1[p])`$ indexed by **physical slot** $`p = 0, \dots, 15`$. For mother node $`m_h = 4 g_h + j_h`$, table index $`\mathrm{tid} = ((g_h \bmod 2) \ll 2) \mid j_h`$ rotates the first Gray digit by $`+j_h \bmod 4`$ and swaps $`(z_0, z_1)`$ for odd groups $`g_h`$:
 
 ```math
 a_r = (d_0[p] + j_h) \bmod 4, \qquad

@@ -30,7 +30,10 @@ pub const LYNX_WIRE_MAGIC: &[u8] = b"LYNX";
 pub const LYNX_WIRE_MAGIC_BYTES: usize = 4;
 pub const LYNX_ZERO: u32 = 0xffffffff;
 pub const LYNX_EC_MAX_RADIUS: u32 = 0xffffffff;
-pub const LYNX_STRIPE_DIGEST_DOMAIN: &[u8] = b"LYNX-STRIPE-V1";
+// Domain labels omit the terminating NUL. The C preimage lengths include it.
+pub const LYNX_STRIPE_DIGEST_DOMAIN: &[u8] = b"LYNX-STRIPE-V2";
+pub const LYNX_SHARD_DIGEST_DOMAIN: &[u8] = b"LYNX-SHARD-V2";
+pub const LYNX_SHARD_DIGEST_DOMAIN_BYTES: usize = 14;
 pub const LYNX_STRIPE_DIGEST_DOMAIN_BYTES: usize = 15;
 pub const LYNX_LEAF_DIGEST_DOMAIN: &[u8] = b"LYNX-LEAF-V1";
 pub const LYNX_LEAF_DIGEST_DOMAIN_BYTES: usize = 13;
@@ -151,6 +154,7 @@ pub const LYNX_REQUIRE_LEAVES: u32 = 2;
 
 pub const LYNX_STRIPE_SHA256: u32 = 1;
 pub const LYNX_LEAF_SHA256: u32 = 2;
+pub const LYNX_HELPER_AND_TARGET_SHA256: u32 = 3;
 
 pub const LYNX_EC_BOUNDED_DISTANCE: u32 = 0;
 pub const LYNX_EC_AUTH_PMDS: u32 = 2;

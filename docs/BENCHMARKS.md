@@ -2,7 +2,7 @@
 
 > **Navigation:** [Overview](../README.md) · [Math in 5 Minutes](../math.md) · [Mathematical Details](../math_details.md) · [Ch. 6: r = 6 Exact-MDS](math/06-clay-r6-exact-mds.md) · [Harness & Lockfile](../bench/README.md) · [Lean 4 Proofs](../proofs/transposed_parity_mds/README.md)
 
-All numbers below are taken strictly from pinned **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `GCC 13.3 -O3 -DNDEBUG`, PGO OFF, `performance` governor, `0` Lynx hot-path allocations, `100%` bit-exact KAT verification) CSVs stored under `results/`. Cold-DRAM runs rotate through working-set rings exceeding `4 × LLC` and are never mixed with warm-cache runs.
+Throughput measurements come from pinned **AMD Ryzen Threadripper 9980X** (`AVX-512+GFNI`, `GCC 13.3 -O3 -DNDEBUG`, PGO OFF, `performance` governor, `0` Lynx hot-path allocations, `100%` bit-exact KAT verification) CSVs stored under `results/`. Cold-DRAM runs rotate through working-set rings exceeding `4 × LLC` and are never mixed with warm-cache runs.
 
 ---
 
@@ -11,6 +11,16 @@ All numbers below are taken strictly from pinned **AMD Ryzen Threadripper 9980X*
 Sources: [`results/lynx_10plus6_shootout_9980x_r6.csv`](../results/lynx_10plus6_shootout_9980x_r6.csv) (`1T`, `384` rows) and [`results/lynx_10plus6_8t_9980x_r6.csv`](../results/lynx_10plus6_8t_9980x_r6.csv) (`8T`, `240` rows), comparing **`FLAT64_R6` (`106`)** and **`SHARED16_R6` (`105`)** against `512`-bit **Intel ISA-L `v2.32.1`** (`max(best_chunked, unchunked)` for `1T`; `isal_rs_8t_best` for `8T`) and **Cheetah RS** (`AVX-512+GFNI`, `max(auto, direct)`).
 
 ![Lynx r = 6 10+6 Cold-DRAM Shootout](charts/lynx_r6_shootout.png)
+
+**How to read the rates.** The R6 tables report CPU goodput $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$ in decimal GB/s, counting the full data stripe even when only $`e`$ shards are missing. Reconstructed-byte throughput is $`e S / t`$, so the `10+6` one-loss CPU result of `56.24 GB/s` corresponds to `5.624 GB/s` of reconstructed bytes before transfer. The network columns give a **serialized CPU-plus-link estimate** in decimal MB/s,
+
+```math
+G_{\mathrm{rebuild}} = \frac{e S}{t_{\mathrm{CPU}} + B_{\mathrm{read}}/R}.
+```
+
+The model adds measured CPU time to the time to transfer all helper bytes $`B_{\mathrm{read}}`$ at $`R`$ bytes/s, with no overlap. The `8T` GB/s column remains CPU goodput. The core comparison in §3 uses the separate target-byte repair metric.
+
+**Flat64 single-data targets.** With `10+6` and `1 MiB` shards, the `4 KiB` device schedules span **649–859 sectors**. The uniform mean is **815.8 sectors** ($`3.1867 S`$). The measured node-0 case is tied for worst at **859**. One $`L_4=4\text{ KiB}`$ plane is **0.390625%** of the shard. The four-plane component $`4L_4=16\text{ KiB}`$ is **1.5625%**. Parity targets read all 2,560 sectors.
 
 ### 1.1 Single-Thread (`1T`) Cold DRAM CPU Goodput & Physical `4 KiB` Sectors (`10+6`)
 
@@ -58,7 +68,7 @@ Sources: [`results/lynx_10plus6_shootout_9980x_r6.csv`](../results/lynx_10plus6_
 
 Source: [`results/lynx_r6_multigeom_9980x.csv`](../results/lynx_r6_multigeom_9980x.csv) (`420` rows, `100%` KAT PASS, cold DRAM at `S = 1 MiB`):
 
-![Lynx r = 6 Pipelined Network Rebuild and Multi-Geometry Scaling](charts/lynx_r6_network_and_multigeom.png)
+![Lynx r = 6 Estimated Network Rebuild and Multi-Geometry Scaling](charts/lynx_r6_network_and_multigeom.png)
 
 | Geometry & Profile | `4K` Sectors: 1L Data / 1L Par / 2L | `1T` Cold: 1L Data / 1L Par / 2L (GB/s) | `8T` Cold: Enc / 1L Data / 2L (GB/s) | `8T` Cold: 1L Par / 6L Dec (GB/s) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -76,16 +86,37 @@ Source: [`results/lynx_r6_multigeom_9980x.csv`](../results/lynx_r6_multigeom_998
 
 Source: unified [`results/summary/`](../results/summary/) (`run_id = lynx_v1_f1d866d_9980x`, pinned `1T`, `AVX-512+GFNI` vs. `512`-bit Intel ISA-L `v2.32.1`, Cheetah RS, and Leopard2, verified [`results/provenance_manifest.json`](../results/provenance_manifest.json), `0` hot allocs).
 
-### 3.1 Lynx Core 4-Winner Matrix (`AVX-512+GFNI`, `1T`)
+### 3.1 Core profiles (`AVX-512+GFNI`, `1T`)
 
-| Stripe & Profile | Regime / Shard | Planned `4 KiB` Cut (Extents) | 1-Disk Repair (Cold / Warm) | Encode (Cold / Warm) | Plan + Enc WS |
+| Stripe & Profile | Regime / Shard | Planned `4 KiB` Cut (Extents) | 1-Disk Repair (Cold / Warm) | Encode (Cold / Warm) | Plan + Enc WS (B) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`10+4` `Clay101` (`101`)** | `256 KiB` | **`2.57×`** (`<= 2` ext) | **4.85** / **14.91 GB/s** | 16.94 / **44.74 GB/s** | `152.6 KiB` |
-| **`16+4` `Clay101` (`101`)** | `1 MiB` / `256K` | **`2.69×`** (`<= 2` ext) | **3.34** (`1M`) / **9.98** (`256K`) | 20.81 (`1M`) / **46.62** (`256K`) | `152.6 KiB` |
-| **`64+16` `Flat-T16` (`230`)** | `256 KiB` / `64K` | **`7.37×`** (`1` ext) | **2.54** (`256K`) / **4.31** (`64K`) | 14.30 (`256K`) / **30.63** (`64K`) | `390.2 KiB` |
-| **`(12,2,2)` `LRC300` / `301`** | `256 KiB` | **`1.78×`** mean (`1` ext) | **7.69 / 7.49** (cold) · **21.31 / 21.23** (warm) | **29.74 / 29.82** (cold) · **94.87 / 95.71** (warm) | `263.8 KiB` |
-| **`(16,2,4)` `LRC300` / `301`** | `256 KiB` | **`1.69×`** mean (`1` ext) | **5.37 / 5.42** (cold) · **17.95 / 17.96** (warm) | 22.10 / **24.12** (cold) · 39.87 / **61.18** (warm) | `263.8 KiB` |
-| **`(32,4,4)` `LRC300` (`300`)** | `256 KiB` | **`3.08×`** mean (`1` ext) | **5.36** (cold) / **17.88** (warm) | **22.20** (cold) / **38.92** (warm) | `263.8 KiB` |
+| **`10+4` `Clay101` (`101`)** | `256 KiB` | **`2.57×`** (`<= 2` ext) | **4.85** / **14.91 GB/s** | 16.94 / **44.74 GB/s** | `162,112` |
+| **`16+4` `Clay101` (`101`)** | `1 MiB` / `256K` | **`2.69×`** (`<= 2` ext) | **3.34** (`1M`) / **9.98** (`256K`) | 20.81 (`1M`) / **46.62** (`256K`) | `162,368` |
+| **`64+16` `Flat-T16` (`230`)** | `256 KiB` / `64K` | **`7.37×`** (`1` ext) | **2.54** (`256K`) / **4.31** (`64K`) | 14.30 (`256K`) / **30.63** (`64K`) | `409,792` |
+| **`(12,2,2)` `LRC300` / `301`** | `256 KiB` | **`1.78×`** mean (`1` ext) | **7.69 / 7.49** (cold) · **21.31 / 21.23** (warm) | **29.74 / 29.82** (cold) · **94.87 / 95.71** (warm) | `6,400` |
+| **`(16,2,4)` `LRC300` / `301`** | `256 KiB` | **`1.69×`** mean (`1` ext) | **5.37 / 5.42** (cold) · **17.95 / 17.96** (warm) | 22.10 / **24.12** (cold) · 39.87 / **61.18** (warm) | `25,152 / 6,720` |
+| **`(32,4,4)` `LRC300` (`300`)** | `256 KiB` | **`3.08×`** mean (`1` ext) | **5.36** (cold) / **17.88** (warm) | **22.20** (cold) / **38.92** (warm) | `25,984` |
+
+### Direct-shard encode memory
+
+**Plan + Enc WS** (Live Mem) is `lynx_describe`’s `info.plan_bytes` plus `need.workspace_bytes` from `lynx_requirements` with `LYNX_OP_ENCODE`, `workers=1` and `descriptors=0`. The `LYNX_2.0` Release library returned identical byte counts at **256 KiB and 1 MiB** per shard with automatic ISA selection. These totals exclude shard buffers and repair storage.
+
+| Profile | Geometry | Plan (B) | Enc WS (B) | Total (B) | Total (KiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| 101 | `6+4` | 4,096 | 157,824 | 161,920 | 158.125 |
+| 101 | `10+4` | 4,096 | 158,016 | 162,112 | 158.3125 |
+| 101 | `12+4` | 4,096 | 158,080 | 162,176 | 158.375 |
+| 101 | `16+4` | 4,096 | 158,272 | 162,368 | 158.5625 |
+| 101 | `20+4` | 4,096 | 158,464 | 162,560 | 158.75 |
+| 105 | `10+6` | 8,192 | 1,182,400 | 1,190,592 | 1162.6875 |
+| 106 | `10+6` | 8,192 | 39,104 | 47,296 | 46.1875 |
+| 106 | `24+6` | 8,192 | 39,808 | 48,000 | 46.875 |
+| 230 | `64+16` | 8,192 | 401,600 | 409,792 | 400.1875 |
+| 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
+| 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
+| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
 
 ### 3.2 `512`-Bit ISA-L In-Tree & External Official SIMD Competitors (`1T`, `S = 256 KiB`, Warm)
 

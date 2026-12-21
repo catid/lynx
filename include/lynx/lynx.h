@@ -118,6 +118,12 @@ enum {
     LYNX_BAD_STATE                 = -26
 };
 
+/* Six persistent profiles. AUTO selects a supported profile at configuration time.
+ * Family 1: 101 (k = 6, 10, 12, 16, 20), 105 (6..18), 106 (6..24).
+ * Family 2: 230 (64+16). Family 3: 300 (MR Sum-Rank), 301 (Cauchy).
+ * 101 and 105 are reduced-subpacketization coupled-layer MDS codes.
+ * Uniform single-target means are 5.95 S at 16+4 and 3.50 S at 10+6,
+ * respectively, above the corresponding all-helper MSR cut-set bounds. */
 enum { LYNX_CODE_CLAY = 1, LYNX_CODE_WIDE = 2, LYNX_CODE_LRC = 3 };
 enum {
     LYNX_PROFILE_AUTO = 0,
@@ -336,7 +342,7 @@ typedef struct lynx_plane_extent_t {
 } lynx_plane_extent_t;
 
 typedef struct lynx_io_policy_t {
-    uint32_t policy; /* NULL policy or EXACT selects byte alignment */
+    uint32_t policy; /* NULL or EXACT uses base alignment 1; region offset_align still applies */
     uint32_t sector_bytes; /* DEVICE defaults to 4096, capped by shard alignment */
     uint32_t max_extents_per_helper;
     uint32_t reserved;
@@ -539,6 +545,11 @@ LYNX_API LynxResult  LYNX_CALL lynx_recommend_profile(
 
 LYNX_API LynxResult LYNX_CALL lynx_describe(const lynx_config_t *cfg, lynx_isa_t isa, lynx_info_t *out);
 LYNX_API LynxResult LYNX_CALL lynx_inspect_wire(const lynx_wire_t *wire, lynx_isa_t isa, lynx_info_t *out);
+/* For a resolved profile, pad to b * ceil(max(requested_bytes, m) / b).
+ * (m = min_shard_bytes, b = shard_multiple), in bytes:
+ * 101 (1024,1024), 105 (2048,2048), 106 (4096,512), 230 (1024,1024),
+ * 300 and 301 (64,64). For 106, subpacket_bytes is gcd(L6,L4), not b.
+ * This query does not modify the config or pad the caller's buffers. */
 LYNX_API LynxResult LYNX_CALL lynx_round_shard_bytes(
     const lynx_config_t *cfg, uint64_t requested_bytes, uint64_t *out_rounded_bytes);
 

@@ -54,7 +54,13 @@ fn check(rc: sys::LynxResult) -> Result<()> {
     }
 }
 
-/// Lynx codec profile selector.
+/// Six production profiles use byte grids (minimum m, multiple b).
+/// 101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
+/// 300 and 301 (64, 64). Pad to b * ceil(max(requested, m) / b).
+/// For Flat64 (106) the plane quantum is gcd(L6, L4).
+/// Clay101 (k = 6, 10, 12, 16, 20) and Shared16 R6 use reduced-subpacketization
+/// coupled-layer MDS. Uniform single-target reads average 5.95 S at 16+4
+/// and 3.50 S at 10+6 respectively, above the MSR cut-set bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile(pub u32);
 
@@ -411,7 +417,16 @@ pub struct IoInfo {
     pub binding_hash: Hash,
 }
 
-/// Full-stripe SHA-256 authentication context (`LYNX_STRIPE_SHA256`).
+/// C integrity scheme identifiers. Range schemes apply to repair via [`sys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum IntegrityScheme {
+    StripeSha256 = sys::LYNX_STRIPE_SHA256,
+    LeafSha256 = sys::LYNX_LEAF_SHA256,
+    HelperAndTargetSha256 = sys::LYNX_HELPER_AND_TARGET_SHA256,
+}
+
+/// Full-stripe V2 commitment to ordered, index-bound data shard digests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StripeAuth {
     pub stripe_id: u64,
@@ -423,7 +438,7 @@ impl StripeAuth {
     fn to_raw(self) -> sys::lynx_integrity_t {
         sys::lynx_integrity_t {
             reserved: 0,
-            scheme: sys::LYNX_STRIPE_SHA256,
+            scheme: IntegrityScheme::StripeSha256 as u32,
             stripe_id: self.stripe_id,
             generation: self.generation,
             expected_digest: self.expected_digest.to_raw(),
@@ -1502,6 +1517,26 @@ mod tests {
                 assert_eq!(corrupted, shards, "{name}: silent corruption not healed");
             }
         }
+    }
+
+    #[test]
+    fn stripe_v2_vector() {
+        let plan = Plan::new(&Config::clay4(6, 1024), Isa::Auto).unwrap();
+        let data: Vec<_> = (0..6u8).map(|i| vec![i; 1024]).collect();
+        let digest = plan
+            .stripe_digest(&data, 42, 7, &mut Workspace::new())
+            .unwrap();
+        assert_eq!(
+            digest.0,
+            [
+                0xd2, 0x25, 0x42, 0x79, 0x8f, 0xb2, 0x0b, 0x8f, 0x3f, 0x99, 0x23, 0x68, 0xa3, 0xcd,
+                0xb8, 0xcd, 0xd4, 0x1a, 0x9b, 0xe5, 0x9c, 0xab, 0x5f, 0x33, 0x1c, 0xa5, 0x27, 0x27,
+                0xc0, 0x19, 0x01, 0xf2,
+            ]
+        );
+        assert_eq!(sys::LYNX_STRIPE_DIGEST_DOMAIN, b"LYNX-STRIPE-V2");
+        assert_eq!(sys::LYNX_SHARD_DIGEST_DOMAIN, b"LYNX-SHARD-V2");
+        assert_eq!(IntegrityScheme::HelperAndTargetSha256 as u32, 3);
     }
 
     #[test]
