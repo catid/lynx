@@ -453,37 +453,7 @@ LYNX_NOINLINE void avx2_gf8_lincomb_nway_impl(
         const uint8_t* const s2 = (CNT > 2u) ? srcs[2] : s0;
         const uint8_t* const s3 = (CNT > 3u) ? srcs[3] : s0;
 
-        std::size_t i = 0u;
-        if constexpr (CNT <= 2u) {
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-        for (; i + 64u <= vec_end; i += 64u) {
-            __m256i va = avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)),       l0, h0, mask_0f);
-            __m256i vb = avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i + 32u)), l0, h0, mask_0f);
-            if constexpr (Acc) {
-                va = _mm256_xor_si256(va, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)));
-                vb = _mm256_xor_si256(vb, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i + 32u)));
-            }
-#if defined(__GNUC__) && !defined(__clang__)
-            if constexpr (CNT > 1u) __asm__("" : "+x"(va), "+x"(vb));
-#endif
-            if constexpr (CNT > 1u) {
-                va = _mm256_xor_si256(va, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i)),       l1, h1, mask_0f));
-                vb = _mm256_xor_si256(vb, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i + 32u)), l1, h1, mask_0f));
-            }
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),       va);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), vb);
-        }
-        }
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-        for (; i < vec_end; i += 32u) {
+        for (std::size_t i = 0u; i < vec_end; i += 32u) {
             __m256i v = avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)), l0, h0, mask_0f);
             if constexpr (Acc) v = _mm256_xor_si256(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)));
             if constexpr (CNT > 1u) v = _mm256_xor_si256(v, avx2_gf8_mul_vec256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + i)), l1, h1, mask_0f));
@@ -530,102 +500,6 @@ inline void avx2_gf8_lincomb_chunk(
 }
 
 /* Direct in-register 1-row x 1-col GF(2^16) pure AVX2 kernel (6 LUTs + mask + deint + 4 tmp = 12 YMMs, 0 spills). */
-template <bool Acc>
-LYNX_NOINLINE void avx2_gf8_lincomb_pair_1way(
-    uint8_t*       dst,
-    const uint8_t* a,
-    const uint8_t* b,
-    uint8_t        cf,
-    std::size_t    len) noexcept {
-    const std::size_t vec_end = len & ~std::size_t(31u);
-    if (vec_end > 0u) {
-        const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-        const __m256i l0 = avx2_load_lo256(cf);
-        const __m256i h0 = avx2_load_hi256(cf);
-        std::size_t i = 0u;
-        for (; i + 64u <= vec_end; i += 64u) {
-            const __m256i xa = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-            const __m256i xb = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 32u)),
-                                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 32u)));
-            __m256i va = avx2_gf8_mul_vec256(xa, l0, h0, mask_0f);
-            __m256i vb = avx2_gf8_mul_vec256(xb, l0, h0, mask_0f);
-            if constexpr (Acc) {
-                va = _mm256_xor_si256(va, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)));
-                vb = _mm256_xor_si256(vb, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i + 32u)));
-            }
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),       va);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 32u), vb);
-        }
-        for (; i < vec_end; i += 32u) {
-            const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-                                               _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-            __m256i v = avx2_gf8_mul_vec256(x, l0, h0, mask_0f);
-            if constexpr (Acc) v = _mm256_xor_si256(v, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), v);
-        }
-    }
-    for (std::size_t i = vec_end; i < len; ++i) {
-        const uint8_t p = avx2_gf8_scalar_byte(cf, static_cast<uint8_t>(a[i] ^ b[i]));
-        dst[i] = Acc ? static_cast<uint8_t>(dst[i] ^ p) : p;
-    }
-}
-
-template <bool Acc>
-LYNX_NOINLINE void avx2_gf16_row1_4col(
-    uint8_t*             acc_lo,
-    uint8_t*             acc_hi,
-    const uint8_t* const sp[4],
-    const uint16_t       cf[4],
-    std::size_t          vec_end) noexcept {
-    const __m256i mask_0f = _mm256_set1_epi8(0x0F);
-    const __m256i deint   = avx2_deint_mask256();
-    uint8_t kt[4][3];
-    for (uint32_t q = 0u; q < 4u; ++q) {
-        const uint8_t a0 = static_cast<uint8_t>(cf[q] & 0xFFu);
-        const uint8_t a1 = static_cast<uint8_t>((cf[q] >> 8u) & 0xFFu);
-        kt[q][0] = a0;
-        kt[q][1] = kGf8Tables.x20[a1];
-        kt[q][2] = static_cast<uint8_t>(a0 ^ a1);
-    }
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-    for (std::size_t i = 0u, li = 0u; i < vec_end; i += 64u, li += 32u) {
-        __m256i alo = Acc ? _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_lo + li)) : _mm256_setzero_si256();
-        __m256i ahi = Acc ? _mm256_load_si256(reinterpret_cast<const __m256i*>(acc_hi + li)) : _mm256_setzero_si256();
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#elif defined(__GNUC__)
-#pragma GCC unroll 1
-#endif
-        for (uint32_t q = 0u; q < 4u; ++q) {
-            uint32_t qi = q;
-#if defined(__GNUC__) || defined(__clang__)
-            __asm__ volatile("" : "+r"(qi));
-#endif
-            const uint8_t* const src = sp[qi] + i;
-            const __m256i s0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)), deint);
-            const __m256i s1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32u)), deint);
-            const __m256i x0 = _mm256_unpacklo_epi64(s0, s1);
-            const __m256i x1 = _mm256_unpackhi_epi64(s0, s1);
-            const uint8_t k0  = kt[qi][0];
-            const uint8_t k1b = kt[qi][1];
-            const uint8_t k01 = kt[qi][2];
-            const __m256i t0 = avx2_gf8_mul_vec256(x0, avx2_load_lo256(k0), avx2_load_hi256(k0), mask_0f);
-            alo = _mm256_xor_si256(alo, _mm256_xor_si256(t0, avx2_gf8_mul_vec256(x1, avx2_load_lo256(k1b), avx2_load_hi256(k1b), mask_0f)));
-            ahi = _mm256_xor_si256(ahi, _mm256_xor_si256(t0, avx2_gf8_mul_vec256(_mm256_xor_si256(x0, x1), avx2_load_lo256(k01), avx2_load_hi256(k01), mask_0f)));
-#if defined(__GNUC__) || defined(__clang__)
-            __asm__("" : "+x"(alo), "+x"(ahi));
-#endif
-        }
-        _mm256_store_si256(reinterpret_cast<__m256i*>(acc_lo + li), alo);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(acc_hi + li), ahi);
-    }
-}
-
 template <bool Acc>
 LYNX_NOINLINE void avx2_gf16_row1_1col(
     uint8_t*       acc_lo,
@@ -973,9 +847,9 @@ LYNX_NOINLINE void xor_multi_region_avx2(
     }
     std::size_t self_cnt = 0u;
     for (std::size_t k = 0u; k < src_count; ++k) {
-        if (srcs[k] == dst) ++self_cnt;
+        self_cnt += (srcs[k] == dst) ? 1u : 0u;
     }
-    if (self_cnt == 0u && src_count <= 8u) {
+    if (self_cnt == 0u && src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
         avx2_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
         return;
     }
@@ -1035,73 +909,6 @@ LYNX_NOINLINE void gf8_lincomb_avx2(
     }
     if ((ones_n | mul_n) == 0u) {
         if (!accumulate) std::memset(dst, 0, bytes);
-        return;
-    }
-    if (!has_self && src_count <= 32u) {
-        const uint8_t* one_s[32];
-        const uint8_t* pair_a[16], *pair_b[16];
-        uint8_t pair_c[16];
-        const uint8_t* sing_s[32];
-        uint8_t sing_c[32];
-        std::size_t oc = 0u, pc = 0u, sc = 0u;
-        uint32_t used = 0u;
-        for (std::size_t i = 0u; i < src_count; ++i) {
-            if (((used >> i) & 1u) != 0u) continue;
-            const uint8_t c = coeffs[i];
-            if (c == 0u) continue;
-            if (c == 1u) {
-                one_s[oc++] = srcs[i];
-                continue;
-            }
-            bool paired = false;
-            for (std::size_t j = i + 1u; j < src_count; ++j) {
-                if (((used >> j) & 1u) == 0u && coeffs[j] == c) {
-                    pair_a[pc] = srcs[i];
-                    pair_b[pc] = srcs[j];
-                    pair_c[pc] = c;
-                    ++pc;
-                    used |= (1u << j);
-                    paired = true;
-                    break;
-                }
-            }
-            if (!paired) {
-                sing_s[sc] = srcs[i];
-                sing_c[sc] = c;
-                ++sc;
-            }
-        }
-        const bool split_ones_f = ((pc + sc) == 0u) || (oc >= 2u);
-        if (!split_ones_f && oc == 1u) {
-            sing_s[sc] = one_s[0];
-            sing_c[sc] = 1u;
-            ++sc;
-            oc = 0u;
-        }
-        constexpr std::size_t strip_f = 4096u;
-        for (std::size_t off = 0u; off < bytes; off += strip_f) {
-            const std::size_t rem = bytes - off;
-            const std::size_t len = (rem < strip_f) ? rem : strip_f;
-            uint8_t* const d = dst + off;
-            bool acc = accumulate;
-            for (std::size_t p = 0u; p < oc; p += 8u) {
-                const std::size_t n1 = (oc - p < 8u) ? (oc - p) : 8u;
-                avx2_xor_multi_chunk(d, one_s + p, off, n1, len, acc);
-                acc = true;
-            }
-            for (std::size_t p = 0u; p < pc; ++p) {
-                if (acc) avx2_gf8_lincomb_pair_1way<true>(d, pair_a[p] + off, pair_b[p] + off, pair_c[p], len);
-                else     avx2_gf8_lincomb_pair_1way<false>(d, pair_a[p] + off, pair_b[p] + off, pair_c[p], len);
-                acc = true;
-            }
-            for (std::size_t p = 0u; p < sc; p += 4u) {
-                const std::size_t nm = (sc - p < 4u) ? (sc - p) : 4u;
-                const uint8_t* ptrs[4];
-                for (std::size_t q = 0u; q < nm; ++q) ptrs[q] = sing_s[p + q] + off;
-                avx2_gf8_lincomb_chunk(d, ptrs, sing_c + p, nm, len, acc);
-                acc = true;
-            }
-        }
         return;
     }
     constexpr std::size_t strip_b = 4096u;
@@ -1745,44 +1552,14 @@ static LYNX_NOINLINE void avx2_gf16_lincomb_core(
                 avx2_gf8_lincomb_chunk(d, sp, cf8, cnt, vec_end, out_init);
                 out_init = true;
             }
-            /* Pass 3: general GF(2^16) -> 4-col fused in-register into padded acc_lo/acc_hi. */
+            /* Pass 3: general GF(2^16) -> direct in-register into padded acc_lo/acc_hi. */
             bool has_gf16 = false;
-            if (n > 65536u) {
-                c = 0u;
-                while (c < src_count) {
-                    const uint8_t* sp4[4];
-                    uint16_t cf4[4];
-                    std::size_t cnt = 0u;
-                    while (c < src_count && cnt < 4u) {
-                        const uint16_t v = coeffs[c];
-                        if ((v >> 8u) != 0u && (!has_self || srcs[c] != dst)) {
-                            sp4[cnt] = srcs[c] + off;
-                            cf4[cnt] = v;
-                            ++cnt;
-                        }
-                        ++c;
-                    }
-                    if (cnt == 0u) break;
-                    if (cnt == 4u) {
-                        if (has_gf16) avx2_gf16_row1_4col<true>(acc_lo, acc_hi, sp4, cf4, vec_end);
-                        else          avx2_gf16_row1_4col<false>(acc_lo, acc_hi, sp4, cf4, vec_end);
-                        has_gf16 = true;
-                    } else {
-                        for (std::size_t q = 0u; q < cnt; ++q) {
-                            if (has_gf16) avx2_gf16_row1_1col<true>(acc_lo, acc_hi, sp4[q], cf4[q], vec_end);
-                            else          avx2_gf16_row1_1col<false>(acc_lo, acc_hi, sp4[q], cf4[q], vec_end);
-                            has_gf16 = true;
-                        }
-                    }
-                }
-            } else {
-                for (c = 0u; c < src_count; ++c) {
-                    const uint16_t v = coeffs[c];
-                    if ((v >> 8u) == 0u || (has_self && srcs[c] == dst)) continue;
-                    if (has_gf16) avx2_gf16_row1_1col<true>(acc_lo, acc_hi, srcs[c] + off, v, vec_end);
-                    else          avx2_gf16_row1_1col<false>(acc_lo, acc_hi, srcs[c] + off, v, vec_end);
-                    has_gf16 = true;
-                }
+            for (c = 0u; c < src_count; ++c) {
+                const uint16_t v = coeffs[c];
+                if ((v >> 8u) == 0u || (has_self && srcs[c] == dst)) continue;
+                if (has_gf16) avx2_gf16_row1_1col<true>(acc_lo, acc_hi, srcs[c] + off, v, vec_end);
+                else          avx2_gf16_row1_1col<false>(acc_lo, acc_hi, srcs[c] + off, v, vec_end);
+                has_gf16 = true;
             }
             if (has_gf16) {
                 if (out_init) {
@@ -1832,7 +1609,7 @@ LYNX_NOINLINE void gf16_row1_ws_avx2(
     uint8_t*              out_row,
     std::size_t           bytes,
     uint8_t*              ws64) noexcept {
-    avx2_gf16_lincomb_core(out_row, inputs, row, cols, bytes, false, ws64, ws64 + 8448u, 16384u);
+    avx2_gf16_lincomb_core(out_row, inputs, row, cols, bytes, false, ws64, ws64 + 4160u, 8192u);
 }
 
 LYNX_NOINLINE void aos16_to_soa16_avx2(

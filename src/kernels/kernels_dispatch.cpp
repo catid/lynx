@@ -425,7 +425,7 @@ bool gf16_row1_ws_fast(
     }
     uint8_t* const ws64 = reinterpret_cast<uint8_t*>(a + 1792u);
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-    if (isa == LYNX_ISA_AVX512_GFNI) {
+    if (isa == LYNX_ISA_AVX512_GFNI && bytes > 16384u) {
         gf16_row1_ws_avx512_gfni(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }
@@ -437,7 +437,7 @@ bool gf16_row1_ws_fast(
     }
 #endif
 #if defined(LYNX_HAS_AVX2_KERNELS)
-    if (isa == LYNX_ISA_AVX2 && bytes > 65536u) {
+    if (isa == LYNX_ISA_AVX2 && bytes > 262144u) {
         gf16_row1_ws_avx2(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }

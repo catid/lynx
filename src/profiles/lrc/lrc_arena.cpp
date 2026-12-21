@@ -1270,6 +1270,104 @@ LYNX_NOINLINE LynxResult lrc_repair_subpackets_local1(
     return LYNX_SUCCESS;
 }
 
+LYNX_NOINLINE LynxResult lrc_repair_subpackets_global1(
+    const LrcPlan*        plan,
+    const KernelTable&    kref,
+    const uint32_t*       erased_nodes,
+    const uint8_t* const* helper_packets,
+    uint8_t* const*       out_recovered,
+    std::size_t           shard_bytes,
+    void*                 workspace,
+    std::size_t           workspace_bytes) noexcept {
+    const std::size_t helper_arr_bytes = static_cast<std::size_t>(plan->n) * sizeof(const uint8_t*);
+    if (!span_valid(helper_packets, helper_arr_bytes) || !span_valid(out_recovered, sizeof(uint8_t*))) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    uint8_t* const out0 = out_recovered[0];
+    if (spans_overlap(workspace, workspace_bytes, plan, sizeof(*plan)) ||
+        spans_overlap(workspace, workspace_bytes, &kref, sizeof(kref)) ||
+        spans_overlap(workspace, workspace_bytes, erased_nodes, sizeof(uint32_t)) ||
+        spans_overlap(workspace, workspace_bytes, helper_packets, helper_arr_bytes) ||
+        spans_overlap(workspace, workspace_bytes, out_recovered, sizeof(uint8_t*))) {
+        return LYNX_OVERLAP;
+    }
+    if (out0 == nullptr || !span_valid(out0, shard_bytes)) return LYNX_INVALID_ARGUMENT;
+    if (spans_overlap(out0, shard_bytes, workspace, workspace_bytes) ||
+        spans_overlap(out0, shard_bytes, plan, sizeof(*plan)) ||
+        spans_overlap(out0, shard_bytes, &kref, sizeof(kref)) ||
+        spans_overlap(out0, shard_bytes, erased_nodes, sizeof(uint32_t)) ||
+        spans_overlap(out0, shard_bytes, helper_packets, helper_arr_bytes) ||
+        spans_overlap(out0, shard_bytes, out_recovered, sizeof(uint8_t*))) {
+        return LYNX_OVERLAP;
+    }
+    for (uint32_t d = 0u; d < plan->k; ++d) {
+        const uint8_t* const hp = helper_packets[d];
+        if (hp == nullptr) return LYNX_NEED_MORE_DATA;
+        if (!span_valid(hp, shard_bytes)) return LYNX_INVALID_ARGUMENT;
+        if (spans_overlap(hp, shard_bytes, workspace, workspace_bytes) ||
+            spans_overlap(out0, shard_bytes, hp, shard_bytes)) {
+            return LYNX_OVERLAP;
+        }
+    }
+    std::size_t ws_avail = 0u;
+    uint8_t* const ws = align_up_64(workspace, workspace_bytes, &ws_avail);
+    if (ws == nullptr) {
+        return LYNX_WORKSPACE_TOO_SMALL;
+    }
+    const uint32_t e = erased_nodes[0];
+    if (e < plan->k + plan->l || (e - (plan->k + plan->l)) >= plan->r) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    const uint32_t row = e - (plan->k + plan->l);
+    if (plan->k == 0u) {
+        std::memset(out0, 0, shard_bytes);
+        return LYNX_SUCCESS;
+    }
+    uint8_t* out_s = out0;
+    if (plan->base_field_bits == 8u) {
+        const bool is_wide_strip = (kref.isa == LYNX_ISA_AVX512_GFNI || kref.isa == LYNX_ISA_AVX512 ||
+                                    kref.isa == LYNX_ISA_AVX2_GFNI);
+        const std::size_t strip_b = is_wide_strip ? 32768u : 4096u;
+        if (shard_bytes <= strip_b) {
+            kref.gf8_matvec(plan->c8[row], 1u, plan->k, helper_packets, &out_s, shard_bytes, false);
+            return LYNX_SUCCESS;
+        }
+        const uint8_t* in_s[64];
+        for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+            const std::size_t len = (shard_bytes - off < strip_b) ? (shard_bytes - off) : strip_b;
+            for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = helper_packets[d] + off;
+            uint8_t* os = out0 + off;
+            kref.gf8_matvec(plan->c8[row], 1u, plan->k, in_s, &os, len, false);
+        }
+        return LYNX_SUCCESS;
+    }
+    const uint16_t* const row16 = plan->c16[row];
+    if (lynx_internal::gf16_row1_ws_fast(kref.isa, row16, plan->k, helper_packets, out0, shard_bytes, ws, ws_avail)) {
+        return LYNX_SUCCESS;
+    }
+    const bool is_gfni = (kref.isa == LYNX_ISA_AVX512_GFNI || kref.isa == LYNX_ISA_AVX2_GFNI);
+    const std::size_t strip_b = is_gfni
+        ? ((plan->k <= 16u) ? 32768u : 65536u)
+        : ((plan->k <= 16u) ? 16384u : 8192u);
+    if (shard_bytes <= 4096u || (!is_gfni && shard_bytes <= strip_b)) {
+        kref.gf16_matvec(row16, 1u, plan->k, helper_packets, &out_s, shard_bytes, false);
+        return LYNX_SUCCESS;
+    }
+    if (shard_bytes <= strip_b) {
+        kref.gf16_mul_add_batch(row16, 1u, plan->k, helper_packets, &out_s, shard_bytes, false);
+        return LYNX_SUCCESS;
+    }
+    const uint8_t* in_s[64];
+    for (std::size_t off = 0u; off < shard_bytes; off += strip_b) {
+        const std::size_t len = (shard_bytes - off < strip_b) ? (shard_bytes - off) : strip_b;
+        for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = helper_packets[d] + off;
+        uint8_t* os = out0 + off;
+        if (!is_gfni) kref.gf16_matvec(row16, 1u, plan->k, in_s, &os, len, false);
+        else          kref.gf16_mul_add_batch(row16, 1u, plan->k, in_s, &os, len, false);
+    }
+    return LYNX_SUCCESS;
+}
+
 LYNX_NOINLINE LynxResult lrc_repair_subpackets_local2(
     const LrcPlan*        plan,
     const KernelTable&    kref,
@@ -1410,6 +1508,11 @@ LynxResult lrc_repair_subpackets(
                 if (g < plan->l) {
                     return lrc_repair_subpackets_local1(
                         plan, kref, erased_nodes, e, g, helper_packets,
+                        out_recovered, shard_bytes, workspace, workspace_bytes);
+                }
+                if (e >= plan->k + plan->l && plan->r >= 1u) {
+                    return lrc_repair_subpackets_global1(
+                        plan, kref, erased_nodes, helper_packets,
                         out_recovered, shard_bytes, workspace, workspace_bytes);
                 }
             } else if (erased_count == 2u && (plan->l + plan->r) >= 2u) {

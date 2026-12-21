@@ -996,9 +996,9 @@ LYNX_NOINLINE void xor_multi_region_avx2_gfni(
     }
     std::size_t self_cnt = 0u;
     for (std::size_t k = 0u; k < src_count; ++k) {
-        if (srcs[k] == dst) ++self_cnt;
+        self_cnt += (srcs[k] == dst) ? 1u : 0u;
     }
-    if (self_cnt == 0u && src_count <= 8u) {
+    if (self_cnt == 0u && src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
         avx2_gfni_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
         return;
     }
@@ -1641,13 +1641,16 @@ LYNX_NOINLINE void gf16_matvec_avx2_gfni(
     gf16_mul_add_batch_avx2_gfni(matrix, rows, cols, inputs, outputs, bytes, accumulate);
 }
 
-LYNX_NOINLINE void gf16_lincomb_avx2_gfni(
+static LYNX_NOINLINE void avx2_gfni_gf16_lincomb_core(
     uint8_t*              dst,
     const uint8_t* const* srcs,
     const uint16_t*       coeffs,
     std::size_t           src_count,
     std::size_t           bytes,
-    bool                  accumulate) noexcept {
+    bool                  accumulate,
+    uint8_t*              acc_lo,
+    uint8_t*              acc_hi,
+    std::size_t           strip_bytes) noexcept {
     const std::size_t n = bytes & ~std::size_t(1u);
     if (n == 0u) return;
     if (src_count == 0u) {
@@ -1691,12 +1694,9 @@ LYNX_NOINLINE void gf16_lincomb_avx2_gfni(
         return;
     }
 
-    alignas(32) uint8_t acc_lo[kAvx2GfniGf16R1Stride];
-    alignas(32) uint8_t acc_hi[kAvx2GfniGf16R1Stride];
-
-    for (std::size_t off = 0u; off < n; off += kAvx2GfniGf16R1Strip) {
+    for (std::size_t off = 0u; off < n; off += strip_bytes) {
         const std::size_t rem     = n - off;
-        const std::size_t len     = (rem < kAvx2GfniGf16R1Strip) ? rem : kAvx2GfniGf16R1Strip;
+        const std::size_t len     = (rem < strip_bytes) ? rem : strip_bytes;
         const std::size_t vec_end = len & ~std::size_t(63u);
         uint8_t* const d = dst + off;
 
@@ -1787,8 +1787,18 @@ LYNX_NOINLINE void gf16_lincomb_avx2_gfni(
     }
 }
 
-
-
+LYNX_NOINLINE void gf16_lincomb_avx2_gfni(
+    uint8_t*              dst,
+    const uint8_t* const* srcs,
+    const uint16_t*       coeffs,
+    std::size_t           src_count,
+    std::size_t           bytes,
+    bool                  accumulate) noexcept {
+    alignas(32) uint8_t acc_lo[kAvx2GfniGf16R1Stride];
+    alignas(32) uint8_t acc_hi[kAvx2GfniGf16R1Stride];
+    avx2_gfni_gf16_lincomb_core(dst, srcs, coeffs, src_count, bytes, accumulate,
+                                acc_lo, acc_hi, kAvx2GfniGf16R1Strip);
+}
 
 LYNX_NOINLINE void aos16_to_soa16_avx2_gfni(
     const uint8_t*  src,

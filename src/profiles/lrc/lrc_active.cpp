@@ -803,6 +803,15 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf8(
 }
 
 /* Unified Stage-2 GF(2^16) strip selector (invariant: excess_total > 0 => multi_grp_cnt >= 1). */
+static inline bool use_single_gf16_stream(
+    uint32_t    isa,
+    uint32_t    m,
+    uint32_t    glob_ecnt,
+    std::size_t shard_bytes) noexcept {
+    return (m == 1u && glob_ecnt == 0u &&
+            (isa != LYNX_ISA_AVX512_GFNI || shard_bytes <= 8192u));
+}
+
 static inline std::size_t select_stage2_gf16_strip_bytes(
     const LrcPlan* plan,
     uint32_t       isa,
@@ -811,10 +820,7 @@ static inline std::size_t select_stage2_gf16_strip_bytes(
     uint32_t       multi_grp_cnt,
     std::size_t    shard_bytes,
     std::size_t    ws_avail) noexcept {
-    const bool single_gf16_stream =
-        (m == 1u && glob_ecnt == 0u &&
-         (isa != LYNX_ISA_AVX512_GFNI || shard_bytes <= 8192u));
-    if (single_gf16_stream) {
+    if (use_single_gf16_stream(isa, m, glob_ecnt, shard_bytes)) {
         return 1048576u;
     }
     if (isa == LYNX_ISA_AVX512_GFNI) {
@@ -921,8 +927,7 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                     static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
     }
 
-    const bool single_gf16_stream = (m == 1u && ctx.glob_ecnt == 0u &&
-                                     (kt.isa != LYNX_ISA_AVX512_GFNI || ctx.shard_bytes <= 8192u));
+    const bool single_gf16_stream = use_single_gf16_stream(kt.isa, m, ctx.glob_ecnt, ctx.shard_bytes);
     const std::size_t strip_b = select_stage2_gf16_strip_bytes(
         plan, kt.isa, m, ctx.glob_ecnt, ctx.multi_grp_cnt, ctx.shard_bytes, ctx.ws_avail);
     const std::size_t strip_stride = round_up_64((ctx.shard_bytes < strip_b) ? ctx.shard_bytes : strip_b);
@@ -1057,6 +1062,9 @@ LYNX_NOINLINE void scalar_stage3_reencode_globals_gf8_16(
     } else {
         if (ctx.glob_ecnt == 1u) {
             const uint16_t* const row16 = plan->c16[ctx.glob_erased[0]];
+            if (gf16_row1_ws_fast(kt.isa, row16, plan->k, data_ptrs, g_outs[0], ctx.shard_bytes, ctx.ws, ctx.ws_avail)) {
+                return;
+            }
             const bool is_gfni = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
             const std::size_t strip_b = is_gfni
                 ? ((plan->k <= 16u) ? 32768u : 65536u)
@@ -1224,7 +1232,9 @@ inline LynxResult decode_scalar_erased_core(
             break;
         }
     }
-    if (has_singleton_data && ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
+    const bool is_gfni_s13 = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
+    if ((has_singleton_data || (plan->base_field_bits == 16u && !is_gfni_s13)) &&
+        ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
         scalar_stage13_fused_gf8_16(sc, kt);
         return LYNX_SUCCESS;
     }
@@ -1704,10 +1714,11 @@ LYNX_NOINLINE void encode_active_gf8_strip_small(
     for (uint32_t row = 0u; row < rows; ++row) {
         std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
     }
-    if (kt.isa == LYNX_ISA_AVX512_GFNI &&
-        ((rows <= 2u && plan->k <= 32u) ||
-         (plan->k == 16u && plan->l == 2u && shard_bytes <= 32768u) ||
-         (rows <= 4u && plan->k > 16u && plan->k <= 64u && shard_bytes <= 65536u))) {
+    if ((kt.isa == LYNX_ISA_AVX512_GFNI &&
+         ((rows <= 2u && plan->k <= 32u) ||
+          (plan->k == 16u && plan->l == 2u && shard_bytes <= 32768u) ||
+          (rows <= 4u && plan->k > 16u && plan->k <= 64u && shard_bytes <= 65536u))) ||
+        (kt.isa == LYNX_ISA_AVX512 && rows == 2u && plan->k <= 32u && shard_bytes >= 8192u && shard_bytes <= 65536u)) {
         uint32_t cur = 0u;
         bool contiguous_groups = true;
         for (uint32_t g = 0u; g < plan->l; ++g) {
@@ -1948,7 +1959,8 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
     if (kt.isa == LYNX_ISA_AVX512_GFNI && rows >= 1u &&
         (plan->k + plan->l + rows <= 18u) &&
         shard_bytes >= 4096u &&
-        static_cast<std::size_t>(plan->k + plan->l + rows) * shard_bytes <= 65536u) {
+        ((rows >= 3u && shard_bytes <= 262144u) ||
+         static_cast<std::size_t>(plan->k + plan->l + rows) * shard_bytes <= 65536u)) {
         uint32_t cur = 0u;
         bool contiguous_groups = true;
         for (uint32_t g = 0u; g < plan->l; ++g) {

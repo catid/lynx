@@ -4815,9 +4815,13 @@ LYNX_NOINLINE void decode_shared16_fast(
     constexpr std::size_t kShared16L1Strip = kShared16DecStrip;
     constexpr std::size_t kWaveColCap      = 128u;
     constexpr std::size_t kWaveTileCap     = 16u;
+    const std::size_t eff_syn_stride =
+        (subpacket_bytes < kShared16L1Strip)
+            ? ((subpacket_bytes + 63u) & ~std::size_t(63u))
+            : kShared16L1Strip;
     auto* sc = static_cast<Shared16FastScratch*>(
-        std::memmove(syn_buf + 64u * kShared16L1Strip,
-                     syn_buf + 64u * kShared16L1Strip,
+        std::memmove(syn_buf + 64u * eff_syn_stride,
+                     syn_buf + 64u * eff_syn_stride,
                      sizeof(Shared16FastScratch)));
 
     /* 1. Order surviving groups by dim_stride so same-axis groups pair in L1d (B1). */

@@ -47,6 +47,10 @@ if(LYNX_ARCH_X86_64)
         src/profiles/clay/clay_engine.cpp
         APPEND PROPERTY COMPILE_OPTIONS "$<$<AND:$<CXX_COMPILER_ID:GNU>,$<CONFIG:Release>>:-O2>"
     )
+    set_property(SOURCE
+        src/profiles/clay/clay_kernels_avx2_gfni.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>:-falign-functions=64>"
+    )
 endif()
 
 if(LYNX_ARCH_ARM64)

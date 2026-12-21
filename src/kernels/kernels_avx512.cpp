@@ -1386,9 +1386,9 @@ LYNX_NOINLINE void xor_multi_region_avx512(
     if (src_count == 2u && !accumulate) { xor_diff_avx512(srcs[0], srcs[1], dst, bytes); return; }
     std::size_t self_cnt = 0u;
     for (std::size_t k = 0u; k < src_count; ++k) {
-        if (srcs[k] == dst) ++self_cnt;
+        self_cnt += (srcs[k] == dst) ? 1u : 0u;
     }
-    if (self_cnt == 0u && src_count <= 8u) {
+    if (self_cnt == 0u && src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
         avx512_xor_chunk(dst, srcs, src_count, 0u, bytes, accumulate);
         return;
     }
@@ -1397,15 +1397,17 @@ LYNX_NOINLINE void xor_multi_region_avx512(
         if (!eff_acc) std::memset(dst, 0, bytes);
         return;
     }
-    for (std::size_t off = 0u; off < bytes; off += kAvx512XorStripBytes) {
+    const std::size_t max_batch = (self_cnt == 0u && src_count >= 7u && bytes >= 32768u) ? 4u : 8u;
+    const std::size_t strip_sz  = (max_batch == 4u) ? 2048u : kAvx512XorStripBytes;
+    for (std::size_t off = 0u; off < bytes; off += strip_sz) {
         const std::size_t rem = bytes - off;
-        const std::size_t len = (rem < kAvx512XorStripBytes) ? rem : kAvx512XorStripBytes;
+        const std::size_t len = (rem < strip_sz) ? rem : strip_sz;
         uint8_t* const d = dst + off;
         bool acc = eff_acc;
         std::size_t k = 0u;
         while (k < src_count) {
             if (self_cnt == 0u) {
-                const std::size_t chunk = (src_count - k >= 8u) ? 8u : (src_count - k);
+                const std::size_t chunk = (src_count - k >= max_batch) ? max_batch : (src_count - k);
                 avx512_xor_chunk(d, srcs + k, chunk, off, len, acc);
                 acc = true;
                 k += chunk;
@@ -2060,7 +2062,7 @@ LYNX_NOINLINE void gf16_row1_ws_avx512(
     uint8_t*              ws64) noexcept {
     avx512_gf16_lincomb_core(
         out_row, inputs, row, cols, bytes, false,
-        ws64, ws64 + 8448u, 16384u);
+        ws64, ws64 + 4160u, 8192u);
 }
 
 LYNX_NOINLINE void aos16_to_soa16_avx512(
@@ -2482,14 +2484,35 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
 
 } // namespace
 
+namespace {
+LYNX_NOINLINE void avx512_t16_cauchy145_diag_nodx(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    std::size_t          bytes) noexcept {
+    alignas(64) uint8_t dx_local[16][64];
+    uint8_t* dx_p[16];
+    for (std::size_t u = 0u; u < 16u; ++u) dx_p[u] = dx_local[u];
+    const uint8_t* dm_sub[64];
+    uint8_t* y_sub[16];
+    for (std::size_t off = 0u; off < bytes; off += 64u) {
+        const std::size_t chunk = (bytes - off < 64u) ? (bytes - off) : 64u;
+        for (std::size_t d = 0u; d < 64u; ++d) dm_sub[d] = (data_in[d] != nullptr) ? (data_in[d] + off) : nullptr;
+        for (std::size_t u = 0u; u < 16u; ++u) y_sub[u] = y_out[u] + off;
+        t16_cauchy145_avx512(dm_sub, y_sub, dx_p, true, chunk);
+    }
+}
+} // namespace
+
 LYNX_NOINLINE void t16_cauchy145_avx512(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],
     bool                 xor_diag_into_y,
     std::size_t          bytes) noexcept {
-    const bool direct_diag = (xor_diag_into_y && dxor_out == nullptr);
-    const bool fwd_diag    = (xor_diag_into_y && dxor_out != nullptr);
+    if (xor_diag_into_y && dxor_out == nullptr) {
+        avx512_t16_cauchy145_diag_nodx(data_in, y_out, bytes);
+        return;
+    }
     const uint8_t* const* dx_ro = dxor_out;
     static constexpr std::size_t kGroupTile = 2048u;
     std::size_t off = 0u;
@@ -2501,7 +2524,7 @@ LYNX_NOINLINE void t16_cauchy145_avx512(
             avx512_t16_inv_group_strip<true, false>(data_in + 16u, y_out, dxor_out, kT16DataTw[1], off, full_len, static_cast<__mmask64>(~0ULL));
             avx512_t16_inv_group_strip<true, false>(data_in + 32u, y_out, dxor_out, kT16DataTw[2], off, full_len, static_cast<__mmask64>(~0ULL));
             avx512_t16_inv_group_strip<true, false>(data_in + 48u, y_out, dxor_out, kT16DataTw[3], off, full_len, static_cast<__mmask64>(~0ULL));
-            avx512_t16_fwd_strip<true>(y_out, dx_ro, fwd_diag, off, full_len, static_cast<__mmask64>(~0ULL));
+            avx512_t16_fwd_strip<true>(y_out, dx_ro, xor_diag_into_y, off, full_len, static_cast<__mmask64>(~0ULL));
         }
         if (full_len < tile_len) {
             const std::size_t rem = tile_len - full_len;
@@ -2511,20 +2534,7 @@ LYNX_NOINLINE void t16_cauchy145_avx512(
             avx512_t16_inv_group_strip<false, false>(data_in + 16u, y_out, dxor_out, kT16DataTw[1], toff, 64u, m);
             avx512_t16_inv_group_strip<false, false>(data_in + 32u, y_out, dxor_out, kT16DataTw[2], toff, 64u, m);
             avx512_t16_inv_group_strip<false, false>(data_in + 48u, y_out, dxor_out, kT16DataTw[3], toff, 64u, m);
-            avx512_t16_fwd_strip<false>(y_out, dx_ro, fwd_diag, toff, 64u, m);
-        }
-        if (direct_diag) {
-            for (std::size_t u = 0u; u < 16u; ++u) {
-                const uint8_t* dp[4];
-                std::size_t cnt = 0u;
-                if (data_in[u]       != nullptr) dp[cnt++] = data_in[u];
-                if (data_in[16u + u] != nullptr) dp[cnt++] = data_in[16u + u];
-                if (data_in[32u + u] != nullptr) dp[cnt++] = data_in[32u + u];
-                if (data_in[48u + u] != nullptr) dp[cnt++] = data_in[48u + u];
-                if (cnt > 0u) {
-                    avx512_xor_chunk(y_out[u] + off, dp, cnt, off, tile_len, true);
-                }
-            }
+            avx512_t16_fwd_strip<false>(y_out, dx_ro, xor_diag_into_y, toff, 64u, m);
         }
     }
 }
@@ -2696,6 +2706,71 @@ LYNX_NOINLINE void e16_mul_z_inv_aos_avx512(
 
 
 
+namespace {
+
+template <std::size_t Cols, bool AccLoc, bool AccGlob>
+LYNX_NOINLINE void avx512_gf8_lrc_r2_fused_chunk(
+    const uint8_t* const* d_in,
+    const uint8_t*        r0_c,
+    const uint8_t*        r1_c,
+    uint8_t*              l_out,
+    uint8_t*              g0_out,
+    uint8_t*              g1_out,
+    std::size_t           off,
+    std::size_t           vec_end) noexcept {
+    const __m512i mask_0f = _mm512_set1_epi8(0x0F);
+    const __m512i l00 = avx512_load_lo512(r0_c[0]), h00 = avx512_load_hi512(r0_c[0]);
+    const __m512i l10 = avx512_load_lo512(r1_c[0]), h10 = avx512_load_hi512(r1_c[0]);
+    const __m512i l01 = (Cols > 1u) ? avx512_load_lo512(r0_c[1]) : l00;
+    const __m512i h01 = (Cols > 1u) ? avx512_load_hi512(r0_c[1]) : h00;
+    const __m512i l11 = (Cols > 1u) ? avx512_load_lo512(r1_c[1]) : l10;
+    const __m512i h11 = (Cols > 1u) ? avx512_load_hi512(r1_c[1]) : h10;
+    const __m512i l02 = (Cols > 2u) ? avx512_load_lo512(r0_c[2]) : l00;
+    const __m512i h02 = (Cols > 2u) ? avx512_load_hi512(r0_c[2]) : h00;
+    const __m512i l12 = (Cols > 2u) ? avx512_load_lo512(r1_c[2]) : l10;
+    const __m512i h12 = (Cols > 2u) ? avx512_load_hi512(r1_c[2]) : h10;
+
+    const uint8_t* const s0 = d_in[0] + off;
+    const uint8_t* const s1 = (Cols > 1u) ? (d_in[1] + off) : s0;
+    const uint8_t* const s2 = (Cols > 2u) ? (d_in[2] + off) : s0;
+    uint8_t* const lo = l_out + off;
+    uint8_t* const g0 = g0_out + off;
+    uint8_t* const g1 = g1_out + off;
+
+    for (std::size_t i = 0u; i < vec_end; i += 64u) {
+        const __m512i x0  = _mm512_loadu_si512(s0 + i);
+        const __m512i xl0 = _mm512_and_si512(x0, mask_0f);
+        const __m512i xh0 = _mm512_and_si512(_mm512_srli_epi16(x0, 4), mask_0f);
+        __m512i loc = AccLoc ? _mm512_xor_si512(_mm512_loadu_si512(lo + i), x0) : x0;
+        __m512i a0  = AccGlob ? avx512_gf8_muladd_nib512(_mm512_loadu_si512(g0 + i), xl0, xh0, l00, h00)
+                              : avx512_gf8_mul_nib512(xl0, xh0, l00, h00);
+        __m512i a1  = AccGlob ? avx512_gf8_muladd_nib512(_mm512_loadu_si512(g1 + i), xl0, xh0, l10, h10)
+                              : avx512_gf8_mul_nib512(xl0, xh0, l10, h10);
+        if constexpr (Cols > 1u) {
+            const __m512i x1  = _mm512_loadu_si512(s1 + i);
+            const __m512i xl1 = _mm512_and_si512(x1, mask_0f);
+            const __m512i xh1 = _mm512_and_si512(_mm512_srli_epi16(x1, 4), mask_0f);
+            if constexpr (Cols > 2u) {
+                const __m512i x2  = _mm512_loadu_si512(s2 + i);
+                const __m512i xl2 = _mm512_and_si512(x2, mask_0f);
+                const __m512i xh2 = _mm512_and_si512(_mm512_srli_epi16(x2, 4), mask_0f);
+                loc = _mm512_ternarylogic_epi32(loc, x1, x2, 0x96);
+                a0  = avx512_gf8_muladd_nib512(avx512_gf8_muladd_nib512(a0, xl1, xh1, l01, h01), xl2, xh2, l02, h02);
+                a1  = avx512_gf8_muladd_nib512(avx512_gf8_muladd_nib512(a1, xl1, xh1, l11, h11), xl2, xh2, l12, h12);
+            } else {
+                loc = _mm512_xor_si512(loc, x1);
+                a0  = avx512_gf8_muladd_nib512(a0, xl1, xh1, l01, h01);
+                a1  = avx512_gf8_muladd_nib512(a1, xl1, xh1, l11, h11);
+            }
+        }
+        _mm512_storeu_si512(lo + i, loc);
+        _mm512_storeu_si512(g0 + i, a0);
+        _mm512_storeu_si512(g1 + i, a1);
+    }
+}
+
+} // namespace
+
 LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
     const uint8_t*        matrix,
     std::size_t           rows,
@@ -2710,6 +2785,9 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
         return;
     }
     std::size_t total_k = 0u;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
     for (std::size_t g = 0u; g < num_groups; ++g) {
         total_k += group_sizes[g];
     }
@@ -2724,8 +2802,68 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
         }
         return;
     }
+    std::size_t start_off = 0u;
+    if (rows == 2u && bytes >= 8192u && bytes <= 65536u) {
+        const std::size_t vec_all = bytes & ~std::size_t(63u);
+        if (vec_all > 0u) {
+            constexpr std::size_t kL1Strip = 16384u;
+            for (std::size_t off = 0u; off < vec_all; off += kL1Strip) {
+                const std::size_t tlen = (vec_all - off > kL1Strip) ? kL1Strip : (vec_all - off);
+                std::size_t col = 0u;
+                bool acc_g = accumulate_globals;
+                for (std::size_t g = 0u; g < num_groups; ++g) {
+                    const std::size_t sz = group_sizes[g];
+                    if (sz == 0u) {
+                        std::memset(local_out[g] + off, 0, tlen);
+                        continue;
+                    }
+                    bool acc_l = false;
+                    std::size_t s = 0u;
+                    while (s < sz) {
+                        const std::size_t cb = (sz - s >= 3u) ? 3u : (sz - s);
+                        const uint8_t* const* d_sub = data_in + col + s;
+                        const uint8_t* const r0_c   = matrix + col + s;
+                        const uint8_t* const r1_c   = matrix + total_k + col + s;
+                        if (cb == 3u) {
+                            if (acc_l) {
+                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<3u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                                else       avx512_gf8_lrc_r2_fused_chunk<3u, true, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            } else {
+                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<3u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                                else       avx512_gf8_lrc_r2_fused_chunk<3u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            }
+                        } else if (cb == 2u) {
+                            if (acc_l) {
+                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<2u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                                else       avx512_gf8_lrc_r2_fused_chunk<2u, true, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            } else {
+                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<2u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                                else       avx512_gf8_lrc_r2_fused_chunk<2u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            }
+                        } else {
+                            if (acc_l) {
+                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<1u, true, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                                else       avx512_gf8_lrc_r2_fused_chunk<1u, true, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            } else {
+                                if (acc_g) avx512_gf8_lrc_r2_fused_chunk<1u, false, true>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                                else       avx512_gf8_lrc_r2_fused_chunk<1u, false, false>(d_sub, r0_c, r1_c, local_out[g], global_out[0], global_out[1], off, tlen);
+                            }
+                        }
+                        acc_l = true;
+                        acc_g = true;
+                        s += cb;
+                    }
+                    col += sz;
+                }
+            }
+            if (vec_all == bytes) {
+                return;
+            }
+            start_off = vec_all;
+        }
+    }
     constexpr std::size_t kStrip = 4096u;
-    for (std::size_t strip_off = 0u; strip_off < bytes; strip_off += kStrip) {
+    for (std::size_t strip_off = start_off; strip_off < bytes; strip_off += kStrip) {
         const std::size_t len = (bytes - strip_off > kStrip) ? kStrip : (bytes - strip_off);
         uint8_t* g_outs[4] = {
             (rows >= 1u) ? (global_out[0] + strip_off) : nullptr,
@@ -2745,8 +2883,14 @@ LYNX_NOINLINE void gf8_lrc_fused_encode_avx512(
                 const std::size_t cb = (sz - s > 16u) ? 16u : (sz - s);
                 const uint8_t* g_srcs[16];
                 uint8_t g_mat[4 * 16];
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                 for (std::size_t c = 0u; c < cb; ++c) {
                     g_srcs[c] = data_in[col + c] + strip_off;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
                     for (std::size_t r = 0u; r < rows; ++r) {
                         g_mat[r * cb + c] = matrix[r * total_k + col + c];
                     }
