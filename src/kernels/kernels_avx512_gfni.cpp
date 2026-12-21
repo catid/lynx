@@ -2896,14 +2896,13 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
 
     /* Dispatch policy (strictly <= 12,288 B worker call-chain stack via sub_ws & non-inlined siblings):
      * - For <= 18-stream GF(2^16) LRC codes with n >= 4 KiB and either (rows >= 3 && n <= 1 MiB,
-     *   e.g. LRC300(10,2,4)), (rows == 2 && 64 KiB < n <= 1 MiB, e.g. LRC300(12,2,2) at 256K..1024K),
-     *   or total working set <= 64 KiB, run the 256 B register-accumulated 1-pass fused kernel.
-     * - Otherwise (including 2-row 16K..64K where zero-setup strip_batch avoids 64-row ck table build),
-     *   route through avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when n <= kStrip16, or
-     *   L1/L2 strip-tiled xor_multi_region + hoisted-ZMM gf16_mul_add_batch at kStrip16 = 32/16/8 KiB). */
+     *   e.g. LRC300(13,2,3) and LRC300(10,2,4)) or total working set <= 64 KiB, run the 256 B
+     *   register-accumulated 1-pass fused kernel directly across all columns.
+     * - Otherwise, route through avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when
+     *   n <= kStrip16, or L1/L2 strip-tiled xor_multi_region + hoisted-ZMM gf16_mul_add_batch
+     *   at kStrip16 = 32/16/8 KiB). */
     const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) &&
-        ((rows >= 3u && n <= 1048576u) || (rows == 2u && n > 65536u && n <= 1048576u) ||
-         ((total_k + num_groups + rows) * n <= 65536u));
+        ((rows >= 3u && n <= 1048576u) || ((total_k + num_groups + rows) * n <= 65536u));
     if (!single_pass_fused) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
         avx512_gfni_lrc_gf16_strip_batch(
