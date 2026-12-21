@@ -849,7 +849,8 @@ void gf16_row1_ws_avx512_gfni(
     const uint8_t* const* inputs,
     uint8_t*              out_row,
     std::size_t           bytes,
-    uint8_t*              ws64) noexcept;
+    uint8_t*              ws64,
+    bool                  wide_16k = false) noexcept;
 void gf16_lrc_fused_encode_avx512_gfni(
     const uint16_t*       matrix,
     std::size_t           rows,

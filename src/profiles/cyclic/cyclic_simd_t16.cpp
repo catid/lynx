@@ -1861,6 +1861,8 @@ struct T16SameGroupPairWsScratch {
     uint8_t*       out_w[16];
     const uint8_t* out_r[16];
     int32_t        u_to_iu[13];
+    const uint8_t* g_ptrs[13];
+    uint8_t        g_coeffs[13];
     const uint8_t* dir_ptrs[kT16N];
 };
 
@@ -1897,7 +1899,7 @@ LYNX_NOINLINE LynxResult t16_repair_two_same_group_planes_core(
     uint8_t* ptr = align_ptr64(ws, &rem_core);
     if (ptr == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
     auto*    sc        = static_cast<T16SameGroupPairWsScratch*>(memmove(ptr, ptr, sizeof(T16SameGroupPairWsScratch)));
-    ptr += (sizeof(T16SameGroupPairWsScratch) + 4095u) & ~size_t(4095u);
+    ptr += align64(sizeof(T16SameGroupPairWsScratch));
     uint8_t* X_fa      = ptr; ptr += align64(13u * kTileBytes);
     uint8_t* X_fb      = ptr; ptr += align64(13u * kTileBytes);
     uint8_t* UX_Q_on_T = ptr; ptr += align64(39u * kTileBytes);
@@ -2294,19 +2296,17 @@ LYNX_NOINLINE LynxResult t16_repair_two_same_group_planes_core(
 
             for (uint32_t qi = 0u; qi < 13u; ++qi) {
                 const uint32_t q_pl = sc->Q_list[qi];
-                const uint8_t pv = sc->p_eval[q_pl];
                 const uint8_t* m5[5];
                 for (uint32_t m = 0u; m < 5u; ++m) {
                     const uint32_t c = t_pl + 16u * m;
                     m5[m] = helper_planes[t16_alg_to_ext(c)][q_pl] + byte_off;
                 }
-                kt.xor_multi_region(scratch_a, m5, 5u, n_bytes, false);
-                if (qi == 0u) {
-                    kt.gf8_mul(rhs_p, scratch_a, pv, n_bytes);
-                } else {
-                    kt.gf8_muladd(rhs_p, scratch_a, pv, n_bytes);
-                }
+                uint8_t* slot = tile_tmp + static_cast<size_t>(qi) * kTileBytes;
+                kt.xor_multi_region(slot, m5, 5u, n_bytes, false);
+                sc->g_ptrs[qi]   = slot;
+                sc->g_coeffs[qi] = sc->p_eval[q_pl];
             }
+            kt.gf8_lincomb(rhs_p, sc->g_ptrs, sc->g_coeffs, 13u, n_bytes, false);
             kt.e16_mul_gamma_aos(rhs_p, rhs_p, n_bytes);
 
             for (uint32_t i = 0u; i < t_dir_cnt; ++i) {
@@ -3429,7 +3429,7 @@ bool t16_carve_helper_planes_ws(void*               ws,
         return false;
     }
     static constexpr size_t kGridRaw   = static_cast<size_t>(kT16N) * sizeof(T16HelperPlaneRow);
-    static constexpr size_t kGridBytes = (kGridRaw + 4095u) & ~size_t(4095u);
+    static constexpr size_t kGridBytes = align64(kGridRaw);
     size_t rem_ws = ws_bytes;
     uint8_t* const base = align_ptr64(ws, &rem_ws);
     if (base == nullptr || rem_ws <= kGridBytes + 64u) {
@@ -3524,7 +3524,7 @@ LYNX_NOINLINE LynxResult t16_decode_fast_unchecked_subk(const FlatT16Plan&      
                                                         void*                             ws,
                                                         size_t                            ws_bytes) noexcept {
     using T16PlaneRow = const uint8_t*[kT16Alpha];
-    static constexpr size_t kGridBytes = (static_cast<size_t>(kT16N) * sizeof(T16PlaneRow) + 4095u) & ~size_t(4095u);
+    static constexpr size_t kGridBytes = align64(static_cast<size_t>(kT16N) * sizeof(T16PlaneRow));
     size_t rem_ws = ws_bytes;
     uint8_t* const base = align_ptr64(ws, &rem_ws);
     if (base == nullptr || rem_ws <= kGridBytes) {
@@ -3574,7 +3574,7 @@ LYNX_NOINLINE LynxResult t16_decode_fast_unchecked_same_pair(const FlatT16Plan& 
                                                              void*                             ws,
                                                              size_t                            ws_bytes) noexcept {
     using T16PlaneRow = const uint8_t*[kT16Alpha];
-    static constexpr size_t kGridBytes = (static_cast<size_t>(kT16N) * sizeof(T16PlaneRow) + 4095u) & ~size_t(4095u);
+    static constexpr size_t kGridBytes = align64(static_cast<size_t>(kT16N) * sizeof(T16PlaneRow));
     size_t rem_ws = ws_bytes;
     uint8_t* const base = align_ptr64(ws, &rem_ws);
     if (base == nullptr || rem_ws <= kGridBytes) {

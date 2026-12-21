@@ -409,7 +409,7 @@ bool gf16_row1_ws_fast(
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS) || defined(LYNX_HAS_AVX512_KERNELS) || defined(LYNX_HAS_AVX2_KERNELS)
-    constexpr std::size_t kNeedBytes = 1792u + 8256u; /* 10,048 B (1,792 B prefix + 8,256 B resized accumulators) */
+    constexpr std::size_t kNeedBytes = 1792u + 8256u; /* 10,048 B (1,792 B prefix + 8,256 B L1d-pinned accumulators) */
     if (ws == nullptr || bytes <= 8192u || ws_bytes < kNeedBytes) {
         return false;
     }
@@ -420,24 +420,29 @@ bool gf16_row1_ws_fast(
         return false;
     }
     const std::uintptr_t o = reinterpret_cast<std::uintptr_t>(out_row);
-    if (o < a + kNeedBytes && a < o + bytes) {
-        return false;
-    }
     uint8_t* const ws64 = reinterpret_cast<uint8_t*>(a + 1792u);
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-    if (isa == LYNX_ISA_AVX512_GFNI && bytes > 16384u) {
-        gf16_row1_ws_avx512_gfni(row, cols, inputs, out_row, bytes, ws64);
+    if (isa == LYNX_ISA_AVX512_GFNI) {
+        constexpr std::size_t kWideBytes = 1792u + 16512u; /* 18,304 B (16 KiB strip) */
+        const bool wide_ok = ((ws_bytes - pad) >= kWideBytes) && !(o < a + kWideBytes && a < o + bytes);
+        if (!wide_ok && (o < a + kNeedBytes && a < o + bytes)) {
+            return false;
+        }
+        gf16_row1_ws_avx512_gfni(row, cols, inputs, out_row, bytes, ws64, wide_ok);
         return true;
     }
 #endif
+    if (o < a + kNeedBytes && a < o + bytes) {
+        return false;
+    }
 #if defined(LYNX_HAS_AVX512_KERNELS)
-    if (isa == LYNX_ISA_AVX512 && bytes > 65536u) {
+    if (isa == LYNX_ISA_AVX512 && bytes > 16384u) {
         gf16_row1_ws_avx512(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }
 #endif
 #if defined(LYNX_HAS_AVX2_KERNELS)
-    if (isa == LYNX_ISA_AVX2 && bytes > 262144u) {
+    if (isa == LYNX_ISA_AVX2 && bytes > 65536u) {
         gf16_row1_ws_avx2(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }

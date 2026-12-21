@@ -1859,7 +1859,7 @@ LYNX_NOINLINE void xor_multi_region_avx512_gfni(
     for (std::size_t k = 0u; k < src_count; ++k) {
         self_cnt += (srcs[k] == dst) ? 1u : 0u;
     }
-    if (self_cnt == 0u && src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
+    if (self_cnt == 0u && src_count <= 8u) {
         avx512_gfni_xor_multi_chunk(dst, srcs, 0u, src_count, bytes, accumulate);
         return;
     }
@@ -2836,7 +2836,8 @@ LYNX_NOINLINE void gf16_row1_ws_avx512_gfni(
     const uint8_t* const* inputs,
     uint8_t*              out_row,
     std::size_t           bytes,
-    uint8_t*              ws64) noexcept {
+    uint8_t*              ws64,
+    bool                  wide_16k) noexcept {
     const std::size_t n = bytes & ~std::size_t(1u);
     if (n == 0u) return;
     if (cols == 0u) { std::memset(out_row, 0, n); return; }
@@ -2855,52 +2856,12 @@ LYNX_NOINLINE void gf16_row1_ws_avx512_gfni(
             return;
         }
     }
-    avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, false, ws64, ws64 + 4160u, 8192u);
-}
-
-namespace {
-
-LYNX_NOINLINE void avx512_gfni_lrc_gf16_dispatch_ck_tiled(
-    Gf16CkRow*            ck_ws,
-    const uint16_t*       matrix,
-    std::size_t           rows,
-    std::size_t           total_k,
-    std::size_t           num_groups,
-    const uint32_t*       group_sizes,
-    const uint8_t* const* data_in,
-    uint8_t* const*       local_out,
-    uint8_t* const*       global_out,
-    std::size_t           vec256) noexcept {
-    constexpr std::size_t kFusedTile = 8192u;
-    if (vec256 <= kFusedTile) {
-        avx512_gfni_lrc_gf16_dispatch_ck(
-            ck_ws, matrix, rows, total_k, num_groups, group_sizes, data_in, local_out, global_out, vec256);
-        return;
-    }
-    const uint8_t* d_sub[18];
-    uint8_t*       l_sub[18];
-    uint8_t*       g_sub[4];
-    for (std::size_t off = 0u; off < vec256; off += kFusedTile) {
-        const std::size_t tlen = (vec256 - off < kFusedTile) ? (vec256 - off) : kFusedTile;
-        for (std::size_t c = 0u; c < total_k; ++c) d_sub[c] = data_in[c] + off;
-        for (std::size_t g = 0u; g < num_groups; ++g) l_sub[g] = local_out[g] + off;
-        for (std::size_t r = 0u; r < rows; ++r) g_sub[r] = global_out[r] + off;
-        if (off == 0u) {
-            avx512_gfni_lrc_gf16_dispatch_ck(
-                ck_ws, matrix, rows, total_k, num_groups, group_sizes, d_sub, l_sub, g_sub, tlen);
-        } else if (rows == 4u) {
-            avx512_gfni_lrc_gf16_fused_256b_leaf<4u>(ck_ws, num_groups, group_sizes, d_sub, l_sub, g_sub, tlen);
-        } else if (rows == 3u) {
-            avx512_gfni_lrc_gf16_fused_256b_leaf<3u>(ck_ws, num_groups, group_sizes, d_sub, l_sub, g_sub, tlen);
-        } else if (rows == 2u) {
-            avx512_gfni_lrc_gf16_fused_256b_leaf<2u>(ck_ws, num_groups, group_sizes, d_sub, l_sub, g_sub, tlen);
-        } else {
-            avx512_gfni_lrc_gf16_fused_256b_leaf<1u>(ck_ws, num_groups, group_sizes, d_sub, l_sub, g_sub, tlen);
-        }
+    if (wide_16k) {
+        avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, false, ws64, ws64 + 8256u, 16384u);
+    } else {
+        avx512_gfni_gf16_row1_core(row, cols, inputs, out_row, n, false, ws64, ws64 + 4160u, 8192u);
     }
 }
-
-} // namespace
 
 LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
     const uint16_t*       matrix,
@@ -2934,14 +2895,15 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
     }
 
     /* Dispatch policy (strictly <= 12,288 B worker call-chain stack via sub_ws & non-inlined siblings):
-     * - For compact single-pass working sets (total_k + num_groups + rows <= 18, n >= 4 KiB, and
-     *   (total_k + num_groups + rows) * n <= 64 KiB, e.g. LRC300(12,2,2) at n == 4 KiB where all 16
-     *   streams fit in 64 KiB without hardware-prefetcher thrash), run the 256 B register-accumulated
-     *   1-pass fused kernel directly across all columns.
-     * - For all wider codes, sub-4 KiB shards, or working sets > 64 KiB (including (12,2,2) at n > 4 KiB),
+     * - For <= 18-stream GF(2^16) LRC codes with n >= 4 KiB and either (rows >= 3 && n <= 1 MiB,
+     *   e.g. LRC300(10,2,4)), (rows == 2 && 64 KiB < n <= 1 MiB, e.g. LRC300(12,2,2) at 256K..1024K),
+     *   or total working set <= 64 KiB, run the 256 B register-accumulated 1-pass fused kernel.
+     * - Otherwise (including 2-row 16K..64K where zero-setup strip_batch avoids 64-row ck table build),
      *   route through avx512_gfni_lrc_gf16_strip_batch (direct zero-copy pass when n <= kStrip16, or
      *   L1/L2 strip-tiled xor_multi_region + hoisted-ZMM gf16_mul_add_batch at kStrip16 = 32/16/8 KiB). */
-    const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) && ((rows >= 3u && n <= 262144u) || ((total_k + num_groups + rows) * n <= 65536u));
+    const bool single_pass_fused = (total_k + num_groups + rows <= 18u) && (n >= 4096u) &&
+        ((rows >= 3u && n <= 1048576u) || (rows == 2u && n > 65536u && n <= 1048576u) ||
+         ((total_k + num_groups + rows) * n <= 65536u));
     if (!single_pass_fused) {
         const std::size_t kStrip16 = (total_k <= 16u) ? 32768u : ((total_k <= 32u) ? 16384u : 8192u);
         avx512_gfni_lrc_gf16_strip_batch(
@@ -2958,7 +2920,7 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
         if (ws != nullptr && pad < ws_bytes && (ws_bytes - pad) >= kCkBytes) {
             auto* ck_ws = static_cast<Gf16CkRow*>(std::memmove(
                 reinterpret_cast<void*>(aptr), reinterpret_cast<void*>(aptr), kCkBytes));
-            avx512_gfni_lrc_gf16_dispatch_ck_tiled(
+            avx512_gfni_lrc_gf16_dispatch_ck(
                 ck_ws, matrix, rows, total_k, num_groups, group_sizes, data_in, local_out, global_out, vec256);
         } else {
             avx512_gfni_lrc_gf16_fused_vec256_stack(

@@ -1345,10 +1345,6 @@ LYNX_NOINLINE LynxResult lrc_repair_subpackets_global1(
     const std::size_t strip_b = is_gfni
         ? ((plan->k <= 16u) ? 32768u : 65536u)
         : ((plan->k <= 16u) ? 16384u : 8192u);
-    if (shard_bytes <= 4096u || (!is_gfni && shard_bytes <= strip_b)) {
-        kref.gf16_matvec(row16, 1u, plan->k, helper_packets, &out_s, shard_bytes, false);
-        return LYNX_SUCCESS;
-    }
     if (shard_bytes <= strip_b) {
         kref.gf16_mul_add_batch(row16, 1u, plan->k, helper_packets, &out_s, shard_bytes, false);
         return LYNX_SUCCESS;
@@ -1358,8 +1354,7 @@ LYNX_NOINLINE LynxResult lrc_repair_subpackets_global1(
         const std::size_t len = (shard_bytes - off < strip_b) ? (shard_bytes - off) : strip_b;
         for (uint32_t d = 0u; d < plan->k; ++d) in_s[d] = helper_packets[d] + off;
         uint8_t* os = out0 + off;
-        if (!is_gfni) kref.gf16_matvec(row16, 1u, plan->k, in_s, &os, len, false);
-        else          kref.gf16_mul_add_batch(row16, 1u, plan->k, in_s, &os, len, false);
+        kref.gf16_mul_add_batch(row16, 1u, plan->k, in_s, &os, len, false);
     }
     return LYNX_SUCCESS;
 }

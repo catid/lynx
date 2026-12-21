@@ -1388,7 +1388,7 @@ LYNX_NOINLINE void xor_multi_region_avx512(
     for (std::size_t k = 0u; k < src_count; ++k) {
         self_cnt += (srcs[k] == dst) ? 1u : 0u;
     }
-    if (self_cnt == 0u && src_count <= 8u && bytes <= ((src_count <= 6u) ? 65536u : 4096u)) {
+    if (self_cnt == 0u && src_count <= 8u) {
         avx512_xor_chunk(dst, srcs, src_count, 0u, bytes, accumulate);
         return;
     }
@@ -1397,17 +1397,15 @@ LYNX_NOINLINE void xor_multi_region_avx512(
         if (!eff_acc) std::memset(dst, 0, bytes);
         return;
     }
-    const std::size_t max_batch = (self_cnt == 0u && src_count >= 7u && bytes >= 32768u) ? 4u : 8u;
-    const std::size_t strip_sz  = (max_batch == 4u) ? 2048u : kAvx512XorStripBytes;
-    for (std::size_t off = 0u; off < bytes; off += strip_sz) {
+    for (std::size_t off = 0u; off < bytes; off += kAvx512XorStripBytes) {
         const std::size_t rem = bytes - off;
-        const std::size_t len = (rem < strip_sz) ? rem : strip_sz;
+        const std::size_t len = (rem < kAvx512XorStripBytes) ? rem : kAvx512XorStripBytes;
         uint8_t* const d = dst + off;
         bool acc = eff_acc;
         std::size_t k = 0u;
         while (k < src_count) {
             if (self_cnt == 0u) {
-                const std::size_t chunk = (src_count - k >= max_batch) ? max_batch : (src_count - k);
+                const std::size_t chunk = (src_count - k >= 8u) ? 8u : (src_count - k);
                 avx512_xor_chunk(d, srcs + k, chunk, off, len, acc);
                 acc = true;
                 k += chunk;
@@ -2253,20 +2251,45 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
     std::size_t                        base_off,
     std::size_t                        strip_len,
     __mmask64                          tail_m) noexcept {
+#if defined(_MSC_VER)
+    #define LYNX_T16_FORCE_U8(a) do { _ReadWriteBarrier(); (void)(a); } while (0)
+#elif defined(__GNUC__) || defined(__clang__)
+    #define LYNX_T16_FORCE_U8(a) __asm__ volatile("" : "+r"(a))
+#else
+    #define LYNX_T16_FORCE_U8(a) do { (void)(a); } while (0)
+#endif
     const T16AffTwiddles* volatile tw_p = &tw_in;
     #define tw (*tw_p)
     #define LYNX_T16_LD(PTR) ((( PTR ) == nullptr) ? _mm512_setzero_si512() : (kFull ? _mm512_loadu_si512((PTR) + off) : _mm512_maskz_loadu_epi8(mask, (PTR) + off)))
     #define LYNX_T16_LDU_NN(PTR) (kFull ? _mm512_loadu_si512((PTR) + off) : _mm512_maskz_loadu_epi8(mask, (PTR) + off))
     #define LYNX_T16_STU(PTR, V) do { if constexpr (kFull) _mm512_storeu_si512((PTR) + off, (V)); else _mm512_mask_storeu_epi8((PTR) + off, mask, (V)); } while (0)
     #define LYNX_AFF_INV_BF(A, B, C_U8) do { \
-        uint8_t c_tmp_ = static_cast<uint8_t>(C_U8), m0f_b_ = 0x0Fu; \
-        LYNX_FORCE_REG2(c_tmp_, m0f_b_); \
-        const __m512i m0f_v_ = _mm512_set1_epi8(static_cast<char>(m0f_b_)); \
+        uint8_t c_tmp_ = static_cast<uint8_t>(C_U8); \
+        LYNX_T16_FORCE_U8(c_tmp_); \
         (B) = _mm512_xor_si512((A), (B)); \
-        (A) = _mm512_xor_si512((A), avx512_gf8_mul_vec512((B), avx512_load_lo512(c_tmp_), avx512_load_hi512(c_tmp_), m0f_v_)); \
+        (A) = _mm512_xor_si512((A), avx512_gf8_mul_vec512((B), avx512_load_lo512(c_tmp_), avx512_load_hi512(c_tmp_), m0f_v)); \
         LYNX_FORCE_VEC_REG(A); \
     } while (0)
-
+    #define LYNX_AFF_INV_BF2(A0, B0, A1, B1, C_U8) do { \
+        uint8_t c_tmp_ = static_cast<uint8_t>(C_U8); \
+        LYNX_T16_FORCE_U8(c_tmp_); \
+        const __m512i lo_v_ = avx512_load_lo512(c_tmp_), hi_v_ = avx512_load_hi512(c_tmp_); \
+        (B0) = _mm512_xor_si512((A0), (B0)); \
+        (A0) = _mm512_xor_si512((A0), avx512_gf8_mul_vec512((B0), lo_v_, hi_v_, m0f_v)); \
+        (B1) = _mm512_xor_si512((A1), (B1)); \
+        (A1) = _mm512_xor_si512((A1), avx512_gf8_mul_vec512((B1), lo_v_, hi_v_, m0f_v)); \
+        LYNX_FORCE_VEC_REG(A0); LYNX_FORCE_VEC_REG(A1); \
+    } while (0)
+    #define LYNX_AFF_INV_BF4(A0, B0, A1, B1, A2, B2, A3, B3, C_U8) do { \
+        uint8_t c_tmp_ = static_cast<uint8_t>(C_U8); \
+        LYNX_T16_FORCE_U8(c_tmp_); \
+        const __m512i lo_v_ = avx512_load_lo512(c_tmp_), hi_v_ = avx512_load_hi512(c_tmp_); \
+        (B0) = _mm512_xor_si512((A0), (B0)); (A0) = _mm512_xor_si512((A0), avx512_gf8_mul_vec512((B0), lo_v_, hi_v_, m0f_v)); \
+        (B1) = _mm512_xor_si512((A1), (B1)); (A1) = _mm512_xor_si512((A1), avx512_gf8_mul_vec512((B1), lo_v_, hi_v_, m0f_v)); \
+        (B2) = _mm512_xor_si512((A2), (B2)); (A2) = _mm512_xor_si512((A2), avx512_gf8_mul_vec512((B2), lo_v_, hi_v_, m0f_v)); \
+        (B3) = _mm512_xor_si512((A3), (B3)); (A3) = _mm512_xor_si512((A3), avx512_gf8_mul_vec512((B3), lo_v_, hi_v_, m0f_v)); \
+        LYNX_FORCE_VEC_REG(A0); LYNX_FORCE_VEC_REG(A1); LYNX_FORCE_VEC_REG(A2); LYNX_FORCE_VEC_REG(A3); \
+    } while (0)
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
@@ -2317,6 +2340,9 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
         }
 
         LYNX_COMPILER_BARRIER();
+        uint8_t m0f_b = 0x0Fu;
+        LYNX_T16_FORCE_U8(m0f_b);
+        const __m512i m0f_v = _mm512_set1_epi8(static_cast<char>(m0f_b));
         LYNX_AFF_INV_BF(x0,  x1,  tw.s0[0]); LYNX_AFF_INV_BF(x2,  x3,  tw.s0[1]);
         LYNX_AFF_INV_BF(x4,  x5,  tw.s0[2]); LYNX_AFF_INV_BF(x6,  x7,  tw.s0[3]);
         LYNX_COMPILER_BARRIER();
@@ -2324,27 +2350,21 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
         LYNX_AFF_INV_BF(x12, x13, tw.s0[6]); LYNX_AFF_INV_BF(x14, x15, tw.s0[7]);
         LYNX_COMPILER_BARRIER();
 
-        LYNX_AFF_INV_BF(x0,  x2,  tw.s1[0]); LYNX_AFF_INV_BF(x1,  x3,  tw.s1[0]);
-        LYNX_AFF_INV_BF(x4,  x6,  tw.s1[1]); LYNX_AFF_INV_BF(x5,  x7,  tw.s1[1]);
+        LYNX_AFF_INV_BF2(x0,  x2,  x1,  x3,  tw.s1[0]);
+        LYNX_AFF_INV_BF2(x4,  x6,  x5,  x7,  tw.s1[1]);
         LYNX_COMPILER_BARRIER();
-        LYNX_AFF_INV_BF(x8,  x10, tw.s1[2]); LYNX_AFF_INV_BF(x9,  x11, tw.s1[2]);
-        LYNX_AFF_INV_BF(x12, x14, tw.s1[3]); LYNX_AFF_INV_BF(x13, x15, tw.s1[3]);
-        LYNX_COMPILER_BARRIER();
-
-        LYNX_AFF_INV_BF(x0, x4,  tw.s2[0]); LYNX_AFF_INV_BF(x1, x5,  tw.s2[0]);
-        LYNX_AFF_INV_BF(x2, x6,  tw.s2[0]); LYNX_AFF_INV_BF(x3, x7,  tw.s2[0]);
-        LYNX_COMPILER_BARRIER();
-        LYNX_AFF_INV_BF(x8, x12, tw.s2[1]); LYNX_AFF_INV_BF(x9, x13, tw.s2[1]);
-        LYNX_AFF_INV_BF(x10,x14, tw.s2[1]); LYNX_AFF_INV_BF(x11,x15, tw.s2[1]);
+        LYNX_AFF_INV_BF2(x8,  x10, x9,  x11, tw.s1[2]);
+        LYNX_AFF_INV_BF2(x12, x14, x13, x15, tw.s1[3]);
         LYNX_COMPILER_BARRIER();
 
-        LYNX_AFF_INV_BF(x0, x8,  tw.s3); LYNX_AFF_INV_BF(x1, x9,  tw.s3);
+        LYNX_AFF_INV_BF4(x0, x4, x1, x5, x2, x6, x3, x7,     tw.s2[0]);
         LYNX_COMPILER_BARRIER();
-        LYNX_AFF_INV_BF(x2, x10, tw.s3); LYNX_AFF_INV_BF(x3, x11, tw.s3);
+        LYNX_AFF_INV_BF4(x8, x12, x9, x13, x10, x14, x11, x15, tw.s2[1]);
         LYNX_COMPILER_BARRIER();
-        LYNX_AFF_INV_BF(x4, x12, tw.s3); LYNX_AFF_INV_BF(x5, x13, tw.s3);
+
+        LYNX_AFF_INV_BF4(x0, x8, x1, x9, x2, x10, x3, x11, tw.s3);
         LYNX_COMPILER_BARRIER();
-        LYNX_AFF_INV_BF(x6, x14, tw.s3); LYNX_AFF_INV_BF(x7, x15, tw.s3);
+        LYNX_AFF_INV_BF4(x4, x12, x5, x13, x6, x14, x7, x15, tw.s3);
         LYNX_COMPILER_BARRIER();
 
         if constexpr (kFirstGroup) {
@@ -2376,6 +2396,8 @@ LYNX_NOINLINE void avx512_t16_inv_group_strip(
         }
     }
 
+    #undef LYNX_AFF_INV_BF4
+    #undef LYNX_AFF_INV_BF2
     #undef LYNX_AFF_INV_BF
     #undef LYNX_T16_STU
     #undef LYNX_T16_LDU_NN
@@ -2394,17 +2416,33 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
     #define LYNX_T16_LDU_NN(PTR) (kFull ? _mm512_loadu_si512((PTR) + off) : _mm512_maskz_loadu_epi8(mask, (PTR) + off))
     #define LYNX_T16_STU(PTR, V) do { if constexpr (kFull) _mm512_storeu_si512((PTR) + off, (V)); else _mm512_mask_storeu_epi8((PTR) + off, mask, (V)); } while (0)
     #define LYNX_AFF_FWD_BF(A, B, C_U8) do { \
-        uint8_t c_tmp_ = static_cast<uint8_t>((C_U8) ^ (s & 0u)), m0f_b_ = 0x0Fu; \
-        LYNX_FORCE_REG2(c_tmp_, m0f_b_); \
-        const __m512i m0f_v_ = _mm512_set1_epi8(static_cast<char>(m0f_b_)); \
-        (A) = _mm512_xor_si512((A), avx512_gf8_mul_vec512((B), avx512_load_lo512(c_tmp_), avx512_load_hi512(c_tmp_), m0f_v_)); \
+        uint8_t c_tmp_ = static_cast<uint8_t>((C_U8) ^ (s & 0u)); \
+        LYNX_T16_FORCE_U8(c_tmp_); \
+        (A) = _mm512_xor_si512((A), avx512_gf8_mul_vec512((B), avx512_load_lo512(c_tmp_), avx512_load_hi512(c_tmp_), m0f_v)); \
         (B) = _mm512_xor_si512((A), (B)); \
         LYNX_FORCE_VEC_REG(B); \
+    } while (0)
+    #define LYNX_AFF_FWD_BF2(A0, B0, A1, B1, C_U8) do { \
+        uint8_t c_tmp_ = static_cast<uint8_t>((C_U8) ^ (s & 0u)); \
+        LYNX_T16_FORCE_U8(c_tmp_); \
+        const __m512i lo_v_ = avx512_load_lo512(c_tmp_), hi_v_ = avx512_load_hi512(c_tmp_); \
+        (A0) = _mm512_xor_si512((A0), avx512_gf8_mul_vec512((B0), lo_v_, hi_v_, m0f_v)); (B0) = _mm512_xor_si512((A0), (B0)); \
+        (A1) = _mm512_xor_si512((A1), avx512_gf8_mul_vec512((B1), lo_v_, hi_v_, m0f_v)); (B1) = _mm512_xor_si512((A1), (B1)); \
+        LYNX_FORCE_VEC_REG(B0); LYNX_FORCE_VEC_REG(B1); \
+    } while (0)
+    #define LYNX_AFF_FWD_BF4(A0, B0, A1, B1, A2, B2, A3, B3, C_U8) do { \
+        uint8_t c_tmp_ = static_cast<uint8_t>((C_U8) ^ (s & 0u)); \
+        LYNX_T16_FORCE_U8(c_tmp_); \
+        const __m512i lo_v_ = avx512_load_lo512(c_tmp_), hi_v_ = avx512_load_hi512(c_tmp_); \
+        (A0) = _mm512_xor_si512((A0), avx512_gf8_mul_vec512((B0), lo_v_, hi_v_, m0f_v)); (B0) = _mm512_xor_si512((A0), (B0)); \
+        (A1) = _mm512_xor_si512((A1), avx512_gf8_mul_vec512((B1), lo_v_, hi_v_, m0f_v)); (B1) = _mm512_xor_si512((A1), (B1)); \
+        (A2) = _mm512_xor_si512((A2), avx512_gf8_mul_vec512((B2), lo_v_, hi_v_, m0f_v)); (B2) = _mm512_xor_si512((A2), (B2)); \
+        (A3) = _mm512_xor_si512((A3), avx512_gf8_mul_vec512((B3), lo_v_, hi_v_, m0f_v)); (B3) = _mm512_xor_si512((A3), (B3)); \
+        LYNX_FORCE_VEC_REG(B0); LYNX_FORCE_VEC_REG(B1); LYNX_FORCE_VEC_REG(B2); LYNX_FORCE_VEC_REG(B3); \
     } while (0)
     #define LYNX_AFF_FWD_BF0(A, B) do { \
         (B) = _mm512_xor_si512((A), (B)); \
     } while (0)
-
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
@@ -2431,13 +2469,15 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
 
         LYNX_AFF_FWD_BF0(x0, x4); LYNX_AFF_FWD_BF0(x1, x5);
         LYNX_AFF_FWD_BF0(x2, x6); LYNX_AFF_FWD_BF0(x3, x7);
-        LYNX_AFF_FWD_BF(x8,  x12, 0x16u); LYNX_AFF_FWD_BF(x9,  x13, 0x16u);
-        LYNX_AFF_FWD_BF(x10, x14, 0x16u); LYNX_AFF_FWD_BF(x11, x15, 0x16u);
+        uint8_t m0f_b = 0x0Fu;
+        LYNX_T16_FORCE_U8(m0f_b);
+        const __m512i m0f_v = _mm512_set1_epi8(static_cast<char>(m0f_b));
+        LYNX_AFF_FWD_BF4(x8, x12, x9, x13, x10, x14, x11, x15, 0x16u);
 
         LYNX_AFF_FWD_BF0(x0, x2); LYNX_AFF_FWD_BF0(x1, x3);
-        LYNX_AFF_FWD_BF(x4,  x6,  0x06u); LYNX_AFF_FWD_BF(x5,  x7,  0x06u);
-        LYNX_AFF_FWD_BF(x8,  x10, 0x1cu); LYNX_AFF_FWD_BF(x9,  x11, 0x1cu);
-        LYNX_AFF_FWD_BF(x12, x14, 0x1au); LYNX_AFF_FWD_BF(x13, x15, 0x1au);
+        LYNX_AFF_FWD_BF2(x4,  x6,  x5,  x7,  0x06u);
+        LYNX_AFF_FWD_BF2(x8,  x10, x9,  x11, 0x1cu);
+        LYNX_AFF_FWD_BF2(x12, x14, x13, x15, 0x1au);
 
         LYNX_AFF_FWD_BF0(x0, x1);
         LYNX_AFF_FWD_BF(x2,  x3,  0x02u); LYNX_AFF_FWD_BF(x4,  x5,  0x04u);
@@ -2474,7 +2514,10 @@ LYNX_NOINLINE void avx512_t16_fwd_strip(
     }
 
     #undef LYNX_AFF_FWD_BF0
+    #undef LYNX_AFF_FWD_BF4
+    #undef LYNX_AFF_FWD_BF2
     #undef LYNX_AFF_FWD_BF
+    #undef LYNX_T16_FORCE_U8
     #undef LYNX_T16_STU
     #undef LYNX_T16_LDU_NN
 }

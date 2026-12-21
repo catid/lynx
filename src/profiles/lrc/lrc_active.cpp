@@ -988,7 +988,11 @@ LYNX_NOINLINE void scalar_stage2_prefolded_gf16(
                 }
             }
         } else {
-            kt.gf16_mul_add_batch(fused16, m, n_src, ptrs, out_strip, len, false);
+            const std::size_t used_ws = static_cast<std::size_t>(ctx.multi_grp_cnt) * strip_stride;
+            const std::size_t rem_ws  = (ctx.ws != nullptr && used_ws < ctx.ws_avail) ? (ctx.ws_avail - used_ws) : 0u;
+            if (m != 1u || !gf16_row1_ws_fast(kt.isa, fused16, n_src, ptrs, out_strip[0], len, ctx.ws + used_ws, rem_ws)) {
+                kt.gf16_mul_add_batch(fused16, m, n_src, ptrs, out_strip, len, false);
+            }
         }
 
         for (uint32_t mg = 0u; mg < ctx.multi_grp_cnt; ++mg) {
@@ -1223,9 +1227,7 @@ inline LynxResult decode_scalar_erased_core(
             break;
         }
     }
-    const bool is_gfni_s13 = (kt.isa == LYNX_ISA_AVX512_GFNI || kt.isa == LYNX_ISA_AVX2_GFNI);
-    if ((has_singleton_data || (plan->base_field_bits == 16u && !is_gfni_s13)) &&
-        ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
+    if (has_singleton_data && ctx.excess_total == 0u && ctx.glob_ecnt > 0u) {
         scalar_stage13_fused_gf8_16(sc, kt);
         return LYNX_SUCCESS;
     }
@@ -1950,7 +1952,8 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
     if (kt.isa == LYNX_ISA_AVX512_GFNI && rows >= 1u &&
         (plan->k + plan->l + rows <= 18u) &&
         shard_bytes >= 4096u &&
-        ((rows >= 3u && shard_bytes <= 262144u) ||
+        ((rows >= 3u && shard_bytes <= 1048576u) ||
+         (rows == 2u && shard_bytes > 65536u && shard_bytes <= 1048576u) ||
          static_cast<std::size_t>(plan->k + plan->l + rows) * shard_bytes <= 65536u)) {
         uint32_t cur = 0u;
         bool contiguous_groups = true;
