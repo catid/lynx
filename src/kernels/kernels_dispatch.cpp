@@ -386,7 +386,7 @@ bool gf16_lrc_fused_encode_fast(
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-    if (isa == LYNX_ISA_AVX512_GFNI && rows >= 1u && rows <= 4u && num_groups <= 64u) {
+    if (isa == LYNX_ISA_AVX512_GFNI && rows >= 3u && rows <= 4u && num_groups <= 64u) {
         gf16_lrc_fused_encode_avx512_gfni(
             matrix, rows, num_groups, group_sizes, data_in, local_out, global_out, bytes, ws, ws_bytes);
         return true;

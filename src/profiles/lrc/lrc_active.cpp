@@ -1949,11 +1949,9 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
         std::memcpy(&mat[row * plan->k], plan->c16[row],
                     static_cast<std::size_t>(plan->k) * sizeof(uint16_t));
     }
-    if (kt.isa == LYNX_ISA_AVX512_GFNI && rows >= 1u &&
+    if (kt.isa == LYNX_ISA_AVX512_GFNI && rows >= 3u &&
         (plan->k + plan->l + rows <= 18u) &&
-        shard_bytes >= 4096u &&
-        ((rows >= 3u && shard_bytes <= 1048576u) ||
-         static_cast<std::size_t>(plan->k + plan->l + rows) * shard_bytes <= 65536u)) {
+        shard_bytes >= 4096u && shard_bytes <= 1048576u) {
         uint32_t cur = 0u;
         bool contiguous_groups = true;
         for (uint32_t g = 0u; g < plan->l; ++g) {
