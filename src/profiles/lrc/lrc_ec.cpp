@@ -24,7 +24,7 @@
  *      multi-disk corruptions are located without blind spots.
  *   5. Under LYNX_EC_BOUNDED_DISTANCE: enforces 2e + s <= d - 1 strictly (both
  *      scalar GF8/GF16 profiles and persistent Profile 309 alpha = 4 GF8);
- *      when auth != nullptr, STILL verifies full-stripe "LYNX-STRIPE-V1\0"
+ *      when auth != nullptr, STILL verifies full-stripe "LYNX-STRIPE-V2\0"
  *      SHA-256 via integrity::verify_and_commit_stripe() EVEN when syndrome == 0.
  *   6. Under LYNX_EC_AUTH_PMDS: enforces Delta(E union S) <= h - 1 (plus
  *      authenticated pure-global parity healing when data is intact), supports
@@ -801,7 +801,8 @@ LYNX_NOINLINE bool verify_and_solve_support_simd8(
     return true;
 }
 
-bool verify_and_solve_support(
+// Drop the solve frame before authenticating a candidate on the same stack.
+LYNX_NOINLINE bool verify_and_solve_support(
     const LrcPlan*  plan,
     const uint32_t* cand,
     uint32_t        m,
@@ -1691,6 +1692,7 @@ struct ScalarSearchCtx {
     uint8_t*                ws_base;
     std::size_t             ws_stride;
     const lynx_ro_t*        staged_ro;
+    const lynx_exec_t*      exec;
     std::size_t             shard_bytes;
     bool                    saw_digest_failure;
     bool                    terminal_digest_reject;
@@ -1831,10 +1833,12 @@ LYNX_NOINLINE LynxResult verify_staged_data_digest_stream(
         const uint8_t* p = (staged_bufs != nullptr)
             ? staged_bufs[i]
             : (ws_base + static_cast<std::size_t>(i) * ws_stride);
-        if (shard_bytes > 0u &&
-            !integrity::sha256_update_checked(&sha, p, shard_bytes)) {
-            return LYNX_OVERFLOW;
-        }
+        integrity::Sha256Ctx leaf;
+        integrity::shard_digest_begin(&leaf, wire_hash, auth->stripe_id, auth->generation, i);
+        uint8_t hash[LYNX_HASH_BYTES];
+        if (!integrity::sha256_update_checked(&leaf, p, shard_bytes) ||
+            !integrity::sha256_final_checked(&leaf, hash)) return LYNX_OVERFLOW;
+        integrity::sha256_update(&sha, hash, sizeof(hash));
     }
     uint8_t digest[LYNX_HASH_BYTES];
     if (!integrity::sha256_final_checked(&sha, digest)) {
@@ -1908,7 +1912,7 @@ bool try_accept_scalar_candidate(
         ++ctx->stat_sha_calls;
         const LynxResult drc = (ctx->staged_ro != nullptr)
             ? integrity::verify_stripe_digest(
-                  plan->wire_hash, ctx->auth, ctx->staged_ro, plan->k, ctx->shard_bytes)
+                  plan->wire_hash, ctx->auth, ctx->staged_ro, plan->k, ctx->shard_bytes, ctx->exec)
             : verify_staged_data_digest_stream(
                   plan->wire_hash, ctx->auth, ctx->staged_bufs, ctx->ws_base, ctx->ws_stride,
                   plan->k, ctx->shard_bytes);
@@ -2488,7 +2492,13 @@ LYNX_NOINLINE bool collect_generalized_mk_support(
     const uint32_t m_eff  = (er_cnt == 0u) ? m_rows : proj->m_proj;
     const uint32_t bits   = plan->base_field_bits;
 
-    if (!(ctx->mode == LYNX_EC_AUTH_PMDS && active_dim >= 1u && active_dim <= 8u &&
+    // With rank two and 2e+s < d, exactly the two error columns
+    // lie in the projected syndrome plane. A third would give a
+    // dependence on at most s+3 original columns. Reuse the echelon
+    // form from extraction, including for the no-erasure case.
+    const bool rank_two_bdd = ctx->mode == LYNX_EC_BOUNDED_DISTANCE &&
+                              active_dim == 2u && er_cnt + 4u < plan->distance;
+    if (!((rank_two_bdd || ctx->mode == LYNX_EC_AUTH_PMDS) && active_dim >= 1u && active_dim <= 8u &&
           (active_dim <= ctx->max_errors_cap) &&
           (er_cnt + active_dim <= m_rows))) {
         return false;
@@ -2584,9 +2594,32 @@ LYNX_NOINLINE bool find_scalar_no_erasure_from_basis(
         (2u <= m_rows) &&
         ((ctx->mode == LYNX_EC_BOUNDED_DISTANCE && bdd_max_e >= 2u) ||
          (ctx->mode == LYNX_EC_AUTH_PMDS));
-    if (allow_e2 && basis_dim <= 2u) {
+    if (allow_e2 && (basis_dim == 1u || (basis_dim == 2u && ctx->mode == LYNX_EC_AUTH_PMDS))) {
+        // For dependent errors keep the pair search. A nonzero
+        // local XOR check must meet the pair, and a zero one cannot
+        // meet exactly one of its two nonzero errors.
+        const bool local_filter = ctx->mode == LYNX_EC_BOUNDED_DISTANCE && !plan->is_all_symbol;
+        uint8_t group[kLrcMaxNodes];
+        uint32_t active = 0;
+        if (local_filter) {
+            for (uint32_t g = 0; g < plan->l; ++g) active += ctx->syn_basis[0][g] != 0u;
+            if (active > 2u) return false;
+            for (uint32_t i = 0; i < plan->n; ++i)
+                group[i] = static_cast<uint8_t>(node_group_of(plan, i));
+        }
         for (uint32_t u = 0u; u < plan->n; ++u) {
             for (uint32_t v = u + 1u; v < plan->n; ++v) {
+                if (local_filter) {
+                    const uint32_t a = group[u], b = group[v];
+                    const bool hit_a = a < plan->l && ctx->syn_basis[0][a] != 0u;
+                    const bool hit_b = b < plan->l && ctx->syn_basis[0][b] != 0u;
+                    if (a == b) {
+                        if (active && (active != 1u || !hit_a)) continue;
+                    } else if ((a < plan->l && !hit_a) || (b < plan->l && !hit_b) ||
+                               active != unsigned(hit_a) + unsigned(hit_b)) {
+                        continue;
+                    }
+                }
                 bool match_all = true;
                 for (uint32_t b = 0u; b < basis_dim; ++b) {
                     if (!lane_pair_matches(plan, ctx->syn_basis[b], u, v)) {
@@ -3036,7 +3069,7 @@ LYNX_NOINLINE bool extract_and_collect_mk_no_erasure(
     }
     ctx->syn_basis = syn_basis;
     ctx->basis_dim = basis_dim;
-    if (ctx->mode == LYNX_EC_AUTH_PMDS) {
+    if (ctx->mode == LYNX_EC_AUTH_PMDS || basis_dim == 2u) {
         *out_has_mk = collect_generalized_mk_support(
             ctx, nullptr, echelon, piv_row, basis_dim, out_mk_errs, out_mk_cnt);
     }
@@ -3093,7 +3126,7 @@ LYNX_NOINLINE bool init_proj_and_collect_mk_erased(
     }
     ctx->syn_basis = syn_basis;
     ctx->basis_dim = proj_dim;
-    if (ctx->mode == LYNX_EC_AUTH_PMDS) {
+    if (ctx->mode == LYNX_EC_AUTH_PMDS || proj_dim == 2u) {
         *out_has_mk = collect_generalized_mk_support(
             ctx, proj, echelon, piv_row, proj_dim, out_mk_errs, out_mk_cnt);
     }
@@ -3152,7 +3185,7 @@ LYNX_NOINLINE bool try_erased_e1_e2_impl(
         }
     }
 
-    if (allow_e2 && proj_dim <= 2u) {
+    if (allow_e2 && (proj_dim == 1u || (proj_dim == 2u && ctx->mode == LYNX_EC_AUTH_PMDS))) {
         for (uint32_t u = 0u; u < plan->n; ++u) {
             if (ctx->is_erased[u]) continue;
             project_h_col(plan, proj, u, col_u);
@@ -3357,7 +3390,8 @@ LYNX_NOINLINE LynxResult commit_located(
     const lynx_mask_t&      commit_mask,
     const lynx_rw_t*        caller_shards,
     uint8_t*                sub_ws,
-    std::size_t             sub_ws_bytes) noexcept {
+    std::size_t             sub_ws_bytes,
+    const lynx_exec_t*      exec) noexcept {
     if (sub_ws == nullptr || sub_ws_bytes < kEcStagedRoScratchBytes) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
@@ -3373,7 +3407,7 @@ LYNX_NOINLINE LynxResult commit_located(
         ec_mode, plan->wire_hash, auth, syndrome_is_zero,
         plan->k, plan->n, shard_bytes,
         staged_ro, commit_mask, caller_shards,
-        &lrc_vtc_parity_cb, pctx_ro);
+        &lrc_vtc_parity_cb, pctx_ro, exec);
 }
 
 LYNX_NOINLINE LynxResult verify_only_located(
@@ -3384,7 +3418,8 @@ LYNX_NOINLINE LynxResult verify_only_located(
     std::size_t             stride,
     std::size_t             shard_bytes,
     uint8_t*                sub_ws,
-    std::size_t             sub_ws_bytes) noexcept {
+    std::size_t             sub_ws_bytes,
+    const lynx_exec_t*      exec) noexcept {
     if (sub_ws == nullptr || sub_ws_bytes < kEcShardPtrsScratchBytes) {
         return LYNX_WORKSPACE_TOO_SMALL;
     }
@@ -3403,8 +3438,11 @@ LYNX_NOINLINE LynxResult verify_only_located(
         }
     }
     if (auth != nullptr) {
-        return verify_staged_data_digest_stream(
-            plan->wire_hash, auth, nullptr, ws, stride, plan->k, shard_bytes);
+        if (sub_ws_bytes < kEcStagedRoScratchBytes) return LYNX_WORKSPACE_TOO_SMALL;
+        auto* views = static_cast<lynx_ro_t*>(std::memmove(sub_ws, sub_ws, kEcStagedRoScratchBytes));
+        for (uint32_t i = 0; i < plan->k; ++i)
+            views[i] = {ws + static_cast<std::size_t>(i) * stride, shard_bytes};
+        return integrity::verify_stripe_digest(plan->wire_hash, auth, views, plan->k, shard_bytes, exec);
     }
     return LYNX_SUCCESS;
 }
@@ -3503,7 +3541,9 @@ LYNX_NOINLINE LynxResult locate_stage_and_search(
     bool*                   out_syndrome_is_zero,
     uint8_t**               out_sub_ws,
     std::size_t*            out_sub_ws_bytes,
-    LrcLocateStats*         out_stats) noexcept {
+    LrcLocateStats*         out_stats,
+    const lynx_exec_t*      exec,
+    lynx_ro_t*              digest_views) noexcept {
     uint32_t err_cnt = 0u;
     bool syndrome_is_zero = false;
     uint8_t* sub_ws = nullptr;
@@ -3570,7 +3610,14 @@ LYNX_NOINLINE LynxResult locate_stage_and_search(
             sctx.staged_bufs            = nullptr;
             sctx.ws_base                = ws;
             sctx.ws_stride              = stride;
-            sctx.staged_ro              = nullptr;
+            // Reuse the API's input views after staging. All candidate
+            // updates change the bytes in place, so the views stay valid.
+            if (auth && digest_views) {
+                for (uint32_t i = 0; i < plan->k; ++i)
+                    digest_views[i] = {ws + static_cast<std::size_t>(i) * stride, shard_bytes};
+            }
+            sctx.staged_ro              = digest_views;
+            sctx.exec                   = exec;
             sctx.shard_bytes            = shard_bytes;
             sctx.saw_digest_failure     = false;
             sctx.terminal_digest_reject = false;
@@ -3615,7 +3662,9 @@ LynxResult lrc_locate_and_correct(
     bool                    apply_correction,
     void*                   workspace,
     std::size_t             workspace_bytes,
-    LrcLocateStats*         out_stats) noexcept {
+    LrcLocateStats*         out_stats,
+    const lynx_exec_t*      exec,
+    lynx_ro_t*              digest_views) noexcept {
     if (out_stats != nullptr) {
         *out_stats = {0u, 0u, 0u};
     }
@@ -3713,7 +3762,7 @@ LynxResult lrc_locate_and_correct(
     const LynxResult sr_rc = locate_stage_and_search(
         plan, kref, ec, auth, erased_nodes, erased_count, er_cnt, era_mask,
         caller_shards, shard_bytes, ws, ws_avail, stride,
-        err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats);
+        err_nodes, &err_cnt, &syndrome_is_zero, &sub_ws, &sub_ws_bytes, out_stats, exec, digest_views);
     if (sr_rc != LYNX_SUCCESS) {
         return sr_rc;
     }
@@ -3729,9 +3778,9 @@ LynxResult lrc_locate_and_correct(
     const LynxResult cv_rc = apply_correction
         ? commit_located(
               plan, kref, ec->mode, auth, syndrome_is_zero, ws, stride,
-              shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes)
+              shard_bytes, commit_mask, caller_shards, sub_ws, sub_ws_bytes, exec)
         : verify_only_located(
-              plan, kref, auth, ws, stride, shard_bytes, sub_ws, sub_ws_bytes);
+              plan, kref, auth, ws, stride, shard_bytes, sub_ws, sub_ws_bytes, exec);
     if (cv_rc != LYNX_SUCCESS) {
         return cv_rc;
     }

@@ -670,7 +670,7 @@ void test_a2_coalesced_repairs() {
 }
 
 // ============================================================================
-// Test 4: A3 VTC ("LYNX-STRIPE-V1\0" & "LYNX-LEAF-V1\0") 1-Bit Flip Zero-Mutation
+// Test 4: A3 VTC ("LYNX-STRIPE-V2\0" & "LYNX-LEAF-V1\0") 1-Bit Flip Zero-Mutation
 // ============================================================================
 void test_a3_vtc_zero_mutation() {
     printf("[Test 4] A3 VTC full-stripe & leaf 1-bit flip zero-mutation tests...\n");
@@ -715,7 +715,7 @@ void test_a3_vtc_zero_mutation() {
         CHECK_EQ(cyclic_engine_encode(plan, d_ptrs.data(), p_ptrs.data(), sb, enc_ws.ptr, enc_ws.bytes),
                  LYNX_SUCCESS);
 
-        // Compute authoritative "LYNX-STRIPE-V1\0" SHA-256 commitment
+        // Compute authoritative "LYNX-STRIPE-V2\0" SHA-256 commitment
         std::vector<lynx_ro_t> data_ro(plan.k);
         for (uint32_t d = 0u; d < plan.k; ++d) {
             data_ro[d] = {shards[d].data(), sb};
@@ -1084,7 +1084,7 @@ void test_edge_and_hygiene_guards() {
     CHECK_EQ(cyclic_engine_workspace_bytes(t16_plan, CYCLIC_OP_ENCODE, 32768u, &dummy_ws),
              LYNX_INVALID_SIZE);
     CHECK_EQ(cyclic_engine_workspace_bytes(t16_plan, CYCLIC_OP_DECODE_BDD, 65536u, &dummy_ws),
-             LYNX_UNSUPPORTED);
+             LYNX_SUCCESS);
 
     // Workspace overlapping req->limits->resident -> LYNX_OVERLAP before touching workspace!
     {

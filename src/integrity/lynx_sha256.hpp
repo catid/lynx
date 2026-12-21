@@ -65,11 +65,17 @@ bool digest_equal_ct(
     const uint8_t b[LYNX_HASH_BYTES]) noexcept;
 
 /*
- * Domain-separated full-stripe SHA-256 ("LYNX-STRIPE-V1\0", 15 bytes):
- *   SHA256("LYNX-STRIPE-V1\0" || wire_hash[32] || LE64(stripe_id) ||
- *          LE64(generation) || D_0 || ... || D_{K-1})
+ * Domain-separated full-stripe SHA-256 ("LYNX-STRIPE-V2\0", 15 bytes):
+ *   SHA256("LYNX-STRIPE-V2\0" || wire_hash[32] || LE64(stripe_id) ||
+ *          LE64(generation) || h_0 || ... || h_{K-1})
+ *   h_i = SHA256("LYNX-SHARD-V2\0" || wire_hash || LE64(stripe_id) ||
+ *                LE64(generation) || LE32(i) || D_i)
  * Fails with LYNX_OVERFLOW if total preimage exceeds kSha256MaxBytes (2^61 - 1 B).
  */
+void shard_digest_begin(Sha256Ctx* ctx, const lynx_hash_t& wire_hash,
+                        uint64_t stripe_id, uint64_t generation, uint32_t index,
+                        bool disable_hw = false) noexcept;
+
 void stripe_digest_begin(
     Sha256Ctx*         ctx,
     const lynx_hash_t& wire_hash,
@@ -83,14 +89,17 @@ LynxResult compute_stripe_digest(
     const lynx_ro_t*   data_shards,
     std::size_t        k,
     std::size_t        shard_bytes,
-    lynx_hash_t*       out_digest) noexcept;
+    lynx_hash_t*       out_digest,
+    lynx_isa_t         isa = LYNX_ISA_AUTO,
+    const lynx_exec_t* exec = nullptr) noexcept;
 
 LynxResult verify_stripe_digest(
     const lynx_hash_t&      wire_hash,
     const lynx_integrity_t* auth,
     const lynx_ro_t*        data_shards,
     std::size_t             k,
-    std::size_t             shard_bytes) noexcept;
+    std::size_t             shard_bytes,
+    const lynx_exec_t*      exec = nullptr) noexcept;
 
 /*
  * Domain-separated partial-repair leaf SHA-256 ("LYNX-LEAF-V1\0", 13 bytes):
@@ -152,15 +161,13 @@ LynxResult compute_leaf_digests_batch(
     lynx_hash_t*        out_digests,
     lynx_isa_t          isa) noexcept;
 
-/*
- * Multi-buffer independent-stripe SHA-256 batch computer & verifier:
- * Each stripe `b in [0, batch_count)` hashes its own sequential
- *   `"LYNX-STRIPE-V1\0" || wire_hash || LE64(stripe_ids[b]) || LE64(generations[b]) || D_0 || ... || D_{k-1}`
- * preimage in lockstep across 16/8/4 SIMD lanes (never cross-shard hashing a
- * single stripe!). `batch_data_shards[b * k + d]` gives data shard `d` of stripe `b`.
- */
-
+/* Stream independent stripes in lockstep. Each lane folds completed shard
+ * hashes into its own V2 root. Updates may cross any shard boundary. */
 struct Sha256StripeMbStream {
+    Sha256Ctx            roots[16u];
+    lynx_hash_t          wire_hash;
+    uint64_t             stripe_id, generation;
+    std::size_t          index, k, shard_bytes;
     alignas(64) uint32_t st[4u][8u * 16u];
     alignas(64) uint8_t  lane_buf[16u][64u];
     Sha256Ctx            scalar_ctx[16u];
@@ -244,7 +251,7 @@ LynxResult validate_ec_auth_preread(
  *      LYNX_EC_BOUNDED_DISTANCE, with zero caller bytes mutated).
  *   5. Invokes mandatory `parity_verify` callback on `staged_shards[0..n)` to
  *      confirm full-lane syndrome == 0 / parity re-encode BEFORE commit.
- *   6. Whenever `auth != nullptr`, verifies full-stripe "LYNX-STRIPE-V1\0"
+ *   6. Whenever `auth != nullptr`, verifies full-stripe "LYNX-STRIPE-V2\0"
  *      SHA-256 EVEN WHEN `syndrome_is_zero == true` (LYNX_INTEGRITY_FAILURE on
  *      mismatch with ZERO caller bytes mutated).
  *   7. Only after every verification passes, commits `commit_mask` shards from
@@ -262,7 +269,8 @@ LynxResult verify_and_commit_stripe(
     const lynx_mask_t&      commit_mask,
     const lynx_rw_t*        caller_shards,
     ParityVerifyFn          parity_verify,
-    lynx_ro_t               parity_ctx) noexcept;
+    lynx_ro_t               parity_ctx,
+    const lynx_exec_t*      exec = nullptr) noexcept;
 
 /*
  * Atomic Verify-Then-Commit (VTC) partial-repair leaf publisher:

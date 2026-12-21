@@ -312,7 +312,7 @@ size_t max_logical_extents_for_repair(const CyclicEnginePlan& plan,
     } else if (target_count == 2u && is_t16_profile(plan.profile)) {
         // Cross-group: 8 peers * 1 + 70 foreign * <= 2 = 148; Same-group: <= 78 * 1.
         sub_cnt = 148u;
-    } else if (target_count >= 3u && target_count <= 8u && is_t16_profile(plan.profile)) {
+    } else if (target_count >= 3u && target_count <= kT16MaxDistinctRepair && is_t16_profile(plan.profile)) {
         // Y3 distinct-group repair: 4e peers * 1 + (80 - 5e) foreign * <= e runs.
         sub_cnt = static_cast<size_t>(4u * target_count + (80u - 5u * target_count) * target_count);
     }
@@ -321,8 +321,12 @@ size_t max_logical_extents_for_repair(const CyclicEnginePlan& plan,
 
 bool t16_targets_distinct_groups(const uint32_t* targets_local,
                                  uint32_t        target_count,
-                                 uint16_t*       out_g_mask) noexcept {
-    if (target_count < 3u || target_count > 8u) {
+                                 uint16_t*       out_g_mask,
+                                 size_t          shard_bytes) noexcept {
+    // Planning precedes executor selection. At small sizes, 9..12
+    // projections lose to the full decoder with eight workers.
+    if (target_count < 3u || target_count > kT16MaxDistinctRepair ||
+        (target_count > 8u && shard_bytes < 256u * 1024u)) {
         if (out_g_mask != nullptr) *out_g_mask = 0u;
         return false;
     }
@@ -1133,7 +1137,7 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_direct(
 
     if (target_count >= 3u) {
         uint16_t g_mask = 0u;
-        if (!t16_targets_distinct_groups(targets_local, target_count, &g_mask)) {
+        if (!t16_targets_distinct_groups(targets_local, target_count, &g_mask, sub_bytes * kT16Alpha)) {
             return LYNX_BAD_SLICE;
         }
         uint8_t is_tgt[kT16N] = {};
@@ -1234,7 +1238,7 @@ LYNX_NOINLINE bool try_repair_from_sources_direct(
     uint8_t* const* direct_outs = write_direct ? target_outs : staged;
     if (is_t16_profile(plan.profile) &&
         (target_count == 1u || target_count == 2u ||
-         t16_targets_distinct_groups(targets_local, target_count, nullptr))) {
+         t16_targets_distinct_groups(targets_local, target_count, nullptr, shard_bytes))) {
         const LynxResult rc = repair_from_sources_t16_direct(
             plan, targets_local, target_count, io_plan, source_buffers,
             direct_outs, sub_bytes, backend_ws, backend_ws_bytes);
@@ -1282,7 +1286,7 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
 
     if (target_count >= 3u) {
         uint16_t g_mask = 0u;
-        if (!t16_targets_distinct_groups(targets_local, target_count, &g_mask)) {
+        if (!t16_targets_distinct_groups(targets_local, target_count, &g_mask, sub_bytes * kT16Alpha)) {
             return LYNX_BAD_SLICE;
         }
         uint8_t is_tgt[kT16N] = {};
@@ -1461,9 +1465,6 @@ LynxResult cyclic_engine_workspace_bytes(const CyclicEnginePlan& plan,
 
         case CYCLIC_OP_DECODE_ERASURES:
         case CYCLIC_OP_DECODE_BDD: {
-            if (op == CYCLIC_OP_DECODE_BDD && is_t16_profile(plan.profile)) {
-                return LYNX_UNSUPPORTED;
-            }
             size_t stride = 0u;
             size_t staged = 0u;
             size_t total = 0u;
@@ -1717,7 +1718,7 @@ LynxResult cyclic_engine_verify_stripe_impl(const CyclicEnginePlan& plan,
         return par_rc;
     }
 
-    // Mandatory A3 "LYNX-STRIPE-V1\0" SHA-256 verification whenever auth != nullptr,
+    // Mandatory A3 "LYNX-STRIPE-V2\0" SHA-256 verification whenever auth != nullptr,
     // even though syndrome == 0!
     if (auth != nullptr) {
         return ([&]() LYNX_NOINLINE -> LynxResult {
@@ -1968,9 +1969,9 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
             }
         }
     } else if (!force_full && is_t16_profile(plan.profile) &&
-               t16_targets_distinct_groups(targets_local, req->target_count, nullptr)) {
+               t16_targets_distinct_groups(targets_local, req->target_count, nullptr, shard_bytes)) {
         uint16_t g_mask = 0u;
-        (void)t16_targets_distinct_groups(targets_local, req->target_count, &g_mask);
+        (void)t16_targets_distinct_groups(targets_local, req->target_count, &g_mask, shard_bytes);
         for (uint32_t j = 0u; j < kT16N; ++j) {
             if (is_target[j] != 0u) {
                 continue;
@@ -2173,7 +2174,7 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
     uint16_t t16_dist_gmask = 0u;
     const bool t16_dist_subk =
         is_t16_profile(plan.profile) &&
-        t16_targets_distinct_groups(targets_local, target_count, &t16_dist_gmask);
+        t16_targets_distinct_groups(targets_local, target_count, &t16_dist_gmask, shard_bytes);
     const bool can_direct_out =
         (auth == nullptr && !verify_witness) &&
         (((target_count == 1u || target_count == 2u) && is_t16_profile(plan.profile)) || t16_dist_subk);
@@ -2464,7 +2465,7 @@ LYNX_NOINLINE LynxResult repair_from_sources_assembled_path(
 
     if (is_t16_profile(plan.profile) &&
                (target_count == 1u || target_count == 2u ||
-                t16_targets_distinct_groups(targets_local, target_count, nullptr))) {
+                t16_targets_distinct_groups(targets_local, target_count, nullptr, shard_bytes))) {
         rec_rc = repair_from_sources_t16_subk(
             plan, targets_local, target_count, sub_grid, staged, sub_bytes, backend_ws, backend_ws_bytes);
     } else {
@@ -2693,7 +2694,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
     if (ec_mode == LYNX_EC_AUTH_PMDS) {
         return LYNX_UNSUPPORTED;
     }
-    if (allow_silent_errors && is_t16_profile(plan.profile)) {
+    if (allow_silent_errors && erasure_count != 0u) {
         return LYNX_UNSUPPORTED;
     }
     if (allow_silent_errors && out_err_count == nullptr) {
@@ -2746,7 +2747,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
         return LYNX_WORKSPACE_TOO_SMALL;
     }
 
-    const uint32_t max_errs = allow_silent_errors ? ((plan.r - erasure_count) / 2u) : 0u;
+    const uint32_t max_errs = allow_silent_errors ? 1u : 0u;
     const size_t err_pos_bytes = (out_err_pos != nullptr && max_errs > 0u)
                                      ? static_cast<size_t>(max_errs) * sizeof(uint32_t)
                                      : 0u;
@@ -2792,7 +2793,7 @@ static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
         if (span_overlaps_any(shards[i], shard_bytes, meta_out, 3u)) {
             return LYNX_OVERLAP;
         }
-        if (allow_silent_errors || is_erased[i] != 0u) {
+        if ((allow_silent_errors && !verify_only) || is_erased[i] != 0u) {
             if (span_overlaps_any(shards[i], shard_bytes, meta_in, 6u)) {
                 return LYNX_OVERLAP;
             }
@@ -2819,7 +2820,8 @@ static LYNX_NOINLINE LynxResult commit_cyclic_decoded_stripe(
     lynx_internal::integrity::ParityVerifyFn verify_fn,
     lynx_ro_t                                parity_ctx,
     uint32_t*                                out_err_count,
-    bool                                     verify_only) noexcept {
+    bool                                     verify_only,
+    const lynx_exec_t*                       exec) noexcept {
     lynx_ro_t   staged_shards[kT16N];
     lynx_rw_t   caller_shards[kT16N];
     lynx_mask_t commit_mask{};
@@ -2842,7 +2844,7 @@ static LYNX_NOINLINE LynxResult commit_cyclic_decoded_stripe(
         ec_mode, plan.wire_hash, auth, syndrome_is_zero,
         plan.k, plan.n, shard_bytes,
         staged_shards, commit_mask, caller_shards,
-        verify_fn, parity_ctx);
+        verify_fn, parity_ctx, exec);
     if (vtc_rc != LYNX_SUCCESS) {
         return vtc_rc;
     }
@@ -2880,7 +2882,14 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
         return pf_rc;
     }
     if (allow_silent_errors) {
-        return LYNX_UNSUPPORTED;
+        uint32_t node = kT16N;
+        const auto rc = detail::t16_locate_one(plan.impl.t16, *plan.kt, shards, sub_bytes,
+                                               workspace, workspace_bytes, &node);
+        if (rc != LYNX_SUCCESS) return rc;
+        if (node < kT16N) {
+            eras_local[0] = node;
+            erasure_count = 1u;
+        }
     }
 
     uint8_t* ws_u8 = static_cast<uint8_t*>(workspace);
@@ -2893,7 +2902,7 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
     const size_t backend_ws_bytes = workspace_bytes - active_staged;
 
     bool       syndrome_is_zero       = (erasure_count == 0u);
-    bool       has_preverified_parity = false;
+    bool       has_preverified_parity = allow_silent_errors && syndrome_is_zero;
     LynxResult preverified_parity_rc  = LYNX_SUCCESS;
     if (erasure_count > 0u) {
         const uint8_t* const* ro_shards = const_cast<const uint8_t* const*>(shards);
@@ -2908,9 +2917,18 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
 
     const CyclicVerifyCtx vctx{&plan, backend_ws, backend_ws_bytes, has_preverified_parity, preverified_parity_rc};
     const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
-    return commit_cyclic_decoded_stripe(
+    const auto result = commit_cyclic_decoded_stripe(
         plan, shards, eras_local, erasure_count, staged_pool, shard_bytes,
-        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_cb, parity_ctx, out_err_count, verify_only);
+        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_cb, parity_ctx, out_err_count, verify_only, exec_ro);
+    if (allow_silent_errors && erasure_count) {
+        if (preverified_parity_rc != LYNX_SUCCESS || result == LYNX_DATA_CORRUPTED)
+            return LYNX_UNCORRECTABLE;
+        if (result == LYNX_SUCCESS) {
+            if (out_err_pos) *out_err_pos = eras_local[0];
+            *out_err_count = 1u;
+        }
+    }
+    return result;
 }
 
 // ============================================================================
@@ -3938,7 +3956,7 @@ static LYNX_NOINLINE LynxResult cyclic_engine_verify_stripe_mt_pool(
                 data_ro[d].bytes = shard_bytes;
             }
             return lynx_internal::integrity::verify_stripe_digest(
-                plan.wire_hash, auth, data_ro, plan.k, shard_bytes);
+                plan.wire_hash, auth, data_ro, plan.k, shard_bytes, exec);
         })();
     }
     return LYNX_SUCCESS;
@@ -4184,7 +4202,7 @@ static LYNX_NOINLINE LynxResult cyclic_engine_repair_mt_pool(
 
     const bool run_subk =
         subk || (is_t16_profile(plan.profile) &&
-                 t16_targets_distinct_groups(targets_local, target_count, nullptr));
+                 t16_targets_distinct_groups(targets_local, target_count, nullptr, shard_bytes));
     if (run_subk) {
         uint16_t t16_masks[kT16N]{};
         if (target_count == 2u && is_t16_profile(plan.profile) &&
@@ -4595,7 +4613,7 @@ static LYNX_NOINLINE LynxResult prepare_sources_mt_pool(
     uint16_t t16_dist_gmask_mt = 0u;
     const bool run_subk_mt =
         subk || (is_t16_profile(plan.profile) &&
-                 t16_targets_distinct_groups(targets_local, target_count, &t16_dist_gmask_mt));
+                 t16_targets_distinct_groups(targets_local, target_count, &t16_dist_gmask_mt, shard_bytes));
     memset(t16_masks, 0, static_cast<size_t>(kT16N) * sizeof(uint16_t));
     if (run_subk_mt) {
         if (is_t16_profile(plan.profile)) {
@@ -4958,7 +4976,7 @@ static LYNX_NOINLINE LynxResult cyclic_engine_decode_mt_pool(
     const lynx_ro_t parity_ctx = {&vctx, sizeof(vctx)};
     return commit_cyclic_decoded_stripe(
         plan, shards, eras_local, erasure_count, staged_pool, shard_bytes,
-        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_mt_cb, parity_ctx, out_err_count, verify_only);
+        ec_mode, auth, syndrome_is_zero, &cyclic_parity_verify_mt_cb, parity_ctx, out_err_count, verify_only, exec);
 }
 
 LynxResult cyclic_engine_decode_mt(

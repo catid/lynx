@@ -443,7 +443,7 @@ bool test_lx3_multibuffer_sha256() {
         }
     }
 
-    /* 2b. Multi-stripe sequential "LYNX-STRIPE-V1\0" batch differential test (k=5, odd shard_bytes=333). */
+    /* 2b. Multi-stripe sequential "LYNX-STRIPE-V2\0" batch differential test (k=5, odd shard_bytes=333). */
     {
         constexpr std::size_t kBatch = 19u;
         constexpr std::size_t kK     = 5u;

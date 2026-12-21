@@ -1257,7 +1257,8 @@ LynxResult t16_verify_onepass_core(const lynx_internal::KernelTable& kt,
                                    uint8_t*                          tmp_aos,
                                    uint8_t*                          s_now,
                                    uint8_t*                          gy_now,
-                                   uint8_t*                          x_scratch) noexcept {
+                                   uint8_t*                          x_scratch,
+                                   size_t*                           witness = nullptr) noexcept {
     const size_t tile_bytes = ver_stripes * kT16SymbolBytes;
     const uint8_t* data_in[kT16K];
     uint8_t* y0_ptrs[kT16R];
@@ -1273,6 +1274,15 @@ LynxResult t16_verify_onepass_core(const lynx_internal::KernelTable& kt,
                                 : ver_stripes;
         const size_t n_bytes  = n_st * kT16SymbolBytes;
         const size_t byte_off = st * kT16SymbolBytes;
+        const auto mismatch = [&](const uint8_t* a, const uint8_t* b) noexcept {
+            if (memcmp(a, b, n_bytes) == 0) return false;
+            if (witness) {
+                size_t i = 0;
+                while (a[i] == b[i]) ++i;
+                *witness = st + i / kT16SymbolBytes;
+            }
+            return true;
+        };
 
         for (uint32_t t = 0u; t < kT16Alpha; ++t) {
             const size_t t_off = static_cast<size_t>(t) * subpacket_bytes + byte_off;
@@ -1287,7 +1297,7 @@ LynxResult t16_verify_onepass_core(const lynx_internal::KernelTable& kt,
                 kt.xor_diff(par_t, dx_ptrs[t], tmp_aos, n_bytes);
                 kt.xor_diff(tmp_aos, y0_ptrs[t], s_now, n_bytes);
                 kt.e16_mul_gamma_aos(tmp_aos, gy_now, n_bytes);
-                if (memcmp(s_now, gy_now, n_bytes) != 0) {
+                if (mismatch(s_now, gy_now)) {
                     return LYNX_INTEGRITY_FAILURE;
                 }
             }
@@ -1298,11 +1308,11 @@ LynxResult t16_verify_onepass_core(const lynx_internal::KernelTable& kt,
                 const uint8_t* par_p = shards[kT16K + p] + t_off;
                 kt.xor_diff(par_p, dx_ptrs[p], tmp_aos, n_bytes);
                 kt.xor_diff(tmp_aos, y0_ptrs[p], s_now, n_bytes);
-                if (memcmp(s_now, GY_saved + idx_off, n_bytes) != 0) {
+                if (mismatch(s_now, GY_saved + idx_off)) {
                     return LYNX_INTEGRITY_FAILURE;
                 }
                 kt.e16_mul_gamma_aos(tmp_aos, gy_now, n_bytes);
-                if (memcmp(S_saved + idx_off, gy_now, n_bytes) != 0) {
+                if (mismatch(S_saved + idx_off, gy_now)) {
                     return LYNX_INTEGRITY_FAILURE;
                 }
             }
@@ -1378,12 +1388,12 @@ LYNX_NOINLINE LynxResult t16_verify_compact_stack(const lynx_internal::KernelTab
 
 } // namespace
 
-LynxResult t16_verify_simd(const FlatT16Plan&                plan,
+static LynxResult check_syndrome(const FlatT16Plan&                plan,
                            const lynx_internal::KernelTable& kt,
                            const uint8_t* const*             shards,
                            size_t                            subpacket_bytes,
                            void*                             ws,
-                           size_t                            ws_bytes) noexcept {
+                           size_t                            ws_bytes, size_t* witness) noexcept {
     const LynxResult sz_r = check_t16_subpacket_bytes(subpacket_bytes);
     if (sz_r != LYNX_SUCCESS) {
         return sz_r;
@@ -1416,10 +1426,76 @@ LynxResult t16_verify_simd(const FlatT16Plan&                plan,
         uint8_t* gy_now    = ptr; ptr += align64(tb);
         uint8_t* x_scratch = ptr;
         return t16_verify_onepass_core(kt, shards, subpacket_bytes, num_stripes, ver_stripes,
-                                       GY_saved, S_saved, y0_buf, dx_buf, tmp_aos, s_now, gy_now, x_scratch);
+                                       GY_saved, S_saved, y0_buf, dx_buf, tmp_aos, s_now, gy_now, x_scratch, witness);
     }
 
+    if (witness) return LYNX_WORKSPACE_TOO_SMALL;
     return t16_verify_compact_stack(kt, shards, subpacket_bytes, num_stripes);
+}
+
+LynxResult t16_verify_simd(const FlatT16Plan&                plan,
+                           const lynx_internal::KernelTable& kt,
+                           const uint8_t* const*             shards,
+                           size_t                            subpacket_bytes,
+                           void*                             ws,
+                           size_t                            ws_bytes) noexcept {
+    return check_syndrome(plan, kt, shards, subpacket_bytes, ws, ws_bytes, nullptr);
+}
+
+LynxResult t16_locate_one(const FlatT16Plan& plan, const lynx_internal::KernelTable& kt,
+                          const uint8_t* const* shards, size_t subpacket_bytes,
+                          void* ws, size_t ws_bytes, uint32_t* node) noexcept {
+    size_t stripe = 0;
+    const auto rc = check_syndrome(plan, kt, shards, subpacket_bytes, ws, ws_bytes, &stripe);
+    if (rc == LYNX_SUCCESS) {
+        *node = kT16N;
+        return rc;
+    }
+    if (rc != LYNX_INTEGRITY_FAILURE) return rc;
+
+    // Reuse verification scratch for the 16 by 16 syndrome of one
+    // nonzero E16 symbol. S[p,t] = V[p,c] x[t] + [t=g] gamma x[p].
+    auto* syn = static_cast<E16*>(ws);
+    uint8_t* scratch = static_cast<uint8_t*>(ws) + 256u * sizeof(E16);
+    const uint8_t* data[kT16K];
+    uint8_t* column[kT16R];
+    for (uint32_t t = 0; t < kT16Alpha; ++t) {
+        const size_t off = t * subpacket_bytes + stripe * sizeof(E16);
+        for (uint32_t d = 0; d < kT16K; ++d) data[d] = shards[d] + off;
+        for (uint32_t p = 0; p < kT16R; ++p) column[p] = syn[t * 16u + p].c;
+        t16_run_cauchy145(kt, data, column, nullptr, false, sizeof(E16), scratch);
+        for (uint32_t p = 0; p < kT16R; ++p) {
+            kt.xor_acc(column[p], shards[kT16K + p] + off, sizeof(E16));
+            E16 sum = e16_zero();
+            for (uint32_t h = t; h < kT16N; h += kT16Alpha) {
+                E16 v;
+                memcpy(v.c, shards[h] + p * subpacket_bytes + stripe * sizeof(E16), sizeof(E16));
+                sum = e16_add(sum, v);
+            }
+            syn[t * 16u + p] = e16_add(syn[t * 16u + p], e16_mul_gamma(sum));
+        }
+    }
+    for (uint32_t c = 0; c < kT16N; ++c) {
+        const uint32_t g = c % kT16Alpha;
+        const E16 xg = e16_mul(syn[g * 16u + g], plan.single_diag_inv[c]);
+        bool match = true;
+        for (uint32_t t = 0; match && t < kT16Alpha; ++t) {
+            if (t == g) continue;
+            const E16 xt = e16_mul(plan.gamma_inv,
+                e16_add(syn[g * 16u + t], e16_scale(plan.V[t][c], xg)));
+            for (uint32_t p = 0; p < kT16R; ++p) {
+                if (!e16_eq(e16_scale(plan.V[p][c], xt), syn[t * 16u + p])) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            *node = t16_alg_to_ext(c);
+            return LYNX_SUCCESS;
+        }
+    }
+    return LYNX_UNCORRECTABLE;
 }
 
 // ============================================================================
@@ -3211,7 +3287,7 @@ void solve_t16_ycat_blocks(const FlatT16Plan&                plan,
 
 } // namespace
 
-// Y3 Sub-K Distinct-Group Repair for 3 <= target_count <= 8 (m == target_count):
+// Y3 Sub-K Distinct-Group Repair for 3 <= target_count <= 12 (m == target_count):
 // Reads ONLY 4e*16 + (80 - 5e)*e helper planes (24.1875S at e=3, 31.0S at e=4, 52.0S at e=8),
 // executes ONLY `e` Cauchy145 projections (vs 16), solves the e x e E_16 core via Y-CAT [D, P],
 // and telescopes all 16 - e remaining planes via 0-gamma native-AoS gamma^-1!
@@ -3229,13 +3305,18 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_exec(
     const uint32_t q_cnt = dp.q_cnt;
     const uint32_t planes_read = 4u * e * kT16Alpha + (kT16N - 5u * e) * e;
 
-    const size_t tile_stripes = (e <= 6u) ? size_t{256u} : size_t{128u};
+    const size_t cap = e <= 6u ? 256u : 128u;
+    const size_t rounded = (subpacket_bytes / kT16SymbolBytes + 3u) & ~size_t{3};
+    const size_t tile_stripes = e > 8u && rounded < cap ? rounded : cap;
     const size_t tile_bytes   = tile_stripes * kT16SymbolBytes;
     const size_t soa_stride   = tile_stripes;
     const size_t m1_sq        = static_cast<size_t>(dp.m1) * dp.m1;
     const size_t work_need1   = align64(21u * m1_sq * soa_stride);
     const size_t work_need2   = align64(m1_sq * tile_bytes + 65536u);
     const size_t work_bytes   = (work_need1 > work_need2) ? work_need1 : work_need2;
+    // At e=12, 128 stripes, D and RHS use 192 tiles, the two
+    // syndrome buffers and temporary use 33, and work uses <=387072 B.
+    static_assert(131072u + 225u * 2048u + 387072u <= kT16InternalRepairWsBytes);
     uint8_t* D_aos      = ptr; ptr += align64(static_cast<size_t>(e) * e * tile_bytes);
     uint8_t* rhs_non_ge = ptr; ptr += align64(static_cast<size_t>(e) * q_cnt * tile_bytes);
     uint8_t* work_buf   = ptr; ptr += work_bytes;
@@ -3360,7 +3441,7 @@ LYNX_NOINLINE LynxResult t16_repair_distinct_groups_planes_core(
         return sz_r;
     }
     if (targets_ext == nullptr || target_outs == nullptr ||
-        target_count < 3u || target_count > 8u) {
+        target_count < 3u || target_count > kT16MaxDistinctRepair) {
         return LYNX_INVALID_ARGUMENT;
     }
     if (ws == nullptr || ws_bytes < kT16InternalRepairWsBytes) {
@@ -3401,7 +3482,7 @@ LynxResult t16_repair_distinct_groups_planes_simd(const FlatT16Plan&            
         return sz_r;
     }
     if (dp.e != target_count || !dp.distinct_groups || target_outs == nullptr ||
-        target_count < 3u || target_count > 8u) {
+        target_count < 3u || target_count > kT16MaxDistinctRepair) {
         return LYNX_INVALID_ARGUMENT;
     }
     const size_t req = t16_simd_repair_ws_bytes();

@@ -167,7 +167,9 @@ bool run_profile_roundtrip(
     bool                        test_wire_reopen,
     bool                        test_exact_slots,
     bool                        test_vtc_flip,
-    const char*                 label) noexcept {
+    const char*                 label,
+    uint64_t                    slow = 0u,
+    uint32_t                    cap = 0u) noexcept {
     PlanBundle pb;
     if (!create_plan_from_cfg(cfg, pb)) return false;
     if (!verify_plane_slot_bijection(pb.plan, pb.info)) return false;
@@ -220,7 +222,7 @@ bool run_profile_roundtrip(
     REQ_RC(lynx::encode(active_plan, lynx::inputs(data_ro), lynx::outputs(par_rw), x),
            LYNX_SUCCESS, label);
 
-    /* Compute STRIPE-V1 digest and run authenticated + unauthenticated verify. */
+    /* Compute STRIPE-V2 digest and run authenticated + unauthenticated verify. */
     lynx_hash_t stripe_digest{};
     REQ_RC(lynx::digest(active_plan, lynx::inputs(data_ro), 77u, 5u, nullptr, stripe_digest, x),
            LYNX_SUCCESS, "stripe digest");
@@ -250,6 +252,8 @@ bool run_profile_roundtrip(
     /* Plan 4 KiB A2 coalesced repair. */
     lynx_repair_request_t rreq = lynx_repair_request_t{};
     rreq.method      = method;
+    rreq.slow.words[0] = slow;
+    rreq.max_helpers = cap;
     rreq.objective   = LYNX_MIN_BYTES;
     rreq.unavailable = make_mask(erased);
     rreq.wanted      = rreq.unavailable;
@@ -257,6 +261,14 @@ bool run_profile_roundtrip(
 
     SchedBundle sbund;
     if (!build_repair_schedule(active_plan, rreq, nullptr, sbund)) return false;
+    REQ(!(sbund.info.helpers.words[0] & slow), "no slow helpers in selected recipe");
+    if (cap) REQ(sbund.info.helper_count == cap, "exact requested helper cap");
+    if (cfg.profile == 230u && erased.size() >= 9u && erased.size() <= 12u &&
+        cfg.shard_bytes >= 262144u && !cap) {
+        const auto e = erased.size();
+        REQ(sbund.info.logical_bytes == (64u * e + (80u - 5u * e) * e) * (sb / 16u),
+            "distinct groups read exactly the required planes");
+    }
     REQ(sbund.info.output_count == erased.size(), "output_count == erased.size()");
 
     lynx_need_t need_rep{};
@@ -319,6 +331,41 @@ bool run_profile_roundtrip(
     REQ(diag.status == LYNX_SUCCESS, "diag.status == SUCCESS");
     for (std::size_t oi = 0u; oi < sbund.info.output_count; ++oi) {
         REQ(rec[oi] == shards[sbund.info.outputs[oi].node], "SOURCE_SLOTS bit-exact match");
+    }
+
+    if (test_vtc_flip && sbund.info.exact_count) {
+        std::vector<lynx_leaf_t> manifest(sbund.info.exact_count);
+        for (std::size_t i = 0; i < manifest.size(); ++i) {
+            const auto& range = sbund.info.exact[i];
+            std::array<lynx_ro_t, 1> buf{{{shards[range.node].data() + range.off, range.len}}};
+            manifest[i].generation = 5u;
+            REQ_RC(lynx::digest(active_plan, lynx::inputs(buf), 77u, 5u, &range,
+                                manifest[i].digest, lynx::exec(ws.borrow())), LYNX_SUCCESS, "helper leaf");
+        }
+        std::vector<lynx_ro_t> exact;
+        for (std::size_t i = 0; i < manifest.size(); ++i) {
+            const auto& range = sbund.info.exact[i];
+            exact.push_back({shards[range.node].data() + range.off, range.len});
+        }
+        manifest.insert(manifest.end(), leaves.begin(), leaves.end());
+        lynx_integrity_t combined = lauth;
+        combined.scheme = LYNX_HELPER_AND_TARGET_SHA256;
+        combined.leaves = manifest.data();
+        combined.leaf_count = manifest.size();
+        REQ_RC(sbund.sched.repair_into(active_plan, rep_in_src, rep_out, make_exec(ws, &combined)),
+               LYNX_SUCCESS, "helper and target authentication");
+        for (auto& r : rec) std::fill(r.begin(), r.end(), 0xA5u);
+        const auto before = rec;
+        const auto& first = sbund.info.exact[0];
+        shards[first.node][first.off] ^= 1u;
+        REQ_RC(sbund.sched.repair_into(active_plan, lynx::inputs(exact), rep_out, make_exec(ws, &combined)),
+               LYNX_INTEGRITY_FAILURE, "reject corrupt exact helper");
+        shards[first.node][first.off] ^= 1u;
+        REQ(rec == before, "no mutation on corrupt exact helper");
+        manifest.front().digest.bytes[0] ^= 1u;
+        REQ_RC(sbund.sched.repair_into(active_plan, rep_in_src, rep_out, make_exec(ws, &combined)),
+               LYNX_INTEGRITY_FAILURE, "reject mismatched helper");
+        REQ(rec == before, "no mutation on helper failure");
     }
 
     /* 2. Stale binding_hash MUST return LYNX_STALE with ZERO output mutation! */
@@ -760,7 +807,7 @@ bool test_suite_3_cyclic_e2e() noexcept {
     }
 
     {
-        /* Flat T16 230: BDD silent errors rejected (LYNX_UNSUPPORTED), erasure VTC succeeds! */
+        /* Flat T16 230 single error location, correction and erasure VTC. */
         const lynx_config_t c230 = lynx_config_t{LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR, 0u, 64u, 16u, 0u, 4096u};
         PlanBundle pb;
         if (!create_plan_from_cfg(c230, pb)) return false;
@@ -779,14 +826,52 @@ bool test_suite_3_cyclic_e2e() noexcept {
         REQ_RC(ws.allocate(n_cor.workspace_bytes), LYNX_SUCCESS, "230 cor ws");
         REQ_RC(lynx::encode(pb.plan, lynx::inputs(dro), lynx::outputs(prw), lynx::exec(ws.borrow())), LYNX_SUCCESS, "230 enc");
 
-        lynx_ec_request_t ec_bdd_bad = lynx_ec_request_t{};
-        ec_bdd_bad.mode = LYNX_EC_BOUNDED_DISTANCE;
-        ec_bdd_bad.error_budget = 1u;
-        lynx_ec_result_t rep = lynx_ec_result_t{};
-        REQ_RC(lynx::correct(pb.plan, ec_bdd_bad, lynx::outputs(arw), rep, lynx::exec(ws.borrow())),
-               LYNX_UNSUPPORTED, "FlatT16 BDD error_budget>0 rejected");
-
-        const std::vector<std::vector<uint8_t>> clean = shards;
+        REQ(pb.info.caps & LYNX_CAP_BDD, "Flat T16 single-error support");
+        lynx_ec_request_t ec{};
+        ec.error_budget = 1u;
+        lynx_ec_result_t rep{};
+        const auto clean = shards;
+        std::vector<lynx_ro_t> aro(80);
+        for (unsigned i = 0; i < 80u; ++i) aro[i] = {shards[i].data(), sb};
+        lynx_integrity_t auth{};
+        auth.scheme = LYNX_STRIPE_SHA256;
+        REQ_RC(lynx::digest(pb.plan, lynx::inputs(dro), 0, 0, nullptr, auth.expected_digest,
+                            lynx::exec(ws.borrow())), LYNX_SUCCESS, "T16 auth");
+        auto ex = make_exec(ws, &auth);
+        for (unsigned f = 0; f < 80u; ++f) {
+            for (unsigned dense = 0; dense < 2u; ++dense) {
+                if (dense) {
+                    for (auto& v : shards[f]) v ^= 0xa5u;
+                } else shards[f][sb - 1u - f] ^= 1u;
+                const auto damaged = shards[f];
+                REQ_RC(lynx::locate(pb.plan, ec, lynx::inputs(aro), rep, ex),
+                       LYNX_SUCCESS, "T16 locate");
+                REQ(rep.errors == 1 && mask_has(rep.error_nodes, f) && shards[f] == damaged,
+                    "T16 read-only location");
+                if (!f) {
+                    auth.expected_digest.bytes[0] ^= 1u;
+                    REQ_RC(lynx::correct(pb.plan, ec, lynx::outputs(arw), rep, ex),
+                           LYNX_INTEGRITY_FAILURE, "T16 bad digest");
+                    REQ(shards[f] == damaged, "T16 atomic auth failure");
+                    auth.expected_digest.bytes[0] ^= 1u;
+                }
+                REQ_RC(lynx::correct(pb.plan, ec, lynx::outputs(arw), rep, ex),
+                       LYNX_SUCCESS, "T16 correction");
+                REQ(shards == clean && rep.errors == 1 && mask_has(rep.error_nodes, f), "T16 exact");
+            }
+        }
+        for (std::size_t pos : {0u, 4095u}) {
+            shards[0][0] ^= 1u;
+            shards[79][pos] ^= 2u;
+            const auto bad = shards;
+            REQ_RC(lynx::correct(pb.plan, ec, lynx::outputs(arw), rep, lynx::exec(ws.borrow())),
+                   LYNX_UNCORRECTABLE, "T16 reject double error");
+            REQ_RC(lynx::correct(pb.plan, ec, lynx::outputs(arw), rep, ex),
+                   LYNX_UNCORRECTABLE, "T16 reject authenticated double error");
+            REQ(shards == bad, "T16 atomic double error");
+            shards[0][0] ^= 1u;
+            shards[79][pos] ^= 2u;
+        }
         const std::array<uint32_t, 2> era{10u, 65u};
         std::fill(shards[10u].begin(), shards[10u].end(), 0xAAu);
         std::fill(shards[65u].begin(), shards[65u].end(), 0xBBu);
@@ -1974,7 +2059,8 @@ bool test_direct_workspace_and_ec() {
                 REQ(bytes == clean, "recovered exact stripe");
             }
             if (!(pb.info.caps & LYNX_CAP_BDD) || cfg.k > 64u) continue;
-            bytes[0] ^= 1u;
+            if (cfg.profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16) ec.erased = {};
+            else bytes[0] ^= 1u;
             bytes[2u * sb + 7u] ^= 3u;
             const auto damaged = bytes;
             ec.error_budget = 1u;
@@ -1993,6 +2079,118 @@ bool test_direct_workspace_and_ec() {
             REQ_RC(lynx_correct_errors(plan, &ec, rw.data(), ws.data(), ws.size(), &report, &x),
                    LYNX_SUCCESS, "correction fallback");
             REQ(bytes == clean, "erasure plus error restored");
+        }
+    }
+    return true;
+}
+
+bool test_repair_recipes() {
+    const std::array<uint32_t, 1> one{0};
+    const std::array<uint32_t, 2> pair{0, 1};
+    const std::array<uint32_t, 3> repeated{0, 1, 16};
+    const std::array<uint32_t, 3> distinct{0, 1, 2};
+    if (!run_profile_roundtrip(lynx_clay4(16, 65536), pair, LYNX_PAIR, false, true, true,
+                               "Pair16 slow", 0xc00u)) return false;
+    if (!run_profile_roundtrip(lynx_shared6(18, 65536), std::array<uint32_t, 1>{4},
+                               LYNX_SINGLE, false, true, true, "R6 slow", 0xc00000u)) return false;
+    // Both partners can omit one marked node, but 14 is already resident.
+    PlanBundle pb;
+    if (!create_plan_from_cfg(lynx_shared6(18, 65536), pb)) return false;
+    lynx_repair_request_t req{};
+    req.unavailable.words[0] = req.wanted.words[0] = 1u << 4u;
+    req.slow.words[0] = (1u << 14u) | (1u << 22u);
+    lynx_range_t resident{14u, LYNX_STORED, 0u, 65536u};
+    lynx_io_policy_t policy{};
+    policy.policy = LYNX_IO_DEVICE;
+    policy.sector_bytes = 4096u;
+    policy.resident = &resident;
+    policy.resident_count = 1u;
+    SchedBundle schedule;
+    if (!build_repair_schedule(pb.plan, req, &policy, schedule)) return false;
+    REQ(!mask_has(schedule.info.helpers, 22u) && schedule.info.cached_bytes > 0u,
+        "prioritize a slow disk read over a resident helper");
+    const auto wide = lynx_wide16(65536);
+    if (!run_profile_roundtrip(wide, one, LYNX_SINGLE, false, true, true, "slow foreign", 2u) ||
+        !run_profile_roundtrip(wide, distinct, LYNX_MULTI, false, true, false, "slow multi", 8u) ||
+        !run_profile_roundtrip(wide, one, LYNX_SINGLE, false, true, false, "15 slow", 0xfffeu) ||
+        !run_profile_roundtrip(wide, repeated, LYNX_REPAIR_AUTO, false, true, true,
+                               "capped repeated group", 0x30u, 64u) ||
+        !run_profile_roundtrip(wide, pair, LYNX_FULL, true, true, true, "capped FULL", 0u, 64u))
+        return false;
+    const std::array<uint32_t, 12> mixed{0, 17, 34, 51, 68, 5, 22, 39, 56, 73, 10, 27};
+    for (std::size_t count = 9; count <= 12; ++count) {
+        if (!run_profile_roundtrip(lynx_wide16(262144), std::span(mixed).first(count),
+                                   LYNX_MULTI, false, true, false, "T16 mixed distinct")) return false;
+    }
+    return true;
+}
+
+bool test_error_supports() {
+    for (uint32_t profile : {300u, 301u, 106u}) {
+        for (uint32_t r : {3u, 4u, 6u}) {
+            if ((profile == 106u) != (r == 6u)) continue;
+            constexpr std::size_t sb = 4096;
+            const auto cfg = r == 6u ? lynx_flat6(24, sb) : lynx_lrc(profile, 32, 4, r, sb);
+            PlanBundle pb;
+            if (!create_plan_from_cfg(cfg, pb)) return false;
+            const auto n = pb.info.n;
+            std::vector<uint8_t> stripe(n * sb);
+            fill_pattern(stripe, profile + r);
+            std::vector<lynx_ro_t> data(cfg.k);
+            std::vector<lynx_rw_t> all(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                all[i] = {stripe.data() + i * sb, sb};
+                if (i < cfg.k) data[i] = {all[i].data, sb};
+            }
+            lynx_need_t need{};
+            lynx::Workspace ws;
+            REQ_RC(lynx::requirements(pb.plan, LYNX_OP_ENCODE, nullptr, nullptr, 1, 0, need),
+                   LYNX_SUCCESS, "support encode size");
+            REQ(ensure_ws(ws, need.workspace_bytes), "encode scratch");
+            REQ_RC(lynx::encode(pb.plan, lynx::inputs(data), lynx::outputs(std::span(all).subspan(cfg.k)),
+                                make_exec(ws)), LYNX_SUCCESS, "support encode");
+            const auto clean = stripe;
+            for (uint32_t erased = 0; erased <= (r == 4u ? 1u : 0u); ++erased) {
+                lynx_ec_request_t req{};
+                req.erased.words[0] = erased;
+                req.error_budget = r == 6u ? 3u : 2u;
+                REQ_RC(lynx::requirements(pb.plan, LYNX_OP_CORRECT, nullptr, &req, 1, 0, need),
+                       LYNX_SUCCESS, "support correction size");
+                REQ(ensure_ws(ws, need.workspace_bytes), "correction scratch");
+                for (unsigned kind = 0; kind < (r == 6u ? 4u : 7u); ++kind) {
+                    if (erased) std::memset(stripe.data(), 0, sb);
+                    auto* a = stripe.data() + (cfg.k - 1u) * sb;
+                    // Identical errors within a data group, across
+                    // groups, and on a data node and its local parity.
+                    const uint32_t other = kind == 4u ? cfg.k - 2u : kind == 5u ? 1u :
+                                           kind == 6u ? cfg.k + cfg.l - 1u : n - 1u;
+                    auto* b = stripe.data() + other * sb;
+                    if (kind == 0) {
+                        a[sb - 1] ^= 1; b[sb - 3] ^= 2;
+                    } else {
+                        for (std::size_t j = 0; j < sb; ++j) {
+                            if (kind != 2 || j < sb / 2) a[j] ^= 0x61;
+                            if (kind != 2 || j >= sb / 2)
+                                b[j] ^= static_cast<uint8_t>(kind == 3 ? 1 + j % 251 : 0x61);
+                        }
+                    }
+                    if (r == 6u) stripe[sb + 63] ^= 0xfau;
+                    lynx_ec_result_t result{};
+                    REQ_RC(lynx::correct(pb.plan, req, lynx::outputs(all), result, make_exec(ws)),
+                           LYNX_SUCCESS, "sparse, identical, disjoint or independent values");
+                    REQ(result.errors == req.error_budget && result.erasures == erased &&
+                        mask_has(result.error_nodes, cfg.k - 1u) && mask_has(result.error_nodes, other) &&
+                        stripe == clean, "exact error nodes and bytes");
+                }
+                if (r == 6u) {
+                    for (unsigned i = 0; i < 4; ++i) stripe[i * sb + 7u * i] ^= 1u;
+                    const auto damaged = stripe;
+                    lynx_ec_result_t result{};
+                    REQ_RC(lynx::correct(pb.plan, req, lynx::outputs(all), result, make_exec(ws)),
+                           LYNX_UNCORRECTABLE, "R6 four disjoint errors exceed radius");
+                    REQ(stripe == damaged, "R6 no publication outside radius");
+                }
+            }
         }
     }
     return true;
@@ -2030,8 +2228,17 @@ bool test_unsorted_piece_sweep() {
     lynx_hash_t ref{}, got{};
     auto full = lynx::inputs(direct);
     REQ_RC(lynx_digest(plan, &full, 1, 2, nullptr, &ref, &x), LYNX_SUCCESS, "direct digest");
+    uint32_t calls = 0;
+    x.workers = 3u;
+    x.ctx = &calls;
+    x.parallel_for = [](void* context, uint32_t, size_t count, LynxTaskFn task, void* arg) {
+        ++*static_cast<uint32_t*>(context);
+        task(arg, 2u, 5u, count);
+        task(arg, 1u, 1u, 5u);
+        task(arg, 0u, 0u, 1u);
+    };
     REQ_RC(lynx_digest(plan, &in, 1, 2, nullptr, &got, &x), LYNX_SUCCESS, "reverse digest");
-    REQ(!std::memcmp(&ref, &got, sizeof(got)), "identical digest");
+    REQ(calls == 1u && !std::memcmp(&ref, &got, sizeof(got)), "identical parallel piece digest");
     REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u,
                              pieces.size() + outputs.size() + 2u, &need), LYNX_SUCCESS, "piece sizing");
     ws.reset();
@@ -2098,6 +2305,8 @@ int main() {
     if (!test_single_repair_equivalence()) return 9;
     if (!test_direct_workspace_and_ec()) return 10;
     if (!test_unsorted_piece_sweep()) return 11;
+    if (!test_repair_recipes()) return 12;
+    if (!test_error_supports()) return 13;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

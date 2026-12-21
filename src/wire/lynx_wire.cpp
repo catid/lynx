@@ -234,8 +234,8 @@ LynxResult resolve_profile(
             out.alpha           = 16u;
             out.symbol_bytes    = 16u;
             out.distance        = 17u;
-            /* General e = 8 BDD is unqualified on Flat T16. */
-            out.caps            = LYNX_CAP_MDS | LYNX_CAP_LEAVES;
+            /* Flat T16 qualifies e <= 1 with no simultaneous erasures. */
+            out.caps            = LYNX_CAP_MDS | LYNX_CAP_BDD | LYNX_CAP_LEAVES;
             out.min_shard_bytes = 1024u;
             out.shard_multiple  = 1024u;
             out.plan_bytes      = 8192u;

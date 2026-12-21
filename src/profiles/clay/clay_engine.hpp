@@ -163,7 +163,8 @@ LynxResult clay_engine_plan_pair16_repair(
     const ClayRepairPlanRequest*        req,
     void*                               workspace,
     std::size_t                         workspace_bytes,
-    lynx_internal::io::CoalesceOutputs* out_io) noexcept;
+    lynx_internal::io::CoalesceOutputs* out_io,
+    uint64_t                           slow_bits = 0u) noexcept;
 
 /*
  * 7-ISA cache-blocked minimum-bandwidth single-node repair from per-subpacket
@@ -241,7 +242,7 @@ LynxResult clay_engine_decode(
     std::size_t           workspace_bytes) noexcept;
 
 /*
- * 7-ISA vectorized full-stripe syndrome check + optional A3 `"LYNX-STRIPE-V1\0"`
+ * 7-ISA vectorized full-stripe syndrome check + optional A3 `"LYNX-STRIPE-V2\0"`
  * SHA-256 verification (mandatory even when syndrome == 0 when `auth != NULL`).
  */
 LynxResult clay_engine_verify_stripe(
@@ -260,7 +261,7 @@ LynxResult clay_engine_verify_stripe(
  *   3. Stages reconstructed erased shards in caller workspace (0 caller writes).
  *   4. Invokes `lynx_internal::integrity::verify_and_commit_stripe()` with a
  *      7-ISA vectorized Clay full-stripe parity replay callback AND mandatory
- *      `"LYNX-STRIPE-V1\0"` SHA-256 verification (even when syndrome == 0 when
+ *      `"LYNX-STRIPE-V2\0"` SHA-256 verification (even when syndrome == 0 when
  *      `auth != NULL`).
  *   5. Atomically commits reconstructed shards into `caller_shards` ONLY after
  *      every parity, survivor, and cryptographic check succeeds (literal 0

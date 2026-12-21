@@ -198,6 +198,9 @@ LynxResult clay_r6_engine_verify_stripe_mt(
     void*                   workspace,
     std::size_t             workspace_bytes) noexcept;
 
+constexpr uint32_t kTripleCoverCount = 300u;
+uint32_t clay_r6_triple_cover(uint32_t n, uint32_t trial) noexcept;
+
 LynxResult clay_r6_engine_locate_and_correct_bdd(
     const ClayR6EnginePlan* plan,
     const uint32_t*         erased_nodes,

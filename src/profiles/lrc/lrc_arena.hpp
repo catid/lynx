@@ -255,7 +255,9 @@ LynxResult lrc_locate_and_correct(
     bool                    apply_correction,
     void*                   workspace,
     std::size_t             workspace_bytes,
-    LrcLocateStats*         out_stats = nullptr) noexcept;
+    LrcLocateStats*         out_stats = nullptr,
+    const lynx_exec_t*      exec = nullptr,
+    lynx_ro_t*              digest_views = nullptr) noexcept;
 
 LynxResult lrc_measure_write_histogram(
     const LrcPlan* plan,

@@ -40,6 +40,12 @@ LynxResult t16_encode_simd(const FlatT16Plan&                plan,
                            void*                             ws,
                            size_t                            ws_bytes) noexcept;
 
+// Return kT16N for a clean stripe. A candidate must still be reconstructed
+// and verified over the complete stripe before publishing it.
+LynxResult t16_locate_one(const FlatT16Plan& plan, const lynx_internal::KernelTable& kt,
+                          const uint8_t* const* shards, size_t subpacket_bytes,
+                          void* ws, size_t ws_bytes, uint32_t* node) noexcept;
+
 LynxResult t16_verify_simd(const FlatT16Plan&                plan,
                            const lynx_internal::KernelTable& kt,
                            const uint8_t* const*             shards,

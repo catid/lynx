@@ -62,6 +62,8 @@ inline bool stripe_digest_len_fits(std::size_t k, std::size_t shard_bytes) noexc
     if (k == 0u) {
         return false;
     }
+    // Preserve the aggregate input bound as well as the per-leaf bound.
+    if (shard_bytes > kSha256MaxBytes - 66u) return false;
     const uint64_t max_shard_bytes =
         (kSha256MaxBytes - kStripeDigestHeaderBytes) / static_cast<uint64_t>(k);
     return static_cast<uint64_t>(shard_bytes) <= max_shard_bytes;
@@ -354,29 +356,22 @@ void build_leaf_header_bytes(
     sha_store_le64(out_hdr + 73u, range.len);
 }
 
-void build_stripe_header_bytes(
-    const lynx_hash_t& wire_hash,
-    uint64_t           stripe_id,
-    uint64_t           generation,
-    uint8_t            out_hdr[63]) noexcept {
-    std::memcpy(out_hdr, LYNX_STRIPE_DIGEST_DOMAIN, LYNX_STRIPE_DIGEST_DOMAIN_BYTES);
-    std::memcpy(out_hdr + 15u, wire_hash.bytes, LYNX_HASH_BYTES);
-    sha_store_le64(out_hdr + 47u, stripe_id);
-    sha_store_le64(out_hdr + 55u, generation);
+void build_shard_header(const lynx_hash_t& wire, uint64_t stripe_id, uint64_t generation,
+                        uint32_t index, uint8_t hdr[66]) noexcept {
+    std::memcpy(hdr, LYNX_SHARD_DIGEST_DOMAIN, LYNX_SHARD_DIGEST_DOMAIN_BYTES);
+    std::memcpy(hdr + 14u, wire.bytes, LYNX_HASH_BYTES);
+    sha_store_le64(hdr + 46u, stripe_id);
+    sha_store_le64(hdr + 54u, generation);
+    sha_store_le32(hdr + 62u, index);
 }
 
-/*
- * Zero-allocation segmented multi-buffer FIPS 180-4 SHA-256 streamer (`1 <= active <= lanes <= 16`).
- *   - For leaves (`is_leaf == true`): `hdrs[l]` has 81 B and `seg_count == 1` (`segs[l]` is leaf payload).
- *   - For stripes (`is_leaf == false`): `hdrs[l]` has 63 B and `seg_count == k` (`segs[l * k + s]` is shard `s`).
- * Streams sequential 64 B blocks zero-copy directly from caller buffers whenever active lanes are aligned!
- */
+// Hash independent messages with either range (81 B) or data shard (66 B) headers.
 template <std::size_t MaxLanes = 16u>
 LYNX_NOINLINE void hash_segmented_chunk_mb(
     std::size_t         lanes,
     std::size_t         active,
     Sha256MbCompressFn  compress_fn,
-    bool                is_leaf,
+    std::size_t         hdr_len,
     const uint8_t     (*hdrs)[81],
     const lynx_ro_t*    segs,
     std::size_t         seg_count,
@@ -406,7 +401,6 @@ LYNX_NOINLINE void hash_segmented_chunk_mb(
         done[l] = (l >= active);
     }
 
-    const std::size_t hdr_len = is_leaf ? 81u : 63u;
     for (std::size_t l = 0u; l < active; ++l) {
         uint64_t tot = static_cast<uint64_t>(hdr_len);
         for (std::size_t s = 0u; s < seg_count; ++s) {
@@ -416,21 +410,25 @@ LYNX_NOINLINE void hash_segmented_chunk_mb(
     }
 
     const uint8_t* blk_ptrs[MaxLanes]{};
-    if (hdr_len >= 64u) {
-        for (std::size_t l = 0u; l < lanes; ++l) {
-            blk_ptrs[l] = (l < active) ? hdrs[l] : hdrs[0];
+    // All V2 shard headers differ only at the index. Materialize their
+    // first blocks directly in lane_buf and reuse it for the payload.
+    const bool shard = hdr_len == 66u;
+    for (std::size_t l = 0; l < lanes; ++l) {
+        if (shard) {
+            std::memcpy(lane_buf[l], hdrs[0], 64u);
+            // LYNX_MAX_NODES <= 256, so the other three index bytes are 0.
+            static_assert(LYNX_MAX_NODES <= 256);
+            lane_buf[l][62] = static_cast<uint8_t>(hdrs[0][62] + l);
+            blk_ptrs[l] = lane_buf[l];
+        } else {
+            blk_ptrs[l] = hdrs[l < active ? l : 0u];
         }
-        compress_fn(st, blk_ptrs, 1u);
-        const std::size_t rem_hdr = hdr_len - 64u;
-        for (std::size_t l = 0u; l < active; ++l) {
-            std::memcpy(lane_buf[l], hdrs[l] + 64u, rem_hdr);
-            buf_len[l] = static_cast<uint8_t>(rem_hdr);
-        }
-    } else {
-        for (std::size_t l = 0u; l < active; ++l) {
-            std::memcpy(lane_buf[l], hdrs[l], hdr_len);
-            buf_len[l] = static_cast<uint8_t>(hdr_len);
-        }
+    }
+    compress_fn(st, blk_ptrs, 1u);
+    const std::size_t rem_hdr = hdr_len - 64u;
+    for (std::size_t l = 0; l < active; ++l) {
+        std::memcpy(lane_buf[l], hdrs[shard ? 0u : l] + 64u, rem_hdr);
+        buf_len[l] = static_cast<uint8_t>(rem_hdr);
     }
 
     for (;;) {
@@ -706,6 +704,67 @@ void stripe_digest_begin(
     (void)sha256_update_checked(ctx, meta, sizeof(meta));
 }
 
+void shard_digest_begin(Sha256Ctx* ctx, const lynx_hash_t& wire, uint64_t id,
+                        uint64_t gen, uint32_t index, bool disable_hw) noexcept {
+    uint8_t hdr[66];
+    build_shard_header(wire, id, gen, index, hdr);
+    sha256_init(ctx);
+    ctx->disable_hw = disable_hw;
+    sha256_update(ctx, hdr, sizeof(hdr));
+}
+
+namespace {
+struct ShardHashJob {
+    const lynx_hash_t& wire;
+    uint64_t id, gen;
+    const lynx_ro_t* data;
+    lynx_hash_t* hashes;
+    std::size_t offset, lanes;
+    Sha256MbCompressFn compress;
+    bool scalar;
+    bool prefer_sha;
+};
+
+template <std::size_t Width>
+LYNX_NOINLINE void hash_shard_group(const ShardHashJob& job, std::size_t first,
+                                    std::size_t count, Sha256MbCompressFn fn) noexcept {
+    uint8_t headers[1][81];
+    build_shard_header(job.wire, job.id, job.gen, static_cast<uint32_t>(job.offset + first), headers[0]);
+    hash_segmented_chunk_mb<Width>(Width, count, fn, 66u, headers,
+                                   job.data + first, 1u, 1u, job.hashes + first);
+}
+
+void LYNX_CALL hash_shards(void* arg, uint32_t, std::size_t first, std::size_t end) noexcept {
+    const auto& job = *static_cast<const ShardHashJob*>(arg);
+    while (first < end) {
+        const std::size_t left = end - first;
+#if defined(LYNX_HAS_X86_SHANI)
+        // Prefer two interleaved SHA-NI streams to a mostly empty vector.
+        if (job.prefer_sha && left >= 2u && (job.lanes < 16u || left < 13u) && x86_has_shani()) {
+            hash_shard_group<2u>(job, first, 2u, &sha256_x2_x86_shani);
+            first += 2u;
+            continue;
+        }
+#endif
+        const std::size_t count = left < job.lanes ? left : job.lanes;
+        if (count == 1u) {
+            Sha256Ctx leaf;
+            shard_digest_begin(&leaf, job.wire, job.id, job.gen,
+                               static_cast<uint32_t>(job.offset + first), job.scalar);
+            sha256_update(&leaf, job.data[first].data, job.data[first].bytes);
+            sha256_final(&leaf, job.hashes[first].bytes);
+        } else if (job.lanes == 16u) {
+            hash_shard_group<16u>(job, first, count, job.compress);
+        } else if (job.lanes == 8u) {
+            hash_shard_group<8u>(job, first, count, job.compress);
+        } else {
+            hash_shard_group<4u>(job, first, count, job.compress);
+        }
+        first += count;
+    }
+}
+} // namespace
+
 LynxResult compute_stripe_digest(
     const lynx_hash_t& wire_hash,
     uint64_t           stripe_id,
@@ -713,7 +772,9 @@ LynxResult compute_stripe_digest(
     const lynx_ro_t*   data_shards,
     std::size_t        k,
     std::size_t        shard_bytes,
-    lynx_hash_t*       out_digest) noexcept {
+    lynx_hash_t*       out_digest,
+    lynx_isa_t         isa,
+    const lynx_exec_t* exec) noexcept {
     if (out_digest == nullptr || data_shards == nullptr || k == 0u || k > LYNX_MAX_NODES) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -730,76 +791,39 @@ LynxResult compute_stripe_digest(
         }
     }
 
-    Sha256Ctx ctx{};
-    stripe_digest_begin(&ctx, wire_hash, stripe_id, generation);
-    for (std::size_t i = 0u; i < k; ++i) {
-        if (shard_bytes > 0u && !sha256_update_checked(&ctx, data_shards[i].data, shard_bytes)) {
-            return LYNX_OVERFLOW;
+    Sha256MbCompressFn fn = nullptr;
+    std::size_t lanes = 0;
+    if (!select_sha256_mb_backend(isa, &lanes, &fn)) return LYNX_PLATFORM_UNSUPPORTED;
+    Sha256Ctx root;
+    stripe_digest_begin(&root, wire_hash, stripe_id, generation);
+    root.disable_hw = isa == LYNX_ISA_SCALAR;
+    // Bound stack use even for large LRC geometries. Workers write disjoint
+    // slots and the synchronous join precedes the ordered fold into the root.
+    constexpr std::size_t chunk = 32u;
+    lynx_hash_t hashes[chunk];
+    for (std::size_t base = 0; base < k; base += chunk) {
+        const std::size_t count = k - base < chunk ? k - base : chunk;
+        ShardHashJob job{wire_hash, stripe_id, generation, data_shards + base,
+                         hashes, base, lanes, fn, root.disable_hw,
+                         isa == LYNX_ISA_AUTO || lanes == 16u};
+        if (exec && exec->workers > 1u && exec->parallel_for) {
+            exec->parallel_for(exec->ctx, exec->workers, count, hash_shards, &job);
+        } else {
+            hash_shards(&job, 0u, 0u, count);
         }
+        sha256_update(&root, hashes, count * sizeof(lynx_hash_t));
     }
-    if (!sha256_final_checked(&ctx, out_digest->bytes)) {
-        return LYNX_OVERFLOW;
-    }
+    sha256_final(&root, out_digest->bytes);
     return LYNX_SUCCESS;
 }
-
-namespace {
-
-LynxResult compute_stripe_digest_with_hw_policy(
-    const lynx_hash_t& wire_hash,
-    uint64_t           stripe_id,
-    uint64_t           generation,
-    const lynx_ro_t*   data_shards,
-    std::size_t        k,
-    std::size_t        shard_bytes,
-    lynx_hash_t*       out_digest,
-    bool               disable_hw) noexcept {
-    if (!disable_hw) {
-        return compute_stripe_digest(
-            wire_hash, stripe_id, generation, data_shards, k, shard_bytes, out_digest);
-    }
-    if (out_digest == nullptr || data_shards == nullptr || k == 0u || k > LYNX_MAX_NODES) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    if (!stripe_digest_len_fits(k, shard_bytes)) {
-        return LYNX_OVERFLOW;
-    }
-    for (std::size_t i = 0u; i < k; ++i) {
-        if (data_shards[i].bytes != 0u && data_shards[i].data == nullptr) {
-            return LYNX_INVALID_ARGUMENT;
-        }
-        if (data_shards[i].bytes != shard_bytes) {
-            return LYNX_INVALID_SIZE;
-        }
-    }
-    Sha256Ctx ctx{};
-    sha256_init(&ctx);
-    ctx.disable_hw = true;
-    uint8_t meta[16];
-    sha_store_le64(meta + 0u, stripe_id);
-    sha_store_le64(meta + 8u, generation);
-    (void)sha256_update_checked(&ctx, LYNX_STRIPE_DIGEST_DOMAIN, LYNX_STRIPE_DIGEST_DOMAIN_BYTES);
-    (void)sha256_update_checked(&ctx, wire_hash.bytes, LYNX_HASH_BYTES);
-    (void)sha256_update_checked(&ctx, meta, sizeof(meta));
-    for (std::size_t i = 0u; i < k; ++i) {
-        if (shard_bytes > 0u && !sha256_update_checked(&ctx, data_shards[i].data, shard_bytes)) {
-            return LYNX_OVERFLOW;
-        }
-    }
-    if (!sha256_final_checked(&ctx, out_digest->bytes)) {
-        return LYNX_OVERFLOW;
-    }
-    return LYNX_SUCCESS;
-}
-
-} // namespace
 
 LynxResult verify_stripe_digest(
     const lynx_hash_t&      wire_hash,
     const lynx_integrity_t* auth,
     const lynx_ro_t*        data_shards,
     std::size_t             k,
-    std::size_t             shard_bytes) noexcept {
+    std::size_t             shard_bytes,
+    const lynx_exec_t*      exec) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -813,7 +837,7 @@ LynxResult verify_stripe_digest(
     lynx_hash_t computed{};
     const LynxResult rc = compute_stripe_digest(
         wire_hash, auth->stripe_id, auth->generation,
-        data_shards, k, shard_bytes, &computed);
+        data_shards, k, shard_bytes, &computed, LYNX_ISA_AUTO, exec);
     if (rc != LYNX_SUCCESS) {
         return rc;
     }
@@ -928,7 +952,7 @@ LYNX_NOINLINE LynxResult compute_leaf_digests_mb(
                 wire_hash, stripe_id, leaf_generations[base + l], ranges[base + l], hdrs[l]);
         }
         hash_segmented_chunk_mb<MaxLanes>(
-            lanes, active, compress_fn, true, hdrs,
+            lanes, active, compress_fn, 81u, hdrs,
             payloads + base, 1u, 1u, out_digests + base);
     }
     return LYNX_SUCCESS;
@@ -967,7 +991,7 @@ LYNX_NOINLINE LynxResult compute_leaf_digests_x86_shani(
         build_leaf_header_bytes(
             wire_hash, stripe_id, leaf_generations[base + 1u], ranges[base + 1u], hdrs2[1u]);
         hash_segmented_chunk_mb<2u>(
-            2u, 2u, &sha256_x2_x86_shani, true, hdrs2,
+            2u, 2u, &sha256_x2_x86_shani, 81u, hdrs2,
             payloads + base, 1u, 1u, out_digests + base);
         base += 2u;
     }
@@ -982,31 +1006,6 @@ LYNX_NOINLINE LynxResult compute_leaf_digests_x86_shani(
     return LYNX_SUCCESS;
 }
 #endif
-
-template <std::size_t MaxLanes>
-LYNX_NOINLINE LynxResult compute_stripe_digests_mb(
-    const lynx_hash_t& wire_hash,
-    const uint64_t*    stripe_ids,
-    const uint64_t*    generations,
-    const lynx_ro_t*   batch_data_shards,
-    std::size_t        batch_count,
-    std::size_t        k,
-    std::size_t        lanes,
-    Sha256MbCompressFn compress_fn,
-    lynx_hash_t*       out_digests) noexcept {
-    for (std::size_t base = 0u; base < batch_count; base += lanes) {
-        const std::size_t active = ((batch_count - base) < lanes) ? (batch_count - base) : lanes;
-        alignas(64) uint8_t hdrs[MaxLanes][81u]{};
-        for (std::size_t l = 0u; l < active; ++l) {
-            build_stripe_header_bytes(
-                wire_hash, stripe_ids[base + l], generations[base + l], hdrs[l]);
-        }
-        hash_segmented_chunk_mb<MaxLanes>(
-            lanes, active, compress_fn, false, hdrs,
-            batch_data_shards + base * k, k, k, out_digests + base);
-    }
-    return LYNX_SUCCESS;
-}
 
 } // namespace
 
@@ -1101,6 +1100,30 @@ LynxResult compute_leaf_digests_batch(
 }
 
 
+// All stripes in this stream share the same domain and shard index.
+// Compress the common first block only once, then broadcast its state.
+static void begin_stream_shard(Sha256StripeMbStream* mb) noexcept {
+    Sha256Ctx leaf;
+    shard_digest_begin(&leaf, mb->wire_hash, mb->stripe_id, mb->generation,
+                       static_cast<uint32_t>(mb->index), mb->roots[0].disable_hw);
+    mb->sticky_err = LYNX_SUCCESS;
+    mb->total_bytes = leaf.total_bytes;
+    mb->expected_total_bytes = leaf.total_bytes + mb->shard_bytes;
+    mb->buf_len = leaf.block_len;
+    if (mb->use_scalar) {
+        for (std::size_t b = 0; b < mb->count; ++b) mb->scalar_ctx[b] = leaf;
+    } else {
+        for (std::size_t b = 0; b < mb->count; ++b) {
+            std::memcpy(mb->lane_buf[b], leaf.block, leaf.block_len);
+        }
+        const std::size_t groups = (mb->count + mb->lanes - 1u) >> mb->lane_shift;
+        for (std::size_t g = 0; g < groups; ++g)
+            for (std::size_t r = 0; r < 8u; ++r)
+                for (std::size_t l = 0; l < mb->lanes; ++l)
+                    mb->st[g][r * mb->lanes + l] = leaf.state[r];
+    }
+}
+
 LynxResult sha256_stripe_mb_init(
     Sha256StripeMbStream* mb,
     const lynx_hash_t&    wire_hash,
@@ -1122,53 +1145,32 @@ LynxResult sha256_stripe_mb_init(
         return LYNX_PLATFORM_UNSUPPORTED;
     }
 
-    uint8_t hdr[63u];
-    build_stripe_header_bytes(wire_hash, stripe_id, generation, hdr);
-
     std::size_t lane_shift = 0u;
     if (lanes == 4u) lane_shift = 2u;
     else if (lanes == 8u) lane_shift = 3u;
     else if (lanes == 16u) lane_shift = 4u;
 
-    const uint64_t expected_total =
-        63ULL + static_cast<uint64_t>(k) * static_cast<uint64_t>(shard_bytes);
-    mb->compress_fn          = compress_fn;
-    mb->lanes                = lanes;
-    mb->lane_shift           = lane_shift;
-    mb->count                = count;
-    mb->expected_total_bytes = expected_total;
-    mb->sticky_err           = LYNX_SUCCESS;
-    if (lane_shift == 0u || compress_fn == nullptr || count == 1u) {
-        mb->use_scalar  = true;
-        mb->buf_len     = 0u;
-        mb->total_bytes = 63u;
-        for (std::size_t b = 0u; b < count; ++b) {
-            sha256_init(&mb->scalar_ctx[b]);
-            mb->scalar_ctx[b].disable_hw = (isa == LYNX_ISA_SCALAR);
-            if (!sha256_update_checked(&mb->scalar_ctx[b], hdr, 63u)) {
-                mb->sticky_err = LYNX_OVERFLOW;
-                return LYNX_OVERFLOW;
-            }
-        }
-        return LYNX_SUCCESS;
+    mb->wire_hash = wire_hash;
+    mb->stripe_id = stripe_id;
+    mb->generation = generation;
+    mb->index = 0;
+    mb->k = k;
+    mb->shard_bytes = shard_bytes;
+    mb->compress_fn = compress_fn;
+    mb->lanes = lanes;
+    mb->lane_shift = lane_shift;
+    mb->count = count;
+    mb->use_scalar = lane_shift == 0u || count == 1u;
+    for (std::size_t b = 0; b < count; ++b) {
+        stripe_digest_begin(&mb->roots[b], wire_hash, stripe_id, generation);
+        mb->roots[b].disable_hw = isa == LYNX_ISA_SCALAR;
     }
-
-    mb->use_scalar  = false;
-    mb->buf_len     = 63u;
-    mb->total_bytes = 63u;
-    const std::size_t num_groups = (count + lanes - 1u) >> lane_shift;
-    for (std::size_t g = 0u; g < num_groups; ++g) {
-        for (std::size_t r = 0u; r < 8u; ++r) {
-            for (std::size_t l = 0u; l < lanes; ++l) {
-                mb->st[g][r * lanes + l] = kSha256InitState[r];
-            }
-        }
-    }
-    for (std::size_t b = 0u; b < count; ++b) {
-        std::memcpy(mb->lane_buf[b], hdr, 63u);
-    }
+    begin_stream_shard(mb);
     return LYNX_SUCCESS;
 }
+
+static LynxResult finish_stream_shard(Sha256StripeMbStream*) noexcept;
+static LynxResult update_stream_shard(Sha256StripeMbStream*, const uint8_t* const*, std::size_t) noexcept;
 
 LynxResult sha256_stripe_mb_update(
     Sha256StripeMbStream* mb,
@@ -1202,14 +1204,29 @@ LynxResult sha256_stripe_mb_update(
             return LYNX_OVERFLOW;
         }
     }
-    if (static_cast<uint64_t>(len) > kSha256MaxBytes - mb->total_bytes) {
-        mb->sticky_err = LYNX_OVERFLOW;
-        return LYNX_OVERFLOW;
+    const uint64_t remaining = mb->expected_total_bytes - mb->total_bytes +
+                               (mb->k - mb->index - 1u) * mb->shard_bytes;
+    if (len > remaining) return mb->sticky_err = LYNX_INVALID_SIZE;
+    std::size_t offset = 0;
+    while (offset < len) {
+        if (mb->total_bytes == mb->expected_total_bytes) {
+            const auto rc = finish_stream_shard(mb);
+            if (rc != LYNX_SUCCESS) return rc;
+            begin_stream_shard(mb);
+        }
+        const std::size_t avail = static_cast<std::size_t>(mb->expected_total_bytes - mb->total_bytes);
+        const std::size_t take = len - offset < avail ? len - offset : avail;
+        const uint8_t* ptrs[16];
+        for (std::size_t b = 0; b < mb->count; ++b) ptrs[b] = lane_ptrs[b] + offset;
+        const auto rc = update_stream_shard(mb, ptrs, take);
+        if (rc != LYNX_SUCCESS) return rc;
+        offset += take;
     }
-    if (static_cast<uint64_t>(len) > mb->expected_total_bytes - mb->total_bytes) {
-        mb->sticky_err = LYNX_INVALID_SIZE;
-        return LYNX_INVALID_SIZE;
-    }
+    return LYNX_SUCCESS;
+}
+
+static LynxResult update_stream_shard(Sha256StripeMbStream* mb, const uint8_t* const* lane_ptrs,
+                                      std::size_t len) noexcept {
     if (mb->use_scalar) {
         for (std::size_t b = 0u; b < mb->count; ++b) {
             if (!sha256_update_checked(&mb->scalar_ctx[b], lane_ptrs[b], len)) {
@@ -1298,24 +1315,31 @@ LynxResult sha256_stripe_mb_final(
         mb->sticky_err = LYNX_OVERLAP;
         return LYNX_OVERLAP;
     }
+    if (mb->shard_bytes && mb->index + 1u != mb->k) return mb->sticky_err = LYNX_INVALID_SIZE;
+    while (mb->index < mb->k) {
+        const auto rc = finish_stream_shard(mb);
+        if (rc != LYNX_SUCCESS) return rc;
+        if (mb->index < mb->k) begin_stream_shard(mb);
+    }
+    for (std::size_t b = 0; b < mb->count; ++b) sha256_final(&mb->roots[b], out_digests[b].bytes);
+    mb->sticky_err = LYNX_INVALID_ARGUMENT;
+    return LYNX_SUCCESS;
+}
+
+static LynxResult finish_stream_shard(Sha256StripeMbStream* mb) noexcept {
+    lynx_hash_t out_digests[16];
     if (mb->total_bytes != mb->expected_total_bytes || mb->total_bytes > kSha256MaxBytes) {
         mb->sticky_err = LYNX_INVALID_SIZE;
         return LYNX_INVALID_SIZE;
     }
     if (mb->use_scalar) {
-        lynx_hash_t tmp_out[16u]{};
-        for (std::size_t b = 0u; b < mb->count; ++b) {
-            if (mb->scalar_ctx[b].total_bytes != mb->expected_total_bytes ||
-                !sha256_final_checked(&mb->scalar_ctx[b], tmp_out[b].bytes)) {
-                mb->sticky_err = LYNX_INVALID_SIZE;
-                return LYNX_INVALID_SIZE;
-            }
+        for (std::size_t b = 0; b < mb->count; ++b) {
+            sha256_final(&mb->scalar_ctx[b], out_digests[b].bytes);
+            sha256_update(&mb->roots[b], out_digests[b].bytes, LYNX_HASH_BYTES);
         }
-        std::memcpy(out_digests, tmp_out, mb->count * sizeof(lynx_hash_t));
-        mb->sticky_err = LYNX_INVALID_ARGUMENT;
+        ++mb->index;
         return LYNX_SUCCESS;
     }
-
     const std::size_t lanes      = mb->lanes;
     const std::size_t count      = mb->count;
     const std::size_t num_groups = (count + lanes - 1u) >> mb->lane_shift;
@@ -1362,7 +1386,9 @@ LynxResult sha256_stripe_mb_final(
             sha_store_be32(out_digests[b].bytes + r * 4u, mb->st[g][r * lanes + l]);
         }
     }
-    mb->sticky_err = LYNX_INVALID_ARGUMENT;
+    for (std::size_t b = 0; b < count; ++b)
+        sha256_update(&mb->roots[b], out_digests[b].bytes, LYNX_HASH_BYTES);
+    ++mb->index;
     return LYNX_SUCCESS;
 }
 
@@ -1432,38 +1458,13 @@ LynxResult compute_stripe_digests_batch(
         }
     }
 
-    std::size_t lanes = 1u;
-    Sha256MbCompressFn compress_fn = nullptr;
-    if (!select_sha256_mb_backend(isa, &lanes, &compress_fn)) {
-        return LYNX_PLATFORM_UNSUPPORTED;
+    for (std::size_t b = 0; b < batch_count; ++b) {
+        const LynxResult rc = compute_stripe_digest(
+            wire_hash, stripe_ids[b], generations[b], batch_data_shards + b * k,
+            k, shard_bytes, &out_digests[b], isa);
+        if (rc != LYNX_SUCCESS) return rc;
     }
-
-    if (lanes <= 1u || compress_fn == nullptr || batch_count == 1u) {
-        const bool disable_hw = (isa == LYNX_ISA_SCALAR);
-        for (std::size_t b = 0u; b < batch_count; ++b) {
-            const LynxResult rc = compute_stripe_digest_with_hw_policy(
-                wire_hash, stripe_ids[b], generations[b],
-                batch_data_shards + b * k, k, shard_bytes, &out_digests[b], disable_hw);
-            if (rc != LYNX_SUCCESS) {
-                return rc;
-            }
-        }
-        return LYNX_SUCCESS;
-    }
-
-    if (lanes <= 4u) {
-        return compute_stripe_digests_mb<4u>(
-            wire_hash, stripe_ids, generations, batch_data_shards,
-            batch_count, k, lanes, compress_fn, out_digests);
-    }
-    if (lanes <= 8u) {
-        return compute_stripe_digests_mb<8u>(
-            wire_hash, stripe_ids, generations, batch_data_shards,
-            batch_count, k, lanes, compress_fn, out_digests);
-    }
-    return compute_stripe_digests_mb<16u>(
-        wire_hash, stripe_ids, generations, batch_data_shards,
-        batch_count, k, lanes, compress_fn, out_digests);
+    return LYNX_SUCCESS;
 }
 
 LynxResult verify_stripe_digests_batch(
@@ -1597,7 +1598,7 @@ LYNX_NOINLINE LynxResult verify_leaf_digests_mb(
                 hdrs[l]);
         }
         hash_segmented_chunk_mb<MaxLanes>(
-            lanes, active, compress_fn, true, hdrs,
+            lanes, active, compress_fn, 81u, hdrs,
             payloads + base, 1u, 1u, computed);
         for (std::size_t l = 0u; l < active; ++l) {
             if (!digest_equal_ct(computed[l].bytes, auth->leaves[base + l].digest.bytes)) {
@@ -1644,7 +1645,7 @@ LYNX_NOINLINE LynxResult verify_leaf_digests_x86_shani(
             wire_hash, auth->stripe_id, auth->leaves[base + 1u].generation,
             ranges[base + 1u], hdrs2[1u]);
         hash_segmented_chunk_mb<2u>(
-            2u, 2u, &sha256_x2_x86_shani, true, hdrs2,
+            2u, 2u, &sha256_x2_x86_shani, 81u, hdrs2,
             payloads + base, 1u, 1u, computed2);
         const bool ok0 = digest_equal_ct(computed2[0u].bytes, auth->leaves[base + 0u].digest.bytes);
         const bool ok1 = digest_equal_ct(computed2[1u].bytes, auth->leaves[base + 1u].digest.bytes);
@@ -1820,7 +1821,8 @@ LynxResult verify_and_commit_stripe(
     const lynx_mask_t&      commit_mask,
     const lynx_rw_t*        caller_shards,
     ParityVerifyFn          parity_verify,
-    lynx_ro_t               parity_ctx) noexcept {
+    lynx_ro_t               parity_ctx,
+    const lynx_exec_t*      exec) noexcept {
     /* Step 1: Mandatory pre-read authentication check BEFORE reading any payload byte! */
     const LynxResult auth_pre_rc = validate_ec_auth_preread(mode, auth);
     if (auth_pre_rc != LYNX_SUCCESS) {
@@ -1946,7 +1948,7 @@ LynxResult verify_and_commit_stripe(
     (void)syndrome_is_zero;
     if (auth != nullptr) {
         const LynxResult vtc_rc = verify_stripe_digest(
-            wire_hash, auth, staged_shards, k, shard_bytes);
+            wire_hash, auth, staged_shards, k, shard_bytes, exec);
         if (vtc_rc != LYNX_SUCCESS) {
             return vtc_rc;
         }

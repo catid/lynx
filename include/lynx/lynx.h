@@ -51,8 +51,12 @@ extern "C" {
 #define LYNX_WIRE_MAGIC_BYTES 4u
 #define LYNX_ZERO UINT32_MAX /* implicit zero piece */
 #define LYNX_EC_MAX_RADIUS UINT32_MAX
-#define LYNX_STRIPE_DIGEST_DOMAIN       "LYNX-STRIPE-V1"
+/* Stripe V2 hashes the ordered, index-bound V2 data shard digests.
+ * Existing V1 stripe commitments must be recomputed. Range leaves stay V1. */
+#define LYNX_STRIPE_DIGEST_DOMAIN       "LYNX-STRIPE-V2"
 #define LYNX_STRIPE_DIGEST_DOMAIN_BYTES 15u
+#define LYNX_SHARD_DIGEST_DOMAIN        "LYNX-SHARD-V2"
+#define LYNX_SHARD_DIGEST_DOMAIN_BYTES  14u
 #define LYNX_LEAF_DIGEST_DOMAIN         "LYNX-LEAF-V1"
 #define LYNX_LEAF_DIGEST_DOMAIN_BYTES   13u
 
@@ -152,7 +156,10 @@ enum {
 };
 enum { LYNX_MIN_COST = 1, LYNX_MIN_FANOUT = 2, LYNX_MIN_TIME = 3, LYNX_MIN_BYTES = 4 };
 enum { LYNX_TRUST_INPUTS = 1, LYNX_REQUIRE_LEAVES = 2 };
-enum { LYNX_STRIPE_SHA256 = 1, LYNX_LEAF_SHA256 = 2 };
+enum { LYNX_STRIPE_SHA256 = 1, LYNX_LEAF_SHA256 = 2,
+       /* Repair only. Exact helper ranges in schedule order followed
+        * by wanted outputs, all using the LYNX-LEAF-V1 range domain. */
+       LYNX_HELPER_AND_TARGET_SHA256 = 3 };
 enum { LYNX_EC_BOUNDED_DISTANCE = 0, LYNX_EC_AUTH_PMDS = 2 };
 
 typedef struct lynx_plan lynx_plan_t;
@@ -431,7 +438,7 @@ typedef struct lynx_leaf_t {
 
 typedef struct lynx_integrity_t {
     uint32_t           reserved;
-    LynxIntegrityScheme scheme; /* LYNX_STRIPE_SHA256 / LYNX_LEAF_SHA256 */
+    LynxIntegrityScheme scheme;
     uint64_t           stripe_id;
     uint64_t           generation;
     lynx_hash_t        expected_digest;
@@ -440,7 +447,8 @@ typedef struct lynx_integrity_t {
 } lynx_integrity_t;
 
 /* Zero permits only known erasures. LYNX_EC_MAX_RADIUS selects the full
- * guaranteed BDD radius. AUTH_PMDS requires a trusted stripe digest. */
+ * guaranteed BDD radius. Profile 230 supports one unknown error when
+ * erased is empty. AUTH_PMDS requires a trusted stripe digest. */
 typedef struct lynx_ec_request_t {
     LynxEcMode mode;
     uint32_t error_budget;

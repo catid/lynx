@@ -9695,7 +9695,8 @@ LynxResult clay_engine_plan_pair16_repair(
     const ClayRepairPlanRequest*        req,
     void*                               workspace,
     std::size_t                         workspace_bytes,
-    lynx_internal::io::CoalesceOutputs* out_io) noexcept {
+    lynx_internal::io::CoalesceOutputs* out_io,
+    uint64_t                           slow_bits) noexcept {
     if (!engine_plan_is_valid(plan)) {
         return LYNX_NOT_INITIALIZED;
     }
@@ -9758,6 +9759,19 @@ LynxResult clay_engine_plan_pair16_repair(
     const uint32_t pidx = (e0 * (39u - e0)) / 2u + (e1 - e0 - 1u);
     uint32_t o0 = kClay101Shared16PairOmit[pidx][0];
     uint32_t o1 = kClay101Shared16PairOmit[pidx][1];
+
+    // Retain the tuned omissions on ties. A physically unreachable
+    // helper below takes priority over a slow but reachable one.
+    const auto slow = [&](uint32_t node) noexcept {
+        return (slow_bits & (UINT64_C(1) << node)) != 0u;
+    };
+    if (slow_bits) {
+        for (uint32_t h = 0; h < 20u; ++h) {
+            if (h == e0 || h == e1 || h == o0 || h == o1 || !slow(h)) continue;
+            if (!slow(o0)) o0 = h;
+            else if (!slow(o1)) o1 = h;
+        }
+    }
 
     /* Normalized interval-union [0, shard_bytes) coverage check across limits->regions
      * and limits->resident (handling fragmented/overlapping regions, hybrid resident+region
@@ -9834,8 +9848,9 @@ LynxResult clay_engine_plan_pair16_repair(
             } else if (n_blocked == 1u) {
                 const uint32_t a = blocked[0];
                 if (a != o0 && a != o1) {
-                    o1 = (a < o0) ? o0 : a;
-                    o0 = (a < o0) ? a : o0;
+                    const uint32_t keep = slow(o1) && !slow(o0) ? o1 : o0;
+                    o1 = (a < keep) ? keep : a;
+                    o0 = (a < keep) ? a : keep;
                 }
             }
         }
@@ -12820,7 +12835,7 @@ LynxResult clay_engine_verify_stripe_mt(
             data_ro[i].bytes = shard_bytes;
         }
         return lynx_internal::integrity::verify_stripe_digest(
-            plan->wire_hash, auth, data_ro, g.k, shard_bytes);
+            plan->wire_hash, auth, data_ro, g.k, shard_bytes, exec);
     }
     return LYNX_SUCCESS;
 }

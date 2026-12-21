@@ -64,6 +64,8 @@ static inline uint32_t t16_alg_to_ext(uint32_t alg_col) noexcept {
     return (alg_col < kT16R) ? (kT16K + alg_col) : (alg_col - kT16R);
 }
 
+constexpr uint32_t kT16MaxDistinctRepair = 12u;
+
 static inline uint32_t t16_ext_group(uint32_t ext_node) noexcept {
     return t16_ext_to_alg(ext_node) % kT16Alpha;
 }

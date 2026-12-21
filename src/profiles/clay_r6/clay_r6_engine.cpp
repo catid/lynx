@@ -884,7 +884,8 @@ bool build_flat64_dec6_plan(
     const ClayR6EnginePlan* plan,
     const uint32_t          E_in[6],
     FlatDec6Plan*           pl,
-    Arena&                  arena) noexcept {
+    Arena&                  arena,
+    uint32_t                components = 3u) noexcept {
     const uint32_t k = plan->k;
     const uint32_t n = plan->n;
     const uint32_t deg = plan->symbol_bytes; /* 2 or 4 */
@@ -940,6 +941,7 @@ bool build_flat64_dec6_plan(
     if (L_mat == nullptr || aug == nullptr) return false;
 
     for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        if (!(components & (1u << ci))) continue;
         FlatDec6CompPlan& cp = pl->comp[ci];
         const uint32_t a = (ci == 0u) ? 6u : 4u;
         const uint8_t a0 = (ci == 0u) ? plan->a0_6 : plan->a0_4;
@@ -2656,42 +2658,10 @@ inline uint8_t mother_h_sys(const ClayR6EnginePlan* plan, uint32_t r, uint32_t c
     return (col - plan->k0_mother == r) ? 1u : 0u;
 }
 
-uint32_t select_shared16_rep1_partner_group(
-    const ClayR6EnginePlan* plan,
-    uint32_t                gf,
-    uint32_t                uf,
-    const lynx_mask_t&      slow_mask) noexcept {
-    const uint32_t df = gf & 1u;
-    const uint32_t u1 = uf ^ 2u;
-    const uint32_t u2 = uf ^ 3u;
-    int32_t m_to_ext[24];
-    build_mother_to_ext_map(plan, m_to_ext);
-
-    uint32_t best_gp    = (gf ^ 2u) < plan->t_groups ? (gf ^ 2u) : ((df == 0u) ? 0u : 1u);
-    int32_t  best_score = -1;
-    for (uint32_t g = df; g < plan->t_groups; g += 2u) {
-        if (g == gf) continue;
-        const int32_t e1  = m_to_ext[4u * g + u1];
-        const int32_t e2  = m_to_ext[4u * g + u2];
-        const int32_t eh  = m_to_ext[4u * g + uf];
-        int32_t real_omit = ((e1 >= 0) ? 1 : 0) + ((e2 >= 0) ? 1 : 0);
-        int32_t slow_save = 0;
-        if (e1 >= 0 && mask_bit_is_set(slow_mask, static_cast<uint32_t>(e1))) slow_save += 2;
-        if (e2 >= 0 && mask_bit_is_set(slow_mask, static_cast<uint32_t>(e2))) slow_save += 2;
-        if (eh >= 0 && mask_bit_is_set(slow_mask, static_cast<uint32_t>(eh))) slow_save += 1;
-        const int32_t score = slow_save * 16 + real_omit;
-        if (score > best_score) {
-            best_score = score;
-            best_gp    = g;
-        }
-    }
-    return best_gp;
-}
-
 bool build_shared16_rep1_plan(
     const ClayR6EnginePlan* plan,
     uint32_t                ext_f,
-    const lynx_mask_t&      slow_mask,
+    uint32_t                partner_group,
     SharedRep1Plan*         rp) noexcept {
     rp->ext_f = ext_f;
     rp->mf    = clay_r6_external_to_mother(plan, ext_f);
@@ -2700,7 +2670,7 @@ bool build_shared16_rep1_plan(
     rp->df    = rp->gf & 1u;
     rp->st_f  = (rp->df != 0u) ? 4u : 1u;
     rp->bf    = rp->uf ^ 1u;
-    rp->gp    = select_shared16_rep1_partner_group(plan, rp->gf, rp->uf, slow_mask);
+    rp->gp    = partner_group;
     build_mother_to_ext_map(plan, rp->m_to_ext);
 
     const uint32_t E6[6] = {
@@ -5885,22 +5855,71 @@ LynxResult clay_r6_engine_plan_repair(
         if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
             auto* rp = reinterpret_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
             if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
-            if (!build_shared16_rep1_plan(plan, f, req->slow_mask, rp)) {
-                return LYNX_INTERNAL_ERROR;
-            }
-            for (uint32_t h = 0u; h < plan->n; ++h) {
-                if (h == f) continue;
-                uint8_t lmask[16];
-                shared16_repair1_logical_mask(plan, *rp, h, lmask);
-                const uint32_t mh = clay_r6_external_to_mother(plan, h);
-                for (uint32_t ps = 0u; ps < 16u; ++ps) {
-                    const uint32_t z = plan->p2l[mh][ps];
-                    if (lmask[z] != 0u) {
-                        push_range(h, static_cast<uint64_t>(ps) * plan->L16, plan->L16);
+            // Score the actual coalesced requests, including alignment,
+            // resident ranges and fragmented regions. Reuse the output arena.
+            const uint32_t gf = clay_r6_external_to_mother(plan, f) / 4u;
+            void* ws = nullptr;
+            std::size_t bytes = 0;
+            arena_remaining(arena, &ws, &bytes);
+            if (!ws) return LYNX_WORKSPACE_TOO_SMALL;
+            auto evaluate = [&](uint32_t partner) noexcept -> LynxResult {
+                raw_cnt = 0;
+                if (!build_shared16_rep1_plan(plan, f, partner, rp)) return LYNX_INTERNAL_ERROR;
+                for (uint32_t h = 0u; h < plan->n; ++h) {
+                    if (h == f) continue;
+                    uint8_t lmask[16];
+                    shared16_repair1_logical_mask(plan, *rp, h, lmask);
+                    const uint32_t mh = clay_r6_external_to_mother(plan, h);
+                    for (uint32_t ps = 0u; ps < 16u; ++ps) {
+                        const uint32_t z = plan->p2l[mh][ps];
+                        if (lmask[z] != 0u) {
+                            push_range(h, static_cast<uint64_t>(ps) * plan->L16, plan->L16);
+                        }
                     }
                 }
+                lynx_internal::io::CoalesceRequest trial{};
+                trial.ranges = raw_rng;
+                trial.range_count = raw_cnt;
+                trial.limits = req->limits;
+                trial.shard_bytes = plan->shard_bytes;
+                trial.request_flags = req->request_flags;
+                lynx_io_limits_t fallback{};
+                if (!trial.limits && plan->shard_bytes % 4096u) {
+                    fallback.policy = LYNX_IO_MIN_BYTES;
+                    fallback.sector_bytes = 2048u;
+                    trial.limits = &fallback;
+                }
+                return lynx_internal::io::coalesce_io_ranges(&trial, ws, bytes, out_coalesced);
+            };
+            uint32_t best = UINT32_MAX, last = UINT32_MAX, best_slow = UINT32_MAX;
+            uint64_t best_bytes = UINT64_MAX, best_logical = UINT64_MAX;
+            LynxResult rc = LYNX_NEED_MORE_DATA;
+            for (uint32_t g = gf & 1u; g < plan->t_groups; g += 2u) {
+                if (g == gf) continue;
+                last = g;
+                rc = evaluate(g);
+                if (rc != LYNX_SUCCESS) continue;
+                uint32_t touched = 0;
+                for (std::size_t i = 0; i < out_coalesced->source_count; ++i) {
+                    const auto& src = out_coalesced->sources[i];
+                    if (src.kind == LYNX_READ && mask_bit_is_set(req->slow_mask, src.node))
+                        touched |= 1u << src.node;
+                }
+                uint32_t slow = 0;
+                for (; touched; touched &= touched - 1u) ++slow;
+                const auto& stats = out_coalesced->stats;
+                if (slow < best_slow || (slow == best_slow &&
+                    (stats.physical_bytes < best_bytes ||
+                     (stats.physical_bytes == best_bytes && stats.logical_bytes < best_logical)))) {
+                    best = g;
+                    best_slow = slow;
+                    best_bytes = stats.physical_bytes;
+                    best_logical = stats.logical_bytes;
+                }
             }
-            resolved = LYNX_SINGLE;
+            if (best == UINT32_MAX) return rc;
+            if (out_resolved_method) *out_resolved_method = LYNX_SINGLE;
+            return best == last ? LYNX_SUCCESS : evaluate(best);
         } else {
             if (f >= plan->k) {
                 bool data_has_slow = false;
@@ -6121,19 +6140,9 @@ LynxResult clay_r6_engine_prepare_io_plan(
                 arena_alloc_zero(out_arena, sizeof(SharedRep1Plan)));
             if (rp == nullptr) return LYNX_STORAGE_TOO_SMALL;
 
-            int32_t m2e[24];
-            build_mother_to_ext_map(plan, m2e);
             for (uint32_t cand_gp = df; cand_gp < plan->t_groups; cand_gp += 2u) {
                 if (cand_gp == gf) continue;
-                lynx_mask_t force_gp_mask{};
-                for (uint32_t u = 0u; u < 4u; ++u) {
-                    const int32_t eh = m2e[4u * cand_gp + u];
-                    if (eh >= 0) {
-                        force_gp_mask.words[static_cast<uint32_t>(eh) >> 6u] |=
-                            (UINT64_C(1) << (static_cast<uint32_t>(eh) & 63u));
-                    }
-                }
-                if (!build_shared16_rep1_plan(plan, f, force_gp_mask, rp)) continue;
+                if (!build_shared16_rep1_plan(plan, f, cand_gp, rp)) continue;
                 bool avail = true;
                 for (uint32_t h = 0u; h < plan->n && avail; ++h) {
                     if (h == f) continue;
@@ -6708,19 +6717,9 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 auto* rp = reinterpret_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
                 if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
-                int32_t m2e[24];
-                build_mother_to_ext_map(plan, m2e);
                 for (uint32_t cand_gp = df; cand_gp < plan->t_groups; cand_gp += 2u) {
                     if (cand_gp == gf) continue;
-                    lynx_mask_t force_gp_mask{};
-                    for (uint32_t u = 0u; u < 4u; ++u) {
-                        const int32_t eh = m2e[4u * cand_gp + u];
-                        if (eh >= 0) {
-                            force_gp_mask.words[static_cast<uint32_t>(eh) >> 6u] |=
-                                (UINT64_C(1) << (static_cast<uint32_t>(eh) & 63u));
-                        }
-                    }
-                    if (!build_shared16_rep1_plan(plan, f, force_gp_mask, rp)) continue;
+                    if (!build_shared16_rep1_plan(plan, f, cand_gp, rp)) continue;
                     bool all_avail = true;
                     for (uint32_t h = 0u; h < plan->n && all_avail; ++h) {
                         if (h == f) continue;
@@ -7235,9 +7234,45 @@ LynxResult clay_r6_engine_verify_stripe_mt(
             data_ro[j].bytes = sb;
         }
         return lynx_internal::integrity::verify_stripe_digest(
-            plan->wire_hash, auth, data_ro, plan->k, sb);
+            plan->wire_hash, auth, data_ro, plan->k, sb, exec);
     }
     return LYNX_SUCCESS;
+}
+
+// Ten base blocks greedily covering translation orbits of triples in Z/30.
+// Shortening intersects each block with the real nodes. Pad to six with
+// arbitrary real nodes, which cannot remove a covered triple.
+uint32_t clay_r6_triple_cover(uint32_t n, uint32_t trial) noexcept {
+    // Seed with three adjacent data and three parity nodes. This
+    // preserves the inexpensive first trial of lexicographic search.
+    static constexpr uint8_t blocks[][6] = {
+        {0, 1, 2, 24, 25, 26},
+        {0, 2, 12, 18, 22, 27},
+        {0, 2, 4, 16, 19, 23},
+        {0, 1, 4, 12, 20, 21},
+        {0, 3, 6, 12, 17, 23},
+        {0, 1, 5, 18, 19, 27},
+        {0, 1, 3, 10, 16, 24},
+        {0, 2, 4, 7, 20, 25},
+        {0, 2, 4, 10, 13, 27},
+        {0, 1, 5, 15, 22, 28},
+    };
+    static_assert(sizeof(blocks) / sizeof(blocks[0]) * 30u == kTripleCoverCount);
+    uint32_t mask = 0, count = 0;
+    for (uint32_t base : blocks[trial % 10u]) {
+        const uint32_t node = (base + trial / 10u) % 30u;
+        if (node < n) {
+            mask |= 1u << node;
+            ++count;
+        }
+    }
+    if (count < 3u) return 0;
+    for (uint32_t i = 0; count < 6u; ++i) {
+        if (mask & (1u << i)) continue;
+        mask |= 1u << i;
+        ++count;
+    }
+    return mask;
 }
 
 LynxResult clay_r6_engine_locate_and_correct_bdd(
@@ -7397,141 +7432,157 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         if (!is_erased[h]) surv_list[n_surv++] = h;
     }
 
-    for (uint32_t e_sz = (num_erased == 0u ? 1u : 0u); e_sz <= max_e; ++e_sz) {
-        const uint32_t c0_end = (e_sz >= 1u) ? n_surv : 1u;
-        for (uint32_t i0 = 0u; i0 < c0_end; ++i0) {
-            const uint32_t c1_beg = (e_sz >= 2u) ? (i0 + 1u) : 0u;
-            const uint32_t c1_end = (e_sz >= 2u) ? n_surv    : 1u;
-            for (uint32_t i1 = c1_beg; i1 < c1_end; ++i1) {
-                const uint32_t c2_beg = (e_sz == 3u) ? (i1 + 1u) : 0u;
-                const uint32_t c2_end = (e_sz == 3u) ? n_surv    : 1u;
-                for (uint32_t i2 = c2_beg; i2 < c2_end; ++i2) {
-                    arena.off = loop_arena_off;
-
-                    bool in_u[kClayR6MaxN]{};
-                    for (uint32_t ei = 0u; ei < num_erased; ++ei) in_u[erased_nodes[ei]] = true;
-                    uint32_t err_cand[3]{};
-                    if (e_sz >= 1u) { err_cand[0] = surv_list[i0]; in_u[err_cand[0]] = true; }
-                    if (e_sz >= 2u) { err_cand[1] = surv_list[i1]; in_u[err_cand[1]] = true; }
-                    if (e_sz == 3u) { err_cand[2] = surv_list[i2]; in_u[err_cand[2]] = true; }
-
-                    bool in_basis[kClayR6MaxN]{};
-                    uint32_t basis_cnt = 0u;
-                    for (uint32_t h = 0u; h < plan->n && basis_cnt < plan->k; ++h) {
-                        if (!in_u[h]) {
-                            in_basis[h] = true;
-                            ++basis_cnt;
-                        }
-                    }
-                    if (basis_cnt != plan->k) continue;
-
-                    uint32_t E6_ext[6];
-                    uint32_t E6_m[6];
-                    bool     e_is_check[6]{};
-                    uint32_t ec = 0u;
-                    for (uint32_t h = 0u; h < plan->n; ++h) {
-                        if (!in_basis[h]) {
-                            E6_ext[ec]     = h;
-                            E6_m[ec]       = clay_r6_external_to_mother(plan, h);
-                            e_is_check[ec] = !in_u[h];
-                            ++ec;
-                        }
-                    }
-                    if (ec != 6u) continue;
-
-                    if (is_shared) {
-                        if (!build_shared16_dec6_plan(plan, E6_m, s_pl, arena)) continue;
-
-                        uint8_t* wit_out[6]{};
-                        for (uint32_t e = 0u; e < 6u; ++e) wit_out[e] = e_is_check[e] ? staged[e] : nullptr;
-
-                        bool wit_ok = true;
-                        for (uint32_t wi = 0u; wi < num_wit && wit_ok; ++wi) {
-                            const std::size_t boff = witnesses[wi].b_off;
-                            shared16_decode6_range(plan, *s_pl, slot_ptrs, wit_out, boff, boff + su, s_ws, false);
-                            for (uint32_t e = 0u; e < 6u && wit_ok; ++e) {
-                                if (!e_is_check[e]) continue;
-                                const uint32_t h = E6_ext[e];
-                                for (uint32_t ps = 0u; ps < 16u; ++ps) {
-                                    const std::size_t off = static_cast<std::size_t>(ps) * L16 + boff;
-                                    if (std::memcmp(staged[e] + off, shards[h] + off, su) != 0) {
-                                        wit_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (!wit_ok) continue;
-
-                        shared16_decode6_range(plan, *s_pl, slot_ptrs, staged, 0u, L16, s_ws, false);
-                    } else {
-                        if (!build_flat64_dec6_plan(plan, E6_ext, f_pl, arena)) continue;
-
-                        for (uint32_t f = 0u; f < plan->k; ++f) {
-                            const uint32_t h = f_pl->FE[f];
-                            for (uint32_t p = 0u; p < 10u; ++p) surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
-                        }
-                        uint8_t* wit_out[6]{};
-                        for (uint32_t e = 0u; e < 6u; ++e) wit_out[e] = e_is_check[e] ? staged[e] : nullptr;
-
-                        bool wit_ok = true;
-                        for (uint32_t wi = 0u; wi < num_wit && wit_ok; ++wi) {
-                            const uint32_t    ci   = witnesses[wi].ci;
-                            const std::size_t boff = witnesses[wi].b_off;
-                            const std::size_t base = (ci == 0u) ? 0u : (6u * L6);
-                            const std::size_t La   = (ci == 0u) ? L6 : L4;
-                            const uint32_t    a    = (ci == 0u) ? 6u : 4u;
-                            flat64_decode6_comp_range(plan, *f_pl, ci, surv_ptrs, wit_out, base, La, boff, boff + su, f_ws, false);
-                            for (uint32_t e = 0u; e < 6u && wit_ok; ++e) {
-                                if (!e_is_check[e]) continue;
-                                const uint32_t h = E6_ext[e];
-                                for (uint32_t t = 0u; t < a; ++t) {
-                                    const std::size_t off = base + static_cast<std::size_t>(t) * La + boff;
-                                    if (std::memcmp(staged[e] + off, shards[h] + off, su) != 0) {
-                                        wit_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (!wit_ok) continue;
-
-                        flat64_decode6_comp_range(plan, *f_pl, 0u, surv_ptrs, staged, 0u,      L6, 0u, L6, f_ws, false);
-                        flat64_decode6_comp_range(plan, *f_pl, 1u, surv_ptrs, staged, 6u * L6, L4, 0u, L4, f_ws, false);
-                    }
-
-                    bool full_ok = true;
-                    for (uint32_t e = 0u; e < 6u && full_ok; ++e) {
-                        if (!e_is_check[e]) continue;
-                        const uint32_t h = E6_ext[e];
-                        for (std::size_t pos = 0u; pos < sb; ++pos) {
-                            if (staged[e][pos] != shards[h][pos]) {
-                                push_witness(extract_witness(pos));
-                                full_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (!full_ok) continue;
-
-                    uint32_t actual_errs[3]{};
-                    uint32_t actual_cnt = 0u;
-                    for (uint32_t e = 0u; e < 6u; ++e) {
-                        if (e_is_check[e]) continue;
-                        const uint32_t h = E6_ext[e];
-                        if (is_erased[h]) {
-                            std::memcpy(shards[h], staged[e], sb);
-                        } else if (std::memcmp(staged[e], shards[h], sb) != 0) {
-                            std::memcpy(shards[h], staged[e], sb);
-                            actual_errs[actual_cnt++] = h;
-                        }
-                    }
-                    for (uint32_t i = 0u; i < actual_cnt; ++i) {
-                        out_error_nodes[i] = actual_errs[i];
-                    }
-                    *out_num_errors = actual_cnt;
-                    return LYNX_SUCCESS;
+    const auto popcount6 = [](uint32_t mask) noexcept {
+        uint32_t count = 0;
+        for (; mask; mask &= mask - 1u) ++count;
+        return count;
+    };
+    // Keep singleton and pair passes. Their smaller data complements
+    // are much cheaper to solve than arbitrary six-node complements.
+    for (uint32_t e_sz = (num_erased ? 0u : 1u); e_sz <= max_e; ++e_sz) {
+        const bool cover = e_sz == 3u;
+        const uint32_t trials = cover ? kTripleCoverCount : (e_sz ? n_surv : 1u);
+        for (uint32_t i0 = 0; i0 < trials; ++i0) {
+            const uint32_t last = e_sz == 2u ? n_surv : 1u;
+            for (uint32_t i1 = e_sz == 2u ? i0 + 1u : 0u; i1 < last; ++i1) {
+                arena.off = loop_arena_off;
+                bool in_u[kClayR6MaxN]{};
+                if (cover) {
+                    const uint32_t mask = clay_r6_triple_cover(plan->n, i0);
+                    if (!mask) continue;
+                    for (uint32_t h = 0; h < plan->n; ++h) in_u[h] = (mask & (1u << h)) != 0;
+                } else {
+                    for (uint32_t ei = 0; ei < num_erased; ++ei) in_u[erased_nodes[ei]] = true;
+                    if (e_sz) in_u[surv_list[i0]] = true;
+                    if (e_sz == 2u) in_u[surv_list[i1]] = true;
                 }
+
+                bool in_basis[kClayR6MaxN]{};
+                uint32_t basis_cnt = 0u;
+                for (uint32_t h = 0u; h < plan->n && basis_cnt < plan->k; ++h) {
+                    if (!in_u[h]) {
+                        in_basis[h] = true;
+                        ++basis_cnt;
+                    }
+                }
+                if (basis_cnt != plan->k) continue;
+
+                uint32_t E6_ext[6];
+                uint32_t E6_m[6];
+                bool     e_is_check[6]{};
+                uint32_t ec = 0u;
+                for (uint32_t h = 0u; h < plan->n; ++h) {
+                    if (!in_basis[h]) {
+                        E6_ext[ec]     = h;
+                        E6_m[ec]       = clay_r6_external_to_mother(plan, h);
+                        e_is_check[ec] = cover || !in_u[h];
+                        ++ec;
+                    }
+                }
+                if (ec != 6u) continue;
+
+                if (is_shared) {
+                    if (!build_shared16_dec6_plan(plan, E6_m, s_pl, arena)) continue;
+
+                    uint8_t* wit_out[6]{};
+                    for (uint32_t e = 0u; e < 6u; ++e) wit_out[e] = e_is_check[e] ? staged[e] : nullptr;
+
+                    bool wit_ok = true;
+                    uint32_t disagreements = 0;
+                    for (uint32_t wi = 0u; wi < num_wit && wit_ok; ++wi) {
+                        const std::size_t boff = witnesses[wi].b_off;
+                        shared16_decode6_range(plan, *s_pl, slot_ptrs, wit_out, boff, boff + su, s_ws, false);
+                        for (uint32_t e = 0u; e < 6u && wit_ok; ++e) {
+                            if (!e_is_check[e]) continue;
+                            const uint32_t h = E6_ext[e];
+                            for (uint32_t ps = 0u; ps < 16u; ++ps) {
+                                const std::size_t off = static_cast<std::size_t>(ps) * L16 + boff;
+                                if (std::memcmp(staged[e] + off, shards[h] + off, su) != 0) {
+                                    disagreements |= 1u << e;
+                                    wit_ok = cover && popcount6(disagreements) <= 3u;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!wit_ok) continue;
+
+                    shared16_decode6_range(plan, *s_pl, slot_ptrs, staged, 0u, L16, s_ws, false);
+                } else {
+                    // The two uncoupled Flat components have independent
+                    // matrix inverses. For multi-error trials build only those
+                    // needed to reject it on the observed syndrome slices.
+                    uint32_t components = e_sz >= 2u && !num_erased ? 0u : 3u;
+                    for (uint32_t w = 0; w < num_wit; ++w)
+                        components |= 1u << witnesses[w].ci;
+                    if (!build_flat64_dec6_plan(plan, E6_ext, f_pl, arena, components)) continue;
+
+                    for (uint32_t f = 0u; f < plan->k; ++f) {
+                        const uint32_t h = f_pl->FE[f];
+                        for (uint32_t p = 0u; p < 10u; ++p) surv_ptrs[f * 10u + p] = slot_ptrs[h * 10u + p];
+                    }
+                    uint8_t* wit_out[6]{};
+                    for (uint32_t e = 0u; e < 6u; ++e) wit_out[e] = e_is_check[e] ? staged[e] : nullptr;
+
+                    bool wit_ok = true;
+                    uint32_t disagreements = 0;
+                    for (uint32_t wi = 0u; wi < num_wit && wit_ok; ++wi) {
+                        const uint32_t    ci   = witnesses[wi].ci;
+                        const std::size_t boff = witnesses[wi].b_off;
+                        const std::size_t base = (ci == 0u) ? 0u : (6u * L6);
+                        const std::size_t La   = (ci == 0u) ? L6 : L4;
+                        const uint32_t    a    = (ci == 0u) ? 6u : 4u;
+                        flat64_decode6_comp_range(plan, *f_pl, ci, surv_ptrs, wit_out, base, La, boff, boff + su, f_ws, false);
+                        for (uint32_t e = 0u; e < 6u && wit_ok; ++e) {
+                            if (!e_is_check[e]) continue;
+                            const uint32_t h = E6_ext[e];
+                            for (uint32_t t = 0u; t < a; ++t) {
+                                const std::size_t off = base + static_cast<std::size_t>(t) * La + boff;
+                                if (std::memcmp(staged[e] + off, shards[h] + off, su) != 0) {
+                                    disagreements |= 1u << e;
+                                    wit_ok = cover && popcount6(disagreements) <= 3u;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!wit_ok) continue;
+
+                    if (components != 3u) {
+                        arena.off = loop_arena_off;
+                        if (!build_flat64_dec6_plan(plan, E6_ext, f_pl, arena, 3u ^ components)) continue;
+                    }
+                    flat64_decode6_comp_range(plan, *f_pl, 0u, surv_ptrs, staged, 0u,      L6, 0u, L6, f_ws, false);
+                    flat64_decode6_comp_range(plan, *f_pl, 1u, surv_ptrs, staged, 6u * L6, L4, 0u, L4, f_ws, false);
+                }
+
+                // The complement fixes a unique MDS codeword. Compare every
+                // byte of all six reconstructed nodes before publishing any.
+                // The API also replays parity and optional authentication.
+                uint32_t actual_errs[3]{};
+                uint32_t actual_cnt = 0;
+                bool full_ok = true;
+                for (uint32_t e = 0; e < 6u; ++e) {
+                    const uint32_t h = E6_ext[e];
+                    if (is_erased[h] || std::memcmp(staged[e], shards[h], sb) == 0) continue;
+                    if ((!cover && e_is_check[e]) || actual_cnt == max_e) {
+                        std::size_t pos = 0;
+                        while (staged[e][pos] == shards[h][pos]) ++pos;
+                        push_witness(extract_witness(pos));
+                        full_ok = false;
+                        break;
+                    }
+                    actual_errs[actual_cnt++] = h;
+                }
+                if (!full_ok || 2u * actual_cnt + num_erased > 6u) continue;
+                for (uint32_t e = 0; e < 6u; ++e) {
+                    const uint32_t h = E6_ext[e];
+                    if (!e_is_check[e] || (cover && std::memcmp(shards[h], staged[e], sb) != 0))
+                        std::memcpy(shards[h], staged[e], sb);
+                }
+                for (uint32_t i = 0; i < actual_cnt; ++i) out_error_nodes[i] = actual_errs[i];
+                *out_num_errors = actual_cnt;
+                return LYNX_SUCCESS;
             }
         }
     }

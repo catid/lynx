@@ -1,6 +1,6 @@
 /*
  * test_a3_integrity.cpp — NIST FIPS 180-4 SHA-256 KATs, Domain-Separated
- * "LYNX-STRIPE-V1\0" / "LYNX-LEAF-V1\0" Commitments, Pre-Read LYNX_AUTH_REQUIRED,
+ * "LYNX-STRIPE-V2\0" / "LYNX-LEAF-V1\0" Commitments, Pre-Read LYNX_AUTH_REQUIRED,
  * Explicitly Sized Read-Only Parity Context & Atomic Verify-Then-Commit (VTC) Tests.
  */
 
@@ -180,7 +180,7 @@ bool test_golden_leaf_and_stripe_domains() {
         return false;
     }
     uint8_t exp_stripe[32]{};
-    if (!parse_hex32("792c007929872940f37b44f7940c2a0d1e9e1e618c86fc56d471799645dfd430", exp_stripe)) {
+    if (!parse_hex32("f904eea3622222b62687f3179d4ec31833d87a4a7d03a435be2601fc6017e7c7", exp_stripe)) {
         return false;
     }
 
@@ -202,21 +202,44 @@ bool test_golden_leaf_and_stripe_domains() {
     lynx_hash_t got_stripe{};
     if (integ::compute_stripe_digest(wire_hash, 42u, 9u, shards, 2u, 128u, &got_stripe) != LYNX_SUCCESS ||
         !integ::digest_equal_ct(got_stripe.bytes, exp_stripe)) {
-        std::fprintf(stderr, "FAIL [golden_stripe]: mismatch vs 792c0079...\n");
+        std::fprintf(stderr, "FAIL [golden_stripe]: mismatch vs f904eea3...\n");
         return false;
     }
 
-    uint8_t manual[15u + 32u + 16u + 128u + 128u]{};
-    const char domain_str[15] = {'L','Y','N','X','-','S','T','R','I','P','E','-','V','1','\0'};
-    const uint8_t le_meta[16] = {
-        42u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-        9u,  0u, 0u, 0u, 0u, 0u, 0u, 0u
-    };
-    std::memcpy(manual + 0u, domain_str, 15u);
+    // Independently generated with Python hashlib, including the terminating NULs.
+    uint8_t manual[63u + 64u]{};
+    std::memcpy(manual, "LYNX-STRIPE-V2", 15u);
     std::memcpy(manual + 15u, wire_hash.bytes, 32u);
-    std::memcpy(manual + 47u, le_meta, 16u);
-    std::memcpy(manual + 63u, d0.data(), 128u);
-    std::memcpy(manual + 191u, d1.data(), 128u);
+    manual[47] = 42u;
+    manual[55] = 9u;
+    if (!parse_hex32("a559e31cdd4e6d0507ddb69601f7f6fdce68410d0ef14e02a3588dc7341fb204", manual + 63u) ||
+        !parse_hex32("9b0f19f68217fdb9557cf771bff4f7125a449ad8b7321249cc2526758f0081a9", manual + 95u)) return false;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        integ::Sha256Ctx ctx;
+        integ::shard_digest_begin(&ctx, wire_hash, 42u, 9u, i);
+        integ::sha256_update(&ctx, shards[i].data, 128u);
+        uint8_t leaf[32];
+        integ::sha256_final(&ctx, leaf);
+        if (!integ::digest_equal_ct(leaf, manual + 63u + 32u * i)) return false;
+    }
+    // The short KAT also exercises the SHA-NI tail. Fill an entire
+    // 16-lane group here so even the widest backend processes all indices.
+    uint8_t data16[16][128], exp16[32];
+    lynx_ro_t shards16[16];
+    for (unsigned i = 0; i < 16; ++i) {
+        for (unsigned j = 0; j < 128; ++j)
+            data16[i][j] = static_cast<uint8_t>(i * 13u + j * 7u + 1u);
+        shards16[i] = {data16[i], 128u};
+    }
+    if (!parse_hex32("139a05ad34831b122262527eeab73de58b222283fa6656c1082e63d6af5478e3", exp16)) return false;
+    for (lynx_isa_t isa = LYNX_ISA_SCALAR; isa <= LYNX_ISA_NEON; ++isa) {
+        lynx_hash_t got{};
+        const auto rc = integ::compute_stripe_digest(wire_hash, 42u, 9u, shards, 2u, 128u, &got, isa);
+        if (rc == LYNX_PLATFORM_UNSUPPORTED) continue;
+        if (rc != LYNX_SUCCESS || !integ::digest_equal_ct(got.bytes, exp_stripe)) return false;
+        if (integ::compute_stripe_digest(wire_hash, 42u, 9u, shards16, 16u, 128u, &got, isa) != LYNX_SUCCESS ||
+            !integ::digest_equal_ct(got.bytes, exp16)) return false;
+    }
     uint8_t manual_hash[32]{};
     if (!integ::sha256_oneshot(manual, sizeof(manual), manual_hash) ||
         !integ::digest_equal_ct(got_stripe.bytes, manual_hash)) {
@@ -1058,7 +1081,7 @@ int main() {
 
     std::printf(
         "test_a3_integrity (C++20): PASS (NIST FIPS 180-4 SHA-256 KATs incl. 1M/1MiB & 2^61 limit, "
-        "golden Zero-4K 0da369bc... & stripe 792c0079..., pre-read auth, explicitly sized read-only "
+        "golden Zero-4K 0da369bc... & stripe f904eea3..., pre-read auth, explicitly sized read-only "
         "parity_ctx, cross-buffer/metadata overlap & zero-mutation VTC atomicity verified)\n");
     return 0;
 }

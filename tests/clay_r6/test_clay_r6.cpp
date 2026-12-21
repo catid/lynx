@@ -3624,6 +3624,28 @@ void test_flat64_rep2_fused_and_e2_edge_kats() {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Every triple survives shortening and occurs in at least one six-set.
+    for (uint32_t n = 12; n <= 30; ++n) {
+        uint32_t covered[30][30]{};
+        for (uint32_t t = 0; t < lynx_clay_r6::kTripleCoverCount; ++t) {
+            const uint32_t mask = lynx_clay_r6::clay_r6_triple_cover(n, t);
+            if (!mask) continue;
+            if (mask >> n) return 1;
+            uint32_t size = 0;
+            for (uint32_t a = 0; a < n; ++a) {
+                if (!(mask & (1u << a))) continue;
+                ++size;
+                for (uint32_t b = a + 1; b < n; ++b)
+                    if (mask & (1u << b)) covered[a][b] |= mask;
+            }
+            if (size != 6u) return 1;
+        }
+        for (uint32_t a = 0; a < n; ++a)
+            for (uint32_t b = a + 1; b < n; ++b)
+                for (uint32_t c = b + 1; c < n; ++c)
+                    if (!(covered[a][b] & (1u << c))) return 1;
+    }
+
     if (argc == 2 && std::strcmp(argv[1], "--mds-mothers") == 0) {
         std::printf("[clay_r6_mds_mothers] Exhaustive 6-mother MDS rank & SHA-256 certificate (857,760 patterns, incl. 841,744 >10+6)...\n");
         test_exhaustive_all_mothers_mds_certificate();

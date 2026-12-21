@@ -127,7 +127,7 @@ LynxResult cyclic_engine_encode(const CyclicEnginePlan& plan,
                                 void*                   workspace,
                                 size_t                  workspace_bytes) noexcept;
 
-// 7-ISA SIMD full-stripe parity verification + optional A3 "LYNX-STRIPE-V1\0" SHA-256
+// 7-ISA SIMD full-stripe parity verification + optional A3 "LYNX-STRIPE-V2\0" SHA-256
 // digest verification (when `auth != nullptr`, verified even when parity holds!).
 LynxResult cyclic_engine_verify_stripe(const CyclicEnginePlan& plan,
                                        const uint8_t* const*   shards,
@@ -182,10 +182,9 @@ LynxResult cyclic_engine_repair_from_sources(
     size_t                                    workspace_bytes) noexcept;
 
 // 7-ISA SIMD full-stripe MDS erasure decode (`allow_silent_errors == false`, |E| <= R)
-// or full-radius GRS Bounded-Distance Decode (`allow_silent_errors == true`,
-// 2e + s <= R on 201/202/211..213) wrapped in A3 `verify_and_commit_stripe()`.
+// or Flat T16 single-error correction (`allow_silent_errors`, no erasures).
 // Stages all modified shards in `workspace` and enforces full-lane parity replay +
-// optional "LYNX-STRIPE-V1\0" SHA-256 verification (even when syndrome == 0!) BEFORE
+// optional "LYNX-STRIPE-V2\0" SHA-256 verification (even when syndrome == 0!) BEFORE
 // mutating a single byte of caller `shards[]`, `out_err_pos`, or `out_err_count`.
 LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
                                 uint8_t* const*         shards,

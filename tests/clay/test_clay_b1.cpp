@@ -8,7 +8,7 @@
  *   3. 7-ISA minimum-bandwidth single-node repair (nullptr-poisoned subpackets & whole shards)
  *   4. 7-ISA multi-node MDS erasure decode (1..R erasures incl. P0-FIX-2 & SHARED16)
  *   5. Frozen A2 4 KiB-aligned I/O coalescing & max_transfer split-stitching roundtrips
- *   6. Frozen A3 "LYNX-LEAF-V1\0" & "LYNX-STRIPE-V1\0" Verify-Then-Commit (0 mutation on 1-bit flip)
+ *   6. Frozen A3 "LYNX-LEAF-V1\0" & "LYNX-STRIPE-V2\0" Verify-Then-Commit (0 mutation on 1-bit flip)
  *   7. Odd-aligned workspaces, overlap/ABI/slice/workspace-too-small error hygiene
  *   8. Cycle-1 7-ISA fused kernels (encode_group_q4, uncouple_parity_q4, couple_matvec_r4_batch
  *      modes 0..3 + NT, sparse_matvec_4row_batch) & bit-exact plan_repair fast-path equivalence
@@ -987,7 +987,7 @@ void suite_5_a2_coalescer(const std::vector<lynx_isa_t>& live_isas) {
 }
 
 /* ========================================================================== */
-/* Suite 6: Frozen A3 Integrity ("LYNX-LEAF-V1\0" & "LYNX-STRIPE-V1\0" VTC)   */
+/* Suite 6: Frozen A3 Integrity ("LYNX-LEAF-V1\0" & "LYNX-STRIPE-V2\0" VTC)   */
 /* ========================================================================== */
 
 void test_a3_leaf_vtc(
@@ -1223,7 +1223,7 @@ void test_a3_stripe_vtc(
         REQUIRE(clay_engine_encode(&eng_auto, d_ptrs.data(), p_ptrs.data(), sub, ews.data(), ews.size()) == LYNX_SUCCESS);
     }
 
-    /* Compute valid "LYNX-STRIPE-V1\0" SHA-256 auth record. */
+    /* Compute valid "LYNX-STRIPE-V2\0" SHA-256 auth record. */
     std::vector<lynx_ro_t> data_ro(k);
     for (uint32_t i = 0u; i < k; ++i) {
         data_ro[i].data  = clean_shards[i].data();
@@ -1327,7 +1327,7 @@ void test_a3_stripe_vtc(
     }
 
     /* 1-bit flip in surviving shard during R-node decode (== R, parity holds on mis-decode!):
-     * "LYNX-STRIPE-V1\0" VTC MUST catch it -> LYNX_INTEGRITY_FAILURE, 0 bytes mutated! */
+     * "LYNX-STRIPE-V2\0" VTC MUST catch it -> LYNX_INTEGRITY_FAILURE, 0 bytes mutated! */
     {
         const uint32_t er[4] = {0u, 4u, k, k + 2u};
         std::vector<std::vector<uint8_t>> work = clean_shards;
@@ -1360,7 +1360,7 @@ void test_a3_stripe_vtc(
 }
 
 void suite_6_a3_vtc(const std::vector<lynx_isa_t>& live_isas) {
-    std::printf("[Suite 6] Frozen A3 LYNX-LEAF-V1 & LYNX-STRIPE-V1 VTC (0 mutation on 1-bit flip)...\n");
+    std::printf("[Suite 6] Frozen A3 LYNX-LEAF-V1 & LYNX-STRIPE-V2 VTC (0 mutation on 1-bit flip)...\n");
 
     /* Leaf VTC on Clay 100 (1-node + 2-node unsorted) and SHARED16 (1-node + 3-node unsorted). */
     test_a3_leaf_vtc(LYNX_PROFILE_CLAY_SHARED16,         LYNX_LAYOUT_LINEAR,         10u, 4u,  65536u, {2u}, 0x601u);

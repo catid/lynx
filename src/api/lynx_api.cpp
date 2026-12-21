@@ -494,7 +494,7 @@ LynxResult validate_integrity(const lynx_integrity_t* auth) noexcept {
         }
         return LYNX_SUCCESS;
     }
-    if (auth->scheme == LYNX_LEAF_SHA256) {
+    if (auth->scheme == LYNX_LEAF_SHA256 || auth->scheme == LYNX_HELPER_AND_TARGET_SHA256) {
         return check_elem_span(auth->leaves, auth->leaf_count, sizeof(lynx_leaf_t), true);
     }
     return LYNX_INVALID_ARGUMENT;
@@ -2293,6 +2293,9 @@ LynxResult clay_api_parity_verify_cb(
 /* Shared Repair Execution Core (from_slices / private / flat / batch)        */
 /* ========================================================================== */
 
+LynxResult sha_stream_slot_pieces(lynx_internal::integrity::Sha256Ctx*, const lynx_in_t*,
+                                  std::size_t, uint64_t, std::size_t*) noexcept;
+
 LynxResult execute_repair_core(
     const lynx_plan_t*       plan,
     const lynx_schedule_t* schedule,
@@ -2325,19 +2328,23 @@ LynxResult execute_repair_core(
         }
     }
 
-    /* Enforce trust & leaf integrity pre-read checks BEFORE touching payloads. */
-    if (schedule->info.trust == LYNX_REQUIRE_LEAVES) {
-        if (exec->auth == nullptr || exec->auth->scheme != LYNX_LEAF_SHA256) {
-            return LYNX_AUTH_REQUIRED;
-        }
-    }
-    if (exec->auth != nullptr) {
-        if (exec->auth->scheme != LYNX_LEAF_SHA256) {
+    const bool with_helpers = exec->auth && exec->auth->scheme == LYNX_HELPER_AND_TARGET_SHA256;
+    if (schedule->info.trust == LYNX_REQUIRE_LEAVES && !with_helpers &&
+        (!exec->auth || exec->auth->scheme != LYNX_LEAF_SHA256)) return LYNX_AUTH_REQUIRED;
+    lynx_integrity_t helpers{}, targets{};
+    const lynx_integrity_t* target_auth = exec->auth;
+    if (exec->auth) {
+        const std::size_t extra = with_helpers ? schedule->info.exact_count : 0u;
+        if ((!with_helpers && exec->auth->scheme != LYNX_LEAF_SHA256) ||
+            !exec->auth->leaves || exec->auth->leaf_count != extra + schedule->wanted_count)
             return LYNX_INVALID_ARGUMENT;
-        }
-        if (exec->auth->leaves == nullptr ||
-            exec->auth->leaf_count != static_cast<std::size_t>(schedule->wanted_count)) {
-            return LYNX_INVALID_ARGUMENT;
+        if (with_helpers) {
+            helpers = targets = *exec->auth;
+            helpers.scheme = targets.scheme = LYNX_LEAF_SHA256;
+            helpers.leaf_count = extra;
+            targets.leaves += extra;
+            targets.leaf_count -= extra;
+            target_auth = &targets;
         }
     }
 
@@ -2550,6 +2557,52 @@ LynxResult execute_repair_core(
         co_view.map_count    = ex_cnt;
     }
 
+    // Authenticate logical ranges. Sector padding is outside the commitment.
+    if (with_helpers) {
+        if (in->space == LYNX_EXACT_SLOTS) {
+            // Mixing full peers with single planes in a SIMD batch runs
+            // every lane for the longest peer. Batch equal-length runs and
+            // let the native backend use SHA instructions for short tails.
+            const lynx_isa_t isa = plan->isa == lynx_internal::active_kernel_table().isa
+                ? static_cast<lynx_isa_t>(LYNX_ISA_AUTO) : plan->isa;
+            for (std::size_t i = 0; i < co_view.exact_count; ) {
+                std::size_t end = i + 1;
+                while (end < co_view.exact_count && in_ro[end].bytes == in_ro[i].bytes) ++end;
+                helpers.leaf_count = end - i;
+                rc = lynx_internal::integrity::verify_leaf_digests_for_isa(
+                    plan->info.wire_hash, &helpers, co_view.exact + i, in_ro + i, end - i, isa);
+                if (rc != LYNX_SUCCESS) break;
+                helpers.leaves += end - i;
+                i = end;
+            }
+        } else {
+            lynx_in_t mapped{};
+            mapped.buffers = in_ro;
+            mapped.count = expected_in_slots;
+            mapped.pieces = co_view.map;
+            mapped.piece_count = co_view.map_count;
+            std::size_t matched = 0u;
+            for (std::size_t i = 0; i < co_view.exact_count; ++i) {
+                const auto& leaf = helpers.leaves[i];
+                if (leaf.generation > helpers.generation)
+                    return record_repair_diag(exec, LYNX_INTEGRITY_FAILURE);
+                lynx_internal::integrity::Sha256Ctx ctx;
+                lynx_internal::integrity::leaf_digest_begin(
+                    &ctx, plan->info.wire_hash, helpers.stripe_id, leaf.generation, co_view.exact[i]);
+                rc = sha_stream_slot_pieces(&ctx, &mapped, i, co_view.exact[i].len, &matched);
+                if (rc != LYNX_SUCCESS) break;
+                lynx_hash_t got;
+                if (!lynx_internal::integrity::sha256_final_checked(&ctx, got.bytes)) return LYNX_OVERFLOW;
+                if (!lynx_internal::integrity::digest_equal_ct(got.bytes, leaf.digest.bytes)) {
+                    rc = LYNX_INTEGRITY_FAILURE;
+                    break;
+                }
+            }
+            if (rc == LYNX_SUCCESS && matched != mapped.piece_count) rc = LYNX_BAD_SLICE;
+        }
+        if (rc != LYNX_SUCCESS) return record_repair_diag(exec, rc);
+    }
+
     /* Prepare caller output targets (stage if LRC + auth, or strict_subset + auth, or multi-piece). */
     const bool force_stage_out = (exec->auth != nullptr) &&
                                  (plan->family == LYNX_CODE_LRC || strict_subset);
@@ -2593,7 +2646,7 @@ LynxResult execute_repair_core(
         }
     }
 
-    const lynx_integrity_t* engine_target_auth = strict_subset ? nullptr : exec->auth;
+    const lynx_integrity_t* engine_target_auth = strict_subset ? nullptr : target_auth;
     LynxResult run_rc = LYNX_INTERNAL_ERROR;
 
     if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
@@ -2873,7 +2926,7 @@ LynxResult execute_repair_core(
             staged_ro[i].bytes    = shard_bytes;
         }
         run_rc = lynx_internal::integrity::verify_leaf_digests_for_isa(
-            plan->info.wire_hash, exec->auth, target_ranges, staged_ro, want_cnt, plan->isa);
+            plan->info.wire_hash, target_auth, target_ranges, staged_ro, want_cnt, plan->isa);
     }
 
     if (run_rc == LYNX_SUCCESS) {
@@ -2945,7 +2998,8 @@ LynxResult execute_ec_core(
     if (mask_has_bits_ge(ec->erased, plan->n)) {
         return LYNX_INVALID_ARGUMENT;
     }
-    if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 && ec->error_budget > 0u) {
+    if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 && ec->error_budget > 0u &&
+        mask_count_bits(ec->erased, plan->n) != 0u) {
         return LYNX_UNSUPPORTED;
     }
 
@@ -3041,13 +3095,22 @@ LynxResult execute_ec_core(
     if (!sub_ws) return LYNX_WORKSPACE_TOO_SMALL;
 
     if (wide) {
+        uint32_t node = 0, errors = 0;
+        const bool search = ec->error_budget != 0u;
         rc = lynx::cyclic::cyclic_engine_decode_mt(
             as_cyclic_plan(plan)->engine, staged_ptrs, erased_cnt ? erased_nodes : nullptr,
-            erased_cnt, shard_bytes, ec->mode, false, exec->auth, exec, sub_ws,
-            sub_ws_bytes, nullptr, nullptr, !apply_correction);
+            erased_cnt, shard_bytes, ec->mode, search, exec->auth, exec, sub_ws,
+            sub_ws_bytes, search ? &node : nullptr, search ? &errors : nullptr, !apply_correction);
+        if (!exec->auth && (rc == LYNX_INTEGRITY_FAILURE || rc == LYNX_DATA_CORRUPTED))
+            return LYNX_UNCORRECTABLE;
         if (rc != LYNX_SUCCESS) return rc;
+        if (errors) {
+            rep.errors = rep.rank = errors;
+            mask_set(&rep.error_nodes, node);
+        }
         if (apply_correction && !direct_rw) {
-            scatter_outputs(out_view, n, shard_bytes, staged_ptrs, slot_staged, &ec->erased);
+            scatter_outputs(out_view, n, shard_bytes, staged_ptrs, slot_staged,
+                            search ? &rep.error_nodes : &ec->erased);
         }
         *out_report = rep;
         return LYNX_SUCCESS;
@@ -3096,11 +3159,11 @@ LynxResult execute_ec_core(
             rc = lynx_internal::integrity::verify_and_commit_stripe(
                 ec->mode, plan->info.wire_hash, exec->auth, false, plan->k, n,
                 shard_bytes, ec_ro_tmp, ec->erased, out_view->buffers,
-                &api_preverified_parity_ok_cb, {&pctx, sizeof(pctx)});
+                &api_preverified_parity_ok_cb, {&pctx, sizeof(pctx)}, exec);
         } else if (exec->auth) {
             for (uint32_t i = 0u; i < plan->k; ++i) ec_ro_tmp[i] = {staged_ptrs[i], shard_bytes};
             rc = lynx_internal::integrity::verify_stripe_digest(
-                plan->info.wire_hash, exec->auth, ec_ro_tmp, plan->k, shard_bytes);
+                plan->info.wire_hash, exec->auth, ec_ro_tmp, plan->k, shard_bytes, exec);
         }
         if (rc == LYNX_SUCCESS) {
             if (apply_correction && !direct_rw && erased_cnt) {
@@ -3144,7 +3207,7 @@ LynxResult execute_ec_core(
         for (uint32_t i = 0u; i < n; ++i) ec_rw_tmp[i] = {staged_ptrs[i], shard_bytes};
         rc = lynx_internal::lrc::lrc_locate_and_correct(
             lrc, plan->kt, ec, exec->auth, erased_cnt ? erased_nodes : nullptr, erased_cnt,
-            ec_rw_tmp, shard_bytes, &rep, apply_correction, sub_ws, sub_ws_bytes);
+            ec_rw_tmp, shard_bytes, &rep, apply_correction, sub_ws, sub_ws_bytes, nullptr, exec, ec_ro_tmp);
         if (rc != LYNX_SUCCESS) return rc;
         if (apply_correction) {
             lynx_mask_t commit_mask = ec->erased;
@@ -3196,7 +3259,7 @@ LynxResult execute_ec_core(
             ec->mode, plan->info.wire_hash, exec->auth, !erased_cnt && !err_cnt,
             plan->k, n, shard_bytes, ec_ro_tmp, commit_mask, out_view->buffers,
             r6 ? &clay_r6_api_parity_verify_cb : &clay_api_parity_verify_cb,
-            r6 ? lynx_ro_t{&ctx6, sizeof(ctx6)} : lynx_ro_t{&ctx4, sizeof(ctx4)});
+            r6 ? lynx_ro_t{&ctx6, sizeof(ctx6)} : lynx_ro_t{&ctx4, sizeof(ctx4)}, exec);
     } else {
         for (uint32_t i = 0u; i < n; ++i) ec_in_ptrs[i] = staged_ptrs[i];
         rc = r6 ? lynx_clay_r6::clay_r6_engine_verify_stripe_mt(
@@ -3258,6 +3321,99 @@ LynxResult sha_stream_slot_pieces(
         }
     }
     return LYNX_SUCCESS;
+}
+
+// Ordered pieces need no payload assembly. Each task starts at its
+// first slot and writes only the corresponding leaf and result slots.
+struct PieceDigestJob {
+    const lynx_plan_t* plan;
+    const lynx_in_t* in;
+    uint64_t id, gen;
+    uint32_t base;
+    std::size_t starts[32];
+    lynx_hash_t hashes[32];
+    LynxResult results[32];
+};
+
+void LYNX_CALL hash_piece_slots(void* arg, uint32_t, std::size_t first, std::size_t end) noexcept {
+    auto& job = *static_cast<PieceDigestJob*>(arg);
+    for (std::size_t i = first; i < end; ++i) {
+        const uint32_t slot = job.base + static_cast<uint32_t>(i);
+        lynx_internal::integrity::Sha256Ctx leaf;
+        lynx_internal::integrity::shard_digest_begin(
+            &leaf, job.plan->info.wire_hash, job.id, job.gen, slot, job.plan->isa == LYNX_ISA_SCALAR);
+        std::size_t cursor = job.starts[i];
+        job.results[i] = sha_stream_slot_pieces(&leaf, job.in, slot, job.plan->shard_bytes, &cursor);
+        if (job.results[i] == LYNX_SUCCESS &&
+            !lynx_internal::integrity::sha256_final_checked(&leaf, job.hashes[i].bytes))
+            job.results[i] = LYNX_OVERFLOW;
+    }
+}
+
+LYNX_NOINLINE LynxResult digest_piece_slots(
+    const lynx_plan_t* plan, const lynx_in_t* in, uint64_t id, uint64_t gen,
+    const lynx_exec_t* exec, lynx_hash_t& hash) noexcept {
+    lynx_internal::integrity::Sha256Ctx root;
+    lynx_internal::integrity::stripe_digest_begin(&root, plan->info.wire_hash, id, gen);
+    root.disable_hw = plan->isa == LYNX_ISA_SCALAR;
+    PieceDigestJob job{};
+    job.plan = plan;
+    job.in = in;
+    job.id = id;
+    job.gen = gen;
+    std::size_t cursor = 0;
+    for (job.base = 0; job.base < plan->k; job.base += 32u) {
+        const uint32_t left = plan->k - job.base;
+        const uint32_t count = left < 32u ? left : 32u;
+        for (uint32_t i = 0; i < count; ++i) {
+            job.starts[i] = cursor;
+            while (cursor < in->piece_count && in->pieces[cursor].slot == job.base + i) ++cursor;
+        }
+        if (exec->workers > 1u && exec->parallel_for)
+            exec->parallel_for(exec->ctx, exec->workers, count, hash_piece_slots, &job);
+        else
+            hash_piece_slots(&job, 0u, 0u, count);
+        for (uint32_t i = 0; i < count; ++i)
+            if (job.results[i] != LYNX_SUCCESS) return job.results[i];
+        lynx_internal::integrity::sha256_update(&root, job.hashes, count * sizeof(lynx_hash_t));
+    }
+    if (cursor != in->piece_count) return LYNX_BAD_SLICE;
+    return lynx_internal::integrity::sha256_final_checked(&root, hash.bytes) ? LYNX_SUCCESS : LYNX_OVERFLOW;
+}
+
+// A T16 partial solve has no spare parity rows. To bypass a helper,
+// solve for it as a virtual erasure and discard its private output. Keep
+// this choice identical in the size query and schedule construction.
+lynx_mask_t t16_repair_mask(const lynx_repair_request_t& request) noexcept {
+    using namespace lynx::cyclic;
+    lynx_mask_t missing = request.unavailable;
+    uint32_t count = mask_count_bits(missing, kT16N);
+    for (uint32_t h = 0; h < kT16N && count < kT16R; ++h) {
+        if (!mask_test(missing, h) && mask_test(request.slow, h)) {
+            mask_set(&missing, h);
+            ++count;
+        }
+    }
+    // Decoding extra targets trades CPU time for fewer reads. Only
+    // impose the 64-helper limit when the caller requests this fanout.
+    if (request.max_helpers == kT16K) {
+        uint32_t groups = 0;
+        for (uint32_t h = 0; h < kT16N; ++h)
+            if (mask_test(missing, h)) groups |= 1u << t16_ext_group(h);
+        // Fill existing groups before opening more recurrence rows.
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            for (uint32_t g = 0; g < kT16Alpha && count < kT16R; ++g) {
+                if (!pass && !(groups & (1u << g))) continue;
+                for (uint32_t c = g; c < kT16N && count < kT16R; c += kT16Alpha) {
+                    const uint32_t h = t16_alg_to_ext(c);
+                    if (mask_test(missing, h)) continue;
+                    mask_set(&missing, h);
+                    ++count;
+                }
+            }
+        }
+    }
+    return missing;
 }
 
 LYNX_NOINLINE LynxResult cyclic_plan_repair_ws_bound(
@@ -4126,7 +4282,8 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 if (ec->mode == LYNX_EC_AUTH_PMDS && (plan->info.caps & LYNX_CAP_AUTH_PMDS) == 0u) {
                     return LYNX_UNSUPPORTED;
                 }
-                if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 && ec->error_budget > 0u) {
+                if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 && ec->error_budget > 0u &&
+                    mask_count_bits(ec->erased, plan->n) != 0u) {
                     return LYNX_UNSUPPORTED;
                 }
             }
@@ -4297,7 +4454,7 @@ LYNX_API LynxResult LYNX_CALL lynx_encode(
     /* Optional pre-encode input authentication BEFORE writing any parity output! */
     if (exec->auth != nullptr) {
         rc = lynx_internal::integrity::verify_stripe_digest(
-            plan->info.wire_hash, exec->auth, in_ro, k, shard_bytes);
+            plan->info.wire_hash, exec->auth, in_ro, k, shard_bytes, exec);
         if (rc != LYNX_SUCCESS) {
             return rc;
         }
@@ -4472,6 +4629,12 @@ static LynxResult prepare_schedule(
     rc = validate_build(build, ro_spans, 7u);
     if (rc != LYNX_SUCCESS) return rc;
 
+    const bool wide = plan->family == LYNX_CODE_WIDE;
+    const lynx_mask_t decode_mask = wide ? t16_repair_mask(*request) : request->unavailable;
+    const uint32_t decode_count = wide ? mask_count_bits(decode_mask, plan->n) : unavail_cnt;
+    const LynxRepairMode wide_method = decode_count == unavail_cnt || request->method == LYNX_FULL
+        ? request->method : static_cast<LynxRepairMode>(LYNX_REPAIR_AUTO);
+
     /* Compute worst-case bounds & required build scratch. */
     std::size_t max_raw_ranges = 0u;
     if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
@@ -4481,7 +4644,7 @@ static LynxResult prepare_schedule(
     } else if (plan->family == LYNX_CODE_WIDE) {
         std::size_t c_ex = 0u, c_src = 0u, c_map = 0u;
         rc = lynx::cyclic::cyclic_engine_plan_repair_bounds(
-            as_cyclic_plan(plan)->engine, unavail_cnt, &c_ex, &c_src, &c_map);
+            as_cyclic_plan(plan)->engine, decode_count, &c_ex, &c_src, &c_map);
         if (rc != LYNX_SUCCESS) return rc;
         max_raw_ranges = c_ex;
     } else {
@@ -4550,7 +4713,7 @@ static LynxResult prepare_schedule(
     } else if (plan->family == LYNX_CODE_WIDE) {
         std::size_t cyc_nolim_ws = 0u;
         rc = cyclic_plan_repair_ws_bound(
-            plan, request->unavailable, request->method, coal_flags, &cyc_nolim_ws);
+            plan, decode_mask, wide_method, coal_flags, &cyc_nolim_ws);
         if (rc != LYNX_SUCCESS) return rc;
         const std::size_t work_ws = (cyc_nolim_ws > a2_ws) ? cyc_nolim_ws : a2_ws;
         if (limits != nullptr) {
@@ -4633,10 +4796,7 @@ static LynxResult prepare_schedule(
     }
     (void)mask_extract_sorted(request->unavailable, plan->n, unavail_nodes);
     (void)mask_extract_sorted(request->wanted, plan->n, wanted_nodes);
-    uint32_t repair_erased_cnt = unavail_cnt;
-    for (uint32_t i = 0u; i < unavail_cnt; ++i) {
-        repair_erased[i] = unavail_nodes[i];
-    }
+    uint32_t repair_erased_cnt = mask_extract_sorted(decode_mask, plan->n, repair_erased);
     LynxRepairMode resolved_method = LYNX_FULL;
     uint32_t       provenance_tag  = 0u;
     void* coefficients = nullptr;
@@ -4681,15 +4841,31 @@ static LynxResult prepare_schedule(
             // only if it wins. Reject infeasible fanout before comparing cost.
             const bool full_ok = compare && rc == LYNX_SUCCESS &&
                 (!request->max_helpers || co.stats.helper_count <= request->max_helpers);
+            const auto slow_reads = [&]() noexcept {
+                uint32_t touched = 0;
+                if (request->slow.words[0]) {
+                    for (std::size_t i = 0; i < co.source_count; ++i) {
+                        const auto& source = co.sources[i];
+                        if (source.kind == LYNX_READ && mask_test(request->slow, source.node))
+                            touched |= 1u << source.node;
+                    }
+                }
+                uint32_t count = 0;
+                for (; touched; touched &= touched - 1u) ++count;
+                return count;
+            };
+            const auto full_slow = full_ok ? slow_reads() : UINT32_MAX;
             const auto score = full_ok ? recipe_score(co, *limits, request->objective) : UINT64_MAX;
             const auto full_bytes = co.stats.physical_bytes;
             const auto prc = lynx_clay::clay_engine_plan_pair16_repair(
-                engine, &creq, sub_sc, sub_sc_bytes, &co);
+                engine, &creq, sub_sc, sub_sc_bytes, &co, request->slow.words[0]);
             const bool pair_ok = prc == LYNX_SUCCESS &&
                 (!request->max_helpers || co.stats.helper_count <= request->max_helpers);
             const auto pair_score = pair_ok ? recipe_score(co, *limits, request->objective) : UINT64_MAX;
-            const bool pair = pair_ok && (!full_ok || pair_score < score ||
-                   (pair_score == score && co.stats.physical_bytes <= full_bytes));
+            const auto pair_slow = pair_ok ? slow_reads() : UINT32_MAX;
+            const bool pair = pair_ok && (!full_ok || pair_slow < full_slow ||
+                (pair_slow == full_slow && (pair_score < score ||
+                 (pair_score == score && co.stats.physical_bytes <= full_bytes))));
             if (pair) {
                 rc = LYNX_SUCCESS;
                 resolved_method = LYNX_PAIR;
@@ -4704,9 +4880,9 @@ static LynxResult prepare_schedule(
         lynx::cyclic::CyclicRepairPlanRequest creq{};
         creq.targets       = repair_erased;
         creq.target_count  = repair_erased_cnt;
-        creq.method        = (request->method == LYNX_MULTI)
+        creq.method        = (wide_method == LYNX_MULTI)
                                  ? static_cast<LynxRepairMode>(LYNX_REPAIR_AUTO)
-                                 : request->method;
+                                 : wide_method;
         creq.request_flags = coal_flags;
         creq.limits        = nullptr;
         if (limits == nullptr) {
@@ -4761,7 +4937,7 @@ static LynxResult prepare_schedule(
             resolved_method = LYNX_SINGLE;
         } else if (repair_erased_cnt == 2u && plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16) {
             resolved_method = LYNX_PAIR;
-        } else if (repair_erased_cnt >= 3u && repair_erased_cnt <= 8u &&
+        } else if (repair_erased_cnt >= 3u && repair_erased_cnt <= lynx::cyclic::kT16MaxDistinctRepair &&
                    co.stats.logical_bytes / plan->shard_bytes < plan->n - repair_erased_cnt) {
             resolved_method = LYNX_MULTI;
         } else {
@@ -5416,7 +5592,7 @@ LYNX_API LynxResult LYNX_CALL lynx_verify(
     }
     if (exec->auth != nullptr) {
         return lynx_internal::integrity::verify_stripe_digest(
-            plan->info.wire_hash, exec->auth, all_ro, plan->k, shard_bytes);
+            plan->info.wire_hash, exec->auth, all_ro, plan->k, shard_bytes, exec);
     }
     return LYNX_SUCCESS;
 }
@@ -5479,7 +5655,7 @@ LYNX_API LynxResult LYNX_CALL lynx_digest(
     lynx_hash_t tmp_hash{};
 
     if (leaf == nullptr) {
-        /* Full-stripe "LYNX-STRIPE-V1\0" digest over K data shards. */
+        /* Full-stripe "LYNX-STRIPE-V2\0" digest over K data shards. */
         if (in->pieces == nullptr) {
             if (in->count != static_cast<std::size_t>(plan->k)) {
                 return LYNX_INVALID_ARGUMENT;
@@ -5493,28 +5669,11 @@ LYNX_API LynxResult LYNX_CALL lynx_digest(
                 }
             }
             rc = lynx_internal::integrity::compute_stripe_digest(
-                plan->info.wire_hash, stripe_id, generation, in->buffers, plan->k, shard_bytes, &tmp_hash);
+                plan->info.wire_hash, stripe_id, generation, in->buffers, plan->k, shard_bytes, &tmp_hash, plan->isa, exec);
             if (rc != LYNX_SUCCESS) return rc;
         } else {
-            /* Validate every piece references a valid slot in [0, K). */
-            for (std::size_t i = 0u; i < in->piece_count; ++i) {
-                if (in->pieces[i].slot >= plan->k || in->pieces[i].len == 0u) {
-                    return LYNX_BAD_SLICE;
-                }
-            }
-            lynx_internal::integrity::Sha256Ctx ctx;
-            lynx_internal::integrity::stripe_digest_begin(&ctx, plan->info.wire_hash, stripe_id, generation);
-            std::size_t matched = 0u;
-            for (uint32_t s = 0u; s < plan->k; ++s) {
-                rc = sha_stream_slot_pieces(&ctx, in, s, plan->shard_bytes, &matched);
-                if (rc != LYNX_SUCCESS) return rc;
-            }
-            if (matched != in->piece_count) {
-                return LYNX_BAD_SLICE;
-            }
-            if (!lynx_internal::integrity::sha256_final_checked(&ctx, tmp_hash.bytes)) {
-                return LYNX_OVERFLOW;
-            }
+            rc = digest_piece_slots(plan, in, stripe_id, generation, exec, tmp_hash);
+            if (rc != LYNX_SUCCESS) return rc;
         }
         *out_hash = tmp_hash;
         return LYNX_SUCCESS;
