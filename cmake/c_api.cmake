@@ -107,6 +107,11 @@ endif()
 # Apply strict linker symbol export map to liblynx shared library
 if(TARGET lynx_shared)
     if(APPLE)
+        # Keep the build-tree dylib relocatable for app bundles as well.
+        set_target_properties(lynx_shared PROPERTIES
+            BUILD_WITH_INSTALL_NAME_DIR ON
+            INSTALL_NAME_DIR "@rpath"
+        )
         set(_lynx_exp_file "${CMAKE_CURRENT_BINARY_DIR}/lynx_exports.exp")
         set(_lynx_exp_content "")
         foreach(_sym IN LISTS _lynx_manifest_sorted)

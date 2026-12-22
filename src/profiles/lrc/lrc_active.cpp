@@ -1717,7 +1717,11 @@ LYNX_NOINLINE void encode_active_gf8_strip_small(
     for (uint32_t row = 0u; row < rows; ++row) {
         std::memcpy(&mat[row * plan->k], plan->c8[row], plan->k);
     }
-    if ((kt.isa == LYNX_ISA_AVX512_GFNI &&
+    if (
+#if defined(LYNX_HAS_NEON_KERNELS)
+        (kt.isa == LYNX_ISA_NEON && rows + plan->l >= 8u && shard_bytes >= 4096u) ||
+#endif
+        (kt.isa == LYNX_ISA_AVX512_GFNI &&
          ((rows <= 2u && plan->k <= 32u) ||
           (plan->k == 16u && plan->l == 2u && shard_bytes <= 32768u) ||
           (rows <= 4u && plan->k > 16u && plan->k <= 64u && shard_bytes <= 65536u))) ||

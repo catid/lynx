@@ -8,10 +8,17 @@
 
 #include <cstdint>
 #include <cstdio>
-#if defined(__linux__) && defined(__aarch64__)
-#include <asm/hwcap.h>
-#include <sys/auxv.h>
+#if (defined(__linux__) || defined(__ANDROID__)) && defined(__aarch64__)
+#include "core/arm_hwcap.hpp"
 #include <cstdlib>
+namespace lynx_internal {
+#if defined(LYNX_HAS_ARM_PMULL)
+namespace arm_pmull { void xor_neon(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept; }
+#endif
+#if defined(LYNX_HAS_ARM_SHA3)
+namespace arm_sha3 { void xor_neon(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept; }
+#endif
+} // namespace lynx_internal
 #endif
 
 namespace {
@@ -67,18 +74,34 @@ bool expect_mask(uint32_t got, uint32_t want, const char* label) {
 } // namespace
 
 int main() {
-#if defined(__linux__) && defined(__aarch64__)
+#if (defined(__linux__) || defined(__ANDROID__)) && defined(__aarch64__)
+    using namespace lynx_internal;
+    constexpr uint32_t base = kBitScalar | (1u << LYNX_ISA_NEON);
+    static_assert(AT_HWCAP == 16 && AT_HWCAP2 == 26);
+    static_assert(arm_mask_from_hwcap(~UINT64_C(2), ~UINT64_C(0)) == kBitScalar);
+    static_assert(arm_mask_from_hwcap(UINT64_C(2), 0u) == base);
+    static_assert(arm_mask_from_hwcap(UINT64_C(0x10005a), 0u) ==
+                  (base | kArmAes | kArmPmull | kArmSha2 | kArmDotProd));
+    static_assert(arm_mask_from_hwcap(UINT64_C(0x20002), UINT64_C(0x2002)) ==
+                  (base | kArmSha3 | kArmI8mm | kArmSve2));
     const auto caps = getauxval(AT_HWCAP);
     const bool neon = (caps & HWCAP_ASIMD) != 0;
-    if (lynx_internal::isa_is_supported(LYNX_ISA_NEON) != neon) return 1;
-#ifdef HWCAP_SHA2
-    if (lynx_internal::arm_has_sha2() != (neon && (caps & HWCAP_SHA2))) return 1;
-#endif
-#ifdef HWCAP_SHA3
-    if (lynx_internal::arm_has_sha3() != (neon && (caps & HWCAP_SHA3))) return 1;
-#endif
+    if (isa_is_supported(LYNX_ISA_NEON) != neon) return 1;
+    if (arm_has_pmull() != (neon && ((caps & HWCAP_PMULL) != 0))) return 1;
+    if (arm_has_sha2() != (neon && ((caps & HWCAP_SHA2) != 0))) return 1;
+    if (arm_has_sha3() != (neon && ((caps & HWCAP_SHA3) != 0))) return 1;
     if (std::getenv("LYNX_TEST_BASE_NEON") &&
-        (lynx_internal::arm_has_sha2() || lynx_internal::arm_has_sha3())) return 1;
+        (arm_has_pmull() || arm_has_sha2() || arm_has_sha3())) return 1;
+    if ((std::getenv("LYNX_TEST_ARM_PMULL") || std::getenv("LYNX_TEST_PI5")) && arm_has_sha3()) return 1;
+    if (neon) {
+#if defined(LYNX_HAS_ARM_SHA3)
+        if (arm_has_sha3() && active_kernel_table().xor_acc != &arm_sha3::xor_neon) return 1;
+#endif
+#if defined(LYNX_HAS_ARM_PMULL)
+        if (!arm_has_sha3() && arm_has_pmull() && active_kernel_table().xor_acc != &arm_pmull::xor_neon) return 1;
+#endif
+        if (!arm_has_sha3() && !arm_has_pmull() && active_kernel_table().xor_acc != &xor_neon) return 1;
+    }
 #endif
     const uint32_t all_l1_gnu =
         kSse3 | kPclmul | kSsse3 | kFma | kSse41 | kSse42 | kOsxsave | kAvx | kF16c;
@@ -168,6 +191,37 @@ int main() {
     if (lynx_internal::compute_x86_shani_from_cpuid(7u, kSse3, kShaNiBit)) return 19;
     if (lynx_internal::compute_x86_shani_from_cpuid(7u, kSse3 | kSsse3, 0u)) return 20;
 
-    std::printf("test_a0_cpu (C++20): PASS (synthetic CPUID GNU/Clang/clang-cl + native MSVC /arch qualification verified)\n");
+    /* 11. Synthetic ARM64 HWCAP/HWCAP2 tier qualification (Pi 3/4 baseline NEON -> Pi 5 Cortex-A76 PMULL -> Apple/Neoverse SHA3+I8MM). */
+    constexpr uint32_t kBitNeon      = 1u << LYNX_ISA_NEON;
+    constexpr uint32_t kArmSha2Bit   = 1u << 30u;
+    constexpr uint32_t kArmSha3Bit   = 1u << 29u;
+    constexpr uint32_t kArmPmullBit  = 1u << 27u;
+    constexpr uint32_t kArmAesBit    = 1u << 26u;
+    constexpr uint32_t kArmDpBit     = 1u << 25u;
+    constexpr uint32_t kArmI8mmBit   = 1u << 24u;
+    constexpr uint64_t kHwAsimd      = UINT64_C(1) << 1;
+    constexpr uint64_t kHwAes        = UINT64_C(1) << 3;
+    constexpr uint64_t kHwPmull      = UINT64_C(1) << 4;
+    constexpr uint64_t kHwSha2       = UINT64_C(1) << 6;
+    constexpr uint64_t kHwSha3       = UINT64_C(1) << 17;
+    constexpr uint64_t kHwDp         = UINT64_C(1) << 20;
+    constexpr uint64_t kHw2I8mm      = UINT64_C(1) << 13;
+
+    if (!expect_mask(
+            lynx_internal::compute_arm64_mask_from_hwcaps(kHwPmull | kHwSha3, kHw2I8mm),
+            kBitScalar, "arm64_no_asimd_blocks_all_simd")) return 21;
+    if (!expect_mask(
+            lynx_internal::compute_arm64_mask_from_hwcaps(kHwAsimd, 0u),
+            kBitScalar | kBitNeon, "arm64_pi3_pi4_base_neon")) return 22;
+    if (!expect_mask(
+            lynx_internal::compute_arm64_mask_from_hwcaps(kHwAsimd | kHwPmull | kHwAes | kHwSha2 | kHwDp, 0u),
+            kBitScalar | kBitNeon | kArmPmullBit | kArmAesBit | kArmSha2Bit | kArmDpBit,
+            "arm64_pi5_cortex_a76_pmull_no_sha3")) return 23;
+    if (!expect_mask(
+            lynx_internal::compute_arm64_mask_from_hwcaps(kHwAsimd | kHwPmull | kHwAes | kHwSha2 | kHwSha3 | kHwDp, kHw2I8mm),
+            kBitScalar | kBitNeon | kArmPmullBit | kArmAesBit | kArmSha2Bit | kArmSha3Bit | kArmDpBit | kArmI8mmBit,
+            "arm64_apple_neoverse_full")) return 24;
+
+    std::printf("test_a0_cpu (C++20): PASS (synthetic x86 CPUID + ARM64 HWCAP/Pi5/Apple qualification verified)\n");
     return 0;
 }

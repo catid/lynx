@@ -1,8 +1,13 @@
+#if defined(__aarch64__) || defined(_M_ARM64)
 // AArch64 FEAT_SHA256, entered only after the runtime SHA2 probe succeeds.
 #include "integrity/lynx_sha256_mb.hpp"
 #include "integrity/lynx_sha256_constants.hpp"
 
 #include <arm_neon.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sha2"))), apply_to=function)
+#endif
 
 namespace lynx_internal::integrity {
 namespace {
@@ -42,8 +47,11 @@ inline State finish(State s, State prev) noexcept {
 // Two independent streams hide SHA instruction latency while leaving enough
 // registers for both message schedules and the feed-forward state.
 template <bool Pair>
-LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t* q,
-                            std::size_t count) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline void compress(State& x, State& y, const uint8_t* p, const uint8_t* q,
+                     std::size_t count) noexcept {
     State a = x, b = y;
     for (std::size_t i = 0; i < count; ++i) {
         const State ax = a, by = b;
@@ -100,3 +108,8 @@ void sha256_x4_arm_sha2(uint32_t* state, const uint8_t* const data[], std::size_
 }
 
 } // namespace lynx_internal::integrity
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif

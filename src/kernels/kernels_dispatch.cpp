@@ -17,6 +17,15 @@ decltype(e16_coupled_pair_inv_shift_aos_neon) e16_coupled_pair_inv_shift_aos_neo
 } // namespace arm_sha3
 #endif
 
+#if defined(LYNX_HAS_ARM_PMULL)
+namespace arm_pmull {
+extern const KernelTable kTable;
+LrcFused16Fn gf16_lrc_fused_encode_neon;
+LrcRow16Fn gf16_row1_ws_neon;
+decltype(e16_coupled_pair_inv_shift_aos_neon) e16_coupled_pair_inv_shift_aos_neon;
+} // namespace arm_pmull
+#endif
+
 namespace {
 
 consteval uint8_t dispatch_gf8_mul_const(uint8_t a, uint8_t b) noexcept {
@@ -311,6 +320,9 @@ const KernelTable* kernel_table_for_isa(lynx_isa_t isa) noexcept {
 #if defined(LYNX_HAS_ARM_SHA3)
             if (lynx_internal::arm_has_sha3()) return &arm_sha3::kTable;
 #endif
+#if defined(LYNX_HAS_ARM_PMULL)
+            if (lynx_internal::arm_has_pmull()) return &arm_pmull::kTable;
+#endif
             return &kKernelTableNeon;
 #endif
         default:
@@ -366,6 +378,12 @@ void e16_coupled_pair_inv_shift_dispatch(
                 return;
             }
 #endif
+#if defined(LYNX_HAS_ARM_PMULL)
+            if (lynx_internal::arm_has_pmull()) {
+                arm_pmull::e16_coupled_pair_inv_shift_aos_neon(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+                return;
+            }
+#endif
             e16_coupled_pair_inv_shift_aos_neon(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
             return;
 #endif
@@ -402,6 +420,9 @@ bool gf16_lrc_fused_encode_fast(
 #if defined(LYNX_HAS_NEON_KERNELS)
     if (isa == LYNX_ISA_NEON && bytes % 32u == 0u) {
         fn = gf16_lrc_fused_encode_neon;
+#if defined(LYNX_HAS_ARM_PMULL)
+        if (arm_has_pmull()) fn = arm_pmull::gf16_lrc_fused_encode_neon;
+#endif
 #if defined(LYNX_HAS_ARM_SHA3)
         if (arm_has_sha3()) fn = arm_sha3::gf16_lrc_fused_encode_neon;
 #endif
@@ -495,6 +516,9 @@ bool gf16_row1_ws_fast(
 #if defined(LYNX_HAS_NEON_KERNELS)
     if (isa == LYNX_ISA_NEON && cols <= 64u && bytes % 128u == 0u && all_dense_gf16()) {
         auto fn = gf16_row1_ws_neon;
+#if defined(LYNX_HAS_ARM_PMULL)
+        if (arm_has_pmull()) fn = arm_pmull::gf16_row1_ws_neon;
+#endif
 #if defined(LYNX_HAS_ARM_SHA3)
         if (arm_has_sha3()) fn = arm_sha3::gf16_row1_ws_neon;
 #endif

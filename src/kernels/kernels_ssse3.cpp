@@ -1,3 +1,4 @@
+#if defined(__x86_64__) || defined(_M_X64)
 /*
  * kernels_ssse3.cpp — Isolated x86-64 Pure SSSE3 SIMD Kernel Leaf.
  * Uses strictly SSE2/SSE3/SSSE3 (pshufb); 0 SSE4+, 0 VEX/AVX/AVX2/AVX-512,
@@ -8,6 +9,10 @@
 
 #include <cstring>
 #include <tmmintrin.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse3,ssse3"))), apply_to=function)
+#endif
 
 namespace lynx_internal {
 
@@ -2219,3 +2224,8 @@ LYNX_NOINLINE void t16_wire_reciprocal_ssse3(
 }
 
 } // namespace lynx_internal
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif /* __x86_64__ || _M_X64 */

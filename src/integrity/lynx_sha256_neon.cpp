@@ -1,3 +1,4 @@
+#if defined(__aarch64__) || defined(_M_ARM64)
 /*
  * lynx_sha256_neon.cpp — Isolated ARMv8.0-A Pure AdvSIMD/NEON 4-Lane
  * Multi-Buffer FIPS 180-4 SHA-256 Block Compressor.
@@ -259,3 +260,5 @@ void sha256_compress_x4_neon(
 
 } // namespace integrity
 } // namespace lynx_internal
+
+#endif

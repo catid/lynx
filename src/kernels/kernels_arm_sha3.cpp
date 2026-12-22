@@ -1,3 +1,4 @@
+#if defined(__aarch64__) || defined(_M_ARM64)
 // Recompile the same AdvSIMD schedule in a private namespace with FEAT_SHA3.
 // Only the runtime FEAT_SHA3 probe enables this table.
 #define LYNX_ARM_SHA3_LEAF 1
@@ -33,3 +34,4 @@ extern constinit const KernelTable kTable = {
 };
 
 } // namespace lynx_internal::arm_sha3
+#endif

@@ -1,3 +1,4 @@
+#if defined(__aarch64__) || defined(_M_ARM64)
 /*
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
@@ -12,6 +13,10 @@
 
 #include "kernels/neon_xor.hpp"
 #include <cstring>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__) && defined(LYNX_ARM_SHA3_LEAF)
+#pragma clang attribute push(__attribute__((target("sha3"))), apply_to=function)
+#endif
 
 namespace lynx_clay {
 #if defined(LYNX_ARM_SHA3_LEAF)
@@ -926,6 +931,27 @@ LYNX_NOINLINE void clay_uncouple_parity_q4_neon(
 }
 
 
+namespace {
+// Copy the invariant descriptors once per batch. Keeping this outside the
+// fiber loop lets the compiler stream them directly between the two arrays.
+LYNX_NOINLINE void neon_init_fused_q4(const ClayEncodeFusedPairQ4Args& args,
+                                      ClayEncodeGroupQ4Args* groups,
+                                      ClayUncoupleParityQ4Args& uncouple,
+                                      uint8_t* buf) noexcept {
+    for (uint32_t i = 0; i < args.n_grps; ++i) {
+        groups[i] = *args.grps[i];
+        groups[i].b_par = buf;
+        if (i != 0u) groups[i].accumulate = 1u;
+        groups[i].reserved0 |= 1u;
+    }
+    if (args.uncouple) {
+        uncouple = *args.uncouple;
+        uncouple.b_par = buf;
+        uncouple.reserved[0] |= 1u;
+    }
+}
+} // namespace
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
 #endif
@@ -952,23 +978,9 @@ LYNX_NOINLINE void clay_encode_fused_pair_q4_neon(
     alignas(64) uint8_t fbuf[16u * kSub];
 
     ClayEncodeGroupQ4Args lg_arr[3];
-    auto init_lg = [&](uint32_t gi) LYNX_CLAY_LAMBDA_TAIL {
-        lg_arr[gi]            = *fargs->grps[gi];
-        lg_arr[gi].b_par      = fbuf;
-        lg_arr[gi].accumulate = (gi == 0u) ? g0->accumulate : 1u;
-        lg_arr[gi].reserved0  = static_cast<uint8_t>(lg_arr[gi].reserved0 | 1u);
-    };
-    init_lg(0u);
-    if (fargs->n_grps > 1u) init_lg(1u);
-    if (fargs->n_grps > 2u) init_lg(2u);
     ClayUncoupleParityQ4Args lu;
-    uint8_t base_nt = 0u;
-    if (fargs->uncouple != nullptr) {
-        lu             = *fargs->uncouple;
-        base_nt        = lu.use_nt_stores;
-        lu.b_par       = fbuf;
-        lu.reserved[0] = static_cast<uint8_t>(lu.reserved[0] | 1u);
-    }
+    neon_init_fused_q4(*fargs, lg_arr, lu, fbuf);
+    const uint8_t base_nt = fargs->uncouple ? fargs->uncouple->use_nt_stores : 0u;
 
     for (uint32_t fidx = fib_beg; fidx < fib_end; ++fidx) {
         if (fargs->verify_nonzero != nullptr && *fargs->verify_nonzero != 0u) {
@@ -1384,3 +1396,8 @@ LYNX_NOINLINE void clay_uncouple_pair_q4_neon(
 } // namespace arm_sha3
 #endif
 } // namespace lynx_clay
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__) && defined(LYNX_ARM_SHA3_LEAF)
+#pragma clang attribute pop
+#endif
+#endif

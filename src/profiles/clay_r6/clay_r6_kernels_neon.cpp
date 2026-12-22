@@ -1,3 +1,4 @@
+#if defined(__aarch64__) || defined(_M_ARM64)
 /*
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
@@ -13,6 +14,10 @@
 
 #include "kernels/neon_xor.hpp"
 #include <cstring>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__) && defined(LYNX_ARM_SHA3_LEAF)
+#pragma clang attribute push(__attribute__((target("sha3"))), apply_to=function)
+#endif
 
 namespace lynx_clay_r6 {
 #if defined(LYNX_ARM_SHA3_LEAF)
@@ -797,3 +802,8 @@ LYNX_NOINLINE void clay_r6_copy_stream_neon(
 } // namespace arm_sha3
 #endif
 } // namespace lynx_clay_r6
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__) && defined(LYNX_ARM_SHA3_LEAF)
+#pragma clang attribute pop
+#endif
+#endif

@@ -347,10 +347,10 @@ READELF_VERSYM_ENTRY_RE = re.compile(r"(\d+)(h?)\s*\(([^)]+)\)")
 X86_SHA256_RE = re.compile(r"^sha256(?:rnds2|msg1|msg2)$")
 
 VALID_TIERS = frozenset({
-    "BASELINE", "SCALAR", "X86_SHANI", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON", "ARM_SHA2", "ARM_SHA3",
+    "BASELINE", "SCALAR", "X86_SHANI", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI", "NEON", "ARM_PMULL", "ARM_SHA2", "ARM_SHA3",
 })
 
-ARM_SIMD_TIERS = frozenset({"NEON", "ARM_SHA2", "ARM_SHA3"})
+ARM_SIMD_TIERS = frozenset({"NEON", "ARM_PMULL", "ARM_SHA2", "ARM_SHA3"})
 
 CRT_TEXT_SKIP_SYMS = frozenset({
     "_start",
@@ -7343,8 +7343,25 @@ def check_arm64_instruction_for_tier(tier: str, mnem: str, operands: str) -> Opt
         return f"invalid/undecoded ARM64 instruction {mnem}"
     if tier == "MACH_HOST":
         return None
-    base_m = m.split(".")[0]
+    base_m, _dot, m_suf = m.partition(".")
     if not FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
+        if tier == "ARM_PMULL" and base_m in ("pmull", "pmull2"):
+            expected_src64 = ".1d" if base_m == "pmull" else ".2d"
+            op_parts64 = [p.strip() for p in ops.split(",")]
+            elf64_ok = (
+                not m_suf
+                and len(op_parts64) == 3
+                and op_parts64[0].endswith(".1q")
+                and op_parts64[1].endswith(expected_src64)
+                and op_parts64[2].endswith(expected_src64)
+            )
+            macho64_ok = (
+                m_suf in ("1q", expected_src64[1:])
+                and len(op_parts64) == 3
+                and all(re.match(r"^v(?:[0-9]|[12][0-9]|3[01])$", p_op) for p_op in op_parts64)
+            )
+            if elf64_ok or macho64_ok:
+                return None
         if tier == "ARM_SHA2" and base_m in ("sha256h", "sha256h2", "sha256su0", "sha256su1"):
             return None
         if tier == "ARM_SHA3" and base_m in ("eor3", "bcax"):
@@ -8315,8 +8332,8 @@ def audit_mach_arm64(
 def audit_mach_exports(path: Path, header: List[str], manifest: List[str], errors: List[str]) -> int:
     commands = run_cmd(["otool", "-l", str(path)])
     if not re.search(
-        r"cmd LC_ID_DYLIB\n.*\n\s*name @rpath/liblynx\.1\.dylib .*"
-        r"\n.*\n\s*current version 1\.0\.0\n\s*compatibility version 1\.0\.0\b",
+        r"cmd LC_ID_DYLIB\n.*\n\s*name @rpath/liblynx\.2\.dylib .*"
+        r"\n.*\n\s*current version 2\.0\.0\n\s*compatibility version 2\.0\.0\b",
         commands,
     ):
         errors.append(f"{path}: unexpected install name or ABI version")
@@ -8351,6 +8368,7 @@ def parse_cmake_optional_arm_tiers(build_dir: Path) -> Set[str]:
     text = cache.read_text(encoding="utf-8", errors="replace")
     for var, tier in (
         ("LYNX_COMPILER_SUPPORTS_X86_SHANI", "X86_SHANI"),
+        ("LYNX_COMPILER_SUPPORTS_ARM_PMULL", "ARM_PMULL"),
         ("LYNX_COMPILER_SUPPORTS_ARM_SHA2", "ARM_SHA2"),
         ("LYNX_COMPILER_SUPPORTS_ARM_SHA3", "ARM_SHA3"),
     ):
@@ -8393,6 +8411,7 @@ def run_self_test() -> int:
 
     for owner, insn in (
         ("NEON", "4e011800 tbl.16b v0, { v0 }, v1"),
+        ("ARM_PMULL", "0ee1e020 pmull.1q v0, v1, v2"),
         ("ARM_SHA2", "5e024020 sha256h.4s q0, q1, v2"),
         ("ARM_SHA3", "ce020c20 eor3.16b v0, v1, v2, v3"),
     ):
@@ -8509,6 +8528,13 @@ def run_self_test() -> int:
         ("SCALAR", "add", "v1.4s, v2.4s, v3.4s", False),
         ("NEON", "sha256h", "q1, q2, v0.4s", False),
         ("NEON", "eor3", "v1.16b, v2.16b, v3.16b, v4.16b", False),
+        ("NEON", "pmull", "v0.1q, v1.1d, v2.1d", False),
+        ("ARM_PMULL", "pmull", "v0.1q, v1.1d, v2.1d", True),
+        ("ARM_PMULL", "pmull2", "v0.1q, v1.2d, v2.2d", True),
+        ("ARM_PMULL", "eor3", "v1.16b, v2.16b, v3.16b, v4.16b", False),
+        ("ARM_PMULL", "sha256h", "q1, q2, v0.4s", False),
+        ("ARM_PMULL", "aese", "v1.16b, v2.16b", False),
+        ("ARM_PMULL", "ptrue", "p1.b", False),
         ("ARM_SHA2", "sha256h", "q1, q2, v0.4s", True),
         ("ARM_SHA2", "sha256su1", "v0.4s, v1.4s, v2.4s", True),
         ("ARM_SHA2", "eor3", "v1.16b, v2.16b, v3.16b, v4.16b", False),

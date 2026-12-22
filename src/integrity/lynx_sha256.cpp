@@ -62,7 +62,7 @@ inline bool stripe_digest_len_fits(std::size_t k, std::size_t shard_bytes) noexc
         return false;
     }
     // Preserve the aggregate input bound as well as the per-leaf bound.
-    if (shard_bytes > kSha256MaxBytes - 66u) return false;
+    if (static_cast<uint64_t>(shard_bytes) > kSha256MaxBytes - UINT64_C(66)) return false;
     const uint64_t max_shard_bytes =
         (kSha256MaxBytes - kStripeDigestHeaderBytes) / static_cast<uint64_t>(k);
     return static_cast<uint64_t>(shard_bytes) <= max_shard_bytes;
@@ -1204,7 +1204,7 @@ LynxResult sha256_stripe_mb_update(
         }
     }
     const uint64_t remaining = mb->expected_total_bytes - mb->total_bytes +
-                               (mb->k - mb->index - 1u) * mb->shard_bytes;
+                               static_cast<uint64_t>(mb->k - mb->index - 1u) * mb->shard_bytes;
     if (len > remaining) return mb->sticky_err = LYNX_INVALID_SIZE;
     std::size_t offset = 0;
     while (offset < len) {

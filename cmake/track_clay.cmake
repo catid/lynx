@@ -119,33 +119,9 @@ if(LYNX_BUILD_TESTS)
         target_compile_options(test_clay_pair16 PRIVATE ${LYNX_SANITIZER_FLAGS})
         target_link_options(test_clay_pair16 PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
         target_compile_definitions(test_clay_pair16 PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
-        target_link_options(test_clay_pair16 PRIVATE
-            -Wl,--wrap=malloc
-            -Wl,--wrap=calloc
-            -Wl,--wrap=realloc
-            -Wl,--wrap=reallocarray
-            -Wl,--wrap=free
-            -Wl,--wrap=posix_memalign
-            -Wl,--wrap=aligned_alloc
-            -Wl,--wrap=memalign
-            -Wl,--wrap=valloc
-            -Wl,--wrap=pvalloc
-            -Wl,--wrap=_Znwm
-            -Wl,--wrap=_Znam
-            -Wl,--wrap=_ZnwmSt11align_val_t
-            -Wl,--wrap=_ZnamSt11align_val_t
-            -Wl,--wrap=_ZnwmRKSt9nothrow_t
-            -Wl,--wrap=_ZnamRKSt9nothrow_t
-            -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
-            -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
-            -Wl,--wrap=mmap
-            -Wl,--wrap=munmap
-            -Wl,--wrap=mremap
-            -Wl,--wrap=brk
-            -Wl,--wrap=sbrk
-        )
+        lynx_wrap_allocations(test_clay_pair16)
     elseif(LYNX_ENABLE_SANITIZERS OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
         target_compile_definitions(test_clay_pair16 PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=1)
     else()

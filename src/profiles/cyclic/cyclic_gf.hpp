@@ -17,7 +17,7 @@
 
 #include "lynx/lynx.h"
 
-#if defined(LYNX_ENFORCE_BASELINE_TU)
+#if defined(LYNX_ENFORCE_BASELINE_TU) && !defined(LYNX_SWIFTPM_BUILD)
 #  if defined(__MMX__) || defined(__SSE__) || defined(__SSE2__) ||           \
       defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) ||      \
       defined(__SSE4_2__) || defined(__AVX__) || defined(__AVX2__) ||        \

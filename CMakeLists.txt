@@ -11,12 +11,20 @@ include(CMakePackageConfigHelpers)
 include(CheckCXXCompilerFlag)
 include(CTest)
 
-option(LYNX_BUILD_TESTS "Build Lynx ABI, unit, and C/C++ API verification tests" ON)
+option(LYNX_BUILD_TESTS "Build Lynx ABI, unit, and C/C++ API verification tests" ${PROJECT_IS_TOP_LEVEL})
 option(LYNX_BUILD_SHARED "Build liblynx shared library with strict 40-symbol export map" ON)
-option(LYNX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(LYNX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ${PROJECT_IS_TOP_LEVEL})
 option(LYNX_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(LYNX_BUILD_FUZZERS "Build Clang libFuzzer targets (fuzz/fuzz_lynx_*.cpp) with ASan+UBSan" OFF)
 option(LYNX_INSTALL "Enable CMake install targets" ON)
+if(ANDROID)
+    set(_lynx_default_android_16k ON)
+else()
+    set(_lynx_default_android_16k OFF)
+endif()
+option(LYNX_ANDROID_16K_PAGES
+    "Enforce Android 15+ >=16 KiB ELF PT_LOAD segment alignment (16 KiB on Android/x86-64/armhf, 64 KiB on Linux ARM64)"
+    ${_lynx_default_android_16k})
 set(LYNX_PGO_MODE "OFF" CACHE STRING
     "Deterministic Multi-ISA -fno-lto PGO mode: OFF, GENERATE (or GEN), or USE")
 set_property(CACHE LYNX_PGO_MODE PROPERTY STRINGS OFF GENERATE GEN USE)
@@ -57,7 +65,43 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
         set(_lynx_multi_arch ON)
     endif()
 endif()
+if("${_lynx_proc_raw}" STREQUAL "" AND CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|watchOS|visionOS)$")
+    set(_lynx_proc_raw "arm64")
+endif()
 string(TOLOWER "${_lynx_proc_raw}" _lynx_proc)
+include(CheckCXXSourceCompiles)
+# Compile-only probe: iOS/Android cross builds may be unable to link an executable.
+function(lynx_check_cxx_compiles _src _var)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles("${_src}" ${_var})
+endfunction()
+if(_lynx_multi_arch)
+    message(FATAL_ERROR
+        "Lynx uses per-file ISA flags and needs one architecture per build tree. Configure each "
+        "CMAKE_OSX_ARCHITECTURES value separately, then combine with lipo or an XCFramework.")
+endif()
+if(NOT MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+   NOT _lynx_proc MATCHES "^(x86_64|x86_64h|amd64|x64|aarch64|arm64|arm64e)$")
+    lynx_check_cxx_compiles("
+        #if !defined(__aarch64__)
+        #error not aarch64
+        #endif
+        int lynx_arch_probe() { return 0; }
+    " LYNX_TARGET_IS_AARCH64)
+    if(LYNX_TARGET_IS_AARCH64)
+        set(_lynx_proc "aarch64")
+    else()
+        lynx_check_cxx_compiles("
+            #if !defined(__x86_64__)
+            #error not x86_64
+            #endif
+            int lynx_arch_probe_x86() { return 0; }
+        " LYNX_TARGET_IS_X86_64)
+        if(LYNX_TARGET_IS_X86_64)
+            set(_lynx_proc "x86_64")
+        endif()
+    endif()
+endif()
 
 set(LYNX_ARCH_X86_64 OFF)
 set(LYNX_ARCH_ARM64 OFF)
@@ -113,7 +157,7 @@ else()
 
     # Inline Armv8-A atomics in the library and C++ test consumers (including
     # ParallelExecutor) so libgcc outline helpers cannot introduce LSE/PAC/BTI.
-    if(LYNX_ARCH_ARM64 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(LYNX_ARCH_ARM64 AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         list(APPEND LYNX_COMMON_CXX_FLAGS -mno-outline-atomics)
     endif()
 
@@ -411,6 +455,7 @@ set(LYNX_AVX2_GFNI_FLAGS "")
 set(LYNX_AVX512_FLAGS "")
 set(LYNX_AVX512_GFNI_FLAGS "")
 set(LYNX_NEON_FLAGS "")
+set(LYNX_ARM_PMULL_FLAGS "")
 set(LYNX_ARM_SHA2_FLAGS "")
 set(LYNX_ARM_SHA3_FLAGS "")
 
@@ -452,6 +497,7 @@ if(MSVC)
                 /clang:-fno-slp-vectorize
             )
             set(LYNX_NEON_FLAGS /clang:-mcpu=generic /clang:-march=armv8-a+simd+nosve+nosha3+nocrypto)
+            set(LYNX_ARM_PMULL_FLAGS /clang:-mcpu=generic /clang:-march=armv8-a+simd+crypto+nosha3+nosve)
             set(LYNX_ARM_SHA2_FLAGS /clang:-mcpu=generic /clang:-march=armv8-a+sha2)
             set(LYNX_ARM_SHA3_FLAGS /clang:-mcpu=generic /clang:-march=armv8-a+sha3)
         else()
@@ -483,6 +529,7 @@ else()
         set(LYNX_BASELINE_FLAGS -mcpu=generic -march=armv8-a+nosve -mgeneral-regs-only)
         set(LYNX_SCALAR_FLAGS -mcpu=generic -march=armv8-a+nosve -mgeneral-regs-only ${_lynx_no_vec_flags})
         set(LYNX_NEON_FLAGS -mcpu=generic -march=armv8-a+simd+nosve+nosha3+nocrypto)
+        set(LYNX_ARM_PMULL_FLAGS -mcpu=generic -march=armv8-a+simd+crypto+nosha3+nosve)
         set(LYNX_ARM_SHA2_FLAGS -mcpu=generic -march=armv8-a+sha2)
         set(LYNX_ARM_SHA3_FLAGS -mcpu=generic -march=armv8-a+sha3)
     else()
@@ -553,6 +600,30 @@ if(LYNX_BUILD_SHARED)
     if(UNIX AND NOT APPLE)
         target_link_options(lynx_shared PRIVATE "LINKER:-z,relro,-z,now")
     endif()
+    if(ANDROID)
+        include(CheckLinkerFlag)
+        check_linker_flag(CXX "LINKER:-z,max-page-size=16384" LYNX_LINKER_SUPPORTS_16K_PAGES)
+        if(LYNX_LINKER_SUPPORTS_16K_PAGES)
+            target_link_options(lynx_shared PRIVATE "LINKER:-z,max-page-size=16384")
+        else()
+            message(FATAL_ERROR "Android shared builds require a linker supporting 16 KiB pages")
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # 64 KiB (0x10000) on Linux AArch64 is a multiple of 4 KiB (Pi 3/4), 16 KiB
+        # (Pi 5 kernel_2712), AND 64 KiB (Grace/RHEL 64K kernels); shrinking to 16 KiB
+        # breaks 64 KiB AArch64 Linux kernels.
+        set(_lynx_linux_page_size 16384)
+        if(LYNX_ARCH_ARM64)
+            set(_lynx_linux_page_size 65536)
+        endif()
+        include(CheckLinkerFlag)
+        check_linker_flag(CXX "LINKER:-z,max-page-size=${_lynx_linux_page_size}" LYNX_LINKER_SUPPORTS_PAGE_ALIGN)
+        if(LYNX_LINKER_SUPPORTS_PAGE_ALIGN)
+            target_link_options(lynx_shared PRIVATE "LINKER:-z,max-page-size=${_lynx_linux_page_size}")
+        endif()
+    elseif(LYNX_ANDROID_16K_PAGES AND UNIX AND NOT APPLE)
+        target_link_options(lynx_shared PRIVATE "LINKER:-z,max-page-size=16384")
+    endif()
     if(LYNX_SANITIZER_FLAGS)
         target_link_options(lynx_shared PUBLIC ${LYNX_SANITIZER_FLAGS})
     endif()
@@ -581,6 +652,8 @@ function(lynx_add_sources)
         set(_flags ${LYNX_AVX512_FLAGS})
     elseif(ARG_ISA STREQUAL "AVX512_GFNI")
         set(_flags ${LYNX_AVX512_GFNI_FLAGS})
+    elseif(ARG_ISA STREQUAL "ARM_PMULL")
+        set(_flags ${LYNX_ARM_PMULL_FLAGS})
     elseif(ARG_ISA STREQUAL "ARM_SHA2")
         set(_flags ${LYNX_ARM_SHA2_FLAGS})
     elseif(ARG_ISA STREQUAL "ARM_SHA3")
@@ -621,6 +694,7 @@ lynx_add_sources(ISA BASELINE
     src/api/lynx_api.cpp
 )
 
+include(cmake/alloc_wrap.cmake)
 include(cmake/kernels.cmake)
 include(cmake/c_api.cmake)
 include(cmake/track_clay.cmake OPTIONAL)
@@ -829,33 +903,9 @@ if(LYNX_BUILD_TESTS)
     if(LYNX_SANITIZER_FLAGS)
         target_link_options(test_wave3_infra PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
         target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
-        target_link_options(test_wave3_infra PRIVATE
-            -Wl,--wrap=malloc
-            -Wl,--wrap=calloc
-            -Wl,--wrap=realloc
-            -Wl,--wrap=reallocarray
-            -Wl,--wrap=free
-            -Wl,--wrap=posix_memalign
-            -Wl,--wrap=aligned_alloc
-            -Wl,--wrap=memalign
-            -Wl,--wrap=valloc
-            -Wl,--wrap=pvalloc
-            -Wl,--wrap=_Znwm
-            -Wl,--wrap=_Znam
-            -Wl,--wrap=_ZnwmSt11align_val_t
-            -Wl,--wrap=_ZnamSt11align_val_t
-            -Wl,--wrap=_ZnwmRKSt9nothrow_t
-            -Wl,--wrap=_ZnamRKSt9nothrow_t
-            -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
-            -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
-            -Wl,--wrap=mmap
-            -Wl,--wrap=munmap
-            -Wl,--wrap=mremap
-            -Wl,--wrap=brk
-            -Wl,--wrap=sbrk
-        )
+        lynx_wrap_allocations(test_wave3_infra)
     elseif(LYNX_ENABLE_SANITIZERS OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
         target_compile_definitions(test_wave3_infra PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=1)
     else()
@@ -870,12 +920,20 @@ if(LYNX_BUILD_TESTS)
         endif()
     endif()
     if(LYNX_ARCH_ARM64)
+        target_compile_definitions(test_a0_cpu PRIVATE LYNX_HAS_NEON_KERNELS=1)
+        if(LYNX_COMPILER_SUPPORTS_ARM_PMULL)
+            target_compile_definitions(test_a0_cpu PRIVATE LYNX_HAS_ARM_PMULL=1)
+        endif()
+        if(LYNX_COMPILER_SUPPORTS_ARM_SHA3)
+            target_compile_definitions(test_a0_cpu PRIVATE LYNX_HAS_ARM_SHA3=1)
+        endif()
         target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_NEON_KERNELS=1)
         if(LYNX_COMPILER_SUPPORTS_ARM_SHA2)
             target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_ARM_SHA2=1)
         endif()
     endif()
-    if(LYNX_ARCH_ARM64 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if(LYNX_ARCH_ARM64 AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+       AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         foreach(_test IN ITEMS test_a0_cpu test_a1_kernels test_a3_integrity test_clay_b1
                                test_clay_pair16 test_clay_r6 test_cyclic_c1 test_lrc_d0)
             if(TARGET ${_test})
@@ -883,7 +941,13 @@ if(LYNX_BUILD_TESTS)
                 target_link_options(${_test} PRIVATE -Wl,--wrap=getauxval)
                 add_test(NAME ${_test}_base_neon COMMAND ${_test})
                 set_tests_properties(${_test}_base_neon PROPERTIES ENVIRONMENT "LYNX_TEST_BASE_NEON=1")
+                add_test(NAME ${_test}_arm_pmull COMMAND ${_test})
+                set_tests_properties(${_test}_arm_pmull PROPERTIES ENVIRONMENT "LYNX_TEST_ARM_PMULL=1")
             endif()
+        endforeach()
+        foreach(_test IN ITEMS test_a0_cpu test_a1_kernels test_a3_integrity)
+            add_test(NAME ${_test}_pi5 COMMAND ${_test})
+            set_tests_properties(${_test}_pi5 PROPERTIES ENVIRONMENT "LYNX_TEST_PI5=1")
         endforeach()
     endif()
 endif()

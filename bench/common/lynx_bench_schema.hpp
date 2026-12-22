@@ -294,7 +294,7 @@ inline uint64_t steady_now_ns() noexcept {
 
 inline std::vector<int> discover_allowed_cpus() {
     std::vector<int> cpus;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__) && defined(CPU_ALLOC)
     cpu_set_t* mask = CPU_ALLOC(1024U);
     if (mask) {
         const size_t sz = CPU_ALLOC_SIZE(1024U);
@@ -356,7 +356,7 @@ inline uint64_t discover_llc_bytes() noexcept {
 }
 
 inline bool set_thread_cpu_mask(const std::vector<int>& cpus) noexcept {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__) && defined(CPU_ALLOC)
     if (cpus.empty()) {
         return false;
     }
@@ -530,7 +530,7 @@ inline uint32_t min_workers_per_l3_domain(const std::vector<int>& worker_cpus) {
 }
 
 inline bool pin_thread_to_cpu(int cpu_id) noexcept {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__) && defined(CPU_ALLOC)
     if (cpu_id < 0 || cpu_id >= 1024) {
         return false;
     }

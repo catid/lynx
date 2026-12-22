@@ -1,3 +1,4 @@
+#if defined(__x86_64__) || defined(_M_X64)
 /*
  * lynx_sha256_avx512.cpp — Isolated x86-64 AVX-512 (F+BW+VL+DQ) 16-Lane
  * Multi-Buffer FIPS 180-4 SHA-256 Block Compressor.
@@ -12,6 +13,10 @@
 #include "integrity/lynx_sha256_mb.hpp"
 
 #include <immintrin.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse3,ssse3,sse4.1,sse4.2,avx,avx2,avx512f,avx512bw,avx512vl,avx512dq"))), apply_to=function)
+#endif
 
 namespace lynx_internal {
 namespace integrity {
@@ -333,3 +338,8 @@ void sha256_compress_x16_avx512(
 
 } // namespace integrity
 } // namespace lynx_internal
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif /* __x86_64__ || _M_X64 */

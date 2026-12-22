@@ -493,7 +493,12 @@ void test_multi_isa_exhaustive_190_and_zero_alloc() {
 #endif
         }
     }
+#if defined(__arm__)
+    // The 32-bit ARM build has exactly one compiled ISA.
+    REQUIRE(tested_isas == 1u && lynx_detected_isa() == LYNX_ISA_SCALAR);
+#else
     REQUIRE(tested_isas >= 2u);
+#endif
 }
 
 /* -------------------------------------------------------------------------- */

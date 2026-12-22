@@ -50,8 +50,45 @@
 #define LYNX_ATOMIC_LOAD_U32_RELAXED(ptr) std::atomic_ref<uint32_t>(*(ptr)).load(std::memory_order_relaxed)
 #endif
 
+/* SwiftPM zero-unsafeFlags build: auto-enable target architecture SIMD leaves. */
+#if defined(LYNX_SWIFTPM_BUILD)
+#if defined(__x86_64__) || defined(_M_X64)
+#ifndef LYNX_HAS_SSSE3_KERNELS
+#define LYNX_HAS_SSSE3_KERNELS 1
+#endif
+#ifndef LYNX_HAS_AVX2_KERNELS
+#define LYNX_HAS_AVX2_KERNELS 1
+#endif
+#ifndef LYNX_HAS_AVX2_GFNI_KERNELS
+#define LYNX_HAS_AVX2_GFNI_KERNELS 1
+#endif
+#ifndef LYNX_HAS_AVX512_KERNELS
+#define LYNX_HAS_AVX512_KERNELS 1
+#endif
+#ifndef LYNX_HAS_AVX512_GFNI_KERNELS
+#define LYNX_HAS_AVX512_GFNI_KERNELS 1
+#endif
+#ifndef LYNX_HAS_X86_SHANI
+#define LYNX_HAS_X86_SHANI 1
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#ifndef LYNX_HAS_NEON_KERNELS
+#define LYNX_HAS_NEON_KERNELS 1
+#endif
+#ifndef LYNX_HAS_ARM_PMULL
+#define LYNX_HAS_ARM_PMULL 1
+#endif
+#ifndef LYNX_HAS_ARM_SHA2
+#define LYNX_HAS_ARM_SHA2 1
+#endif
+#ifndef LYNX_HAS_ARM_SHA3
+#define LYNX_HAS_ARM_SHA3 1
+#endif
+#endif
+#endif
+
 /* Strict compile-time guard preventing SIMD flag leakage into baseline TUs. */
-#if defined(LYNX_ENFORCE_BASELINE_TU)
+#if defined(LYNX_ENFORCE_BASELINE_TU) && !defined(LYNX_SWIFTPM_BUILD)
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #if defined(__SSE3__) || defined(__SSSE3__) || defined(__SSE4_1__) ||          \
     defined(__SSE4_2__) || defined(__AVX__) || defined(__AVX2__) ||            \
@@ -78,9 +115,14 @@
 namespace lynx_internal {
 
 /* Runtime CPU ISA detection & host capability check (src/core/lynx_cpu.cpp). */
+bool       arm_has_pmull() noexcept;
+bool       arm_has_aes() noexcept;
+bool       arm_has_dotprod() noexcept;
+bool       arm_has_i8mm() noexcept;
 bool       arm_has_sha2() noexcept;
 bool       arm_has_sha3() noexcept;
 bool       x86_has_shani() noexcept;
+uint32_t   compute_arm64_mask_from_hwcaps(uint64_t hwcap, uint64_t hwcap2) noexcept;
 bool       compute_x86_shani_from_cpuid(
     uint32_t leaf0_eax,
     uint32_t leaf1_ecx,

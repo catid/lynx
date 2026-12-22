@@ -998,7 +998,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
         const Shape b8_shapes[] = {
             {0u, 4u}, {4u, 0u}, {1u, 1u}, {1u, 9u}, {2u, 1u}, {2u, 4u}, {2u, 5u},
             {2u, 12u}, {3u, 3u}, {3u, 4u}, {3u, 7u}, {4u, 3u}, {4u, 4u}, {4u, 8u},
-            {5u, 1u}, {5u, 2u}, {5u, 3u}, {5u, 9u}, {7u, 11u}, {8u, 33u}
+            {5u, 1u}, {5u, 2u}, {5u, 3u}, {5u, 9u}, {7u, 11u}, {8u, 9u}, {8u, 33u}
         };
         const std::size_t b8_lens[] = {0u, 1u, 17u, 63u, 64u, 65u, 127u, 128u, 129u, 2048u, 2113u, 4096u, 4161u};
         for (const Shape sh : b8_shapes) {
@@ -1172,8 +1172,9 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                 }
             }
             const std::size_t lens[] = {
-                0u, 1u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u,
-                127u, 128u, 255u, 256u, 257u, 577u, 2047u, 2048u, 2049u, 4113u
+                0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u,
+                16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 255u, 256u, 257u,
+                511u, 512u, 513u, 577u, 2047u, 2048u, 2049u, 4113u
             };
             for (const std::size_t len : lens) {
                 std::vector<std::vector<uint8_t>> c_in(64u, std::vector<uint8_t>(len + 16u, 0u));

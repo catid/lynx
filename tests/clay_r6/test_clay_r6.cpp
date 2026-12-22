@@ -642,7 +642,12 @@ void test_cross_isa_equivalence() {
             }
             lynx_plan_destroy(plan);
         }
+#if defined(__arm__)
+        // The 32-bit ARM build has exactly one compiled ISA.
+        REQUIRE(tested_isas == 1u && lynx_detected_isa() == LYNX_ISA_SCALAR);
+#else
         REQUIRE(tested_isas >= 2u);
+#endif
     }
 }
 

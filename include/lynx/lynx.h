@@ -32,8 +32,10 @@
 #ifdef __cplusplus
 extern "C" {
 #define LYNX_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
-#else
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define LYNX_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#else
+#define LYNX_STATIC_ASSERT(cond, msg) extern int lynx_static_assert_[(cond) ? 1 : -1]
 #endif
 
 #define LYNX_VERSION_MAJOR 2u

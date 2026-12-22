@@ -1,3 +1,4 @@
+#if defined(__x86_64__) || defined(_M_X64)
 /*
  * kernels_avx2.cpp — Isolated x86-64 Pure AVX2 SIMD Kernel Leaf.
  * Uses strictly VEX-encoded AVX2 (vpshufb); 0 GFNI, 0 EVEX, 0 ZMM,
@@ -8,6 +9,10 @@
 
 #include <cstring>
 #include <immintrin.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse3,ssse3,sse4.1,sse4.2,avx,avx2"))), apply_to=function)
+#endif
 
 namespace lynx_internal {
 
@@ -2794,3 +2799,8 @@ LYNX_NOINLINE void t16_wire_reciprocal_avx2(
 }
 
 } // namespace lynx_internal
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif /* __x86_64__ || _M_X64 */

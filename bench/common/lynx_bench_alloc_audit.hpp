@@ -9,6 +9,12 @@
 #include <new>
 
 #if defined(LYNX_BENCH_WRAP_ALLOC) && LYNX_BENCH_WRAP_ALLOC && defined(__linux__)
+#if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 28)
+#define LYNX_BENCH_HAS_ALIGNED_ALLOC 1
+#endif
+#if !defined(__ANDROID__) || (defined(__ANDROID_API__) && __ANDROID_API__ >= 29)
+#define LYNX_BENCH_HAS_REALLOCARRAY 1
+#endif
 #include <sys/mman.h>
 #include <sys/types.h>
 #endif
@@ -67,21 +73,19 @@ extern "C" {
 void* __real_malloc(size_t sz);
 void* __real_calloc(size_t n, size_t sz);
 void* __real_realloc(void* p, size_t sz);
+#if defined(LYNX_BENCH_HAS_REALLOCARRAY)
 void* __real_reallocarray(void* p, size_t nmemb, size_t sz);
+#endif
 void __real_free(void* p);
 int __real_posix_memalign(void** memptr, size_t alignment, size_t sz);
+#if defined(LYNX_BENCH_HAS_ALIGNED_ALLOC)
 void* __real_aligned_alloc(size_t alignment, size_t sz);
+#endif
 void* __real_memalign(size_t alignment, size_t sz);
+#if !defined(__ANDROID__)
 void* __real_valloc(size_t sz);
 void* __real_pvalloc(size_t sz);
-void* __real__Znwm(size_t sz);
-void* __real__Znam(size_t sz);
-void* __real__ZnwmSt11align_val_t(size_t sz, size_t align);
-void* __real__ZnamSt11align_val_t(size_t sz, size_t align);
-void* __real__ZnwmRKSt9nothrow_t(size_t sz, const void* tag);
-void* __real__ZnamRKSt9nothrow_t(size_t sz, const void* tag);
-void* __real__ZnwmSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag);
-void* __real__ZnamSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag);
+#endif
 void* __real_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off);
 int __real_munmap(void* addr, size_t len);
 void* __real_mremap(void* old_addr, size_t old_sz, size_t new_sz, int flags, ...);
@@ -103,10 +107,12 @@ void* __wrap_realloc(void* p, size_t sz) {
     return __real_realloc(p, sz);
 }
 
+#if defined(LYNX_BENCH_HAS_REALLOCARRAY)
 void* __wrap_reallocarray(void* p, size_t nmemb, size_t sz) {
     lynx_bench::alloc_wrap_detail::record_alloc_bytes(lynx_bench::alloc_wrap_detail::saturating_mul_u64(nmemb, sz));
     return __real_reallocarray(p, nmemb, sz);
 }
+#endif
 
 void __wrap_free(void* p) {
     __real_free(p);
@@ -117,16 +123,19 @@ int __wrap_posix_memalign(void** memptr, size_t alignment, size_t sz) {
     return __real_posix_memalign(memptr, alignment, sz);
 }
 
+#if defined(LYNX_BENCH_HAS_ALIGNED_ALLOC)
 void* __wrap_aligned_alloc(size_t alignment, size_t sz) {
     lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
     return __real_aligned_alloc(alignment, sz);
 }
+#endif
 
 void* __wrap_memalign(size_t alignment, size_t sz) {
     lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
     return __real_memalign(alignment, sz);
 }
 
+#if !defined(__ANDROID__)
 void* __wrap_valloc(size_t sz) {
     lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
     return __real_valloc(sz);
@@ -136,46 +145,31 @@ void* __wrap_pvalloc(size_t sz) {
     lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
     return __real_pvalloc(sz);
 }
+#endif
 
-void* __wrap__Znwm(size_t sz) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__Znwm(sz);
-}
+// Match the target size_t encoding selected by cmake/alloc_wrap.cmake.
+#if SIZE_MAX == UINT32_MAX
+#define LYNX_NEW_SYMBOL(base, suffix) base##j##suffix
+#else
+#define LYNX_NEW_SYMBOL(base, suffix) base##m##suffix
+#endif
+#define LYNX_WRAP_NEW(base, suffix, params, args) \
+    void* LYNX_NEW_SYMBOL(__real__##base, suffix) params; \
+    void* LYNX_NEW_SYMBOL(__wrap__##base, suffix) params { \
+        lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz); \
+        return LYNX_NEW_SYMBOL(__real__##base, suffix) args; \
+    }
 
-void* __wrap__Znam(size_t sz) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__Znam(sz);
-}
-
-void* __wrap__ZnwmSt11align_val_t(size_t sz, size_t align) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__ZnwmSt11align_val_t(sz, align);
-}
-
-void* __wrap__ZnamSt11align_val_t(size_t sz, size_t align) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__ZnamSt11align_val_t(sz, align);
-}
-
-void* __wrap__ZnwmRKSt9nothrow_t(size_t sz, const void* tag) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__ZnwmRKSt9nothrow_t(sz, tag);
-}
-
-void* __wrap__ZnamRKSt9nothrow_t(size_t sz, const void* tag) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__ZnamRKSt9nothrow_t(sz, tag);
-}
-
-void* __wrap__ZnwmSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__ZnwmSt11align_val_tRKSt9nothrow_t(sz, align, tag);
-}
-
-void* __wrap__ZnamSt11align_val_tRKSt9nothrow_t(size_t sz, size_t align, const void* tag) {
-    lynx_bench::alloc_wrap_detail::record_alloc_bytes(sz);
-    return __real__ZnamSt11align_val_tRKSt9nothrow_t(sz, align, tag);
-}
+LYNX_WRAP_NEW(Znw, , (size_t sz), (sz))
+LYNX_WRAP_NEW(Zna, , (size_t sz), (sz))
+LYNX_WRAP_NEW(Znw, St11align_val_t, (size_t sz, size_t align), (sz, align))
+LYNX_WRAP_NEW(Zna, St11align_val_t, (size_t sz, size_t align), (sz, align))
+LYNX_WRAP_NEW(Znw, RKSt9nothrow_t, (size_t sz, const void* tag), (sz, tag))
+LYNX_WRAP_NEW(Zna, RKSt9nothrow_t, (size_t sz, const void* tag), (sz, tag))
+LYNX_WRAP_NEW(Znw, St11align_val_tRKSt9nothrow_t, (size_t sz, size_t align, const void* tag), (sz, align, tag))
+LYNX_WRAP_NEW(Zna, St11align_val_tRKSt9nothrow_t, (size_t sz, size_t align, const void* tag), (sz, align, tag))
+#undef LYNX_WRAP_NEW
+#undef LYNX_NEW_SYMBOL
 
 void* __wrap_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
     if (lynx_bench::alloc_wrap_detail::g_track_active.load(std::memory_order_relaxed)) {
@@ -242,12 +236,17 @@ inline AllocPositiveControl run_alloc_positive_control() noexcept {
     };
 
     using MallocFn = void* (*)(size_t);
-    using AlignedAllocFn = void* (*)(size_t, size_t);
     using AlignedNewFn = void* (*)(size_t, std::align_val_t);
     using FreeFn = void (*)(void*);
     using AlignedDelFn = void (*)(void*, std::align_val_t);
     MallocFn volatile fn_malloc = &std::malloc;
-    AlignedAllocFn volatile fn_aligned_alloc = &std::aligned_alloc;
+#if defined(LYNX_BENCH_HAS_ALIGNED_ALLOC)
+    using AlignedAllocFn = void* (*)(size_t, size_t);
+    AlignedAllocFn volatile fn_aligned_alloc = &::aligned_alloc;
+#else
+    using PosixMemalignFn = int (*)(void**, size_t, size_t);
+    PosixMemalignFn volatile fn_posix_memalign = &::posix_memalign;
+#endif
     AlignedNewFn volatile fn_aligned_new = static_cast<AlignedNewFn>(&::operator new);
     FreeFn volatile fn_free = &std::free;
     AlignedDelFn volatile fn_aligned_del = static_cast<AlignedDelFn>(&::operator delete);
@@ -256,7 +255,14 @@ inline AllocPositiveControl run_alloc_positive_control() noexcept {
         [&]() { return fn_malloc(64U); },
         [&](void* p) { fn_free(p); });
     out.aligned_alloc_count = probe_once(
+#if defined(LYNX_BENCH_HAS_ALIGNED_ALLOC)
         [&]() { return fn_aligned_alloc(64U, 128U); },
+#else
+        [&]() {
+            void* p = nullptr;
+            return fn_posix_memalign(&p, 64U, 128U) == 0 ? p : nullptr;
+        },
+#endif
         [&](void* p) { fn_free(p); });
     out.aligned_new_count = probe_once(
         [&]() { return fn_aligned_new(64U, std::align_val_t{64U}); },
@@ -309,4 +315,6 @@ inline AllocWindowCounts alloc_audit_end() noexcept {
 
 } // namespace lynx_bench
 
+#undef LYNX_BENCH_HAS_REALLOCARRAY
+#undef LYNX_BENCH_HAS_ALIGNED_ALLOC
 #endif // LYNX_BENCH_ALLOC_AUDIT_HPP

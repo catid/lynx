@@ -92,8 +92,8 @@ struct AlignedBuf {
     std::size_t bytes = 0u;
 
     AlignedBuf() = default;
-    explicit AlignedBuf(std::size_t n, uint8_t fill = 0u) {
-        alloc(n, fill);
+    explicit AlignedBuf(uint64_t n, uint8_t fill = 0u) {
+        if (n <= SIZE_MAX - 63u) alloc(static_cast<std::size_t>(n), fill);
     }
     ~AlignedBuf() {
         reset();
@@ -2755,9 +2755,9 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
         for (lynx_isa_t isa : isas) {
             if (!lynx_internal::isa_is_supported(isa)) continue;
             const auto* kti = lynx_internal::kernel_table_for_isa(isa);
-            AlignedBuf lg[3], gg[5];
-            uint8_t* lg_ptrs[3]; uint8_t* gg_ptrs[5];
-            for (uint32_t g = 0u; g < 3u; ++g) { lg[g].alloc(kBytes); lg_ptrs[g] = lg[g].ptr; }
+            AlignedBuf lg[4], gg[5];
+            uint8_t* lg_ptrs[4]; uint8_t* gg_ptrs[5];
+            for (uint32_t g = 0u; g < 4u; ++g) { lg[g].alloc(kBytes); lg_ptrs[g] = lg[g].ptr; }
             for (uint32_t r = 0u; r < 5u; ++r) { gg[r].alloc(kBytes); gg_ptrs[r] = gg[r].ptr; }
 
             /* Wide {20, 17} fresh + accumulate */
@@ -2772,6 +2772,35 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             for (uint32_t r = 0u; r < 4u; ++r) {
                 for (std::size_t b = 0u; b < kBytes; ++b) {
                     if (gg[r].ptr[b] != 0u) { CHECK_TRUE(false, "B-P1-5 wide acc != 0"); return false; }
+                }
+            }
+
+            // Cross an eight-column tile, an empty group and a partial strip.
+            // The first tile has no global contributions, even in accumulate mode.
+            constexpr uint32_t groups[4] = {8u, 0u, 11u, 18u};
+            uint8_t sparse[sizeof(mat)];
+            std::memcpy(sparse, mat, sizeof(mat));
+            AlignedBuf loc[4], glob[4];
+            uint8_t* locations[4];
+            uint8_t* globals[4];
+            for (unsigned r = 0; r < 4; ++r) {
+                std::memset(sparse + r * kTotalK, 0, 8);
+                CHECK_TRUE(loc[r].alloc(kBytes) && glob[r].alloc(kBytes), "sparse LRC allocation");
+                locations[r] = loc[r].ptr;
+                globals[r] = glob[r].ptr;
+            }
+            for (unsigned rows = 1; rows <= 4; ++rows) {
+                for (bool acc : {false, true}) {
+                    for (unsigned r = 0; r < rows; ++r) {
+                        std::memset(globals[r], 0xA5, kBytes);
+                        std::memset(gg_ptrs[r], 0xA5, kBytes);
+                    }
+                    kt_sc->gf8_lrc_fused_encode(sparse, rows, 4, groups, d_ptrs, locations, globals, kBytes, acc);
+                    kti->gf8_lrc_fused_encode(sparse, rows, 4, groups, d_ptrs, lg_ptrs, gg_ptrs, kBytes, acc);
+                    for (unsigned g = 0; g < 4; ++g)
+                        CHECK_TRUE(std::memcmp(locations[g], lg_ptrs[g], kBytes) == 0, "sparse LRC local");
+                    for (unsigned r = 0; r < rows; ++r)
+                        CHECK_TRUE(std::memcmp(globals[r], gg_ptrs[r], kBytes) == 0, "sparse LRC global");
                 }
             }
 
@@ -2936,7 +2965,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
 
             lynx_info_t info{};
             CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 describe");
-            AlignedBuf pmem(info.plan_bytes);
+            AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
             lynx_plan_t* pl = nullptr;
             CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
                        "W1-R2 plan_create");
@@ -3010,7 +3039,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                 cfg.k = 32u; cfg.r = 4u; cfg.l = 4u; cfg.shard_bytes = sb;
                 lynx_info_t info{};
                 CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_AUTO, &info) == LYNX_SUCCESS, "W1-R2 exact describe");
-                AlignedBuf pmem(info.plan_bytes);
+                AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
                 lynx_plan_t* pl = nullptr;
                 CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_AUTO, pmem.ptr, pmem.bytes, &pl) == LYNX_SUCCESS,
                            "W1-R2 exact plan");
@@ -3072,7 +3101,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             /* Reference scalar 1T encode */
             lynx_info_t info_sc{};
             CHECK_TRUE(lynx_describe(&cfg, LYNX_ISA_SCALAR, &info_sc) == LYNX_SUCCESS, tc.label);
-            AlignedBuf pmem_sc(info_sc.plan_bytes);
+            AlignedBuf pmem_sc(static_cast<std::size_t>(info_sc.plan_bytes));
             lynx_plan_t* pl_sc = nullptr;
             CHECK_TRUE(lynx_plan_init(&cfg, LYNX_ISA_SCALAR, pmem_sc.ptr, pmem_sc.bytes, &pl_sc) == LYNX_SUCCESS, tc.label);
             std::vector<std::vector<uint8_t>> ref_p(tc.l + tc.r, std::vector<uint8_t>(tc.sb, 0xEEu));
@@ -3094,7 +3123,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     continue;
                 }
                 CHECK_TRUE(drc == LYNX_SUCCESS, tc.label);
-                AlignedBuf pmem(info.plan_bytes);
+                AlignedBuf pmem(static_cast<std::size_t>(info.plan_bytes));
                 lynx_plan_t* pl = nullptr;
                 const LynxResult prc = lynx_plan_init(&cfg, isa, pmem.ptr, pmem.bytes, &pl);
                 if (isa != LYNX_ISA_AUTO && prc == LYNX_PLATFORM_UNSUPPORTED) {
@@ -3261,7 +3290,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
                     continue;
                 }
                 CHECK_TRUE(wdrc == LYNX_SUCCESS, "R4 Wide230 describe");
-                AlignedBuf wpm(winfo.plan_bytes);
+                AlignedBuf wpm(static_cast<std::size_t>(winfo.plan_bytes));
                 lynx_plan_t* wpl = nullptr;
                 CHECK_TRUE(lynx_plan_init(&wcfg, wisa, wpm.ptr, wpm.bytes, &wpl) == LYNX_SUCCESS,
                            "R4 Wide230 plan_create");
@@ -3422,7 +3451,7 @@ bool test_round2_p1_review_fixes(FixedThreadPool& pool8) {
             icfg.k = 64u; icfg.r = 16u; icfg.l = 0u; icfg.shard_bytes = kS64K;
             lynx_info_t iinfo{};
             CHECK_TRUE(lynx_describe(&icfg, LYNX_ISA_AUTO, &iinfo) == LYNX_SUCCESS, "R5 P0-6 describe");
-            AlignedBuf ipm(iinfo.plan_bytes);
+            AlignedBuf ipm(static_cast<std::size_t>(iinfo.plan_bytes));
             lynx_plan_t* ipl = nullptr;
             CHECK_TRUE(lynx_plan_init(&icfg, LYNX_ISA_AUTO, ipm.ptr, ipm.bytes, &ipl) == LYNX_SUCCESS,
                        "R5 P0-6 plan_create");

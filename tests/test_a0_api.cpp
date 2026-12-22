@@ -152,8 +152,8 @@ bool verify_plane_slot_bijection(const lynx::Plan& plan, const lynx_info_t& info
             REQ(extent.length == info.subpacket_bytes && extent.length != 0, "uniform length");
             const auto phys = extent.offset / extent.length;
 
-            REQ(phys < info.alpha && seen[phys] == 0u, "plane_slot bijection");
-            seen[phys] = 1u;
+            REQ(phys < info.alpha && seen[static_cast<std::size_t>(phys)] == 0u, "plane_slot bijection");
+            seen[static_cast<std::size_t>(phys)] = 1u;
         }
     }
     return true;
@@ -335,17 +335,15 @@ bool run_profile_roundtrip(
 
     if (test_vtc_flip && sbund.info.exact_count) {
         std::vector<lynx_leaf_t> manifest(sbund.info.exact_count);
-        for (std::size_t i = 0; i < manifest.size(); ++i) {
-            const auto& range = sbund.info.exact[i];
-            std::array<lynx_ro_t, 1> buf{{{shards[range.node].data() + range.off, range.len}}};
-            manifest[i].generation = 5u;
-            REQ_RC(lynx::digest(active_plan, lynx::inputs(buf), 77u, 5u, &range,
-                                manifest[i].digest, lynx::exec(ws.borrow())), LYNX_SUCCESS, "helper leaf");
-        }
         std::vector<lynx_ro_t> exact;
         for (std::size_t i = 0; i < manifest.size(); ++i) {
             const auto& range = sbund.info.exact[i];
-            exact.push_back({shards[range.node].data() + range.off, range.len});
+            REQ(range.off < sb && range.len <= sb - range.off, "helper in shard");
+            std::array<lynx_ro_t, 1> buf{{{shards[range.node].data() + static_cast<std::size_t>(range.off), static_cast<std::size_t>(range.len)}}};
+            exact.push_back(buf[0]);
+            manifest[i].generation = 5u;
+            REQ_RC(lynx::digest(active_plan, lynx::inputs(buf), 77u, 5u, &range,
+                                manifest[i].digest, lynx::exec(ws.borrow())), LYNX_SUCCESS, "helper leaf");
         }
         manifest.insert(manifest.end(), leaves.begin(), leaves.end());
         lynx_integrity_t combined = lauth;
@@ -357,10 +355,10 @@ bool run_profile_roundtrip(
         for (auto& r : rec) std::fill(r.begin(), r.end(), 0xA5u);
         const auto before = rec;
         const auto& first = sbund.info.exact[0];
-        shards[first.node][first.off] ^= 1u;
+        shards[first.node][static_cast<std::size_t>(first.off)] ^= 1u;
         REQ_RC(sbund.sched.repair_into(active_plan, lynx::inputs(exact), rep_out, make_exec(ws, &combined)),
                LYNX_INTEGRITY_FAILURE, "reject corrupt exact helper");
-        shards[first.node][first.off] ^= 1u;
+        shards[first.node][static_cast<std::size_t>(first.off)] ^= 1u;
         REQ(rec == before, "no mutation on corrupt exact helper");
         manifest.front().digest.bytes[0] ^= 1u;
         REQ_RC(sbund.sched.repair_into(active_plan, rep_in_src, rep_out, make_exec(ws, &combined)),
@@ -2033,8 +2031,8 @@ bool test_one_sided_pieces() {
     for (uint32_t i = 0; i < sources.size(); ++i) {
         const auto& r = s.info.sources[i];
         sources[i] = {stripe.data() + r.node * sb + r.off, static_cast<size_t>(r.len)};
-        const size_t step = i < 2 ? r.len / 2 : r.len;
-        for (size_t off = 0; off < r.len; off += step)
+        const size_t step = i < 2 ? sources[i].bytes / 2 : sources[i].bytes;
+        for (size_t off = 0; off < sources[i].bytes; off += step)
             in_pieces.push_back({i, i, off, off, step});
     }
     REQ(in_pieces.size() == sources.size() + 2, "two split repair sources");

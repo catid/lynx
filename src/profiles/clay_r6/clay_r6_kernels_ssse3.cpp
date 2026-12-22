@@ -1,3 +1,4 @@
+#if defined(__x86_64__) || defined(_M_X64)
 /*
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
@@ -11,6 +12,10 @@
 
 #include <cstring>
 #include <tmmintrin.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse3,ssse3"))), apply_to=function)
+#endif
 
 namespace lynx_clay_r6 {
 
@@ -651,3 +656,8 @@ LYNX_NOINLINE void clay_r6_copy_stream_ssse3(
 }
 
 } // namespace lynx_clay_r6
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif /* __x86_64__ || _M_X64 */

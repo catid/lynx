@@ -1,3 +1,4 @@
+#if defined(__x86_64__) || defined(_M_X64)
 /*
  * kernels_avx512.cpp — Isolated x86-64 AVX-512 (F+BW+VL+DQ) SIMD Kernel Leaf.
  * Uses strictly AVX-512F/BW/VL/DQ (vpshufb + vpternlogd); 0 GFNI, 0 PCLMUL,
@@ -9,6 +10,10 @@
 
 #include <cstring>
 #include <immintrin.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse3,ssse3,sse4.1,sse4.2,avx,avx2,avx512f,avx512bw,avx512vl,avx512dq"))), apply_to=function)
+#endif
 
 namespace lynx_internal {
 
@@ -3471,3 +3476,8 @@ LYNX_NOINLINE void t16_wire_reciprocal_avx512(
 }
 
 } // namespace lynx_internal
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif /* __x86_64__ || _M_X64 */

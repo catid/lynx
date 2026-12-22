@@ -1,0 +1,4 @@
+module Lynx {
+    header "lynx/lynx.h"
+    export *
+}

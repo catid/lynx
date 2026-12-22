@@ -64,8 +64,10 @@ if(LYNX_BUILD_BENCHMARKS)
             -fno-exceptions -fno-rtti -fno-lto
             $<$<NOT:$<CONFIG:Debug>>:-O3>
             $<$<NOT:$<CONFIG:Debug>>:-DNDEBUG>
-            $<$<NOT:$<CONFIG:Debug>>:-march=native>
         )
+        if(NOT CMAKE_CROSSCOMPILING)
+            list(APPEND _lynx_bench_native_comp_flags $<$<NOT:$<CONFIG:Debug>>:-march=native>)
+        endif()
     else()
         set(_lynx_bench_native_comp_flags /W4 /WX /GR- /EHs-c- $<$<NOT:$<CONFIG:Debug>>:/O2>)
     endif()
@@ -102,33 +104,9 @@ if(LYNX_BUILD_BENCHMARKS)
         target_link_options(lynx_bench_harness PRIVATE ${_lynx_bench_san_flags})
     endif()
 
-    # Shared 23-symbol link-time allocation, C++20 operator new, and OS VM syscall wrap flags
-    # (enabled on Linux non-sanitizer builds for both lynx_bench_harness and bench_adapter_lynx).
-    set(_lynx_bench_wrap_link_flags
-        -Wl,--wrap=malloc
-        -Wl,--wrap=calloc
-        -Wl,--wrap=realloc
-        -Wl,--wrap=reallocarray
-        -Wl,--wrap=free
-        -Wl,--wrap=posix_memalign
-        -Wl,--wrap=aligned_alloc
-        -Wl,--wrap=memalign
-        -Wl,--wrap=valloc
-        -Wl,--wrap=pvalloc
-        -Wl,--wrap=_Znwm
-        -Wl,--wrap=_Znam
-        -Wl,--wrap=_ZnwmSt11align_val_t
-        -Wl,--wrap=_ZnamSt11align_val_t
-        -Wl,--wrap=_ZnwmRKSt9nothrow_t
-        -Wl,--wrap=_ZnamRKSt9nothrow_t
-        -Wl,--wrap=_ZnwmSt11align_val_tRKSt9nothrow_t
-        -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
-        -Wl,--wrap=mmap
-        -Wl,--wrap=munmap
-        -Wl,--wrap=mremap
-        -Wl,--wrap=brk
-        -Wl,--wrap=sbrk
-    )
+    if(NOT COMMAND lynx_wrap_allocations)
+        include("${CMAKE_CURRENT_LIST_DIR}/alloc_wrap.cmake")
+    endif()
 
     set(_lynx_bench_has_san_in_flags FALSE)
     set(_lynx_bench_all_flag_vars
@@ -172,13 +150,13 @@ if(LYNX_BUILD_BENCHMARKS)
         set(_lynx_san_active 1)
     endif()
     set(_lynx_bench_can_wrap FALSE)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LYNX_BENCH_ENABLE_ALLOC_WRAP AND NOT _lynx_san_active)
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND LYNX_BENCH_ENABLE_ALLOC_WRAP AND NOT _lynx_san_active)
         set(_lynx_bench_can_wrap TRUE)
     endif()
 
     if(_lynx_bench_can_wrap)
         target_compile_definitions(lynx_bench_harness PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
-        target_link_options(lynx_bench_harness PRIVATE ${_lynx_bench_wrap_link_flags})
+        lynx_wrap_allocations(lynx_bench_harness)
     else()
         target_compile_definitions(lynx_bench_harness PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=${_lynx_san_active})
     endif()
@@ -241,7 +219,7 @@ if(LYNX_BUILD_BENCHMARKS)
     endif()
     if(_lynx_bench_can_wrap)
         target_compile_definitions(bench_adapter_lynx PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
-        target_link_options(bench_adapter_lynx PRIVATE ${_lynx_bench_wrap_link_flags})
+        lynx_wrap_allocations(bench_adapter_lynx)
     else()
         target_compile_definitions(bench_adapter_lynx PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=${_lynx_san_active})
     endif()

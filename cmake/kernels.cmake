@@ -66,9 +66,19 @@ if(LYNX_ARCH_ARM64)
     )
     include(CheckCXXSourceCompiles)
     set(_lynx_saved_req_flags_arm "${CMAKE_REQUIRED_FLAGS}")
+    string(JOIN " " _lynx_arm_pmull_req_flags ${LYNX_ARM_PMULL_FLAGS})
+    set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm} ${_lynx_arm_pmull_req_flags}")
+    lynx_check_cxx_compiles("
+        #include <arm_neon.h>
+        int main() {
+            poly64_t a = 1u, b = 3u;
+            uint64x2_t r = vreinterpretq_u64_p128(vmull_p64(a, b));
+            return static_cast<int>(vgetq_lane_u64(r, 0));
+        }
+    " LYNX_COMPILER_SUPPORTS_ARM_PMULL)
     string(JOIN " " _lynx_arm_sha2_req_flags ${LYNX_ARM_SHA2_FLAGS})
     set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm} ${_lynx_arm_sha2_req_flags}")
-    check_cxx_source_compiles("
+    lynx_check_cxx_compiles("
         #include <arm_neon.h>
         int main() {
             uint32x4_t z = vdupq_n_u32(0u);
@@ -78,7 +88,7 @@ if(LYNX_ARCH_ARM64)
     " LYNX_COMPILER_SUPPORTS_ARM_SHA2)
     string(JOIN " " _lynx_arm_sha3_req_flags ${LYNX_ARM_SHA3_FLAGS})
     set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm} ${_lynx_arm_sha3_req_flags}")
-    check_cxx_source_compiles("
+    lynx_check_cxx_compiles("
         #include <arm_neon.h>
         int main() {
             uint8x16_t z = vdupq_n_u8(0u);
@@ -87,6 +97,19 @@ if(LYNX_ARCH_ARM64)
         }
     " LYNX_COMPILER_SUPPORTS_ARM_SHA3)
     set(CMAKE_REQUIRED_FLAGS "${_lynx_saved_req_flags_arm}")
+    if(NOT LYNX_COMPILER_SUPPORTS_ARM_PMULL OR NOT LYNX_COMPILER_SUPPORTS_ARM_SHA2 OR NOT LYNX_COMPILER_SUPPORTS_ARM_SHA3)
+        message(WARNING "Lynx: compiler lacks ARM PMULL, SHA2, or SHA3 support; unsupported runtime tiers are omitted")
+    endif()
+    if(LYNX_COMPILER_SUPPORTS_ARM_PMULL)
+        lynx_add_sources(ISA ARM_PMULL
+            src/kernels/kernels_arm_pmull.cpp
+        )
+        foreach(_target IN ITEMS lynx lynx_shared)
+            if(TARGET ${_target})
+                target_compile_definitions(${_target} PRIVATE LYNX_HAS_ARM_PMULL=1)
+            endif()
+        endforeach()
+    endif()
     if(LYNX_COMPILER_SUPPORTS_ARM_SHA2)
         lynx_add_sources(ISA ARM_SHA2 src/integrity/lynx_sha256_arm_sha2.cpp)
         foreach(_target IN ITEMS lynx lynx_shared)

@@ -50,6 +50,8 @@ struct CephLrcIsalCode {
           isal(&global_isal_engine()),
           gf(0x11DU) {
         // Extended Vandermonde (k + h_global) x k over GF(2^8) 0x11D (Jerasure/Ceph reed_sol_r6_coding_matrix / extended).
+        if (k == 0U || h_global == 0U || h_global > UINT32_MAX - k ||
+            k + h_global > SIZE_MAX / k) std::abort();
         const size_t total_ext_rows = static_cast<size_t>(k + h_global);
         std::vector<uint8_t> m_ext(total_ext_rows * k, 0U);
         for (uint32_t x = 0U; x < k + h_global - 1U; ++x) {
@@ -59,7 +61,7 @@ struct CephLrcIsalCode {
                 val = gf.mul(val, static_cast<uint8_t>(x));
             }
         }
-        m_ext[static_cast<size_t>(k + h_global - 1U) * k + (k - 1U)] = 1U;
+        m_ext.back() = 1U;
 
         std::vector<uint8_t> top(static_cast<size_t>(k) * k, 0U);
         std::memcpy(top.data(), m_ext.data(), static_cast<size_t>(k) * k);

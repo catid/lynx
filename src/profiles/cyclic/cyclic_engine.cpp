@@ -54,10 +54,7 @@ bool addr_span_valid(const void* ptr, size_t bytes) noexcept {
         return false;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
-    if (static_cast<uint64_t>(bytes) > static_cast<uint64_t>(UINTPTR_MAX)) {
-        return false;
-    }
-    return static_cast<uintptr_t>(bytes) <= (UINTPTR_MAX - base);
+    return bytes <= UINTPTR_MAX - base;
 }
 
 } // namespace detail
@@ -2956,13 +2953,13 @@ LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
 namespace {
 
 struct alignas(64) CycMtStatusSlot {
+    uint64_t   tile0_units_read;
     size_t     fail_tile;
     LynxResult fail_rc;
     uint32_t   has_tile0;
-    uint64_t   tile0_units_read;
     uint32_t   all_preverified;
     LynxResult preverified_fail_rc;
-    uint8_t    pad_bytes[64u - sizeof(size_t) - 2u * sizeof(LynxResult) - 2u * sizeof(uint32_t) - sizeof(uint64_t)];
+    uint8_t    pad_bytes[64u - sizeof(uint64_t) - sizeof(size_t) - 2u * sizeof(LynxResult) - 2u * sizeof(uint32_t)];
 };
 static_assert(sizeof(CycMtStatusSlot) == 64u, "CycMtStatusSlot must occupy one 64B cache line");
 

@@ -1,9 +1,14 @@
+#if defined(__x86_64__) || defined(_M_X64)
 // Isolated x86-64 SHA-NI + SSSE3 leaf TU. Compiled under tier X86_SHANI and
 // entered only after runtime CPUID.(EAX=7,ECX=0):EBX[29] + SSSE3 probe succeeds.
 #include "integrity/lynx_sha256_mb.hpp"
 #include "integrity/lynx_sha256_constants.hpp"
 
 #include <immintrin.h>
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute push(__attribute__((target("sse3,ssse3,sha"))), apply_to=function)
+#endif
 
 namespace lynx_internal::integrity {
 namespace {
@@ -158,3 +163,8 @@ void sha256_x2_x86_shani(uint32_t* state, const uint8_t* const data[], std::size
 }
 
 } // namespace lynx_internal::integrity
+
+#if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
+#pragma clang attribute pop
+#endif
+#endif /* __x86_64__ || _M_X64 */

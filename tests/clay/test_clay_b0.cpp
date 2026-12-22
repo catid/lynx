@@ -1382,7 +1382,11 @@ bool test_adversarial_zero_mutation() noexcept {
         Buf ws20(clay_workspace_bytes(&plan20, CLAY_OP_REPAIR_SINGLE));
         ClaySingleRepairPlan rp_ov{};
         std::memset(&rp_ov, 0xA5, sizeof(rp_ov));
+#if SIZE_MAX > 0xFFFFFFFFu
         const std::size_t huge_sub = static_cast<std::size_t>(UINT64_C(1) << 58u);
+#else
+        const std::size_t huge_sub = (SIZE_MAX / 16u) + 16u;
+#endif
         CHECK_EQ(clay_plan_single_repair(&plan20, 0u, huge_sub, 1u, &rp_ov, ws20.ptr, ws20.len),
                  LYNX_OVERFLOW);
         CHECK(buf_is_sentinel(reinterpret_cast<const uint8_t*>(&rp_ov), sizeof(rp_ov), 0xA5u));
