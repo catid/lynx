@@ -152,4 +152,4 @@ c++ -std=c++20 -Iinclude rebuild.cpp build/liblynx.a -o rebuild && ./rebuild
 ## Acknowledgments & License
 
 - **Acknowledgments:** Special thanks to **Jeff Reid** for the Augmented Self-Reciprocal RS (`ASR-RS`) `k > 10` outer generator and `2-Vec` paired-register LUT-sharing kernel architecture in `SHARED16_R6` / `FLAT64_R6`.
-- **License:** Created by **Christopher A. Taylor** (`catid/lynx`), released under the **BSD 3-Clause License** ([`License.md`](License.md); Lean 4 proofs Apache-2.0).
+- **License:** Created by **Christopher A. Taylor** (`catid/lynx`), released under the **BSD 3-Clause License** ([`License.md`](License.md); Lean 4 proofs Apache-2.0) and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
