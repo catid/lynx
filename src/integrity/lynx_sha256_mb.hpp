@@ -55,6 +55,13 @@ void sha256_compress_x4_neon(
     std::size_t          num_blocks) noexcept;
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+void sha256_compress_x4_wasm_simd128(
+    uint32_t             state[8][4],
+    const uint8_t* const blocks[4],
+    std::size_t          num_blocks) noexcept;
+#endif
+
 } // namespace integrity
 } // namespace lynx_internal
 

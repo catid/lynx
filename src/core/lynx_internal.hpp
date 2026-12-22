@@ -33,6 +33,8 @@
 #define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+v"(v))
 #elif defined(__aarch64__)
 #define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+w"(v))
+#elif defined(__wasm__)
+#define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+r"(v))
 #else
 #define LYNX_FORCE_VEC_REG(v) __asm__ volatile("" : "+g"(v))
 #endif
@@ -109,10 +111,20 @@
     defined(__ARM_FEATURE_CRC32) || defined(__ARM_FEATURE_DOTPROD)
 #error "Lynx baseline translation unit compiled with forbidden non-baseline ARM64 ISA flag!"
 #endif
+#elif defined(__wasm__)
+#if defined(__wasm_simd128__) || defined(__wasm_relaxed_simd__)
+#error "Lynx baseline translation unit compiled with forbidden -msimd128 / -mrelaxed-simd flag!"
+#endif
 #endif
 #endif
 
 namespace lynx_internal {
+
+#if defined(__wasm__)
+inline constexpr lynx_isa_t kLynxIsaLast = LYNX_ISA_WASM_SIMD128;
+#else
+inline constexpr lynx_isa_t kLynxIsaLast = LYNX_ISA_NEON;
+#endif
 
 /* Runtime CPU ISA detection & host capability check (src/core/lynx_cpu.cpp). */
 bool       arm_has_pmull() noexcept;
@@ -667,6 +679,10 @@ LrcRow16Fn gf16_row1_ws_avx2_gfni;
 LrcFused16Fn gf16_lrc_fused_encode_neon;
 LrcRow16Fn gf16_row1_ws_neon;
 #endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+LrcFused16Fn gf16_lrc_fused_encode_wasm_simd128;
+LrcRow16Fn gf16_row1_ws_wasm_simd128;
+#endif
 
 bool gf16_lrc_fused_encode_fast(
     lynx_isa_t            isa,
@@ -825,6 +841,10 @@ LYNX_DECLARE_ISA_KERNELS(avx512_gfni);
 LYNX_DECLARE_ISA_KERNELS(neon);
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+LYNX_DECLARE_ISA_KERNELS(wasm_simd128);
+#endif
+
 #undef LYNX_DECLARE_ISA_KERNELS
 
 
@@ -855,6 +875,15 @@ void gf16_row1_ws_avx2(
 
 #if defined(LYNX_HAS_NEON_KERNELS)
 void t16_cauchy145_neon(
+    const uint8_t* const data_in[64],
+    uint8_t* const       y_out[16],
+    uint8_t* const       dxor_out[16],
+    bool                 xor_diag_into_y,
+    std::size_t          bytes) noexcept;
+#endif
+
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+void t16_cauchy145_wasm_simd128(
     const uint8_t* const data_in[64],
     uint8_t* const       y_out[16],
     uint8_t* const       dxor_out[16],

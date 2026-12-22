@@ -279,6 +279,35 @@ constexpr KernelTable kKernelTableNeon = {
 };
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+constexpr KernelTable kKernelTableWasmSimd128 = {
+    LYNX_ISA_WASM_SIMD128,
+    &xor_wasm_simd128,
+    &xor_diff_wasm_simd128,
+    &gf8_mul_wasm_simd128,
+    &gf8_muladd_wasm_simd128,
+    &gf8_muladd_2way_wasm_simd128,
+    &gf8_muladd_4way_wasm_simd128,
+    &gf8_matvec_wasm_simd128,
+    &gf16_mul_wasm_simd128,
+    &gf16_muladd_wasm_simd128,
+    &gf16_matvec_wasm_simd128,
+    &xor_multi_region_wasm_simd128,
+    &gf8_lincomb_wasm_simd128,
+    &gf8_mul_add_batch_wasm_simd128,
+    &gf16_mul_add_batch_wasm_simd128,
+    &aos16_to_soa16_wasm_simd128,
+    &soa16_to_aos16_wasm_simd128,
+    &t16_cauchy145_wasm_simd128,
+    &e16_mul_gamma_aos_wasm_simd128,
+    &e16_mul_gamma_inv_aos_wasm_simd128,
+    &e16_mul_z_inv_aos_wasm_simd128,
+    &gf8_lrc_fused_encode_wasm_simd128,
+    &e16_xor_mul_gamma_pow_aos_wasm_simd128,
+    &t16_wire_reciprocal_wasm_simd128,
+};
+#endif
+
 } // namespace
 
 constinit const Gf8NibbleTables kGf8Tables = dispatch_build_gf8_tables();
@@ -324,6 +353,10 @@ const KernelTable* kernel_table_for_isa(lynx_isa_t isa) noexcept {
             if (lynx_internal::arm_has_pmull()) return &arm_pmull::kTable;
 #endif
             return &kKernelTableNeon;
+#endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            return &kKernelTableWasmSimd128;
 #endif
         default:
             return nullptr;
@@ -387,6 +420,11 @@ void e16_coupled_pair_inv_shift_dispatch(
             e16_coupled_pair_inv_shift_aos_neon(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
             return;
 #endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            e16_coupled_pair_inv_shift_aos_wasm_simd128(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
+            return;
+#endif
         default:
             e16_coupled_pair_inv_shift_aos_scalar(a_src, b_src, dx_src, dy_src, out_x, out_y, bytes);
             return;
@@ -428,6 +466,11 @@ bool gf16_lrc_fused_encode_fast(
 #endif
     }
 #endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+    if (isa == LYNX_ISA_WASM_SIMD128 && bytes % 32u == 0u) {
+        fn = gf16_lrc_fused_encode_wasm_simd128;
+    }
+#endif
     if (fn) {
         if (isa != LYNX_ISA_AVX2_GFNI) {
             std::size_t cols = 0u;
@@ -459,7 +502,8 @@ bool gf16_row1_ws_fast(
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept {
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS) || defined(LYNX_HAS_AVX512_KERNELS) || \
-    defined(LYNX_HAS_AVX2_KERNELS) || defined(LYNX_HAS_AVX2_GFNI_KERNELS) || defined(LYNX_HAS_NEON_KERNELS)
+    defined(LYNX_HAS_AVX2_KERNELS) || defined(LYNX_HAS_AVX2_GFNI_KERNELS) || \
+    defined(LYNX_HAS_NEON_KERNELS) || defined(LYNX_HAS_WASM_SIMD128_KERNELS)
     constexpr std::size_t kNeedBytes = 1792u + 8256u; /* 10,048 B (1,792 B prefix + 8,256 B L1d-pinned accumulators) */
     if (ws == nullptr || bytes <= 8192u || ws_bytes < kNeedBytes) {
         return false;
@@ -492,7 +536,7 @@ bool gf16_row1_ws_fast(
         return true;
     }
 #endif
-#if defined(LYNX_HAS_AVX2_GFNI_KERNELS) || defined(LYNX_HAS_NEON_KERNELS)
+#if defined(LYNX_HAS_AVX2_GFNI_KERNELS) || defined(LYNX_HAS_NEON_KERNELS) || defined(LYNX_HAS_WASM_SIMD128_KERNELS)
     auto all_dense_gf16 = [&]() noexcept -> bool {
         if (row == nullptr || cols == 0u) {
             return false;
@@ -523,6 +567,12 @@ bool gf16_row1_ws_fast(
         if (arm_has_sha3()) fn = arm_sha3::gf16_row1_ws_neon;
 #endif
         fn(row, cols, inputs, out_row, bytes, ws64);
+        return true;
+    }
+#endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+    if (isa == LYNX_ISA_WASM_SIMD128 && cols <= 64u && bytes % 128u == 0u && all_dense_gf16()) {
+        gf16_row1_ws_wasm_simd128(row, cols, inputs, out_row, bytes, ws64);
         return true;
     }
 #endif

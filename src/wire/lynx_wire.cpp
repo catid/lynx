@@ -475,7 +475,7 @@ LynxResult describe_config_or_wire(
     lynx_isa_t resolved_isa = LYNX_ISA_SCALAR;
     if (isa == LYNX_ISA_AUTO) {
         resolved_isa = detect_host_isa();
-    } else if (isa <= LYNX_ISA_NEON) {
+    } else if (isa <= kLynxIsaLast) {
         if (!isa_is_supported(isa)) {
             return LYNX_PLATFORM_UNSUPPORTED;
         }

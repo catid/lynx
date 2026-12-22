@@ -135,3 +135,14 @@ if(LYNX_ARCH_ARM64)
         target_compile_definitions(lynx_shared PRIVATE LYNX_HAS_NEON_KERNELS=1)
     endif()
 endif()
+
+if(LYNX_ARCH_WASM32 AND LYNX_WASM_SIMD128)
+    lynx_add_sources(ISA WASM_SIMD128
+        src/kernels/kernels_wasm_simd128.cpp
+        src/integrity/lynx_sha256_wasm_simd128.cpp
+    )
+    target_compile_definitions(lynx PRIVATE LYNX_HAS_WASM_SIMD128_KERNELS=1)
+    if(TARGET lynx_shared)
+        target_compile_definitions(lynx_shared PRIVATE LYNX_HAS_WASM_SIMD128_KERNELS=1)
+    endif()
+endif()

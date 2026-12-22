@@ -180,6 +180,12 @@ uint32_t probe_host_isa_mask() noexcept {
 #else
     return (1u << LYNX_ISA_SCALAR) | (1u << LYNX_ISA_NEON);
 #endif
+#elif defined(__wasm__)
+    uint32_t mask = (1u << LYNX_ISA_SCALAR);
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+    mask |= (1u << LYNX_ISA_WASM_SIMD128);
+#endif
+    return mask;
 #else
     return (1u << LYNX_ISA_SCALAR);
 #endif
@@ -248,6 +254,10 @@ bool compiled_in(lynx_isa_t isa) noexcept {
             return true;
 #else
             return false;
+#endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            return true;
 #endif
         default:
             return false;
@@ -372,7 +382,7 @@ bool arm_has_sha3() noexcept    { return (host_isa_mask() & kArmSha3) != 0; }
 bool x86_has_shani() noexcept   { return (host_isa_mask() & kX86ShaNi) != 0; }
 
 bool isa_is_supported(lynx_isa_t isa) noexcept {
-    if (isa < LYNX_ISA_SCALAR || isa > LYNX_ISA_NEON) {
+    if (isa < LYNX_ISA_SCALAR || isa > kLynxIsaLast) {
         return false;
     }
     if (!compiled_in(isa)) {
@@ -389,6 +399,9 @@ lynx_isa_t detect_host_isa() noexcept {
         LYNX_ISA_AVX2,
         LYNX_ISA_SSSE3,
         LYNX_ISA_NEON,
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        LYNX_ISA_WASM_SIMD128,
+#endif
         LYNX_ISA_SCALAR,
     };
     for (const lynx_isa_t isa : kPriority) {

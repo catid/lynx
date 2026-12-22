@@ -25,7 +25,7 @@
 #undef NOMINMAX
 #undef LYNX_UNDEF_NOMINMAX
 #endif
-#else
+#elif !defined(__wasm__) || defined(__wasm_atomics__)
 #include <pthread.h>
 #endif
 
@@ -179,6 +179,12 @@ inline lynx_config_t lrc(lynx_profile_t profile, uint32_t k, uint32_t l, uint32_
 // worker zero. A supplied callback uses the caller's executor exclusively.
 // Use one executor per concurrent operation. Its execution views borrow it.
 class ParallelExecutor {
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+    // A single-threaded reactor can still borrow a host executor.
+    LynxParallelForFn callback_ = nullptr;
+    void* context_ = nullptr;
+    uint32_t workers_ = 0;
+#else
 #ifdef _WIN32
     using Thread = HANDLE;
     using Condition = CONDITION_VARIABLE;
@@ -321,14 +327,17 @@ class ParallelExecutor {
         stop_ = 0u;
         workers_ = 0u;
     }
+#endif
 
 public:
     ParallelExecutor() noexcept = default;
     ParallelExecutor(const ParallelExecutor&) = delete;
     ParallelExecutor& operator=(const ParallelExecutor&) = delete;
+#if !defined(__wasm__) || defined(__wasm_atomics__)
     ~ParallelExecutor() noexcept {
         if (threads_) shutdown(workers_ - 1u);
     }
+#endif
 
     [[nodiscard]] static LynxResult create(uint32_t workers, ParallelExecutor& out) noexcept {
         return create(workers, out, nullptr, nullptr);
@@ -339,6 +348,9 @@ public:
         if (!workers || workers > LYNX_MAX_WORKERS) return LYNX_INVALID_ARGUMENT;
         if (out.workers_) return LYNX_BAD_STATE;
         if (workers > 1u && !callback) {
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+            return LYNX_PLATFORM_UNSUPPORTED;
+#else
             std::unique_ptr<Worker[]> threads(new (std::nothrow) Worker[workers - 1u]);
             if (!threads || !out.init_sync()) return LYNX_OUT_OF_MEMORY;
             out.threads_ = std::move(threads);
@@ -351,6 +363,7 @@ public:
                     return LYNX_OUT_OF_MEMORY;
                 }
             }
+#endif
         }
         out.workers_ = workers;
         out.callback_ = callback;
@@ -361,8 +374,12 @@ public:
     [[nodiscard]] uint32_t workers() const noexcept { return workers_; }
     [[nodiscard]] lynx_exec_t exec(Bytes ws = {}, const lynx_integrity_t* auth = nullptr,
                                    lynx_diag_t* diag = nullptr) & noexcept {
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+        return lynx::exec(ws, workers_, callback_, context_, auth, diag);
+#else
         return lynx::exec(ws, workers_, callback_ ? callback_ : dispatch,
                           callback_ ? context_ : this, auth, diag);
+#endif
     }
 };
 

@@ -306,6 +306,10 @@ LYNX_DECLARE_CLAY_KERNELS(avx512_gfni);
 LYNX_DECLARE_CLAY_KERNELS(neon);
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+LYNX_DECLARE_CLAY_KERNELS(wasm_simd128);
+#endif
+
 #undef LYNX_DECLARE_CLAY_KERNELS
 
 } // namespace lynx_clay

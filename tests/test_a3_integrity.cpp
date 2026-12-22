@@ -232,7 +232,7 @@ bool test_golden_leaf_and_stripe_domains() {
         shards16[i] = {data16[i], 128u};
     }
     if (!parse_hex32("139a05ad34831b122262527eeab73de58b222283fa6656c1082e63d6af5478e3", exp16)) return false;
-    for (lynx_isa_t isa = LYNX_ISA_SCALAR; isa <= LYNX_ISA_NEON; ++isa) {
+    for (lynx_isa_t isa = LYNX_ISA_SCALAR; isa <= lynx_internal::kLynxIsaLast; ++isa) {
         lynx_hash_t got{};
         const auto rc = integ::compute_stripe_digest(wire_hash, 42u, 9u, shards, 2u, 128u, &got, isa);
         if (rc == LYNX_PLATFORM_UNSUPPORTED) continue;

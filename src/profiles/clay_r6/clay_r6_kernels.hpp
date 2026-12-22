@@ -436,6 +436,22 @@ void clay_r6_shared16_peel_offdiag_tz_neon(const uint8_t* c_known, const uint8_t
 void clay_r6_copy_stream_neon(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+void clay_r6_xorsym_20mul_10to6_wasm_simd128(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_xorsym_pair_10in_wasm_simd128(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
+void clay_r6_matvec_3rows_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_encode_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_flat_e2_twist_add_wasm_simd128(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_flat_e4_twist_add_wasm_simd128(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e2_lincomb_128_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_e2_inv_z_peel_wasm_simd128(const uint8_t* rhs, const uint8_t* diag0, const uint8_t* diag1, uint8_t* dst, uint8_t g0, uint8_t g1, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_e4_inv_u_peel_wasm_simd128(const uint8_t* rhs, const uint8_t* diag_f, uint8_t* dst, uint8_t g_pf, uint8_t inv_c0, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_shared16_couple_tz_wasm_simd128(const uint8_t* sa, const uint8_t* sb, uint8_t* da, uint8_t* db, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_shared16_peel_mixed_tz_wasm_simd128(const uint8_t* d_known, const uint8_t* b_par_known, uint8_t* a_par_out, uint8_t* b_dat_out, uint8_t inv_a0, std::size_t bytes, bool stream_par) noexcept;
+void clay_r6_shared16_peel_offdiag_tz_wasm_simd128(const uint8_t* c_known, const uint8_t* u_peer, uint8_t* dst, uint8_t inv_a0, std::size_t bytes, bool stream_out) noexcept;
+void clay_r6_copy_stream_wasm_simd128(uint8_t* dst, const uint8_t* src, std::size_t block_bytes, std::size_t block_count, std::size_t dst_stride, bool stream_out) noexcept;
+#endif
+
 } // namespace lynx_clay_r6
 
 #endif // LYNX_CLAY_R6_KERNELS_HPP

@@ -123,6 +123,21 @@ constexpr ClayKernelTable kClayKernelTableNeon = {
 };
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+constexpr ClayKernelTable kClayKernelTableWasmSimd128 = {
+    LYNX_ISA_WASM_SIMD128,
+    &clay_couple_pair_wasm_simd128,
+    &clay_couple_one_wasm_simd128,
+    &clay_lincomb2_wasm_simd128,
+    &clay_encode_group_q4_wasm_simd128,
+    &clay_uncouple_parity_q4_wasm_simd128,
+    &clay_uncouple_pair_q4_wasm_simd128,
+    &clay_encode_fused_pair_q4_wasm_simd128,
+    &clay_couple_matvec_r4_batch_wasm_simd128,
+    &clay_sparse_matvec_4row_batch_wasm_simd128,
+};
+#endif
+
 } // namespace
 
 const ClayKernelTable* clay_kernel_table_for_isa(lynx_isa_t isa) noexcept {
@@ -161,6 +176,10 @@ const ClayKernelTable* clay_kernel_table_for_isa(lynx_isa_t isa) noexcept {
             if (lynx_internal::arm_has_sha3()) return &arm_sha3::kTable;
 #endif
             return &kClayKernelTableNeon;
+#endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            return &kClayKernelTableWasmSimd128;
 #endif
         default:
             return nullptr;

@@ -141,7 +141,8 @@ const char* isa_name(lynx_isa_t isa) {
         case LYNX_ISA_AVX2_GFNI:   return "AVX2_GFNI";
         case LYNX_ISA_AVX512:      return "AVX512";
         case LYNX_ISA_AVX512_GFNI: return "AVX512_GFNI";
-        case LYNX_ISA_NEON:        return "NEON";
+        case LYNX_ISA_NEON:         return "NEON";
+        case LYNX_ISA_WASM_SIMD128: return "WASM_SIMD128";
         default:                   return "UNKNOWN";
     }
 }

@@ -416,7 +416,11 @@ static int test_v2(void) {
     if (strcmp(lynx_result_string(-999), "LYNX_UNKNOWN_ERROR") != 0) return 1;
 
     const lynx_isa_t host_isa = lynx_detected_isa();
+#if defined(__wasm__)
+    if (host_isa < LYNX_ISA_SCALAR || host_isa > LYNX_ISA_WASM_SIMD128) return 1;
+#else
     if (host_isa < LYNX_ISA_SCALAR || host_isa > LYNX_ISA_NEON) return 1;
+#endif
 
     if (lynx_alloc_aligned(0u) != NULL) return 1;
     if (lynx_alloc_aligned(SIZE_MAX) != NULL) return 1;

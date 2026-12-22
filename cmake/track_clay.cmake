@@ -57,6 +57,12 @@ if(LYNX_ARCH_ARM64)
     )
 endif()
 
+if(LYNX_ARCH_WASM32 AND LYNX_WASM_SIMD128)
+    lynx_add_sources(ISA WASM_SIMD128
+        src/profiles/clay/clay_kernels_wasm_simd128.cpp
+    )
+endif()
+
 if(LYNX_BUILD_TESTS)
     add_executable(test_clay_b0 tests/clay/test_clay_b0.cpp)
     set_target_properties(test_clay_b0 PROPERTIES

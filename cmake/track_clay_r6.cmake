@@ -41,6 +41,12 @@ if(LYNX_ARCH_ARM64)
     )
 endif()
 
+if(LYNX_ARCH_WASM32 AND LYNX_WASM_SIMD128)
+    lynx_add_sources(ISA WASM_SIMD128
+        src/profiles/clay_r6/clay_r6_kernels_wasm_simd128.cpp
+    )
+endif()
+
 if(LYNX_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/clay_r6/test_clay_r6.cpp")
     add_executable(test_clay_r6 tests/clay_r6/test_clay_r6.cpp)
     set_target_properties(test_clay_r6 PROPERTIES

@@ -71,6 +71,11 @@ constexpr ClayR6KernelTable kClayR6KernelTableNeon =
     LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_NEON, neon);
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+constexpr ClayR6KernelTable kClayR6KernelTableWasmSimd128 =
+    LYNX_CLAY_R6_DEFINE_TABLE(LYNX_ISA_WASM_SIMD128, wasm_simd128);
+#endif
+
 #undef LYNX_CLAY_R6_DEFINE_TABLE
 
 } // namespace
@@ -112,6 +117,10 @@ const ClayR6KernelTable* clay_r6_kernel_table_for_isa(lynx_isa_t isa) noexcept {
 #endif
             return &kClayR6KernelTableNeon;
 #endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            return &kClayR6KernelTableWasmSimd128;
+#endif
         default:
             return nullptr;
     }
@@ -144,6 +153,10 @@ ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(lynx_isa_t isa) noexcept {
             if (lynx_internal::arm_has_sha3()) return &arm_sha3::clay_r6_asr_rs_encode_neon;
 #endif
             return &clay_r6_asr_rs_encode_neon;
+#endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            return &clay_r6_asr_rs_encode_wasm_simd128;
 #endif
         default:
             return nullptr;

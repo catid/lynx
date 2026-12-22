@@ -290,6 +290,15 @@ void wrap_sha256_x4_neon(
 }
 #endif
 
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+void wrap_sha256_x4_wasm_simd128(
+    uint32_t*            state_flat,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept {
+    sha256_compress_x4_wasm_simd128(reinterpret_cast<uint32_t (*)[4]>(state_flat), blocks, num_blocks);
+}
+#endif
+
 bool select_sha256_mb_backend(
     lynx_isa_t          requested_isa,
     std::size_t*        out_lanes,
@@ -329,6 +338,12 @@ bool select_sha256_mb_backend(
 #if defined(LYNX_HAS_ARM_SHA2)
             if (arm_has_sha2()) *out_fn = &sha256_x4_arm_sha2;
 #endif
+            return true;
+#endif
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+        case LYNX_ISA_WASM_SIMD128:
+            *out_lanes = 4u;
+            *out_fn    = &wrap_sha256_x4_wasm_simd128;
             return true;
 #endif
         case LYNX_ISA_SCALAR:

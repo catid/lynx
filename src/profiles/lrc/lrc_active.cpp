@@ -1970,6 +1970,9 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
                           (!worker || plan->k <= 12u || shard_bytes < 65536u);
     const bool fuse = (kt.isa == LYNX_ISA_AVX512_GFNI && plan->k + plan->l + rows <= 18u) ||
                       (shard_bytes >= 8192u && (kt.isa == LYNX_ISA_AVX512 || use_avx2)) ||
+#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+                      kt.isa == LYNX_ISA_WASM_SIMD128 ||
+#endif
                       kt.isa == LYNX_ISA_NEON;
     if (rows >= 3u && fuse && shard_bytes >= 4096u && shard_bytes <= 1048576u) {
         uint32_t cur = 0u;

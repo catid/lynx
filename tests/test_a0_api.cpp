@@ -422,7 +422,11 @@ bool test_suite_1_a0_baseline() noexcept {
     REQ(lynx::abi_version() == LYNX_ABI_VERSION, "abi_version");
     REQ(std::strcmp(lynx::result_string(LYNX_SUCCESS), "LYNX_SUCCESS") == 0, "result_string");
     const lynx_isa_t host_isa = lynx::detected_isa();
+#if defined(__wasm__)
+    REQ(host_isa >= LYNX_ISA_SCALAR && host_isa <= LYNX_ISA_WASM_SIMD128, "detected_isa");
+#else
     REQ(host_isa >= LYNX_ISA_SCALAR && host_isa <= LYNX_ISA_NEON, "detected_isa");
+#endif
 
     lynx::Workspace ws;
     REQ_RC(ws.allocate(1024u), LYNX_SUCCESS, "ws alloc");
