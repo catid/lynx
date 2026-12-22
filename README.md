@@ -1,8 +1,14 @@
 # <img src="docs/logo.svg" alt="Lynx logo" width="64" height="64" align="absmiddle">&nbsp; Lynx — Low-I/O Storage Erasure Coding
 
-When a drive fails in a `16+4` or `10+6` Reed–Solomon storage stripe, healing that single lost shard normally reads `16` or `10` full shards across the network — saturating disks and East-West switch links right when the cluster is degraded.
+Classical Reed–Solomon forces a storage cluster to read $`k`$ full shards across the network just to heal a single dead drive (`16` shards on `16+4`, `64` shards on `64+16`) — saturating disks and East-West switch links right when the cluster is degraded.
 
-**Lynx** cuts single-drive rebuild traffic by **`63%–68%`** (reading **`5.95` shards on average** instead of `16` on `16+4`, and **`3.19–3.50` shards** instead of `10` on `10+6`) with **zero extra storage overhead**, while still surviving the exact same **any 4** or **any 6** drive failures. It is written in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
+**Lynx** replaces full-stripe rebuild storms with sub-shard and rack-local repair schedules across three erasure-coding families:
+
+- **General MDS storage stripes (`6+4..20+4` at $`k \in \{6,10,12,16,20\}`$, and `6+6..24+6`):** Cuts single-drive rebuild traffic by **`63%–68%`** (`5.95` vs. `16` shards on `16+4`; `3.19–3.50` vs. `10` shards on `10+6`) with **zero extra storage overhead**, surviving the exact same **any 4** or **any 6** simultaneous drive failures.
+- **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%` (`7.37×` less I/O** — `8.69` vs. `64` shards in a single contiguous read per helper drive) while surviving **any 16** failures.
+- **Rack-aware Local Reconstruction Codes (`LRC` — Maximally Recoverable Sum-Rank & Cauchy, e.g. `(12,2,2)`, `(16,2,4)`, `(32,4,4)`):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) with global parities rescuing cross-rack multi-failures.
+
+Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking (validating helper slices before writing outputs) — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
 
 ![Lynx storage cluster FEC animation: local Group 1 fast repair with Group 2 idle, plus global parity G1 and G2 rescuing double failures](docs/charts/lynx_cluster_demo.gif)
 
