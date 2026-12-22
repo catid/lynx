@@ -8,7 +8,7 @@ Classical Reed–Solomon forces a storage cluster to read `k` full shards across
 - **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%`** (**`7.37×` less I/O** in one contiguous read per helper drive) while surviving **any 16** failures.
 - **Rack-aware Local Reconstruction Codes (`LRC` — Sum-Rank & Cauchy):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) with global parities rescuing cross-rack multi-failures.
 
-Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
+Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64, ARM64 for Linux/macOS/iOS/Android/Raspberry Pi, and freestanding WebAssembly SIMD128) with Rust, Go, Python, SwiftPM, and TypeScript/ESM bindings.
 
 ![Lynx storage cluster FEC animation: local Group 1 fast repair with Group 2 idle, plus global parity G1 and G2 rescuing double failures](docs/charts/lynx_cluster_demo.gif)
 
@@ -144,7 +144,7 @@ c++ -std=c++20 -Iinclude rebuild.cpp build/liblynx.a -o rebuild && ./rebuild
 ## Documentation & Formal Proofs
 
 - **[docs/USAGE.md](docs/USAGE.md)** — Exact `1`..`6`-failure read-volume breakdowns, planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), throughput metrics, `SHA-256` slice verification, and C11/C++20 workspace sizing.
-- **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, and **[Python](bindings/python/)** bindings.
+- **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and zero-copy **[WebAssembly SIMD128 (ESM/TypeScript)](bindings/wasm/)** bindings, plus **[SwiftPM](Package.swift)**, **[iOS XCFramework](scripts/build_ios_xcframework.sh)**, and **[Android NDK](scripts/build_android.sh)** builds.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full `Threadripper 9980X` cold-DRAM & network-modeled shootouts across `Clay101`, `Shared16`, `Flat64`, `Flat-T16`, and `LRC`.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/transposed_parity_mds/README.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-distributed-storage-repair-io.md) derivations, and `19` machine-checked Lean 4 theorems.
 - **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and distributed storage erasure-coding paper.

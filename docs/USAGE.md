@@ -2,7 +2,7 @@
 
 This guide covers exact sub-shard rebuild read volumes across single and multiple failures, repair planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), throughput and network-link accounting, schedule-bound `SHA-256` verification, and zero-allocation workspace sizing.
 
-For Rust, Go, and Python packages, see **[bindings/](../bindings/)**. For full benchmark tables, see **[docs/BENCHMARKS.md](BENCHMARKS.md)**.
+For Rust, Go, Python, and WebAssembly (`ESM`/`TypeScript`) packages, see **[bindings/](../bindings/)**. For mobile and edge builds, see [Package.swift](../Package.swift), [scripts/build_ios_xcframework.sh](../scripts/build_ios_xcframework.sh), [scripts/build_android.sh](../scripts/build_android.sh), and [scripts/build_wasm.sh](../scripts/build_wasm.sh). For full benchmark tables, see **[docs/BENCHMARKS.md](BENCHMARKS.md)**.
 
 ---
 
@@ -46,4 +46,4 @@ In **[docs/BENCHMARKS.md](BENCHMARKS.md)** and the benchmark CSVs:
 
 - **Zero Hot-Path Allocations (`<lynx/lynx.h>` & `<lynx/lynx.hpp>`):** Query exact `64`-byte-aligned workspace sizes via `lynx_requirements(plan, op, schedule, ...)` once and reuse caller-owned buffers across stripes (`0` `malloc`/`free`/`mmap` on encode, decode, or sub-shard repair; built with `-fno-exceptions -fno-rtti -fno-lto`).
 - **Schedule-Bound `SHA-256` Integrity:** Pass `info.binding_hash` on `lynx_in_t.binding` to prevent mismatched slice schedules from being fed into `lynx_repair_from_slices`. Enable `LYNX_HELPER_AND_TARGET_SHA256` with trusted digests to verify helper slices prior to decoding and reconstructed targets prior to commit (see [`docs/math/05-vtc-integrity-and-references.md`](math/05-vtc-integrity-and-references.md)).
-- **Cross-Platform `SIMD` Dispatch:** A single binary dispatches automatically at runtime across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.2-A NEON+EOR3`, baseline `ARMv8.0-A NEON`, and portable `Scalar` with bit-identical outputs across architectures.
+- **Cross-Platform `SIMD` Dispatch:** A single native binary dispatches automatically at runtime across `AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, `ARMv8.2-A NEON+EOR3`, `ARMv8-A NEON+PMULL`, baseline `ARMv8.0-A NEON` (Linux, macOS, iOS, Android, Raspberry Pi), and portable `Scalar` — alongside freestanding zero-import `WebAssembly SIMD128` reactor builds (`bindings/wasm/`) — with bit-identical outputs across every target.
