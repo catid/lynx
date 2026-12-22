@@ -1,23 +1,23 @@
 # <img src="docs/logo.svg" alt="Lynx logo" width="64" height="64" align="absmiddle">&nbsp; Lynx — Low-I/O Storage Erasure Coding
 
-Classical Reed–Solomon forces a storage cluster to read $`k`$ full shards across the network just to heal a single dead drive (`16` shards on `16+4`, `64` shards on `64+16`) — saturating disks and East-West switch links right when the cluster is degraded.
+Classical Reed–Solomon forces a storage cluster to read `k` full shards across the network just to heal a single dead drive (`16` shards on `16+4`, `64` shards on `64+16`) — saturating disks and East-West switch links right when the cluster is degraded.
 
 **Lynx** replaces full-stripe rebuild storms with sub-shard and rack-local repair schedules across three erasure-coding families:
 
-- **General MDS storage stripes (`6+4..20+4` at $`k \in \{6,10,12,16,20\}`$, and `6+6..24+6`):** Cuts single-drive rebuild traffic by **`63%–68%`** (`5.95` vs. `16` shards on `16+4`; `3.19–3.50` vs. `10` shards on `10+6`) with **zero extra storage overhead**, surviving the exact same **any 4** or **any 6** simultaneous drive failures.
-- **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%` (`7.37×` less I/O** — `8.69` vs. `64` shards in a single contiguous read per helper drive) while surviving **any 16** failures.
-- **Rack-aware Local Reconstruction Codes (`LRC` — Maximally Recoverable Sum-Rank & Cauchy, e.g. `(12,2,2)`, `(16,2,4)`, `(32,4,4)`):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) with global parities rescuing cross-rack multi-failures.
+- **General MDS storage stripes (`6+4` through `20+4`, and `6+6` through `24+6`):** Cuts single-drive rebuild traffic by **`63%–68%`** with **zero extra storage overhead**, surviving the exact same **any 4** or **any 6** simultaneous drive failures.
+- **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%`** (**`7.37×` less I/O** in one contiguous read per helper drive) while surviving **any 16** failures.
+- **Rack-aware Local Reconstruction Codes (`LRC` — Sum-Rank & Cauchy):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) with global parities rescuing cross-rack multi-failures.
 
-Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking (validating helper slices before writing outputs) — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
+Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64 and ARM64) with Rust, Go, and Python bindings.
 
 ![Lynx storage cluster FEC animation: local Group 1 fast repair with Group 2 idle, plus global parity G1 and G2 rescuing double failures](docs/charts/lynx_cluster_demo.gif)
 
 ## How the Core Trick Works
 
-Classical Reed–Solomon encodes each byte offset independently across drives, so solving for one missing byte forces you to read that byte offset from $`k`$ surviving drives. Lynx changes the geometry across three code families:
+Classical Reed–Solomon encodes each byte offset independently across drives, so solving for one missing byte forces you to read that byte offset from `k` surviving drives. Lynx changes the geometry across three code families:
 
-- **Coupled sub-stripe slices (`Clay101`, `Shared16`, `Flat64`):** Each shard is divided into `16` or `64` `4 KiB`-aligned slices, and pairs of slices across drives are mixed through invertible `2×2` MDS transforms. Because slices are coupled across nodes, healing a dead drive only needs a small subset of slices (`1` or `2` contiguous `4 KiB`-aligned reads) from each helper drive while preserving full **any-$`r`$** MDS fault tolerance.
-- **Transposed wide archives (`Flat-T16`) & Local Reconstruction (`LRC`):** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) cut single-drive rebuild reads by **`7.37×`** (`8.69` vs. `64` shards in a single contiguous read per helper) while surviving **any 16** failures. For tiny `4 KiB+` objects, Maximally Recoverable Local Reconstruction Codes (`LRC_MR_SUMRANK` / `LRC_CAUCHY_OPT`) add local group parities so single failures heal inside one rack or failure domain.
+- **Coupled sub-stripe slices (`Clay101`, `Shared16`, `Flat64`):** Each shard is divided into `16` or `64` `4 KiB`-aligned slices, and pairs of slices across drives are mixed through invertible `2×2` MDS transforms. Because slices are coupled across nodes, healing a dead drive only needs `1` or `2` contiguous `4 KiB`-aligned reads from each helper drive while preserving full **any-`r`** MDS fault tolerance.
+- **Transposed wide archives (`Flat-T16`) & Local Reconstruction (`LRC`):** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) read just `8.69` shards worth of data instead of `64`. For small `4 KiB+` objects, Maximally Recoverable Sum-Rank and Cauchy `LRC` profiles add local group parities so single failures heal inside one rack.
 - **Schedule-bound `SHA-256` verification:** Optional Verify-Then-Commit integrity checking (`LYNX_HELPER_AND_TARGET_SHA256`) validates helper slices against trusted digests before decoding and verifies reconstructed shards before writing outputs.
 
 ## Which Profile Should I Pick?
@@ -47,7 +47,7 @@ Full `32 KiB–1 MiB` benchmark tables and comparisons across [Clay101](docs/cha
 - **NVMe-oF & high-density object stores:** Heal failed drives in a fraction of the network window without starving foreground client reads and writes.
 - **Cross-rack & multi-zone clusters:** Keep single-drive repairs inside one local rack (`LRC`) or cut cross-spine rebuild traffic by two-thirds (`Clay101`, `Shared16`, `Flat64`).
 - **Wide archival pools (`64+16`):** Store cold data at `1.25×` overhead without triggering a `64`-drive read storm every time a drive drops offline.
-- **Zero-allocation storage engines:** Embed directly into SPDK, kernel-bypass, or custom daemons using caller-owned `64`-byte-aligned workspaces (`0` hot-path `malloc`/`mmap`, `-fno-exceptions -fno-rtti -fno-lto`).
+- **Zero-allocation storage engines:** Embed directly into SPDK, kernel-bypass, or custom daemons using caller-owned `64`-byte-aligned workspaces (`0` hot-path `malloc`/`mmap`).
 
 ## Quick Start
 

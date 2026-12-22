@@ -8,7 +8,7 @@ For Rust, Go, and Python packages, see **[bindings/](../bindings/)**. For full b
 
 ## 1. Exact Sub-Shard Rebuild Read Volumes
 
-Let $`S`$ denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each). Read volume sums the physical bytes fetched across all surviving helper nodes:
+Let `S` denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each). Read volume sums the physical bytes fetched across all surviving helper nodes:
 
 | Stripe & Profile | Losses | Standard RS Reads | Lynx Reads | Planner Schedule & Distribution |
 | :--- | :---: | ---: | ---: | :--- |
@@ -36,15 +36,9 @@ Let $`S`$ denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each
 
 In **[docs/BENCHMARKS.md](BENCHMARKS.md)** and the benchmark CSVs:
 
-- **Stripe CPU goodput (`GB/s`):** Counts the full logical data stripe $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$.
-- **Reconstructed-byte throughput (`GB/s`):** Counts only the $`e`$ rebuilt shards $`e S / t_{\mathrm{CPU}}`$. For example, `56.43 GB/s` of `10+6` stripe CPU goodput for `e = 1` failed drive corresponds to `5.643 GB/s` of reconstructed output bytes before network transfer.
-- **Serialized CPU-plus-link rate (`MB/s`):** Models end-to-end rebuild throughput over a bottleneck link of rate $`R`$ bytes/s (`25 GbE` or `100 GbE`) with no CPU/network overlap:
-
-```math
-G_{\mathrm{link}} = \frac{e S}{t_{\mathrm{CPU}} + B_{\mathrm{read}} / R}
-```
-
-where $`B_{\mathrm{read}}`$ is the exact physical helper read volume scheduled by `lynx_schedule_create`.
+- **Stripe CPU goodput (`GB/s`):** Counts the full logical data stripe `G_CPU = (k * S) / t_CPU`.
+- **Reconstructed-byte throughput (`GB/s`):** Counts only the `e` rebuilt shards `(e * S) / t_CPU`. For example, `56.43 GB/s` of `10+6` stripe CPU goodput for `e = 1` failed drive corresponds to `5.643 GB/s` of reconstructed output bytes before network transfer.
+- **Serialized CPU-plus-link rate (`MB/s`):** Models end-to-end rebuild throughput over a bottleneck link of rate `R` bytes/s (`25 GbE` or `100 GbE`) with no CPU/network overlap: `G_link = (e * S) / (t_CPU + B_read / R)`, where `B_read` is the exact physical helper read volume scheduled by `lynx_schedule_create`.
 
 ---
 
