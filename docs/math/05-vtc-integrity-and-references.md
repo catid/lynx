@@ -57,7 +57,7 @@ H_L &= H(A \Vert \operatorname{LE64}(\mathrm{offset}) \Vert \operatorname{LE64}(
 | `LYNX_EC_BOUNDED_DISTANCE` (`BDD`): `auth == NULL` | `LYNX_SUCCESS` *(unauthenticated BDD allowed)* |
 | `LYNX_EC_BOUNDED_DISTANCE` (`BDD`): `auth != NULL` with `scheme != LYNX_STRIPE_SHA256` | `LYNX_INVALID_ARGUMENT` |
 | Any full-stripe EC mode: nonempty leaf descriptors (`leaves != NULL` or `leaf_count != 0`) | `LYNX_INVALID_ARGUMENT` |
-| `LYNX_EC_AUTH_PMDS` outside profile 300, or a positive `error_budget` with erasures on 230 | `LYNX_UNSUPPORTED` |
+| `LYNX_EC_AUTH_PMDS` outside profiles 300/311/312, or a positive `error_budget` with erasures on 230 | `LYNX_UNSUPPORTED` |
 
 ### Phase 2 — Post-Read Verification (Before Committing Caller Buffers)
 
@@ -79,7 +79,7 @@ Let $`e`$ be the count of unknown corrupted nodes, $`s`$ the count of known eras
 ```
 
   Within this Hamming radius, at most one codeword matches all uncorrupted surviving nodes. `auth` is optional in BDD mode; when supplied, full-stripe `LYNX_STRIPE_SHA256` verification guards against out-of-radius corruptions.
-- **Authenticated PMDS (`LYNX_EC_AUTH_PMDS`, advertised strictly on `LRC300`):** For unknown error set $`E`$ and known erasure set $`S`$, candidate acceptance enforces the excess-erasure budget
+- **Authenticated PMDS (`LYNX_EC_AUTH_PMDS`, advertised on Exact-MR `LRC300`, `LRC311`, and `LRC312`):** For unknown error set $`E`$ and known erasure set $`S`$, candidate acceptance enforces the excess-erasure budget
 
 ```math
 \Delta(E \cup S) \le h - 1, \qquad \Delta(I) = \lvert I \cap P \rvert + \sum_{g = 0}^{\ell - 1} \max\!\big(0,\, \lvert I \cap H_g \rvert - 1\big),
@@ -87,7 +87,7 @@ Let $`e`$ be the count of unknown corrupted nodes, $`s`$ the count of known eras
 
   together with pure-erasure recovery up to $`\Delta(S) \le h`$ and an authenticated pure-global-error path when $`S = \varnothing`$ and systematic data are intact (`src/profiles/lrc/lrc_ec.cpp`).
 - **Explicit Locator & Profile Boundaries:**
-  - `LRC300` guarantees unconditional MR *erasure* recovery for all $`\Delta(S) \le h`$, while authenticated silent-error healing additionally depends on locator coverage: generalized multi-column syndrome localization (MK) handles full-rank error rows across up to 8 independent syndrome columns, whereas low-weight support search ($`w \le 3`$) and projected syndrome matching plus the `(32,4,4)` inverse-Frobenius locator cover additional rank-deficient cases. Rank-deficient 4-error patterns outside specialized locators (e.g., identical-value rank-1 corruption on `{0, 1, 2, 8}` in `(16,2,4)` with $`\Delta = 2 \le 3`$) fail safely without committing wrong data (`LYNX_UNCORRECTABLE` / `LYNX_INTEGRITY_FAILURE`).
+  - `LRC300`, `LRC311`, and `LRC312` guarantee unconditional MR *erasure* recovery for all $`\Delta(S) \le h`$, while authenticated silent-error healing additionally depends on locator coverage: generalized multi-column syndrome localization (MK) handles full-rank error rows across up to 8 independent syndrome columns, whereas low-weight support search ($`w \le 3`$) and projected syndrome matching plus the `(32,4,4)` inverse-Frobenius locator cover additional rank-deficient cases. Rank-deficient 4-error patterns outside specialized locators (e.g., identical-value rank-1 corruption on `{0, 1, 2, 8}` in `(16,2,4)` with $`\Delta = 2 \le 3`$) fail safely without committing wrong data (`LYNX_UNCORRECTABLE` / `LYNX_INTEGRITY_FAILURE`).
   - **Flat-T16 (230)** supports single-error localization and correction ($`e=1,\ s=0`$). At the first nonzero syndrome position, `t16_locate_one` tests each candidate column $`c`$ against $`S_{p,t}=V_{p,c}x_t+[t=c\bmod 16]\gamma x_p`$. The engine stages erasure recovery for the matching node and checks the full result. For known erasures set `error_budget=0`. The five-moment rack theorem in Lean describes a separate construction.
   - **R6 (105 and 106)** supports $`2e+s\le6`$. After singleton and pair searches, the $`e=3,\ s=0`$ pass uses a deterministic **300-set covering**. Ten six-node blocks translated by all 30 cyclic shifts cover every triple on 30 nodes. For shorter stripes, intersect with real nodes, discard sets smaller than three and pad the rest to six distinct nodes. A set containing the true triple leaves a clean decoding basis. The decoder checks candidate discrepancies and the error budget before accepting.
 

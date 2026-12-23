@@ -20,7 +20,7 @@ Let `S` denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each).
 | `10+6` `FLAT64_R6` | `1` (parity) | `10 S` | `10 S` | Reads all `10` data shards |
 | `10+6` `SHARED16_R6` / `FLAT64_R6` | `2` (nodes `{0,1}`) | `10 S` | `6.00 / 6.03 S` | `1,536 / 1,544` `4 KiB` sectors |
 | `10+6` `SHARED16_R6` / `FLAT64_R6` | `3–6` | `10 S` | `10 S` | Full MDS decode |
-| `64+16` `TRANSPOSE_FLAT_T16` | `1` | `64 S` | **`8.69 S`** | Single contiguous read per selected helper; survives **any 16** losses |
+| `64+16` `TRANSPOSE_FLAT_T16` | `1` / `2` | `64 S` | **`8.69 S`** / `19.49 S` | `1` read/helper on 1-loss; `16.75 S` cross-group pair (`19.4921875 S` worst-pair 16-stripe cycle mean via `lynx_flat_t16_logical_to_physical_slot`) |
 
 ### Schedule & Subpacketization Notes
 
@@ -28,7 +28,7 @@ Let `S` denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each).
 - **`Flat64` plane granularity:** On a `1 MiB` shard (`256` `4 KiB` sectors), a single `4 KiB` plane is `0.390625%` of a shard, and a 4-plane component totals `16 KiB` (`1.5625%`). Single-data repairs span `649–859` sectors (`815.8` mean; node `0` used in the benchmark suite sits at the `859`-sector worst case).
 - **Two-loss distributions (`10+6`):** `SHARED16_R6` reads `6.00 S` for `48` of `120` failure pairs, `6.125 S` for `64` pairs, and `10.00 S` for `8` pairs (`6.33 S` uniform mean). `FLAT64_R6` achieves `~6.03 S` across cross-group pairs and falls back to full-component reads when both failed nodes share a coupled group.
 - **Reduced subpacketization vs. theoretical MSR cut-set:** `Clay101` (profile `101`, `16` slices) and `Shared16` (profile `105`, `16` slices) deliberately bound subpacketization to `16` slices (`64` in `Flat64`) so `1 MiB` shards yield large, `4 KiB`-aligned contiguous disk reads rather than thousands of scattered sub-kilobyte I/Os.
-- **Small objects (`LRC`):** `LYNX_PROFILE_LRC_MR_SUMRANK` and `LYNX_PROFILE_LRC_CAUCHY_OPT` rebuild any single lost data shard from its own local group (`1` contiguous read per local peer) down to `4 KiB` shards, while global parities rescue multi-drive failures up to the Maximally Recoverable / Cauchy pattern budget.
+- **Small objects (`MR-LRC` & circular ring placement):** `LYNX_PROFILE_LRC_MR2_GF8` (`311`, `l = 2, r <= 3, k <= 20`), `LYNX_PROFILE_LRC_MR3_GF8` (`312`, `l = 3, r <= 3, k <= 21`), and `LYNX_PROFILE_LRC_MR_SUMRANK` (`300`, `r <= 4`) rebuild any single lost data or local-parity shard from its own local group (`1` contiguous read per local peer) down to `4 KiB` shards while guaranteeing Exact-MR recovery of every topology-admissible multi-drive failure. Opting into `LYNX_LAYOUT_CIRCULAR_INTERLEAVED` (`lynx_lrc_interleaved`) interleaves equal-sized local groups around the physical ring so every contiguous burst of `l + r` adjacent nodes (`25/25` on `20+2+3`, `27/27` on `21+3+3`) recovers cleanly.
 
 ---
 

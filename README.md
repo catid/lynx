@@ -6,7 +6,7 @@ Classical Reed–Solomon forces a storage cluster to read `k` full shards across
 
 - **General MDS storage stripes (`6+4` through `20+4`, and `6+6` through `24+6`):** Cuts single-drive rebuild traffic by **`63%–68%`** with **zero extra storage overhead**, surviving the exact same **any 4** or **any 6** simultaneous drive failures.
 - **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%`** (**`7.37×` less I/O** in one contiguous read per helper drive) while surviving **any 16** failures.
-- **Rack-aware Local Reconstruction Codes (`LRC` — Sum-Rank & Cauchy):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) with global parities rescuing cross-rack multi-failures.
+- **Rack-aware Maximally Recoverable Local Reconstruction Codes (`MR-LRC`):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) while guaranteeing recovery of every erasure pattern permitted by the local + global parity budget.
 
 Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64, ARM64 for Linux/macOS/iOS/Android/Raspberry Pi, and freestanding WebAssembly SIMD128) with Rust, Go, Python, SwiftPM, and TypeScript/ESM bindings.
 
@@ -17,7 +17,7 @@ Lynx supports simultaneous multi-drive recovery, configurable repair planners (`
 Classical Reed–Solomon encodes each byte offset independently across drives, so solving for one missing byte forces you to read that byte offset from `k` surviving drives. Lynx changes the geometry across three code families:
 
 - **Coupled sub-stripe slices (`Clay101`, `Shared16`, `Flat64`):** Each shard is divided into `16` or `64` `4 KiB`-aligned slices, and pairs of slices across drives are mixed through invertible `2×2` MDS transforms. Because slices are coupled across nodes, healing a dead drive only needs `1` or `2` contiguous `4 KiB`-aligned reads from each helper drive while preserving full **any-`r`** MDS fault tolerance.
-- **Transposed wide archives (`Flat-T16`) & Local Reconstruction (`LRC`):** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) read just `8.69` shards worth of data instead of `64`. For small `4 KiB+` objects, Maximally Recoverable Sum-Rank and Cauchy `LRC` profiles add local group parities so single failures heal inside one rack.
+- **Transposed wide archives (`Flat-T16`) & Maximally Recoverable `LRC`:** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) read just `8.69` shards worth of data instead of `64`, and optional stripe phase rotation (`lynx_flat_t16_logical_to_physical_slot`) spreads two-drive failure pairs down to `19.49` shards over each `16`-stripe cycle. For small `4 KiB+` objects, 1-byte `GF(256)` mother curves (`LRC_MR2_GF8`, `LRC_MR3_GF8`) and Sum-Rank `LRC_MR_SUMRANK` heal single failures inside one local rack with optional circular ring interleaving (`LYNX_LAYOUT_CIRCULAR_INTERLEAVED`).
 - **Schedule-bound `SHA-256` verification:** Optional Verify-Then-Commit integrity checking (`LYNX_HELPER_AND_TARGET_SHA256`) validates helper slices against trusted digests before decoding and verifies reconstructed shards before writing outputs.
 
 ## Which Profile Should I Pick?
@@ -28,7 +28,7 @@ Classical Reed–Solomon encodes each byte offset independently across drives, s
 | **6-parity, low parity-drive I/O too** | `LYNX_PROFILE_SHARED16_R6` | `6+6..18+6` | **`65%` less** (`3.50 S` on `10+6` data & parity) | Survives **any 6** losses |
 | **4-parity general storage** | `LYNX_PROFILE_CLAY_SHARED16` | `k = 6, 10, 12, 16, 20` | **`63%` less** (`5.95 S` mean on `16+4`, `<= 2` reads/drive) | Survives **any 4** losses |
 | **Wide archive (`1.25×` storage)** | `LYNX_PROFILE_TRANSPOSE_FLAT_T16` | `64+16` | **`86%` less** (`8.69 S` vs. `64 S`, `1` read/drive) | Survives **any 16** losses |
-| **Small `4 KiB+` objects / racks** | `LYNX_PROFILE_LRC_MR_SUMRANK` / `LYNX_PROFILE_LRC_CAUCHY_OPT` | e.g. `(12,2,2)`, `(16,2,4)`, `(32,4,4)` | **`50%–75%` less** (`1` read/drive inside local group) | Local group + global parities |
+| **Small `4 KiB+` objects / racks** | `LYNX_PROFILE_LRC_MR2_GF8` / `LYNX_PROFILE_LRC_MR3_GF8` / `LYNX_PROFILE_LRC_MR_SUMRANK` | e.g. `(12,2,2)`, `(20,2,3)`, `(21,3,3)`, `(16,2,4)`, `(32,4,4)` | **`50%–75%` less** (`1` read/drive inside local group) | Exact-MR local + global parities |
 
 Detailed single- and multi-failure read schedules, repair planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and integrity options live in **[docs/USAGE.md](docs/USAGE.md)**.
 

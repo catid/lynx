@@ -1789,6 +1789,14 @@ bool build_flat64_rep2_plan(
                         if (j != rp->f2) cp.pair10_sib2[s2c++] = static_cast<uint8_t>(j);
                     }
 
+                    /* XorSym Column-Pairing Invariant (Why Component-1 Offset Permutations Are Banned):
+                     * pair10_fast collapses (2*orig_p, 2*orig_p+1) plane pairs via plan->G[2*ob][2*orig_p]
+                     * and requires plan->G[g2][f1] == B && plan->G[g2][f2] == A across both components.
+                     * Permuting Flat64-R6's 4-plane component via (a + o_b) mod 4 with o = (0,2,1,3)
+                     * eliminates the 12 dual collisions at K = 24 ((192,48,24,12) -> (180,60,36,0)),
+                     * which yields 0.00% additive mean read reduction (96 == 96 component fallbacks),
+                     * increases pairs hitting >= 1 component collision by +14.3% (84 -> 96), and breaks
+                     * shared-(a,b) XorSym column pairing here. Both components must keep identical (a,b). */
                     const uint8_t A = plan->G[g1][rp->f1];
                     const uint8_t B = plan->G[g1][rp->f2];
                     const uint8_t h = static_cast<uint8_t>(A ^ B);

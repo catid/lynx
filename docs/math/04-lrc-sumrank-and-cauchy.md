@@ -1,9 +1,9 @@
-# Chapter 4: Local Repair Codes (`LRC300 MR-SumRank` & `LRC301 Cauchy`)
+# Chapter 4: Maximally Recoverable Local Repair Codes (`LRC300`, `LRC311` & `LRC312`)
 
 > **Navigation:** [5-Min Overview](../../math.md) · [Chapter Index](../../math_details.md) · [Prev: Ch. 3](03-wide-stripe-flat-t16-and-lean4.md) · [Next: Ch. 5](05-vtc-integrity-and-references.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** The excess-erasure budget $`\Delta(I) \le h`$ over augmented local groups $`H_g = D_g \cup \{L_g\}`$, the Sum-Rank Moore construction and ordered field precedence of **`LRC300` (`Profile 300`)**, the 1-byte optimal-distance Normalized Cauchy construction of **`LRC301` (`Profile 301`)**, concise MR / minimum-distance proofs with a concrete non-MR counterexample, and geometry-dependent trade-offs.
+> **What you'll learn in this chapter:** The excess-erasure budget $`\Delta(I) \le h`$ over augmented local groups $`H_g = D_g \cup \{L_g\}`$, the Sum-Rank Moore construction of **`LRC300` (`Profile 300`)**, the 1-byte $`\mathbb{F}_{2^8}`$ Exact-MR mother curves **`LRC311` (`Profile 311`, `20+2+3`)** and **`LRC312` (`Profile 312`, `21+3+3`)** (retiring legacy non-MR Cauchy `301`), column-shortening & global-puncturing MR invariance, and **`LYNX_LAYOUT_CIRCULAR_INTERLEAVED` (`layout = 8`)** full circular burst tolerance.
 
 ---
 
@@ -76,34 +76,43 @@ Undoing the invertible normalization $`W^{-1}`$ now gives a generalized Moore ma
 
 ---
 
-## 4.3 `LRC301` — Optimal-Distance Normalized Cauchy LRC (`LYNX_PROFILE_LRC_CAUCHY_OPT`)
+## 4.3 `LRC311` (`20+2+3`) & `LRC312` (`21+3+3`) — 1-Byte $`\mathbb{F}_{2^8}`$ Exact-MR Mother Curves
 
-`Profile 301` (`LYNX_PROFILE_LRC_CAUCHY_OPT`, `src/profiles/lrc/lrc_active.cpp`) keeps all global-parity arithmetic strictly inside 1-byte $`\mathbb{F}_{2^8}`$ (`0x11D`, $`\alpha = 1`$) under the exact admissibility guard
+For $`h = 3`$ global parities, Sum-Rank `LRC300` promotes arithmetic to 2-byte $`\mathbb{F}_{2^{16}}`$ ($`Q = 16, m = 4`$), whereas legacy non-MR Cauchy `301` (now retired fail-closed with `LYNX_UNSUPPORTED`) suffered singular reduced minors on `150` admissible patterns at `20+2+3` (`98` at `18+2+3`, `85` at `16+2+3`, `5` at `12+2+2`) and `856` patterns at `21+3+3`.
 
-```math
-1 \le \ell \le k, \qquad 1 \le h \le 4, \qquad k + h + 1 \le 256, \qquad k + \ell + h \le 256
-```
+**`Profile 311` (`LYNX_PROFILE_LRC_MR2_GF8 = 311`, `30 B` `.rodata`)** and **`Profile 312` (`LYNX_PROFILE_LRC_MR3_GF8 = 312`, `63 B` `.rodata`)** achieve **100% Exact Maximal Recoverability strictly inside 1-byte $`\mathbb{F}_{2^8}`$ (`0x11D`, $`\alpha = 1`$)** over Lynx's existing strip-mined `KernelTable` `VGF2P8AFFINEQB` / `VPSHUFB` / `NEON` panels (`src/profiles/lrc/lrc_active.cpp`):
 
-(ensuring $`1 \le k \le 255 - h`$ subject to $`k + \ell + h \le 256`$, so $`0 \le j \lt k \lt k + a + 1 \le 255`$, guaranteeing both $`k \ne 0`$ and $`(k + a + 1) \oplus j \ne 0`$ in $`\mathbb{F}_{2^8}`$; e.g., `(254,1,1)` is admissible), with normalized Cauchy global parity coefficients:
-
-```math
-C_{a, j} = \frac{(k + a + 1)(k \oplus j)}{k \big((k + a + 1) \oplus j\big)} \qquad (0 \le a \lt h,\;\; 0 \le j \lt k).
-```
-
-- **Optimal Distance $`d_{\min} = h + 2`$ Proof:** Any $`\le h + 1`$ erasures fall into two cases: (1) if some augmented group $`H_g`$ contains exactly `1` erasure, its local XOR equation $`L_g = \bigoplus_{i \in D_g} D_i`$ resolves that coordinate immediately and leaves $`\le h`$ erasures, which recover uniquely because every $`t \times t`$ submatrix ($`t \le h`$) of the Cauchy global check matrix is nonsingular; (2) if no touched group has a single erasure, then every touched group has $`\ge 2`$ erasures — and with total weight $`\le h + 1`$ and $`\Delta(I) \le h`$, substituting one local XOR equation per touched group eliminates $`\ge 1`$ unknown while appending the all-ones local-parity row to the normalized Cauchy global matrix yields full column rank across all $`\le h + 1`$ columns (`0` failures within distance $`h + 2`$). Conversely, erasing $`h + 2`$ positions within one group (or $`2`$ positions in one group plus $`h`$ global parities) yields excess $`\Delta = h + 1 \gt h`$, proving $`d_{\min} \le h + 2`$ and hence exact $`d_{\min} = h + 2`$.
-- **Non-MR Counterexample Above Distance $`h + 1`$:** Because `LRC301` stays in $`\mathbb{F}_{2^8}`$ without a Sum-Rank MR guarantee, patterns with $`\Delta(I) \le h`$ and weight $`\lvert I \rvert \ge h + 2`$ are tested explicitly for reduced-matrix invertibility. For example, on `(12,2,2)`, erasing $`I = \{0, 3, 8, 11\}`$ (`2` erasures in each local group, $`\Delta(I) = 2 = h`$) yields `4×4` check-matrix submatrix rank `3 / 4` (equivalently, pivot-reduced `2×2` global rank `1 / 2`, unrecoverable) on `LRC301`, whereas `LRC300` retains full rank `4 / 4` (pivot-reduced `2 / 2`).
-- **Geometry-Dependent Performance:** On `(16,2,4)` — where `LRC300` uses 2-byte $`\mathbb{F}_{2^{16}}`$ while `LRC301` stays 1-byte $`\mathbb{F}_{2^8}`$ — `LRC301` wins all `60/60` encode cells (`58.71` vs `36.12 GB/s` warm `256 KiB`; `22.81` vs `21.72 GB/s` cold `256 KiB`; `23.71` vs `20.80 GB/s` cold `1 MiB`) and all `60/60` multi-erasure decode cells (`14.42` vs `9.72 GB/s` warm `256 KiB`; `6.70` vs `5.51 GB/s` cold `256 KiB`; `6.15` vs `4.76 GB/s` cold `1 MiB`). On `(12,2,2)`, both profiles operate in 1-byte $`\mathbb{F}_{2^8}`$: `LRC300` leads on `44/66` multi-erasure decode cells (`21/66` for `LRC301`, `1` exact tie on `16 KiB` cold `AVX2` at `5.3572 GB/s`; `18.18` vs `18.11 GB/s` warm `256 KiB`, `7.08` vs `6.65 GB/s` cold `1 MiB`), while encode splits `48/66` for `LRC301`, `16/66` for `LRC300`, and `2` exact ties (`4 KiB` warm `AVX-512` at `56.4317 GB/s` and `AVX-512+GFNI` at `87.6150 GB/s`) — with `LRC300` leading warm `256 KiB` (`113.11` vs `112.10 GB/s`) and `LRC301` leading cold `256 KiB` (`29.24` vs `29.09 GB/s`).
+1. **`LRC311` (`20+2+3` Mother, $`\ell = 2,\; 1 \le h \le 3,\; 2 \le k \le 20`$):** Partitions the `20`-column mother into two 10-data local groups $`g \in \{0, 1\}`$. Group `0` uses projective curve columns $`[1,\; a_t,\; b_t]^{\mathsf{T}}`$ and Group `1` uses $`[a_t,\; b_t,\; c_t]^{\mathsf{T}}`$ ($`0 \le t \lt 10`$), so within Group `0` every local-parity-eliminated difference column has zero top coordinate $`[0,\; a_u \oplus a_v,\; b_u \oplus b_v]^{\mathsf{T}}`$ (`100%` `4`-secant-free across all $`\binom{10}{2} \binom{10}{2} = 2{,}025`$ cross-group pairs). Exhaustively certified across **all `64,401 / 64,401` MR-admissible masks** (`0` singular minors).
+2. **`LRC312` (`21+3+3` Mother, $`\ell = 3,\; 1 \le h \le 3,\; 3 \le k \le 21`$):** Partitions the `21`-column mother into three 7-data local groups $`g \in \{0, 1, 2\}`$ (`63 B` table `kMr3[3][21]`), exhaustively certified across **all `316,197 / 316,197` MR-admissible masks** (`0` singular minors across single-group triples, `2+1` split pairs/chords, and `1+1+1` three-group chords).
+3. **Exact-MR Invariance Under Shortening & Global Puncturing:**
+   - *Data shortening ($`k \lt k_{\mathrm{mother}}`$):* Assigning balanced group sizes $`s_g = \lfloor k / \ell \rfloor + [g \lt (k \bmod \ell)]`$ selects prefix slice $`t \in [0, s_g)`$ from mother group $`g`$ (`g * 10 + t` on `311`, `g * 7 + t` on `312`). Setting unused mother coordinates to zero restricts check minors to a sub-collection of certified nonsingular mother minors (covering `12+2+2`, `12+2+3`, `16+2+3`, `18+2+3` on `311`, and `10+3+3`, `15+3+3`, `18+3+3` on `312`).
+   - *Global parity puncturing ($`h \in \{1, 2\}`$):* Retaining the first $`h`$ global parity rows of an $`h = 3`$ MR-LRC is algebraically identical to permanently erasing global parities $`\{P_h, \dots, P_2\}`$ in the $`h = 3`$ code, preserving $`\Delta_{h}(I) \le h \iff \Delta_3(I \cup \{P_h, \dots, P_2\}) \le 3`$ (`0` failures across all `1,607` / `11,520` supports on `20+2+1`/`20+2+2` and `8,261` / `58,103` supports on `21+3+1`/`21+3+2`).
 
 ---
 
-## 4.4 Choosing Between `LRC300` and `LRC301`
+## 4.4 Circular Group-Interleaved Ring Layout (`LYNX_LAYOUT_CIRCULAR_INTERLEAVED = 8`)
 
-| Property | `LRC300` (`LYNX_PROFILE_LRC_MR_SUMRANK`) | `LRC301` (`LYNX_PROFILE_LRC_CAUCHY_OPT`) |
-| :--- | :--- | :--- |
-| **`LYNX_PROFILE_AUTO` Resolution** | First choice for default LRC workloads | Fallback if MR is unavailable, first choice for `LYNX_MUTABLE` |
-| **Geometries Highlighted** | `(12,2,2)`, `(16,2,4)`, `(32,4,4)` | `(12,2,2)`, `(16,2,4)` |
-| **Field Width** | 1 B (`(12,2,2)`) / 2 B (`(16,2,4)`, `(32,4,4)`) | 1 B ($`\mathbb{F}_{2^8}`$) everywhere |
-| **Maximal Recoverability ($`\Delta(I) \le h`$)** | **Guaranteed unconditionally** | Tested per pattern above $`d_{\min} - 1`$ |
-| **Silent-Corruption Healing** | `BDD` + **`LYNX_EC_AUTH_PMDS`** (locator-qualified) | `BDD` ($`2e + s \le d_{\min} - 1`$) |
-| **Data/Local-Parity Repair Cut** | `2.0×` (`12,2,2` / `16,2,4`), **`4.0×`** (`32,4,4`) | `2.0×` (`12,2,2` / `16,2,4`) |
-| **Global-Parity Repair Cut** | `1.00×` (reads all $`k`$ data shards) | `1.00×` (reads all $`k`$ data shards) |
+Under `LYNX_LAYOUT_LINEAR` (`layout = 1`), placing contiguous data shards $`D_0`$ adjacent on a physical ring allows a single contiguous burst of $`\ell + h`$ adjacent nodes to fall entirely inside $`D_0`$ ($`\Delta = \ell + h - 1 \gt h`$ for $`\ell \ge 2`$). For balanced geometries ($`\ell \mid k`$, $`g_{\mathrm{data}} = k / \ell`$), opting into **`LYNX_LAYOUT_CIRCULAR_INTERLEAVED` (`layout = 8`)** via `lynx_lrc_interleaved` maps logical shard $`i`$ to physical ring slot (`lynx_lrc_logical_to_ring_slot`, reported in `lynx_node_info().position`):
+
+```math
+\pi_{\mathrm{ring}}(i) =
+\begin{cases}
+(i \bmod g_{\mathrm{data}})\, \ell + \lfloor i / g_{\mathrm{data}} \rfloor, & 0 \le i \lt k, \\
+i, & k \le i \lt k + \ell + h.
+\end{cases}
+```
+
+Every circular window of $`w = \ell + h`$ adjacent ring slots touches all $`\ell`$ local groups (contributing at least one local parity cancellation per group, so $`\Delta(I) \le (\ell + h) - \ell = h`$), achieving **100% contiguous circular burst survival** (`21/21` on `16+2+3`, `23/23` on `18+2+3`, `25/25` on `20+2+3`, and `27/27` on `21+3+3`) with zero codec changes and fail-closed `wire_hash` binding (`LYNX_WIRE_MISMATCH` on layout mismatch).
+
+---
+
+## 4.5 Choosing Among `LRC300`, `LRC311` and `LRC312`
+
+| Property | `LRC311` (`LYNX_PROFILE_LRC_MR2_GF8`) | `LRC312` (`LYNX_PROFILE_LRC_MR3_GF8`) | `LRC300` (`LYNX_PROFILE_LRC_MR_SUMRANK`) |
+| :--- | :--- | :--- | :--- |
+| **`LYNX_PROFILE_AUTO` Priority** | Default for $`\ell = 2,\; h = 3`$ (or `LYNX_MUTABLE` $`\ell = 2, h \le 3`$) | Default for $`\ell = 3,\; h = 3`$ (or `LYNX_MUTABLE` $`\ell = 3, h \le 3`$) | Default for $`h = 4`$, $`\ell \ge 4`$, or wide $`k \gt 21`$ |
+| **Supported Geometries** | $`\ell = 2,\; 1 \le h \le 3,\; 2 \le k \le 20`$ | $`\ell = 3,\; 1 \le h \le 3,\; 3 \le k \le 21`$ | $`1 \le \ell \le k,\; 1 \le h \le 4,\; n \le 256`$ |
+| **Field Width** | **1 B ($`\mathbb{F}_{2^8}`$ `0x11D`) everywhere** | **1 B ($`\mathbb{F}_{2^8}`$ `0x11D`) everywhere** | 1 B ($`h \le 2, k_{\max} \le 15`$) / 2 B ($`\mathbb{F}_{2^{16}}`$) |
+| **Maximal Recoverability ($`\Delta(I) \le h`$)** | **100% Exact MR** (`64,401/64,401` at `20+2+3`) | **100% Exact MR** (`316,197/316,197` at `21+3+3`) | **100% Exact MR** (Sum-Rank Moore) |
+| **Silent-Corruption Healing** | `BDD` + **`LYNX_EC_AUTH_PMDS`** | `BDD` + **`LYNX_EC_AUTH_PMDS`** | `BDD` + **`LYNX_EC_AUTH_PMDS`** |
+| **Physical Ring Layout** | `LINEAR` (`1`) or `CIRCULAR_INTERLEAVED` (`8`) | `LINEAR` (`1`) or `CIRCULAR_INTERLEAVED` (`8`) | `LINEAR` (`1`) or `CIRCULAR_INTERLEAVED` (`8`, $`\ell \mid k`$) |

@@ -24,7 +24,7 @@ Enforces AGENTS.md Section 3 (Spec Fidelity, Performance Non-Regression & Releas
          - 23/23 KernelTable, 9/9 ClayKernelTable & 12/12 ClayR6KernelTable slots live (>= 1 non-#if-0 production caller; 0 retired slots)
          - 7/7 Clay-r6 ISA dispatch tables + 84/84 per-ISA kernel definitions + _mm_sfence() on NT AVX-512 streaming TUs
          - 0 banned case-insensitive 0x11B[uUlL]* literals across all C/C++ headers & sources
-         - All 4 orthogonal production profiles (101, 230, 300, 301) + additive r=6 Exact-MDS profiles (105, 106) wired,
+         - All 5 orthogonal production profiles (101, 230, 300, 311, 312) + additive r=6 Exact-MDS profiles (105, 106) wired,
            retired IDs reserved in lynx.h, 0 archived 1001..1009 challengers in src/
          - bench/competitors.lock pins cheetah_rs_ec to valid non-placeholder 0x11D SHA
          - scripts/verify_github_math.py enforces <pre lang="math"> & single-unescape checks
@@ -346,21 +346,24 @@ ACTIVE_4_PROFILES: Dict[int, str] = {
     101: "LYNX_PROFILE_CLAY_SHARED16",
     230: "LYNX_PROFILE_TRANSPOSE_FLAT_T16",
     300: "LYNX_PROFILE_LRC_MR_SUMRANK",
-    301: "LYNX_PROFILE_LRC_CAUCHY_OPT",
+    311: "LYNX_PROFILE_LRC_MR2_GF8",
+    312: "LYNX_PROFILE_LRC_MR3_GF8",
 }
 
 RETIRED_WIRE_PROFILES: Tuple[int, ...] = (
     100, 102, 103, 104, 200, 201, 202, 203, 204, 205, 210, 211, 212, 213,
-    220, 221, 222, 223, 224, 225, 231, 232, 302, 303, 304, 305, 306, 307,
+    220, 221, 222, 223, 224, 225, 231, 232, 301, 302, 303, 304, 305, 306, 307,
     308, 309, 310, 400, 401,
 )
 
 ACTIVE_2_LRC_VARIANTS: Dict[int, str] = {
     300: "LRC_VAR_P300_SUMRANK",
-    301: "LRC_VAR_P301_CAUCHY",
+    311: "LRC_VAR_P311_MR2_GF8",
+    312: "LRC_VAR_P312_MR3_GF8",
 }
 
 RETIRED_ARENA_9_CHALLENGERS: Dict[int, str] = {
+    301: "LRC_VAR_P301_CAUCHY",
     1001: "LRC_VAR_ARENA_AS_PACK4_LW",
     1002: "LRC_VAR_ARENA_AS_PACK4_RF",
     1003: "LRC_VAR_ARENA_FROB16_ONDEMAND",
@@ -1611,11 +1614,11 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
             flags=re.S,
         )
         anchor_block = anchor_m.group(0) if anchor_m else ""
-        has_active_6 = all(tok in anchor_block for tok in ("101", "105", "106", "230", "300", "301"))
+        has_active_7 = all(tok in anchor_block for tok in ("101", "105", "106", "230", "300", "311", "312"))
         has_legacy_range = "100..309" in anchor_block
-        if not (has_active_6 or has_legacy_range):
+        if not (has_active_7 or has_legacy_range):
             errors.append(
-                "AGENTS.md Repo Spec Anchor must list active Profiles '101, 105, 106, 230, 300, 301' (or range '100..309')"
+                "AGENTS.md Repo Spec Anchor must list active Profiles '101, 105, 106, 230, 300, 311, 312' (or range '100..309')"
             )
         if "0x11D" not in anchor_block:
             errors.append("AGENTS.md Repo Spec Anchor must pin primitive polynomial '0x11D'")
@@ -1693,7 +1696,7 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
             errors.append(f"{rel}: banned legacy GF(2^8) polynomial literal {m.group(0)!r} in code")
         active_by_rel[rel] = _strip_inactive_pp_blocks(nc)
 
-    # 5. Verify pruned 4 production winners (101, 230, 300, 301) are declared & live-wired,
+    # 5. Verify pruned 5 core production winners (101, 230, 300, 311, 312) are declared & live-wired,
     #    retired public enum IDs remain reserved in lynx.h for LYNX_1.0 ABI compatibility,
     #    and 0 archived Arena challengers (1001..1009) remain in src/ or include/.
     lynx_h_act = active_by_rel.get("include/lynx/lynx.h", "")
@@ -1715,7 +1718,7 @@ def check_source_repo(repo_dir: str, vfs: Optional[VirtualFS] = None) -> List[st
     public_profiles = re.findall(r"\b(LYNX_PROFILE_\w+)\s*=", lynx_h_act)
     if (set(public_profiles) != expected_profiles or len(public_profiles) != len(expected_profiles)
             or not re.search(r"\bLYNX_PROFILE_AUTO\s*=\s*0[uUlL]*\b", lynx_h_act)):
-        errors.append("Public profile enums must contain only AUTO and the six canonical active profiles")
+        errors.append("Public profile enums must contain only AUTO and the seven canonical active profiles")
     wire_source = active_by_rel.get("src/wire/lynx_wire.cpp", "")
     for rpid in RETIRED_WIRE_PROFILES:
         if not re.search(rf"\bcase\s+{rpid}[uUlL]*\s*:", wire_source):
@@ -4108,7 +4111,7 @@ def _build_synthetic_repo_vfs(
     root = _norm_p(root).rstrip("/")
     vfs[f"{root}/AGENTS.md"] = (
         "### Repo Spec Anchor\n"
-        "- **Core Invariants:** Profiles `101, 105, 106, 230, 300, 301` over `0x11D`.\n"
+        "- **Core Invariants:** Profiles `101, 105, 106, 230, 300, 311, 312` over `0x11D`.\n"
         "- **Banned Regressions:** 0 spills.\n"
         "- **Primary Floors:** 8/8 >= main.\n"
         "### Mandatory Anti-Regression Rules\n"
@@ -5898,7 +5901,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(
                 f"CHECK-SOURCE PASS: {args.check_source} "
                 "(23/23 KernelTable + 9/9 ClayKernelTable + 12/12 ClayR6KernelTable live slots, 7/7 Clay-r6 ISAs + _mm_sfence() locked, "
-                "0 retired slots/challengers, 0 banned 0x11B literals, Profiles 101/105/106/230/300/301 wired + retired IDs reserved, "
+                "0 retired slots/challengers, 0 banned 0x11B literals, Profiles 101/105/106/230/300/311/312 wired + retired IDs reserved, "
                 "cheetah_rs_ec@0x11D locked, AGENTS.md & MathJax gates verified)."
             )
 

@@ -121,9 +121,11 @@ enum {
     LYNX_BAD_STATE                 = -26
 };
 
-/* Six persistent profiles. AUTO selects a supported profile at configuration time.
+/* Seven persistent profiles (legacy non-MR 301 retired fail-closed).
  * Family 1: 101 (k = 6, 10, 12, 16, 20), 105 (6..18), 106 (6..24).
- * Family 2: 230 (64+16). Family 3: 300 (MR Sum-Rank), 301 (Cauchy).
+ * Family 2: 230 (64+16).
+ * Family 3: 300 (MR Sum-Rank), 311 (2-group GF(2^8) MR curve, k<=20, r<=3),
+ *           312 (3-group GF(2^8) coset-tagged MR curve, k<=21, r<=3).
  * 101 and 105 are reduced-subpacketization coupled-layer MDS codes.
  * Uniform single-target means are 5.95 S at 16+4 and 3.50 S at 10+6,
  * respectively, above the corresponding all-helper MSR cut-set bounds. */
@@ -135,9 +137,15 @@ enum {
     LYNX_PROFILE_FLAT64_R6 = 106,
     LYNX_PROFILE_TRANSPOSE_FLAT_T16 = 230,
     LYNX_PROFILE_LRC_MR_SUMRANK = 300,
-    LYNX_PROFILE_LRC_CAUCHY_OPT = 301
+    LYNX_PROFILE_LRC_MR2_GF8 = 311,
+    LYNX_PROFILE_LRC_MR3_GF8 = 312
 };
-enum { LYNX_LAYOUT_AUTO = 0, LYNX_LAYOUT_LINEAR = 1, LYNX_LAYOUT_SHARED_ROTATE = 7 };
+enum {
+    LYNX_LAYOUT_AUTO = 0,
+    LYNX_LAYOUT_LINEAR = 1,
+    LYNX_LAYOUT_SHARED_ROTATE = 7,
+    LYNX_LAYOUT_CIRCULAR_INTERLEAVED = 8
+};
 enum {
     LYNX_ISA_AUTO = 0, LYNX_ISA_SCALAR = 1, LYNX_ISA_SSSE3 = 2,
     LYNX_ISA_AVX2 = 3, LYNX_ISA_AVX2_GFNI = 4, LYNX_ISA_AVX512 = 5,
@@ -335,6 +343,74 @@ static inline lynx_config_t lynx_lrc(lynx_profile_t profile, uint32_t k, uint32_
                                     uint32_t r, uint64_t shard_bytes) {
     lynx_config_t c = {profile, LYNX_LAYOUT_AUTO, 0, k, r, l, shard_bytes};
     return c;
+}
+static inline lynx_config_t lynx_lrc_interleaved(lynx_profile_t profile, uint32_t k, uint32_t l,
+                                                uint32_t r, uint64_t shard_bytes) {
+    lynx_config_t c = {profile, LYNX_LAYOUT_CIRCULAR_INTERLEAVED, 0, k, r, l, shard_bytes};
+    return c;
+}
+
+/* Circular group-interleaved ring bijection for balanced (k % l == 0) MR-LRCs.
+ * Maps logical shard index [0 .. k+l+r) <-> physical circular ring slot [0 .. k+l+r)
+ * so every circular burst of length <= l + r touches all l local groups (excess <= r). */
+static inline uint32_t lynx_lrc_logical_to_ring_slot(
+    uint32_t k, uint32_t l, uint32_t r, uint32_t logical_node) {
+    if (l == 0u || r == 0u || k < l || k > LYNX_MAX_NODES || l > LYNX_MAX_NODES || r > LYNX_MAX_NODES) {
+        return UINT32_MAX;
+    }
+    const uint32_t n = k + l + r;
+    if ((k % l) != 0u || n > LYNX_MAX_NODES || logical_node >= n) {
+        return UINT32_MAX;
+    }
+    if (logical_node < k) {
+        const uint32_t g_data = k / l;
+        const uint32_t g      = logical_node / g_data;
+        const uint32_t pos    = logical_node % g_data;
+        return pos * l + g;
+    }
+    return logical_node;
+}
+
+static inline uint32_t lynx_lrc_ring_slot_to_logical(
+    uint32_t k, uint32_t l, uint32_t r, uint32_t ring_slot) {
+    if (l == 0u || r == 0u || k < l || k > LYNX_MAX_NODES || l > LYNX_MAX_NODES || r > LYNX_MAX_NODES) {
+        return UINT32_MAX;
+    }
+    const uint32_t n = k + l + r;
+    if ((k % l) != 0u || n > LYNX_MAX_NODES || ring_slot >= n) {
+        return UINT32_MAX;
+    }
+    if (ring_slot < k) {
+        const uint32_t g_data = k / l;
+        const uint32_t g      = ring_slot % l;
+        const uint32_t pos    = ring_slot / l;
+        return g * g_data + pos;
+    }
+    return ring_slot;
+}
+
+/* Involutory (self-inverse), role-preserving Flat-T16 (64+16) stripe phase rotation
+ * b' = b ^ (a * (stripe_id & 15)) over GF(16) (x^4 + x + 1 = 0x13), where data bank
+ * a = 1 + (node >> 4) in {1..4} and parity bank a = 0 (64..79 unchanged).
+ * Across any 16-stripe cycle, every pair of physical disks collides in <= 1 stripe,
+ * achieving the minimax worst-pair cycle mean of (15*16.75 + 60.625)/16 = 19.4921875 S. */
+static inline uint32_t lynx_flat_t16_logical_to_physical_slot(
+    uint32_t logical_node, uint64_t stripe_id) {
+    if (logical_node >= 80u) return UINT32_MAX;
+    if (logical_node >= 64u) return logical_node;
+    uint32_t a = 1u + (logical_node >> 4u);
+    uint32_t p = 0u;
+    for (uint32_t bit = 0u; bit < 4u; ++bit) {
+        if (((stripe_id >> bit) & 1ULL) != 0ULL) p ^= a;
+        a <<= 1u;
+        if ((a & 16u) != 0u) a ^= 0x13u;
+    }
+    return (logical_node & 0x30u) | ((logical_node & 15u) ^ (p & 15u));
+}
+
+static inline uint32_t lynx_flat_t16_physical_to_logical_slot(
+    uint32_t physical_slot, uint64_t stripe_id) {
+    return lynx_flat_t16_logical_to_physical_slot(physical_slot, stripe_id);
 }
 
 typedef struct lynx_plane_extent_t {
@@ -551,7 +627,7 @@ LYNX_API LynxResult LYNX_CALL lynx_inspect_wire(const lynx_wire_t *wire, lynx_is
 /* For a resolved profile, pad to b * ceil(max(requested_bytes, m) / b).
  * (m = min_shard_bytes, b = shard_multiple), in bytes:
  * 101 (1024,1024), 105 (2048,2048), 106 (4096,512), 230 (1024,1024),
- * 300 and 301 (64,64). For 106, subpacket_bytes is gcd(L6,L4), not b.
+ * 300, 311 and 312 (64,64). For 106, subpacket_bytes is gcd(L6,L4), not b.
  * This query does not modify the config or pad the caller's buffers. */
 LYNX_API LynxResult LYNX_CALL lynx_round_shard_bytes(
     const lynx_config_t *cfg, uint64_t requested_bytes, uint64_t *out_rounded_bytes);

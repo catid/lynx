@@ -22,7 +22,8 @@ namespace {
 
 bool is_active_variant(LrcArenaVariant v) noexcept {
     return v == LRC_VAR_P300_SUMRANK ||
-           v == LRC_VAR_P301_CAUCHY;
+           v == LRC_VAR_P311_MR2_GF8 ||
+           v == LRC_VAR_P312_MR3_GF8;
 }
 
 bool lrc_geom_valid(const LrcGeometry& geom) noexcept {
@@ -93,11 +94,11 @@ bool preflight_active_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, 
         const bool fits_q256  = (r <= 2u && max_kg <= 255u && l <= 254u);
         return fits_q16 || fits_q256;
     }
-    if (variant == LRC_VAR_P301_CAUCHY) {
-        const uint64_t k64 = k, l64 = l, r64 = r;
-        return !(l == 0u || l > LrcPlan::kGroupCapacity || r == 0u || r > 4u || k < l ||
-                 (k64 + r64 + 1u) > static_cast<uint64_t>(kLrcMaxNodes) ||
-                 (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes));
+    if (variant == LRC_VAR_P311_MR2_GF8) {
+        return (l == 2u && r >= 1u && r <= 3u && k >= 2u && k <= 20u);
+    }
+    if (variant == LRC_VAR_P312_MR3_GF8) {
+        return (l == 3u && r >= 1u && r <= 3u && k >= 3u && k <= 21u);
     }
     return false;
 }
@@ -598,7 +599,7 @@ void LYNX_CALL lrc_mt_encode_task(
             }
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
             // Dispatch on the full stripe size, even when a worker owns a short range.
-            if (plan->base_field_bits == 8u && plan->k == 16u && plan->l == 2u && plan->r == 4u &&
+            if (plan->base_field_bits == 8u && plan->k <= 16u && plan->r >= 2u && plan->r <= 4u &&
                 ctx->geom.pkt_bytes >= 65536u && (off_end - off_beg) % 256u == 0u) {
                 gf8_lrc_fused_encode_avx512_gfni(*plan, d_ptrs, l_ptrs, g_ptrs, off_end - off_beg);
                 return;

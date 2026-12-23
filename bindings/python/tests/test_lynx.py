@@ -128,8 +128,17 @@ class TestLynxBindings(unittest.TestCase):
     def test_winner_lrc300_mr_sumrank_12_2_2(self) -> None:
         self._run_winner("LRC300 MR-SumRank (12,2,2)", lynx.Config.lrc_mr(12, groups=2, globals=2, shard_bytes=4096), 0, (1, 8, 14), 3)
 
-    def test_winner_lrc301_cauchy_12_2_2(self) -> None:
-        self._run_winner("LRC301 Cauchy (12,2,2)", lynx.Config.lrc_cauchy(12, groups=2, globals=2, shard_bytes=4096), 0, (0, 7, 15), 4)
+    def test_winner_lrc311_mr2_gf8_20_2_3(self) -> None:
+        self._run_winner("LRC311 MR2-GF8 (20,2,3)", lynx.Config.lrc_mr2(20, globals=3, shard_bytes=4096, layout=lynx.Layout.CIRCULAR_INTERLEAVED), 0, (0, 1, 2, 10, 11), 4)
+        for i in range(25):
+            r = lynx.lrc_logical_to_ring_slot(20, 2, 3, i)
+            self.assertEqual(lynx.lrc_ring_slot_to_logical(20, 2, 3, r), i)
+        for i in range(80):
+            p = lynx.flat_t16_logical_to_physical_slot(i, 9)
+            self.assertEqual(lynx.flat_t16_physical_to_logical_slot(p, 9), i)
+
+    def test_winner_lrc312_mr3_gf8_21_3_3(self) -> None:
+        self._run_winner("LRC312 MR3-GF8 (21,3,3)", lynx.Config.lrc_mr3(21, globals=3, shard_bytes=4096), 0, (0, 1, 7, 8, 14, 15), 5)
 
     def test_ffi_all_25_status_codes(self) -> None:
         from lynx import _ffi
@@ -434,7 +443,7 @@ class TestLynxBindings(unittest.TestCase):
         with self.assertRaises(TypeError):
             lynx.Config.lrc_mr(12, 2, 2, 64)
         with self.assertRaises(TypeError):
-            lynx.Config.lrc_cauchy(12, 2, 2, 64)
+            lynx.Config.lrc_mr2(20, 3, 64)
         with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
             self.assertEqual(plan.plane_info(0, 0).length, 64)
             data = [bytes(make_shard(i, 64)) for i in range(12)]

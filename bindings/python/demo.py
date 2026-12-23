@@ -37,7 +37,8 @@ def main() -> None:
     demo_profile("Clay101 Shared16 (10+4)", lynx.Config.clay4(10, 65536))
     demo_profile("Cyc230 Flat-T16 (64+16)", lynx.Config.wide16(65536))
     demo_profile("LRC300 MR-SumRank (12,2,2)", lynx.Config.lrc_mr(12, groups=2, globals=2, shard_bytes=4096))
-    demo_profile("LRC301 Cauchy (12,2,2)", lynx.Config.lrc_cauchy(12, groups=2, globals=2, shard_bytes=4096))
+    demo_profile("LRC311 MR2-GF8 (20,2,3)", lynx.Config.lrc_mr2(20, globals=3, shard_bytes=4096))
+    demo_profile("LRC312 MR3-GF8 (21,3,3)", lynx.Config.lrc_mr3(21, globals=3, shard_bytes=4096))
 
 
 if __name__ == "__main__":

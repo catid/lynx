@@ -384,7 +384,7 @@ if(LYNX_BUILD_BENCHMARKS)
     endif()
 
     # ------------------------------------------------------------------------
-    # 8. Additive 10+6 Storage Shootout Probe: Lynx LRC300/301 (10,2,4) vs
+    # 8. Additive 10+6 Storage Shootout Probe: Lynx LRC300 (10,2,4) & LRC312 (10,3,3) vs
     #    Cheetah 10+6 RS vs Full 512-Bit Intel ISA-L 10+6 RS
     # ------------------------------------------------------------------------
     if(EXISTS "${_lynx_bench_dir}/adapters/bench_shootout_10plus6.cpp")

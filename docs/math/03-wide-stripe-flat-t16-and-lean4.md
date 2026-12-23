@@ -50,6 +50,22 @@ To rebuild any single failed node $`f`$ in group $`g = \mathrm{grp}(f)`$, the de
 | **Cross-group pair** (`3,000` pairs) | $`8(16) + 70(2) = 268`$ | **`268 / 16 = 16.75`** | `3.82×` (`256 / 67`) | `≤ 2` *(375 pairs: 1; 2,625: 2)* |
 | **Same-group pair** (`160` pairs) | $`33(16) + 34(13) + 11(0) = 970`$ | **`970 / 16 = 60.625`** | `1.06×` (`512 / 485`) | `≤ 1` *(33 full, 34 partial, 11 skipped)* |
 
+#### Multi-Stripe `GF(16)` Phase Rotation (`lynx_flat_t16_logical_to_physical_slot`)
+
+Under static node-to-disk assignment, the `160` same-group pairs ($`b_1 = b_2`$) read $`60.625 S`$ on every stripe. Partitioning the `80` physical disks into five 16-disk banks — parity bank $`a = 0`$ (nodes `64..79`, identity) and four data banks $`a = 1 + \lfloor d / 16 \rfloor \in \{1, 2, 3, 4\}`$ (nodes `0..63`) — the involutory placement helper `lynx_flat_t16_logical_to_physical_slot(node, stripe_id)` maps logical node $`(a, b)`$ in stripe phase $`s = \mathrm{stripe\_id} \bmod 16`$ to physical slot
+
+```math
+b_{\mathrm{phys}} = b \oplus (a \cdot s) \quad \text{in } \mathbb{F}_{2^4} \cong \mathbb{F}_2[x]/(x^4 + x + 1) \;\; (\mathtt{0x13}),
+```
+
+requiring zero wire-descriptor or parity-byte changes. Same-bank physical disk pairs ($`600`$ pairs) never share a group ($`16.75 S`$ always), while cross-bank pairs ($`2{,}560`$ pairs) satisfy $`(a_1 \oplus a_2) s = b_1 \oplus b_2`$ at a **unique** phase $`s \in \{0, \dots, 15\}`$. Across any window of $`W`$ consecutive stripes, every physical disk pair collides at most $`\lceil W / 16 \rceil`$ times, achieving the minimax worst-pair horizon mean
+
+```math
+\overline{B}_{\max}(W) = \left(16.75 + \frac{43.875 \lceil W / 16 \rceil}{W}\right) S \implies \overline{B}_{\max}(16) = \frac{15(16.75) + 60.625}{16}\, S = \frac{2495}{128}\, S = 19.4921875\, S,
+```
+
+a **`3.11×` worst-pair reduction** over static placement (`60.625 S -> 19.4921875 S`) while preserving the `18.97152 S` uniform-pair mean and single-stripe `LYNX_2.0` compatibility.
+
 ---
 
 ## 3.2 Multi-Erasure Coupled-Recurrence Nonsingularity & SIMD Solvers

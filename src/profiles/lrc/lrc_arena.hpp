@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
  *
- * lrc_arena.hpp — Track D Production LRC Engine Interface (Profiles 300 & 301).
+ * lrc_arena.hpp — Track D Production MR-LRC Engine Interface (Profiles 300, 311 & 312).
  */
 
 #ifndef LYNX_PROFILES_LRC_ARENA_HPP
@@ -18,13 +18,14 @@ namespace lrc {
 
 constexpr uint32_t kLrcPlanMagic  = 0x4C524331u; /* "LRC1" */
 constexpr uint32_t kLrcMaxNodes   = 256u;
-constexpr uint32_t kLrcMaxGroups  = 254u; /* Matches lynx_wire.cpp wide 300/301 l <= 254/251 */
+constexpr uint32_t kLrcMaxGroups  = 254u; /* Matches lynx_wire.cpp wide 300 l <= 254 */
 constexpr uint32_t kLrcMaxGlobalR = 8u;
 constexpr uint32_t kLrcMaxAlpha   = 8u;
 
 enum LrcArenaVariant : uint32_t {
     LRC_VAR_P300_SUMRANK = 300u, /* LYNX_PROFILE_LRC_MR_SUMRANK (r <= 4, GF8 / GF16) */
-    LRC_VAR_P301_CAUCHY  = 301u  /* LYNX_PROFILE_LRC_CAUCHY_OPT (r <= 4, GF8, d = r + 2) */
+    LRC_VAR_P311_MR2_GF8 = 311u, /* LYNX_PROFILE_LRC_MR2_GF8 (l=2, r<=3, k<=20 GF(2^8) Subfield Cubic MR-LRC) */
+    LRC_VAR_P312_MR3_GF8 = 312u  /* LYNX_PROFILE_LRC_MR3_GF8 (l=3, r<=3, k<=21 GF(2^8) Coset-Tagged Cubic MR-LRC) */
 };
 
 enum LrcOp : uint32_t {
@@ -48,7 +49,7 @@ struct LrcPlan {
     uint32_t        distance;         /* Minimum physical node distance d = r + 2 */
     uint64_t        caps;             /* LYNX_CAP_* flags matching lynx_wire.cpp */
     uint32_t        same_offset;      /* 1 iff alpha == 1 (LYNX_CAP_SAME_OFFSET) */
-    uint32_t        is_all_symbol;    /* 0 for 300 / 301 */
+    uint32_t        is_all_symbol;    /* 0 for 300 / 311 / 312 */
     // Each local group has at least one data node, and r >= 1.
     // Thus 2*l + 1 <= n <= 256. Keep the full plan in the 4096-byte API arena.
     static constexpr uint32_t kGroupCapacity = (kLrcMaxNodes - 1u) / 2u;
@@ -62,7 +63,7 @@ struct LrcPlan {
 
     /* Precomputed global generator coefficients (row-major [r][k]): */
     union {
-        uint8_t     c8[4][256];       /* GF(2^8) profiles: 300(h<=2, q<=16), 301 */
+        uint8_t     c8[4][256];       /* GF(2^8) profiles: 300(h<=2, q<=16), 311, 312 */
         uint16_t    c16[4][256];      /* GF(2^16) profiles: 300(h>=3 or wide q=256) */
     };
 

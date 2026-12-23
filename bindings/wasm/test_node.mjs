@@ -111,10 +111,17 @@ const paritySuites = [
     testBdd: false,
   },
   {
-    name: "LRC (16,2,4) Cauchy Opt GF(2^8)",
-    cfg: { profile: LynxProfile.LRC_CAUCHY_OPT, k: 16, l: 2, r: 4, shardBytes: 65536 },
-    erasedMulti: [2, 3, 10, 11, 17, 20],
+    name: "LRC (20,2,3) Exact-MR2 GF(2^8)",
+    cfg: { profile: LynxProfile.LRC_MR2_GF8, layout: 8, k: 20, l: 2, r: 3, shardBytes: 65536 },
+    erasedMulti: [0, 1, 2, 10, 11],
     repairSingle: 5,
+    testBdd: false,
+  },
+  {
+    name: "LRC (21,3,3) Exact-MR3 GF(2^8)",
+    cfg: { profile: LynxProfile.LRC_MR3_GF8, k: 21, l: 3, r: 3, shardBytes: 65536 },
+    erasedMulti: [0, 1, 7, 8, 14, 15],
+    repairSingle: 4,
     testBdd: false,
   },
 ];
@@ -273,9 +280,9 @@ const benchSuites = [
     iters: 100,
   },
   {
-    label: "LRC (16,2,4) Cauchy-GF8 (64 KiB, 1 MiB)",
-    cfg: { profile: LynxProfile.LRC_CAUCHY_OPT, k: 16, l: 2, r: 4, shardBytes: 65536 },
-    erased: [2, 3, 10, 11, 17, 20],
+    label: "LRC (20,2,3) Exact-MR2-GF8 (64 KiB, 1.25 MiB)",
+    cfg: { profile: LynxProfile.LRC_MR2_GF8, k: 20, l: 2, r: 3, shardBytes: 65536 },
+    erased: [0, 1, 2, 10, 11],
     repairTarget: 5,
     iters: 120,
   },

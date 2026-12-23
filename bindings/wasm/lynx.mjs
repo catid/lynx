@@ -17,14 +17,62 @@ export const LynxProfile = Object.freeze({
   FLAT64_R6: 106,
   TRANSPOSE_FLAT_T16: 230,
   LRC_MR_SUMRANK: 300,
-  LRC_CAUCHY_OPT: 301,
+  LRC_MR2_GF8: 311,
+  LRC_MR3_GF8: 312,
 });
 
 export const LynxLayout = Object.freeze({
   AUTO: 0,
   LINEAR: 1,
   SHARED_ROTATE: 7,
+  CIRCULAR_INTERLEAVED: 8,
 });
+
+export function lrcLogicalToRingSlot(k, l, r, logicalNode) {
+  const ku = k >>> 0, lu = l >>> 0, ru = r >>> 0, nu = logicalNode >>> 0;
+  const n = ku + lu + ru;
+  if (lu === 0 || ru === 0 || ku < lu || (ku % lu) !== 0 || n > 256 || nu >= n) return 0xFFFFFFFF;
+  if (nu < ku) {
+    const gData = (ku / lu) >>> 0;
+    const g = (nu / gData) >>> 0;
+    const pos = nu % gData;
+    return (pos * lu + g) >>> 0;
+  }
+  return nu;
+}
+
+export function lrcRingSlotToLogical(k, l, r, ringSlot) {
+  const ku = k >>> 0, lu = l >>> 0, ru = r >>> 0, su = ringSlot >>> 0;
+  const n = ku + lu + ru;
+  if (lu === 0 || ru === 0 || ku < lu || (ku % lu) !== 0 || n > 256 || su >= n) return 0xFFFFFFFF;
+  if (su < ku) {
+    const gData = (ku / lu) >>> 0;
+    const g = su % lu;
+    const pos = (su / lu) >>> 0;
+    return (g * gData + pos) >>> 0;
+  }
+  return su;
+}
+
+export function flatT16LogicalToPhysicalSlot(logicalNode, stripeId) {
+  const nu = logicalNode >>> 0;
+  if (nu >= 80) return 0xFFFFFFFF;
+  if (nu >= 64) return nu;
+  let a = (1 + (nu >>> 4)) >>> 0;
+  let s = Number(BigInt(stripeId) & 15n) >>> 0;
+  let p = 0;
+  for (let bit = 0; bit < 4; bit++) {
+    if ((s & 1) !== 0) p ^= a;
+    s >>>= 1;
+    a <<= 1;
+    if ((a & 16) !== 0) a ^= 0x13;
+  }
+  return ((nu & 0x30) | ((nu & 15) ^ (p & 15))) >>> 0;
+}
+
+export function flatT16PhysicalToLogicalSlot(physicalSlot, stripeId) {
+  return flatT16LogicalToPhysicalSlot(physicalSlot, stripeId);
+}
 
 export const LynxIsa = Object.freeze({
   AUTO: 0,

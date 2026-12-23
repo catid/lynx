@@ -12,9 +12,9 @@ go run ./cmd/demo
 
 Set `LYNX_SRC_DIR` to select the source tree. To use an existing build, supply `-tags lynx_custom_cgo`, `CGO_CFLAGS` and `CGO_LDFLAGS`.
 
-Choose `Clay4Config`, `Shared6Config`, `Flat6Config`, `Wide16Config`, `LrcMRConfig`, or `LrcCauchyConfig`. Use `cfg.RoundShardBytes(requested)` and `plan.PlaneInfo(node, plane)` to query geometry.
+Choose `Clay4Config`, `Shared6Config`, `Flat6Config`, `Wide16Config`, `LrcMRConfig`, `LrcMR2Config`, or `LrcMR3Config`. Use `cfg.RoundShardBytes(requested)` and `plan.PlaneInfo(node, plane)` to query geometry.
 
-The six production profiles use these byte grids `(minimum, multiple)`. Clay4 (101) and Wide16 (230) use `(1024, 1024)`, Shared6 (105) uses `(2048, 2048)`, Flat6 (106) uses `(4096, 512)`, and both LRCs (300, 301) use `(64, 64)`. Pad to $`b\lceil\max(S_{\mathrm{req}},m)/b\rceil`$ for minimum $`m`$ and multiple $`b`$. Flat6 reports $`\gcd(L_6,L_4)`$ as its plane quantum. [Shard sizing](../../docs/math/01-distributed-storage-repair-io.md) explains padding and Flat6 plane sizes.
+The seven production profiles use these byte grids `(minimum, multiple)`. Clay4 (101) and Wide16 (230) use `(1024, 1024)`, Shared6 (105) uses `(2048, 2048)`, Flat6 (106) uses `(4096, 512)`, and the three MR-LRCs (300, 311, 312) use `(64, 64)`. Pad to $`b\lceil\max(S_{\mathrm{req}},m)/b\rceil`$ for minimum $`m`$ and multiple $`b`$. Flat6 reports $`\gcd(L_6,L_4)`$ as its plane quantum. [Shard sizing](../../docs/math/01-distributed-storage-repair-io.md) explains padding and Flat6 plane sizes.
 
 `StripeAuth` expects a V2 stripe digest. Recompute older roots from the ordered data shards. The [C integrity schemes](../../docs/math/05-vtc-integrity-and-references.md) include helper and target leaves for partial repairs. The high-level repair methods use trusted inputs.
 

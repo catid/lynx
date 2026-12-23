@@ -17,9 +17,9 @@ MAX_RADIUS = _ffi.LYNX_EC_MAX_RADIUS
 
 
 class Profile(IntEnum):
-    """Six production profiles use byte grids (minimum m, multiple b).
+    """Seven production profiles use byte grids (minimum m, multiple b).
     101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
-    300 and 301 (64, 64). Pad to b * ceil(max(requested, m) / b).
+    and 300, 311, 312 (64, 64). Pad to b * ceil(max(requested, m) / b).
     For Flat64 (106) the plane quantum is gcd(L6, L4).
     Clay101 (k = 6, 10, 12, 16, 20) and Shared16 R6 use reduced-subpacketization
     coupled-layer MDS. Uniform single-target reads average 5.95 S at 16+4
@@ -32,7 +32,8 @@ class Profile(IntEnum):
     FLAT64_R6 = 106
     TRANSPOSE_FLAT_T16 = 230
     LRC_MR_SUMRANK = 300
-    LRC_CAUCHY_OPT = 301
+    LRC_MR2_GF8 = 311
+    LRC_MR3_GF8 = 312
 
 
 class IntegrityScheme(IntEnum):
@@ -47,6 +48,49 @@ class Layout(IntEnum):
     AUTO = 0
     LINEAR = 1
     SHARED_ROTATE = 7
+    CIRCULAR_INTERLEAVED = 8
+
+
+def lrc_logical_to_ring_slot(k: int, l: int, r: int, logical_node: int) -> int:
+    n = k + l + r
+    if l <= 0 or r <= 0 or k < l or (k % l) != 0 or n > 256 or logical_node < 0 or logical_node >= n:
+        raise ValueError("invalid balanced LRC ring parameters")
+    if logical_node < k:
+        g_data = k // l
+        return (logical_node % g_data) * l + (logical_node // g_data)
+    return logical_node
+
+
+def lrc_ring_slot_to_logical(k: int, l: int, r: int, ring_slot: int) -> int:
+    n = k + l + r
+    if l <= 0 or r <= 0 or k < l or (k % l) != 0 or n > 256 or ring_slot < 0 or ring_slot >= n:
+        raise ValueError("invalid balanced LRC ring parameters")
+    if ring_slot < k:
+        g_data = k // l
+        return (ring_slot % l) * g_data + (ring_slot // l)
+    return ring_slot
+
+
+def flat_t16_logical_to_physical_slot(logical_node: int, stripe_id: int) -> int:
+    if logical_node < 0 or logical_node >= 80 or stripe_id < 0:
+        raise ValueError("invalid Flat-T16 node or stripe_id")
+    if logical_node >= 64:
+        return logical_node
+    a = 1 + (logical_node >> 4)
+    s = stripe_id & 15
+    p = 0
+    for _ in range(4):
+        if s & 1:
+            p ^= a
+        s >>= 1
+        a <<= 1
+        if a & 16:
+            a ^= 0x13
+    return (logical_node & 0x30) | ((logical_node & 15) ^ (p & 15))
+
+
+def flat_t16_physical_to_logical_slot(physical_slot: int, stripe_id: int) -> int:
+    return flat_t16_logical_to_physical_slot(physical_slot, stripe_id)
 
 
 class Isa(IntEnum):
@@ -160,12 +204,16 @@ class Config:
         return cls(Profile.TRANSPOSE_FLAT_T16, 64, 16, 0, shard_bytes)
 
     @classmethod
-    def lrc_mr(cls, k: int, *, groups: int, globals: int, shard_bytes: int) -> Config:
-        return cls(Profile.LRC_MR_SUMRANK, k, globals, groups, shard_bytes)
+    def lrc_mr(cls, k: int, *, groups: int, globals: int, shard_bytes: int, layout: Layout = Layout.AUTO) -> Config:
+        return cls(Profile.LRC_MR_SUMRANK, k, globals, groups, shard_bytes, layout)
 
     @classmethod
-    def lrc_cauchy(cls, k: int, *, groups: int, globals: int, shard_bytes: int) -> Config:
-        return cls(Profile.LRC_CAUCHY_OPT, k, globals, groups, shard_bytes)
+    def lrc_mr2(cls, k: int, *, globals: int = 3, shard_bytes: int, layout: Layout = Layout.AUTO) -> Config:
+        return cls(Profile.LRC_MR2_GF8, k, globals, 2, shard_bytes, layout)
+
+    @classmethod
+    def lrc_mr3(cls, k: int, *, globals: int = 3, shard_bytes: int, layout: Layout = Layout.AUTO) -> Config:
+        return cls(Profile.LRC_MR3_GF8, k, globals, 3, shard_bytes, layout)
 
     def _to_c(self) -> _ffi.LynxConfig:
         return _ffi.LynxConfig(

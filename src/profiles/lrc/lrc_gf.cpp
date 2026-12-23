@@ -286,10 +286,19 @@ bool lrc_plan_valid(const LrcPlan* plan) noexcept {
             }
             break;
         }
-        case LRC_VAR_P301_CAUCHY: {
-            const uint64_t kr1 = static_cast<uint64_t>(plan->k) + static_cast<uint64_t>(plan->r) + 1u;
-            if (plan->alpha != 1u || plan->is_all_symbol != 0u || plan->r > 4u || plan->k < plan->l ||
-                kr1 > static_cast<uint64_t>(kLrcMaxNodes) ||
+        case LRC_VAR_P311_MR2_GF8: {
+            if (plan->alpha != 1u || plan->is_all_symbol != 0u ||
+                plan->l != 2u || plan->r == 0u || plan->r > 3u ||
+                plan->k < 2u || plan->k > 20u ||
+                plan->base_field_bits != 8u || plan->symbol_bytes != 1u) {
+                return false;
+            }
+            break;
+        }
+        case LRC_VAR_P312_MR3_GF8: {
+            if (plan->alpha != 1u || plan->is_all_symbol != 0u ||
+                plan->l != 3u || plan->r == 0u || plan->r > 3u ||
+                plan->k < 3u || plan->k > 21u ||
                 plan->base_field_bits != 8u || plan->symbol_bytes != 1u) {
                 return false;
             }

@@ -240,7 +240,10 @@ void test_suite1_profile300() {
         LrcPlan fused;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 11u, 2u, r, nullptr, &fused) == LYNX_SUCCESS);
         verify_multi_isa_encode_and_decode(fused, 16384u, {13u}, 1220u + r);
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, r, nullptr, &fused) == LYNX_SUCCESS);
+    }
+    for (uint32_t r : {2u, 3u}) {
+        LrcPlan fused;
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 16u, 2u, r, nullptr, &fused) == LYNX_SUCCESS);
         verify_multi_isa_encode_and_decode(fused, 8192u, {0u}, 1320u + r);
         verify_multi_isa_encode_and_decode(fused, 64u, {0u}, 1340u + r);
     }
@@ -266,29 +269,30 @@ void test_suite1_profile300() {
 /* ========================================================================== */
 
 void test_suite2_profile301_and_retired() {
-    std::printf("[2/6] Testing Profile 301 (Cauchy Opt-Dist) & retired LRC variant rejection...\n");
+    std::printf("[2/6] Testing Profiles 311/312 (Exact-MR GF(2^8)) & retired LRC variant rejection (incl. 301)...\n");
     {
-        LrcPlan p301;
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, nullptr, &p301) == LYNX_SUCCESS);
-        CHECK(p301.distance == 6u);
-        verify_multi_isa_encode_and_decode(p301, 256u, {1u, 4u, 9u, 12u, 18u}, 2001u);
+        LrcPlan p311_20, p311_12, p312_21;
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 20u, 2u, 3u, nullptr, &p311_20) == LYNX_SUCCESS);
+        CHECK(p311_20.distance == 5u);
+        verify_multi_isa_encode_and_decode(p311_20, 256u, {0u, 1u, 2u, 10u, 11u}, 2001u);
 
-        LrcPlan p301_12;
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 12u, 2u, 2u, nullptr, &p301_12) == LYNX_SUCCESS);
-        CHECK(p301_12.distance == 4u);
-        verify_multi_isa_encode_and_decode(p301_12, 256u, {0u, 1u, 6u, 13u}, 2002u);
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 12u, 2u, 2u, nullptr, &p311_12) == LYNX_SUCCESS);
+        CHECK(p311_12.distance == 4u);
+        verify_multi_isa_encode_and_decode(p311_12, 256u, {0u, 1u, 6u, 13u}, 2002u);
 
-        /* Exceeding global excess > r must fail with LYNX_UNCORRECTABLE */
-        const uint32_t bad_er[6] = {0u, 1u, 2u, 3u, 8u, 9u}; /* excess 3 + 1 = 4 <= 4? Wait: 4 in g0 (exc 3) + 2 in g1 (exc 1) = 4; add 10 -> exc 5! */
-        const uint32_t over_er[7] = {0u, 1u, 2u, 3u, 8u, 9u, 10u};
-        (void)bad_er;
+        CHECK(lrc_plan_init(LRC_VAR_P312_MR3_GF8, 21u, 3u, 3u, nullptr, &p312_21) == LYNX_SUCCESS);
+        CHECK(p312_21.distance == 5u);
+        verify_multi_isa_encode_and_decode(p312_21, 256u, {0u, 1u, 7u, 8u, 14u, 15u}, 2003u);
+
+        /* Exceeding global excess > r=3 must fail with LYNX_UNCORRECTABLE */
+        const uint32_t over_er[6] = {0u, 1u, 2u, 3u, 10u, 11u}; /* excess 3 + 1 = 4 > r = 3 */
         LrcRepairPlan rp;
-        CHECK(lrc_plan_repair(&p301, over_er, 7u, &rp) == LYNX_UNCORRECTABLE);
+        CHECK(lrc_plan_repair(&p311_20, over_er, 6u, &rp) == LYNX_UNCORRECTABLE);
     }
 
-    /* All retired v1.0 variants (305, 308, 309) and arena challengers (1001..1009) return LYNX_UNSUPPORTED */
+    /* All retired variants (incl. 301..310) and arena challengers (1001..1009) return LYNX_UNSUPPORTED */
     static const uint32_t kRetiredVariants[] = {
-        305u, 308u, 309u,
+        301u, 302u, 303u, 304u, 305u, 306u, 307u, 308u, 309u, 310u,
         1001u, 1002u, 1003u, 1004u, 1005u, 1006u, 1007u, 1008u, 1009u
     };
     for (std::size_t i = 0u; i < sizeof(kRetiredVariants) / sizeof(kRetiredVariants[0]); ++i) {
@@ -533,19 +537,19 @@ void test_suite7_e15_security_gate() {
         CHECK(ok_49 == 49u);
     }
 
-    /* 7.6 Profile 301 (16+2+4, d=6): Clean stripe (syndrome == 0) + mixed (e=2, s=1) BDD locate-only & heal */
+    /* 7.6 Profile 311 (20+2+3, d=5): Clean stripe + mixed (e=2, s=1) AUTH_PMDS locate-only & heal */
     {
-        LrcPlan p301;
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, &wh, &p301) == LYNX_SUCCESS);
+        LrcPlan p311;
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 20u, 2u, 3u, &wh, &p311) == LYNX_SUCCESS);
         const std::size_t sb = 64u;
         StripeBuf clean;
-        clean.init(p301, sb, 7301u);
-        const lynx_integrity_t auth = make_stripe_auth(p301, clean, 301u, 9u);
-        std::vector<uint8_t> ws(lrc_workspace_bytes(&p301, LRC_OP_LOCATE_EC, sb), 0u);
+        clean.init(p311, sb, 7311u);
+        const lynx_integrity_t auth = make_stripe_auth(p311, clean, 311u, 9u);
+        std::vector<uint8_t> ws(lrc_workspace_bytes(&p311, LRC_OP_LOCATE_EC, sb), 0u);
 
         std::vector<std::vector<uint8_t>> clean_copy = clean.shards;
-        std::vector<lynx_rw_t> rw_clean(22u);
-        for (uint32_t i = 0u; i < 22u; ++i) { rw_clean[i] = {clean_copy[i].data(), sb}; }
+        std::vector<lynx_rw_t> rw_clean(25u);
+        for (uint32_t i = 0u; i < 25u; ++i) { rw_clean[i] = {clean_copy[i].data(), sb}; }
         lynx_ec_request_t ec_b, ec_p;
         std::memset(&ec_b, 0, sizeof(ec_b));
         ec_b.mode        = LYNX_EC_BOUNDED_DISTANCE;
@@ -555,37 +559,35 @@ void test_suite7_e15_security_gate() {
         ec_p.error_budget = LYNX_EC_MAX_RADIUS;
         lynx_ec_result_t rep_c;
         std::memset(&rep_c, 0, sizeof(rep_c));
-        CHECK(lrc_locate_and_correct(&p301, nullptr, &ec_b, &auth, nullptr, 0u, rw_clean.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_SUCCESS);
+        CHECK(lrc_locate_and_correct(&p311, nullptr, &ec_b, &auth, nullptr, 0u, rw_clean.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_SUCCESS);
         CHECK(rep_c.errors == 0u && rep_c.erasures == 0u && rep_c.authenticated == 1u);
-        /* LYNX_EC_AUTH_PMDS withheld on non-PMDS 301 -> MUST return LYNX_UNSUPPORTED! */
-        CHECK(lrc_locate_and_correct(&p301, nullptr, &ec_p, &auth, nullptr, 0u, rw_clean.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_UNSUPPORTED);
+        CHECK(lrc_locate_and_correct(&p311, nullptr, &ec_p, &auth, nullptr, 0u, rw_clean.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_SUCCESS);
+        CHECK(rep_c.errors == 0u && rep_c.erasures == 0u && rep_c.authenticated == 1u);
 
-        /* Mixed (e = 2, s = 1) BDD on d = 6 (2*2 + 1 = 5 <= d - 1): locate-only first, then heal! */
+        /* Mixed (e = 2, s = 1) AUTH_PMDS on 20+2+3 (excess 1 <= r - 1 = 2): locate-only first, then heal! */
         std::vector<std::vector<uint8_t>> mix = clean.shards;
         const uint32_t er_s1 = 0u;
-        std::memset(mix[er_s1].data(), 0xEE, sb); /* erased garbage */
+        std::memset(mix[er_s1].data(), 0xEE, sb); /* erased garbage in group 0 */
         mix[3][4]  ^= 0x29u;
-        mix[11][4] ^= 0xA4u;
+        mix[12][4] ^= 0xA4u;
         const auto mix_snap = mix;
-        std::vector<lynx_rw_t> rw_mix(22u);
-        for (uint32_t i = 0u; i < 22u; ++i) { rw_mix[i] = {mix[i].data(), sb}; }
-        /* Locate-only (apply_correction == false): MUST succeed with auth AND leave caller untouched! */
-        CHECK(lrc_locate_and_correct(&p301, nullptr, &ec_b, &auth, &er_s1, 1u, rw_mix.data(), sb, &rep_c, false, ws.data(), ws.size()) == LYNX_SUCCESS);
+        std::vector<lynx_rw_t> rw_mix(25u);
+        for (uint32_t i = 0u; i < 25u; ++i) { rw_mix[i] = {mix[i].data(), sb}; }
+        CHECK(lrc_locate_and_correct(&p311, nullptr, &ec_p, &auth, &er_s1, 1u, rw_mix.data(), sb, &rep_c, false, ws.data(), ws.size()) == LYNX_SUCCESS);
         CHECK(rep_c.errors == 2u && rep_c.erasures == 1u && rep_c.authenticated == 1u);
         CHECK(mix == mix_snap);
-        /* Now apply_correction == true: MUST restore all 22 shards bit-identically! */
-        CHECK(lrc_locate_and_correct(&p301, nullptr, &ec_b, &auth, &er_s1, 1u, rw_mix.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_SUCCESS);
+        CHECK(lrc_locate_and_correct(&p311, nullptr, &ec_p, &auth, &er_s1, 1u, rw_mix.data(), sb, &rep_c, true, ws.data(), ws.size()) == LYNX_SUCCESS);
         CHECK(rep_c.errors == 2u && rep_c.erasures == 1u && rep_c.authenticated == 1u);
         CHECK(mix == clean.shards);
     }
 
     /* 7.7 R2 EC Completeness & Security Gate Regressions ([D-R1-A63-P0-3, P1-1, P1-2, P1-3]) */
     {
-        /* (a) AUTH_PMDS strictly rejected on non-PMDS 301; unseeded wire_hash rejected */
+        /* (a) Unseeded wire_hash rejected on 300 & 311 */
         LrcPlan p301_s, p300_unseeded, p301_unseeded;
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, &wh, &p301_s) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 16u, 2u, 3u, &wh, &p301_s) == LYNX_SUCCESS);
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 12u, 2u, 2u, nullptr, &p300_unseeded) == LYNX_SUCCESS);
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, nullptr, &p301_unseeded) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 16u, 2u, 3u, nullptr, &p301_unseeded) == LYNX_SUCCESS);
 
         lynx_integrity_t dummy_auth;
         std::memset(&dummy_auth, 0, sizeof(dummy_auth));
@@ -600,7 +602,7 @@ void test_suite7_e15_security_gate() {
         ec_bdd.mode = LYNX_EC_BOUNDED_DISTANCE;
         ec_bdd.error_budget = LYNX_EC_MAX_RADIUS;
 
-        CHECK(lrc_locate_and_correct(&p301_s, nullptr, &ec_pmds, &dummy_auth, nullptr, 0u, nullptr, 64u, nullptr, true, nullptr, 0u) == LYNX_UNSUPPORTED);
+        CHECK(lrc_locate_and_correct(&p301_s, nullptr, &ec_pmds, &dummy_auth, nullptr, 0u, nullptr, 64u, nullptr, true, nullptr, 0u) == LYNX_INVALID_ARGUMENT);
 
         /* [D-R2-P1-5]: Genuine valid shards/workspace/report + auth over zero wire_hash:
          * unseeded plan MUST reject with LYNX_INVALID_ARGUMENT vs seeded plan returning LYNX_SUCCESS! */
@@ -991,7 +993,7 @@ void test_suite7_e15_security_gate() {
 void test_suite8_api_negative() {
     std::printf("[4/6] Testing API boundaries, overlap detection, workspace checks & zero-mutation...\n");
     LrcPlan plan;
-    CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, nullptr, &plan) == LYNX_SUCCESS);
+    CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 16u, 2u, 4u, nullptr, &plan) == LYNX_SUCCESS);
     const std::size_t sb = 64u;
     StripeBuf st;
     st.init(plan, sb, 8001u);
@@ -1054,7 +1056,7 @@ void test_suite8_api_negative() {
     lynx_hash_t wh8;
     for (uint32_t i = 0u; i < 32u; ++i) { wh8.bytes[i] = static_cast<uint8_t>(0x80u + i); }
     LrcPlan plan_seeded;
-    CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, &wh8, &plan_seeded) == LYNX_SUCCESS);
+    CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 16u, 2u, 4u, &wh8, &plan_seeded) == LYNX_SUCCESS);
     const lynx_integrity_t auth_s = make_stripe_auth(plan_seeded, st, 1u, 1u);
     CHECK(lrc_locate_and_correct(&plan_seeded, nullptr, &ok_ec, &auth_s, nullptr, 0u, rw22.data(), huge_sb, nullptr, true, ws.data(), ws.size()) == LYNX_INVALID_SIZE);
 
@@ -1062,20 +1064,19 @@ void test_suite8_api_negative() {
     {
         LrcPlan bad_p;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 0xFFFFFFFFu, 2u, 1u, nullptr, &bad_p) == LYNX_INVALID_GEOMETRY);
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 0xFFFFFFFEu, 1u, 1u, nullptr, &bad_p) == LYNX_INVALID_GEOMETRY);
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 0xFFFFFFFEu, 2u, 1u, nullptr, &bad_p) == LYNX_INVALID_GEOMETRY);
+        CHECK(lrc_plan_init(LRC_VAR_P312_MR3_GF8, 0xFFFFFFFEu, 3u, 1u, nullptr, &bad_p) == LYNX_INVALID_GEOMETRY);
 
-        // The maximum group count is reached at 127 data + 127 local + 2 global.
-        for (auto variant : {LRC_VAR_P300_SUMRANK, LRC_VAR_P301_CAUCHY}) {
-            CHECK(lrc_plan_init(variant, 127u, 127u, 2u, &wh8, &bad_p) == LYNX_SUCCESS);
-            CHECK(bad_p.group_sizes[126u] == 1u && bad_p.group_starts[126u] == 126u);
-            CHECK(lrc_plan_init(variant, 128u, 128u, 1u, &wh8, &bad_p) == LYNX_INVALID_GEOMETRY);
-        }
+        // Profile 300 maximum group count is reached at 127 data + 127 local + 2 global; 311/312 enforce l==2/3 & k<=20/21.
+        CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 127u, 127u, 2u, &wh8, &bad_p) == LYNX_SUCCESS);
+        CHECK(bad_p.group_sizes[126u] == 1u && bad_p.group_starts[126u] == 126u);
+        CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 128u, 128u, 1u, &wh8, &bad_p) == LYNX_INVALID_GEOMETRY);
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 21u, 2u, 3u, &wh8, &bad_p) == LYNX_INVALID_GEOMETRY);
+        CHECK(lrc_plan_init(LRC_VAR_P312_MR3_GF8, 22u, 3u, 3u, &wh8, &bad_p) == LYNX_INVALID_GEOMETRY);
 
-        LrcPlan wide300, wide301;
+        LrcPlan wide300;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 34u, 17u, 2u, &wh8, &wide300) == LYNX_SUCCESS);
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 34u, 17u, 2u, &wh8, &wide301) == LYNX_SUCCESS);
         verify_multi_isa_encode_and_decode(wide300, 64u, {0u, 1u, 20u, 51u}, 8100u);
-        verify_multi_isa_encode_and_decode(wide301, 64u, {0u, 1u, 20u}, 8101u);
 
         /* Wide 300 (34,17,2) e=2 AUTH_PMDS */
         StripeBuf w300_st;
@@ -1136,29 +1137,29 @@ void test_suite8_api_negative() {
         LrcRepairPlan rp_over;
         CHECK(lrc_plan_repair(&plan, over7, 7u, &rp_over) == LYNX_UNCORRECTABLE);
 
-        /* P301 (16, 2, 4) pair {0, 1}: reads minimal 16S (1 global helper, not 4!) & None-poisoned repair succeeds */
-        LrcPlan p301_16;
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY, 16u, 2u, 4u, nullptr, &p301_16) == LYNX_SUCCESS);
-        const uint32_t er301[2] = {0u, 1u};
-        LrcRepairPlan rp301;
-        CHECK(lrc_plan_repair(&p301_16, er301, 2u, &rp301) == LYNX_SUCCESS);
-        CHECK(rp301.packets_read == 16u);
-        uint32_t p301_glob_helpers = 0u;
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            p301_glob_helpers += (rp301.helper_mask[18u + j] != 0u) ? 1u : 0u;
+        /* P311 (16, 2, 3) pair {0, 1}: reads minimal 16S (1 global helper, not 3!) & nullptr-poisoned repair succeeds */
+        LrcPlan p311_16;
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 16u, 2u, 3u, nullptr, &p311_16) == LYNX_SUCCESS);
+        const uint32_t er311[2] = {0u, 1u};
+        LrcRepairPlan rp311;
+        CHECK(lrc_plan_repair(&p311_16, er311, 2u, &rp311) == LYNX_SUCCESS);
+        CHECK(rp311.packets_read == 16u);
+        uint32_t p311_glob_helpers = 0u;
+        for (uint32_t j = 0u; j < 3u; ++j) {
+            p311_glob_helpers += (rp311.helper_mask[18u + j] != 0u) ? 1u : 0u;
         }
-        CHECK(p301_glob_helpers == 1u);
-        StripeBuf s301;
-        s301.init(p301_16, 64u, 8110u);
-        const uint8_t* hp301[22]{};
-        for (uint32_t nd = 0u; nd < 22u; ++nd) {
-            if (rp301.helper_mask[nd] != 0u) { hp301[nd] = s301.shards[nd].data(); }
+        CHECK(p311_glob_helpers == 1u);
+        StripeBuf s311;
+        s311.init(p311_16, 64u, 8110u);
+        const uint8_t* hp311[21]{};
+        for (uint32_t nd = 0u; nd < 21u; ++nd) {
+            if (rp311.helper_mask[nd] != 0u) { hp311[nd] = s311.shards[nd].data(); }
         }
         std::vector<uint8_t> rec0(64u, 0u), rec1(64u, 0u);
-        uint8_t* outs301[2] = {rec0.data(), rec1.data()};
-        std::vector<uint8_t> ws301(lrc_workspace_bytes(&p301_16, LRC_OP_REPAIR_SUBPKT, 64u), 0u);
-        CHECK(lrc_repair_subpackets(&p301_16, nullptr, er301, 2u, hp301, outs301, 64u, ws301.data(), ws301.size()) == LYNX_SUCCESS);
-        CHECK(rec0 == s301.shards[0] && rec1 == s301.shards[1]);
+        uint8_t* outs311[2] = {rec0.data(), rec1.data()};
+        std::vector<uint8_t> ws311(lrc_workspace_bytes(&p311_16, LRC_OP_REPAIR_SUBPKT, 64u), 0u);
+        CHECK(lrc_repair_subpackets(&p311_16, nullptr, er311, 2u, hp311, outs311, 64u, ws311.data(), ws311.size()) == LYNX_SUCCESS);
+        CHECK(rec0 == s311.shards[0] && rec1 == s311.shards[1]);
 
         /* Order-invariant remote_packets_read across 301 & 300 */
         LrcRepairPlan rp_a, rp_b;
@@ -1239,8 +1240,9 @@ void test_suite9_cycle1_edge_coverage() {
             {LRC_VAR_P300_SUMRANK, 12u, 2u, 2u, 33024u, {0u}, {0u, 1u}, {0u, 1u, 6u, 13u}},
             {LRC_VAR_P300_SUMRANK, 16u, 2u, 4u, 33024u, {2u}, {0u, 1u}, {0u, 1u, 8u, 9u, 18u}},
             {LRC_VAR_P300_SUMRANK, 32u, 4u, 4u, 16512u, {5u}, {0u, 1u}, {0u, 1u, 2u, 8u, 9u, 10u}},
-            {LRC_VAR_P301_CAUCHY,  12u, 2u, 2u, 33024u, {0u}, {0u, 1u}, {0u, 1u, 6u, 13u}},
-            {LRC_VAR_P301_CAUCHY,  16u, 2u, 4u, 33024u, {3u}, {0u, 1u}, {0u, 1u, 8u, 9u, 18u}}
+            {LRC_VAR_P311_MR2_GF8, 12u, 2u, 2u, 33024u, {0u}, {0u, 1u}, {0u, 1u, 6u, 13u}},
+            {LRC_VAR_P311_MR2_GF8, 20u, 2u, 3u, 33024u, {3u}, {0u, 1u}, {0u, 1u, 2u, 10u, 11u}},
+            {LRC_VAR_P312_MR3_GF8, 21u, 3u, 3u, 33024u, {4u}, {0u, 1u}, {0u, 1u, 7u, 8u, 14u, 15u}}
         };
         for (std::size_t i = 0u; i < sizeof(cfgs) / sizeof(cfgs[0]); ++i) {
             LrcPlan plan;
@@ -1253,13 +1255,13 @@ void test_suite9_cycle1_edge_coverage() {
 
     /* Separate-allocation per-subpacket standalone global repair (strict C++20 provenance / ASan redzone guard!) */
     {
-        LrcPlan p300, p301;
+        LrcPlan p300, p311;
         CHECK(lrc_plan_init(LRC_VAR_P300_SUMRANK, 32u, 4u, 4u, nullptr, &p300) == LYNX_SUCCESS);
-        CHECK(lrc_plan_init(LRC_VAR_P301_CAUCHY,  16u, 2u, 4u, nullptr, &p301) == LYNX_SUCCESS);
+        CHECK(lrc_plan_init(LRC_VAR_P311_MR2_GF8, 20u, 2u, 3u, nullptr, &p311) == LYNX_SUCCESS);
         const std::vector<lynx_isa_t> isas = supported_host_isas();
-        const LrcPlan* sep_plans[2] = {&p300, &p301};
+        const LrcPlan* sep_plans[2] = {&p300, &p311};
         const std::size_t sep_sbs[2] = {16512u, 16512u};
-        const uint32_t sep_globs[2][2] = {{36u, 39u}, {18u, 21u}};
+        const uint32_t sep_globs[2][2] = {{36u, 39u}, {22u, 24u}};
         for (std::size_t pi = 0u; pi < 2u; ++pi) {
             const LrcPlan& sp = *sep_plans[pi];
             const std::size_t sb = sep_sbs[pi];
@@ -1537,6 +1539,6 @@ int main() {
     test_suite9_cycle1_edge_coverage();
     test_suite11_wide_mixed_e3_pmds();
     test_suite12_palomar_splat_block3a();
-    std::printf("ALL TRACK D (Profiles 300 & 301 + E-15 Security Gate + Wide-E3) TESTS PASSED (%u assertions verified)!\n", g_checks);
+    std::printf("ALL TRACK D (Profiles 300, 311 & 312 + E-15 Security Gate + Wide-E3) TESTS PASSED (%u assertions verified)!\n", g_checks);
     return 0;
 }

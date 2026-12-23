@@ -154,8 +154,26 @@ inline lynx_config_t shared6(uint32_t k, uint64_t bytes, LynxLayout layout = LYN
 }
 inline lynx_config_t flat6(uint32_t k, uint64_t bytes) noexcept { return lynx_flat6(k, bytes); }
 inline lynx_config_t wide16(uint64_t bytes) noexcept { return lynx_wide16(bytes); }
-inline lynx_config_t lrc(lynx_profile_t profile, uint32_t k, uint32_t l, uint32_t r, uint64_t bytes) noexcept {
-    return lynx_lrc(profile, k, l, r, bytes);
+inline lynx_config_t lrc(lynx_profile_t profile, uint32_t k, uint32_t l, uint32_t r, uint64_t bytes,
+                         LynxLayout layout = LYNX_LAYOUT_AUTO) noexcept {
+    auto c = lynx_lrc(profile, k, l, r, bytes);
+    c.layout = layout;
+    return c;
+}
+inline lynx_config_t lrc_interleaved(lynx_profile_t profile, uint32_t k, uint32_t l, uint32_t r, uint64_t bytes) noexcept {
+    return lynx_lrc_interleaved(profile, k, l, r, bytes);
+}
+[[nodiscard]] inline uint32_t lrc_logical_to_ring_slot(uint32_t k, uint32_t l, uint32_t r, uint32_t logical_node) noexcept {
+    return lynx_lrc_logical_to_ring_slot(k, l, r, logical_node);
+}
+[[nodiscard]] inline uint32_t lrc_ring_slot_to_logical(uint32_t k, uint32_t l, uint32_t r, uint32_t ring_slot) noexcept {
+    return lynx_lrc_ring_slot_to_logical(k, l, r, ring_slot);
+}
+[[nodiscard]] inline uint32_t flat_t16_logical_to_physical_slot(uint32_t logical_node, uint64_t stripe_id) noexcept {
+    return lynx_flat_t16_logical_to_physical_slot(logical_node, stripe_id);
+}
+[[nodiscard]] inline uint32_t flat_t16_physical_to_logical_slot(uint32_t physical_slot, uint64_t stripe_id) noexcept {
+    return lynx_flat_t16_physical_to_logical_slot(physical_slot, stripe_id);
 }
 
 [[nodiscard]] inline lynx_exec_t exec(

@@ -4,13 +4,13 @@
 
 Standard Reed–Solomon (RS) erasure codes treat each storage shard as one indivisible symbol ($`\alpha = 1`$). Rebuilding a single failed drive in a $`(k + r)`$ RS stripe therefore reads $`k`$ full surviving shards across the cluster — $`16\text{ MiB}`$ of disk and network I/O to rebuild one $`1\text{ MiB}`$ shard in `16+4`, or $`64\text{ MiB}`$ in `64+16`.
 
-Lynx (`LYNX_2.0`) gives the caller a repair schedule that names the exact byte ranges needed from each helper. Its six active production profiles use the following strategies to reduce those reads.
+Lynx (`LYNX_2.0`) gives the caller a repair schedule that names the exact byte ranges needed from each helper. Its seven active production profiles use the following strategies to reduce those reads.
 
 - **Clay101 (101)** repairs a `16+4` shard with a uniform-target mean of $`5.95 S`$, ranging from $`5.5 S`$ to $`6.25 S`$. Supported data widths are 6, 10, 12, 16 and 20.
 - **Shared16 R6 (105)** reads $`3.50 S`$ for every `10+6` target, data or parity. Both Shared16 codes use reduced-subpacketization coupled-layer MDS. They keep the plane count at 16 and exceed the theoretical all-helper MSR cut-set minima of $`4.75 S`$ and $`2.50 S`$, respectively.
 - **Flat64 R6 (106)** optimizes data repair up to `24+6`. At `10+6` with `1 MiB` shards, its ten data targets average $`3.1867 S`$. A parity repair reads all ten data shards.
-- **Flat-T16 (230)** repairs any one node of a `64+16` stripe from $`8.6875 S`$, one extent per helper.
-- **MR Sum-Rank (300) and Cauchy (301)** use local XOR groups for small objects. Only profile 300 guarantees recovery of every erasure pattern allowed by the locality constraints.
+- **Flat-T16 (230)** repairs any one node of a `64+16` stripe from $`8.6875 S`$ (`1` extent/helper), and its `GF(16)` stripe phase rotation bounds any 16-stripe worst-pair mean to $`19.4921875 S`$.
+- **Exact-MR LRCs (300, 311, 312)** use local XOR groups for small objects and unconditionally guarantee recovery of every erasure pattern allowed by the locality constraints (with 1-byte $`\mathbb{F}_{2^8}`$ mother curves `311` up to `20+2+3` and `312` up to `21+3+3`, plus Sum-Rank `300` up to `r = 4`).
 
 ---
 
@@ -29,7 +29,8 @@ S_{\mathrm{eff}} = b \left\lceil \frac{\max(S_{\mathrm{req}}, m)}{b} \right\rcei
 | 106 Flat64 R6 | 4096 | 512 | $`\gcd(L_6,L_4)`$ |
 | 230 Flat-T16 | 1024 | 1024 | $`S/16`$ |
 | 300 MR Sum-Rank | 64 | 64 | $`S`$ |
-| 301 Cauchy | 64 | 64 | $`S`$ |
+| 311 MR2 GF8 | 64 | 64 | $`S`$ |
+| 312 MR3 GF8 | 64 | 64 | $`S`$ |
 
 In a uniformly $`\alpha`$-sub-packetized $`(k, r)`$ MDS array code ($`n = k + r`$), each aligned shard of $`S`$ bytes splits into $`\alpha`$ subpackets of $`L = S / \alpha`$ bytes. Under MDS reconstruction with symmetric helper transmission and divisible symbol units, the Dimakis et al. Minimum-Storage Regenerating (MSR) cut-set lower bound for contacting all $`d_{\mathrm{help}} = n - 1`$ surviving helpers is
 
@@ -89,18 +90,18 @@ Single-node repair reads full shards from the $`4`$ same-group helpers and **onl
 
 ---
 
-## 5. Local Repair Codes (`LRC300 MR-SumRank` & `LRC301 Cauchy Opt`)
+## 5. Maximally Recoverable Local Repair Codes (`LRC300`, `LRC311` & `LRC312`)
 
-An $`(k, \ell, h)`$ LRC ($`n = k + \ell + h`$; `cfg.k` = $`k`$, `cfg.l` = $`\ell`$, `cfg.r` = $`h`$) partitions $`k`$ data shards into $`\ell`$ balanced data groups $`D_0, \dots, D_{\ell - 1}`$ with local XOR parities $`L_g = \bigoplus_{i \in D_g} D_i`$. Define the augmented local groups $`H_g = D_g \cup \{L_g\}`$ and global parity set $`P = \{P_0, \dots, P_{h - 1}\}`$. Any single data or local-parity failure heals by reading only $`\lvert D_g \rvert`$ local neighbors (`1` extent per helper — cut factor $`\ell`$ on balanced groups, i.e., **`2.0×–4.0×`** across `(12,2,2)`, `(16,2,4)`, and `(32,4,4)`, while global-parity failures read all $`k`$ data shards), and $`h`$ global parities achieve minimum distance $`d_{\min} = h + 2`$. A code is **Maximally Recoverable (MR / PMDS)** when every erasure pattern $`I`$ with excess erasures $`\Delta(I) = \lvert I \cap P \rvert + \sum_g \max(0, \lvert I \cap H_g \rvert - 1) \le h`$ is recoverable ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)):
+An $`(k, \ell, h)`$ LRC ($`n = k + \ell + h`$; `cfg.k` = $`k`$, `cfg.l` = $`\ell`$, `cfg.r` = $`h`$) partitions $`k`$ data shards into $`\ell`$ balanced data groups $`D_0, \dots, D_{\ell - 1}`$ with local XOR parities $`L_g = \bigoplus_{i \in D_g} D_i`$. Define the augmented local groups $`H_g = D_g \cup \{L_g\}`$ and global parity set $`P = \{P_0, \dots, P_{h - 1}\}`$. Any single data or local-parity failure heals by reading only $`\lvert D_g \rvert`$ local neighbors (`1` extent per helper — cut factor $`\ell`$ on balanced groups, i.e., **`2.0×–4.0×`**, while global-parity failures read all $`k`$ data shards), and $`h`$ global parities achieve minimum distance $`d_{\min} = h + 2`$. Every active Lynx LRC profile is **Maximally Recoverable (MR / PMDS)** — unconditionally recovering **100%** of erasure patterns $`I`$ with excess erasures $`\Delta(I) = \lvert I \cap P \rvert + \sum_g \max(0, \lvert I \cap H_g \rvert - 1) \le h`$ ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)):
 
-- **`LRC300` (`Profile 300`, Sum-Rank Moore MR-LRC):** Uses linearized Moore-matrix global parities over $`\mathbb{F}_{2^8}`$ (`(12,2,2)`) or $`\mathbb{F}_{2^{16}}`$ (`(16,2,4)`, `(32,4,4)`), unconditionally certifying recovery of every erasure pattern with $`\Delta(I) \le h`$ and supporting locator-coverage-qualified `LYNX_EC_AUTH_PMDS` authenticated silent-corruption healing within $`\Delta(E \cup S) \le h - 1`$ ([Ch. 5](docs/math/05-vtc-integrity-and-references.md)).
-- **`LRC301` (`Profile 301`, `LYNX_PROFILE_LRC_CAUCHY_OPT`):** Uses 1-byte $`\mathbb{F}_{2^8}`$ normalized Cauchy global parities (`(12,2,2)`, `(16,2,4)`), delivering faster encode and multi-erasure decode than 2-byte $`\mathbb{F}_{2^{16}}`$ `LRC300` on `(16,2,4)` (while matching `LRC300` closely on 1-byte `(12,2,2)`) and testing reduced-matrix invertibility explicitly for patterns above distance $`d_{\min} - 1`$.
+- **`LRC300` (`Profile 300`, Sum-Rank Moore MR-LRC):** Linearized Moore-matrix global parities over $`\mathbb{F}_{2^8}`$ (`(12,2,2)`) or $`\mathbb{F}_{2^{16}}`$ (`(16,2,4)`, `(32,4,4)`), covering general $`1 \le h \le 4`$.
+- **`LRC311` (`Profile 311`, `20+2+3` Mother) & `LRC312` (`Profile 312`, `21+3+3` Mother):** 1-byte $`\mathbb{F}_{2^8}`$ (`0x11D`) Exact-MR mother curves (`30 B` and `63 B` `.rodata`) covering $`\ell \in \{2, 3\},\; 1 \le h \le 3`$ at full 1-byte `VGF2P8AFFINEQB` / `VPSHUFB` / `NEON` speed with `BDD` and `LYNX_EC_AUTH_PMDS` healing, plus optional `LYNX_LAYOUT_CIRCULAR_INTERLEAVED` (`layout = 8`) physical ring placement (`25/25` and `27/27` contiguous circular burst tolerance).
 
 ---
 
 ## 6. Authenticated Verify-Then-Commit (VTC) Integrity
 
-Bounded-distance decoding ($`2e+s\le d_{\min}-1`$) cannot exclude a wrong codeword outside its radius. R6 uses a deterministic 300-set cover for three errors. Flat-T16 supports one unknown error with no erasures. Profile 300 also provides locator-qualified `LYNX_EC_AUTH_PMDS`.
+Bounded-distance decoding ($`2e+s\le d_{\min}-1`$) cannot exclude a wrong codeword outside its radius. R6 uses a deterministic 300-set cover for three errors. Flat-T16 supports one unknown error with no erasures. Profiles 300, 311 and 312 also provide locator-qualified `LYNX_EC_AUTH_PMDS`.
 
 For authenticated correction, `LYNX-STRIPE-V2` commits to the ordered `LYNX-SHARD-V2` data digests. Partial repairs use `LYNX-LEAF-V1` for targets or, with `LYNX_HELPER_AND_TARGET_SHA256`, for exact helper ranges followed by targets. Protect the expected digests and generations separately. A rejection leaves caller shard outputs unchanged ([Ch. 5](docs/math/05-vtc-integrity-and-references.md)).
 
@@ -122,8 +123,9 @@ For authenticated correction, `LYNX-STRIPE-V2` commits to the ordered `LYNX-SHAR
 | 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
 | 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
 | 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
-| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
-| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
+| 311 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 311 GF8 | `(20,2,3)` | 4,096 | 2,816 | 6,912 | 6.75 |
+| 312 GF8 | `(21,3,3)` | 4,096 | 2,880 | 6,976 | 6.8125 |
 
 ---
 
@@ -134,6 +136,6 @@ Continue to **[math_details.md](math_details.md)** for the full chapter index an
 - [Ch. 1: Distributed Storage Repair I/O & 4 KiB Coalescing](docs/math/01-distributed-storage-repair-io.md)
 - [Ch. 2: Clay101 Shared16 & Subpacket Layouts](docs/math/02-clay-shared16-and-layouts.md)
 - [Ch. 3: Wide-Stripe 64+16 Flat-T16 & 19 Lean 4 Theorems](docs/math/03-wide-stripe-flat-t16-and-lean4.md)
-- [Ch. 4: LRC300 Sum-Rank MR-LRC & LRC301 Cauchy LRC](docs/math/04-lrc-sumrank-and-cauchy.md)
+- [Ch. 4: Maximally Recoverable LRCs (`LRC300` Sum-Rank & `LRC311`/`LRC312` `GF(256)` Mothers)](docs/math/04-lrc-sumrank-and-cauchy.md)
 - [Ch. 5: Verify-Then-Commit Integrity, 7-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)
 - [Ch. 6: Exact-MDS r = 6 Regenerating Codes (`SHARED16_R6` & `FLAT64_R6`)](docs/math/06-clay-r6-exact-mds.md)

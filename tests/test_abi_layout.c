@@ -10,7 +10,8 @@ _Static_assert(LYNX_EC_MAX_RADIUS == UINT32_MAX, "explicit full BDD radius");
 _Static_assert(LYNX_PROFILE_AUTO == 0 && LYNX_PROFILE_CLAY_SHARED16 == 101 &&
                LYNX_PROFILE_SHARED16_R6 == 105 && LYNX_PROFILE_FLAT64_R6 == 106 &&
                LYNX_PROFILE_TRANSPOSE_FLAT_T16 == 230 && LYNX_PROFILE_LRC_MR_SUMRANK == 300 &&
-               LYNX_PROFILE_LRC_CAUCHY_OPT == 301, "persistent IDs");
+               LYNX_PROFILE_LRC_MR2_GF8 == 311 && LYNX_PROFILE_LRC_MR3_GF8 == 312 &&
+               LYNX_LAYOUT_CIRCULAR_INTERLEAVED == 8, "persistent IDs");
 
 #define WIRE_OFFSET(field, tag) _Static_assert(offsetof(lynx_wire_header_t, field) == LYNX_WIRE_OFF_##tag, #field)
 WIRE_OFFSET(magic, MAGIC);
@@ -151,7 +152,13 @@ SIGNATURE(lynx_xor_diff, LynxResult,
 
 #ifdef LYNX_ABI_BUILD_MAIN
 int main(void) {
-    const lynx_config_t cfg = lynx_lrc(LYNX_PROFILE_LRC_CAUCHY_OPT, 11, 4, 3, 4096);
-    return !(cfg.k == 11 && cfg.l == 4 && cfg.r == 3 && cfg.shard_bytes == 4096);
+    const lynx_config_t cfg = lynx_lrc(LYNX_PROFILE_LRC_MR2_GF8, 20, 2, 3, 4096);
+    const lynx_config_t icfg = lynx_lrc_interleaved(LYNX_PROFILE_LRC_MR3_GF8, 21, 3, 3, 4096);
+    const uint32_t rs = lynx_lrc_logical_to_ring_slot(20, 2, 3, 1);
+    const uint32_t ln = lynx_lrc_ring_slot_to_logical(20, 2, 3, rs);
+    const uint32_t ps = lynx_flat_t16_logical_to_physical_slot(5, 7);
+    const uint32_t fl = lynx_flat_t16_physical_to_logical_slot(ps, 7);
+    return !(cfg.k == 20 && cfg.l == 2 && cfg.r == 3 && cfg.shard_bytes == 4096 &&
+             icfg.layout == LYNX_LAYOUT_CIRCULAR_INTERLEAVED && ln == 1 && fl == 5);
 }
 #endif

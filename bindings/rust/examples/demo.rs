@@ -70,8 +70,13 @@ fn main() -> lynx::Result<()> {
         0,
     )?;
     demo_profile(
-        "LRC301 Cauchy (12,2,2)",
-        Config::lrc_cauchy(12, 2, 2, 4096),
+        "LRC311 MR2-GF8 (20,2,3)",
+        Config::lrc_mr2(20, 3, 4096),
+        0,
+    )?;
+    demo_profile(
+        "LRC312 MR3-GF8 (21,3,3)",
+        Config::lrc_mr3(21, 3, 4096),
         0,
     )?;
     Ok(())

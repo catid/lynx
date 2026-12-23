@@ -56,20 +56,21 @@ struct Preset {
     uint64_t    sb;
 };
 
-static constexpr Preset kPresets[6] = {
-    {LYNX_CODE_CLAY, LYNX_PROFILE_CLAY_SHARED16,              LYNX_LAYOUT_SHARED_ROTATE,  6u,  4u, 0u, 4096ULL},
-    {LYNX_CODE_CLAY, LYNX_PROFILE_SHARED16_R6,        LYNX_LAYOUT_SHARED_ROTATE, 10u,  6u, 0u, 4096ULL},
-    {LYNX_CODE_CLAY, LYNX_PROFILE_FLAT64_R6,          LYNX_LAYOUT_LINEAR, 12u,  6u, 0u, 4608ULL},
-    {LYNX_CODE_WIDE, LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR, 64u, 16u, 0u, 1024ULL},
-    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR_SUMRANK,             LYNX_LAYOUT_LINEAR, 12u,  2u, 2u, 4096ULL},
-    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_CAUCHY_OPT,        LYNX_LAYOUT_LINEAR, 12u,  2u, 2u, 4096ULL},
+static constexpr Preset kPresets[7] = {
+    {LYNX_CODE_CLAY, LYNX_PROFILE_CLAY_SHARED16,              LYNX_LAYOUT_SHARED_ROTATE,         6u,  4u, 0u, 4096ULL},
+    {LYNX_CODE_CLAY, LYNX_PROFILE_SHARED16_R6,                LYNX_LAYOUT_SHARED_ROTATE,        10u,  6u, 0u, 4096ULL},
+    {LYNX_CODE_CLAY, LYNX_PROFILE_FLAT64_R6,                  LYNX_LAYOUT_LINEAR,               12u,  6u, 0u, 4608ULL},
+    {LYNX_CODE_WIDE, LYNX_PROFILE_TRANSPOSE_FLAT_T16,         LYNX_LAYOUT_LINEAR,               64u, 16u, 0u, 1024ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR_SUMRANK,             LYNX_LAYOUT_LINEAR,               12u,  2u, 2u, 4096ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR2_GF8,                LYNX_LAYOUT_CIRCULAR_INTERLEAVED, 20u,  3u, 2u, 4096ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR3_GF8,                LYNX_LAYOUT_LINEAR,               21u,  3u, 3u, 4096ULL},
 };
 
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     ByteReader br{data, size};
-    const Preset& pr = kPresets[br.u8() % 6u];
+    const Preset& pr = kPresets[br.u8() % 7u];
     const lynx_isa_t isa = (br.u8() & 1u) ? LYNX_ISA_AUTO : LYNX_ISA_SCALAR;
 
     lynx_config_t cfg{};

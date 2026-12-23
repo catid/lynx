@@ -60,13 +60,14 @@ struct PlanPreset {
     uint64_t    sb;
 };
 
-static constexpr PlanPreset kPresets[6] = {
-    {LYNX_CODE_CLAY, LYNX_PROFILE_CLAY_SHARED16,             LYNX_LAYOUT_SHARED_ROTATE, 10u,  4u, 0u, 65536ULL},
-    {LYNX_CODE_CLAY, LYNX_PROFILE_SHARED16_R6,       LYNX_LAYOUT_SHARED_ROTATE, 10u,  6u, 0u, 32768ULL},
-    {LYNX_CODE_CLAY, LYNX_PROFILE_FLAT64_R6,         LYNX_LAYOUT_LINEAR, 16u,  6u, 0u, 32768ULL},
-    {LYNX_CODE_WIDE, LYNX_PROFILE_TRANSPOSE_FLAT_T16,LYNX_LAYOUT_LINEAR, 64u, 16u, 0u, 16384ULL},
-    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR_SUMRANK,            LYNX_LAYOUT_LINEAR, 12u,  2u, 2u,  8192ULL},
-    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_CAUCHY_OPT,       LYNX_LAYOUT_LINEAR, 12u,  2u, 2u,  8192ULL},
+static constexpr PlanPreset kPresets[7] = {
+    {LYNX_CODE_CLAY, LYNX_PROFILE_CLAY_SHARED16,             LYNX_LAYOUT_SHARED_ROTATE,        10u,  4u, 0u, 65536ULL},
+    {LYNX_CODE_CLAY, LYNX_PROFILE_SHARED16_R6,               LYNX_LAYOUT_SHARED_ROTATE,        10u,  6u, 0u, 32768ULL},
+    {LYNX_CODE_CLAY, LYNX_PROFILE_FLAT64_R6,                 LYNX_LAYOUT_LINEAR,               16u,  6u, 0u, 32768ULL},
+    {LYNX_CODE_WIDE, LYNX_PROFILE_TRANSPOSE_FLAT_T16,        LYNX_LAYOUT_LINEAR,               64u, 16u, 0u, 16384ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR_SUMRANK,            LYNX_LAYOUT_LINEAR,               12u,  2u, 2u,  8192ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR2_GF8,               LYNX_LAYOUT_CIRCULAR_INTERLEAVED, 20u,  3u, 2u,  8192ULL},
+    {LYNX_CODE_LRC,  LYNX_PROFILE_LRC_MR3_GF8,               LYNX_LAYOUT_LINEAR,               21u,  3u, 3u,  8192ULL},
 };
 
 lynx_schedule_t* try_schedule(const lynx_plan_t* plan, const lynx_repair_request_t& req,
@@ -101,7 +102,7 @@ lynx_schedule_t* try_schedule(const lynx_plan_t* plan, const lynx_repair_request
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     ByteReader br{data, size};
-    const PlanPreset& pr = kPresets[br.u8() % 6u];
+    const PlanPreset& pr = kPresets[br.u8() % 7u];
 
     lynx_config_t cfg{};
     cfg.profile     = pr.prof;

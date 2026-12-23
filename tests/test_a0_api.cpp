@@ -889,31 +889,35 @@ bool test_suite_3_cyclic_e2e() noexcept {
 }
 
 /* ========================================================================== */
-/* Suite 4: Active LRC (300, 301, 305, 308, 309) + Mandatory E-15 Security    */
+/* Suite 4: Active MR-LRC (300, 311, 312) + Mandatory E-15 Security           */
 /* ========================================================================== */
 
 bool test_suite_4_lrc_e2e_and_e15() noexcept {
-    /* 4a. Roundtrips on all 5 active LRC profiles (incl. 300 GF8 & GF16, 301, 305, 308, 309 alpha=4). */
+    /* 4a. Roundtrips on active MR-LRC profiles (300 GF8 & GF16, 311 MR2 GF8, 312 MR3 GF8). */
     const lynx_config_t c300_f8 = lynx_config_t{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_LAYOUT_LINEAR, 0u, 12u, 2u, 2u, 4096u};
     const lynx_config_t c300_f16 = lynx_config_t{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 4096u};
-    const lynx_config_t c301 = lynx_config_t{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_LAYOUT_LINEAR, 0u, 12u, 4u, 2u, 4096u};
-    const lynx_config_t c301_16 = lynx_config_t{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 4096u};
+    const lynx_config_t c311_20 = lynx_config_t{LYNX_PROFILE_LRC_MR2_GF8, LYNX_LAYOUT_CIRCULAR_INTERLEAVED, 0u, 20u, 3u, 2u, 4096u};
+    const lynx_config_t c311_16 = lynx_config_t{LYNX_PROFILE_LRC_MR2_GF8, LYNX_LAYOUT_LINEAR, 0u, 16u, 3u, 2u, 4096u};
+    const lynx_config_t c312_21 = lynx_config_t{LYNX_PROFILE_LRC_MR3_GF8, LYNX_LAYOUT_LINEAR, 0u, 21u, 3u, 3u, 4096u};
 
     {
         const std::array<uint32_t, 1> e1{2u};
         const std::array<uint32_t, 2> e2_same{0u, 1u};
         const std::array<uint32_t, 4> e4_mr{0u, 1u, 8u, 9u};
+        const std::array<uint32_t, 5> e5_mr20{0u, 1u, 2u, 10u, 11u};
+        const std::array<uint32_t, 6> e6_mr21{0u, 1u, 7u, 8u, 14u, 15u};
         if (!run_profile_roundtrip(c300_f8, e1, LYNX_LOCAL_GROUP, true, true, true, "LRC300 GF8 local")) return false;
         if (!run_profile_roundtrip(c300_f16, e4_mr, LYNX_MULTI, true, true, true, "LRC300 GF16 4-erasure")) return false;
-        if (!run_profile_roundtrip(c301, e2_same, LYNX_PAIR, true, true, true, "LRC301 12+2+4 pair")) return false;
-        if (!run_profile_roundtrip(c301_16, e2_same, LYNX_PAIR, true, true, true, "LRC301 16+2+4 pair")) return false;
+        if (!run_profile_roundtrip(c311_16, e2_same, LYNX_PAIR, true, true, true, "LRC311 16+2+3 pair")) return false;
+        if (!run_profile_roundtrip(c311_20, e5_mr20, LYNX_MULTI, true, true, true, "LRC311 20+2+3 5-erasure")) return false;
+        if (!run_profile_roundtrip(c312_21, e6_mr21, LYNX_MULTI, true, true, true, "LRC312 21+3+3 6-erasure")) return false;
     }
 
-    /* 4b. LRC 308: verify wanted ⊂ unavailable local-group isolation, LYNX_REQUIRE_LEAVES gate,
+    /* 4b. LRC 311: verify wanted ⊂ unavailable local-group isolation, LYNX_REQUIRE_LEAVES gate,
      *     and unrecoverable erasure set -> LYNX_UNCORRECTABLE! */
     {
         PlanBundle pb;
-        if (!create_plan_from_cfg(c301_16, pb)) return false;
+        if (!create_plan_from_cfg(c311_16, pb)) return false;
 
         /* Wanted = {0} (group 0), Unavailable = {0, 8} (8 is in group 1) -> purely local group 0! */
         const std::array<uint32_t, 2> unav{0u, 8u};
@@ -1036,19 +1040,24 @@ bool test_suite_4_lrc_e2e_and_e15() noexcept {
         REQ(shards == clean, "AUTH_PMDS healed bit-exact");
     }
 
-    /* 4d. Non-AUTH_PMDS LRC profiles (301, 308, 309) MUST reject LYNX_EC_AUTH_PMDS with LYNX_UNSUPPORTED
-     *     even when valid LYNX_STRIPE_SHA256 is supplied! Plus verify P309 (alpha=4) BDD locate/correct. */
-    const std::array<lynx_config_t, 2> non_pmds_lrcs{{c301, c301_16}};
-    for (const auto& cfg : non_pmds_lrcs) {
+    /* 4d. Non-AUTH_PMDS profiles (e.g. Flat64-R6 106, which sets BDD without AUTH_PMDS) MUST reject
+     *     LYNX_EC_AUTH_PMDS with LYNX_UNSUPPORTED; while Exact-MR 311 & 312 set CAP_MR | CAP_AUTH_PMDS | CAP_BDD! */
+    for (const auto& mr_cfg : {c311_20, c312_21}) {
         PlanBundle pb;
-        if (!create_plan_from_cfg(cfg, pb)) return false;
-        REQ((pb.info.caps & LYNX_CAP_AUTH_PMDS) == 0u, "301/308/309 must NOT set CAP_AUTH_PMDS");
+        if (!create_plan_from_cfg(mr_cfg, pb)) return false;
+        REQ((pb.info.caps & (LYNX_CAP_MR | LYNX_CAP_AUTH_PMDS | LYNX_CAP_BDD)) ==
+            (LYNX_CAP_MR | LYNX_CAP_AUTH_PMDS | LYNX_CAP_BDD), "311/312 set CAP_MR|CAP_AUTH_PMDS|CAP_BDD");
+    }
+    {
+        PlanBundle pb;
+        if (!create_plan_from_cfg(lynx::flat6(10, 4096u), pb)) return false;
+        REQ((pb.info.caps & LYNX_CAP_AUTH_PMDS) == 0u, "106 must NOT set CAP_AUTH_PMDS");
         lynx_ec_request_t ec = lynx_ec_request_t{};
         ec.mode = LYNX_EC_AUTH_PMDS;
         ec.error_budget = LYNX_EC_MAX_RADIUS;
         lynx_need_t need{};
         REQ_RC(lynx::requirements(pb.plan, LYNX_OP_CORRECT, nullptr, &ec, 1u, pb.info.n, need),
-               LYNX_UNSUPPORTED, "301/308/309 requirements AUTH_PMDS -> UNSUPPORTED");
+               LYNX_UNSUPPORTED, "non-PMDS requirements AUTH_PMDS -> UNSUPPORTED");
 
         std::vector<std::vector<uint8_t>> shards(pb.info.n, std::vector<uint8_t>(4096u, 0x42u));
         std::vector<lynx_rw_t> arw(pb.info.n);
@@ -1059,15 +1068,15 @@ bool test_suite_4_lrc_e2e_and_e15() noexcept {
         sauth.scheme = LYNX_STRIPE_SHA256;
         lynx_ec_result_t rep = lynx_ec_result_t{};
         REQ_RC(lynx::correct(pb.plan, ec, lynx::outputs(arw), rep, make_exec(ws, &sauth)),
-               LYNX_UNSUPPORTED, "301/308/309 correct AUTH_PMDS -> UNSUPPORTED");
+               LYNX_UNSUPPORTED, "non-PMDS correct AUTH_PMDS -> UNSUPPORTED");
     }
 
-    /* 4e. Profile 309 (16+2+4 alpha=4) BDD locate & atomic VTC correct (2 silent errors, 2e=4 <= d-1=5). */
+    /* 4e. Profile 311 (16+2+3, d=5) BDD locate & atomic VTC correct (2 silent errors, 2e=4 <= d-1=4). */
     {
         PlanBundle pb;
-        if (!create_plan_from_cfg(c301_16, pb)) return false;
+        if (!create_plan_from_cfg(c311_16, pb)) return false;
         const std::size_t sb = 4096u;
-        const uint32_t k = c301_16.k;
+        const uint32_t k = c311_16.k;
         const uint32_t n = pb.info.n;
         std::vector<std::vector<uint8_t>> shards(n, std::vector<uint8_t>(sb, 0u));
         for (uint32_t i = 0u; i < k; ++i) fill_pattern(shards[i], 0x309Bu + i * 29u);
@@ -1120,7 +1129,7 @@ bool test_suite_4_lrc_e2e_and_e15() noexcept {
 /* ========================================================================== */
 
 bool test_suite_5_segmented_and_negative_guards() noexcept {
-    const lynx_config_t cfg = lynx_config_t{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 4096u};
+    const lynx_config_t cfg = lynx_config_t{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 4096u};
     PlanBundle pb;
     if (!create_plan_from_cfg(cfg, pb)) return false;
 
@@ -1496,7 +1505,7 @@ bool test_suite_6_r2_regressions() noexcept {
 
     /* 6b. [AW-R1-P1-2] LRC 308 local subset repair when unavail_cnt > l + r (= 6) + [AW-R1-P1-4(b)] EXACT_SLOTS! */
     {
-        const lynx_config_t c301_16 = lynx_config_t{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 16384u};
+        const lynx_config_t c301_16 = lynx_config_t{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 16384u};
         PlanBundle pb;
         if (!create_plan_from_cfg(c301_16, pb)) return false;
 
@@ -1616,7 +1625,7 @@ bool test_suite_6_r2_regressions() noexcept {
     /* 6d. Undersized 192-byte aligned workspace on prepared LRC 2-loss and 1-loss local-XOR repair
      *     MUST deterministically reject with LYNX_WORKSPACE_TOO_SMALL across both fast & general paths. */
     {
-        const lynx_config_t c301 = lynx_config_t{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 16384u};
+        const lynx_config_t c301 = lynx_config_t{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_LAYOUT_LINEAR, 0u, 16u, 4u, 2u, 16384u};
         PlanBundle pb;
         if (!create_plan_from_cfg(c301, pb)) return false;
 
@@ -1765,7 +1774,8 @@ bool test_v2_planning() {
     for (const auto& small : {lynx::clay4(10, 1024), lynx::clay4(10, 3072), lynx::shared6(10, 2048),
                               lynx::flat6(10, 4608), lynx::wide16(1024), lynx::wide16(3072),
                               lynx::lrc(LYNX_PROFILE_LRC_MR_SUMRANK, 12, 2, 4, 3072),
-                              lynx::lrc(LYNX_PROFILE_LRC_CAUCHY_OPT, 11, 4, 4, 1024)}) {
+                              lynx::lrc(LYNX_PROFILE_LRC_MR2_GF8, 20, 2, 3, 1024),
+                              lynx::lrc(LYNX_PROFILE_LRC_MR3_GF8, 21, 3, 3, 1024)}) {
         lynx::Plan plan;
         REQ_RC(plan.create(small), LYNX_SUCCESS, "small plan");
         lynx_repair_request_t req{};
@@ -1817,12 +1827,12 @@ bool test_v2_planning() {
 
 bool test_v2_targeted_lrc() {
     constexpr size_t sb = 4096;
-    constexpr uint32_t n = 19;
+    constexpr uint32_t n = 20;
     lynx::Plan plan;
-    REQ_RC(plan.create(lynx::lrc(LYNX_PROFILE_LRC_CAUCHY_OPT, 11, 4, 4, sb)), LYNX_SUCCESS, "11+4+4");
+    REQ_RC(plan.create(lynx::lrc(LYNX_PROFILE_LRC_MR_SUMRANK, 11, 6, 3, sb)), LYNX_SUCCESS, "11+6+3");
     std::vector<std::vector<uint8_t>> shards(n, std::vector<uint8_t>(sb));
     std::array<const void*, 11> data{};
-    std::array<void*, 8> parity{};
+    std::array<void*, 9> parity{};
     for (uint32_t j = 0; j < 11; ++j) {
         fill_pattern(shards[j], 71u * j + 11u);
         data[j] = shards[j].data();
@@ -1839,7 +1849,7 @@ bool test_v2_targeted_lrc() {
     REQ_RC(lynx_encode_shards(plan.get(), data.data(), parity.data(), ws.data(), ws.size(), &ex),
            LYNX_SUCCESS, "threaded direct encode");
     lynx_repair_request_t req{};
-    req.unavailable = make_mask(std::array<uint32_t, 8>{0, 1, 4, 5, 6, 7, 9, 10});
+    req.unavailable = make_mask(std::array<uint32_t, 10>{0, 1, 2, 3, 4, 5, 6, 7, 9, 10});
     for (uint64_t wanted : {UINT64_C(1024), UINT64_C(1536), UINT64_C(2), req.unavailable.words[0]}) {
         req.wanted.words[0] = wanted;
         lynx::Schedule sched;
@@ -2104,8 +2114,8 @@ bool test_direct_workspace_and_ec() {
     REQ_RC(lynx::ParallelExecutor::create(4u, pool), LYNX_SUCCESS, "create pool");
     for (const auto& cfg : {lynx_clay4(10, sb), lynx_wide16(sb), lynx_shared6(10, sb), lynx_flat6(10, sb),
                             lynx_lrc(300, 12, 2, 2, sb), lynx_lrc(300, 12, 2, 4, sb),
-                            lynx_lrc(301, 16, 2, 4, sb), lynx_lrc(300, 72, 6, 4, sb),
-                            lynx_lrc(301, 72, 6, 4, sb)}) {
+                            lynx_lrc(311, 20, 2, 3, sb), lynx_lrc(312, 21, 3, 3, sb),
+                            lynx_lrc(300, 72, 6, 4, sb), lynx_lrc(300, 72, 6, 2, sb)}) {
         PlanBundle pb;
         if (!create_plan_from_cfg(cfg, pb)) return false;
         const auto* plan = pb.plan.get();
@@ -2256,11 +2266,15 @@ bool test_repair_recipes() {
 }
 
 bool test_error_supports() {
-    for (uint32_t profile : {300u, 301u, 106u}) {
+    for (uint32_t profile : {300u, 311u, 312u, 106u}) {
         for (uint32_t r : {3u, 4u, 6u}) {
             if ((profile == 106u) != (r == 6u)) continue;
+            if ((profile == 311u || profile == 312u) && r != 3u) continue;
             constexpr std::size_t sb = 4096;
-            const auto cfg = r == 6u ? lynx_flat6(24, sb) : lynx_lrc(profile, 32, 4, r, sb);
+            const auto cfg = r == 6u ? lynx_flat6(24, sb)
+                           : profile == 311u ? lynx_lrc(311u, 20, 2, 3, sb)
+                           : profile == 312u ? lynx_lrc(312u, 21, 3, 3, sb)
+                           : lynx_lrc(300u, 32, 4, r, sb);
             PlanBundle pb;
             if (!create_plan_from_cfg(cfg, pb)) return false;
             const auto n = pb.info.n;
@@ -2329,7 +2343,7 @@ bool test_error_supports() {
 bool test_unsorted_piece_sweep() {
     constexpr size_t sb = 4096u;
     PlanBundle pb;
-    if (!create_plan_from_cfg(lynx_lrc(301, 12, 2, 4, sb), pb)) return false;
+    if (!create_plan_from_cfg(lynx_lrc(312, 12, 3, 3, sb), pb)) return false;
     std::vector<uint8_t> data(12u * sb), parity(6u * sb, 0xa5);
     fill_pattern(data, 36u);
     std::fill_n(data.begin(), sb, uint8_t{0});

@@ -66,6 +66,22 @@ static inline uint32_t t16_alg_to_ext(uint32_t alg_col) noexcept {
 
 constexpr uint32_t kT16MaxDistinctRepair = 12u;
 
+/* Multi-Stripe Phase Rotation (lynx_flat_t16_logical_to_physical_slot in lynx.h):
+ *   Bank a = 0 (parities 64..79), Bank a = 1..4 (data 0..15, 16..31, 32..47, 48..63):
+ *     +--------+-----------------------------------------------+
+ *     | Bank a | Physical Disk (a, b) -> Logical Group g(s)    |
+ *     +--------+-----------------------------------------------+
+ *     | a = 0  | Parity p = 64 + b    -> g = b                 |
+ *     | a = 1  | Data   d =  0 + b    -> g = b ^ (1 * s)       |
+ *     | a = 2  | Data   d = 16 + b    -> g = b ^ (2 * s)       |
+ *     | a = 3  | Data   d = 32 + b    -> g = b ^ (3 * s)       |
+ *     | a = 4  | Data   d = 48 + b    -> g = b ^ (4 * s)       |
+ *     +--------+-----------------------------------------------+
+ *   Over GF(16) (x^4 + x + 1 = 0x13) for stripe phase s in 0..15:
+ *   - Same-bank pairs (600 pairs) satisfy (a ^ a)*s = b1 ^ b2 != 0 -> 0 collisions (16.750 S).
+ *   - Cross-bank pairs (2,560 pairs) satisfy (a1 ^ a2)*s = b1 ^ b2 -> unique s in 0..15,
+ *     bounding any W-stripe horizon to <= ceil(W/16) collisions (16-stripe cycle mean = 19.4921875 S)
+ *     with zero wire-descriptor or single-stripe parity modification. */
 static inline uint32_t t16_ext_group(uint32_t ext_node) noexcept {
     return t16_ext_to_alg(ext_node) % kT16Alpha;
 }

@@ -3,7 +3,7 @@
  * BSD-3-Clause License — see License.md.
  *
  * lrc_internal.hpp — Private Track D field, linear algebra, and engine helpers
- * for active LRC profiles 300 (MR Sum-Rank) and 301 (Optimal-Distance Cauchy).
+ * for active MR-LRC profiles 300 (MR Sum-Rank), 311 (MR2 GF8) and 312 (MR3 GF8).
  */
 
 #ifndef LYNX_PROFILES_LRC_INTERNAL_HPP

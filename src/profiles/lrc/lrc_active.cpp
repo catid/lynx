@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
  *
- * lrc_active.cpp — Active Persistent v1.0 LRC Profiles (300, 301, 305, 308, 309)
+ * lrc_active.cpp — Active Persistent MR-LRC Profiles (300, 311, 312; legacy non-MR 301 retired)
  * plus Research-Only SCALAR_64_8_8 Comparator.
  *
  * Strictly ISA BASELINE (0 SIMD, 0 .init_array, 0 COMDATs, 0 heap allocations);
@@ -1660,36 +1660,109 @@ LynxResult init_active_plan(
         return LYNX_SUCCESS;
     }
 
-    if (variant == LRC_VAR_P301_CAUCHY) {
-        const uint64_t k64 = k;
-        const uint64_t l64 = l;
-        const uint64_t r64 = r;
-        if (l == 0u || l > LrcPlan::kGroupCapacity || r == 0u || r > 4u || k < l ||
-            (k64 + r64 + 1u) > static_cast<uint64_t>(kLrcMaxNodes) ||
-            (k64 + l64 + r64) > static_cast<uint64_t>(kLrcMaxNodes)) {
+    /*
+     * Exact-MR Byte-Field (GF(2^8), 0x11D) Cubic Curve Mother Profiles (311 & 312)
+     * ----------------------------------------------------------------------------
+     * Why retired LRC301 failed MR: normalized byte Cauchy ignores local XOR parity
+     * dependencies, suffering 150 singular weight-5 masks on 20+2+3 (85 on 16+2+3)
+     * and 856 singular masks on 21+3+3, whereas Sum-Rank 300 drops to 2-byte GF(2^16)
+     * whenever r >= 3. Profiles 311 & 312 restore 100% Maximal Recoverability in
+     * native 1-byte GF(2^8) (1.53x-2.31x faster than GF(2^16)) using only 93 B of .rodata:
+     *
+     *   Profile 311 (20+2+3 mother, l = 2, r <= 3, k <= 20):
+     *     Evaluates subfield cubics p(t) = (t, t^2, t^3) (Group 0) and
+     *     q(t) = (t, t^2, t^3 + 153*t + 137*t^2) (Group 1) over t in GF(16) \ {0,1,214,215}
+     *     in W^{-1} of basis {(1,54,67), (1,25,197), (1,25,145)}, giving block symmetry
+     *       G_0 = [A; B; C],   G_1 = [A; C; B]   (0 / 64,401 MR failures; 0 on r in {1,2,3}).
+     *
+     *   Profile 312 (21+3+3 mother, l = 3, r <= 3, k <= 21):
+     *     Partitions GF(16) by index-2 additive hyperplane H = {0,1,214,215,78,79,152,153}
+     *     with group tags a_g = (0, 1, 214), s_g = (215, 214, 1), b_g = (79, 0, 0) in W^{-1}
+     *     of {(0,1,78), (0,1,1), (1,123,4)}. For the subtle 1-difference-per-group case,
+     *     the affine coset offset sum_g(s_g * b_g) = 10 lies outside H (coset 10 + H avoids 0),
+     *     preventing 3-group cross-cancellation (0 / 316,197 MR failures; 0 on r in {1,2,3}).
+     *
+     *   Grouped vs Circular Interleaved Ring Layout (LYNX_LAYOUT_CIRCULAR_INTERLEAVED = 8):
+     *     Grouped (LINEAR):      [ G0_d0 .. G0_L | G1_d0 .. G1_L | Glob_0 .. Glob_{r-1} ]
+     *                            -> length-(l+r) burst hits 10/25 (20+2+3) or 6/27 (21+3+3).
+     *     Interleaved (RING):    [ G0_d0, G1_d0, ..., G0_L, G1_L | Glob_0 .. Glob_{r-1} ]
+     *                            -> every window of l+r consecutive ring slots contains >= l
+     *                               consecutive local slots (touching ALL l groups, excess <= r),
+     *                               lifting circular burst survival to 25/25 and 27/27 (100%)!
+     */
+    if (variant == LRC_VAR_P311_MR2_GF8) {
+        if (l != 2u || r == 0u || r > 3u || k < 2u || k > 20u) {
             return LYNX_INVALID_GEOMETRY;
         }
-        init_balanced_groups(k, l, plan);
+        static constexpr uint8_t kMr2A[10] = {128u, 57u,  97u, 161u, 216u,  64u, 152u, 249u, 24u, 192u};
+        static constexpr uint8_t kMr2B[10] = { 66u, 250u, 27u,  74u, 192u, 107u,  73u,  69u,  7u, 179u};
+        static constexpr uint8_t kMr2C[10] = { 20u, 141u, 232u, 54u,  18u, 178u,  66u, 189u, 90u,  60u};
+
+        init_balanced_groups(k, 2u, plan);
         init_identity_pkt_order(1u, plan);
         plan->k               = k;
-        plan->l               = l;
+        plan->l               = 2u;
         plan->r               = r;
-        plan->n               = k + l + r;
+        plan->n               = k + 2u + r;
         plan->alpha           = 1u;
         plan->symbol_bytes    = 1u;
         plan->base_field_bits = 8u;
         plan->distance        = r + 2u;
         plan->same_offset     = 1u;
-        plan->caps            = LYNX_CAP_BDD | LYNX_CAP_LEAVES;
+        plan->caps            = LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
 
-        const uint8_t k8 = static_cast<uint8_t>(k);
-        for (uint32_t row = 0u; row < r; ++row) {
-            const uint8_t kr = static_cast<uint8_t>(k + row + 1u);
-            for (uint32_t j = 0u; j < k; ++j) {
-                const uint8_t j8  = static_cast<uint8_t>(j);
-                const uint8_t num = gf8_mul_s(kr, static_cast<uint8_t>(k8 ^ j8));
-                const uint8_t den = gf8_mul_s(k8, static_cast<uint8_t>(kr ^ j8));
-                plan->c8[row][j]  = gf8_mul_s(num, gf8_inv_s(den));
+        const uint32_t sz0 = plan->group_sizes[0];
+        const uint32_t sz1 = plan->group_sizes[1];
+        for (uint32_t i = 0u; i < sz0; ++i) {
+            plan->c8[0][i] = kMr2A[i];
+            if (r >= 2u) plan->c8[1][i] = kMr2B[i];
+            if (r >= 3u) plan->c8[2][i] = kMr2C[i];
+        }
+        for (uint32_t i = 0u; i < sz1; ++i) {
+            const uint32_t nd = sz0 + i;
+            plan->c8[0][nd] = kMr2A[i];
+            if (r >= 2u) plan->c8[1][nd] = kMr2C[i];
+            if (r >= 3u) plan->c8[2][nd] = kMr2B[i];
+        }
+        return LYNX_SUCCESS;
+    }
+
+    if (variant == LRC_VAR_P312_MR3_GF8) {
+        if (l != 3u || r == 0u || r > 3u || k < 3u || k > 21u) {
+            return LYNX_INVALID_GEOMETRY;
+        }
+        static constexpr uint8_t kMr3[3][21] = {
+            {106u, 171u, 143u,  16u, 167u, 108u, 149u,
+             121u,  44u, 205u,  25u, 188u, 167u, 154u,
+              34u, 101u,  70u, 231u,  18u, 205u,  57u},
+            {252u,   8u, 186u,  63u,  30u, 224u, 143u,
+             208u,  86u,  30u, 253u, 241u,  57u, 173u,
+              88u, 182u, 239u,  45u, 162u, 212u,  90u},
+            {214u, 215u,   1u, 147u,  69u,  68u, 146u,
+             215u,   1u, 214u, 221u,  10u, 220u,  11u,
+               1u, 214u, 215u,  78u,  79u, 152u, 153u}
+        };
+
+        init_balanced_groups(k, 3u, plan);
+        init_identity_pkt_order(1u, plan);
+        plan->k               = k;
+        plan->l               = 3u;
+        plan->r               = r;
+        plan->n               = k + 3u + r;
+        plan->alpha           = 1u;
+        plan->symbol_bytes    = 1u;
+        plan->base_field_bits = 8u;
+        plan->distance        = r + 2u;
+        plan->same_offset     = 1u;
+        plan->caps            = LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
+
+        for (uint32_t g = 0u; g < 3u; ++g) {
+            const uint32_t st = plan->group_starts[g];
+            const uint32_t sz = plan->group_sizes[g];
+            for (uint32_t i = 0u; i < sz; ++i) {
+                for (uint32_t row = 0u; row < r; ++row) {
+                    plan->c8[row][st + i] = kMr3[row][7u * g + i];
+                }
             }
         }
         return LYNX_SUCCESS;
@@ -1702,6 +1775,13 @@ LynxResult init_active_plan(
 /* Active Profile Encode, Verify, Repair Plan & Sub-Packet Repair             */
 /* ========================================================================== */
 
+/* Microarchitectural Note (Why Strip-Mined KernelTable Beats Factored 40-Mul S = X + Y):
+ * For 20+2+3 ([A,A],[B,C],[C,B]), sharing S_i = X_i ^ Y_i saves scalar GF(2^8) multiplies
+ * (60 -> 40), but streaming 20 data + 5 parity = 25 concurrent 1 MiB shard pointers unpanelized
+ * exceeds Zen 5 L1d/L2 hardware stream-prefetcher & DTLB capacity (-52.5% slowdown at 1 MiB:
+ * 703 us vs 461 us, plus 55 ZMM / 16-reg WASM spills if 30 GFNI matrices are preloaded).
+ * Strip-mining [off, off + strip_b) into L1-resident panels below stays prefetcher-optimal
+ * across Zen 5, ARM64 NEON, and WASM SIMD128 with zero new SIMD code. */
 LYNX_NOINLINE void encode_active_gf8_strip_small(
     const LrcPlan*        plan,
     const KernelTable&    kt,
@@ -2254,92 +2334,7 @@ LynxResult plan_repair_active(
         return LYNX_UNCORRECTABLE;
     }
 
-    /* Profile 301 (Cauchy opt-dist) is NOT maximally recoverable beyond distance d = r + 2:
-     * verify at plan time that at least one surviving excess x excess submatrix is invertible
-     * and persist the selected minimal excess-row subset into helper_mask! */
-    uint32_t chosen_p301_rows[kLrcMaxGlobalR];
-    uint32_t chosen_p301_cnt = 0u;
-    if (plan->variant == LRC_VAR_P301_CAUCHY && excess > 0u) {
-        uint32_t unk_nodes[kLrcMaxGlobalR];
-        uint32_t unk_pivots[kLrcMaxGlobalR];
-        uint32_t m_unk = 0u;
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            if (grp_ecnt[g] <= 1u) {
-                continue;
-            }
-            uint32_t piv = UINT32_MAX;
-            const uint32_t start = plan->group_starts[g];
-            const uint32_t sz    = plan->group_sizes[g];
-            for (uint32_t i = 0u; i < sz; ++i) {
-                const uint32_t nd = start + i;
-                if (is_erased[nd] != 0u) {
-                    if (piv == UINT32_MAX) {
-                        piv = nd;
-                    } else {
-                        unk_nodes[m_unk]  = nd;
-                        unk_pivots[m_unk] = piv;
-                        ++m_unk;
-                    }
-                }
-            }
-            const uint32_t loc_nd = plan->k + g;
-            if (is_erased[loc_nd] != 0u) {
-                if (piv == UINT32_MAX) {
-                    piv = loc_nd;
-                } else {
-                    unk_nodes[m_unk]  = loc_nd;
-                    unk_pivots[m_unk] = piv;
-                    ++m_unk;
-                }
-            }
-        }
-        uint32_t surv_rows[kLrcMaxGlobalR];
-        uint32_t surv_cnt = 0u;
-        for (uint32_t j = 0u; j < plan->r; ++j) {
-            if (is_erased[plan->k + plan->l + j] == 0u) {
-                surv_rows[surv_cnt++] = j;
-            }
-        }
-        bool solvable = false;
-        uint32_t comb[kLrcMaxGlobalR];
-        for (uint32_t i = 0u; i < m_unk; ++i) {
-            comb[i] = i;
-        }
-        for (;;) {
-            uint8_t mat[64];
-            uint8_t inv[64];
-            for (uint32_t ri = 0u; ri < m_unk; ++ri) {
-                const uint32_t row = surv_rows[comb[ri]];
-                for (uint32_t ci = 0u; ci < m_unk; ++ci) {
-                    mat[ri * m_unk + ci] = static_cast<uint8_t>(
-                        scalar_coeff_gf8(plan, row, unk_nodes[ci]) ^
-                        scalar_coeff_gf8(plan, row, unk_pivots[ci]));
-                }
-            }
-            if (mat_inv_gf8(mat, inv, m_unk)) {
-                for (uint32_t ri = 0u; ri < m_unk; ++ri) {
-                    chosen_p301_rows[ri] = surv_rows[comb[ri]];
-                }
-                chosen_p301_cnt = m_unk;
-                solvable = true;
-                break;
-            }
-            int pos = static_cast<int>(m_unk) - 1;
-            while (pos >= 0 && comb[pos] == surv_cnt - m_unk + static_cast<uint32_t>(pos)) {
-                --pos;
-            }
-            if (pos < 0) {
-                break;
-            }
-            ++comb[pos];
-            for (uint32_t k_i = static_cast<uint32_t>(pos) + 1u; k_i < m_unk; ++k_i) {
-                comb[k_i] = comb[k_i - 1u] + 1u;
-            }
-        }
-        if (!solvable) {
-            return LYNX_UNCORRECTABLE;
-        }
-    }
+    /* All active LRC profiles (300, 311, 312) are exact MR: the first `excess` surviving globals always invert! */
 
     std::memset(out_rp, 0, sizeof(*out_rp));
     out_rp->erased_count = erased_count;
@@ -2392,23 +2387,14 @@ LynxResult plan_repair_active(
         }
     }
     if (excess > 0u) {
-        if (plan->variant == LRC_VAR_P301_CAUCHY) {
-            for (uint32_t ri = 0u; ri < chosen_p301_cnt; ++ri) {
-                const uint32_t nd = plan->k + plan->l + chosen_p301_rows[ri];
+        uint32_t added = 0u;
+        for (uint32_t j = 0u; j < plan->r && added < excess; ++j) {
+            const uint32_t nd = plan->k + plan->l + j;
+            if (is_erased[nd] == 0u) {
                 for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
                     out_rp->helper_mask[nd * plan->alpha + ps] = 1u;
                 }
-            }
-        } else {
-            uint32_t added = 0u;
-            for (uint32_t j = 0u; j < plan->r && added < excess; ++j) {
-                const uint32_t nd = plan->k + plan->l + j;
-                if (is_erased[nd] == 0u) {
-                    for (uint32_t ps = 0u; ps < plan->alpha; ++ps) {
-                        out_rp->helper_mask[nd * plan->alpha + ps] = 1u;
-                    }
-                    ++added;
-                }
+                ++added;
             }
         }
     }
@@ -2491,63 +2477,6 @@ LynxResult plan_repair_active_mask(
         return LYNX_UNCORRECTABLE;
     }
 
-    uint32_t chosen_p301_rows[kLrcMaxGlobalR];
-    uint32_t chosen_p301_cnt = 0u;
-    if (plan->variant == LRC_VAR_P301_CAUCHY && excess > 0u) {
-        uint32_t unk_nodes[kLrcMaxGlobalR];
-        uint32_t unk_pivots[kLrcMaxGlobalR];
-        uint32_t m_unk = 0u;
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            if (grp_ecnt[g] <= 1u) continue;
-            uint32_t piv = UINT32_MAX;
-            const uint32_t start = plan->group_starts[g];
-            const uint32_t sz    = plan->group_sizes[g];
-            for (uint32_t i = 0u; i < sz; ++i) {
-                const uint32_t nd = start + i;
-                if (is_erased[nd] != 0u) {
-                    if (piv == UINT32_MAX) piv = nd;
-                    else { unk_nodes[m_unk] = nd; unk_pivots[m_unk] = piv; ++m_unk; }
-                }
-            }
-            const uint32_t loc_nd = plan->k + g;
-            if (is_erased[loc_nd] != 0u) {
-                if (piv == UINT32_MAX) piv = loc_nd;
-                else { unk_nodes[m_unk] = loc_nd; unk_pivots[m_unk] = piv; ++m_unk; }
-            }
-        }
-        uint32_t surv_rows[kLrcMaxGlobalR];
-        uint32_t surv_cnt = 0u;
-        for (uint32_t j = 0u; j < plan->r; ++j) {
-            if (is_erased[plan->k + plan->l + j] == 0u) surv_rows[surv_cnt++] = j;
-        }
-        bool solvable = false;
-        uint32_t comb[kLrcMaxGlobalR];
-        for (uint32_t i = 0u; i < m_unk; ++i) comb[i] = i;
-        for (;;) {
-            uint8_t mat[64], inv[64];
-            for (uint32_t ri = 0u; ri < m_unk; ++ri) {
-                const uint32_t row = surv_rows[comb[ri]];
-                for (uint32_t ci = 0u; ci < m_unk; ++ci) {
-                    mat[ri * m_unk + ci] = static_cast<uint8_t>(
-                        scalar_coeff_gf8(plan, row, unk_nodes[ci]) ^
-                        scalar_coeff_gf8(plan, row, unk_pivots[ci]));
-                }
-            }
-            if (mat_inv_gf8(mat, inv, m_unk)) {
-                for (uint32_t ri = 0u; ri < m_unk; ++ri) chosen_p301_rows[ri] = surv_rows[comb[ri]];
-                chosen_p301_cnt = m_unk;
-                solvable = true;
-                break;
-            }
-            int pos = static_cast<int>(m_unk) - 1;
-            while (pos >= 0 && comb[pos] == surv_cnt - m_unk + static_cast<uint32_t>(pos)) --pos;
-            if (pos < 0) break;
-            ++comb[pos];
-            for (uint32_t k_i = static_cast<uint32_t>(pos) + 1u; k_i < m_unk; ++k_i) comb[k_i] = comb[k_i - 1u] + 1u;
-        }
-        if (!solvable) return LYNX_UNCORRECTABLE;
-    }
-
     std::memset(out_helper_mask, 0, total_slots);
     uint8_t gmask = 0u;
 
@@ -2582,22 +2511,13 @@ LynxResult plan_repair_active_mask(
         }
     }
     if (excess > 0u) {
-        if (plan->variant == LRC_VAR_P301_CAUCHY) {
-            for (uint32_t ri = 0u; ri < chosen_p301_cnt; ++ri) {
-                const uint32_t j = chosen_p301_rows[ri];
-                const uint32_t nd = plan->k + plan->l + j;
+        uint32_t added = 0u;
+        for (uint32_t j = 0u; j < plan->r && added < excess; ++j) {
+            const uint32_t nd = plan->k + plan->l + j;
+            if (is_erased[nd] == 0u) {
                 for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[nd * plan->alpha + ps] = 1u;
                 if (j < 8u) gmask = static_cast<uint8_t>(gmask | static_cast<uint8_t>(1u << j));
-            }
-        } else {
-            uint32_t added = 0u;
-            for (uint32_t j = 0u; j < plan->r && added < excess; ++j) {
-                const uint32_t nd = plan->k + plan->l + j;
-                if (is_erased[nd] == 0u) {
-                    for (uint32_t ps = 0u; ps < plan->alpha; ++ps) out_helper_mask[nd * plan->alpha + ps] = 1u;
-                    if (j < 8u) gmask = static_cast<uint8_t>(gmask | static_cast<uint8_t>(1u << j));
-                    ++added;
-                }
+                ++added;
             }
         }
     }

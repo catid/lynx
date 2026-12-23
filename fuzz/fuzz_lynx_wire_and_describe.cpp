@@ -84,25 +84,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
     require_true((irc == LYNX_SUCCESS) == (wdrc == LYNX_SUCCESS));
 
     // 2. Structured + mutated wire header fuzzing
-    static constexpr lynx_profile_t kProfiles[8] = {
+    static constexpr lynx_profile_t kProfiles[10] = {
         LYNX_PROFILE_AUTO,
         LYNX_PROFILE_CLAY_SHARED16,
         LYNX_PROFILE_SHARED16_R6,
         LYNX_PROFILE_FLAT64_R6,
         LYNX_PROFILE_TRANSPOSE_FLAT_T16,
         LYNX_PROFILE_LRC_MR_SUMRANK,
-        LYNX_PROFILE_LRC_CAUCHY_OPT,
+        LYNX_PROFILE_LRC_MR2_GF8,
+        LYNX_PROFILE_LRC_MR3_GF8,
+        static_cast<lynx_profile_t>(301u),
         static_cast<lynx_profile_t>(999u),
     };
-    static constexpr LynxLayout kLayouts[7] = {
+    static constexpr LynxLayout kLayouts[8] = {
         LYNX_LAYOUT_AUTO, LYNX_LAYOUT_LINEAR, 2u,
         3u, 4u, LYNX_LAYOUT_SHARED_ROTATE,
+        LYNX_LAYOUT_CIRCULAR_INTERLEAVED,
         static_cast<LynxLayout>(99u)
     };
 
     lynx_config_t cfg{};
-    cfg.profile          = kProfiles[br.u8() % 8u];
-    cfg.layout           = kLayouts[br.u8() % 7u];
+    cfg.profile          = kProfiles[br.u8() % 10u];
+    cfg.layout           = kLayouts[br.u8() % 8u];
     cfg.layout_parameter = (br.u8() & 7u) == 0u ? br.u32() : 0u;
     cfg.k                = (br.u8() & 3u) == 0u ? br.u32() : (br.u8() % 68u);
     cfg.r                = (br.u8() & 3u) == 0u ? br.u32() : (br.u8() % 20u);

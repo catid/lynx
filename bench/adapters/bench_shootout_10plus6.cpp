@@ -3,7 +3,7 @@
 //
 // bench_shootout_10plus6.cpp — Additive 10+6 (N=16, Rate 10/16 = 0.625) Storage Shootout Probe:
 //   - Lynx LRC300 (10, 2, 4) [MR Sum-Rank Moore GF(2^16): 10 data + 2 local + 4 global = 16 shards]
-//   - Lynx LRC301 (10, 2, 4) [Parity-Split Cauchy GF(2^8): 10 data + 2 local + 4 global = 16 shards]
+//   - Lynx LRC312 (10, 3, 3) [Exact-MR Mother Curve GF(2^8): 10 data + 3 local + 3 global = 16 shards]
 //   - Cheetah 10+6 RS        [Regime0DirectGF256 AVX-512+GFNI: 10 data + 6 global = 16 shards]
 //   - Intel ISA-L 10+6 RS    [512-bit ec_encode_data_avx512_gfni -> gf_6vect_dot_prod_avx512_gfni,
 //                             both (a) unchunked and (b) best L1/L2-chunked {4K, 8K, 16K, 32K}]
@@ -73,8 +73,6 @@ using Clock = std::chrono::steady_clock;
 using namespace lynx_bench;
 
 constexpr uint32_t kK = 10U;
-constexpr uint32_t kL = 2U;
-constexpr uint32_t kH = 4U;
 constexpr uint32_t kRTotal = 6U;
 constexpr uint32_t kN = 16U;
 
@@ -174,16 +172,19 @@ void record_row(std::vector<LynxRow>& rows, FILE* csv_fp, const LynxRow& r) {
 bool audit_lrc_combinatorics_and_public_abi(
     lynx_internal::lrc::LrcArenaVariant variant,
     lynx_profile_t public_profile,
+    uint32_t l_groups,
+    uint32_t r_globals,
     const char* label,
     lynx_internal::lrc::LrcPlan* out_plan) {
     using namespace lynx_internal::lrc;
+    if (l_groups + r_globals != kRTotal) return false;
 
     lynx_config_t cfg{};
     cfg.profile = public_profile;
     cfg.layout = LYNX_LAYOUT_AUTO;
     cfg.k = kK;
-    cfg.l = kL;
-    cfg.r = kH;
+    cfg.l = l_groups;
+    cfg.r = r_globals;
     cfg.shard_bytes = 0ULL;
 
     lynx_info_t info{};
@@ -192,7 +193,7 @@ bool audit_lrc_combinatorics_and_public_abi(
         return false;
     }
 
-    if (lrc_plan_init(variant, kK, kL, kH, &info.wire_hash, out_plan) != LYNX_SUCCESS) {
+    if (lrc_plan_init(variant, kK, l_groups, r_globals, &info.wire_hash, out_plan) != LYNX_SUCCESS) {
         std::fprintf(stderr, "[shootout] lrc_plan_init failed for %s\n", label);
         return false;
     }
@@ -226,8 +227,8 @@ bool audit_lrc_combinatorics_and_public_abi(
         lynx_ro_t ro_d[kK];
         lynx_rw_t rw_p[kRTotal];
         const uint8_t* d_ptrs[kK];
-        uint8_t* l_ptrs[kL];
-        uint8_t* g_ptrs[kH];
+        uint8_t* l_ptrs[kRTotal];
+        uint8_t* g_ptrs[kRTotal];
         for (uint32_t i = 0U; i < kK; ++i) {
             if (!db[i].allocate(4096U, 64U)) { lynx_plan_destroy(pub_plan); return false; }
             fill_deterministic_payload(db[i].data(), 4096U, kMasterSeed, kStreamPayloadFill, i);
@@ -240,10 +241,10 @@ bool audit_lrc_combinatorics_and_public_abi(
                 return false;
             }
             rw_p[j] = lynx_rw_t{pb_pub[j].data(), 4096U};
-            if (j < kL) {
+            if (j < l_groups) {
                 l_ptrs[j] = pb_int[j].data();
             } else {
-                g_ptrs[j - kL] = pb_int[j].data();
+                g_ptrs[j - l_groups] = pb_int[j].data();
             }
         }
         lynx_in_t lin{};
@@ -277,9 +278,35 @@ bool audit_lrc_combinatorics_and_public_abi(
         }
     }
 
-    // Exhaustive combinatorial erasure audit across all C(16, 5) = 4,368 and C(16, 6) = 8,008 patterns.
-    uint32_t ok5 = 0U, tot5 = 0U;
-    uint32_t ok6 = 0U, tot6 = 0U;
+    auto is_mr_topologically_feasible = [&](const uint32_t* er, uint32_t m) noexcept -> bool {
+        uint32_t eg[kRTotal]{};
+        uint32_t eglob = 0U;
+        for (uint32_t idx = 0U; idx < m; ++idx) {
+            const uint32_t u = er[idx];
+            if (u < kK) {
+                for (uint32_t g = 0U; g < l_groups; ++g) {
+                    if (u >= out_plan->group_starts[g] &&
+                        u < out_plan->group_starts[g] + out_plan->group_sizes[g]) {
+                        ++eg[g];
+                        break;
+                    }
+                }
+            } else if (u < kK + l_groups) {
+                ++eg[u - kK];
+            } else {
+                ++eglob;
+            }
+        }
+        uint32_t demand = eglob;
+        for (uint32_t g = 0U; g < l_groups; ++g) {
+            if (eg[g] > 1U) demand += (eg[g] - 1U);
+        }
+        return demand <= r_globals;
+    };
+
+    // Exhaustive combinatorial Exact-MR audit across all C(16, 5) = 4,368 and C(16, 6) = 8,008 patterns.
+    uint32_t ok5 = 0U, mr5 = 0U, tot5 = 0U, mism5 = 0U;
+    uint32_t ok6 = 0U, mr6 = 0U, tot6 = 0U, mism6 = 0U;
     LrcRepairPlan rp{};
     for (uint32_t a = 0U; a < kN; ++a) {
         for (uint32_t b = a + 1U; b < kN; ++b) {
@@ -288,11 +315,19 @@ bool audit_lrc_combinatorics_and_public_abi(
                     for (uint32_t e = d + 1U; e < kN; ++e) {
                         const uint32_t er5[5] = {a, b, c, d, e};
                         ++tot5;
-                        if (lrc_plan_repair(out_plan, er5, 5U, &rp) == LYNX_SUCCESS) ++ok5;
+                        const bool feas5 = is_mr_topologically_feasible(er5, 5U);
+                        const bool rec5 = (lrc_plan_repair(out_plan, er5, 5U, &rp) == LYNX_SUCCESS);
+                        if (feas5) ++mr5;
+                        if (rec5) ++ok5;
+                        if (feas5 != rec5) ++mism5;
                         for (uint32_t f = e + 1U; f < kN; ++f) {
                             const uint32_t er6[6] = {a, b, c, d, e, f};
                             ++tot6;
-                            if (lrc_plan_repair(out_plan, er6, 6U, &rp) == LYNX_SUCCESS) ++ok6;
+                            const bool feas6 = is_mr_topologically_feasible(er6, 6U);
+                            const bool rec6 = (lrc_plan_repair(out_plan, er6, 6U, &rp) == LYNX_SUCCESS);
+                            if (feas6) ++mr6;
+                            if (rec6) ++ok6;
+                            if (feas6 != rec6) ++mism6;
                         }
                     }
                 }
@@ -302,18 +337,16 @@ bool audit_lrc_combinatorics_and_public_abi(
     const uint32_t t0 = 0U;
     if (lrc_plan_repair(out_plan, &t0, 1U, &rp) != LYNX_SUCCESS) return false;
     std::printf(
-        "[Combinatorial & ABI Audit] %-22s | public_C11_KAT=PASS | single_data_helpers=%u (vs RS 10 = 2.00x less I/O) "
-        "| 5-loss=%u/%u (%.3f%%) | 6-loss=%u/7588_MR (%u/%u = %.2f%% total)\n",
+        "[Combinatorial & ABI Audit] %-22s | public_C11_KAT=PASS | single_data_helpers=%u (vs RS 10 = %.2fx less I/O) "
+        "| 5-loss=%u/%u_MR (%u/%u total) | 6-loss=%u/%u_MR (%u/%u = %.2f%% total)\n",
         label,
         rp.helper_nodes,
-        ok5, tot5, 100.0 * static_cast<double>(ok5) / static_cast<double>(tot5),
-        ok6, ok6, tot6, 100.0 * static_cast<double>(ok6) / static_cast<double>(tot6));
-    if (ok5 != 4368U) {
-        std::fprintf(stderr, "ERROR: %s failed d_min=6 (5-loss %u/4368)\n", label, ok5);
-        return false;
-    }
-    if (variant == LRC_VAR_P300_SUMRANK && ok6 != 7588U) {
-        std::fprintf(stderr, "ERROR: LRC300 expected exact MR 7588/7588 feasible (7588/8008 total) 6-loss, got %u\n", ok6);
+        10.0 / static_cast<double>(rp.helper_nodes),
+        ok5, mr5, ok5, tot5,
+        ok6, mr6, ok6, tot6, 100.0 * static_cast<double>(ok6) / static_cast<double>(tot6));
+    if (mism5 != 0U || mism6 != 0U || ok5 != mr5 || ok6 != mr6) {
+        std::fprintf(stderr, "ERROR: %s failed Exact-MR equivalence (mism5=%u ok5=%u/%u mism6=%u ok6=%u/%u)\n",
+                     label, mism5, ok5, mr5, mism6, ok6, mr6);
         return false;
     }
     return true;
@@ -578,22 +611,22 @@ int main(int argc, char** argv) {
     const lynx_internal::KernelTable* kt = lynx_internal::kernel_table_for_isa(best_isa);
     if (!kt) return 1;
 
-    std::printf("=== Lynx LRC300/301 (10, 2, 4) vs Cheetah 10+6 RS vs Intel ISA-L 10+6 RS Shootout ===\n");
+    std::printf("=== Lynx LRC300 (10,2,4) & LRC312 (10,3,3) vs Cheetah 10+6 RS vs Intel ISA-L 10+6 RS Shootout ===\n");
     std::printf("Pinned 1T CPU: %d | Lynx ISA_id=%u | Cheetah=%d | ISA-L=%d\n",
                 cpu, static_cast<unsigned>(best_isa), LYNX_BENCH_HAS_CHEETAH, LYNX_BENCH_HAS_ISAL);
 
     std::unique_ptr<lynx_internal::lrc::LrcPlan> plan300(new (std::nothrow) lynx_internal::lrc::LrcPlan{});
-    std::unique_ptr<lynx_internal::lrc::LrcPlan> plan301(new (std::nothrow) lynx_internal::lrc::LrcPlan{});
-    if (!plan300 || !plan301) return 1;
+    std::unique_ptr<lynx_internal::lrc::LrcPlan> plan312(new (std::nothrow) lynx_internal::lrc::LrcPlan{});
+    if (!plan300 || !plan312) return 1;
 
     if (!audit_lrc_combinatorics_and_public_abi(
-            lynx_internal::lrc::LRC_VAR_P300_SUMRANK, LYNX_PROFILE_LRC_MR_SUMRANK,
+            lynx_internal::lrc::LRC_VAR_P300_SUMRANK, LYNX_PROFILE_LRC_MR_SUMRANK, 2U, 4U,
             "Lynx_LRC300_10_2_4", plan300.get())) {
         return 1;
     }
     if (!audit_lrc_combinatorics_and_public_abi(
-            lynx_internal::lrc::LRC_VAR_P301_CAUCHY, LYNX_PROFILE_LRC_CAUCHY_OPT,
-            "Lynx_LRC301_10_2_4", plan301.get())) {
+            lynx_internal::lrc::LRC_VAR_P312_MR3_GF8, LYNX_PROFILE_LRC_MR3_GF8, 3U, 3U,
+            "Lynx_LRC312_10_3_3", plan312.get())) {
         return 1;
     }
     if (!audit_clay_r6_combinatorics_and_public_abi(
@@ -708,7 +741,7 @@ int main(int argc, char** argv) {
             };
 
             // -----------------------------------------------------------------
-            // 1. Lynx LRC300 (10, 2, 4) & LRC301 (10, 2, 4)
+            // 1. Lynx LRC300 (10, 2, 4) & LRC312 (10, 3, 3)
             // -----------------------------------------------------------------
             struct LrcEntry {
                 const char* name;
@@ -716,11 +749,13 @@ int main(int argc, char** argv) {
             };
             const LrcEntry lrc_entries[2] = {
                 {"lynx_lrc300_10_2_4", plan300.get()},
-                {"lynx_lrc301_10_2_4", plan301.get()},
+                {"lynx_lrc312_10_3_3", plan312.get()},
             };
 
             for (const auto& le : lrc_entries) {
                 using namespace lynx_internal::lrc;
+                const uint32_t le_l = le.plan->l;
+                const uint32_t le_h = le.plan->r;
                 const size_t enc_ws_b = lrc_workspace_bytes(le.plan, LRC_OP_ENCODE, S);
                 const size_t rep_ws_b = lrc_workspace_bytes(le.plan, LRC_OP_REPAIR_SUBPKT, S);
                 AlignedBuffer ws;
@@ -729,12 +764,12 @@ int main(int argc, char** argv) {
                 // Pre-encode all slots for this LRC variant
                 for (size_t sl = 0U; sl < rot; ++sl) {
                     const uint8_t* d_in[kK];
-                    uint8_t* l_out[kL];
-                    uint8_t* g_out[kH];
+                    uint8_t* l_out[kRTotal];
+                    uint8_t* g_out[kRTotal];
                     uint8_t* base = shard_ring.data() + sl * kN * S;
                     for (uint32_t d = 0U; d < kK; ++d) d_in[d] = base + static_cast<size_t>(d) * S;
-                    for (uint32_t l = 0U; l < kL; ++l) l_out[l] = base + static_cast<size_t>(kK + l) * S;
-                    for (uint32_t g = 0U; g < kH; ++g) g_out[g] = base + static_cast<size_t>(kK + kL + g) * S;
+                    for (uint32_t l = 0U; l < le_l; ++l) l_out[l] = base + static_cast<size_t>(kK + l) * S;
+                    for (uint32_t g = 0U; g < le_h; ++g) g_out[g] = base + static_cast<size_t>(kK + le_l + g) * S;
                     if (lrc_encode(le.plan, kt, d_in, l_out, g_out, S, ws.data(), enc_ws_b) != LYNX_SUCCESS) {
                         return 1;
                     }
@@ -745,13 +780,13 @@ int main(int argc, char** argv) {
                 {
                     auto run_enc = [&](size_t sl) {
                         const uint8_t* d_in[kK];
-                        uint8_t* l_out[kL];
-                        uint8_t* g_out[kH];
+                        uint8_t* l_out[kRTotal];
+                        uint8_t* g_out[kRTotal];
                         const uint8_t* base = shard_ring.data() + sl * kN * S;
                         uint8_t* obase = out_ring.data() + sl * kRTotal * S;
                         for (uint32_t d = 0U; d < kK; ++d) d_in[d] = base + static_cast<size_t>(d) * S;
-                        for (uint32_t l = 0U; l < kL; ++l) l_out[l] = obase + static_cast<size_t>(l) * S;
-                        for (uint32_t g = 0U; g < kH; ++g) g_out[g] = obase + static_cast<size_t>(kL + g) * S;
+                        for (uint32_t l = 0U; l < le_l; ++l) l_out[l] = obase + static_cast<size_t>(l) * S;
+                        for (uint32_t g = 0U; g < le_h; ++g) g_out[g] = obase + static_cast<size_t>(le_l + g) * S;
                         (void)lrc_encode(le.plan, kt, d_in, l_out, g_out, S, ws.data(), enc_ws_b);
                     };
                     run_enc(0U);

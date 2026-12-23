@@ -2,7 +2,7 @@
 
 > **Navigation:** [Overview](README.md) · [Math in 5 Minutes](math.md)
 
-This index maps the finite-field constructions, `4 KiB` physical block-device I/O models, subpacket storage layouts, Verify-Then-Commit (VTC) integrity contracts, and Lean 4 formal proofs for **Lynx's six active profiles (`101`, `105`, `106`, `230`, `300`, `301`)** across six focused chapters.
+This index maps the finite-field constructions, `4 KiB` physical block-device I/O models, subpacket storage layouts, Verify-Then-Commit (VTC) integrity contracts, and Lean 4 formal proofs for **Lynx's seven active profiles (`101`, `105`, `106`, `230`, `300`, `311`, `312`)** across six focused chapters.
 
 ---
 
@@ -12,9 +12,9 @@ This index maps the finite-field constructions, `4 KiB` physical block-device I/
 | :--- | :--- |
 | **[Ch. 1 — Distributed Storage Repair I/O](docs/math/01-distributed-storage-repair-io.md)** | Classical MSR cut-set bound vs. planned `4 KiB` physical sector union $`B_{4\mathrm{K}}`$, profile shard-size grids (`LYNX_INVALID_SIZE`), zero-overread divisibility ($`4096 \mid L`$), helper extent count $`R`$, three-level NVMe coalescer (`LYNX_IO_EXACT` or `LYNX_IO_DEVICE`, default objective `LYNX_MIN_BYTES`), and small-write parity fanout $`b_P`$. |
 | **[Ch. 2 — Clay101 Shared16 & Layouts](docs/math/02-clay-shared16-and-layouts.md)** | Primitive RS field $`\mathbb{F}_{2^8}`$ (`0x11D`), involutory pairwise coupling $`T_c`$ ($`c = \mathtt{0x07}`$), `Shared16` (`Profile 101`, $`r = 4, \alpha = 16`$, Vandermonde checks verified across all `10,626` 4-node patterns, sibling-helper formula $`B_{101}`$, all five geometries `2.11×–2.76×`), and active layouts `LINEAR` (`1`) & `SHARED_ROTATE` (`7`, `p2l`/`l2p`). |
-| **[Ch. 3 — Wide-Stripe 64+16 Flat-T16 & Lean 4](docs/math/03-wide-stripe-flat-t16-and-lean4.md)** | Transposed-Parity MDS `Flat-T16` (`Profile 230`, `64+16`, $`E_{16}, \alpha = 16`$, $`B/S = 139/16 = 8.6875`$ single / $`16.75`$ cross-group pair, unit-column-sum $`(x-1)`$ compositum nonsingularity, collision-quotient rank boundary, per-decode `T16ErasureDecodePlan` SIMD solvers), and all **19 Lean 4 theorems** (`proofs/transposed_parity_mds/`). |
-| **[Ch. 4 — LRC300 Sum-Rank & LRC301 Cauchy](docs/math/04-lrc-sumrank-and-cauchy.md)** | Excess erasure budget $`\Delta(I) \le h`$ over augmented groups $`H_g = D_g \cup \{L_g\}`$, `LRC300` Sum-Rank Moore MR-LRC (ordered $`\mathbb{F}_{2^8}`$/$`\mathbb{F}_{2^{16}}`$ domain precedence, MR proof), `LRC301` optimal-distance 1-byte Normalized Cauchy LRC ($`d_{\min} = h + 2`$, admissibility guard, non-MR counterexample), and geometry-dependent trade-offs. |
-| **[Ch. 5 — VTC Integrity, 7-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)** | Domain-separated `SHA-256` preimages (V2 stripe and shard digests, V1 range leaves, V2 recipes and V1 bindings), pre-read vs. post-read authentication checks, BDD ($`2e + s \le d_{\min} - 1`$) vs. `LYNX_EC_AUTH_PMDS` on `LRC300`, deterministic Vandermonde probing (`1/19` mixed, `1/19/29` no-erasure), full-stripe VTC vs. `LYNX_REQUIRE_LEAVES` contracts, 7-ISA table, and primary references. |
+| **[Ch. 3 — Wide-Stripe 64+16 Flat-T16 & Lean 4](docs/math/03-wide-stripe-flat-t16-and-lean4.md)** | Transposed-Parity MDS `Flat-T16` (`Profile 230`, `64+16`, $`E_{16}, \alpha = 16`$, $`B/S = 139/16 = 8.6875`$ single / $`16.75`$ cross-group pair / $`19.4921875`$ 16-stripe `GF(16)` rotated worst-pair mean, unit-column-sum $`(x-1)`$ compositum nonsingularity, per-decode `T16ErasureDecodePlan` SIMD solvers), and all **19 Lean 4 theorems** (`proofs/transposed_parity_mds/`). |
+| **[Ch. 4 — Maximally Recoverable LRCs (`300`, `311`, `312`)](docs/math/04-lrc-sumrank-and-cauchy.md)** | Excess erasure budget $`\Delta(I) \le h`$ over augmented groups $`H_g = D_g \cup \{L_g\}`$, `LRC300` Sum-Rank Moore MR-LRC ($`\mathbb{F}_{2^8}`$/$`\mathbb{F}_{2^{16}}`$), 1-byte $`\mathbb{F}_{2^8}`$ Exact-MR mother curves `LRC311` (`20+2+3`) & `LRC312` (`21+3+3`) (replacing retired non-MR `301`), puncturing/shortening MR proofs, and `LYNX_LAYOUT_CIRCULAR_INTERLEAVED` (`layout = 8`). |
+| **[Ch. 5 — VTC Integrity, 7-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)** | Domain-separated `SHA-256` preimages (V2 stripe and shard digests, V1 range leaves, V2 recipes and V1 bindings), pre-read vs. post-read authentication checks, BDD ($`2e + s \le d_{\min} - 1`$) vs. `LYNX_EC_AUTH_PMDS` on `LRC300`/`311`/`312`, deterministic Vandermonde probing (`1/19` mixed, `1/19/29` no-erasure), full-stripe VTC vs. `LYNX_REQUIRE_LEAVES` contracts, 7-ISA table, and primary references. |
 | **[Ch. 6 — Exact-MDS `r = 6` Regenerating Codes](docs/math/06-clay-r6-exact-mds.md)** | Consecutive Vandermonde (`20`-mul XOR-symmetric `10+6`) & `ASR-RS` ($`k \gt 10`$), `SHARED16_R6` (`105`, Half-Multiply $`E_2`$ `0x20`/`0x2B` coupling $`T_z`$, `134,596/134,596` MDS to `18+6`, `Layout-32K`/`Layout-64K+`), `FLAT64_R6` (`106`, $`S = 6 L_6 + 4 L_4`$, $`E_2`$ `0x20`/`0x2B`/`0x60` & $`E_4`$ `0x06`, 2,384,418 supports for `k = 17..24` including 593,775 at `24+6`), Karatsuba `e2_lincomb_128`, and `2-Vec` LUT sharing. |
 
 ---
@@ -53,7 +53,7 @@ Every persistent stripe is bound by a canonical 64-byte little-endian wire descr
 
 ---
 
-## Six Active Production Profiles
+## Seven Active Production Profiles
 
 For each resolved profile, `lynx_describe` reports the minimum $`m`$ (`min_shard_bytes`) and multiple $`b`$ (`shard_multiple`) in bytes. Use `lynx_round_shard_bytes` and pad each shard before binding the plan.
 
@@ -68,9 +68,10 @@ S_{\mathrm{eff}} = b \left\lceil \frac{\max(S_{\mathrm{req}}, m)}{b} \right\rcei
 | 106 Flat64 R6 | 4096 | 512 | $`\gcd(L_6,L_4)`$ |
 | 230 Flat-T16 | 1024 | 1024 | $`S/16`$ |
 | 300 MR Sum-Rank | 64 | 64 | $`S`$ |
-| 301 Cauchy | 64 | 64 | $`S`$ |
+| 311 MR2 GF8 | 64 | 64 | $`S`$ |
+| 312 MR3 GF8 | 64 | 64 | $`S`$ |
 
-Families 1, 2 and 3 respectively contain the three Clay-family profiles, Flat-T16 alone, and the two LRC profiles. Clay101 and Shared16 R6 are reduced-subpacketization coupled-layer MDS codes. Their uniform single-target means of $`5.95 S`$ at `16+4` and $`3.50 S`$ at `10+6` exceed the respective MSR cut-set bounds of $`4.75 S`$ and $`2.50 S`$.
+Families 1, 2 and 3 respectively contain the three Clay-family profiles, Flat-T16 alone, and the three MR-LRC profiles (legacy non-MR profile `301` is retired fail-closed with `LYNX_UNSUPPORTED`). Clay101 and Shared16 R6 are reduced-subpacketization coupled-layer MDS codes. Their uniform single-target means of $`5.95 S`$ at `16+4` and $`3.50 S`$ at `10+6` exceed the respective MSR cut-set bounds of $`4.75 S`$ and $`2.50 S`$.
 
 | Profile | ID | Construction & Geometries | Key Properties & Chapter |
 | :--- | :---: | :--- | :--- |
@@ -78,8 +79,9 @@ Families 1, 2 and 3 respectively contain the three Clay-family profiles, Flat-T1
 | **`LYNX_PROFILE_SHARED16_R6`** | `105` | All-node Half-Multiply $`E_2`$ (`0x20`/`0x2B`) coupled MDS ($`r = 6, \alpha = 16`$, `6+6..18+6`) | Symmetric data+parity 1-loss (**`-65.0%`** `10+6`, $`\le 2`$ ext), **`-40.0%`** for `{0,1}`, `134,596` MDS ([Ch. 6](docs/math/06-clay-r6-exact-mds.md)) |
 | **`LYNX_PROFILE_FLAT64_R6`** | `106` | Heterogeneous `XorSym-Flat6+Flat4` MDS ($`r = 6, \alpha = 6+4`$, $`E_2`$/$`E_4`$, `6+6..24+6`) | Peak cold DRAM `1T`/`8T` encode & data repair (**`-66%..-69%`** 1-loss, **`-40%..-44%`** 2-loss), `593,775` supports at `24+6` ([Ch. 6](docs/math/06-clay-r6-exact-mds.md)) |
 | **`LYNX_PROFILE_TRANSPOSE_FLAT_T16`** | `230` | Transposed-Parity MDS (`64+16`, $`E_{16}, \alpha = 16`$, $`V X + \gamma (U X)^{\mathsf{T}} = 0`$) | $`B/S = 139/16 = 8.6875`$ (**`1024/139 ≈ 7.37×`** cut, `1` ext single-node), 19 Lean 4 theorems ([Ch. 3](docs/math/03-wide-stripe-flat-t16-and-lean4.md)) |
-| **`LYNX_PROFILE_LRC_MR_SUMRANK`** | `300` | Sum-Rank Moore MR-LRC ($`\alpha = 1`$, $`\mathbb{F}_{2^8}`$ & $`\mathbb{F}_{2^{16}}`$, `(12,2,2)`, `(16,2,4)`, `(32,4,4)`) | Unconditional MR erasure recovery ($`\Delta(I) \le h`$), locator-qualified `LYNX_EC_AUTH_PMDS` healing ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
-| **`LYNX_PROFILE_LRC_CAUCHY_OPT`** | `301` | Optimal-distance 1-byte Cauchy LRC ($`\alpha = 1`$, $`\mathbb{F}_{2^8}`$, `(12,2,2)`, `(16,2,4)`) | Exact $`d_{\min} = h + 2`$, faster `(16,2,4)` encode & multi-decode, `BDD` healing ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
+| **`LYNX_PROFILE_LRC_MR_SUMRANK`** | `300` | Sum-Rank Moore MR-LRC ($`\alpha = 1`$, $`\mathbb{F}_{2^8}`$ & $`\mathbb{F}_{2^{16}}`$, `(12,2,2)`, `(16,2,4)`, `(32,4,4)`) | Unconditional MR erasure recovery ($`\Delta(I) \le h`$, $`h \le 4`$), `BDD` & `LYNX_EC_AUTH_PMDS` healing ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
+| **`LYNX_PROFILE_LRC_MR2_GF8`** | `311` | 1-byte $`\mathbb{F}_{2^8}`$ Exact-MR 2-group mother curve ($`\alpha = 1, \ell = 2, 1 \le h \le 3, 2 \le k \le 20`$) | `64,401/64,401` Exact-MR on `20+2+3`, 1-byte GFNI speed, `BDD` & `LYNX_EC_AUTH_PMDS`, optional `CIRCULAR_INTERLEAVED` `25/25` bursts ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
+| **`LYNX_PROFILE_LRC_MR3_GF8`** | `312` | 1-byte $`\mathbb{F}_{2^8}`$ Exact-MR 3-group mother curve ($`\alpha = 1, \ell = 3, 1 \le h \le 3, 3 \le k \le 21`$) | `316,197/316,197` Exact-MR on `21+3+3`, 1-byte GFNI speed, `BDD` & `LYNX_EC_AUTH_PMDS`, optional `CIRCULAR_INTERLEAVED` `27/27` bursts ([Ch. 4](docs/math/04-lrc-sumrank-and-cauchy.md)) |
 
 ---
 
@@ -101,8 +103,9 @@ Families 1, 2 and 3 respectively contain the three Clay-family profiles, Flat-T1
 | 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
 | 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
 | 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
-| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
-| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
+| 311 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 311 GF8 | `(20,2,3)` | 4,096 | 2,816 | 6,912 | 6.75 |
+| 312 GF8 | `(21,3,3)` | 4,096 | 2,880 | 6,976 | 6.8125 |
 
 ## Formal Proof & Verification Status
 

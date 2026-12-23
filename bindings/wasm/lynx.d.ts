@@ -15,14 +15,21 @@ export const LynxProfile: Readonly<{
   FLAT64_R6: 106;
   TRANSPOSE_FLAT_T16: 230;
   LRC_MR_SUMRANK: 300;
-  LRC_CAUCHY_OPT: 301;
+  LRC_MR2_GF8: 311;
+  LRC_MR3_GF8: 312;
 }>;
 
 export const LynxLayout: Readonly<{
   AUTO: 0;
   LINEAR: 1;
   SHARED_ROTATE: 7;
+  CIRCULAR_INTERLEAVED: 8;
 }>;
+
+export function lrcLogicalToRingSlot(k: number, l: number, r: number, logicalNode: number): number;
+export function lrcRingSlotToLogical(k: number, l: number, r: number, ringSlot: number): number;
+export function flatT16LogicalToPhysicalSlot(logicalNode: number, stripeId: number | bigint): number;
+export function flatT16PhysicalToLogicalSlot(physicalSlot: number, stripeId: number | bigint): number;
 
 export const LynxIsa: Readonly<{
   AUTO: 0;

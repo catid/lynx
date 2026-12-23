@@ -532,8 +532,8 @@ void train_lrc_active(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
         {LYNX_PROFILE_LRC_MR_SUMRANK,                12u, 2u, 2u, true},
         {LYNX_PROFILE_LRC_MR_SUMRANK,                16u, 2u, 4u, true},
         {LYNX_PROFILE_LRC_MR_SUMRANK,                32u, 4u, 4u, true},
-        {LYNX_PROFILE_LRC_CAUCHY_OPT,           12u, 2u, 2u, false},
-        {LYNX_PROFILE_LRC_CAUCHY_OPT,           16u, 2u, 4u, false}
+        {LYNX_PROFILE_LRC_MR2_GF8,                   20u, 2u, 3u, true},
+        {LYNX_PROFILE_LRC_MR3_GF8,                   21u, 3u, 3u, true}
     };
     /* Strictly holdout-disjoint sizes (never matching Microscope {4K,16K,64K,256K,1M,4M}). */
     const uint64_t sizes[] = {12288ull, 24576ull};

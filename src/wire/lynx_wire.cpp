@@ -1,5 +1,5 @@
-/* Persistent 64-byte wire descriptors for six profiles: Clay (101, 105, 106),
- * Wide (230) and LRC (300, 301). resolve_profile defines each byte grid
+/* Persistent 64-byte wire descriptors for seven profiles: Clay (101, 105, 106),
+ * Wide (230) and MR-LRC (300, 311, 312; legacy non-MR 301 retired). resolve_profile defines each byte grid
  * (m, b). Round to b * ceil(max(requested, m) / b) before binding.
  * Flat64's gcd(L6, L4) describes its planes, independently of this grid. */
 #define LYNX_ENFORCE_BASELINE_TU 1
@@ -81,7 +81,7 @@ bool retired_profile(lynx_profile_t p) noexcept {
         case 210: case 211: case 212: case 213:
         case 220: case 221: case 222: case 223: case 224: case 225:
         case 231: case 232:
-        case 302: case 303: case 304: case 305: case 306:
+        case 301: case 302: case 303: case 304: case 305: case 306:
         case 307: case 308: case 309: case 310:
         case 400: case 401:
             return true;
@@ -266,8 +266,11 @@ LynxResult resolve_profile(
                 return LYNX_INVALID_GEOMETRY;
             }
             if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_LINEAR;
-            if (lay != LYNX_LAYOUT_LINEAR) {
+            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_CIRCULAR_INTERLEAVED) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_UNSUPPORTED;
+            }
+            if (lay == LYNX_LAYOUT_CIRCULAR_INTERLEAVED && (cfg.k % cfg.l) != 0u) {
+                return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_GEOMETRY;
             }
             if (cfg.layout_parameter != 0u) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
@@ -290,31 +293,63 @@ LynxResult resolve_profile(
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
             break;
         }
-        case LYNX_PROFILE_LRC_CAUCHY_OPT: {
-            if (cfg.l == 0u || cfg.r == 0u || cfg.r > 4u || cfg.k < cfg.l ||
-                cfg.k + cfg.r + 1u > LYNX_MAX_NODES) {
+        case LYNX_PROFILE_LRC_MR2_GF8: {
+            if (cfg.l != 2u || cfg.r == 0u || cfg.r > 3u || cfg.k < 2u || cfg.k > 20u) {
                 return LYNX_INVALID_GEOMETRY;
             }
             if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_LINEAR;
-            if (lay != LYNX_LAYOUT_LINEAR) {
+            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_CIRCULAR_INTERLEAVED) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_UNSUPPORTED;
+            }
+            if (lay == LYNX_LAYOUT_CIRCULAR_INTERLEAVED && (cfg.k % 2u) != 0u) {
+                return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_GEOMETRY;
             }
             if (cfg.layout_parameter != 0u) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
             }
             out.family          = LYNX_CODE_LRC;
-            out.profile         = LYNX_PROFILE_LRC_CAUCHY_OPT;
+            out.profile         = LYNX_PROFILE_LRC_MR2_GF8;
             out.layout          = lay;
             out.alpha           = 1u;
             out.symbol_bytes    = 1u;
             out.distance        = cfg.r + 2u;
-            out.caps            = LYNX_CAP_BDD | LYNX_CAP_LEAVES;
+            out.caps            = LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
             out.min_shard_bytes = 64u;
             out.shard_multiple  = 64u;
             out.plan_bytes      = 4096u;
             out.field_tag       = 0x0000011Du;
             out.ring_param      = 0u;
-            out.generator_tag   = 0x00000001u;
+            out.generator_tag   = 0x03112023u;
+            out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
+            break;
+        }
+        case LYNX_PROFILE_LRC_MR3_GF8: {
+            if (cfg.l != 3u || cfg.r == 0u || cfg.r > 3u || cfg.k < 3u || cfg.k > 21u) {
+                return LYNX_INVALID_GEOMETRY;
+            }
+            if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_LINEAR;
+            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_CIRCULAR_INTERLEAVED) {
+                return from_wire ? LYNX_WIRE_MISMATCH : LYNX_UNSUPPORTED;
+            }
+            if (lay == LYNX_LAYOUT_CIRCULAR_INTERLEAVED && (cfg.k % 3u) != 0u) {
+                return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_GEOMETRY;
+            }
+            if (cfg.layout_parameter != 0u) {
+                return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
+            }
+            out.family          = LYNX_CODE_LRC;
+            out.profile         = LYNX_PROFILE_LRC_MR3_GF8;
+            out.layout          = lay;
+            out.alpha           = 1u;
+            out.symbol_bytes    = 1u;
+            out.distance        = cfg.r + 2u;
+            out.caps            = LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES;
+            out.min_shard_bytes = 64u;
+            out.shard_multiple  = 64u;
+            out.plan_bytes      = 4096u;
+            out.field_tag       = 0x0000011Du;
+            out.ring_param      = 0u;
+            out.generator_tag   = 0x03122133u;
             out.group_tag       = balanced_partition_crc32c(cfg.k, cfg.l);
             break;
         }
@@ -409,9 +444,17 @@ ProfileCandidates profile_candidates(const lynx_config_t& cfg, uint32_t workload
     if (cfg.profile != LYNX_PROFILE_AUTO) return {{cfg.profile}, 1};
     const bool prefer_mutable = workload == LYNX_MUTABLE;
     if (cfg.l) {
-        return prefer_mutable
-            ? ProfileCandidates{{LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_PROFILE_LRC_MR_SUMRANK}, 2}
-            : ProfileCandidates{{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_PROFILE_LRC_CAUCHY_OPT}, 2};
+        if (cfg.l == 2u) {
+            return (cfg.r == 3u || prefer_mutable)
+                ? ProfileCandidates{{LYNX_PROFILE_LRC_MR2_GF8, LYNX_PROFILE_LRC_MR_SUMRANK}, 2}
+                : ProfileCandidates{{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_PROFILE_LRC_MR2_GF8}, 2};
+        }
+        if (cfg.l == 3u) {
+            return (cfg.r == 3u || prefer_mutable)
+                ? ProfileCandidates{{LYNX_PROFILE_LRC_MR3_GF8, LYNX_PROFILE_LRC_MR_SUMRANK}, 2}
+                : ProfileCandidates{{LYNX_PROFILE_LRC_MR_SUMRANK, LYNX_PROFILE_LRC_MR3_GF8}, 2};
+        }
+        return ProfileCandidates{{LYNX_PROFILE_LRC_MR_SUMRANK}, 1};
     }
     if (cfg.k == 64 && cfg.r == 16) return {{LYNX_PROFILE_TRANSPOSE_FLAT_T16}, 1};
     if (cfg.r == 4) return {{LYNX_PROFILE_CLAY_SHARED16}, 1};

@@ -5,7 +5,7 @@
 //                        + SHARED16 101 (10+4, 16+4; SHARED_ROTATE)
 //   - Family 2 (Cyclic): 201 (DFT_G3), 202 (DFT_G4), 211 (F2_255), 212 (F2_257),
 //                        213 (F2_4369), 230 (Flat T16: 8.6875S / 16.75S / 60.625S)
-//   - Family 3 (LRC):    Active persistent 300, 301, 305, 308, 309
+//   - Family 3 (LRC):    Active persistent MR-LRC 300, 311, 312
 //                        + ALL ARENA-PROMOTE challengers 1001..1009 (AS_PACK4_LW/RF,
 //                          FROB16_ONDEMAND, FROB16_ORBIT_SORTED 5B & 8B sorted-key
 //                          modes, D32, A32, D64, A64, SCALAR_64_8_8).
@@ -2495,8 +2495,9 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas
         {"lrc300_mr_sumrank",      "(12,2,2)", LRC_VAR_P300_SUMRANK, 12U, 2U, 2U, false},
         {"lrc300_mr_sumrank",      "(16,2,4)", LRC_VAR_P300_SUMRANK, 16U, 2U, 4U, true},
         {"lrc300_mr_sumrank",      "(32,4,4)", LRC_VAR_P300_SUMRANK, 32U, 4U, 4U, false},
-        {"lrc301_cauchy_opt_dist", "(12,2,2)", LRC_VAR_P301_CAUCHY,  12U, 2U, 2U, false},
-        {"lrc301_cauchy_opt_dist", "(16,2,4)", LRC_VAR_P301_CAUCHY,  16U, 2U, 4U, false}
+        {"lrc311_mr2_gf8",         "(12,2,2)", LRC_VAR_P311_MR2_GF8, 12U, 2U, 2U, false},
+        {"lrc311_mr2_gf8",         "(20,2,3)", LRC_VAR_P311_MR2_GF8, 20U, 2U, 3U, false},
+        {"lrc312_mr3_gf8",         "(21,3,3)", LRC_VAR_P312_MR3_GF8, 21U, 3U, 3U, false}
     };
 
     const lynx_isa_t best_isa = lynx_detected_isa();
@@ -2514,7 +2515,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas
         // Use canonical frozen C11 wire_hash for active persistent LRC profiles (300/301/305/308/309),
         // and deterministic domain-tagged SHA-256 for non-wire ARENA-PROMOTE challengers 1001..1009.
         lynx_hash_t wire_hash{};
-        const bool is_active_lrc = (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P301_CAUCHY);
+        const bool is_active_lrc = (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P311_MR2_GF8 || sp.var == LRC_VAR_P312_MR3_GF8);
         if (is_active_lrc) {
             lynx_config_t wcfg{};
             wcfg.profile = static_cast<lynx_profile_t>(static_cast<uint32_t>(sp.var));
@@ -3009,10 +3010,11 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas
 
                         const bool use_p308_e3 = false;
                         const bool use_auth_pmds = ((plan->caps & LYNX_CAP_AUTH_PMDS) != 0ULL) &&
-                                                   (sp.var == LRC_VAR_P300_SUMRANK);
+                                                   (sp.var == LRC_VAR_P300_SUMRANK ||
+                                                    sp.var == LRC_VAR_P311_MR2_GF8 ||
+                                                    sp.var == LRC_VAR_P312_MR3_GF8);
                         const bool use_bdd = (!use_auth_pmds) &&
-                                             ((plan->caps & LYNX_CAP_BDD) != 0ULL) &&
-                                             (sp.var == LRC_VAR_P301_CAUCHY);
+                                             ((plan->caps & LYNX_CAP_BDD) != 0ULL);
 
                         if (use_p308_e3 || use_auth_pmds || use_bdd) {
                             // Positive e=1 silent corruption heal rotating across pre-corrupted cold-ring slots!

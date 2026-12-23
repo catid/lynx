@@ -147,11 +147,25 @@ static int test_describe_and_frozen_wire_vectors(void) {
              0x78u,0xa7u,0xdeu,0x4bu,0x5au,0x3eu,0xfbu,0xc3u,0x0eu,0x57u,0x81u,0x28u,0x7du,0xc9u,0xebu,0xb6u}
         },
         {
-            "301_cauchy_12_2_4", LYNX_CODE_LRC, LYNX_PROFILE_LRC_CAUCHY_OPT, LYNX_LAYOUT_LINEAR,
-            12u, 4u, 2u, 4096u, 1u, 1u, 0x11Du, 0u, 1u, 0xfb08d8dbu,
-            LYNX_CAP_BDD, LYNX_CAP_MR | LYNX_CAP_AUTH_PMDS,
-            {0x43u,0x43u,0x1fu,0xc8u,0xd9u,0xe1u,0xbau,0xe2u,0x5fu,0xa5u,0x2fu,0x2du,0x3bu,0x7fu,0x4bu,0xd3u,
-             0x64u,0xb0u,0xa6u,0x71u,0xa7u,0x92u,0x0cu,0xbfu,0x17u,0x44u,0x6au,0x1du,0x70u,0x5cu,0xd1u,0xcau}
+            "311_mr2_gf8_20_2_3", LYNX_CODE_LRC, LYNX_PROFILE_LRC_MR2_GF8, LYNX_LAYOUT_LINEAR,
+            20u, 3u, 2u, 4096u, 1u, 1u, 0x11Du, 0u, 0x03112023u, 0x15480c79u,
+            LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES, LYNX_CAP_MDS,
+            {0xc2u,0x62u,0xb0u,0xdau,0x78u,0x29u,0xedu,0xf0u,0x65u,0x22u,0xc3u,0x25u,0xa6u,0x18u,0x34u,0xa7u,
+             0x50u,0xbeu,0x78u,0xebu,0xcau,0x2au,0x1bu,0x4cu,0x15u,0xceu,0x0au,0xd0u,0xfau,0x76u,0xafu,0x8bu}
+        },
+        {
+            "311_mr2_gf8_20_2_3_circ", LYNX_CODE_LRC, LYNX_PROFILE_LRC_MR2_GF8, LYNX_LAYOUT_CIRCULAR_INTERLEAVED,
+            20u, 3u, 2u, 4096u, 1u, 1u, 0x11Du, 0u, 0x03112023u, 0x15480c79u,
+            LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES, LYNX_CAP_MDS,
+            {0x67u,0x21u,0xcdu,0x47u,0x02u,0xcfu,0x7bu,0x53u,0x46u,0x07u,0xe4u,0xa3u,0x59u,0x2au,0xb4u,0xc1u,
+             0xcau,0x4au,0xacu,0x0cu,0xf1u,0x42u,0xafu,0xd0u,0xe4u,0xc8u,0xf8u,0x9bu,0xe1u,0xa2u,0xbau,0x56u}
+        },
+        {
+            "312_mr3_gf8_21_3_3", LYNX_CODE_LRC, LYNX_PROFILE_LRC_MR3_GF8, LYNX_LAYOUT_LINEAR,
+            21u, 3u, 3u, 4096u, 1u, 1u, 0x11Du, 0u, 0x03122133u, 0x5e6c2403u,
+            LYNX_CAP_MR | LYNX_CAP_BDD | LYNX_CAP_AUTH_PMDS | LYNX_CAP_LEAVES, LYNX_CAP_MDS,
+            {0x62u,0x47u,0xfeu,0x1au,0x94u,0x0au,0x83u,0x23u,0x50u,0x64u,0xe1u,0xebu,0x49u,0xb0u,0xebu,0xb3u,
+             0xbdu,0xcfu,0x0eu,0xa5u,0x80u,0xb9u,0x59u,0x06u,0xcdu,0x23u,0xc3u,0xd9u,0xd4u,0xa0u,0x30u,0xc4u}
         }
     };
 
@@ -221,7 +235,7 @@ static int test_describe_and_frozen_wire_vectors(void) {
         }
     }
 
-    /* 4. Profile 230 algebraic floor (256 B) vs mandatory divisibility grid (1024 B) + Clay101 & 301 boundaries. */
+    /* 4. Profile 230 algebraic floor (256 B) vs mandatory divisibility grid (1024 B) + Clay101 & 311/312 boundaries. */
     memset(&cfg, 0, sizeof(cfg));
     cfg.profile = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
     cfg.layout = LYNX_LAYOUT_LINEAR; cfg.k = 64u; cfg.r = 16u;
@@ -246,14 +260,18 @@ static int test_describe_and_frozen_wire_vectors(void) {
     if (check_rc(lynx_wire_unpack(&info.wire, &hdr), LYNX_WIRE_MISMATCH, "wire_unpack S=0 rejected")) return 1;
 
     memset(&cfg, 0, sizeof(cfg));
-    cfg.profile = LYNX_PROFILE_LRC_CAUCHY_OPT;
-    cfg.k = 12u; cfg.l = 2u; cfg.r = 5u;
-    if (check_rc(lynx_describe(&cfg, LYNX_ISA_SCALAR, &info), LYNX_INVALID_GEOMETRY, "p301 h=5")) return 1;
+    cfg.profile = LYNX_PROFILE_LRC_MR2_GF8;
+    cfg.k = 20u; cfg.l = 2u; cfg.r = 4u;
+    if (check_rc(lynx_describe(&cfg, LYNX_ISA_SCALAR, &info), LYNX_INVALID_GEOMETRY, "p311 r=4")) return 1;
+    cfg.r = 3u; cfg.k = 21u;
+    if (check_rc(lynx_describe(&cfg, LYNX_ISA_SCALAR, &info), LYNX_INVALID_GEOMETRY, "p311 k=21")) return 1;
+    cfg.k = 19u; cfg.layout = LYNX_LAYOUT_CIRCULAR_INTERLEAVED;
+    if (check_rc(lynx_describe(&cfg, LYNX_ISA_SCALAR, &info), LYNX_INVALID_GEOMETRY, "p311 odd k circular")) return 1;
 
-    /* 5. All retired v1.0 arena profiles + 22 reserved TIER-B profiles + retired layouts MUST return LYNX_UNSUPPORTED! */
+    /* 5. All retired v1.0/v2.0 profiles (incl. non-MR 301) + reserved TIER-B profiles + retired layouts MUST return LYNX_UNSUPPORTED! */
     static const uint16_t retired[] = {
         100, 102, 103, 104, 200, 201, 202, 203, 204, 205, 210, 211, 212, 213,
-        220, 221, 222, 223, 224, 225, 231, 232, 302, 303, 304, 305, 306, 307,
+        220, 221, 222, 223, 224, 225, 231, 232, 301, 302, 303, 304, 305, 306, 307,
         308, 309, 310, 400, 401
     };
     cfg = lynx_clay4(10, 4096);
@@ -298,18 +316,24 @@ static int test_recommender_matrix(void) {
     if (check_rc(lynx_recommend_profile(&req, NULL, &rec), LYNX_SUCCESS, "rec CLAY 10+4")) return 1;
     if (rec.profile != LYNX_PROFILE_CLAY_SHARED16 || rec.layout != LYNX_LAYOUT_SHARED_ROTATE) return 1;
 
-    /* 5. LRC AUTO 16+2+4 default selects MR Sum-Rank 300; LYNX_MUTABLE selects Cauchy 301 unless MR/AUTH_PMDS required! */
+    /* 5. LRC AUTO: r=4 selects MR Sum-Rank 300; r=3 selects Exact-MR GF(2^8) 311 (l=2) / 312 (l=3); r=2 MUTABLE selects 311! */
     memset(&req, 0, sizeof(req));
     req.k = 16u; req.l = 2u; req.r = 4u; req.shard_bytes = 4096u;
     if (check_rc(lynx_recommend_profile(&req, NULL, &rec), LYNX_SUCCESS, "rec 16+2+4 default")) return 1;
     if (rec.profile != LYNX_PROFILE_LRC_MR_SUMRANK) return 1;
     memset(&wl, 0, sizeof(wl));
     wl.workload = LYNX_MUTABLE;
-    if (check_rc(lynx_recommend_profile(&req, &wl, &rec), LYNX_SUCCESS, "rec 16+2+4 MUTABLE")) return 1;
-    if (rec.profile != LYNX_PROFILE_LRC_CAUCHY_OPT) return 1;
-    wl.require_caps = LYNX_CAP_AUTH_PMDS;
-    if (check_rc(lynx_recommend_profile(&req, &wl, &rec), LYNX_SUCCESS, "rec 16+2+4 MUTABLE+AUTH_PMDS")) return 1;
+    if (check_rc(lynx_recommend_profile(&req, &wl, &rec), LYNX_SUCCESS, "rec 16+2+4 MUTABLE -> 300 (r=4)")) return 1;
     if (rec.profile != LYNX_PROFILE_LRC_MR_SUMRANK) return 1;
+    req.k = 20u; req.l = 2u; req.r = 3u;
+    if (check_rc(lynx_recommend_profile(&req, NULL, &rec), LYNX_SUCCESS, "rec 20+2+3 -> 311")) return 1;
+    if (rec.profile != LYNX_PROFILE_LRC_MR2_GF8) return 1;
+    req.k = 21u; req.l = 3u; req.r = 3u;
+    if (check_rc(lynx_recommend_profile(&req, NULL, &rec), LYNX_SUCCESS, "rec 21+3+3 -> 312")) return 1;
+    if (rec.profile != LYNX_PROFILE_LRC_MR3_GF8) return 1;
+    req.k = 12u; req.l = 2u; req.r = 2u;
+    if (check_rc(lynx_recommend_profile(&req, &wl, &rec), LYNX_SUCCESS, "rec 12+2+2 MUTABLE -> 311")) return 1;
+    if (rec.profile != LYNX_PROFILE_LRC_MR2_GF8) return 1;
 
     /* 6. LRC AUTO 32+4+4 selects Sum-Rank 300! */
     memset(&req, 0, sizeof(req));
@@ -427,7 +451,8 @@ static int test_v2(void) {
     const lynx_config_t profiles[] = {
         lynx_clay4(10, 4096), lynx_shared6(10, 4096), lynx_flat6(10, 4096),
         lynx_wide16(4096), lynx_lrc(LYNX_PROFILE_LRC_MR_SUMRANK, 12, 2, 4, 4096),
-        lynx_lrc(LYNX_PROFILE_LRC_CAUCHY_OPT, 11, 4, 4, 4096)
+        lynx_lrc(LYNX_PROFILE_LRC_MR2_GF8, 20, 2, 3, 4096),
+        lynx_lrc_interleaved(LYNX_PROFILE_LRC_MR3_GF8, 21, 3, 3, 4096)
     };
     const uint64_t removed = (UINT64_C(7) << 2) | (UINT64_C(1) << 12);
     const lynx_wire_t empty_wire = {{0}};

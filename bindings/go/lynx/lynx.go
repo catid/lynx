@@ -76,9 +76,9 @@ const (
 	HelperAndTargetSha256 IntegrityScheme = C.LYNX_HELPER_AND_TARGET_SHA256
 )
 
-// Profile selects a codec. Six production profiles use byte grids (minimum m, multiple b).
+// Profile selects a codec. Seven production profiles use byte grids (minimum m, multiple b).
 // 101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
-// 300 and 301 (64, 64). Pad to b * ceil(max(requested, m) / b).
+// and 300, 311, 312 (64, 64). Pad to b * ceil(max(requested, m) / b).
 // For Flat64 (106) the plane quantum is gcd(L6, L4).
 // Clay101 (k = 6, 10, 12, 16, 20) and Shared16 R6 use reduced-subpacketization
 // coupled-layer MDS. Uniform single-target reads average 5.95 S at 16+4
@@ -92,17 +92,39 @@ const (
 	ProfileFlat64R6         Profile = C.LYNX_PROFILE_FLAT64_R6
 	ProfileTransposeFlatT16 Profile = C.LYNX_PROFILE_TRANSPOSE_FLAT_T16
 	ProfileLRCMRSumrank     Profile = C.LYNX_PROFILE_LRC_MR_SUMRANK
-	ProfileLRCCauchyOpt     Profile = C.LYNX_PROFILE_LRC_CAUCHY_OPT
+	ProfileLRCMR2GF8        Profile = C.LYNX_PROFILE_LRC_MR2_GF8
+	ProfileLRCMR3GF8        Profile = C.LYNX_PROFILE_LRC_MR3_GF8
 )
 
 // Layout identifies a subpacket storage layout.
 type Layout uint32
 
 const (
-	LayoutAuto         Layout = C.LYNX_LAYOUT_AUTO
-	LayoutLinear       Layout = C.LYNX_LAYOUT_LINEAR
-	LayoutSharedRotate Layout = C.LYNX_LAYOUT_SHARED_ROTATE
+	LayoutAuto                Layout = C.LYNX_LAYOUT_AUTO
+	LayoutLinear              Layout = C.LYNX_LAYOUT_LINEAR
+	LayoutSharedRotate        Layout = C.LYNX_LAYOUT_SHARED_ROTATE
+	LayoutCircularInterleaved Layout = C.LYNX_LAYOUT_CIRCULAR_INTERLEAVED
 )
+
+func LrcLogicalToRingSlot(k, l, r, logicalNode uint32) (uint32, bool) {
+	v := uint32(C.lynx_lrc_logical_to_ring_slot(C.uint32_t(k), C.uint32_t(l), C.uint32_t(r), C.uint32_t(logicalNode)))
+	return v, v != ^uint32(0)
+}
+
+func LrcRingSlotToLogical(k, l, r, ringSlot uint32) (uint32, bool) {
+	v := uint32(C.lynx_lrc_ring_slot_to_logical(C.uint32_t(k), C.uint32_t(l), C.uint32_t(r), C.uint32_t(ringSlot)))
+	return v, v != ^uint32(0)
+}
+
+func FlatT16LogicalToPhysicalSlot(logicalNode uint32, stripeID uint64) (uint32, bool) {
+	v := uint32(C.lynx_flat_t16_logical_to_physical_slot(C.uint32_t(logicalNode), C.uint64_t(stripeID)))
+	return v, v != ^uint32(0)
+}
+
+func FlatT16PhysicalToLogicalSlot(physicalSlot uint32, stripeID uint64) (uint32, bool) {
+	v := uint32(C.lynx_flat_t16_physical_to_logical_slot(C.uint32_t(physicalSlot), C.uint64_t(stripeID)))
+	return v, v != ^uint32(0)
+}
 
 // ISA selects a CPU execution tier.
 type ISA uint32
@@ -295,8 +317,11 @@ func Wide16Config(bytes uint64) Config {
 func LrcMRConfig(k, groups, globals uint32, bytes uint64) Config {
 	return Config{Profile: ProfileLRCMRSumrank, K: k, L: groups, R: globals, ShardBytes: bytes}
 }
-func LrcCauchyConfig(k, groups, globals uint32, bytes uint64) Config {
-	return Config{Profile: ProfileLRCCauchyOpt, K: k, L: groups, R: globals, ShardBytes: bytes}
+func LrcMR2Config(k, globals uint32, bytes uint64) Config {
+	return Config{Profile: ProfileLRCMR2GF8, K: k, L: 2, R: globals, ShardBytes: bytes}
+}
+func LrcMR3Config(k, globals uint32, bytes uint64) Config {
+	return Config{Profile: ProfileLRCMR3GF8, K: k, L: 3, R: globals, ShardBytes: bytes}
 }
 func (c Config) toC() C.lynx_config_t {
 	var out C.lynx_config_t

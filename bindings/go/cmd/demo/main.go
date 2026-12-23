@@ -82,7 +82,8 @@ func main() {
 		{"Clay101 Shared16 (10+4)", lynx.Clay4Config(10, 65536)},
 		{"Cyc230 Flat-T16 (64+16)", lynx.Wide16Config(65536)},
 		{"LRC300 MR-SumRank (12,2,2)", lynx.LrcMRConfig(12, 2, 2, 4096)},
-		{"LRC301 Cauchy (12,2,2)", lynx.LrcCauchyConfig(12, 2, 2, 4096)},
+		{"LRC311 MR2-GF8 (20,2,3)", lynx.LrcMR2Config(20, 3, 4096)},
+		{"LRC312 MR3-GF8 (21,3,3)", lynx.LrcMR3Config(21, 3, 4096)},
 	}
 	for _, tc := range cases {
 		if err := runDemo(tc.label, tc.cfg, 0); err != nil {

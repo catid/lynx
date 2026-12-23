@@ -54,9 +54,9 @@ fn check(rc: sys::LynxResult) -> Result<()> {
     }
 }
 
-/// Six production profiles use byte grids (minimum m, multiple b).
+/// Seven production profiles use byte grids (minimum m, multiple b).
 /// 101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
-/// 300 and 301 (64, 64). Pad to b * ceil(max(requested, m) / b).
+/// and 300, 311, 312 (64, 64). Pad to b * ceil(max(requested, m) / b).
 /// For Flat64 (106) the plane quantum is gcd(L6, L4).
 /// Clay101 (k = 6, 10, 12, 16, 20) and Shared16 R6 use reduced-subpacketization
 /// coupled-layer MDS. Uniform single-target reads average 5.95 S at 16+4
@@ -71,7 +71,8 @@ impl Profile {
     pub const FLAT64_R6: Self = Self(sys::LYNX_PROFILE_FLAT64_R6);
     pub const TRANSPOSE_FLAT_T16: Self = Self(sys::LYNX_PROFILE_TRANSPOSE_FLAT_T16);
     pub const LRC_MR_SUMRANK: Self = Self(sys::LYNX_PROFILE_LRC_MR_SUMRANK);
-    pub const LRC_CAUCHY_OPT: Self = Self(sys::LYNX_PROFILE_LRC_CAUCHY_OPT);
+    pub const LRC_MR2_GF8: Self = Self(sys::LYNX_PROFILE_LRC_MR2_GF8);
+    pub const LRC_MR3_GF8: Self = Self(sys::LYNX_PROFILE_LRC_MR3_GF8);
 }
 
 /// Subpacket storage layout selector.
@@ -82,6 +83,64 @@ impl Layout {
     pub const AUTO: Self = Self(sys::LYNX_LAYOUT_AUTO);
     pub const LINEAR: Self = Self(sys::LYNX_LAYOUT_LINEAR);
     pub const SHARED_ROTATE: Self = Self(sys::LYNX_LAYOUT_SHARED_ROTATE);
+    pub const CIRCULAR_INTERLEAVED: Self = Self(sys::LYNX_LAYOUT_CIRCULAR_INTERLEAVED);
+}
+
+#[must_use]
+pub const fn lrc_logical_to_ring_slot(k: u32, l: u32, r: u32, logical_node: u32) -> Option<u32> {
+    let n = (k as u64) + (l as u64) + (r as u64);
+    if l == 0 || r == 0 || k < l || !k.is_multiple_of(l) || n > 256 || (logical_node as u64) >= n {
+        return None;
+    }
+    if logical_node < k {
+        let g_data = k / l;
+        return Some((logical_node % g_data) * l + (logical_node / g_data));
+    }
+    Some(logical_node)
+}
+
+#[must_use]
+pub const fn lrc_ring_slot_to_logical(k: u32, l: u32, r: u32, ring_slot: u32) -> Option<u32> {
+    let n = (k as u64) + (l as u64) + (r as u64);
+    if l == 0 || r == 0 || k < l || !k.is_multiple_of(l) || n > 256 || (ring_slot as u64) >= n {
+        return None;
+    }
+    if ring_slot < k {
+        let g_data = k / l;
+        return Some((ring_slot % l) * g_data + (ring_slot / l));
+    }
+    Some(ring_slot)
+}
+
+#[must_use]
+pub const fn flat_t16_logical_to_physical_slot(logical_node: u32, stripe_id: u64) -> Option<u32> {
+    if logical_node >= 80 {
+        return None;
+    }
+    if logical_node >= 64 {
+        return Some(logical_node);
+    }
+    let mut a = 1 + (logical_node >> 4);
+    let mut s = (stripe_id & 15) as u32;
+    let mut p = 0u32;
+    let mut bit = 0;
+    while bit < 4 {
+        if (s & 1) != 0 {
+            p ^= a;
+        }
+        s >>= 1;
+        a <<= 1;
+        if (a & 16) != 0 {
+            a ^= 0x13;
+        }
+        bit += 1;
+    }
+    Some((logical_node & 0x30) | ((logical_node & 15) ^ (p & 15)))
+}
+
+#[must_use]
+pub const fn flat_t16_physical_to_logical_slot(physical_slot: u32, stripe_id: u64) -> Option<u32> {
+    flat_t16_logical_to_physical_slot(physical_slot, stripe_id)
 }
 
 /// CPU ISA execution tier.
@@ -295,8 +354,11 @@ impl Config {
     pub const fn lrc_mr(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
         Self::geometry(Profile::LRC_MR_SUMRANK, k, groups, globals, bytes)
     }
-    pub const fn lrc_cauchy(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
-        Self::geometry(Profile::LRC_CAUCHY_OPT, k, groups, globals, bytes)
+    pub const fn lrc_mr2(k: u32, globals: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::LRC_MR2_GF8, k, 2, globals, bytes)
+    }
+    pub const fn lrc_mr3(k: u32, globals: u32, bytes: u64) -> Self {
+        Self::geometry(Profile::LRC_MR3_GF8, k, 3, globals, bytes)
     }
     pub const fn auto(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
         Self::geometry(Profile::AUTO, k, groups, globals, bytes)
@@ -1773,15 +1835,31 @@ mod tests {
     }
 
     #[test]
-    fn winner_lrc301_cauchy_12_2_2() {
+    fn winner_lrc311_and_lrc312_mr_gf8() {
         run_winner_roundtrip(
-            "LRC301 Cauchy (12,2,2)",
-            Config::lrc_cauchy(12, 2, 2, 4096),
+            "LRC311 MR2-GF8 (20,2,3)",
+            Config::lrc_mr2(20, 3, 4096).with_layout(Layout::CIRCULAR_INTERLEAVED),
             0,
-            &[0, 7, 15],
+            &[0, 1, 2, 10, 11],
             true,
             Some(4),
         );
+        run_winner_roundtrip(
+            "LRC312 MR3-GF8 (21,3,3)",
+            Config::lrc_mr3(21, 3, 4096),
+            0,
+            &[0, 1, 7, 8, 14, 15],
+            true,
+            Some(5),
+        );
+        for i in 0..25 {
+            let slot = lrc_logical_to_ring_slot(20, 2, 3, i).unwrap();
+            assert_eq!(lrc_ring_slot_to_logical(20, 2, 3, slot), Some(i));
+        }
+        for i in 0..80 {
+            let slot = flat_t16_logical_to_physical_slot(i, 11).unwrap();
+            assert_eq!(flat_t16_physical_to_logical_slot(slot, 11), Some(i));
+        }
     }
 
     #[test]

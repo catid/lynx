@@ -386,8 +386,31 @@ func TestWinnerLRC300MRSumrank(t *testing.T) {
 	runWinnerSuite(t, "LRC300 MR-SumRank (12,2,2)", lynx.LrcMRConfig(12, 2, 2, 4096), 0, []uint32{1, 8, 14}, 3)
 }
 
-func TestWinnerLRC301Cauchy(t *testing.T) {
-	runWinnerSuite(t, "LRC301 Cauchy (12,2,2)", lynx.LrcCauchyConfig(12, 2, 2, 4096), 0, []uint32{0, 7, 15}, 4)
+func TestWinnerLRC311And312MRGF8(t *testing.T) {
+	cfg311 := lynx.LrcMR2Config(20, 3, 4096)
+	cfg311.Layout = lynx.LayoutCircularInterleaved
+	runWinnerSuite(t, "LRC311 MR2-GF8 (20,2,3)", cfg311, 0, []uint32{0, 1, 2, 10, 11}, 4)
+	runWinnerSuite(t, "LRC312 MR3-GF8 (21,3,3)", lynx.LrcMR3Config(21, 3, 4096), 0, []uint32{0, 1, 7, 8, 14, 15}, 5)
+	for i := uint32(0); i < 25; i++ {
+		rs, ok := lynx.LrcLogicalToRingSlot(20, 2, 3, i)
+		if !ok {
+			t.Fatalf("LrcLogicalToRingSlot(%d) failed", i)
+		}
+		ln, ok := lynx.LrcRingSlotToLogical(20, 2, 3, rs)
+		if !ok || ln != i {
+			t.Fatalf("LrcRingSlotToLogical(%d) = %d", rs, ln)
+		}
+	}
+	for i := uint32(0); i < 80; i++ {
+		ps, ok := lynx.FlatT16LogicalToPhysicalSlot(i, 13)
+		if !ok {
+			t.Fatalf("FlatT16LogicalToPhysicalSlot(%d) failed", i)
+		}
+		ln, ok := lynx.FlatT16PhysicalToLogicalSlot(ps, 13)
+		if !ok || ln != i {
+			t.Fatalf("FlatT16PhysicalToLogicalSlot(%d) = %d", ps, ln)
+		}
+	}
 }
 
 // TestEmbeddedStructCGOCheck2AndRace proves pointer-bearing Go struct buffers

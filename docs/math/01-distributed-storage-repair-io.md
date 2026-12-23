@@ -40,9 +40,10 @@ S_{\mathrm{eff}} = b \left\lceil \frac{\max(S_{\mathrm{req}}, m)}{b} \right\rcei
 | 106 Flat64 R6 | 4096 | 512 | $`\gcd(L_6,L_4)`$ |
 | 230 Flat-T16 | 1024 | 1024 | $`S/16`$ |
 | 300 MR Sum-Rank | 64 | 64 | $`S`$ |
-| 301 Cauchy | 64 | 64 | $`S`$ |
+| 311 MR2 GF8 | 64 | 64 | $`S`$ |
+| 312 MR3 GF8 | 64 | 64 | $`S`$ |
 
-All six active production profiles accept positive multiples of `4 KiB` without padding. A zero size queries geometry without producing a stored descriptor. An explicit off-grid nonzero size returns `LYNX_INVALID_SIZE`. For Flat64 the plane quantum describes the split $`S=6L_6+4L_4`$ and can differ from the binding multiple.
+All seven active production profiles accept positive multiples of `4 KiB` without padding. A zero size queries geometry without producing a stored descriptor. An explicit off-grid nonzero size returns `LYNX_INVALID_SIZE`. For Flat64 the plane quantum describes the split $`S=6L_6+4L_4`$ and can differ from the binding multiple.
 
 Clay101 (101) and Shared16 R6 (105) are reduced-subpacketization coupled-layer MDS codes. Their uniform-target means of $`5.95 S`$ on `16+4` and $`3.50 S`$ on `10+6` exceed the all-helper MSR cut-set bounds of $`4.75 S`$ and $`2.50 S`$, respectively.
 
@@ -145,8 +146,9 @@ For the `1 MiB` overwrite probe, change the first `4 KiB` of data node 0 and com
 | 105 `SHARED16_R6` | `10+6` | 27 | 4.50× |
 | 106 `FLAT64_R6` | `10+6` | 6 | 1.00× |
 | 230 Flat-T16 | `64+16` | 31 | 1.94× |
-| 300 / 301 LRC | `(12,2,2)` | 3 | 0.75× |
-| 300 / 301 LRC | `(16,2,4)` | 5 | 0.83× |
+| 300 / 311 MR-LRC | `(12,2,2)` | 3 | 0.75× |
+| 311 / 312 MR-LRC | `(20,2,3)`, `(21,3,3)` | 4 | 0.80× / 0.67× |
+| 300 MR-LRC | `(16,2,4)` | 5 | 0.83× |
 | 300 LRC | `(32,4,4)` | 5 | 0.625× |
 
 LRC touches one local parity and all $`h`$ globals, giving $`b_P=h+1`$. Coupled codes can vary with the plane. At offset 65,536 on node 0, Clay101 modifies 14 sectors in `10+4` and 11 in `16+4`.

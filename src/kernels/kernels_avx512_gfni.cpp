@@ -4459,10 +4459,18 @@ LYNX_NOINLINE void lrc::gf8_lrc_fused_encode_avx512_gfni(
     const LrcPlan& plan, const uint8_t* const* data, uint8_t* const* locals,
     uint8_t* const* globals, std::size_t bytes) noexcept {
     uint8_t mat[64];
-    for (unsigned r = 0; r < 4; ++r) {
-        std::memcpy(mat + 16u * r, plan.c8[r], 16u);
+    for (unsigned r = 0; r < plan.r; ++r) {
+        std::memcpy(mat + plan.k * r, plan.c8[r], plan.k);
     }
-    fused_gf8<4, true>(mat, 16u, 2u, plan.group_sizes, data, locals, globals, bytes, nullptr);
+    if (plan.r == 2u) {
+        fused_gf8<2, true>(mat, plan.k, plan.l, plan.group_sizes, data, locals, globals, bytes, nullptr);
+        return;
+    }
+    if (plan.r == 3u) {
+        fused_gf8<3, true>(mat, plan.k, plan.l, plan.group_sizes, data, locals, globals, bytes, nullptr);
+        return;
+    }
+    fused_gf8<4, true>(mat, plan.k, plan.l, plan.group_sizes, data, locals, globals, bytes, nullptr);
 }
 
 LYNX_NOINLINE void gf8_lrc_fused_encode_avx512_gfni(
