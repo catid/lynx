@@ -40,7 +40,7 @@ Because Lynx fetches roughly one-third as many bytes from DRAM and across the ne
 
 ![Lynx r = 6 Estimated Network Rebuild and Multi-Geometry Scaling](docs/charts/lynx_r6_network_and_multigeom.png)
 
-Full `32 KiB–1 MiB` benchmark tables and comparisons across [Clay101](docs/charts/lynx_clay101_vs_competitors.png), [wide `64+16` stripes](docs/charts/lynx_wide64_vs_rs.png), [local repair (`LRC`)](docs/charts/lynx_lrc_performance.png), and [CPU `SIMD` backends](docs/charts/lynx_isa_scaling.png) live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+On `4 KiB+` rack-local stripes, 1-byte `GF(256)` Exact-MR mother curves (`LRC_MR2_GF8` `20+2+3` and `LRC_MR3_GF8` `21+3+3`) encode at **`68.8 / 67.2 GB/s` warm** (**`26.8 / 26.5 GB/s` cold DRAM**, `1T` `9980X`), while `10+3+3` heals single-drive losses from `4` local peers at **`324.0 GB/s` warm / `85.0 GB/s` cold** (**`2,285 MB/s`** cold `100 GbE` rebuild, **`3.04×`** Intel ISA-L RS). Full `32 KiB–1 MiB` benchmark tables across [Clay101](docs/charts/lynx_clay101_vs_competitors.png), [wide `64+16` stripes](docs/charts/lynx_wide64_vs_rs.png), [local repair (`LRC`)](docs/charts/lynx_lrc_performance.png), and [CPU `SIMD` backends](docs/charts/lynx_isa_scaling.png) live in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ## Where Lynx Fits
 
@@ -146,7 +146,7 @@ c++ -std=c++20 -Iinclude rebuild.cpp build/liblynx.a -o rebuild && ./rebuild
 - **[docs/USAGE.md](docs/USAGE.md)** — Exact `1`..`6`-failure read-volume breakdowns, planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), throughput metrics, `SHA-256` slice verification, and C11/C++20 workspace sizing.
 - **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and zero-copy **[WebAssembly SIMD128 (ESM/TypeScript)](bindings/wasm/)** bindings, plus **[SwiftPM](Package.swift)**, **[iOS XCFramework](scripts/build_ios_xcframework.sh)**, and **[Android NDK](scripts/build_android.sh)** builds.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full `Threadripper 9980X` cold-DRAM & network-modeled shootouts across `Clay101`, `Shared16`, `Flat64`, `Flat-T16`, and `LRC`.
-- **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/transposed_parity_mds/README.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-distributed-storage-repair-io.md) derivations, and `19` machine-checked Lean 4 theorems.
+- **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/transposed_parity_mds/README.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-distributed-storage-repair-io.md) derivations, and `26` machine-checked Lean 4 theorems.
 - **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and distributed storage erasure-coding paper.
 
 ## Acknowledgments & License

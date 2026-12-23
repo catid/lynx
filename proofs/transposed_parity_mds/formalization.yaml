@@ -33,8 +33,11 @@ sources:
       obstruction MDS theorem, closed-form systematic encoder, unified rank-one
       determinant identity for flat (8.6875 S and 16.75 S) and rack-aware
       (3.50 S) single-node repair, five-moment corrupt-remote-disk unique
-      recovery theorem, and symbolic GF(256) 64+16 non-vacuity constructions
-      developed for the Lynx storage erasure-coding library.
+      recovery theorem, byte-field GF(256) MR-LRC subfield-cubic (20+2+3) and
+      hyperplane-coset (21+3+3) mother curves, circular interleaved burst,
+      Flat-T16 slot rotation, and 64-plane Clay 5-extent layout bounds, and
+      symbolic GF(256) non-vacuity constructions developed for the Lynx
+      storage erasure-coding library.
   - title: "Explicit constructions of MSR codes for clustered distributed storage: The rack-aware storage model"
     type: "paper"
     authors:
@@ -48,11 +51,46 @@ sources:
       bandwidth cut-set formula d_bar / (d_bar - k_bar + 1) (Eq. (2)), evaluated
       at 8x10 (64+16) in rack_T8_cross_rack_bandwidth_achieves_cutset.
 
+  - title: "Partial-MDS Codes and their Application to RAID Type of Architectures"
+    type: "paper"
+    authors:
+      - "Mario Blaum"
+      - "James Lee Hafner"
+      - "Steven Hetzler"
+    id: "https://doi.org/10.1109/TIT.2013.2252395"
+    location: "IEEE Transactions on Information Theory, vol. 59, no. 7, pp. 4510-4519, 2013"
+    relationship: "background"
+    note: >-
+      Background reference for Maximal Recoverability (MR / PMDS) and the LRC
+      excess-erasure budget Delta(I) <= h formalized in ByteMrLrc and
+      LayoutBounds.
+  - title: "Clay Codes: Moulding MDS Codes to Yield an MSR Code"
+    type: "paper"
+    authors:
+      - "Myna Vajha"
+      - "Vinayak Ramkumar"
+      - "Bhagyashree Puranik"
+      - "Ganesh Kini"
+      - "Elita Lobo"
+      - "Birenjith Sasidharan"
+      - "P. Vijay Kumar"
+      - "Alexander Barg"
+      - "Min Ye"
+      - "Siddhartha Narayan"
+      - "Shashank Hussain"
+    id: "https://www.usenix.org/conference/fast18/presentation/vajha"
+    location: "16th USENIX Conference on File and Storage Technologies (FAST '18), pp. 139-154, 2018"
+    relationship: "background"
+    note: >-
+      Background reference for coupled-plane Clay storage codes whose 64-plane
+      3-axis partial-read contiguous-extent lower bound (66 runs => >= 5 extents)
+      is proved in clay64_sixty_six_runs_five_extent_lower_bound.
+
 related_formalizations: []
 
 status:
   scope: >-
-    All 19 advertised theorems in Challenge.lean and comparator.json are proved
+    All 26 advertised theorems in Challenge.lean and comparator.json are proved
     completely and symbolically in Lean v4.35.0-rc2 + Mathlib without custom
     axioms, sorry, or native_decide. Formalized results cover: (1) general
     Transposed-Parity MDS unique recovery across arbitrary r-node erasure sets
@@ -118,7 +156,13 @@ fidelity:
     and establishes full MDS, systematic V_P = I_16, balanced 8x10 fibres of
     x^5 + x^-5, and ordinary 4-moment single-node repair (IsUnit (A * P).det),
     without asserting U_P * P = I_8 or instantiating the 5-moment shift/tag
-    hypotheses.
+    hypotheses; and (iii) mr2_gf8_mother_curve_block_symmetry_and_rank and
+    mr3_gf8_coset_hyperplane_exclusion_and_rank prove symbolic 3x3
+    pivot-reduced global difference rank across all multi-group excess
+    partitions over arbitrary characteristic-2 fields (plus exact 0x11D
+    10 notin H coset-sum certification and concrete GaloisField 2 8 20+2+3 and
+    21+3+3 witnesses), while missing-global coordinate-projection subcases for
+    specific decimal basis triples remain covered by native rank tests.
 
 review:
   status: "self-assessed"
@@ -131,7 +175,9 @@ review:
     5 when c != 0 via explicit (M^4)_{4,3} = c), upgraded 5-moment corrupt-disk
     localization to end-to-end failed-shard and remote-corruption recovery, and
     verified exact finrank, alignment, and non-vacuity metadata across all
-    three GF(256) witnesses.
+    GF(256) witnesses; expanded from 19 to 26 theorems with ByteMrLrc.lean,
+    LayoutBounds.lean, and AxiomAudit.lean (0 warnings under
+    -DwarningAsError=true and three-kernel con-ron + nanoda + Lean replay).
 
 alignment:
   namespace: "TransposedParityMds"
@@ -231,6 +277,42 @@ alignment:
       module: "Challenge"
       status: "proved"
       note: "Constructive 64+16 non-vacuity over GaloisField 2 8 using 8 size-10 fibres of x^5 + x^-5."
+
+    - source: "Part VI (Ch. 4 / Profile 311 20+2+3 MR-LRC Mother Curve): Involutory Shear, [A,A; B,C; C,B] Block Symmetry, Shared-Product Identity, and 3x3 Subfield-Cubic MR Rank"
+      lean: "TransposedParityMds.mr2_gf8_mother_curve_block_symmetry_and_rank"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any characteristic-2 Field F with subfield B and delta notin B, proves S^2 = I_3, [A,A; B,C; C,B] block symmetry, 40-multiply shared-product identity, and full 3x3 pivot-difference rank across (3,0), (0,3), (2,1), and (1,2)."
+    - source: "Part VI (Ch. 4 / Profile 312 21+3+3 MR-LRC Mother Curve): Hyperplane Coset-Sum Exclusion (sum s_g b_g = 10 notin H) and 3x3 Three-Group MR Rank"
+      lean: "TransposedParityMds.mr3_gf8_coset_hyperplane_exclusion_and_rank"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves 3x3 pivot-difference nonsingularity across (3,0,0), (2,1,0), and (1,1,1) whenever sum_g s_g b_g notin H <= B and eta notin B, together with the exact 0x11D certificate tau_312 = 10 notin {0,1,214,215,78,79,152,153}."
+    - source: "Part VI (Ch. 4 / Symbolic GF(256) Non-Vacuity Witness for Profile 311 20+2+3): Concrete 20-Data [A,A; B,C; C,B] Mother Curve over GaloisField 2 8"
+      lean: "TransposedParityMds.nonvacuous_mr2_gf256_20_2_3"
+      module: "Challenge"
+      status: "proved"
+      note: "Constructs B = {z in GaloisField 2 8 | z^16 = z}, 11 distinct points (t_0 = 0 + 10 data points per group), explicit shear-symmetric W, W_inv, and 3x20 [A,A; B,C; C,B] matrix G with nonsingular 3x3 mixed differences (0 native_decide)."
+    - source: "Part VI (Ch. 4 / Symbolic GF(256) Non-Vacuity Witness for Profile 312 21+3+3): Concrete 21-Data Hyperplane-Coset Mother Curve over GaloisField 2 8"
+      lean: "TransposedParityMds.nonvacuous_mr3_gf256_21_3_3"
+      module: "Challenge"
+      status: "proved"
+      note: "Constructs 8-element F_2-hyperplane H subset B <= GaloisField 2 8, coset offset sum s_g b_g in B \ H, and 8 points per group (t_g(0) = 0 + 7 data points = 21 data columns) with nonsingular 3x3 (1,1,1) pivot differences (0 native_decide)."
+    - source: "Part VI (Ch. 4 / Circular Group-Interleaved Ring Placement): Maximum-Length (g + h) Circular Burst Admissibility (25/25 on 20+2+3, 27/27 on 21+3+3)"
+      lean: "TransposedParityMds.circular_interleaved_burst_recovery_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "Proves excess monotonicity, exact Delta(B(p_0, g+h)) = h for all starts p_0 (Delta <= h for all L <= g+h), impossibility Delta(I) >= h+1 for |I| >= g+h+1, and 25/25 vs 10/25 (20+2+3) and 27/27 vs 6/27 (21+3+3) survival counts."
+    - source: "Part VI (Ch. 3 / Flat-T16 Physical Slot Rotation): b' = b + a*s Horizon Collision Ceiling (<= ceil(W/16)), Matching Pigeonhole Lower Bound, and 19.4921875 S Cycle Mean"
+      lean: "TransposedParityMds.flat_t16_slot_rotation_horizon_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "Over any 16-element characteristic-2 field F_16, proves parity slot invariance, self-inverse slot bijection, 0 intra-bank collisions, <= (W+15)/16 collisions over any W consecutive stripes, matching >= (W+15)/16 parity-pigeonhole lower bound, and 2495/128 S cycle mean."
+    - source: "Part VI (Ch. 2 / 64-Plane 3-Axis Clay Partial-Read Layout): 66-Run Total, >= 5-Extent Minimax Lower Bound, and Tight 5-Extent Permutation"
+      lean: "TransposedParityMds.clay64_sixty_six_runs_five_extent_lower_bound"
+      module: "Challenge"
+      status: "proved"
+      note: "For every injective 64-plane ordering pi, proves >= 66 total runs across the 12 slices, <= 16 runs on any exempt own-slice, >= 50 runs across the 11 active slices, >= 5 extents on at least one active slice, and explicit achievability of = 5 on all 11 active slices."
 
 acknowledgements: >-
   Built on Lean 4, Mathlib4, and the Palomar Registry template and multi-kernel

@@ -1,4 +1,4 @@
-# Lynx — Verified Benchmark Suite (All 6 Production Profiles)
+# Lynx — Verified Benchmark Suite (All 7 Production Profiles)
 
 > **Navigation:** [Overview](../README.md) · [Math in 5 Minutes](../math.md) · [Mathematical Details](../math_details.md) · [Ch. 6: r = 6 Exact-MDS](math/06-clay-r6-exact-mds.md) · [Harness & Lockfile](../bench/README.md) · [Lean 4 Proofs](../proofs/transposed_parity_mds/README.md)
 
@@ -93,9 +93,14 @@ Source: unified [`results/summary/`](../results/summary/) (`run_id = lynx_v2_78e
 | **`10+4` `Clay101` (`101`)** | `256 KiB` | **`2.57×`** (`<= 2` ext) | **4.73** / **15.32 GB/s** | 17.40 / **44.57 GB/s** | `162,112` |
 | **`16+4` `Clay101` (`101`)** | `1 MiB` / `256K` | **`2.69×`** (`<= 2` ext) | **3.78** (`1M`) / **10.54** (`256K`) | 22.94 (`1M`) / **48.06** (`256K`) | `162,368` |
 | **`64+16` `Flat-T16` (`230`)** | `256 KiB` / `64K` | **`7.37×`** (`1` ext) | **2.51** (`256K`) / **4.24** (`64K`) | 15.87 (`256K`) / **34.07** (`64K`) | `409,792` |
-| **`(12,2,2)` `LRC300` / `301`** | `256 KiB` | **`1.78×`** mean (`1` ext) | **7.46 / 7.60** (cold) · **23.06 / 23.04** (warm) | **28.64 / 28.85** (cold) · **123.23 / 122.12** (warm) | `6,400` |
-| **`(16,2,4)` `LRC300` / `301`** | `256 KiB` | **`1.69×`** mean (`1` ext) | **5.41 / 5.35** (cold) · **18.04 / 17.90** (warm) | 22.56 / **23.73** (cold) · 40.76 / **60.05** (warm) | `25,152 / 6,720` |
+| **`(12,2,2)` `LRC300` / `311`** | `256 KiB` | **`1.78×`** mean (`1` ext) | **7.46 / 7.14** (cold) · **23.06 / 22.98** (warm) | 28.64 / **30.90** (cold) · **123.23 / 122.08** (warm) | `6,400` |
+| **`(16,2,4)` `LRC300` (`300`)** | `256 KiB` | **`1.69×`** mean (`1` ext) | **5.41** (cold) / **18.04** (warm) | **22.56** (cold) / **40.76** (warm) | `25,152` |
+| **`(20,2,3)` `LRC311` (`311`)** | `256 KiB` | **`1.79×`** mean (`2.00×` data, `1` ext) | **4.30** (cold) / **14.07** (warm) | **24.54** (cold) / **68.81** (warm) | `6,912` |
+| **`(21,3,3)` `LRC312` (`312`)** | `256 KiB` | **`2.45×`** mean (`3.00×` data, `1` ext) | **5.98** (cold) / **20.20** (warm) | **25.50** (cold) / **67.16** (warm) | `6,976` |
+| **`(10,3,3)` `LRC312` (`312`, `10+6` basis\*)** | `1 MiB` | **`2.50×`** data (`1,024` vs `2,560` `4K` sec) | **84.96** (cold) / **323.95** (warm) | **19.70** (cold) / **59.04** (warm) | `6,592` |
 | **`(32,4,4)` `LRC300` (`300`)** | `256 KiB` | **`3.08×`** mean (`1` ext) | **5.39** (cold) / **17.98** (warm) | **23.85** (cold) / **41.28** (warm) | `25,984` |
+
+*\*`(10,3,3)` row reports stripe-wide CPU goodput $`k S / t`$ from `bench_shootout_10plus6` (`4` helpers = `1,024` `4 KiB` sectors, `2,284.6 MB/s` cold / `2,850.1 MB/s` warm `100 GbE` effective rebuild = **`3.04×` / `2.55×`** Intel ISA-L RS, and `72.07 / 60.43 / 50.27 GB/s` warm on 5-loss / 6-loss split / 6-loss cyclic Exact-MR decode = **`1.67×–1.96×`** `LRC300(10,2,4)`).*
 
 ### Direct-shard encode memory
 
@@ -115,8 +120,9 @@ Source: unified [`results/summary/`](../results/summary/) (`run_id = lynx_v2_78e
 | 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
 | 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
 | 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
-| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
-| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
+| 311 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 311 GF8 | `(20,2,3)` | 4,096 | 2,816 | 6,912 | 6.75 |
+| 312 GF8 | `(21,3,3)` | 4,096 | 2,880 | 6,976 | 6.8125 |
 
 ### 3.2 `512`-Bit ISA-L In-Tree & External Official SIMD Competitors (`1T`, `S = 256 KiB`, Warm)
 

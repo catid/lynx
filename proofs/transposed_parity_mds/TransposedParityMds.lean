@@ -6,3 +6,5 @@ public import TransposedParityMds.RackRepair
 public import TransposedParityMds.EigenvalueObstruction
 public import TransposedParityMds.MDS
 public import TransposedParityMds.NonVacuity
+public import TransposedParityMds.ByteMrLrc
+public import TransposedParityMds.LayoutBounds

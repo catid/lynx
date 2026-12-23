@@ -20,9 +20,20 @@
     "TransposedParityMds.rack_five_moment_corrupt_repair_unique",
     "TransposedParityMds.nonvacuous_flat_T16_64_plus_16",
     "TransposedParityMds.nonvacuous_flat_T8_64_plus_16",
-    "TransposedParityMds.nonvacuous_rack_T8_64_plus_16"
+    "TransposedParityMds.nonvacuous_rack_T8_64_plus_16",
+    "TransposedParityMds.mr2_gf8_mother_curve_block_symmetry_and_rank",
+    "TransposedParityMds.mr3_gf8_coset_hyperplane_exclusion_and_rank",
+    "TransposedParityMds.nonvacuous_mr2_gf256_20_2_3",
+    "TransposedParityMds.nonvacuous_mr3_gf256_21_3_3",
+    "TransposedParityMds.circular_interleaved_burst_recovery_bound",
+    "TransposedParityMds.flat_t16_slot_rotation_horizon_bound",
+    "TransposedParityMds.clay64_sixty_six_runs_five_extent_lower_bound"
   ],
   "definition_names": [],
-  "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
   "enable_nanoda": true
 }

@@ -3,7 +3,7 @@
 > **Navigation:** [5-Min Overview](../../math.md) · [Chapter Index](../../math_details.md) · [Prev: Ch. 2](02-clay-shared16-and-layouts.md) · [Next: Ch. 4](04-lrc-sumrank-and-cauchy.md)
 
 > [!NOTE]
-> **What you'll learn in this chapter:** How **`Cyc230 Flat-T16` (`LYNX_PROFILE_TRANSPOSE_FLAT_T16 = 230`)** achieves exact 16-failure MDS tolerance and a planned **`1024 / 139 ≈ 7.37×` physical `4 KiB` single-disk repair cut in `1` contiguous extent per helper** on 80-node `64+16` stripes without classical all-helper CLAY's $`16^5`$ sub-packetization blowup — together with its SIMD multi-erasure solvers and all **19 machine-checked Lean 4 theorems**.
+> **What you'll learn in this chapter:** How **`Cyc230 Flat-T16` (`LYNX_PROFILE_TRANSPOSE_FLAT_T16 = 230`)** achieves exact 16-failure MDS tolerance and a planned **`1024 / 139 ≈ 7.37×` physical `4 KiB` single-disk repair cut in `1` contiguous extent per helper** on 80-node `64+16` stripes without classical all-helper CLAY's $`16^5`$ sub-packetization blowup — together with its SIMD multi-erasure solvers and all **26 machine-checked Lean 4 theorems**.
 
 ---
 
@@ -87,9 +87,9 @@ where $`B_{DD} \in F^{m_1 \times m_1}`$ ($`m_1 \le 16`$). Setting $`g := \gamma 
 
 ---
 
-## 3.3 Machine-Checked Lean 4 Formalization (19 Theorems)
+## 3.3 Machine-Checked Lean 4 Formalization (26 Theorems)
 
-The `proofs/transposed_parity_mds/` package ([Lynx Lean 4 Formalization](05-vtc-integrity-and-references.md#ref-lynx-lean)) formalizes Transposed-Parity MDS array codes in **Lean `v4.35.0-rc2` + Mathlib** under namespace `TransposedParityMds`. All 19 public theorem names are declared in `Solution.lean` and delegate to `prove_<name>` across 6 proof modules (`0` `sorry` and no custom axioms in `Solution.lean` and its 6 proof modules — only standard `propext`, `Quot.sound`, `Classical.choice`, verified via `lake build` and `lake comparator`; `Challenge.lean` intentionally holds the 19 statement-only placeholders):
+The `proofs/transposed_parity_mds/` package ([Lynx Lean 4 Formalization](05-vtc-integrity-and-references.md#ref-lynx-lean)) formalizes Transposed-Parity MDS array codes, $`\mathbb{F}_{2^8}`$ MR-LRC mother curves (`Profiles 311 & 312`), and physical storage layout bounds in **Lean `v4.35.0-rc2` + Mathlib** under namespace `TransposedParityMds`. All 26 public theorem names are declared in `Solution.lean` and delegate to `prove_<name>` across 8 proof modules (`0` `sorry`, `0` `native_decide`, and no custom axioms — only standard `propext`, `Quot.sound`, `Classical.choice`, verified across 3 independent kernels via `lake build` and `lake comparator`; `Challenge.lean` intentionally holds the 26 statement-only placeholders):
 
 | # | Lean Theorem Name (`Solution.lean`) | Proof Implementation Module | Result |
 | ---: | :--- | :--- | :--- |
@@ -112,6 +112,13 @@ The `proofs/transposed_parity_mds/` package ([Lynx Lean 4 Formalization](05-vtc-
 | 17 | `nonvacuous_flat_T16_64_plus_16` | `NonVacuity.lean` | Existential symbolic `64+16` `Flat-T16` witness over $`\mathbb{F}_{2^8}`$ |
 | 18 | `nonvacuous_flat_T8_64_plus_16` | `NonVacuity.lean` | Existential symbolic `64+16` `Flat-T8` witness over $`\mathbb{F}_{2^8}`$ |
 | 19 | `nonvacuous_rack_T8_64_plus_16` | `NonVacuity.lean` | Existential symbolic `64+16` `Rack-T8` witness over $`\mathbb{F}_{2^8}`$ |
+| 20 | `mr2_gf8_mother_curve_block_symmetry_and_rank` | `ByteMrLrc.lean` | `Profile 311` (`20+2+3`) involutory shear, `[A,A;B,C;C,B]` symmetry, `40`-mul encode & $`3 \times 3`$ MR rank |
+| 21 | `mr3_gf8_coset_hyperplane_exclusion_and_rank` | `ByteMrLrc.lean` | `Profile 312` (`21+3+3`) index-2 hyperplane coset exclusion ($`\tau_{312} = 10 \notin H_{312}`$) & $`3 \times 3`$ MR rank |
+| 22 | `nonvacuous_mr2_gf256_20_2_3` | `ByteMrLrc.lean` | Symbolic zero-`native_decide` `20+2+3` `Profile 311` witness over $`\mathbb{F}_{2^8}`$ |
+| 23 | `nonvacuous_mr3_gf256_21_3_3` | `ByteMrLrc.lean` | Symbolic zero-`native_decide` `21+3+3` `Profile 312` witness over $`\mathbb{F}_{2^8}`$ |
+| 24 | `circular_interleaved_burst_recovery_bound` | `LayoutBounds.lean` | `CIRCULAR_INTERLEAVED` burst excess $`\Delta(B(p_0, g + h)) = h`$ (`25/25`, `27/27`) & $`\lvert I \rvert \ge g + h + 1`$ converse |
+| 25 | `flat_t16_slot_rotation_horizon_bound` | `LayoutBounds.lean` | `Flat-T16` $`\mathbb{F}_{16}`$ slot rotation $`\le \lceil W / 16 \rceil`$ horizon collision bound, lower bound & $`2495 / 128\,S`$ cycle mean |
+| 26 | `clay64_sixty_six_runs_five_extent_lower_bound` | `LayoutBounds.lean` | `64`-plane 3-axis Clay $`\ge 66`$ runs / $`\ge 5`$ active extents minimax lower bound & sharp `= 5` witness |
 
 ### Principal Hypotheses & Scope Boundaries
 

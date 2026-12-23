@@ -318,4 +318,231 @@ theorem nonvacuous_rack_T8_64_plus_16 :
       (∀ f : Fin 80, rackCrossRackVolume 8 4 grp f = 7 / 2) :=
   prove_nonvacuous_rack_T8_64_plus_16
 
+theorem mr2_gf8_mother_curve_block_symmetry_and_rank
+    {F : Type*} [Field F] [CharP F 2]
+    (B : Set F)
+    (hB_add : ∀ x ∈ B, ∀ y ∈ B, x + y ∈ B)
+    (hB_mul : ∀ x ∈ B, ∀ y ∈ B, x * y ∈ B)
+    (hB_inv : ∀ x ∈ B, x⁻¹ ∈ B)
+    (α₀ δ : F) (hα₀ : α₀ ∈ B) (hδ : δ ∉ B) :
+    let S := mr2ShearMatrix α₀ δ
+    (S * S = 1 ∧
+      ∀ t : F, S.mulVec (mr2CurveGroup0 t) = mr2CurveGroup1 α₀ δ t) ∧
+    (∀ (W W_inv : Matrix (Fin 3) (Fin 3) F) (t : F),
+      W_inv * W = 1 →
+      W * W_inv = 1 →
+      S.mulVec (fun r => W r 0) = (fun r => W r 0) →
+      S.mulVec (fun r => W r 1) = (fun r => W r 2) →
+      S.mulVec (fun r => W r 2) = (fun r => W r 1) →
+      let g₀ := W_inv.mulVec (mr2CurveGroup0 t)
+      let g₁ := W_inv.mulVec (mr2CurveGroup1 α₀ δ t)
+      g₁ 0 = g₀ 0 ∧ g₁ 1 = g₀ 2 ∧ g₁ 2 = g₀ 1 ∧
+      ∀ x y : F,
+        let s := x + y
+        let d := g₀ 1 + g₀ 2
+        g₀ 0 * x + g₁ 0 * y = g₀ 0 * s ∧
+        g₀ 1 * x + g₁ 1 * y = g₀ 1 * s + d * y ∧
+        g₀ 2 * x + g₁ 2 * y = g₀ 1 * s + d * x) ∧
+    (∀ (W_inv : Matrix (Fin 3) (Fin 3) F), IsUnit W_inv.det →
+      (∀ t₀ t₁ t₂ t₃ : F,
+        t₁ ≠ t₀ → t₂ ≠ t₀ → t₃ ≠ t₀ → t₂ ≠ t₁ → t₃ ≠ t₁ → t₃ ≠ t₂ →
+        IsUnit (Matrix.of (fun r (j : Fin 3) =>
+          if j.val = 0 then W_inv.mulVec (mr2CurveGroup0 t₁ - mr2CurveGroup0 t₀) r
+          else if j.val = 1 then W_inv.mulVec (mr2CurveGroup0 t₂ - mr2CurveGroup0 t₀) r
+          else W_inv.mulVec (mr2CurveGroup0 t₃ - mr2CurveGroup0 t₀) r)).det) ∧
+      (∀ u₀ u₁ u₂ u₃ : F,
+        u₁ ≠ u₀ → u₂ ≠ u₀ → u₃ ≠ u₀ → u₂ ≠ u₁ → u₃ ≠ u₁ → u₃ ≠ u₂ →
+        IsUnit (Matrix.of (fun r (j : Fin 3) =>
+          if j.val = 0 then W_inv.mulVec (mr2CurveGroup1 α₀ δ u₁ - mr2CurveGroup1 α₀ δ u₀) r
+          else if j.val = 1 then W_inv.mulVec (mr2CurveGroup1 α₀ δ u₂ - mr2CurveGroup1 α₀ δ u₀) r
+          else W_inv.mulVec (mr2CurveGroup1 α₀ δ u₃ - mr2CurveGroup1 α₀ δ u₀) r)).det) ∧
+      (∀ t₀ t₁ t₂ u₀ u₁ : F,
+        t₀ ∈ B → t₁ ∈ B → t₂ ∈ B → u₀ ∈ B → u₁ ∈ B →
+        t₁ ≠ t₀ → t₂ ≠ t₀ → t₂ ≠ t₁ → u₁ ≠ u₀ →
+        IsUnit (Matrix.of (fun r (j : Fin 3) =>
+          if j.val = 0 then W_inv.mulVec (mr2CurveGroup0 t₁ - mr2CurveGroup0 t₀) r
+          else if j.val = 1 then W_inv.mulVec (mr2CurveGroup0 t₂ - mr2CurveGroup0 t₀) r
+          else W_inv.mulVec (mr2CurveGroup1 α₀ δ u₁ - mr2CurveGroup1 α₀ δ u₀) r)).det) ∧
+      (∀ t₀ t₁ u₀ u₁ u₂ : F,
+        t₀ ∈ B → t₁ ∈ B → u₀ ∈ B → u₁ ∈ B → u₂ ∈ B →
+        t₁ ≠ t₀ → u₁ ≠ u₀ → u₂ ≠ u₀ → u₂ ≠ u₁ →
+        IsUnit (Matrix.of (fun r (j : Fin 3) =>
+          if j.val = 0 then W_inv.mulVec (mr2CurveGroup0 t₁ - mr2CurveGroup0 t₀) r
+          else if j.val = 1 then W_inv.mulVec (mr2CurveGroup1 α₀ δ u₁ - mr2CurveGroup1 α₀ δ u₀) r
+          else W_inv.mulVec (mr2CurveGroup1 α₀ δ u₂ - mr2CurveGroup1 α₀ δ u₀) r)).det)) :=
+  prove_mr2_gf8_mother_curve_block_symmetry_and_rank B hB_add hB_mul hB_inv α₀ δ hα₀ hδ
+
+theorem mr3_gf8_coset_hyperplane_exclusion_and_rank
+    {F : Type*} [Field F] [CharP F 2]
+    (B : Set F)
+    (hB_add : ∀ x ∈ B, ∀ y ∈ B, x + y ∈ B)
+    (hB_mul : ∀ x ∈ B, ∀ y ∈ B, x * y ∈ B)
+    (hB_inv : ∀ x ∈ B, x⁻¹ ∈ B)
+    (η : F) (hη : η ∉ B)
+    (H : Set F) (hHB : H ⊆ B)
+    (hH_add : ∀ x ∈ H, ∀ y ∈ H, x + y ∈ H)
+    (a b A f e : Fin 3 → F)
+    (ha_B : ∀ g, a g ∈ B) (ha_inj : Function.Injective a)
+    (hb_B : ∀ g, b g ∈ B)
+    (hA_B : ∀ g, A g ∈ B) (hA_ne : ∀ g, A g ≠ 0)
+    (hf_B : ∀ g, f g ∈ B) (he_B : ∀ g, e g ∈ B)
+    (hcoset_excl : (a 1 + a 2) * b 0 + (a 0 + a 2) * b 1 + (a 0 + a 1) * b 2 ∉ H)
+    (W_inv : Matrix (Fin 3) (Fin 3) F) (hWinv : IsUnit W_inv.det) :
+    let s₀ := a 1 + a 2
+    let s₁ := a 0 + a 2
+    let s₂ := a 0 + a 1
+    let v (g : Fin 3) (t : F) := mr3CosetCurve (b g) (A g) (f g) (e g) η (a g) t
+    (∀ (g : Fin 3) (t₀ t₁ t₂ t₃ : F),
+      t₁ ≠ t₀ → t₂ ≠ t₀ → t₃ ≠ t₀ → t₂ ≠ t₁ → t₃ ≠ t₁ → t₃ ≠ t₂ →
+      IsUnit (Matrix.of (fun r (j : Fin 3) =>
+        if j.val = 0 then W_inv.mulVec (v g t₁ - v g t₀) r
+        else if j.val = 1 then W_inv.mulVec (v g t₂ - v g t₀) r
+        else W_inv.mulVec (v g t₃ - v g t₀) r)).det) ∧
+    (∀ (g₁ g₂ : Fin 3) (t₀ t₁ t₂ u₀ u₁ : F),
+      g₁ ≠ g₂ →
+      t₀ ∈ B → t₁ ∈ B → t₂ ∈ B → u₀ ∈ B → u₁ ∈ B →
+      t₁ ≠ t₀ → t₂ ≠ t₀ → t₂ ≠ t₁ → u₁ ≠ u₀ →
+      IsUnit (Matrix.of (fun r (j : Fin 3) =>
+        if j.val = 0 then W_inv.mulVec (v g₁ t₁ - v g₁ t₀) r
+        else if j.val = 1 then W_inv.mulVec (v g₁ t₂ - v g₁ t₀) r
+        else W_inv.mulVec (v g₂ u₁ - v g₂ u₀) r)).det) ∧
+    (∀ (t₀ t₁ : Fin 3 → F),
+      (∀ g, t₀ g ∈ B ∧ t₁ g ∈ B ∧ t₁ g ≠ t₀ g) →
+      s₀ * (t₁ 0 + t₀ 0) ∈ H →
+      s₁ * (t₁ 1 + t₀ 1) ∈ H →
+      s₂ * (t₁ 2 + t₀ 2) ∈ H →
+      IsUnit (Matrix.of (fun r (j : Fin 3) =>
+        if j.val = 0 then W_inv.mulVec (v 0 (t₁ 0) - v 0 (t₀ 0)) r
+        else if j.val = 1 then W_inv.mulVec (v 1 (t₁ 1) - v 1 (t₀ 1)) r
+        else W_inv.mulVec (v 2 (t₁ 2) - v 2 (t₀ 2)) r)).det) ∧
+    (let H₃₁₂ : Finset ℕ := {0, 1, 214, 215, 78, 79, 152, 153}
+     let τ₃₁₂ : ℕ :=
+       gf256ByteMul0x11D (1 ^^^ 214) 79 ^^^
+       gf256ByteMul0x11D (0 ^^^ 214) 0 ^^^
+       gf256ByteMul0x11D (0 ^^^ 1) 0
+     H₃₁₂.card = 8 ∧
+     (∀ x ∈ H₃₁₂, ∀ y ∈ H₃₁₂, (x ^^^ y) ∈ H₃₁₂) ∧
+     τ₃₁₂ = 10 ∧
+     τ₃₁₂ ∉ H₃₁₂ ∧
+     0 ∉ H₃₁₂.image (fun h => h ^^^ τ₃₁₂)) :=
+  prove_mr3_gf8_coset_hyperplane_exclusion_and_rank B hB_add hB_mul hB_inv η hη H hHB hH_add
+    a b A f e ha_B ha_inj hb_B hA_B hA_ne hf_B he_B hcoset_excl W_inv hWinv
+
+theorem nonvacuous_mr2_gf256_20_2_3 :
+    ∃ (B : Set (GaloisField 2 8))
+      (α₀ δ : GaloisField 2 8)
+      (t : Fin 11 → GaloisField 2 8)
+      (W W_inv : Matrix (Fin 3) (Fin 3) (GaloisField 2 8))
+      (A_row B_row C_row : Fin 10 → GaloisField 2 8)
+      (G : Matrix (Fin 3) (Fin 20) (GaloisField 2 8)),
+      Nat.card (GaloisField 2 8) = 256 ∧
+      (∀ z : GaloisField 2 8, z ∈ B ↔ z ^ 16 = z) ∧
+      α₀ ∈ B ∧ δ ∉ B ∧
+      Function.Injective t ∧
+      t 0 = 0 ∧
+      (∀ i : Fin 11, t i ∈ B) ∧
+      W_inv * W = 1 ∧ W * W_inv = 1 ∧ IsUnit W_inv.det ∧
+      (∀ i : Fin 10,
+        let j0 : Fin 20 := Fin.castAdd 10 i
+        let j1 : Fin 20 := Fin.natAdd 10 i
+        G 0 j0 = A_row i ∧ G 1 j0 = B_row i ∧ G 2 j0 = C_row i ∧
+        G 0 j1 = A_row i ∧ G 1 j1 = C_row i ∧ G 2 j1 = B_row i ∧
+        (fun r => G r j0) = W_inv.mulVec (mr2CurveGroup0 (t i.succ)) ∧
+        (fun r => G r j1) = W_inv.mulVec (mr2CurveGroup1 α₀ δ (t i.succ))) ∧
+      (∀ i₀ i₁ i₂ : Fin 11, ∀ k₀ k₁ : Fin 11,
+        i₁ ≠ i₀ → i₂ ≠ i₀ → i₂ ≠ i₁ → k₁ ≠ k₀ →
+        IsUnit (Matrix.of (fun r (j : Fin 3) =>
+          if j.val = 0 then W_inv.mulVec (mr2CurveGroup0 (t i₁) - mr2CurveGroup0 (t i₀)) r
+          else if j.val = 1 then W_inv.mulVec (mr2CurveGroup0 (t i₂) - mr2CurveGroup0 (t i₀)) r
+          else W_inv.mulVec (mr2CurveGroup1 α₀ δ (t k₁) - mr2CurveGroup1 α₀ δ (t k₀)) r)).det) :=
+  prove_nonvacuous_mr2_gf256_20_2_3
+
+theorem nonvacuous_mr3_gf256_21_3_3 :
+    ∃ (B : Set (GaloisField 2 8))
+      (H : Finset (GaloisField 2 8))
+      (η : GaloisField 2 8)
+      (a b A f e : Fin 3 → GaloisField 2 8)
+      (t : Fin 3 → Fin 8 → GaloisField 2 8),
+      Nat.card (GaloisField 2 8) = 256 ∧
+      (∀ z : GaloisField 2 8, z ∈ B ↔ z ^ 16 = z) ∧
+      η ∉ B ∧
+      H.card = 8 ∧
+      (↑H : Set (GaloisField 2 8)) ⊆ B ∧
+      (0 : GaloisField 2 8) ∈ H ∧
+      (∀ x ∈ H, ∀ y ∈ H, x + y ∈ H) ∧
+      Function.Injective a ∧
+      (∀ g : Fin 3, a g ∈ B ∧ b g ∈ B ∧ A g ∈ B ∧ A g ≠ 0 ∧ f g ∈ B ∧ e g ∈ B) ∧
+      ((a 1 + a 2) * b 0 + (a 0 + a 2) * b 1 + (a 0 + a 1) * b 2) ∈ B ∧
+      ((a 1 + a 2) * b 0 + (a 0 + a 2) * b 1 + (a 0 + a 1) * b 2) ∉ H ∧
+      (∀ g : Fin 3, Function.Injective (t g) ∧ t g 0 = 0 ∧ ∀ j : Fin 8, t g j ∈ B) ∧
+      (∀ idx₀ idx₁ : Fin 3 → Fin 8,
+        (∀ g : Fin 3, idx₁ g ≠ idx₀ g) →
+        let v (g : Fin 3) (x : GaloisField 2 8) := mr3CosetCurve (b g) (A g) (f g) (e g) η (a g) x
+        IsUnit (Matrix.of (fun r (j : Fin 3) =>
+          if j.val = 0 then (v 0 (t 0 (idx₁ 0)) - v 0 (t 0 (idx₀ 0))) r
+          else if j.val = 1 then (v 1 (t 1 (idx₁ 1)) - v 1 (t 1 (idx₀ 1))) r
+          else (v 2 (t 2 (idx₁ 2)) - v 2 (t 2 (idx₀ 2))) r)).det) :=
+  prove_nonvacuous_mr3_gf256_21_3_3
+
+theorem circular_interleaved_burst_recovery_bound
+    (g s h : ℕ) (hg : 1 ≤ g) (hs : 1 ≤ s) :
+    let N := g * s + h
+    have hN : 0 < N := Nat.add_pos_left (Nat.mul_pos hg hs) h
+    (∀ I J : Finset (Fin N), I ⊆ J →
+      lrcInterleavedExcess g s h I ≤ lrcInterleavedExcess g s h J) ∧
+    (∀ p₀ : ℕ,
+      lrcInterleavedExcess g s h (circularBurstWindow N p₀ (g + h) hN) = h) ∧
+    (∀ p₀ L : ℕ, L ≤ g + h →
+      lrcInterleavedExcess g s h (circularBurstWindow N p₀ L hN) ≤ h) ∧
+    (∀ I : Finset (Fin N), g + h + 1 ≤ I.card →
+      h + 1 ≤ lrcInterleavedExcess g s h I) ∧
+    ((Finset.range 25).filter (fun p₀ =>
+      lrcInterleavedExcess 2 11 3 (circularBurstWindow 25 p₀ 5 (Nat.zero_lt_succ 24)) ≤ 3)).card = 25 ∧
+    ((Finset.range 25).filter (fun p₀ =>
+      lrcGroupedExcess 2 10 3 (circularBurstWindow 25 p₀ 5 (Nat.zero_lt_succ 24)) ≤ 3)).card = 10 ∧
+    ((Finset.range 27).filter (fun p₀ =>
+      lrcInterleavedExcess 3 8 3 (circularBurstWindow 27 p₀ 6 (Nat.zero_lt_succ 26)) ≤ 3)).card = 27 ∧
+    ((Finset.range 27).filter (fun p₀ =>
+      lrcGroupedExcess 3 7 3 (circularBurstWindow 27 p₀ 6 (Nat.zero_lt_succ 26)) ≤ 3)).card = 6 :=
+  prove_circular_interleaved_burst_recovery_bound g s h hg hs
+
+theorem flat_t16_slot_rotation_horizon_bound
+    {F₁₆ : Type*} [Field F₁₆] [CharP F₁₆ 2] [Fintype F₁₆] [DecidableEq F₁₆]
+    (hcard : Fintype.card F₁₆ = 16)
+    (bankVal : Fin 5 → F₁₆) (hbank_inj : Function.Injective bankVal)
+    (hbank0 : bankVal 0 = 0)
+    (phase : ℕ → F₁₆)
+    (hper : ∀ t : ℕ, phase (t + 16) = phase t)
+    (hbij16 : Function.Injective (fun r : Fin 16 => phase r.val)) :
+    let rotSlot (p : Fin 5 × F₁₆) (t : ℕ) : F₁₆ := p.2 + bankVal p.1 * phase t
+    (∀ (b : F₁₆) (t : ℕ), rotSlot (0, b) t = b) ∧
+    (∀ (a : Fin 5) (b : F₁₆) (t : ℕ), rotSlot (a, rotSlot (a, b) t) t = b) ∧
+    (∀ (a : Fin 5) (b₁ b₂ : F₁₆) (t : ℕ), b₁ ≠ b₂ → rotSlot (a, b₁) t ≠ rotSlot (a, b₂) t) ∧
+    (∀ (p₁ p₂ : Fin 5 × F₁₆) (t₀ W : ℕ), p₁ ≠ p₂ →
+      ((Finset.range W).filter (fun k =>
+        rotSlot p₁ (t₀ + k) = rotSlot p₂ (t₀ + k))).card ≤ (W + 15) / 16) ∧
+    (∀ (grp : ℕ → (Fin 5 × F₁₆) → F₁₆),
+      (∀ t : ℕ, Function.Surjective (fun b : F₁₆ => grp t (0, b))) →
+      ∀ (p_d : Fin 5 × F₁₆) (t₀ W : ℕ),
+        ∃ b_p : F₁₆,
+          (W + 15) / 16 ≤ ((Finset.range W).filter (fun k =>
+            grp (t₀ + k) p_d = grp (t₀ + k) (0, b_p))).card) ∧
+    (((15 : ℚ) * (268 / 16) + (970 / 16)) / 16 = 2495 / 128) :=
+  prove_flat_t16_slot_rotation_horizon_bound hcard bankVal hbank_inj hbank0 phase hper hbij16
+
+theorem clay64_sixty_six_runs_five_extent_lower_bound
+    (π : Fin 64 → (Fin 3 → Fin 4)) (hπ : Function.Injective π)
+    (d₀ : Fin 3) (j₀ : Fin 4) :
+    66 ≤ (∑ p : Fin 3 × Fin 4, clay64SliceExtentCount π p.1 p.2) ∧
+    clay64SliceExtentCount π d₀ j₀ ≤ 16 ∧
+    50 ≤ (∑ p ∈ (Finset.univ : Finset (Fin 3 × Fin 4)).erase (d₀, j₀),
+      clay64SliceExtentCount π p.1 p.2) ∧
+    (∃ p ∈ (Finset.univ : Finset (Fin 3 × Fin 4)).erase (d₀, j₀),
+      5 ≤ clay64SliceExtentCount π p.1 p.2) ∧
+    (∃ π_opt : Fin 64 → (Fin 3 → Fin 4),
+      Function.Injective π_opt ∧
+      ∀ p ∈ (Finset.univ : Finset (Fin 3 × Fin 4)).erase (0, 0),
+        clay64SliceExtentCount π_opt p.1 p.2 = 5) :=
+  prove_clay64_sixty_six_runs_five_extent_lower_bound π hπ d₀ j₀
+
 end TransposedParityMds

@@ -130,4 +130,72 @@ def rackFiveRemoteMoment {n : ℕ} {F K : Type*}
   ∑ i ∈ Finset.univ.filter (fun i : Fin n => grp i = h),
     algebraMap F K ((x i) ^ j.val) * X i (grp f)
 
+/-- Group-0 subfield cubic curve `p(t) = (t, t^2, t^3)` for `Profile 311` (`20+2+3` MR-LRC). -/
+def mr2CurveGroup0 {F : Type*} [CommRing F] (t : F) (i : Fin 3) : F :=
+  if i.val = 0 then t
+  else if i.val = 1 then t ^ 2
+  else t ^ 3
+
+/-- Group-1 sheared cubic curve `q(t) = (t, t^2, t^3 + α₀ t + δ t^2)` for `Profile 311`. -/
+def mr2CurveGroup1 {F : Type*} [CommRing F] (α₀ δ t : F) (i : Fin 3) : F :=
+  if i.val = 0 then t
+  else if i.val = 1 then t ^ 2
+  else t ^ 3 + α₀ * t + δ * t ^ 2
+
+/-- Involutory `3 × 3` shear matrix `S(x₀, x₁, x₂) = (x₀, x₁, x₂ + α₀ x₀ + δ x₁)` mapping
+`mr2CurveGroup0 t` to `mr2CurveGroup1 α₀ δ t`. -/
+def mr2ShearMatrix {F : Type*} [CommRing F] (α₀ δ : F) : Matrix (Fin 3) (Fin 3) F :=
+  Matrix.of fun i j =>
+    if i.val = 0 ∧ j.val = 0 then 1
+    else if i.val = 1 ∧ j.val = 1 then 1
+    else if i.val = 2 ∧ j.val = 0 then α₀
+    else if i.val = 2 ∧ j.val = 1 then δ
+    else if i.val = 2 ∧ j.val = 2 then 1
+    else 0
+
+/-- Coset-tagged cubic curve `v_g(t) = (t, t^2 + b t, A t^3 + f t^2 + (e + η a) t)` for
+`Profile 312` (`21+3+3` MR-LRC). -/
+def mr3CosetCurve {F : Type*} [CommRing F] (b A f e η a t : F) (i : Fin 3) : F :=
+  if i.val = 0 then t
+  else if i.val = 1 then t ^ 2 + b * t
+  else A * t ^ 3 + f * t ^ 2 + (e + η * a) * t
+
+/-- Polynomial-basis `GF(2^8)` (`0x11D`, `X^8 + X^4 + X^3 + X + 1`) byte multiplication on `ℕ`
+labels `< 256` (`0x11D = 285`, reducing bit 8 by XOR with `0x1D = 29`). -/
+def gf256ByteMul0x11D (x y : ℕ) : ℕ :=
+  let step (a : ℕ) : ℕ := if (a &&& 128) != 0 then ((a <<< 1) &&& 255) ^^^ 29 else (a <<< 1) &&& 255
+  let (_, _, acc) := (List.range 8).foldl
+    (fun (st : ℕ × ℕ × ℕ) _ =>
+      let (curA, curB, acc) := st
+      let acc' := if (curB &&& 1) != 0 then acc ^^^ curA else acc
+      (step curA, curB >>> 1, acc'))
+    (x &&& 255, y &&& 255, 0)
+  acc
+
+/-- Excess erasure count `Δ(I) = |I_glob| + ∑_{c < g} max(0, |I_c| - 1)` under circular
+group-interleaved ring placement (`g` local groups of size `s`, followed by `h` global parities). -/
+def lrcInterleavedExcess (g s h : ℕ) (I : Finset (Fin (g * s + h))) : ℕ :=
+  (I.filter (fun p => g * s ≤ p.val)).card +
+    ∑ c : Fin g, ((I.filter (fun p => p.val < g * s ∧ p.val % g = c.val)).card - 1)
+
+/-- Excess erasure count under stock grouped ring placement (`g` contiguous data groups of size
+`s - 1`, followed by `g` local XOR parities, followed by `h` global parities). -/
+def lrcGroupedExcess (g d h : ℕ) (I : Finset (Fin (g * d + g + h))) : ℕ :=
+  (I.filter (fun p => g * d + g ≤ p.val)).card +
+    ∑ c : Fin g,
+      ((I.filter (fun p =>
+          (p.val < g * d ∧ p.val / d = c.val) ∨
+          (g * d ≤ p.val ∧ p.val < g * d + g ∧ p.val - g * d = c.val))).card - 1)
+
+/-- Circular burst window `{ (p₀ + k) mod N | k < L }` of length `L` starting at `p₀` on an
+`N`-slot ring. -/
+def circularBurstWindow (N p₀ L : ℕ) (hN : 0 < N) : Finset (Fin N) :=
+  (Finset.range L).image (fun k => ⟨(p₀ + k) % N, Nat.mod_lt _ hN⟩)
+
+/-- Number of contiguous physical extents (runs) occupied by axis-digit slice `{z | z d = j}` in a
+64-plane linear ordering `π : Fin 64 → (Fin 3 → Fin 4)`. -/
+def clay64SliceExtentCount (π : Fin 64 → (Fin 3 → Fin 4)) (d : Fin 3) (j : Fin 4) : ℕ :=
+  (if π 0 d = j then 1 else 0) +
+    (Finset.univ.filter (fun t : Fin 63 => π t.succ d = j ∧ π t.castSucc d ≠ j)).card
+
 end TransposedParityMds

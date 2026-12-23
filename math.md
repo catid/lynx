@@ -86,7 +86,7 @@ Classical all-helper CLAY on `64+16` requires $`\alpha = 16^5 = 1{,}048{,}576`$ 
 V X + \gamma P_{\mathrm{proj}} (U X)^{\mathsf{T}} = 0.
 ```
 
-Single-node repair reads full shards from the $`4`$ same-group helpers and **only plane $`g`$ (`1` of `16` planes, `1` contiguous extent)** from the $`75`$ foreign-group helpers — a repair volume of **$`B / S = 139 / 16 = 8.6875`$**, giving a planned **`1024 / 139 ≈ 7.37×` `4 KiB` repair cut** for $`65536 \mid S_{\mathrm{eff}}`$ (and $`B / S = 268 / 16 = 16.75`$ across all `3,000` cross-group failure pairs). **19 machine-checked Lean 4 theorems** (`proofs/transposed_parity_mds/`, `0` `sorry` in `Solution.lean` and its 6 proof modules, standard axioms only) formally prove symbolic MDS uniqueness, closed-form systematic encoding, rank-one flat repair ($`139 / 16`$), rack-aware repair, 5-moment corrupt-disk localization, and existential $`\mathbb{F}_{2^8}`$ `64+16` witnesses ([Ch. 3](docs/math/03-wide-stripe-flat-t16-and-lean4.md)).
+Single-node repair reads full shards from the $`4`$ same-group helpers and **only plane $`g`$ (`1` of `16` planes, `1` contiguous extent)** from the $`75`$ foreign-group helpers — a repair volume of **$`B / S = 139 / 16 = 8.6875`$**, giving a planned **`1024 / 139 ≈ 7.37×` `4 KiB` repair cut** for $`65536 \mid S_{\mathrm{eff}}`$ (and $`B / S = 268 / 16 = 16.75`$ across all `3,000` cross-group failure pairs). **26 machine-checked Lean 4 theorems** (`proofs/transposed_parity_mds/`, `0` `sorry` in `Solution.lean` and its 8 proof modules, standard axioms only) formally prove symbolic Transposed-Parity MDS uniqueness, rank-one flat ($`139 / 16`$) and rack-aware repair, 5-moment corrupt-disk localization, $`\mathbb{F}_{2^8}`$ MR-LRC mother curves (`Profiles 311 & 312`), circular interleaved burst admissibility, `Flat-T16` $`\mathbb{F}_{16}`$ slot-rotation collision bounds ($`2495 / 128`$), and the `64`-plane Clay `5`-extent minimax lower bound ([Ch. 3](docs/math/03-wide-stripe-flat-t16-and-lean4.md)).
 
 ---
 
@@ -135,7 +135,7 @@ Continue to **[math_details.md](math_details.md)** for the full chapter index an
 
 - [Ch. 1: Distributed Storage Repair I/O & 4 KiB Coalescing](docs/math/01-distributed-storage-repair-io.md)
 - [Ch. 2: Clay101 Shared16 & Subpacket Layouts](docs/math/02-clay-shared16-and-layouts.md)
-- [Ch. 3: Wide-Stripe 64+16 Flat-T16 & 19 Lean 4 Theorems](docs/math/03-wide-stripe-flat-t16-and-lean4.md)
+- [Ch. 3: Wide-Stripe 64+16 Flat-T16 & 26 Lean 4 Theorems](docs/math/03-wide-stripe-flat-t16-and-lean4.md)
 - [Ch. 4: Maximally Recoverable LRCs (`LRC300` Sum-Rank & `LRC311`/`LRC312` `GF(256)` Mothers)](docs/math/04-lrc-sumrank-and-cauchy.md)
 - [Ch. 5: Verify-Then-Commit Integrity, 7-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)
 - [Ch. 6: Exact-MDS r = 6 Regenerating Codes (`SHARED16_R6` & `FLAT64_R6`)](docs/math/06-clay-r6-exact-mds.md)
