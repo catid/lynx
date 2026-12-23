@@ -568,6 +568,10 @@ def _candidate_paths() -> list[Path]:
     pkg_dir = Path(__file__).resolve().parent
     for n in names:
         cands.append(pkg_dir / n)
+    for p in sorted(pkg_dir.glob("_liblynx*")):
+        if not p.name.startswith("_liblynx_workers") and p.suffix in (".so", ".dylib", ".dll", ".pyd"):
+            if p not in cands:
+                cands.append(p)
     repo_build = pkg_dir.parent.parent.parent / "build"
     for n in names:
         cands.append(repo_build / n)

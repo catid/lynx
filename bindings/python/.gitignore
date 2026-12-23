@@ -8,3 +8,6 @@ dist/
 lynx/_liblynx*.so
 lynx/_liblynx*.dylib
 lynx/_liblynx*.dll
+_csrc/
+lynx/_liblynx_workers*
+lynx/_liblynx*.pyd

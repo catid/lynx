@@ -15,9 +15,10 @@ _HERE = Path(__file__).resolve().parent
 _NAME = "_liblynx_workers" + (".dylib" if platform.system() == "Darwin" else ".so")
 
 
-def build(directory: Path = _HERE) -> Path:
+def build(directory: Path = _HERE, out_path: Path | None = None) -> Path:
     source = _HERE / "_workers.h"
-    output = directory / _NAME
+    output = out_path if out_path is not None else (directory / _NAME)
+    output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([
         os.environ.get("CC", "cc"), "-std=c11", "-O2", "-fPIC", "-fno-lto",
         "-shared", "-pthread", "-DLYNX_WORKER_DSO", "-x", "c", str(source),
@@ -26,11 +27,21 @@ def build(directory: Path = _HERE) -> Path:
     return output
 
 
+def _find_prebuilt_workers() -> Path | None:
+    exact = _HERE / _NAME
+    if exact.is_file():
+        return exact
+    for cand in sorted(_HERE.glob("_liblynx_workers*")):
+        if cand.is_file() and cand.suffix in (".so", ".dylib", ".dll", ".pyd"):
+            return cand
+    return None
+
+
 @lru_cache(maxsize=1)
 def load() -> ctypes.CDLL:
-    path = _HERE / _NAME
-    if path.is_file():
-        lib = ctypes.CDLL(str(path))
+    prebuilt = _find_prebuilt_workers()
+    if prebuilt is not None:
+        lib = ctypes.CDLL(str(prebuilt))
     else:
         # A source checkout using LYNX_LIB_PATH may have no binding build yet.
         with tempfile.TemporaryDirectory(prefix="lynx_workers_") as tmp:

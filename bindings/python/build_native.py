@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Zero-CMake shared library builder for lynx/_liblynx.so (40/40 LYNX_2.0 exports)."""
+"""Zero-CMake shared library builder for lynx/_liblynx (40/40 LYNX_2.0 exports)."""
 from __future__ import annotations
 
 import concurrent.futures
 import os
 import platform
 import re
+import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -21,7 +21,7 @@ def find_lynx_root() -> Path:
         if (p / "include/lynx/lynx.h").is_file() and (p / "src/api/lynx_api.cpp").is_file():
             return p
         raise SystemExit(f"LYNX_SRC_DIR={p} missing include/lynx/lynx.h or src/api/lynx_api.cpp")
-    for cand in (HERE.parent.parent, HERE.parent, HERE.parent.parent.parent):
+    for cand in (HERE / "_csrc", HERE.parent.parent, HERE.parent, HERE.parent.parent.parent):
         if (cand / "include/lynx/lynx.h").is_file() and (cand / "src/api/lynx_api.cpp").is_file():
             return cand
     raise SystemExit("Could not locate Lynx source root. Set LYNX_SRC_DIR=/path/to/lynx.")
@@ -42,7 +42,7 @@ def parse_sources(root: Path) -> dict[str, list[str]]:
         p = root / rel
         if not p.is_file():
             continue
-        text = "\n".join(ln.split("#", 1)[0] for ln in p.read_text().splitlines())
+        text = "\n".join(ln.split("#", 1)[0] for ln in p.read_text(encoding="utf-8").splitlines())
         for m in re.finditer(r"lynx_add_sources\s*\(([^)]*)\)", text, re.S):
             toks = m.group(1).split()
             if len(toks) < 3 or toks[0] != "ISA":
@@ -61,7 +61,7 @@ def parse_sources(root: Path) -> dict[str, list[str]]:
 
 def parse_exports(root: Path) -> list[str]:
     p = root / "cmake/c_api.cmake"
-    text = "\n".join(ln.split("#", 1)[0] for ln in p.read_text().splitlines())
+    text = "\n".join(ln.split("#", 1)[0] for ln in p.read_text(encoding="utf-8").splitlines())
     m = re.search(r"set\s*\(\s*_lynx_c_exported_symbols\s+([^)]*)\)", text, re.S)
     if not m:
         raise SystemExit("Failed to parse _lynx_c_exported_symbols from cmake/c_api.cmake")
@@ -71,13 +71,23 @@ def parse_exports(root: Path) -> list[str]:
     return syms
 
 
-def main() -> None:
-    root = find_lynx_root()
-    by_tier = parse_sources(root)
-    exports = parse_exports(root)
+def _default_jobs() -> int:
+    if "LYNX_BUILD_JOBS" in os.environ:
+        return max(1, min(16, int(os.environ["LYNX_BUILD_JOBS"])))
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail = os.cpu_count() or 4
+    return max(1, min(16, avail))
 
-    cxx = os.environ.get("CXX", "g++")
-    jobs = max(1, min(16, int(os.environ.get("LYNX_BUILD_JOBS", "16"))))
+
+def build_shared_library(out_so: Path | None = None, root: Path | None = None) -> tuple[Path, int, int]:
+    src_root = (root or find_lynx_root()).resolve()
+    by_tier = parse_sources(src_root)
+    exports = parse_exports(src_root)
+
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++") or "c++"
+    jobs = _default_jobs()
     arch = platform.machine().lower()
     sys_name = platform.system().lower()
     is_x86 = arch in ("x86_64", "amd64")
@@ -100,7 +110,7 @@ def main() -> None:
         "-fno-exceptions", "-fno-rtti", "-fno-lto",
         "-fvisibility=hidden", "-fvisibility-inlines-hidden",
         "-DLYNX_BUILD_DLL=1",
-        f"-I{root / 'include'}", f"-I{root / 'src'}",
+        f"-I{src_root / 'include'}", f"-I{src_root / 'src'}",
     ]
     x86_base = [
         "-march=x86-64", "-mtune=generic",
@@ -201,12 +211,14 @@ def main() -> None:
             "SCALAR": arm_base + no_vec,
             "NEON": ["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
         }
+
         def _supports(flags: list[str]) -> bool:
             r = subprocess.run(
                 [cxx, *flags, "-x", "c++", "-c", "-", "-o", os.devnull],
                 input="int lynx_probe;\n", text=True, capture_output=True, env=clean_env,
             )
             return r.returncode == 0
+
         if _supports(["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"]):
             defs.append("-DLYNX_HAS_ARM_PMULL=1")
             tier_flags["ARM_PMULL"] = ["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"]
@@ -219,8 +231,12 @@ def main() -> None:
     else:
         tier_flags = {"BASELINE": [], "SCALAR": no_vec}
 
-    ext = ".dylib" if sys_name == "darwin" else ".so"
-    out_so = HERE / "lynx" / f"_liblynx{ext}"
+    if out_so is None:
+        ext = ".dylib" if sys_name == "darwin" else ".so"
+        target_so = HERE / "lynx" / f"_liblynx{ext}"
+    else:
+        target_so = out_so.resolve()
+    target_so.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="lynx_py_build_") as td:
         tmp = Path(td)
@@ -230,7 +246,7 @@ def main() -> None:
                 continue
             for rel in files:
                 obj = tmp / (rel.replace("/", "_") + ".o")
-                cmd = [cxx] + common + defs + tier_flags[tier] + ["-c", str(root / rel), "-o", str(obj)]
+                cmd = [cxx] + common + defs + tier_flags[tier] + ["-c", str(src_root / rel), "-o", str(obj)]
                 tasks.append((cmd, obj))
 
         def compile_one(item: tuple[list[str], Path]) -> str:
@@ -241,21 +257,56 @@ def main() -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
             objs = list(ex.map(compile_one, tasks))
 
-        link_cmd = [cxx, "-shared", "-fno-lto", "-o", str(out_so)] + objs
+        link_cmd = [cxx, "-shared", "-fno-lto", "-o", str(target_so)] + objs
         if sys_name == "darwin":
             exp = tmp / "lynx.exp"
-            exp.write_text("".join(f"_{s}\n" for s in exports))
+            exp.write_text("".join(f"_{s}\n" for s in exports), encoding="utf-8")
             link_cmd += [f"-Wl,-exported_symbols_list,{exp}"]
         else:
             ver = tmp / "lynx.ver"
             body = "LYNX_2.0 {\n  global:\n" + "".join(f"    {s};\n" for s in exports) + "  local:\n    *;\n};\n"
-            ver.write_text(body)
-            link_cmd += [f"-Wl,--version-script={ver}", "-Wl,--exclude-libs,ALL", "-Wl,--no-undefined", "-Wl,-z,relro,-z,now"]
+            ver.write_text(body, encoding="utf-8")
+            link_cmd += [
+                f"-Wl,--version-script={ver}",
+                "-Wl,--exclude-libs,ALL",
+                "-Wl,--no-undefined",
+                "-Wl,-z,relro,-z,now",
+            ]
 
         subprocess.run(link_cmd, check=True, env=clean_env)
+    return target_so, len(objs), len(exports)
+
+
+def build_workers_library(out_so: Path) -> Path:
+    source = HERE / "lynx" / "_workers.h"
+    out_so.parent.mkdir(parents=True, exist_ok=True)
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang") or "cc"
+    subprocess.run(
+        [
+            cc,
+            "-std=c11",
+            "-O2",
+            "-fPIC",
+            "-fno-lto",
+            "-shared",
+            "-pthread",
+            "-DLYNX_WORKER_DSO",
+            "-x",
+            "c",
+            str(source),
+            "-o",
+            str(out_so),
+        ],
+        check=True,
+    )
+    return out_so
+
+
+def main() -> None:
+    out_so, n_objs, n_exports = build_shared_library()
     from lynx import _workers
     _workers.build()
-    print(f"Built {out_so} ({len(objs)} TUs, {len(exports)} exports)")
+    print(f"Built {out_so} ({n_objs} TUs, {n_exports} exports)")
 
 
 if __name__ == "__main__":
