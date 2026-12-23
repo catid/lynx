@@ -1,4 +1,4 @@
-use lynx::{
+use purrfec_lynx::{
     abi_version, detected_isa, Config, Isa, Plan, ReadPolicy, RepairRequest, StripeAuth, Workspace,
 };
 
@@ -8,7 +8,7 @@ fn make_shard(seed: usize, len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn demo_profile(label: &str, cfg: Config, lost: u32) -> lynx::Result<()> {
+fn demo_profile(label: &str, cfg: Config, lost: u32) -> purrfec_lynx::Result<()> {
     let plan = Plan::new(&cfg, Isa::Auto)?;
     let info = plan.info()?;
     let k = plan.data_shards();
@@ -56,7 +56,7 @@ fn demo_profile(label: &str, cfg: Config, lost: u32) -> lynx::Result<()> {
     Ok(())
 }
 
-fn main() -> lynx::Result<()> {
+fn main() -> purrfec_lynx::Result<()> {
     println!(
         "Lynx Rust demo (ABI 0x{:08x}, host ISA {:?})",
         abi_version(),

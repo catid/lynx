@@ -22,9 +22,20 @@ fn find_lynx_root() -> PathBuf {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
 
+    let staged = manifest_dir.join("_csrc");
+    if is_lynx_root(&staged) {
+        return staged;
+    }
+    if manifest_dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("package")) {
+        panic!(
+            "Bundled _csrc not found under {} during cargo package/publish verification. Run bindings/rust/stage_csrc.sh first.",
+            manifest_dir.display()
+        );
+    }
+
     // Relative search when embedded under <repo>/bindings/rust/lynx-sys (3 levels up)
     // or <repo>/rust/lynx-sys (2 levels up).
-    for up in [3usize, 2, 4, 1] {
+    for up in [3usize, 2, 1] {
         let mut candidate = manifest_dir.clone();
         let mut ok = true;
         for _ in 0..up {

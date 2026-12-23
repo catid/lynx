@@ -4,7 +4,7 @@ use core::ffi::{c_void, CStr};
 use core::fmt;
 use core::mem::{zeroed, MaybeUninit};
 use core::ptr;
-pub use lynx_sys as sys;
+pub use purrfec_lynx_sys as sys;
 
 /// Error returned by Lynx C11 ABI entry points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

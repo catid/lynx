@@ -1,1 +1,5 @@
 target/
+Cargo.lock
+LICENSE
+lynx-sys/LICENSE
+lynx-sys/_csrc/

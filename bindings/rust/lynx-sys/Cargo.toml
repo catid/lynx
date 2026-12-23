@@ -1,12 +1,28 @@
 [package]
-name = "lynx-sys"
+name = "purrfec-lynx-sys"
 version = "2.0.0"
 edition = "2021"
 rust-version = "1.77"
 license = "BSD-3-Clause"
+repository = "https://github.com/catid/lynx"
+homepage = "https://purrfec.com"
+documentation = "https://docs.rs/purrfec-lynx-sys"
+readme = "README.md"
 links = "lynx"
 build = "build.rs"
-description = "Low-level C11 FFI bindings for Lynx (LYNX_2.0), compiled from source with cc (zero CMake)"
+description = "Low-level C11 FFI bindings for Lynx (LYNX_2.0), compiled from bundled C++20 sources with cc (zero CMake)"
+keywords = ["erasure-coding", "distributed-storage", "lrc", "reed-solomon", "simd"]
+categories = ["external-ffi-bindings", "algorithms", "encoding"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "build.rs",
+    "env_flag_guard.rs",
+    "src/**",
+    "tests/**",
+    "_csrc/**",
+]
 
 [build-dependencies]
 cc = "1"
