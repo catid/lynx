@@ -1,9 +1,9 @@
-# Chapter 5: Verify-Then-Commit Integrity, 7-ISA Backends & References
+# Chapter 5: Verify-Then-Commit Integrity, 8-ISA Backends & References
 
 > **Navigation:** [5-Min Overview](../../math.md) · [Chapter Index](../../math_details.md) · [Prev: Ch. 4](04-lrc-sumrank-and-cauchy.md)
 
 > [!NOTE]
-> **In this chapter** we cover V2 stripe commitments, authenticated range reads, schedule hashes, error-correction limits and the seven execution backends.
+> **In this chapter** we cover V2 stripe commitments, authenticated range reads, schedule hashes, error-correction limits and the eight public execution backends.
 
 ## 5.1 Domain-separated SHA-256 commitments
 
@@ -133,9 +133,9 @@ Lynx separates integrity enforcement cleanly across its execution contracts (`in
 
 ---
 
-## 5.6 Per-TU ISA Kernel Isolation (7 Core Backends + Hardware Crypto/EOR3 Leaves)
+## 5.6 Per-TU ISA Kernel Isolation (8 Public Backends + Hardware Crypto/PMULL/EOR3 Leaves)
 
-The three tables have **44 live slots** (23 `KernelTable` + 9 `ClayKernelTable` + 12 `ClayR6KernelTable`). SHA-256 dispatches to scalar compression, SIMD multi-buffer kernels, x86 SHA-NI or ARMv8 SHA2 according to CPU and batch size. The backends and optional hardware crypto/EOR3 leaves (`X86_SHANI`, `ARM_SHA2`, `ARM_SHA3`) compile into isolated per-ISA translation units (`src/kernels/kernels_*.cpp`, `src/profiles/clay/clay_kernels_*.cpp`, `src/profiles/clay_r6/clay_r6_kernels_*.cpp`, `src/integrity/lynx_sha256*.cpp`) with `-fno-exceptions -fno-rtti -fno-lto`, audited by `tests/audit_isa.py` for `0` x86 `%zmm` and ARM64 Q-register spills in hot loops, `0` `.text` COMDAT leaks, exact `40/40 @@LYNX_2.0` ABI exports, and strict baseline `ARMv8.0-A` NEON ISA isolation:
+The three tables have **44 live slots** (23 `KernelTable` + 9 `ClayKernelTable` + 12 `ClayR6KernelTable`). SHA-256 dispatches to scalar compression, SIMD multi-buffer kernels, x86 SHA-NI or ARMv8 SHA2 according to CPU and batch size. The eight public backends and optional hardware crypto/PMULL/EOR3 leaves (`X86_SHANI`, `ARM_PMULL`, `ARM_SHA2`, `ARM_SHA3`) compile into isolated per-ISA translation units (`src/kernels/kernels_*.cpp`, `src/profiles/clay/clay_kernels_*.cpp`, `src/profiles/clay_r6/clay_r6_kernels_*.cpp`, `src/integrity/lynx_sha256*.cpp`) with `-fno-exceptions -fno-rtti -fno-lto`, audited by `tests/audit_isa.py` for `0` x86 `%zmm` and ARM64 Q-register spills in hot loops, `0` `.text` COMDAT leaks, exact `40/40 @@LYNX_2.0` ABI exports, and strict baseline `ARMv8.0-A` NEON ISA isolation:
 
 | Backend | Vector Width | Primary $`\mathbb{F}_{2^8}`$ (`0x11D`) & $`\mathbb{F}_{2^{16}}`$ Primitive |
 | :--- | :---: | :--- |
@@ -144,7 +144,8 @@ The three tables have **44 live slots** (23 `KernelTable` + 9 `ClayKernelTable` 
 | `AVX2_GFNI` | 256-bit (32 B) | `VGF2P8AFFINEQB` direct `0x11D` planar constant-multiply matrices (256-bit) |
 | `AVX2` | 256-bit (32 B) | 4-bit split-nibble `VPSHUFB` (256-bit) |
 | `SSSE3` | 128-bit (16 B) | 4-bit split-nibble `PSHUFB` (128-bit) |
-| `NEON` (Baseline `ARMv8.0-A`) | 128-bit (16 B) | 4-bit split-nibble `vqtbl1q_u8` + `veorq_u8` (`0` SVE / Crypto `pmull.1q` / `eor3`) |
+| `NEON` (Baseline `ARMv8.0-A`) | 128-bit (16 B) | 4-bit split-nibble `vqtbl1q_u8` + `veorq_u8` (`0` SVE / Crypto `pmull.1q` / `eor3`; optional `ARM_PMULL` `vmull_p64` leaf) |
+| `WASM_SIMD128` | 128-bit (16 B) | 4-bit split-nibble `wasm_i8x16_swizzle` + 4-lane `v128.bitselect` SHA-256 |
 | `Scalar` | 64-bit (8 B) | Portable table / word-sliced fallback |
 
 ---

@@ -102,6 +102,7 @@ class Isa(IntEnum):
     AVX512 = 5
     AVX512_GFNI = 6
     NEON = 7
+    WASM_SIMD128 = 8
 
 
 class RepairMode(IntEnum):
@@ -111,6 +112,11 @@ class RepairMode(IntEnum):
     FULL = 4
     LOCAL_GROUP = 6
     MULTI = 8
+
+
+class Trust(IntEnum):
+    TRUST_INPUTS = _ffi.LYNX_TRUST_INPUTS
+    REQUIRE_LEAVES = _ffi.LYNX_REQUIRE_LEAVES
 
 
 class EcMode(IntEnum):
@@ -321,6 +327,8 @@ class IoInfo:
     wire_hash: bytes
     recipe_hash: bytes
     binding_hash: bytes
+    exact: tuple[Range, ...] = ()
+    trust: int = _ffi.LYNX_TRUST_INPUTS
 
 
 @dataclass(frozen=True)
@@ -340,6 +348,46 @@ class StripeAuth:
         a.generation = _check_u64("StripeAuth.generation", self.generation)
         a.expected_digest.bytes[:] = self.expected_digest
         return a
+
+
+@dataclass(frozen=True)
+class Leaf:
+    """Per-range LYNX-LEAF-V1 commitment for authenticated partial repair."""
+
+    generation: int
+    digest: bytes
+
+
+@dataclass(frozen=True)
+class LeafAuth:
+    """Leaf commitment set for Schedule repair execution (LEAF_SHA256 or HELPER_AND_TARGET_SHA256)."""
+
+    stripe_id: int
+    generation: int
+    leaves: Sequence[Leaf]
+    scheme: IntegrityScheme = IntegrityScheme.LEAF_SHA256
+
+    def _to_c_with_leaves(self) -> tuple[_ffi.LynxIntegrity, object]:
+        scheme_u32 = _check_u32("LeafAuth.scheme", self.scheme)
+        if scheme_u32 not in (_ffi.LYNX_LEAF_SHA256, _ffi.LYNX_HELPER_AND_TARGET_SHA256):
+            raise LynxError("LeafAuth.scheme", _ffi.LYNX_INVALID_ARGUMENT)
+        n = len(self.leaves)
+        arr = (_ffi.LynxLeaf * n)()
+        for i, leaf in enumerate(self.leaves):
+            if not isinstance(leaf, Leaf):
+                raise TypeError(f"lynx.LeafAuth.leaves[{i}]: expected Leaf, got {type(leaf).__name__}")
+            if len(leaf.digest) != _ffi.LYNX_HASH_BYTES:
+                raise ValueError("Leaf.digest must be 32 bytes")
+            arr[i].generation = _check_u64("Leaf.generation", leaf.generation)
+            arr[i].digest.bytes[:] = leaf.digest
+        a = _ffi.LynxIntegrity()
+        a.scheme = scheme_u32
+        a.stripe_id = _check_u64("LeafAuth.stripe_id", self.stripe_id)
+        a.generation = _check_u64("LeafAuth.generation", self.generation)
+        if n > 0:
+            a.leaves = arr
+        a.leaf_count = n
+        return a, arr
 
 
 @dataclass(frozen=True)
@@ -639,7 +687,8 @@ class Plan:
         return need.workspace_bytes
 
     @contextlib.contextmanager
-    def _exec(self, size: int, ws: Workspace | None, auth: StripeAuth | None = None) -> Iterator[_ffi.LynxExec]:
+    def _exec(self, size: int, ws: Workspace | None,
+              auth: StripeAuth | LeafAuth | None = None) -> Iterator[_ffi.LynxExec]:
         owned = ws is None
         if ws is None:
             ws = Workspace()
@@ -647,14 +696,23 @@ class Plan:
             with ws._lock:
                 ws.ensure(size)
                 x = _ffi.LynxExec(workers=self.workers, workspace=_ffi.LynxRw(ws._ptr, ws._cap))
+                auth_c = None
+                auth_keepalive = None
                 if auth is not None:
-                    x.auth = ctypes.pointer(auth._to_c())
+                    if isinstance(auth, LeafAuth):
+                        auth_c, auth_keepalive = auth._to_c_with_leaves()
+                    elif isinstance(auth, StripeAuth):
+                        auth_c = auth._to_c()
+                    else:
+                        raise TypeError(f"lynx.auth: expected StripeAuth or LeafAuth, got {type(auth).__name__}")
+                    x.auth = ctypes.pointer(auth_c)
                 if self._pool:
                     if self._pid != os.getpid():
                         raise LynxError("inherited worker pool", _ffi.LYNX_BAD_STATE)
                     x.parallel_for = self._adapter.parallel_for
                     x.ctx = self._pool
                 yield x
+                _ = (auth_c, auth_keepalive)
         finally:
             if owned:
                 ws.close()
@@ -688,6 +746,27 @@ class Plan:
                 _check("digest", self._lib.lynx_digest(
                     ptr, src, _check_u64("stripe_id", stripe_id), _check_u64("generation", generation),
                     None, ctypes.byref(digest), x))
+            return bytes(digest.bytes)
+
+    def leaf_digest(self, data: object, stripe_id: int, generation: int, leaf: Range,
+                    ws: Workspace | None = None) -> bytes:
+        if not isinstance(leaf, Range):
+            raise TypeError(f"lynx.leaf_digest: expected Range, got {type(leaf).__name__}")
+        c_leaf = _ffi.LynxRange(
+            _check_u32("leaf.node", leaf.node),
+            _check_u32("leaf.role", leaf.role),
+            _check_u64("leaf.off", leaf.off),
+            _check_u64("leaf.length", leaf.length),
+        )
+        with self._pin() as ptr, buffers(1) as pin:
+            view = pin(data)
+            table = (_ffi.LynxRo * 1)(_ffi.LynxRo(view.buf, view.len))
+            src = _ffi.LynxIn(buffers=table, count=1)
+            digest = _ffi.LynxHash()
+            with self._exec(self._need(ptr, _ffi.LYNX_OP_DIGEST, 1), ws) as x:
+                _check("leaf_digest", self._lib.lynx_digest(
+                    ptr, src, _check_u64("stripe_id", stripe_id), _check_u64("generation", generation),
+                    ctypes.byref(c_leaf), ctypes.byref(digest), x))
             return bytes(digest.bytes)
 
     def prepare_repair(self, request: RepairRequest, read_policy: ExactReads | DeviceReads = ExactReads()) -> Schedule:
@@ -808,6 +887,15 @@ class Schedule:
                 )
                 for i in range(int(raw.output_count))
             )
+            exact = tuple(
+                Range(
+                    node=int(raw.exact[i].node),
+                    role=int(raw.exact[i].role),
+                    off=int(raw.exact[i].off),
+                    length=int(raw.exact[i].len),
+                )
+                for i in range(int(raw.exact_count))
+            )
             return IoInfo(
                 op=int(raw.op),
                 method=int(raw.method),
@@ -822,6 +910,8 @@ class Schedule:
                 wire_hash=bytes(raw.wire_hash.bytes),
                 recipe_hash=bytes(raw.recipe_hash.bytes),
                 binding_hash=bytes(raw.binding_hash.bytes),
+                exact=exact,
+                trust=int(raw.trust),
             )
 
     def close(self) -> None:
@@ -865,6 +955,12 @@ class Schedule:
     def outputs(self) -> tuple[Range, ...]:
         return self._info.outputs
 
+    def exact(self) -> tuple[Range, ...]:
+        return self._info.exact
+
+    def trust(self) -> int:
+        return self._info.trust
+
     def recipe(self) -> bytes:
         """Return the logical recipe hash, which stays stable across I/O rebinding."""
         return self._info.recipe_hash
@@ -896,13 +992,15 @@ class Schedule:
                     raise
             return Schedule(self._parent, out.value, arena)
 
-    def repair_into(self, sources: Sequence, outputs: Sequence, workspace: Workspace | None = None) -> None:
+    def repair_into(self, sources: Sequence, outputs: Sequence, workspace: Workspace | None = None,
+                    *, auth: LeafAuth | None = None) -> None:
         """Consume source extents and fill writable outputs in schedule order."""
-        self._repair(sources, outputs, workspace, whole=False)
+        self._repair(sources, outputs, workspace, whole=False, auth=auth)
 
-    def repair_shards(self, shards: Sequence, ws: Workspace | None = None) -> list[bytearray]:
+    def repair_shards(self, shards: Sequence, ws: Workspace | None = None,
+                      *, auth: LeafAuth | None = None) -> list[bytearray]:
         outputs = [bytearray(r.length) for r in self.outputs()]
-        self._repair(shards, outputs, ws, whole=True)
+        self._repair(shards, outputs, ws, whole=True, auth=auth)
         return outputs
 
     def _source(self, pin, sources, i, r, whole) -> int:
@@ -914,7 +1012,9 @@ class Schedule:
             raise LynxError("repair source", _ffi.LYNX_BAD_SLICE)
         return view.buf + off
 
-    def _repair(self, sources, outputs, ws, whole) -> None:
+    def _repair(self, sources, outputs, ws, whole, auth: LeafAuth | None = None) -> None:
+        if auth is not None and not isinstance(auth, LeafAuth):
+            raise TypeError(f"lynx.Schedule.repair: expected LeafAuth, got {type(auth).__name__}")
         plan = self._parent
         n, m = len(self.sources()), len(self.outputs())
         with self._pin() as sched, plan._pin() as ptr, buffers(n + m) as pin:
@@ -931,10 +1031,11 @@ class Schedule:
             inputs = _ffi.LynxIn(space=_ffi.LYNX_SOURCE_SLOTS, buffers=src, count=n,
                                  binding=ctypes.pointer(self._binding))
             outputs_view = _ffi.LynxOut(buffers=dst, count=m)
-            with plan._exec(self._size, ws) as x:
+            with plan._exec(self._size, ws, auth) as x:
                 _check("repair_into", self._lib.lynx_repair_from_slices(ptr, sched, inputs, outputs_view, x))
 
-    def repair_flat(self, shards: Sequence, ws: Workspace | None = None) -> list[bytearray]:
+    def repair_flat(self, shards: Sequence, ws: Workspace | None = None,
+                    *, auth: LeafAuth | None = None) -> list[bytearray]:
         """Pack whole shards for the one-buffer API. repair_into accepts separate extents directly."""
         with self._pin(), buffers(len(self.sources()) + 1) as pin:
             _check_count("shards", shards, self._parent.n)
@@ -945,7 +1046,7 @@ class Schedule:
                 ctypes.memmove(base + pos, self._source(pin, shards, i, r, True), r.length)
                 pos += r.length
         result = bytearray(self._info.output_bytes)
-        self.repair_flat_into(packed, result, ws)
+        self.repair_flat_into(packed, result, ws, auth=auth)
         outputs = []
         pos = 0
         for r in self.outputs():
@@ -953,8 +1054,11 @@ class Schedule:
             pos += r.length
         return outputs
 
-    def repair_flat_into(self, src, dst, workspace: Workspace | None = None) -> None:
+    def repair_flat_into(self, src, dst, workspace: Workspace | None = None,
+                         *, auth: LeafAuth | None = None) -> None:
         """Read and write packed extents in slot order without copying."""
+        if auth is not None and not isinstance(auth, LeafAuth):
+            raise TypeError(f"lynx.Schedule.repair_flat_into: expected LeafAuth, got {type(auth).__name__}")
 
         def pieces(slots, length):
             table = (_ffi.LynxPiece * len(slots))()
@@ -973,5 +1077,5 @@ class Schedule:
             io = _ffi.LynxFlatIo(_ffi.LYNX_SOURCE_SLOTS, 0, ctypes.pointer(self._binding),
                                  a.buf, a.len, inputs, len(inputs), b.buf, b.len, outputs, len(outputs))
             need = plan._need(ptr, _ffi.LYNX_OP_REPAIR, len(inputs) + len(outputs) + 2, sched)
-            with plan._exec(need, workspace) as x:
+            with plan._exec(need, workspace, auth) as x:
                 _check("repair_flat", self._lib.lynx_repair_flat(ptr, sched, io, x.workspace.data, x.workspace.bytes, x))

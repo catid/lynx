@@ -164,12 +164,13 @@ CANONICAL_29_CONTENDERS: list[tuple[str, str, str, str]] = [
     ("Cyclic", "64+16", "lynx_cyc212_f2_257", "Cyc212 F2-257"),
     ("Cyclic", "64+16", "lynx_cyc213_f2_4369", "Cyc213 F2-4369"),
     ("Cyclic", "64+16", "lynx_cyc230_flat_t16", "Cyc230 Flat-t16"),
-    # LRC (18)
+    # LRC (19 — active 300/311/312 + archived Optimization Arena challengers; retired non-MR 301 removed)
     ("LRC", "(12,2,2)", "lrc300_mr_sumrank", "LRC300 MR-SR"),
-    ("LRC", "(12,2,2)", "lrc301_cauchy_opt_dist", "LRC301 Cauchy"),
+    ("LRC", "(12,2,2)", "lrc311_mr2_gf8", "LRC311 MR2-GF8"),
     ("LRC", "(16,2,3)", "lrc305_h3_certified", "LRC305 h3-Cert"),
     ("LRC", "(16,2,4)", "lrc300_mr_sumrank", "LRC300 MR-SR"),
-    ("LRC", "(16,2,4)", "lrc301_cauchy_opt_dist", "LRC301 Cauchy"),
+    ("LRC", "(20,2,3)", "lrc311_mr2_gf8", "LRC311 MR2-GF8"),
+    ("LRC", "(21,3,3)", "lrc312_mr3_gf8", "LRC312 MR3-GF8"),
     ("LRC", "(16,2,4)", "lrc308_h4_orbit_1b", "LRC308 Orbit-1B"),
     ("LRC", "(16,2,4)", "lrc309_h4_shift4_a4", "LRC309 Shift4"),
     ("LRC", "(16,2,4)", "lrc1001_as_pack4_lw", "LRC1001 AS-LW"),
@@ -185,7 +186,7 @@ CANONICAL_29_CONTENDERS: list[tuple[str, str, str, str]] = [
     ("LRC", "(64,8,8)", "lrc1009_scalar_64_8_8", "LRC1009 Scalar64"),
 ]
 
-assert len(CANONICAL_29_CONTENDERS) == 29, "Expected exactly 29 canonical Lynx Arena contenders"
+assert len(CANONICAL_29_CONTENDERS) == 30, "Expected exactly 30 canonical Lynx Arena contenders"
 
 LYNX_NON_CONTENDER_VARIANTS: frozenset[str] = frozenset({
     "lynx_c11_xor_diff",
@@ -2075,6 +2076,8 @@ def run_self_test() -> int:
         "(12,2,2)": (12, 16),
         "(16,2,3)": (16, 21),
         "(16,2,4)": (16, 22),
+        "(20,2,3)": (20, 25),
+        "(21,3,3)": (21, 27),
         "(32,4,4)": (32, 40),
         "(64,8,8)": (64, 80),
     }
@@ -2241,7 +2244,7 @@ def run_self_test() -> int:
             verify_manifest=True,
             require_all_29=True,
         )
-        assert len(store.present_lynx_contenders()) == 29
+        assert len(store.present_lynx_contenders()) == 30
         assert len(store.present_competitor_codecs()) == 7
         lock_loaded = load_competitors_lock(lock_path)
         md_text = generate_markdown_tables(store, lock_loaded)

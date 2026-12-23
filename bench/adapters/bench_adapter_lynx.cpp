@@ -2512,8 +2512,7 @@ bool run_family_lrc(const CliArgs& cli, const std::vector<lynx_isa_t>& host_isas
                 ? host_isas
                 : std::vector<lynx_isa_t>{best_isa};
 
-        // Use canonical frozen C11 wire_hash for active persistent LRC profiles (300/301/305/308/309),
-        // and deterministic domain-tagged SHA-256 for non-wire ARENA-PROMOTE challengers 1001..1009.
+        // Use canonical frozen C11 wire_hash for active persistent LRC profiles (300/311/312).
         lynx_hash_t wire_hash{};
         const bool is_active_lrc = (sp.var == LRC_VAR_P300_SUMRANK || sp.var == LRC_VAR_P311_MR2_GF8 || sp.var == LRC_VAR_P312_MR3_GF8);
         if (is_active_lrc) {

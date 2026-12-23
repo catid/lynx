@@ -123,6 +123,12 @@ uint32_t probe_host_isa_mask() noexcept {
     const uint64_t caps  = static_cast<uint64_t>(getauxval(AT_HWCAP));
     const uint64_t caps2 = static_cast<uint64_t>(getauxval(AT_HWCAP2));
     return compute_arm64_mask_from_hwcaps(caps, caps2);
+#elif (defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(__aarch64__)
+    unsigned long caps  = 0ul;
+    unsigned long caps2 = 0ul;
+    (void)elf_aux_info(AT_HWCAP, &caps, static_cast<int>(sizeof(caps)));
+    (void)elf_aux_info(AT_HWCAP2, &caps2, static_cast<int>(sizeof(caps2)));
+    return compute_arm64_mask_from_hwcaps(static_cast<uint64_t>(caps), static_cast<uint64_t>(caps2));
 #elif defined(__APPLE__) && defined(__aarch64__)
     // Darwin arm64 guarantees AdvSIMD. Every Apple 64-bit ARM CPU also implements
     // ARMv8 Crypto (AES, PMULL, SHA-256), while their hw.optional.arm.FEAT_* sysctl

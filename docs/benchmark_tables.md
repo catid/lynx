@@ -1,7 +1,7 @@
 # Lynx Verified Multi-Axis Benchmark Summary Tables
 
 - **Verified Rows Loaded:** Axis 1 = `89`, Axis 2 = `5686`, Axis 4 = `48`, Axis 5 = `537`, Axis 7 = `780`
-- **Lynx Contenders Present:** `8` `(geometry, variant)` contenders (target headline ISA: `AVX512_GFNI`, cache selector: `auto`)
+- **Lynx Contenders Present:** `6` active `LYNX_2.0` `(geometry, variant)` contenders in this historical baseline archive (`101`, `230`, `300`), plus `2` archived rows for retired non-MR `301` (`lrc301_cauchy_opt_dist`, superseded in `LYNX_2.0` by active `GF(2^8)` Exact-MR Profiles `311` and `312`; target headline ISA: `AVX512_GFNI`, cache selector: `auto`)
 - **Verified Competitor Families Present:** `ceph_clay`, `ceph_lrc`, `cheetah_rs_ec`, `clay_ref`, `isal_rs`, `leopard2`, `less_fast26`
 - **Verified-Only Gates:** `100%` KAT pass on all `[MEASURED]` Axis 2 & Axis 5 rows; `0` hot-path `malloc`/`mmap`/`sbrk` bytes across all Lynx Axis 5 rows; `100%` corruption/forgery detection, `0%` blind-spot overread, and `0 B` mutated output on Axis 7.
 
@@ -47,14 +47,14 @@ Ratios report single-node repair cut relative to reading `K` full shards (`> 1.0
 | `64+16` | `256 KiB` | `leopard2_auto_data_only` (Leopard 2 (AUTO)) | `[MEASURED]` | **1.00x** | 1.00x | 1.00x | `1` / `1` |
 | `(12,2,2)` | `256 KiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `[MEASURED]` | **1.78x** | 1.00x | 1.78x | `1` / `1` |
 | `(12,2,2)` | `1 MiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `[MEASURED]` | **1.78x** | 1.00x | 1.78x | `1` / `1` |
-| `(12,2,2)` | `256 KiB` | `lrc301_cauchy_opt_dist` (LRC301 Cauchy) | `[MEASURED]` | **1.78x** | 1.00x | 1.78x | `1` / `1` |
-| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` (LRC301 Cauchy) | `[MEASURED]` | **1.78x** | 1.00x | 1.78x | `1` / `1` |
+| `(12,2,2)` | `256 KiB` | `lrc301_cauchy_opt_dist` (Archived LRC301 Cauchy, retired) | `[MEASURED]` | **1.78x** | 1.00x | 1.78x | `1` / `1` |
+| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` (Archived LRC301 Cauchy, retired) | `[MEASURED]` | **1.78x** | 1.00x | 1.78x | `1` / `1` |
 | `(12,2,2)` | `256 KiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `[MEASURED]` | **1.71x** | 1.71x | 1.71x | `1` / `1` |
 | `(12,2,2)` | `1 MiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `[MEASURED]` | **1.71x** | 1.71x | 1.71x | `1` / `1` |
 | `(16,2,4)` | `256 KiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `[MEASURED]` | **1.69x** | 1.00x | 1.69x | `1` / `1` |
 | `(16,2,4)` | `1 MiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `[MEASURED]` | **1.69x** | 1.00x | 1.69x | `1` / `1` |
-| `(16,2,4)` | `256 KiB` | `lrc301_cauchy_opt_dist` (LRC301 Cauchy) | `[MEASURED]` | **1.69x** | 1.00x | 1.69x | `1` / `1` |
-| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` (LRC301 Cauchy) | `[MEASURED]` | **1.69x** | 1.00x | 1.69x | `1` / `1` |
+| `(16,2,4)` | `256 KiB` | `lrc301_cauchy_opt_dist` (Archived LRC301 Cauchy, retired) | `[MEASURED]` | **1.69x** | 1.00x | 1.69x | `1` / `1` |
+| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` (Archived LRC301 Cauchy, retired) | `[MEASURED]` | **1.69x** | 1.00x | 1.69x | `1` / `1` |
 | `(16,2,4)` | `256 KiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `[MEASURED]` | **1.60x** | 1.60x | 1.60x | `1` / `1` |
 | `(16,2,4)` | `1 MiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `[MEASURED]` | **1.60x** | 1.60x | 1.60x | `1` / `1` |
 | `(32,4,4)` | `256 KiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `[MEASURED]` | **3.08x** | 1.00x | 3.08x | `1` / `1` |
@@ -106,10 +106,10 @@ Throughput is single-thread target goodput in `GB/s` (higher is better); `25G` /
 | `64+16` | `64 KiB` | `isal_cauchy_gf256` (Intel ISA-L (Cauchy)) | `ISAL_AUTO` (warm) | 19.44 | 1.69 | — | — | — | — | 32.0 |
 | `64+16` | `256 KiB` | `leopard2_auto_data_only` (Leopard 2 (AUTO)) | `AVX2` (cold) | 13.43 | — | — | — | — | — | 8194.0 |
 | `(12,2,2)` | `1 MiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `AVX512_GFNI` (cold) | 32.11 | 7.53 | 7.13 | 2.27 | 0.60 | 3.0 | 6.25 |
-| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` (LRC301 Cauchy) | `AVX512_GFNI` (cold) | 32.08 | 7.57 | 7.06 | 2.27 | 0.60 | 3.0 | 6.25 |
+| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` (Archived LRC301 Cauchy, retired) | `AVX512_GFNI` (cold) | 32.08 | 7.57 | 7.06 | 2.27 | 0.60 | 3.0 | 6.25 |
 | `(12,2,2)` | `1 MiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `ISAL_AUTO` (warm) | 49.84 | 19.12 | — | 2.62 | — | — | 16384.0 |
 | `(16,2,4)` | `1 MiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `AVX512_GFNI` (cold) | 20.99 | 5.61 | 4.85 | 3.00 | 0.79 | 5.0 | 24.5625 |
-| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` (LRC301 Cauchy) | `AVX512_GFNI` (cold) | 23.60 | 5.52 | 6.25 | 3.00 | 0.79 | 5.0 | 6.5625 |
+| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` (Archived LRC301 Cauchy, retired) | `AVX512_GFNI` (cold) | 23.60 | 5.52 | 6.25 | 3.00 | 0.79 | 5.0 | 6.5625 |
 | `(16,2,4)` | `1 MiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `ISAL_AUTO` (warm) | 25.88 | 12.97 | — | 3.72 | — | — | 22528.0 |
 | `(32,4,4)` | `1 MiB` | `lrc300_mr_sumrank` (LRC300 MR-SR) | `AVX512_GFNI` (cold) | 22.61 | 5.63 | 2.45 | 3.00 | 0.79 | 5.0 | 25.375 |
 | `(32,4,4)` | `1 MiB` | `ceph_lrc_d_h_plus_1_0x11d` (Ceph LRC) | `ISAL_AUTO` (warm) | 15.17 | 10.87 | — | 3.36 | — | — | 40960.0 |
@@ -132,8 +132,9 @@ Throughput is single-thread target goodput in `GB/s` (higher is better); `25G` /
 | 300 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
 | 300 GF16 | `(16,2,4)` | 4,096 | 21,056 | 25,152 | 24.5625 |
 | 300 GF16 | `(32,4,4)` | 4,096 | 21,888 | 25,984 | 25.375 |
-| 301 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
-| 301 GF8 | `(16,2,4)` | 4,096 | 2,624 | 6,720 | 6.5625 |
+| 311 GF8 | `(12,2,2)` | 4,096 | 2,304 | 6,400 | 6.25 |
+| 311 GF8 | `(20,2,3)` | 4,096 | 2,816 | 6,912 | 6.75 |
+| 312 GF8 | `(21,3,3)` | 4,096 | 2,880 | 6,976 | 6.8125 |
 
 ## Axis 7 — Silent Bit-Rot Healing, Stripe Verification & Forged-Digest Rejection
 
@@ -149,11 +150,11 @@ Every row below passed the fail-closed Axis 7 integrity gate: `detected_frac = 1
 | `64+16` | `1 MiB` | `lynx_cyc230_flat_t16` | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 150.66 | `1.0000` | `0.0000` | `0` |
 | `(12,2,2)` | `1 MiB` | `lrc300_mr_sumrank` | `auth_pmds_e1_vtc` | `AVX512_GFNI` (cold) | 55.24 | `1.0000` | `0.0000` | `0` |
 | `(12,2,2)` | `1 MiB` | `lrc300_mr_sumrank` | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 28.33 | `1.0000` | `0.0000` | `0` |
-| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` | `bdd_e1_auth_vtc` | `AVX512_GFNI` (cold) | 28.63 | `1.0000` | `0.0000` | `0` |
-| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 28.98 | `1.0000` | `0.0000` | `0` |
+| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` *(archived/retired)* | `bdd_e1_auth_vtc` | `AVX512_GFNI` (cold) | 28.63 | `1.0000` | `0.0000` | `0` |
+| `(12,2,2)` | `1 MiB` | `lrc301_cauchy_opt_dist` *(archived/retired)* | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 28.98 | `1.0000` | `0.0000` | `0` |
 | `(16,2,4)` | `1 MiB` | `lrc300_mr_sumrank` | `auth_pmds_e1_vtc` | `AVX512_GFNI` (cold) | 79.71 | `1.0000` | `0.0000` | `0` |
 | `(16,2,4)` | `1 MiB` | `lrc300_mr_sumrank` | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 42.97 | `1.0000` | `0.0000` | `0` |
-| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` | `bdd_e1_auth_vtc` | `AVX512_GFNI` (cold) | 39.02 | `1.0000` | `0.0000` | `0` |
-| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 39.61 | `1.0000` | `0.0000` | `0` |
+| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` *(archived/retired)* | `bdd_e1_auth_vtc` | `AVX512_GFNI` (cold) | 39.02 | `1.0000` | `0.0000` | `0` |
+| `(16,2,4)` | `1 MiB` | `lrc301_cauchy_opt_dist` *(archived/retired)* | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 39.61 | `1.0000` | `0.0000` | `0` |
 | `(32,4,4)` | `1 MiB` | `lrc300_mr_sumrank` | `auth_pmds_e1_vtc` | `AVX512_GFNI` (cold) | 156.59 | `1.0000` | `0.0000` | `0` |
 | `(32,4,4)` | `1 MiB` | `lrc300_mr_sumrank` | `vtc_forged_digest_reject` | `AVX512_GFNI` (warm) | 82.32 | `1.0000` | `0.0000` | `0` |

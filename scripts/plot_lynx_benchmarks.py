@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate clean, uncluttered benchmark charts for Lynx (4 active profiles).
+"""Generate clean, uncluttered benchmark charts for Lynx (7 active profiles).
 
 Reads strictly from verified Lynx summary CSV directories (zero hardcoded metrics)
-and produces 4 crisp 200-DPI PNG charts:
+and produces crisp 200-DPI PNG charts:
   1. lynx_clay101_vs_competitors.png - Clay101 Shared16 (10+4, 16+4) vs Intel ISA-L RS & 512-bit ISA-L Ceph-CLAY / LESS-5Grp
   2. lynx_wide64_vs_rs.png           - Wide-Stripe 64+16 (Cyc230 Flat-T16) vs Cheetah RS & Leopard2 (AVX2, data-only)
-  3. lynx_lrc_performance.png        - Selected LRC Geometries (LRC300 & LRC301) Encode, Local Repair & Multi-Erasure
+  3. lynx_lrc_performance.png        - Selected MR-LRC Geometries (LRC300, LRC311 & LRC312) Encode, Local Repair & Multi-Erasure
   4. lynx_isa_scaling.png            - Multi-ISA Scaling across 6 x86-64 ISAs (uniform S = 256 KiB)
 
 Fail-closed integrity gates (enabled by default):
@@ -470,13 +470,18 @@ def collect_all_metrics(
     m["c2_cut_cheetah"] = pos_float(r1_64_cheetah, "phys_4k_cut_req_ratio_of_means")
     m["c2_cut_leo"] = pos_float(r1_64_leo, "phys_4k_cut_req_ratio_of_means")
 
-    # Chart 3: Selected LRC Geometries (LRC300 & LRC301, S = 256 KiB, 1T, primary_isa)
+    # Chart 3: Selected Active MR-LRC Geometries (LRC300, LRC311 & LRC312, S = 256 KiB, 1T, primary_isa)
+    has_lrc311 = any(r.get("codec_id") == "lynx" and r.get("profile_id") == "311" and r.get("geometry") == "(20,2,3)" for r in a5)
+    has_lrc312 = any(r.get("codec_id") == "lynx" and r.get("profile_id") == "312" and r.get("geometry") == "(21,3,3)" for r in a5)
     lrc_specs = [
         ("300", "(12,2,2)", "LRC300\n(12,2,2)\n[3 erasures]", 3),
         ("300", "(16,2,4)", "LRC300\n(16,2,4)\n[5 erasures]", 5),
-        ("301", "(16,2,4)", "LRC301\n(16,2,4)\n[5 erasures]", 5),
-        ("300", "(32,4,4)", "LRC300\n(32,4,4)\n[6 erasures]", 6),
     ]
+    if has_lrc311:
+        lrc_specs.append(("311", "(20,2,3)", "LRC311\n(20,2,3)\n[4 erasures]", 4))
+    if has_lrc312:
+        lrc_specs.append(("312", "(21,3,3)", "LRC312\n(21,3,3)\n[5 erasures]", 5))
+    lrc_specs.append(("300", "(32,4,4)", "LRC300\n(32,4,4)\n[6 erasures]", 6))
     m["c3_labels_enc"] = [f"LRC{p}\n{g}" for (p, g, _, _) in lrc_specs]
     m["c3_labels_rec"] = [lbl for (_, _, lbl, _) in lrc_specs]
     m["c3_enc_warm"] = [pos_float(find_row(a5, axis="axis5", codec_id="lynx", profile_id=p, geometry=g, s_bytes=262144, operation="encode", cache_regime="warm_cache", isa_actual=primary_isa, metric_name="encode_ns"), "encode_goodput_gbs_p50") for (p, g, _, _) in lrc_specs]
@@ -774,7 +779,7 @@ def plot_chart2_wide64(m: dict[str, Any], primary_isa: str, cpu_label: str, out_
 
 
 def plot_chart3_lrc(m: dict[str, Any], primary_isa: str, cpu_label: str, out_path: str) -> None:
-    """Chart 3: Selected LRC Geometries (LRC300 & LRC301) Encode, Local Repair & Multi-Erasure (S = 256 KiB, 1T)."""
+    """Chart 3: Selected Active MR-LRC Geometries (LRC300, LRC311 & LRC312) Encode, Local Repair & Multi-Erasure (S = 256 KiB, 1T)."""
     isa_disp = ISA_DISPLAY.get(primary_isa, primary_isa)
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(15.0, 5.6), constrained_layout=True)
 

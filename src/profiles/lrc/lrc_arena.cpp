@@ -41,34 +41,6 @@ bool lrc_geom_valid(const LrcGeometry& geom) noexcept {
     return true;
 }
 
-bool shard_bytes_valid_for_geom(const LrcGeometry& geom, std::size_t shard_bytes) noexcept {
-    if (shard_bytes == 0u) {
-        return false;
-    }
-    const std::size_t unit = static_cast<std::size_t>(geom.alpha) * static_cast<std::size_t>(geom.symbol_bytes);
-    if (unit == 0u || (shard_bytes % unit) != 0u) {
-        return false;
-    }
-    if (shard_bytes > (SIZE_MAX / 256u)) {
-        return false;
-    }
-    return true;
-}
-
-bool shard_bytes_valid_for_plan(const LrcPlan* plan, std::size_t shard_bytes) noexcept {
-    if (shard_bytes == 0u) {
-        return false;
-    }
-    const std::size_t unit = static_cast<std::size_t>(plan->alpha) * static_cast<std::size_t>(plan->symbol_bytes);
-    if (unit == 0u || (shard_bytes % unit) != 0u) {
-        return false;
-    }
-    if (shard_bytes > (SIZE_MAX / 256u)) {
-        return false;
-    }
-    return true;
-}
-
 LrcGeometry geom_from_plan(const LrcPlan* plan) noexcept {
     return LrcGeometry{
         plan->variant,
@@ -80,6 +52,25 @@ LrcGeometry geom_from_plan(const LrcPlan* plan) noexcept {
         plan->symbol_bytes,
         plan->base_field_bits
     };
+}
+
+bool shard_bytes_valid_for_geom(const LrcGeometry& geom, std::size_t shard_bytes) noexcept {
+    if (!lrc_geom_valid(geom) || shard_bytes == 0u) {
+        return false;
+    }
+    const std::size_t unit = static_cast<std::size_t>(geom.alpha) * static_cast<std::size_t>(geom.symbol_bytes);
+    if (unit == 0u || (shard_bytes % unit) != 0u) {
+        return false;
+    }
+    const std::size_t stride = round_up_64(shard_bytes);
+    if (stride == SIZE_MAX || stride > (SIZE_MAX / static_cast<std::size_t>(geom.n))) {
+        return false;
+    }
+    return true;
+}
+
+bool shard_bytes_valid_for_plan(const LrcPlan* plan, std::size_t shard_bytes) noexcept {
+    return (plan != nullptr) && shard_bytes_valid_for_geom(geom_from_plan(plan), shard_bytes);
 }
 
 bool preflight_active_geometry(LrcArenaVariant variant, uint32_t k, uint32_t l, uint32_t r) noexcept {

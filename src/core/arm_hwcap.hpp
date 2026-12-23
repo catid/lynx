@@ -40,7 +40,7 @@ constexpr uint32_t arm_mask_from_hwcap(uint64_t caps, uint64_t caps2) noexcept {
 }
 } // namespace lynx_internal
 
-#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__)) && !defined(__APPLE__)
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__) || defined(__FreeBSD__) || defined(__OpenBSD__)) && !defined(__APPLE__)
 #include <sys/auxv.h>
 #if __has_include(<asm/hwcap.h>)
 #include <asm/hwcap.h>

@@ -10,6 +10,8 @@
 #include "core/lynx_internal.hpp"
 #include "kernels/lrc_tables.hpp"
 
+#if defined(__wasm__) && defined(__wasm_simd128__) && defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+
 #include <wasm_simd128.h>
 #include <cstring>
 
@@ -994,6 +996,7 @@ LYNX_NOINLINE void wasm_gf16_matvec_tile(
     const uint16_t*       matrix,
     std::size_t           cols,
     const uint8_t* const* inputs,
+    std::size_t           in_off,
     uint8_t* const*       outputs,
     std::size_t           bytes,
     bool                  accumulate) noexcept {
@@ -1008,7 +1011,7 @@ LYNX_NOINLINE void wasm_gf16_matvec_tile(
             }
             if (live == 0u) continue;
             v128_t x, y;
-            wasm_gf16_load_deinterleave(inputs[c] + i, x, y);
+            wasm_gf16_load_deinterleave(inputs[c] + in_off + i, x, y);
             const v128_t xy  = wasm_v128_xor(x, y);
             const v128_t xl  = wasm_v128_and(x, mask_0f),  xh  = wasm_hi_nib(x, mask_0f);
             const v128_t yl  = wasm_v128_and(y, mask_0f),  yh  = wasm_hi_nib(y, mask_0f);
@@ -1041,9 +1044,10 @@ LYNX_NOINLINE void wasm_gf16_matvec_tile(
         for (std::size_t c = 0u; c < cols; ++c) {
             const uint16_t cf = matrix[r * cols + c];
             if (cf == 0u) continue;
+            const uint8_t* const src_c = inputs[c] + in_off + i;
             for (std::size_t t = 0u; t < bytes - i; t += 2u) {
                 const uint16_t cur = wasm_load_u16(out_r + t);
-                const uint16_t src = wasm_load_u16(inputs[c] + i + t);
+                const uint16_t src = wasm_load_u16(src_c + t);
                 wasm_store_u16(out_r + t, static_cast<uint16_t>(cur ^ wasm_gf16_mul_u16(cf, src)));
             }
         }
@@ -1071,23 +1075,21 @@ LYNX_NOINLINE void gf16_mul_add_batch_wasm_simd128(
     for (std::size_t off = 0u; off < n; off += kWasmStripBytes) {
         const std::size_t rem = n - off;
         const std::size_t len = (rem < kWasmStripBytes) ? rem : kWasmStripBytes;
-        const uint8_t* in_strip[256];
-        for (std::size_t c = 0u; c < cols; ++c) in_strip[c] = inputs[c] + off;
         std::size_t r = 0u;
         for (; r + 4u <= rows; r += 4u) {
             uint8_t* out_s[4] = {outputs[r] + off, outputs[r + 1u] + off, outputs[r + 2u] + off, outputs[r + 3u] + off};
-            wasm_gf16_matvec_tile<4u>(matrix + r * cols, cols, in_strip, out_s, len, accumulate);
+            wasm_gf16_matvec_tile<4u>(matrix + r * cols, cols, inputs, off, out_s, len, accumulate);
         }
         const std::size_t rem_r = rows - r;
         if (rem_r == 3u) {
             uint8_t* out_s[3] = {outputs[r] + off, outputs[r + 1u] + off, outputs[r + 2u] + off};
-            wasm_gf16_matvec_tile<3u>(matrix + r * cols, cols, in_strip, out_s, len, accumulate);
+            wasm_gf16_matvec_tile<3u>(matrix + r * cols, cols, inputs, off, out_s, len, accumulate);
         } else if (rem_r == 2u) {
             uint8_t* out_s[2] = {outputs[r] + off, outputs[r + 1u] + off};
-            wasm_gf16_matvec_tile<2u>(matrix + r * cols, cols, in_strip, out_s, len, accumulate);
+            wasm_gf16_matvec_tile<2u>(matrix + r * cols, cols, inputs, off, out_s, len, accumulate);
         } else if (rem_r == 1u) {
             uint8_t* out_s[1] = {outputs[r] + off};
-            wasm_gf16_matvec_tile<1u>(matrix + r * cols, cols, in_strip, out_s, len, accumulate);
+            wasm_gf16_matvec_tile<1u>(matrix + r * cols, cols, inputs, off, out_s, len, accumulate);
         }
     }
 }
@@ -2353,3 +2355,5 @@ LYNX_NOINLINE void t16_wire_reciprocal_wasm_simd128(
 #undef LYNX_WASM_FORCEINLINE
 
 } // namespace lynx_internal
+
+#endif /* __wasm__ && __wasm_simd128__ && LYNX_HAS_WASM_SIMD128_KERNELS */

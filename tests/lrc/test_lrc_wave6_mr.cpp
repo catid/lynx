@@ -6,7 +6,7 @@
 //      + LYNX_LAYOUT_CIRCULAR_INTERLEAVED fail-closed LYNX_WIRE_MISMATCH / LYNX_INVALID_GEOMETRY.
 //   2. Exhaustive combinatorial MR verification across Profiles 311 (20+2+3, 18+2+3, 16+2+3, 12+2+2)
 //      and 312 (21+3+3), PLUS 100% live payload public-C11 encode + nullptr-poisoned repair across
-//      ALL 1,194 MR-admissible erasure masks (150 + 98 + 85 + 856) where retired LRC301 Cauchy failed!
+//      ALL 1,194 MR-admissible erasure masks (150 + 98 + 85 + 5 + 856) where retired LRC301 Cauchy failed!
 //   3. Multi-ISA silent corruption location & healing (LYNX_EC_BOUNDED_DISTANCE & LYNX_EC_AUTH_PMDS)
 //      at K > 16 (K in {18, 20, 21}) + forged-digest 0-mutation VTC rejection.
 //   4. LYNX_LAYOUT_CIRCULAR_INTERLEAVED physical ring bijection, lynx_node_info() positions,

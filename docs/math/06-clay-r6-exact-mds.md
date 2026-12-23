@@ -182,7 +182,7 @@ costing one base-field multiply per four payload bytes. The quartic sweep covers
 
 ---
 
-## 6.5 Karatsuba `e2_lincomb_128` & Zero-Spill 7-ISA Execution
+## 6.5 Karatsuba `e2_lincomb_128` & Zero-Spill 8-ISA Execution
 
 Multi-erasure solvers over $`E_2`$ repeatedly evaluate $`r \times c`$ matrix-vector products ($`1 \le r \le 4`$) on `128 B` `[64B lo][64B hi]` strips. Every $`E_2`$-linear multiplication by $`\alpha = u + z v \in E_2`$ acts on $`(x_l, x_h) \in \mathbb{F}_{2^8}^2`$ via the $`2 \times 2`$ matrix
 
@@ -199,7 +199,7 @@ p = c_0 x_l, \qquad t = c_1 x_h, \qquad q = c_2 (x_l \oplus x_h), \qquad
 r_l \mathrel{\oplus}= p \oplus t, \qquad r_h \mathrel{\oplus}= p \oplus q.
 ```
 
-Indeed, $`r_l = u x_l \oplus a_0 v x_h`$ and $`r_h = u x_l \oplus (u \oplus v)(x_l \oplus x_h) = v x_l \oplus (u \oplus v) x_h`$. Special-casing `kind == 2` ($`v = 0`$, `2` muls), `kind == 1` (identity, `0` muls), and `kind == 0` (skip) lets `e2_lincomb_128` hold up to `4` output rows (`8` `ZMM` accumulators on AVX-512) completely in registers across all `7` ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, baseline `ARMv8.0-A NEON`, `Scalar`) with **`0` `%zmm` spills**, **`0` ARM64 `Q`-register spills**, stack frames `<= 1,680 B`, and cache-size-gated non-temporal stores (`stripe_bytes * workers > 16 MiB` with per-function `_mm_sfence()`).
+Indeed, $`r_l = u x_l \oplus a_0 v x_h`$ and $`r_h = u x_l \oplus (u \oplus v)(x_l \oplus x_h) = v x_l \oplus (u \oplus v) x_h`$. Special-casing `kind == 2` ($`v = 0`$, `2` muls), `kind == 1` (identity, `0` muls), and `kind == 0` (skip) lets `e2_lincomb_128` hold up to `4` output rows (`8` `ZMM` accumulators on AVX-512) completely in registers across all `8` public ISAs (`AVX-512+GFNI`, `AVX-512`, `AVX2+GFNI`, `AVX2`, `SSSE3`, baseline `ARMv8.0-A NEON`, `WASM SIMD128`, `Scalar`) with **`0` `%zmm` spills**, **`0` ARM64 `Q`-register spills**, stack frames `<= 1,680 B`, and cache-size-gated non-temporal stores (`stripe_bytes * workers > 16 MiB` with per-function `_mm_sfence()`).
 
 Base-field matrix passes use `matvec_3rows`. Jeff Reid’s **2-Vec paired-register LUT sharing** reuses a multiplication table or affine matrix across two consecutive vectors on SSSE3, AVX2, AVX2+GFNI, AVX-512 and NEON, while `AVX-512+GFNI` uses an unrolled `4-Vec` (`256 B`) `VGF2P8AFFINEQB` pipeline — halving table-setup overhead on 16-register ISAs with zero wire changes and zero register spills.
 

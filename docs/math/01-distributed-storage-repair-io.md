@@ -88,8 +88,10 @@ The table uses aligned `256 KiB` shards and the default layouts. For uniform 16-
 | **`SHARED16_R6`** (105, `10+6`) | `16` | `16 KiB` | **`2.86×`** (224 sectors) | `2.86×` | `2` |
 | **`FLAT64_R6`** (106, `10+6`) | `6+4` | `40 / 4 KiB` | **`1.73×`** (`3.08×` data only) | `1.00×` (parity), `2.92×` (data) | `2` |
 | **`Cyc230 Flat-T16`** (`64+16`) | `16` | `16 KiB` | **`7.37×`** (`1024/139 ≈ 7.3669×`) | `7.37×` | **`1`** |
-| **`LRC300` / `LRC301`** `(12,2,2)` | `1` | `256 KiB` | **`1.78×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
-| **`LRC300` / `LRC301`** `(16,2,4)` | `1` | `256 KiB` | **`1.69×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
+| **`LRC300` / `LRC311`** `(12,2,2)` | `1` | `256 KiB` | **`1.78×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
+| **`LRC300`** `(16,2,4)` | `1` | `256 KiB` | **`1.69×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
+| **`LRC311`** `(20,2,3)` | `1` | `256 KiB` | **`1.79×`** (`2.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
+| **`LRC312`** `(21,3,3)` | `1` | `256 KiB` | **`2.45×`** (`3.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
 | **`LRC300`** `(32,4,4)` | `1` | `256 KiB` | **`3.08×`** (`4.00×` data/local targets) | `1.00×` *(global parity)* | **`1`** |
 
 At `1 MiB` per shard, Shared16 R6 still cuts reads by `2.86×` (896 sectors). Flat64 R6 reads 649–859 sectors for data and 2,560 for parity. Its 815.8-sector data mean yields a `3.14×` cut. Averaging over all 16 targets gives `1.74×`.
@@ -104,7 +106,7 @@ Beyond total bytes read, random `pread` / NVMe command count dominates tail late
 R = m_0 + \sum_{p = 1}^{\alpha - 1} m_p (1 - m_{p - 1}).
 ```
 
-Every `0 -> 1` transition opens a new extent. Across the six profiles, `Flat-T16` single-node repair and LRC local repair always issue **`R = 1`** contiguous read per helper, and the two Shared16 profiles under `Shared-Rotate` use at most two for the aligned examples above. Flat64 can select a separate run in each component.
+Every `0 -> 1` transition opens a new extent. Across the seven profiles, `Flat-T16` single-node repair and LRC local repair always issue **`R = 1`** contiguous read per helper, and the two Shared16 profiles under `Shared-Rotate` use at most two for the aligned examples above. Flat64 can select a separate run in each component.
 
 ---
 

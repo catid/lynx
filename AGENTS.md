@@ -20,8 +20,13 @@ GitHub runs `cmark-gfm` **before** MathJax. Plain `$...$` and `$$...$$` repeated
 1. **Inline math MUST use GitHub's backtick-protected syntax `` $`...`$ ``** (never plain `$...$`).
    - Plain `$...$` allows `cmark-gfm` to eat matching `_` subscripts (e.g., `$\mathbb{F}_{2^8}$ to $\mathbb{F}_{2^{16}}$` -> broken `<em>`), `*` superscripts (`i^*`), escaped braces `\{` / `\}`, and hyphen-prefixed math (`base-$q$`).
 2. **Never place a single italic `*` directly touching `` $` `` or `` `$ ``.**
-   - `*$`x`$*` and `1. *$`x`$ ...*` break into literal `$<code>x</code>$` on GitHub.
-   - Bold `**$`x`$**` is safe, and punctuation between `` `$ `` and `*` (e.g. `... $`x`$.*`) is safe. When starting an italicized sentence/item with math, start `*` after the leading expression.
+   - The adjacent single-asterisk patterns below break into literal `$<code>x</code>$` on GitHub:
+
+```text
+BAD: *$`x`$*   and   1. *$`x`$ ...*
+```
+
+   - Bold `` **$`x`$** `` is safe, and punctuation between `` `$ `` and `*` (e.g. `` ... $`x`$.* ``) is safe. When starting an italicized sentence/item with math, start `*` after the leading expression.
 3. **Display math MUST use flush-left (column-0) fenced ` ```math ` blocks** (never raw `$$ ... $$`, and **never indent ` ```math ` inside a list item**!).
    - Inside `$$ ... $$`, `cmark-gfm` strips `\\` -> `\` (breaking `\begin{aligned}`, `\begin{pmatrix}`, `\begin{cases}`) and strips `\&` -> `&` (causing MathJax `Misplaced &` errors on `\mathbin{\&}`). Indented ` ```math ` inside list items fails to convert to `<math-renderer>` on GitHub and renders as a raw `<pre lang="math">` code block.
 4. **Never put raw `<` or `>` inside `` $`...`$ `` inline math — ALWAYS use `\lt` and `\gt`!**
@@ -50,15 +55,15 @@ Do **not** declare a documentation update complete until this command exits `0` 
 
 ## 2. Build, ISA Isolation & Push Hygiene
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
-- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and `python3 -B tests/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs` (`0` baseline SIMD leaks, `47` C11 ABI exports, `0` hot-path heap/mmap calls). Keep PGO OFF by default (`-fno-lto`).
+- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and `python3 -B tests/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs` (`0` baseline SIMD leaks, `40` C11 ABI exports, `0` hot-path heap/mmap calls). Keep PGO OFF by default (`-fno-lto`).
 - **Forwarded SSH agent for GitHub push:** If the inherited `SSH_AUTH_SOCK` is stale, locate the live agent under `/tmp/ssh-*/agent.*`, validate with `ssh-add -l` and `ssh -o BatchMode=yes -T git@github.com`, and export it only for the push command.
 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 
 ### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)
-- **Core Invariants:** Distributed storage repair-I/O & local-reconstruction codecs (`Clay/Shared16`, `Wide Cyclic DFT/Flat-T16`, `Sum-Rank/Frobenius/PMDS LRC` Profiles `100..309` & Arena `1001..1009`) over `0x11D`-aligned fields across 7 SIMD/Scalar TUs, exact caller-sized arenas (`0` hot-path heap/mmap).
+- **Core Invariants:** Distributed storage repair-I/O & local-reconstruction codecs (`Clay101 Shared16`, `Clay-R6 Shared16/Flat64`, `Wide Flat-T16`, `MR-LRC` active Profiles `101, 105, 106, 230, 300, 311, 312`) over `0x11D`-aligned fields across 8 public ISAs (`10` SIMD/Scalar kernel tables + crypto/SHA leaves), exact caller-sized arenas (`0` hot-path heap/mmap).
 - **Banned Regressions:** Zero `%zmm` or NEON Q-register hot-loop spills across GCC/Clang `-O2`/`-O3`, zero `> 12,288 B` call-chain stack frames across all `63T` worker threads and audited hot `1T`/`MT` encode/decode/repair/EC chains (one-time cold plan/table setup is excluded by this Spec Anchor scope; `4 KiB` L1D-strip SIMD leaf accumulators are preserved to avoid throughput regression under Rules 3 & 5), zero silent `LYNX_UNCORRECTABLE` regressions on advertised `(s, e)` PMDS/MK radii.
-- **Primary Floors:** All `29/29` benchmark scenarios (`--require-all-29`) `>=` pinned `results/summary/*.csv` `main` floors (and pinned `cheetah_rs_ec@2fd6eab`); exact `47`-symbol `LYNX_1.0` C11 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
+- **Primary Floors:** All active canonical benchmark scenarios (`9/9` summary contenders + `10+6` shootout) `>=` pinned `results/summary/*.csv` `main` floors (and pinned `cheetah_rs_ec@2fd6eab`); exact `40`-symbol `LYNX_2.0` C11 ABI (`audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).
 
 ### Mandatory Anti-Regression Rules (No Exceptions)
 1. **Machine-Checked Spec Anchor:** Keep the `Repo Spec Anchor` above synchronized in `AGENTS.md` (auto-loaded across `/compact` and all subagents) and mechanically enforced via `scripts/verify_perf_gates.py --check-source` (`0` banned symbols, `0` dead kernel-table slots, `>= 1` non-test production caller for every documented algorithm or fastpath). Never document an algorithm without verifying it is called in the compiled binary.

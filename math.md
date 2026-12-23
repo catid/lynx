@@ -137,5 +137,5 @@ Continue to **[math_details.md](math_details.md)** for the full chapter index an
 - [Ch. 2: Clay101 Shared16 & Subpacket Layouts](docs/math/02-clay-shared16-and-layouts.md)
 - [Ch. 3: Wide-Stripe 64+16 Flat-T16 & 26 Lean 4 Theorems](docs/math/03-wide-stripe-flat-t16-and-lean4.md)
 - [Ch. 4: Maximally Recoverable LRCs (`LRC300` Sum-Rank & `LRC311`/`LRC312` `GF(256)` Mothers)](docs/math/04-lrc-sumrank-and-cauchy.md)
-- [Ch. 5: Verify-Then-Commit Integrity, 7-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)
+- [Ch. 5: Verify-Then-Commit Integrity, 8-ISA Backends & References](docs/math/05-vtc-integrity-and-references.md)
 - [Ch. 6: Exact-MDS r = 6 Regenerating Codes (`SHARED16_R6` & `FLAT64_R6`)](docs/math/06-clay-r6-exact-mds.md)

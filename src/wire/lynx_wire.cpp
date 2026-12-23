@@ -778,6 +778,7 @@ LYNX_API LynxResult LYNX_CALL lynx_round_shard_bytes(
             if (value > UINT64_MAX - delta) continue;
             value += delta;
         }
+        if (value > static_cast<uint64_t>(SIZE_MAX)) continue;
         if (value < best) best = value;
     }
     if (best == UINT64_MAX) return LYNX_OVERFLOW;

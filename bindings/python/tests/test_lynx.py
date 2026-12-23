@@ -530,6 +530,87 @@ class TestLynxBindings(unittest.TestCase):
                 self.assertEqual(original, shards[0])
                 mt.verify(shards, ws=ws)
 
+    def test_isa_wasm_simd128_and_large_lrc_plan(self) -> None:
+        self.assertEqual(_ffi.LYNX_MAX_WORKERS, 256)
+        self.assertEqual(_ffi.LYNX_ISA_WASM_SIMD128, 8)
+        self.assertEqual(int(lynx.Isa.WASM_SIMD128), 8)
+        with self.assertRaises(lynx.LynxError) as exc:
+            lynx.Plan(lynx.Config.clay4(10, 4096), isa=lynx.Isa.WASM_SIMD128)
+        self.assertEqual(exc.exception.code, _ffi.LYNX_PLATFORM_UNSUPPORTED)
+
+        big_cfg = lynx.Config.lrc_mr2(20, globals=3, shard_bytes=16 * 1024 * 1024, layout=lynx.Layout.CIRCULAR_INTERLEAVED)
+        with lynx.Plan(big_cfg) as lp:
+            self.assertEqual(lp.shard_bytes, 16 * 1024 * 1024)
+
+    def test_require_leaves_repair_auth(self) -> None:
+        cfg = lynx.Config.clay4(10, 4096)
+        with lynx.Plan(cfg) as plan, lynx.Workspace() as ws:
+            data = [bytearray(((i * 53 + j * 17) & 0xFF) for j in range(4096)) for i in range(10)]
+            parity = plan.encode(data, ws)
+            shards = data + parity
+
+            req = lynx.RepairRequest([2], [2], trust=lynx.Trust.REQUIRE_LEAVES)
+            with plan.prepare_repair(req) as sched:
+                self.assertEqual(sched.trust(), int(lynx.Trust.REQUIRE_LEAVES))
+                out = [bytearray([0xCC]) * 4096]
+                sources = [shards[s.node][s.off:s.off + s.length] for s in sched.sources()]
+
+                with self.assertRaises(lynx.LynxError) as exc:
+                    sched.repair_into(sources, out, ws)
+                self.assertEqual(exc.exception.code, _ffi.LYNX_AUTH_REQUIRED)
+                self.assertEqual(out[0], bytearray([0xCC]) * 4096)
+
+                stripe_id = 42
+                gen = 7
+                out_range = sched.outputs()[0]
+                target_digest = plan.leaf_digest(shards[out_range.node], stripe_id, gen, out_range, ws)
+                target_auth = lynx.LeafAuth(stripe_id, gen, [lynx.Leaf(gen, target_digest)], lynx.IntegrityScheme.LEAF_SHA256)
+
+                repaired = sched.repair_shards(shards, ws, auth=target_auth)
+                self.assertEqual(repaired[0], shards[2])
+
+                repaired_flat = sched.repair_flat(shards, ws, auth=target_auth)
+                self.assertEqual(repaired_flat[0], shards[2])
+
+                helper_leaves = [
+                    lynx.Leaf(gen, plan.leaf_digest(shards[ex.node][ex.off:ex.off + ex.length], stripe_id, gen, ex, ws))
+                    for ex in sched.exact()
+                ]
+                both_auth = lynx.LeafAuth(
+                    stripe_id,
+                    gen,
+                    helper_leaves + [lynx.Leaf(gen, target_digest)],
+                    lynx.IntegrityScheme.HELPER_AND_TARGET_SHA256,
+                )
+                out[0][:] = b"\x55" * 4096
+                sched.repair_into(sources, out, ws, auth=both_auth)
+                self.assertEqual(out[0], shards[2])
+
+                bad_digest = bytearray(helper_leaves[0].digest)
+                bad_digest[0] ^= 0x01
+                forged_auth = lynx.LeafAuth(
+                    stripe_id,
+                    gen,
+                    [lynx.Leaf(gen, bytes(bad_digest))] + helper_leaves[1:] + [lynx.Leaf(gen, target_digest)],
+                    lynx.IntegrityScheme.HELPER_AND_TARGET_SHA256,
+                )
+                out[0][:] = b"\xAA" * 4096
+                with self.assertRaises(lynx.LynxError) as forged_exc:
+                    sched.repair_into(sources, out, ws, auth=forged_auth)
+                self.assertEqual(forged_exc.exception.code, _ffi.LYNX_INTEGRITY_FAILURE)
+                self.assertEqual(out[0], bytearray([0xAA]) * 4096)
+
+                future_auth = lynx.LeafAuth(
+                    stripe_id,
+                    gen - 1,
+                    [lynx.Leaf(gen, target_digest)],
+                    lynx.IntegrityScheme.LEAF_SHA256,
+                )
+                with self.assertRaises(lynx.LynxError) as future_exc:
+                    sched.repair_into(sources, out, ws, auth=future_auth)
+                self.assertEqual(future_exc.exception.code, _ffi.LYNX_INTEGRITY_FAILURE)
+                self.assertEqual(out[0], bytearray([0xAA]) * 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

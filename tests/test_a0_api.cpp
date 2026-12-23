@@ -5,7 +5,7 @@
  * test_a0_api.cpp — Comprehensive Public C++20 (<lynx/lynx.hpp>) End-to-End
  * API Verification Suite Against Compiled liblynx.so / liblynx.a (Zero Mocks).
  *
- * Exercises the six active profiles, exact and device reads, rebinding,
+ * Exercises the seven active profiles, exact and device reads, rebinding,
  * authenticated repair, segmented buffers, placement and owning handles.
  */
 
@@ -2434,6 +2434,240 @@ bool test_unsorted_piece_sweep() {
     return true;
 }
 
+bool test_tri_audit_isa_and_lrc_bounds() {
+    const lynx_config_t cfg = lynx_clay4(10u, 65536u);
+    lynx_info_t base_info{};
+    REQ_RC(lynx_describe(&cfg, LYNX_ISA_AUTO, &base_info), LYNX_SUCCESS, "describe AUTO");
+
+    alignas(LYNX_ALIGNMENT) uint8_t arena[LYNX_MAX_PLAN_BYTES]{};
+
+    // 1. Every defined lynx_isa_t in [0..8] must either succeed (supported on host)
+    //    or fail with LYNX_PLATFORM_UNSUPPORTED (-6), NEVER LYNX_INVALID_ARGUMENT (-1).
+    for (uint32_t raw_isa = 0u; raw_isa <= static_cast<uint32_t>(LYNX_ISA_WASM_SIMD128); ++raw_isa) {
+        const auto isa = static_cast<lynx_isa_t>(raw_isa);
+        lynx_info_t info{};
+        const LynxResult drc = lynx_describe(&cfg, isa, &info);
+        REQ(drc == LYNX_SUCCESS || drc == LYNX_PLATFORM_UNSUPPORTED, "defined ISA describe status");
+
+#if !defined(__wasm__)
+        if (isa == LYNX_ISA_WASM_SIMD128) {
+            REQ_RC(drc, LYNX_PLATFORM_UNSUPPORTED, "WASM_SIMD128 describe on native host");
+        }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+        if (isa == LYNX_ISA_NEON) {
+            REQ_RC(drc, LYNX_PLATFORM_UNSUPPORTED, "NEON describe on x86-64 host");
+        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        if (isa >= LYNX_ISA_SSSE3 && isa <= LYNX_ISA_AVX512_GFNI) {
+            REQ_RC(drc, LYNX_PLATFORM_UNSUPPORTED, "x86 ISA describe on ARM64 host");
+        }
+#endif
+
+        lynx_info_t winfo{};
+        REQ_RC(lynx_inspect_wire(&base_info.wire, isa, &winfo), drc, "inspect_wire matches describe ISA status");
+
+        lynx_plan_t* p = nullptr;
+        const LynxResult crc = lynx_plan_create(&cfg, isa, &p);
+        REQ_RC(crc, drc, "plan_create matches describe ISA status");
+        if (crc == LYNX_SUCCESS) {
+            REQ(p != nullptr, "plan_create non-null");
+            lynx_plan_destroy(p);
+        } else {
+            REQ(p == nullptr, "failed plan_create leaves pointer null");
+        }
+
+        lynx_plan_t* pw = nullptr;
+        const LynxResult wrc = lynx_plan_from_wire(&base_info.wire, isa, &pw);
+        REQ_RC(wrc, drc, "plan_from_wire matches describe ISA status");
+        if (wrc == LYNX_SUCCESS) {
+            lynx_plan_destroy(pw);
+        }
+
+        lynx_plan_t* pi = nullptr;
+        const LynxResult irc = lynx_plan_init(&cfg, isa, arena, sizeof(arena), &pi);
+        REQ_RC(irc, drc, "plan_init matches describe ISA status");
+        if (irc == LYNX_SUCCESS) {
+            lynx_plan_destroy(pi);
+        }
+
+        lynx_plan_t* piw = nullptr;
+        const LynxResult iwrc = lynx_plan_init_from_wire(&base_info.wire, isa, arena, sizeof(arena), &piw);
+        REQ_RC(iwrc, drc, "plan_init_from_wire matches describe ISA status");
+        if (iwrc == LYNX_SUCCESS) {
+            lynx_plan_destroy(piw);
+        }
+    }
+
+    // 2. Out-of-range ISA selectors (> LYNX_ISA_WASM_SIMD128) must fail with LYNX_INVALID_ARGUMENT (-1).
+    for (uint32_t bad_raw : {9u, 10u, 255u, 0xFFFFFFFFu}) {
+        const auto bad_isa = static_cast<lynx_isa_t>(bad_raw);
+        lynx_info_t info{};
+        lynx_plan_t* p = nullptr;
+        REQ_RC(lynx_describe(&cfg, bad_isa, &info), LYNX_INVALID_ARGUMENT, "bad ISA describe");
+        REQ_RC(lynx_inspect_wire(&base_info.wire, bad_isa, &info), LYNX_INVALID_ARGUMENT, "bad ISA inspect_wire");
+        REQ_RC(lynx_plan_create(&cfg, bad_isa, &p), LYNX_INVALID_ARGUMENT, "bad ISA plan_create");
+        REQ_RC(lynx_plan_from_wire(&base_info.wire, bad_isa, &p), LYNX_INVALID_ARGUMENT, "bad ISA plan_from_wire");
+        REQ_RC(lynx_plan_init(&cfg, bad_isa, arena, sizeof(arena), &p), LYNX_INVALID_ARGUMENT, "bad ISA plan_init");
+        REQ_RC(lynx_plan_init_from_wire(&base_info.wire, bad_isa, arena, sizeof(arena), &p), LYNX_INVALID_ARGUMENT, "bad ISA plan_init_from_wire");
+    }
+
+    // 3. TA-L07: Large LRC shard sizes (>= 16 MiB & 32 MiB) must succeed across Profiles 300, 311, 312,
+    //    while grid-aligned size_t overflow returns LYNX_OVERFLOW (-14).
+    const std::array<lynx_config_t, 3> lrc_cfgs{{
+        lynx_lrc(LYNX_PROFILE_LRC_MR_SUMRANK, 16u, 2u, 4u, 16ULL * 1024ULL * 1024ULL),
+        lynx_lrc(LYNX_PROFILE_LRC_MR2_GF8,    20u, 2u, 3u, 32ULL * 1024ULL * 1024ULL),
+        lynx_lrc(LYNX_PROFILE_LRC_MR3_GF8,    21u, 3u, 3u, 32ULL * 1024ULL * 1024ULL),
+    }};
+    for (const auto& lc : lrc_cfgs) {
+        uint64_t rounded = 0u;
+        REQ_RC(lynx_round_shard_bytes(&lc, lc.shard_bytes, &rounded), LYNX_SUCCESS, "round large LRC shard");
+        REQ(rounded == lc.shard_bytes, "large LRC shard already grid-aligned");
+        lynx_plan_t* lp = nullptr;
+        REQ_RC(lynx_plan_create(&lc, LYNX_ISA_AUTO, &lp), LYNX_SUCCESS, "create large LRC plan");
+        lynx_need_t need{};
+        REQ_RC(lynx_requirements(lp, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 0u, &need), LYNX_SUCCESS, "large LRC encode reqs");
+        REQ(need.workspace_bytes > 0u, "large LRC encode ws > 0");
+        lynx_plan_destroy(lp);
+    }
+
+    lynx_config_t ovf_lrc = lynx_lrc(LYNX_PROFILE_LRC_MR2_GF8, 20u, 2u, 3u,
+                                     static_cast<uint64_t>(SIZE_MAX & ~static_cast<std::size_t>(63u)));
+    lynx_plan_t* ovf_p = nullptr;
+    REQ_RC(lynx_plan_create(&ovf_lrc, LYNX_ISA_SCALAR, &ovf_p), LYNX_OVERFLOW, "grid-aligned size_t overflow LRC plan_create");
+    REQ(ovf_p == nullptr, "overflow plan_create leaves pointer null");
+
+    // 4. Clay-R6 (Profiles 105 SHARED16_R6 k=10 & k=12, 106 FLAT64_R6 k=12) custom executor
+    //    passing out-of-bounds worker >= eff_workers must fail closed with LYNX_INVALID_ARGUMENT (-1).
+    auto oob_parallel_for = +[](void* /*ctx*/, uint32_t workers, size_t count, LynxTaskFn fn, void* arg) {
+        if (count == 0u) return;
+        const size_t mid = count / 2u;
+        if (mid > 0u) fn(arg, workers, 0u, mid);          // worker == eff_workers (1 past bound!)
+        fn(arg, workers + 17u, mid, count);               // worker >> eff_workers
+    };
+    const std::array<lynx_config_t, 3> r6_cfgs{{
+        lynx_shared6(10u, 32768u),
+        lynx_shared6(12u, 32768u),
+        lynx_flat6(12u,   32768u),
+    }};
+    struct ScopedWs {
+        void* ptr = nullptr;
+        std::size_t bytes = 0u;
+        ~ScopedWs() { if (ptr) lynx_free_aligned(ptr); }
+        bool alloc(std::size_t n) {
+            ptr = lynx_alloc_aligned(n);
+            bytes = n;
+            return n == 0u || ptr != nullptr;
+        }
+    };
+    for (const auto& rc_cfg : r6_cfgs) {
+        lynx_plan_t* r6_plan = nullptr;
+        REQ_RC(lynx_plan_create(&rc_cfg, LYNX_ISA_AUTO, &r6_plan), LYNX_SUCCESS, "create Clay-R6 plan for OOB worker test");
+        const uint32_t k = rc_cfg.k;
+        const uint32_t r = rc_cfg.r;
+        const uint32_t n = k + r;
+        const std::size_t sb = static_cast<std::size_t>(rc_cfg.shard_bytes);
+
+        std::vector<std::vector<uint8_t>> shards(n, std::vector<uint8_t>(sb, 0u));
+        std::vector<const void*> data_ptrs(k);
+        std::vector<void*> parity_ptrs(r);
+        std::vector<void*> all_rw(n);
+        for (uint32_t i = 0u; i < k; ++i) {
+            for (std::size_t b = 0u; b < sb; ++b) shards[i][b] = static_cast<uint8_t>((i * 37u + b * 13u) & 0xFFu);
+            data_ptrs[i] = shards[i].data();
+            all_rw[i]    = shards[i].data();
+        }
+        for (uint32_t i = 0u; i < r; ++i) {
+            parity_ptrs[i] = shards[k + i].data();
+            all_rw[k + i]  = shards[k + i].data();
+        }
+
+        lynx_need_t need1{};
+        REQ_RC(lynx_requirements(r6_plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 0u, &need1), LYNX_SUCCESS, "1T R6 enc req");
+        ScopedWs ws1;
+        REQ(ws1.alloc(need1.workspace_bytes), "1T R6 enc ws");
+        REQ_RC(lynx_encode_shards(r6_plan, data_ptrs.data(), parity_ptrs.data(), ws1.ptr, ws1.bytes, nullptr),
+               LYNX_SUCCESS, "1T R6 baseline encode");
+
+        lynx_need_t need_mt{};
+        REQ_RC(lynx_requirements(r6_plan, LYNX_OP_ENCODE, nullptr, nullptr, 2u, 0u, &need_mt), LYNX_SUCCESS, "2T R6 enc req");
+        ScopedWs ws_mt;
+        REQ(ws_mt.alloc(need_mt.workspace_bytes), "2T R6 enc ws");
+        lynx_exec_t bad_exec{};
+        bad_exec.workers      = 2u;
+        bad_exec.workspace    = lynx_rw_t{ws_mt.ptr, ws_mt.bytes};
+        bad_exec.parallel_for = oob_parallel_for;
+
+        std::vector<std::vector<uint8_t>> bad_par(r, std::vector<uint8_t>(sb, 0xA5u));
+        std::vector<void*> bad_par_ptrs(r);
+        for (uint32_t i = 0u; i < r; ++i) bad_par_ptrs[i] = bad_par[i].data();
+        REQ_RC(lynx_encode_shards(r6_plan, data_ptrs.data(), bad_par_ptrs.data(), ws_mt.ptr, ws_mt.bytes, &bad_exec),
+               LYNX_INVALID_ARGUMENT, "Clay-R6 OOB worker encode rejected");
+
+        for (uint32_t losses : {1u, 2u, 3u}) {
+            lynx_repair_request_t rreq{};
+            for (uint32_t e = 0u; e < losses; ++e) {
+                rreq.unavailable.words[0] |= (1ULL << e);
+                rreq.wanted.words[0]      |= (1ULL << e);
+            }
+            lynx_io_policy_t pol{};
+            pol.policy = LYNX_IO_EXACT;
+            lynx_schedule_t* sched = nullptr;
+            REQ_RC(lynx_schedule_create(r6_plan, &rreq, &pol, &sched), LYNX_SUCCESS, "Clay-R6 schedule_create");
+            lynx_schedule_info_t sinfo{};
+            REQ_RC(lynx_schedule_info(sched, &sinfo), LYNX_SUCCESS, "Clay-R6 schedule_info");
+
+            std::vector<lynx_ro_t> src_ro(sinfo.source_count);
+            for (std::size_t s = 0u; s < sinfo.source_count; ++s) {
+                src_ro[s] = lynx_ro_t{shards[sinfo.sources[s].node].data() + sinfo.sources[s].off,
+                                      static_cast<std::size_t>(sinfo.sources[s].len)};
+            }
+            std::vector<std::vector<uint8_t>> rep_out(sinfo.output_count, std::vector<uint8_t>(sb, 0x5Au));
+            std::vector<lynx_rw_t> dst_rw(sinfo.output_count);
+            for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+                dst_rw[o] = lynx_rw_t{rep_out[o].data(), static_cast<std::size_t>(sinfo.outputs[o].len)};
+            }
+
+            lynx_need_t rneed{};
+            REQ_RC(lynx_requirements(r6_plan, LYNX_OP_REPAIR, sched, nullptr, 2u, 0u, &rneed), LYNX_SUCCESS, "Clay-R6 repair req");
+            ScopedWs rws;
+            REQ(rws.alloc(rneed.workspace_bytes), "Clay-R6 repair ws");
+            lynx_exec_t rex{};
+            rex.workers      = 2u;
+            rex.workspace    = lynx_rw_t{rws.ptr, rws.bytes};
+            rex.parallel_for = oob_parallel_for;
+
+            lynx_in_t rin{};
+            rin.space   = LYNX_SOURCE_SLOTS;
+            rin.buffers = src_ro.data();
+            rin.count   = src_ro.size();
+            rin.binding = &sinfo.binding_hash;
+            lynx_out_t rout{};
+            rout.buffers = dst_rw.data();
+            rout.count   = dst_rw.size();
+
+            REQ_RC(lynx_repair_from_slices(r6_plan, sched, &rin, &rout, &rex),
+                   LYNX_INVALID_ARGUMENT, "Clay-R6 OOB worker repair rejected");
+            lynx_schedule_destroy(sched);
+        }
+
+        lynx_ec_request_t ecr{};
+        ecr.erased.words[0] = (1ULL << 0u) | (1ULL << 1u);
+        lynx_need_t dneed{};
+        REQ_RC(lynx_requirements(r6_plan, LYNX_OP_CORRECT, nullptr, &ecr, 2u, n, &dneed), LYNX_SUCCESS, "Clay-R6 decode req");
+        ScopedWs dws;
+        REQ(dws.alloc(dneed.workspace_bytes), "Clay-R6 decode ws");
+        lynx_exec_t dex{};
+        dex.workers      = 2u;
+        dex.workspace    = lynx_rw_t{dws.ptr, dws.bytes};
+        dex.parallel_for = oob_parallel_for;
+        REQ_RC(lynx_recover_erasures(r6_plan, ecr.erased, all_rw.data(), dws.ptr, dws.bytes, &dex),
+               LYNX_INVALID_ARGUMENT, "Clay-R6 OOB worker recover_erasures rejected");
+        lynx_plan_destroy(r6_plan);
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2453,6 +2687,7 @@ int main() {
     if (!test_error_supports()) return 13;
     if (!test_one_sided_pieces()) return 14;
     if (!test_executor_worker_counts()) return 15;
+    if (!test_tri_audit_isa_and_lrc_bounds()) return 16;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

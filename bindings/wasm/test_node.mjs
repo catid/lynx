@@ -10,10 +10,23 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
   LYNX_ABI_VERSION,
+  LYNX_ALIGNMENT,
+  LYNX_EC_MAX_RADIUS,
+  LYNX_HASH_BYTES,
+  LYNX_WIRE_BYTES,
+  LynxBuffer,
+  LynxEcMode,
+  LynxError,
   LynxIsa,
+  LynxLayout,
+  LynxOp,
   LynxProfile,
   LynxRepairMode,
+  flatT16LogicalToPhysicalSlot,
+  flatT16PhysicalToLogicalSlot,
   loadLynxWasm,
+  lrcLogicalToRingSlot,
+  lrcRingSlotToLogical,
 } from "./lynx.mjs";
 
 const wasmDir = path.resolve(process.argv[2] ?? "build-wasm");
@@ -230,6 +243,254 @@ for (const suite of paritySuites) {
   aS.free(); bS.free(); dS.free();
   aC.free(); bC.free(); dC.free();
   console.log("[PASS] Bit-exact parity verified: lynx_xor_diff + VTC SHA-256");
+}
+
+// 2b. Hostile Contract, Memory-Safety, Post-Dispose, OOM Rollback & Header-Parity Suite
+{
+  // (a) C header (include/lynx/lynx.h) vs lynx.mjs vs lynx.d.ts enum/constant parity
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+  const lynxH = fs.readFileSync(path.join(repoRoot, "include/lynx/lynx.h"), "utf8");
+  const lynxDts = fs.readFileSync(path.join(repoRoot, "bindings/wasm/lynx.d.ts"), "utf8");
+  const parseCInt = (sym) => {
+    const m = lynxH.match(new RegExp(`\\b${sym}\\s*=\\s*(0x[0-9a-fA-F]+|-?\\d+)u?`));
+    assert.ok(m, `Missing ${sym} in include/lynx/lynx.h`);
+    return Number(m[1]);
+  };
+  assert.equal(LYNX_ALIGNMENT, 64);
+  assert.equal(LYNX_HASH_BYTES, 32);
+  assert.equal(LYNX_WIRE_BYTES, 64);
+  assert.equal(LYNX_EC_MAX_RADIUS, 0xFFFFFFFF);
+  for (const [k, v] of Object.entries(LynxProfile)) {
+    assert.equal(v, parseCInt(`LYNX_PROFILE_${k}`), `LynxProfile.${k} C header parity`);
+    assert.match(lynxDts, new RegExp(`\\b${k}:\\s*${v};`), `LynxProfile.${k} d.ts parity`);
+  }
+  for (const [k, v] of Object.entries(LynxLayout)) {
+    assert.equal(v, parseCInt(`LYNX_LAYOUT_${k}`), `LynxLayout.${k} C header parity`);
+    assert.match(lynxDts, new RegExp(`\\b${k}:\\s*${v};`), `LynxLayout.${k} d.ts parity`);
+  }
+  for (const [k, v] of Object.entries(LynxIsa)) {
+    assert.equal(v, parseCInt(`LYNX_ISA_${k}`), `LynxIsa.${k} C header parity`);
+    assert.match(lynxDts, new RegExp(`\\b${k}:\\s*${v};`), `LynxIsa.${k} d.ts parity`);
+  }
+  for (const [k, v] of Object.entries(LynxOp)) {
+    assert.equal(v, parseCInt(`LYNX_OP_${k}`), `LynxOp.${k} C header parity`);
+    assert.match(lynxDts, new RegExp(`\\b${k}:\\s*${v};`), `LynxOp.${k} d.ts parity`);
+  }
+  for (const [k, v] of Object.entries(LynxEcMode)) {
+    assert.equal(v, parseCInt(`LYNX_EC_${k}`), `LynxEcMode.${k} C header parity`);
+    assert.match(lynxDts, new RegExp(`\\b${k}:\\s*${v};`), `LynxEcMode.${k} d.ts parity`);
+  }
+
+  // (b) TA-L03: allocAligned bounds, post-free LynxBuffer.view throw, and xorDiff bounds/ownership checks
+  for (const badLen of [-1, -64, 1.5, NaN, Infinity, 0x7FFFFF01, 0xFFFFFFFF, "64"]) {
+    assert.throws(() => simd.allocAligned(badLen), RangeError, `allocAligned(${String(badLen)}) must throw RangeError`);
+  }
+  const zBuf = simd.allocAligned(0);
+  assert.ok(zBuf instanceof LynxBuffer && zBuf.byteLength === 0 && zBuf.view.byteLength === 0);
+  zBuf.free();
+  zBuf.free(); // idempotent double-free safe
+  assert.throws(() => zBuf.view, /LynxBuffer has been freed/);
+
+  const b128a = simd.allocAligned(128);
+  const b128b = simd.allocAligned(128);
+  const b64d = simd.allocAligned(64);
+  const bOther = scalar.allocAligned(128);
+  assert.throws(() => simd.xorDiff(b128a, b128b, b64d), RangeError, "default byteLength > diffBuf.byteLength must throw");
+  assert.throws(() => simd.xorDiff(b128a, b128b, b64d, 65), RangeError, "byteLength 65 > 64 must throw");
+  assert.throws(() => simd.xorDiff(b128a, b128b, b64d, -1), RangeError, "negative byteLength must throw");
+  assert.throws(() => simd.xorDiff(b128a, b128b, b64d, 12.5), RangeError, "non-integer byteLength must throw");
+  assert.throws(() => simd.xorDiff(b128a, bOther, b64d, 64), TypeError, "cross-module LynxBuffer must throw");
+  assert.throws(() => simd.xorDiff({}, b128b, b64d, 64), TypeError, "plain object spoofing LynxBuffer must throw");
+  simd.xorDiff(b128a, b128b, b64d, 64);
+  b64d.free();
+  assert.throws(() => simd.xorDiff(b128a, b128b, b64d, 64), TypeError, "freed diffBuf in xorDiff must throw");
+  b128a.free();
+  b128b.free();
+  bOther.free();
+
+  // (c) TA-L04 & #4606: gatherFromStripe plan/geometry/shardBytes/module validation & post-dispose throws
+  const p1 = simd.createPlan({ profile: LynxProfile.CLAY_SHARED16, k: 10, r: 4, shardBytes: 4096 });
+  const p1Clone = simd.createPlan({ profile: LynxProfile.CLAY_SHARED16, k: 10, r: 4, shardBytes: 4096 });
+  const pWrongBytes = simd.createPlan({ profile: LynxProfile.CLAY_SHARED16, k: 10, r: 4, shardBytes: 8192 });
+  const pWrongGeom = simd.createPlan({ profile: LynxProfile.CLAY_SHARED16, k: 16, r: 4, shardBytes: 4096 });
+  const pOtherMod = scalar.createPlan({ profile: LynxProfile.CLAY_SHARED16, k: 10, r: 4, shardBytes: 4096 });
+
+  const st1 = p1.createStripe();
+  const st1Clone = p1Clone.createStripe();
+  const stWrongBytes = pWrongBytes.createStripe();
+  const stWrongGeom = pWrongGeom.createStripe();
+  const stOtherMod = pOtherMod.createStripe();
+  st1.encode();
+  st1Clone.encode();
+
+  const sched = p1.createRepairSchedule([0], [0], LynxRepairMode.SINGLE);
+  // Distinct LynxPlan handle with identical wireHash succeeds
+  sched.gatherFromStripe(st1Clone);
+  // Mismatched shardBytes, geometry, or WASM module throws cleanly without OOB memory copy
+  assert.throws(() => sched.gatherFromStripe(stWrongBytes), RangeError);
+  assert.throws(() => sched.gatherFromStripe(stWrongGeom), RangeError);
+  assert.throws(() => sched.gatherFromStripe(stOtherMod), TypeError);
+  assert.throws(() => sched.gatherFromStripe({}), TypeError);
+
+  // Parent plan cannot be disposed while schedule is still open (C ABI LYNX_BAD_STATE = -26)
+  assert.throws(() => p1.dispose(), (err) => err instanceof LynxError && err.code === -26);
+  assert.notEqual(p1.ptr, 0, "Failed plan.dispose() must keep plan.ptr live");
+
+  stWrongBytes.dispose();
+  // Disposed stripe rejected in gatherFromStripe
+  assert.throws(() => sched.gatherFromStripe(stWrongBytes), TypeError);
+
+  // Post-dispose checks on LynxRepairSchedule (every getter and method)
+  sched.dispose();
+  sched.dispose(); // idempotent
+  assert.throws(() => sched.srcView, /LynxRepairSchedule has been disposed/);
+  assert.throws(() => sched.dstView, /LynxRepairSchedule has been disposed/);
+  assert.throws(() => sched.gatherFromStripe(st1), /LynxRepairSchedule has been disposed/);
+  assert.throws(() => sched.execute(), /LynxRepairSchedule has been disposed/);
+
+  // Post-dispose checks on LynxStripe (every method and shardView)
+  st1Clone.dispose();
+  st1Clone.dispose(); // idempotent
+  assert.throws(() => st1Clone.shardView(0), /LynxStripe has been disposed/);
+  assert.throws(() => st1Clone.encode(), /LynxStripe has been disposed/);
+  assert.throws(() => st1Clone.verify(), /LynxStripe has been disposed/);
+  assert.throws(() => st1Clone.recoverErasures([0]), /LynxStripe has been disposed/);
+  assert.throws(() => st1Clone.correctErrors(), /LynxStripe has been disposed/);
+  assert.throws(() => st1Clone.digest(), /LynxStripe has been disposed/);
+
+  // Disposing parent LynxPlan invalidates plan methods AND catches use of orphaned LynxStripe
+  p1.dispose();
+  p1.dispose(); // idempotent
+  assert.throws(() => p1.requirements(LynxOp.ENCODE), /LynxPlan has been disposed/);
+  assert.throws(() => p1.createStripe(), /LynxPlan has been disposed/);
+  assert.throws(() => p1.createRepairSchedule([0]), /LynxPlan has been disposed/);
+  assert.throws(() => st1.encode(), /Parent LynxPlan has been disposed/);
+
+  st1.dispose();
+  stWrongGeom.dispose();
+  stOtherMod.dispose();
+  p1Clone.dispose();
+  pWrongBytes.dispose();
+  pWrongGeom.dispose();
+  pOtherMod.dispose();
+
+  // (d) TA-L08: Constructor partial-allocation OOM rollback + post-dispose checks on ephemeral LynxWasm
+  {
+    const eph = await loadLynxWasm(scalarMod);
+    const ep = eph.createPlan({ profile: LynxProfile.TRANSPOSE_FLAT_T16, k: 64, r: 16, shardBytes: 4096 });
+    const origAlloc = eph.allocAligned.bind(eph);
+    const tracked = [];
+    let callIdx = 0;
+    let failAt = 5;
+    eph.allocAligned = (n) => {
+      callIdx += 1;
+      if (callIdx === failAt) {
+        throw new LynxError(-19, "injected OOM", "allocAligned");
+      }
+      const b = origAlloc(n);
+      tracked.push(b);
+      return b;
+    };
+    assert.throws(() => ep.createStripe(), (err) => err instanceof LynxError && err.code === -19);
+    assert.equal(tracked.length, 4);
+    assert.ok(tracked.every((b) => b.ptr === 0), "All partially allocated stripe buffers must be freed on OOM");
+
+    tracked.length = 0;
+    callIdx = 0;
+    failAt = 2; // fail on dstBuffer inside LynxRepairSchedule constructor
+    assert.throws(() => ep.createRepairSchedule([0], [0], LynxRepairMode.SINGLE), (err) => err instanceof LynxError && err.code === -19);
+    assert.equal(tracked.length, 1);
+    assert.ok(tracked.every((b) => b.ptr === 0), "Partially allocated schedule srcBuffer must be freed on OOM");
+    eph.allocAligned = origAlloc;
+    // If schedPtr had leaked, ep.dispose() would fail with LYNX_BAD_STATE (-26)!
+    ep.dispose();
+
+    eph.dispose();
+    eph.dispose(); // idempotent
+    assert.throws(() => eph.allocAligned(64), /LynxWasm has been disposed/);
+    assert.throws(() => eph.describe({ profile: LynxProfile.CLAY_SHARED16, k: 10, r: 4, shardBytes: 4096 }), /LynxWasm has been disposed/);
+    assert.throws(() => eph.createPlan({ profile: LynxProfile.CLAY_SHARED16, k: 10, r: 4, shardBytes: 4096 }), /LynxWasm has been disposed/);
+  }
+
+  // (e) TA-L07: 16 MiB and 32 MiB LRC plans succeed in actual 32-bit wasm32 (above old UINT32_MAX / 256 cap!)
+  for (const [prof, k, l, r, sb] of [
+    [LynxProfile.LRC_MR_SUMRANK, 16, 2, 4, 16 * 1024 * 1024],
+    [LynxProfile.LRC_MR2_GF8, 20, 2, 3, 16 * 1024 * 1024],
+    [LynxProfile.LRC_MR3_GF8, 21, 3, 3, 32 * 1024 * 1024],
+  ]) {
+    const lp = simd.createPlan({ profile: prof, k, l, r, shardBytes: sb });
+    const req = lp.requirements(LynxOp.ENCODE);
+    assert.ok(req.workspaceBytes > 0);
+    lp.dispose();
+  }
+
+  // (f) TA-L12: Hostile integer validation on placement helpers (no silent >>> 0 wrap)
+  for (const bad of [-1, -256, 1.5, NaN, Infinity, 0x100000000, "0", null, undefined]) {
+    assert.equal(lrcLogicalToRingSlot(20, 2, 3, bad), 0xFFFFFFFF);
+    assert.equal(lrcLogicalToRingSlot(bad, 2, 3, 0), 0xFFFFFFFF);
+    assert.equal(lrcRingSlotToLogical(20, 2, 3, bad), 0xFFFFFFFF);
+    assert.equal(flatT16LogicalToPhysicalSlot(bad, 0), 0xFFFFFFFF);
+    assert.equal(flatT16PhysicalToLogicalSlot(bad, 0), 0xFFFFFFFF);
+  }
+  for (const badStripe of [-1, -1n, 1.25, NaN, Infinity, 1n << 64n, "1", null]) {
+    assert.equal(flatT16LogicalToPhysicalSlot(0, badStripe), 0xFFFFFFFF);
+    assert.equal(flatT16LogicalToPhysicalSlot(65, badStripe), 0xFFFFFFFF);
+  }
+  for (let node = 0; node < 25; node++) {
+    const slot = lrcLogicalToRingSlot(20, 2, 3, node);
+    assert.notEqual(slot, 0xFFFFFFFF);
+    assert.equal(lrcRingSlotToLogical(20, 2, 3, slot), node);
+  }
+  for (let node = 0; node < 80; node++) {
+    const pSlot = flatT16LogicalToPhysicalSlot(node, 13n);
+    assert.notEqual(pSlot, 0xFFFFFFFF);
+    assert.equal(flatT16PhysicalToLogicalSlot(pSlot, 13n), node);
+  }
+
+  console.log("[PASS] Hostile contract, post-dispose UAF, OOM rollback, 32-bit 16MiB+ LRC & C-header parity verified");
+
+// Profile 300 (LRC_MR_SUMRANK over GF(2^16)) multi-strip (65536 B > 4096 B) SIMD128 vs Scalar bit-exactness
+{
+  const cfg300 = {
+    profile: LynxProfile.LRC_MR_SUMRANK,
+    k: 16,
+    l: 2,
+    r: 4,
+    shardBytes: 65536,
+  };
+  const pS = simd.createPlan(cfg300, LynxIsa.WASM_SIMD128);
+  const pC = scalar.createPlan(cfg300, LynxIsa.SCALAR);
+  const sS = pS.createStripe();
+  const sC = pC.createStripe();
+  for (let i = 0; i < pS.k; i++) {
+    fillDeterministic(sS.shardView(i), 0x7700 + i);
+    sC.shardView(i).set(sS.shardView(i));
+  }
+  sS.encode();
+  sC.encode();
+  for (let i = pS.k; i < pS.n; i++) {
+    assertBytesEqual(sS.shardView(i), sC.shardView(i), `LRC300 GF16 64KiB parity[${i}]`);
+  }
+  const erased = [0, 1, 8, 18];
+  const orig0 = new Uint8Array(sS.shardView(0));
+  const orig8 = new Uint8Array(sS.shardView(8));
+  const rS = pS.createRepairSchedule([0, 8], erased, LynxRepairMode.AUTO);
+  const rC = pC.createRepairSchedule([0, 8], erased, LynxRepairMode.AUTO);
+  rS.gatherFromStripe(sS);
+  rC.gatherFromStripe(sC);
+  rS.execute();
+  rC.execute();
+  assertBytesEqual(rS.dstView.subarray(0, 65536), orig0, "LRC300 GF16 64KiB repair out0");
+  assertBytesEqual(rS.dstView.subarray(65536, 131072), orig8, "LRC300 GF16 64KiB repair out1");
+  assertBytesEqual(rS.dstView, rC.dstView, "LRC300 GF16 SIMD128 vs Scalar dstView");
+  rS.dispose();
+  rC.dispose();
+  sS.dispose();
+  sC.dispose();
+  pS.dispose();
+  pC.dispose();
+  console.log("[PASS] Profile 300 GF(2^16) 64 KiB multi-strip SIMD128 vs Scalar encode & multi-loss repair");
+}
 }
 
 // 3. Node V8 SIMD128 vs Scalar Throughput & Latency Benchmark Table

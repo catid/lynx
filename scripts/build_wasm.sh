@@ -15,10 +15,14 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 if [[ -z "${WASI_SYSROOT:-}" ]]; then
     if [[ -n "${WASI_SDK_PATH:-}" && -d "${WASI_SDK_PATH}/share/wasi-sysroot" ]]; then
         WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
-    elif [[ -d "/home/catid/wasm_simd128/carbon_tools/wasi-sysroot" ]]; then
-        WASI_SYSROOT="/home/catid/wasm_simd128/carbon_tools/wasi-sysroot"
+    elif [[ -d "/opt/wasi-sdk/share/wasi-sysroot" ]]; then
+        WASI_SYSROOT="/opt/wasi-sdk/share/wasi-sysroot"
     elif [[ -d "/usr/share/wasi-sysroot" ]]; then
         WASI_SYSROOT="/usr/share/wasi-sysroot"
+    elif [[ -n "${HOME:-}" && -d "${HOME}/wasi-sdk/share/wasi-sysroot" ]]; then
+        WASI_SYSROOT="${HOME}/wasi-sdk/share/wasi-sysroot"
+    elif [[ -n "${HOME:-}" && -d "${HOME}/wasm_simd128/carbon_tools/wasi-sysroot" ]]; then
+        WASI_SYSROOT="${HOME}/wasm_simd128/carbon_tools/wasi-sysroot"
     else
         echo "ERROR: WASI_SYSROOT not found (set WASI_SYSROOT or WASI_SDK_PATH)." >&2
         exit 1
@@ -41,8 +45,17 @@ fi
 RES_FLAG=""
 if [[ -n "${WASI_CLANG_RESOURCE_DIR:-}" && -d "${WASI_CLANG_RESOURCE_DIR}" ]]; then
     RES_FLAG="-resource-dir=${WASI_CLANG_RESOURCE_DIR}"
-elif [[ -d "/home/catid/wasm_simd128/carbon_tools/clang-resource" ]]; then
-    RES_FLAG="-resource-dir=/home/catid/wasm_simd128/carbon_tools/clang-resource"
+elif [[ -n "${WASI_SDK_PATH:-}" && -d "${WASI_SDK_PATH}/lib/clang" ]]; then
+    for d in "${WASI_SDK_PATH}/lib/clang"/*; do
+        if [[ -d "${d}" ]]; then RES_FLAG="-resource-dir=${d}"; break; fi
+    done
+else
+    SYS_RES="$("${CLANG_BIN}" -print-resource-dir 2>/dev/null || true)"
+    if [[ ! -f "${SYS_RES}/lib/wasm32-unknown-wasi/libclang_rt.builtins.a" && ! -f "${SYS_RES}/lib/wasi/libclang_rt.builtins-wasm32.a" ]]; then
+        if [[ -n "${HOME:-}" && -d "${HOME}/wasm_simd128/carbon_tools/clang-resource" ]]; then
+            RES_FLAG="-resource-dir=${HOME}/wasm_simd128/carbon_tools/clang-resource"
+        fi
+    fi
 fi
 
 JOBS="${JOBS:-5}"

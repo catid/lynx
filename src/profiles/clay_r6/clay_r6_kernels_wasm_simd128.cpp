@@ -12,12 +12,14 @@
 #include "core/lynx_internal.hpp"
 #include "profiles/clay_r6/clay_r6_kernels.hpp"
 
+#if defined(__wasm__) && defined(__wasm_simd128__) && defined(LYNX_HAS_WASM_SIMD128_KERNELS)
 #include <wasm_simd128.h>
+#endif
 #include <cstring>
 
 namespace lynx_clay_r6 {
 
-#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+#if defined(__wasm__) && defined(__wasm_simd128__) && defined(LYNX_HAS_WASM_SIMD128_KERNELS)
 
 namespace {
 

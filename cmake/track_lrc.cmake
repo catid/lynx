@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
 # BSD-3-Clause License — see License.md.
 #
-# Track D (D0 + D1 + D2): Unified Anti-Greedy LRC Engine & Optimization Arena
-# (Active persistent v1.0 profiles 300, 301, 305, 308, 309 + all side-by-side
-# Part 1 & Part 2 ARENA-PROMOTE challengers + Mandatory E-15 Security Gate).
+# Track D: Maximally Recoverable LRC Engine
+# (Active persistent LYNX_2.0 profiles 300, 311, 312 + retired ID tombstones
+# + Mandatory E-15 Security Gate).
 #
 # Ready for root CMakeLists.txt inclusion via:
 #   include(cmake/track_lrc.cmake OPTIONAL)

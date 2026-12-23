@@ -247,15 +247,34 @@ fn sanitize_ambient_env_flags() -> bool {
     shell_escaped
 }
 
+fn emit_rerun_for_headers(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            emit_rerun_for_headers(&p);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if matches!(ext, "h" | "hpp" | "inc" | "inl") {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+}
+
 fn main() {
     let shell_escaped = sanitize_ambient_env_flags();
     println!("cargo:rerun-if-env-changed=LYNX_SRC_DIR");
 
     let root = find_lynx_root();
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("include/lynx/lynx.h").display()
-    );
+    emit_rerun_for_headers(&root.join("include"));
+    emit_rerun_for_headers(&root.join("src"));
 
     let sources = parse_lynx_sources(&root);
     for files in sources.values() {
@@ -347,6 +366,17 @@ fn main() {
             is_msvc,
             shell_escaped,
             &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
+        )
+    } else {
+        Vec::new()
+    };
+
+    let wasm_baseline: Vec<String> = if !is_msvc && target_arch == "wasm32" {
+        probe_supported(
+            &root,
+            is_msvc,
+            shell_escaped,
+            &["-mno-simd128", "-mno-relaxed-simd"],
         )
     } else {
         Vec::new()
@@ -481,9 +511,15 @@ fn main() {
             required_flags: &[],
             extra_flags: &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
         });
-        let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-        if (is_gnu || is_clang) && matches!(os.as_str(), "linux" | "macos" | "windows") {
+        if is_gnu || is_clang {
             for tier in [
+                SimdTier {
+                    tier_key: "ARM_PMULL",
+                    lib_name: "lynx_isa_arm_pmull",
+                    macro_name: "LYNX_HAS_ARM_PMULL",
+                    required_flags: &["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"],
+                    extra_flags: &["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"],
+                },
                 SimdTier {
                     tier_key: "ARM_SHA2",
                     lib_name: "lynx_isa_arm_sha2",
@@ -506,6 +542,21 @@ fn main() {
                 }
             }
         }
+    } else if !is_msvc && target_arch == "wasm32" && sources.contains_key("WASM_SIMD128") {
+        let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let has_simd128 = target_features.split(',').any(|f| f.trim() == "simd128");
+        let wasm_tier = SimdTier {
+            tier_key: "WASM_SIMD128",
+            lib_name: "lynx_isa_wasm_simd128",
+            macro_name: "LYNX_HAS_WASM_SIMD128_KERNELS",
+            required_flags: &["-msimd128"],
+            extra_flags: &["-msimd128", "-mno-relaxed-simd"],
+        };
+        if has_simd128
+            && all_flags_supported(&root, is_msvc, shell_escaped, wasm_tier.required_flags)
+        {
+            active_tiers.push(wasm_tier);
+        }
     }
 
     let apply_active_macros = |b: &mut cc::Build| {
@@ -522,6 +573,9 @@ fn main() {
             b.flag(f);
         }
         for f in &arm64_baseline {
+            b.flag(f);
+        }
+        for f in &wasm_baseline {
             b.flag(f);
         }
         for rel in files {
@@ -563,6 +617,9 @@ fn main() {
             b.flag(f);
         }
         for f in &arm64_baseline {
+            b.flag(f);
+        }
+        for f in &wasm_baseline {
             b.flag(f);
         }
         for f in &no_vec_flags {

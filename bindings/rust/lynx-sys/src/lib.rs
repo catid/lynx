@@ -26,6 +26,7 @@ pub const LYNX_HASH_BYTES: usize = 32;
 pub const LYNX_ALIGNMENT: usize = 64;
 pub const LYNX_GRANULARITY: usize = 64;
 pub const LYNX_MAX_NODES: usize = 256;
+pub const LYNX_MAX_WORKERS: u32 = 256;
 pub const LYNX_WIRE_MAGIC: &[u8] = b"LYNX";
 pub const LYNX_WIRE_MAGIC_BYTES: usize = 4;
 pub const LYNX_ZERO: u32 = 0xffffffff;
@@ -112,6 +113,7 @@ pub const LYNX_ISA_AVX2_GFNI: u32 = 4;
 pub const LYNX_ISA_AVX512: u32 = 5;
 pub const LYNX_ISA_AVX512_GFNI: u32 = 6;
 pub const LYNX_ISA_NEON: u32 = 7;
+pub const LYNX_ISA_WASM_SIMD128: u32 = 8;
 
 pub const LYNX_OP_ENCODE: u32 = 1;
 pub const LYNX_OP_REPAIR: u32 = 2;

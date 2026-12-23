@@ -1529,6 +1529,40 @@ void test_suite12_palomar_splat_block3a() {
     }
 }
 
+void test_suite13_large_shard_and_geom_bounds() {
+    lynx_hash_t wh{};
+    for (uint32_t i = 0u; i < 32u; ++i) wh.bytes[i] = static_cast<uint8_t>(0xA0u + i);
+
+    struct Spec { LrcArenaVariant var; uint32_t k; uint32_t l; uint32_t r; };
+    const Spec specs[3] = {
+        {LRC_VAR_P300_SUMRANK, 16u, 2u, 4u},
+        {LRC_VAR_P311_MR2_GF8, 20u, 2u, 3u},
+        {LRC_VAR_P312_MR3_GF8, 21u, 3u, 3u},
+    };
+
+    for (const auto& sp : specs) {
+        LrcPlan plan{};
+        CHECK(lrc_plan_init(sp.var, sp.k, sp.l, sp.r, &wh, &plan) == LYNX_SUCCESS);
+
+        // Shards >= 16 MiB and 64 MiB (exceeding old UINT32_MAX / 256 cap) must compute valid >0 workspaces.
+        for (std::size_t big_sb : {static_cast<std::size_t>(16u * 1024u * 1024u),
+                                   static_cast<std::size_t>(16u * 1024u * 1024u + 64u),
+                                   static_cast<std::size_t>(64u * 1024u * 1024u)}) {
+            for (LrcOp op : {LRC_OP_ENCODE, LRC_OP_VERIFY, LRC_OP_REPAIR_SUBPKT, LRC_OP_DECODE, LRC_OP_LOCATE_EC}) {
+                CHECK(lrc_workspace_bytes(&plan, op, big_sb) > 0u);
+            }
+        }
+
+        // Exact geometry overflow threshold: stride > SIZE_MAX / n must fail closed with 0u.
+        const std::size_t max_n_stride = (SIZE_MAX / static_cast<std::size_t>(plan.n)) & ~static_cast<std::size_t>(63u);
+        const std::size_t over_n_stride = max_n_stride + 64u;
+        if (over_n_stride > max_n_stride) {
+            CHECK(lrc_workspace_bytes(&plan, LRC_OP_ENCODE, over_n_stride) == 0u);
+            CHECK(lrc_workspace_bytes(&plan, LRC_OP_LOCATE_EC, over_n_stride) == 0u);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1539,6 +1573,7 @@ int main() {
     test_suite9_cycle1_edge_coverage();
     test_suite11_wide_mixed_e3_pmds();
     test_suite12_palomar_splat_block3a();
+    test_suite13_large_shard_and_geom_bounds();
     std::printf("ALL TRACK D (Profiles 300, 311 & 312 + E-15 Security Gate + Wide-E3) TESTS PASSED (%u assertions verified)!\n", g_checks);
     return 0;
 }

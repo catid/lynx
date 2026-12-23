@@ -1,5 +1,5 @@
 /*
- * lynx_internal.hpp — Internal baseline, 7-ISA kernel & engine interfaces for Lynx.
+ * lynx_internal.hpp — Internal baseline, 8-ISA kernel & engine interfaces for Lynx.
  *
  * Strictly zero inline function definitions or templates in this header so every
  * library TU emits 0 .text COMDAT groups and 0 WEAK/UNIQUE FUNC symbols even at -O0.
@@ -120,11 +120,7 @@
 
 namespace lynx_internal {
 
-#if defined(__wasm__)
 inline constexpr lynx_isa_t kLynxIsaLast = LYNX_ISA_WASM_SIMD128;
-#else
-inline constexpr lynx_isa_t kLynxIsaLast = LYNX_ISA_NEON;
-#endif
 
 /* Runtime CPU ISA detection & host capability check (src/core/lynx_cpu.cpp). */
 bool       arm_has_pmull() noexcept;
@@ -190,7 +186,7 @@ inline constexpr uint64_t kPascalIso11B11D = 0xFFAACC88F0A0C080ULL;
 extern const Gf8NibbleTables kGf8Tables;
 
 /* ========================================================================== */
-/* 7-ISA Linear-Algebra Kernel Table & Function Pointer Signatures            */
+/* 8-ISA Linear-Algebra Kernel Table & Function Pointer Signatures            */
 /*                                                                            */
 /* Field definitions:                                                         */
 /*   - GF(2^8):  Primitive RS polynomial 0x11D (x^8 + x^4 + x^3 + x^2 + 1).   */
@@ -200,7 +196,7 @@ extern const Gf8NibbleTables kGf8Tables;
 /*               (processing `bytes & ~size_t(1)` bytes = `bytes / 2` elems;  */
 /*               any trailing odd byte is neither read nor written).          */
 /*                                                                            */
-/* Aliasing & sparse-column preconditions (identical across all 7 ISAs):      */
+/* Aliasing & sparse-column preconditions (identical across all 8 ISAs):      */
 /*   - xor_acc, xor_diff, gf8_mul, gf8_muladd, gf8_muladd_2way,               */
 /*     gf8_muladd_4way, gf16_mul, gf16_muladd: exact same-pointer aliasing    */
 /*     (dst == src_k) is permitted; partial non-identical overlap is UB.      */

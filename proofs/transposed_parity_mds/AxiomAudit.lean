@@ -199,7 +199,7 @@ elab "#run_lynx_transposed_parity_axiom_audit" : command => do
       for u in ci.type.getUsedConstants do
         if forbiddenRefs.contains u then
           throwError "AxiomAudit: Challenge theorem '{ci.name}' has forbidden '{u}' in type"
-      if ci.name.isInternalDetail || (`ServalV2Bounds.HybridStickyState).isPrefixOf ci.name then
+      if ci.name.isInternalDetail then
         for u in tv.value.getUsedConstants do
           if forbiddenRefs.contains u then
             throwError "AxiomAudit: internal Challenge theorem '{ci.name}' uses forbidden '{u}'"

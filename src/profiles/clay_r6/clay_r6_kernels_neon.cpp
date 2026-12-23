@@ -364,7 +364,11 @@ LYNX_NOINLINE void neon_asr_rs_encode_impl(
             for (std::size_t c = 0u; c < cols; ++c) {
                 const uint8_t* sp = srcs[c];
                 if (sp != nullptr) {
+#if defined(__GNUC__) || defined(__clang__)
                     __builtin_prefetch(sp + i + 64u, 0, 3);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+                    __prefetch(sp + i + 64u);
+#endif
                 }
             }
         }

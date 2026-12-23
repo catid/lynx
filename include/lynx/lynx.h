@@ -352,7 +352,8 @@ static inline lynx_config_t lynx_lrc_interleaved(lynx_profile_t profile, uint32_
 
 /* Circular group-interleaved ring bijection for balanced (k % l == 0) MR-LRCs.
  * Maps logical shard index [0 .. k+l+r) <-> physical circular ring slot [0 .. k+l+r)
- * so every circular burst of length <= l + r touches all l local groups (excess <= r). */
+ * so every circular burst of length l + r touches all l local groups (excess + erased_globals <= r),
+ * making every circular burst of length <= l + r MR-recoverable. */
 static inline uint32_t lynx_lrc_logical_to_ring_slot(
     uint32_t k, uint32_t l, uint32_t r, uint32_t logical_node) {
     if (l == 0u || r == 0u || k < l || k > LYNX_MAX_NODES || l > LYNX_MAX_NODES || r > LYNX_MAX_NODES) {

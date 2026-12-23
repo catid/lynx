@@ -4,16 +4,16 @@
  * BSD-3-Clause License — see License.md.
  *
  * lrc_ec.cpp — Mandatory E-15 Security Gate, Physical (l + h) x N Silent-Error
- * Locators (Scalar GF8/GF16 + Profile 309 alpha=4 GF8 BDD) & Atomic
- * Verify-Then-Commit (VTC) Healing for Track D LRCs.
+ * Locators (Scalar GF8/GF16 BDD + Authenticated PMDS) & Atomic
+ * Verify-Then-Commit (VTC) Healing for Active MR-LRC Profiles (300, 311, 312).
  *
  * Security invariants enforced unconditionally:
  *   1. Calls integrity::validate_ec_auth_preread(ec->mode, auth) BEFORE
  *      inspecting out_report or reading ANY payload byte (rejecting NULL or
  *      LYNX_LEAF_SHA256 auth under LYNX_EC_AUTH_PMDS with LYNX_AUTH_REQUIRED).
  *   2. Enforces (plan->caps & LYNX_CAP_AUTH_PMDS) != 0 under LYNX_EC_AUTH_PMDS
- *      (300 and 305 only; rejects 301, withheld 308, 309, and unratified
- *      challengers with LYNX_UNSUPPORTED) and requires plan->has_wire_hash != 0
+ *      (active Profiles 300, 311, and 312; rejects non-AUTH_PMDS profiles with
+ *      LYNX_UNSUPPORTED) and requires plan->has_wire_hash != 0
  *      whenever auth != nullptr (else LYNX_INVALID_ARGUMENT pre-read).
  *   3. Enforces complete pairwise disjointness across caller_shards[i].data
  *      (even when apply_correction == false) and disjointness of workspace /
@@ -22,14 +22,14 @@
  *   4. Computes full physical check syndromes across ALL lanes of the stripe
  *      and uses deterministic Vandermonde basis-lane probing so disjoint-offset
  *      multi-disk corruptions are located without blind spots.
- *   5. Under LYNX_EC_BOUNDED_DISTANCE: enforces 2e + s <= d - 1 strictly (both
- *      scalar GF8/GF16 profiles and persistent Profile 309 alpha = 4 GF8);
+ *   5. Under LYNX_EC_BOUNDED_DISTANCE: enforces 2e + s <= d - 1 strictly across
+ *      active scalar GF8/GF16 MR-LRC profiles (300, 311, 312);
  *      when auth != nullptr, STILL verifies full-stripe "LYNX-STRIPE-V2\0"
  *      SHA-256 via integrity::verify_and_commit_stripe() EVEN when syndrome == 0.
  *   6. Under LYNX_EC_AUTH_PMDS: enforces Delta(E union S) <= h - 1 (plus
  *      authenticated pure-global parity healing when data is intact), supports
  *      mixed (e > 0, s > 0) via erasure projection, Zero-Search Inverse-Frobenius
- *      e <= 4 on 300 32+4+4, cross-group & zero-aggregate chord e = 3 on 305/300,
+ *      e <= 4 on 300 32+4+4, cross-group & zero-aggregate chord e = 3 on 300/311/312,
  *      and auth-digest disambiguation with clean staged revert on collisions.
  *   7. On ANY failure, leaves caller_shards and out_report 100% UNTOUCHED.
  *

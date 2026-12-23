@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * BSD-3-Clause License — see License.md.
  *
- * clay_r6_engine.cpp — 7-ISA Zero-Spill + A2 Coalescer + A3 VTC Engine for
+ * clay_r6_engine.cpp — 8-ISA Zero-Spill + A2 Coalescer + A3 VTC Engine for
  * Lynx r = 6 Exact-MDS Regenerating Profiles:
  *   - Profile 105: LYNX_PROFILE_SHARED16_R6 (All-Node Shared16-r6-Tz, alpha=16, k in [6,18])
  *   - Profile 106: LYNX_PROFILE_FLAT64_R6   (XorSym-Flat6+Flat4, alpha=6+4, k in [6,24])
@@ -814,7 +814,10 @@ struct FlatEncTaskCtx {
     std::size_t             L4;
     std::size_t             super_unit;
     std::size_t             n6;
+    std::size_t             n_tot;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL flat64_encode_task(
@@ -823,6 +826,12 @@ void LYNX_CALL flat64_encode_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<FlatEncTaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_tot) return;
+    if (end > ctx->n_tot) end = ctx->n_tot;
     FlatEncWorkerWs* ws = &ctx->workers_ws[worker];
     const std::size_t su = ctx->super_unit;
 
@@ -1499,7 +1508,10 @@ struct FlatDec6TaskCtx {
     std::size_t             L4;
     std::size_t             super_unit;
     std::size_t             n6;
+    std::size_t             n_tot;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL flat64_decode6_task(
@@ -1508,6 +1520,12 @@ void LYNX_CALL flat64_decode6_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<FlatDec6TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_tot) return;
+    if (end > ctx->n_tot) end = ctx->n_tot;
     FlatDec6WorkerWs* ws = &ctx->workers_ws[worker];
     const std::size_t su = ctx->super_unit;
     if (begin < ctx->n6) {
@@ -1535,7 +1553,10 @@ struct FlatRep1TaskCtx {
     std::size_t             L4;
     std::size_t             super_unit;
     std::size_t             n6;
+    std::size_t             n_tot;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL flat64_rep1_parity_comp_range(
@@ -1601,6 +1622,12 @@ void LYNX_CALL flat64_rep1_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<FlatRep1TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_tot) return;
+    if (end > ctx->n_tot) end = ctx->n_tot;
     FlatRep1WorkerWs* ws = &ctx->workers_ws[worker];
     const std::size_t su = ctx->super_unit;
     const uint32_t f = ctx->rep_plan->f;
@@ -2204,7 +2231,10 @@ struct FlatRep2TaskCtx {
     std::size_t             L4;
     std::size_t             super_unit;
     std::size_t             n6;
+    std::size_t             n_tot;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL flat64_rep2_task(
@@ -2213,6 +2243,12 @@ void LYNX_CALL flat64_rep2_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<FlatRep2TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_tot) return;
+    if (end > ctx->n_tot) end = ctx->n_tot;
     FlatRep2FastWs* ws = &ctx->workers_ws[worker];
     FlatDec6WorkerWs* fb_ws = (ctx->fb_workers_ws != nullptr) ? &ctx->fb_workers_ws[worker] : nullptr;
     const std::size_t su = ctx->super_unit;
@@ -2419,7 +2455,10 @@ struct SharedEnc10TaskCtx {
     uint8_t* const*         parity_shards;
     SharedEnc10WorkerWs*    workers_ws;
     std::size_t             super_unit;
+    std::size_t             n_units;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL shared16_encode_10_task(
@@ -2428,6 +2467,12 @@ void LYNX_CALL shared16_encode_10_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<SharedEnc10TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_units) return;
+    if (end > ctx->n_units) end = ctx->n_units;
     const std::size_t su = ctx->super_unit;
     shared16_encode_10to6_range(
         ctx->plan, ctx->data_shards, ctx->parity_shards,
@@ -2613,7 +2658,10 @@ struct SharedEncTaskCtx {
     uint8_t* const*         parity_shards;
     SharedEncWorkerWs*      workers_ws;
     std::size_t             super_unit;
+    std::size_t             n_units;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL shared16_encode_task(
@@ -2622,6 +2670,12 @@ void LYNX_CALL shared16_encode_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<SharedEncTaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_units) return;
+    if (end > ctx->n_units) end = ctx->n_units;
     const std::size_t su = ctx->super_unit;
     shared16_encode_range(
         ctx->plan, ctx->data_shards, ctx->parity_shards,
@@ -2898,7 +2952,10 @@ struct SharedRep1TaskCtx {
     uint8_t*                dst_shard;
     SharedRep1WorkerWs*     workers_ws;
     std::size_t             super_unit;
+    std::size_t             n_units;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL shared16_rep1_task(
@@ -2907,6 +2964,12 @@ void LYNX_CALL shared16_rep1_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<SharedRep1TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_units) return;
+    if (end > ctx->n_units) end = ctx->n_units;
     const std::size_t su = ctx->super_unit;
     shared16_repair1_range(
         ctx->plan, *ctx->rep_plan, ctx->node_phys_ptrs, ctx->dst_shard,
@@ -3472,7 +3535,10 @@ struct SharedDec6TaskCtx {
     uint8_t* const*         out_shards;
     SharedDec6WorkerWs*     workers_ws;
     std::size_t             super_unit;
+    std::size_t             n_units;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL shared16_decode6_task(
@@ -3481,6 +3547,12 @@ void LYNX_CALL shared16_decode6_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<SharedDec6TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_units) return;
+    if (end > ctx->n_units) end = ctx->n_units;
     const std::size_t su = ctx->super_unit;
     shared16_decode6_range(
         ctx->plan, *ctx->dec_plan, ctx->node_phys_ptrs, ctx->out_shards,
@@ -5101,7 +5173,10 @@ struct SharedRep2TaskCtx {
     uint8_t*                dst2;
     SharedRep2FastWs*       workers_ws;
     std::size_t             super_unit;
+    std::size_t             n_units;
     bool                    stream_out;
+    uint32_t                eff_workers;
+    uint32_t                bad_worker;
 };
 
 void LYNX_CALL shared16_rep2_task(
@@ -5110,6 +5185,12 @@ void LYNX_CALL shared16_rep2_task(
     std::size_t begin,
     std::size_t end) noexcept {
     auto* ctx = static_cast<SharedRep2TaskCtx*>(arg);
+    if (worker >= ctx->eff_workers) {
+        LYNX_ATOMIC_STORE_U32_RELAXED(&ctx->bad_worker, 1u);
+        return;
+    }
+    if (begin >= end || begin >= ctx->n_units) return;
+    if (end > ctx->n_units) end = ctx->n_units;
     const std::size_t su = ctx->super_unit;
     SharedRep2FastWs* ws = (ctx->workers_ws != nullptr) ? &ctx->workers_ws[worker] : nullptr;
     shared16_repair2_range(
@@ -5685,8 +5766,9 @@ LynxResult clay_r6_encode_internal(
                 shared16_encode_10to6_range(
                     plan, data_shards, parity_shards, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
             } else {
-                SharedEnc10TaskCtx ctx{plan, data_shards, parity_shards, ws, su, stream_out};
+                SharedEnc10TaskCtx ctx{plan, data_shards, parity_shards, ws, su, n_units, stream_out, eff_w, 0u};
                 exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_encode_10_task, &ctx);
+                if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
             }
             return LYNX_SUCCESS;
         }
@@ -5697,8 +5779,9 @@ LynxResult clay_r6_encode_internal(
         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
             shared16_encode_range(plan, data_shards, parity_shards, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
         } else {
-            SharedEncTaskCtx ctx{plan, data_shards, parity_shards, ws, su, stream_out};
+            SharedEncTaskCtx ctx{plan, data_shards, parity_shards, ws, su, n_units, stream_out, eff_w, 0u};
             exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_encode_task, &ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
         }
         return LYNX_SUCCESS;
     }
@@ -5720,8 +5803,9 @@ LynxResult clay_r6_encode_internal(
         flat64_encode_comp_range(plan, 6u, 0u,      L6, 0u, L6, data_shards, parity_shards, &ws[0], stream_out);
         flat64_encode_comp_range(plan, 4u, 6u * L6, L4, 0u, L4, data_shards, parity_shards, &ws[0], stream_out);
     } else {
-        FlatEncTaskCtx ctx{plan, data_shards, parity_shards, ws, L6, L4, su, n6, stream_out};
+        FlatEncTaskCtx ctx{plan, data_shards, parity_shards, ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
         exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_encode_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
     }
     return LYNX_SUCCESS;
 }
@@ -6561,11 +6645,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     shared16_repair1_range(plan, *rp, slot_ptrs, decode_dst[0], 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, stream_out};
+                    SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, n_units, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep1_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             } else if (prep->kind == CLAY_R6_DISP_SHARED_REP2) {
                 const auto* rp = reinterpret_cast<const SharedRep2Plan*>(pay_base);
                 auto* ws = reinterpret_cast<SharedRep2FastWs*>(
@@ -6575,11 +6660,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 uint8_t* dst2 = (caller_idx_of[rp->ext_f2] >= 0) ? decode_dst[caller_idx_of[rp->ext_f2]] : nullptr;
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, stream_out};
+                    SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, n_units, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             } else if (prep->kind == CLAY_R6_DISP_SHARED_DEC6) {
                 const auto* pl = reinterpret_cast<const SharedDec6Plan*>(pay_base);
                 auto* ws = reinterpret_cast<SharedDec6WorkerWs*>(
@@ -6591,11 +6677,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 }
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     shared16_decode6_range(plan, *pl, slot_ptrs, out6, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, stream_out};
+                    SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, n_units, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_decode6_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             }
         } else {
             const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
@@ -6622,11 +6709,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                         flat64_rep1_parity_comp_range(plan, f - plan->k, 0u, slot_ptrs, decode_dst[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
                         flat64_rep1_parity_comp_range(plan, f - plan->k, 1u, slot_ptrs, decode_dst[0], 6u * L6, L4, 0u, L4, &ws[0], stream_out);
                     }
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, L6, L4, su, n6, stream_out};
+                    FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep1_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             } else if (prep->kind == CLAY_R6_DISP_FLAT_REP2) {
                 const auto* rp = reinterpret_cast<const FlatRep2Plan*>(pay_base);
                 auto* ws = reinterpret_cast<FlatRep2FastWs*>(
@@ -6645,11 +6733,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                     const bool s1 = stream_out || (flat_pair10_1t_nt && rp->comp[1].has_pair10_fast);
                     flat64_repair2_comp_range(plan, *rp, 0u, slot_ptrs, dst1, dst2, 0u,      L6, 0u, L6, &ws[0], fb_ws, s0);
                     flat64_repair2_comp_range(plan, *rp, 1u, slot_ptrs, dst1, dst2, 6u * L6, L4, 0u, L4, &ws[0], fb_ws, s1);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, stream_out};
+                    FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep2_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             } else if (prep->kind == CLAY_R6_DISP_FLAT_DEC6) {
                 const auto* pl = reinterpret_cast<const FlatDec6Plan*>(pay_base);
                 auto* surv_ptrs = reinterpret_cast<const uint8_t**>(
@@ -6668,11 +6757,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, out6, 0u,      L6, 0u, L6, &ws[0], stream_out);
                     flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, out6, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, stream_out};
+                    FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             }
         }
     } else {
@@ -6747,12 +6837,13 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                         if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
                         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                             shared16_repair1_range(plan, *rp, slot_ptrs, decode_dst[0], 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                            run_rc = LYNX_SUCCESS;
                         } else {
-                            SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, stream_out};
+                            SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, su, n_units, stream_out, eff_w, 0u};
                             exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep1_task, &ctx);
+                            run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                         }
                         dispatched = true;
-                        run_rc = LYNX_SUCCESS;
                         break;
                     }
                 }
@@ -6780,12 +6871,13 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                         uint8_t* dst2 = (caller_idx_of[rp->ext_f2] >= 0) ? decode_dst[caller_idx_of[rp->ext_f2]] : nullptr;
                         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                             shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                            run_rc = LYNX_SUCCESS;
                         } else {
-                            SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, stream_out};
+                            SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, n_units, stream_out, eff_w, 0u};
                             exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
+                            run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                         }
                         dispatched = true;
-                        run_rc = LYNX_SUCCESS;
                     }
                 }
                 if (!dispatched) arena.off = saved;
@@ -6825,11 +6917,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
 
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     shared16_decode6_range(plan, *pl, slot_ptrs, out6, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, stream_out};
+                    SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, n_units, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_decode6_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             }
         } else {
             const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
@@ -6885,12 +6978,13 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                             flat64_rep1_parity_comp_range(plan, f - plan->k, 0u, slot_ptrs, decode_dst[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
                             flat64_rep1_parity_comp_range(plan, f - plan->k, 1u, slot_ptrs, decode_dst[0], 6u * L6, L4, 0u, L4, &ws[0], stream_out);
                         }
+                        run_rc = LYNX_SUCCESS;
                     } else {
-                        FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, L6, L4, su, n6, stream_out};
+                        FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, decode_dst[0], ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
                         exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep1_task, &ctx);
+                        run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                     }
                     dispatched = true;
-                    run_rc = LYNX_SUCCESS;
                 }
             } else if (num_erased == 2u) {
                 const std::size_t saved = arena.off;
@@ -6940,12 +7034,13 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                             const bool s1 = stream_out || (flat_pair10_1t_nt && rp->comp[1].has_pair10_fast);
                             flat64_repair2_comp_range(plan, *rp, 0u, slot_ptrs, dst1, dst2, 0u,      L6, 0u, L6, &ws[0], fb_ws, s0);
                             flat64_repair2_comp_range(plan, *rp, 1u, slot_ptrs, dst1, dst2, 6u * L6, L4, 0u, L4, &ws[0], fb_ws, s1);
+                            run_rc = LYNX_SUCCESS;
                         } else {
-                            FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, stream_out};
+                            FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
                             exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep2_task, &ctx);
+                            run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                         }
                         dispatched = true;
-                        run_rc = LYNX_SUCCESS;
                     }
                 }
                 if (!dispatched) arena.off = saved;
@@ -6993,11 +7088,12 @@ LynxResult clay_r6_engine_repair_from_coalesced_mt(
                 if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
                     flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, out6, 0u,      L6, 0u, L6, &ws[0], stream_out);
                     flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, out6, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                    run_rc = LYNX_SUCCESS;
                 } else {
-                    FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, stream_out};
+                    FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
                     exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
+                    run_rc = (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) ? LYNX_INVALID_ARGUMENT : LYNX_SUCCESS;
                 }
-                run_rc = LYNX_SUCCESS;
             }
         }
     }
@@ -7135,8 +7231,9 @@ LynxResult clay_r6_decode_internal(
         if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
             shared16_decode6_range(plan, *pl, slot_ptrs, out6, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
         } else {
-            SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, stream_out};
+            SharedDec6TaskCtx ctx{plan, pl, slot_ptrs, out6, ws, su, n_units, stream_out, eff_w, 0u};
             exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_decode6_task, &ctx);
+            if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
         }
         return LYNX_SUCCESS;
     }
@@ -7167,8 +7264,9 @@ LynxResult clay_r6_decode_internal(
         flat64_decode6_comp_range(plan, *pl, 0u, surv_ptrs, out6, 0u,      L6, 0u, L6, &ws[0], stream_out);
         flat64_decode6_comp_range(plan, *pl, 1u, surv_ptrs, out6, 6u * L6, L4, 0u, L4, &ws[0], stream_out);
     } else {
-        FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, stream_out};
+        FlatDec6TaskCtx ctx{plan, pl, surv_ptrs, out6, ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
         exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_decode6_task, &ctx);
+        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
     }
     return LYNX_SUCCESS;
 }

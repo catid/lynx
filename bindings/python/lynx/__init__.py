@@ -9,6 +9,8 @@ from .codec import (
     IoInfo,
     Isa,
     Layout,
+    Leaf,
+    LeafAuth,
     LynxError,
     MAX_RADIUS,
     Plan,
@@ -21,6 +23,7 @@ from .codec import (
     Schedule,
     SourceSlot,
     StripeAuth,
+    Trust,
     Workspace,
     abi_version,
     describe,
@@ -40,6 +43,8 @@ from ._ffi import (
     LYNX_CAP_LEAVES,
     LYNX_CAP_MDS,
     LYNX_CAP_MR,
+    LYNX_REQUIRE_LEAVES,
+    LYNX_TRUST_INPUTS,
 )
 
 __all__ = [
@@ -52,6 +57,8 @@ __all__ = [
     "IoInfo",
     "Isa",
     "Layout",
+    "Leaf",
+    "LeafAuth",
     "LynxError",
     "MAX_RADIUS",
     "Plan",
@@ -64,6 +71,7 @@ __all__ = [
     "Schedule",
     "SourceSlot",
     "StripeAuth",
+    "Trust",
     "Workspace",
     "abi_version",
     "describe",
@@ -81,4 +89,6 @@ __all__ = [
     "LYNX_CAP_LEAVES",
     "LYNX_CAP_MDS",
     "LYNX_CAP_MR",
+    "LYNX_REQUIRE_LEAVES",
+    "LYNX_TRUST_INPUTS",
 ]

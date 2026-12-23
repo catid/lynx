@@ -724,7 +724,7 @@ LYNX_NOINLINE LynxResult init_lrc_plan_cold(
     const std::size_t ws_loc = lynx_internal::lrc::lrc_workspace_bytes(
         &engine, lynx_internal::lrc::LRC_OP_LOCATE_EC, shard_bytes);
     if (ws_enc == 0u || ws_ver == 0u || ws_rep == 0u || ws_dec == 0u || ws_loc == 0u) {
-        return LYNX_INVALID_SIZE;
+        return LYNX_OVERFLOW;
     }
 
     out_plan->ws_encode = ws_enc;

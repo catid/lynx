@@ -13,12 +13,14 @@
 
 #include "integrity/lynx_sha256_mb.hpp"
 
+#if defined(__wasm__) && defined(__wasm_simd128__) && defined(LYNX_HAS_WASM_SIMD128_KERNELS)
 #include <wasm_simd128.h>
+#endif
 
 namespace lynx_internal {
 namespace integrity {
 
-#if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
+#if defined(__wasm__) && defined(__wasm_simd128__) && defined(LYNX_HAS_WASM_SIMD128_KERNELS)
 
 namespace {
 

@@ -38,8 +38,6 @@ void init_identity_pkt_order(uint32_t alpha, LrcPlan* plan) noexcept {
     }
 }
 
-/* Build Part 1 GF(2^8) (0x11D) orbit G_A[9][4], G_B[9][4] (slot 0 = (0,0,0,0), seed (35,180,247,161)). */
-/* Locked certified 1-byte h=3 PMDS tables for Profile 305 (from frozen_lrc_vectors.json). */
 /* Sum-Rank Moore operator over GF(2^8) (Q = 16). */
 void moore_gf8(uint8_t a_g, uint8_t v, uint32_t h, uint8_t out[4]) noexcept {
     uint8_t acc_a = 1u;
@@ -1518,14 +1516,7 @@ LYNX_NOINLINE LynxResult decode_scalar_erased(
         aligned_ws + sizeof(ScalarDecodeScratch), avail - sizeof(ScalarDecodeScratch));
 }
 
-/* Profile 309 (alpha = 4, 28G/82X) exact 10S pair repair + general <= 6 MR decode! */
 } // namespace
-
-/* ========================================================================== */
-/* Shared Profile 308 / AS_PACK4_LW Plane Evaluator                           */
-/* (100% bit-identical to 13G/80X circuit; L2-strip-tiled single-pass         */
-/*  xor_multi_region + gf8_matvec on all SIMD ISAs, 2 KiB L1D-tiled on SCALAR)*/
-/* ========================================================================== */
 
 /* ========================================================================== */
 /* Active Profile Plan Initialization                                         */

@@ -813,3 +813,179 @@ func TestRebindChangesOnlyPhysicalReads(t *testing.T) {
 		}
 	}
 }
+
+func TestISAWasmSimd128AndLargeLRCPlan(t *testing.T) {
+	if lynx.MaxWorkers != 256 {
+		t.Fatalf("MaxWorkers = %d, want 256", lynx.MaxWorkers)
+	}
+	if uint32(lynx.ISAWASMSIMD128) != 8 || lynx.ISAWASMSIMD128.String() != "WASM_SIMD128" {
+		t.Fatalf("ISAWASMSIMD128 = %d (%q), want 8 (WASM_SIMD128)", lynx.ISAWASMSIMD128, lynx.ISAWASMSIMD128.String())
+	}
+	_, err := lynx.NewPlan(lynx.Clay4Config(10, 4096), lynx.ISAWASMSIMD128)
+	if err == nil {
+		t.Fatal("expected ISAWASMSIMD128 to return PLATFORM_UNSUPPORTED on native host")
+	}
+	var lerr *lynx.Error
+	if !errors.As(err, &lerr) || lerr.Code != -6 {
+		t.Fatalf("ISAWASMSIMD128 error = %v, want LYNX_PLATFORM_UNSUPPORTED (-6)", err)
+	}
+
+	bigCfg := lynx.LrcMR2Config(20, 3, 16*1024*1024)
+	bigCfg.Layout = lynx.LayoutCircularInterleaved
+	lp, err := lynx.NewPlan(bigCfg, lynx.ISAAuto)
+	if err != nil {
+		t.Fatalf("NewPlan 16 MiB LRC311 failed: %v", err)
+	}
+	defer lp.Close()
+	if lp.ShardBytes() != 16*1024*1024 {
+		t.Fatalf("ShardBytes = %d, want 16 MiB", lp.ShardBytes())
+	}
+}
+
+func TestRequireLeavesRepairAuth(t *testing.T) {
+	plan, err := lynx.NewPlan(lynx.Clay4Config(10, 4096), lynx.ISAAuto)
+	if err != nil {
+		t.Fatalf("NewPlan: %v", err)
+	}
+	defer plan.Close()
+
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+
+	data := make([][]byte, 10)
+	for i := range data {
+		data[i] = makePattern(300+i, 4096)
+	}
+	parity := make([][]byte, 4)
+	for i := range parity {
+		parity[i] = make([]byte, 4096)
+	}
+	if err := plan.Encode(data, parity, ws); err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	shards := append(append([][]byte(nil), data...), parity...)
+
+	sched, err := plan.PrepareRepair(lynx.RepairRequest{
+		Unavailable: []uint32{2},
+		Wanted:      []uint32{2},
+		Trust:       lynx.RequireLeaves,
+	}, lynx.ExactReads())
+	if err != nil {
+		t.Fatalf("PrepareRepair: %v", err)
+	}
+	defer sched.Close()
+	if sched.Trust() != lynx.RequireLeaves {
+		t.Fatalf("sched.Trust() = %d, want %d", sched.Trust(), lynx.RequireLeaves)
+	}
+
+	out := [][]byte{bytes.Repeat([]byte{0xCC}, 4096)}
+	if err := sched.RepairShards(shards, out, ws); err == nil {
+		t.Fatal("expected LYNX_AUTH_REQUIRED when auth is nil")
+	} else {
+		var lerr *lynx.Error
+		if !errors.As(err, &lerr) || lerr.Code != -22 {
+			t.Fatalf("unauthenticated error = %v, want LYNX_AUTH_REQUIRED (-22)", err)
+		}
+	}
+	for _, b := range out[0] {
+		if b != 0xCC {
+			t.Fatal("unauthenticated rejection mutated output buffer")
+		}
+	}
+
+	const stripeID = 42
+	const gen = 7
+	outRange := sched.Outputs()[0]
+	targetDigest, err := plan.LeafDigest(shards[outRange.Node], stripeID, gen, outRange, ws)
+	if err != nil {
+		t.Fatalf("LeafDigest target: %v", err)
+	}
+	targetAuth := &lynx.LeafAuth{
+		Scheme:     lynx.LeafSha256,
+		StripeID:   stripeID,
+		Generation: gen,
+		Leaves:     []lynx.Leaf{{Generation: gen, Digest: targetDigest}},
+	}
+	if err := sched.RepairShardsAuth(shards, out, targetAuth, ws); err != nil {
+		t.Fatalf("RepairShardsAuth(LeafSha256): %v", err)
+	}
+	if !bytes.Equal(out[0], shards[2]) {
+		t.Fatal("RepairShardsAuth recovered wrong bytes")
+	}
+
+	sources := make([][]byte, len(sched.Sources()))
+	var flatSrc []byte
+	inPieces := make([]lynx.Piece, len(sched.Sources()))
+	for i, s := range sched.Sources() {
+		ext := shards[s.Node][s.Off : s.Off+s.Len]
+		sources[i] = ext
+		inPieces[i] = lynx.Piece{Slot: uint32(i), Buffer: 0, SlotOff: 0, BufferOff: uint64(len(flatSrc)), Len: s.Len}
+		flatSrc = append(flatSrc, ext...)
+	}
+	flatDst := bytes.Repeat([]byte{0xEE}, 4096)
+	outPieces := []lynx.Piece{{Slot: 0, Buffer: 0, SlotOff: 0, BufferOff: 0, Len: 4096}}
+	if err := sched.RepairFlatAuth(flatSrc, inPieces, flatDst, outPieces, targetAuth, ws); err != nil {
+		t.Fatalf("RepairFlatAuth(LeafSha256): %v", err)
+	}
+	if !bytes.Equal(flatDst, shards[2]) {
+		t.Fatal("RepairFlatAuth recovered wrong bytes")
+	}
+
+	exactRanges := sched.Exact()
+	bothLeaves := make([]lynx.Leaf, 0, len(exactRanges)+1)
+	for _, ex := range exactRanges {
+		d, derr := plan.LeafDigest(shards[ex.Node][ex.Off:ex.Off+ex.Len], stripeID, gen, ex, ws)
+		if derr != nil {
+			t.Fatalf("LeafDigest helper: %v", derr)
+		}
+		bothLeaves = append(bothLeaves, lynx.Leaf{Generation: gen, Digest: d})
+	}
+	bothLeaves = append(bothLeaves, lynx.Leaf{Generation: gen, Digest: targetDigest})
+	bothAuth := &lynx.LeafAuth{
+		Scheme:     lynx.HelperAndTargetSha256,
+		StripeID:   stripeID,
+		Generation: gen,
+		Leaves:     bothLeaves,
+	}
+	out[0] = bytes.Repeat([]byte{0x55}, 4096)
+	if err := sched.RepairIntoAuth(sources, out, bothAuth, ws); err != nil {
+		t.Fatalf("RepairIntoAuth(HelperAndTargetSha256): %v", err)
+	}
+	if !bytes.Equal(out[0], shards[2]) {
+		t.Fatal("RepairIntoAuth recovered wrong bytes")
+	}
+
+	forgedLeaves := append([]lynx.Leaf(nil), bothLeaves...)
+	forgedLeaves[0].Digest[0] ^= 0x01
+	out[0] = bytes.Repeat([]byte{0xAA}, 4096)
+	err = sched.RepairIntoAuth(sources, out, &lynx.LeafAuth{
+		Scheme:     lynx.HelperAndTargetSha256,
+		StripeID:   stripeID,
+		Generation: gen,
+		Leaves:     forgedLeaves,
+	}, ws)
+	var lerr *lynx.Error
+	if !errors.As(err, &lerr) || lerr.Code != -18 {
+		t.Fatalf("forged helper leaf error = %v, want LYNX_INTEGRITY_FAILURE (-18)", err)
+	}
+	for _, b := range out[0] {
+		if b != 0xAA {
+			t.Fatal("forged helper rejection mutated caller output")
+		}
+	}
+
+	err = sched.RepairIntoAuth(sources, out, &lynx.LeafAuth{
+		Scheme:     lynx.LeafSha256,
+		StripeID:   stripeID,
+		Generation: gen - 1,
+		Leaves:     []lynx.Leaf{{Generation: gen, Digest: targetDigest}},
+	}, ws)
+	if !errors.As(err, &lerr) || lerr.Code != -18 {
+		t.Fatalf("future leaf generation error = %v, want LYNX_INTEGRITY_FAILURE (-18)", err)
+	}
+	for _, b := range out[0] {
+		if b != 0xAA {
+			t.Fatal("future leaf rejection mutated caller output")
+		}
+	}
+}

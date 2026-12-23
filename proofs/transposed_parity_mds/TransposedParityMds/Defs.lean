@@ -160,7 +160,7 @@ def mr3CosetCurve {F : Type*} [CommRing F] (b A f e η a t : F) (i : Fin 3) : F 
   else if i.val = 1 then t ^ 2 + b * t
   else A * t ^ 3 + f * t ^ 2 + (e + η * a) * t
 
-/-- Polynomial-basis `GF(2^8)` (`0x11D`, `X^8 + X^4 + X^3 + X + 1`) byte multiplication on `ℕ`
+/-- Polynomial-basis `GF(2^8)` (`0x11D`, `X^8 + X^4 + X^3 + X^2 + 1`) byte multiplication on `ℕ`
 labels `< 256` (`0x11D = 285`, reducing bit 8 by XOR with `0x1D = 29`). -/
 def gf256ByteMul0x11D (x y : ℕ) : ℕ :=
   let step (a : ℕ) : ℕ := if (a &&& 128) != 0 then ((a <<< 1) &&& 255) ^^^ 29 else (a <<< 1) &&& 255

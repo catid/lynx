@@ -326,8 +326,8 @@ a binary row with
 The extension generator $\theta$ occurs only in the final check layer.
 
 \paragraph{Deterministic packet supports.}
-The standard profile word is $\hex{574856334B303031}$, denoting
-\code{WHV3K001}. The initial SipHash-2-4 key words are the profile
+The standard profile word is $\hex{574856334B303032}$, denoting
+\code{WHV3K002}. The initial SipHash-2-4 key words are the profile
 and $\mathrm{seed}+2^{32}K$. Hash the integer ASCII domain words
 \code{WH3MSTR0} and \code{WH3MSTR1} to derive the master key.
 Under that key hash the paired domains
@@ -2746,10 +2746,13 @@ $F_{16}$&256&$\hex{0104}$&$\hex{0002}$\\
 Use the first applicable row. A geometry matching none is
 unsupported. The quadratic field is
 $F_8[u]/(u^2+u+\hex{20})$.
-Both active LRC profiles use one logical plane, linear layout,
+All three active MR-LRC profiles (\code{300}, \code{311}, and
+\code{312}) use one logical plane, linear or balanced circular
+group-interleaved layout (\code{LYNX\_LAYOUT\_CIRCULAR\_INTERLEAVED}),
 minimum stored shard size 64 bytes, and stored sizes divisible
 by 64. Profile~300 selects one- or two-byte symbols according
-to the table.
+to the table, whereas Profiles~311 and~312 use one-byte $F_8$
+arithmetic exclusively.
 
 Define
 \[
@@ -2768,23 +2771,26 @@ The global parity vector is the sum of the data columns
 $C_{g,i}$ times their symbols. The extra conjugacy class
 $\gamma^\ell$ supplies the global normalization matrix.
 
-\paragraph{Profile 301, normalized Cauchy.}
-The exact geometry constraints are
-\[
- 1\le\ell\le k,\quad1\le h\le4,\quad
- k+h+1\le256,\quad k+\ell+h\le256 .
-\]
-All arithmetic uses $F_8$ with one-byte symbols. The global
-coefficients are
+\paragraph{Profiles 311 and 312 ($F_8$ Exact-MR mother curves) and retired Cauchy Profile 301.}
+An earlier one-byte normalized Cauchy construction (historical
+Profile~301, retired in \code{LYNX\_2.0} and rejected fail-closed
+with \code{LYNX\_UNSUPPORTED}) assigned global coefficients
 \begin{equation}
  C_{a,j}=\frac{(k+a+1)(k\oplus j)}
                     {k\big((k+a+1)\oplus j\big)},
  \quad 0\le a<h,\quad0\le j<k,
  \label{eq:lrc301}
 \end{equation}
-where integer labels are first formed and then interpreted as
-byte-field elements. This yields optimal distance $h+2$ without
-a universal maximal-recoverability guarantee.
+achieving minimum distance $h+2$ without maximal recoverability.
+To eliminate non-MR excess-erasure rank drops while retaining
+one-byte $F_8$ arithmetic up to $h=3$, \code{LYNX\_2.0} replaces
+Profile~301 with two machine-checked $F_8$ Exact-MR mother curves:
+Profile~311 ($\ell=2$, $1\le h\le 3$, $2\le k\le 20$, punctuated/shortened
+from $(20,2,3)$ via involutory block-symmetric $[A,A;\,B,C;\,C,B]$
+global parity over $\GF(16)\subset F_8$) and Profile~312
+($\ell=3$, $1\le h\le 3$, $3\le k\le 21$, punctured/shortened from
+$(21,3,3)$ via index-2 hyperplane coset-sum exclusion preventing
+three-group $(1,1,1)$ tag cancellation).
 
 \paragraph{Authenticated reconstruction.}
 Let $W_{32}$ be SHA-256 of the canonical 64-byte wire descriptor.
@@ -2834,7 +2840,7 @@ status per job after cross-job overlap preflight. It does not
 establish an all-jobs-or-none durable transaction.
 
 \paragraph{Authenticated PMDS search.}
-For \code{LYNX\_EC\_AUTH\_PMDS}, the active Profile~300 requires
+For \code{LYNX\_EC\_AUTH\_PMDS}, the active MR-LRC Profiles~300, 311, and~312 require
 a full-stripe SHA-256 authentication descriptor. Write $S_e$ for
 known erasures and $E$ for unknown errors. The acceptance budget
 for a nonempty candidate error support is
@@ -2874,9 +2880,11 @@ coordinates. The global field system has at most four rows in
 the active profiles. The larger cost is streaming shard data.
 
 For $(10,2,4)$, one-thread cold 1 MiB single-data-loss rows in
-the Lynx shootout read five helpers, 1280 sectors and 5242880
-bytes for either active LRC. Measured CPU goodput is
-$73.6758$ GB/s for Profile~300 and $72.9317$ GB/s for Profile~301.
+the historical Lynx shootout archive read five helpers, 1280 sectors
+and 5242880 bytes ($73.6758$ GB/s for active Profile~300 vs.\
+$72.9317$ GB/s for archived pre-retirement Profile~301, superseded
+in \code{LYNX\_2.0} by active $(10,3,3)$ Profile~312 reading four
+helpers and 1024 sectors).
 For $(12,2,2)$ with 1 MiB shards, the integrity summary records
 a one-thread cold \code{AVX512\_GFNI} authenticated one-error
 VTC observation of 11637986 ns, within-radius recovery rate
@@ -2894,9 +2902,10 @@ not prohibit changes to designated diagnostic or scratch storage.
 
 A multi-rack object store can place local XOR groups within
 failure domains and global parities across domains. Profile~300
-supports every admissible excess-erasure pattern, while
-Profile~301 offers a one-byte arithmetic alternative when the
-distance guarantee is sufficient. A geographically distributed
+supports every admissible excess-erasure pattern up to $h=4$,
+while Profiles~311 and~312 provide one-byte $F_8$ Exact-MR
+alternatives up to $h=3$ (replacing retired distance-only
+Profile~301). A geographically distributed
 deployment can verify reconstructed objects against a separately
 protected generation manifest before promotion.
 
@@ -2935,7 +2944,7 @@ and all $h$ global parities has $h+1$ excess coordinates and is
 unrecoverable. Thus the distance is $h+2$.
 \end{proof}
 
-\begin{proposition}[Profile 301 distance and a non-MR witness]
+\begin{proposition}[Archived Profile 301 distance and non-MR retirement witness]
 The normalized Cauchy LRC has minimum distance $h+2$.
 For $(k,\ell,h)=(12,2,2)$ the erasure set
 $\{0,3,8,11\}$ has excess two but rank three in the
@@ -2983,10 +2992,11 @@ validated nonoverlap and an unchanged input snapshot.
 The general probe schedule, for example, does not provide the
 root-count guarantee at $e=b=6$, since $30>29$.
 Authentication can reject an incorrect candidate without making
-the locator complete. The selected Lean packages contain no
-advertised LRC300, LRC301, SHA-256, or VTC implementation theorem.
-The formal transposed-parity results do not extend automatically
-to these profiles.
+the locator complete. The \code{TransposedParityMds} Lean package formally verifies the
+one-byte $F_8$ MR-LRC mother curves for Profiles~311 and~312
+(\code{ByteMrLrc.lean}) and circular group-interleaved burst bounds
+(\code{LayoutBounds.lean}), whereas it contains no advertised
+Profile~300, SHA-256, or VTC implementation theorem.
 
 \subsection{Broad Parametric and Hardware Generalizations}
 
@@ -3048,6 +3058,8 @@ Moebius, Forney and degree tests\\
 Symbolic non-vacuity witnesses\\
 \code{TowerLchShardEc} & C23--C35 &13&
 Cauchy, updates, transforms, rank and solvers\\
+\code{TowerLchShardEc} & C36--C38 &3&
+Closed-form $\GF(16)$ multi-erasure trace repair and finrank cut bounds\\
 \code{TransposedParityMds} & L01--L06 &6&
 MDS, systematic encoding and determinant identities\\
 \code{TransposedParityMds} & L07--L10 &4&
@@ -3056,9 +3068,13 @@ Flat repair uniqueness and volumes\\
 Rack repair and remote error conditions\\
 \code{TransposedParityMds} & L17--L19 &3&
 Finite-field existence witnesses\\
+\code{TransposedParityMds} & L20--L23 &4&
+Byte-field $\GF(256)$ MR-LRC mother curves (Profiles 311 and 312)\\
+\code{TransposedParityMds} & L24--L26 &3&
+Circular-interleaved burst, Flat-T16 slot-rotation and Clay64 extent bounds\\
 \midrule
-\textbf{Native total}&&\textbf{72}&
-$18+35+19$ advertised declarations\\
+\textbf{Native total}&&\textbf{82}&
+$18+38+26$ advertised declarations\\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -3067,8 +3083,9 @@ The Wirehair package advertises 18 theorems and 17 public
 definitions (16 \code{def} declarations and one \code{abbrev}),
 accompanied by 18 constructive ground witnesses in
 \code{AxiomAudit.lean} and zero \code{native\_decide} dependencies.
-The Cheetah package advertises 35 theorems and provides 12 core
-definitions. The Lynx package advertises 19 theorems.
+The Cheetah package advertises 38 theorems and provides 12 core
+definitions. The Lynx package advertises 26 theorems and 23 public
+definitions.
 
 Each proof package contains \code{Challenge.lean},
 \code{Solution.lean}, the namespace implementation modules,

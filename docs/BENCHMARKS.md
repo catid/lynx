@@ -142,7 +142,7 @@ Sources: unified [`results/summary/`](../results/summary/) (`ISAL_AUTO` `512`-bi
 
 ![Wide-Stripe 64+16 Flat-T16 vs Cheetah RS and Leopard2](charts/lynx_wide64_vs_rs.png)
 
-![LRC300 and LRC301 Encode, Local Repair and Multi-Erasure Recovery](charts/lynx_lrc_performance.png)
+![MR-LRC Encode, Local Repair and Multi-Erasure Recovery](charts/lynx_lrc_performance.png)
 
 ![Multi-ISA Scaling Across 6 x86-64 ISAs at Uniform 256 KiB](charts/lynx_isa_scaling.png)
 

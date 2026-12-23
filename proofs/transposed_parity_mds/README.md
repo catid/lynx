@@ -8,7 +8,7 @@ submission to the [Palomar Registry](https://palomar-registry.org/) via
 [https://submit.palomar-registry.org/](https://submit.palomar-registry.org/).
 
 All `23` public definitions carry complete bodies (`0` definition `sorry`s), and all `26` advertised
-theorems in `Challenge.lean` (`910` physical lines, `49,852 B` / `48.68 KiB`)
+theorems in `Challenge.lean` (`910` physical lines, `49,854 B` / `48.69 KiB`)
 have complete symbolic proofs in `Solution.lean` (`TransposedParityMds/*`) using only the standard
 Lean axioms (`propext`, `Quot.sound`, `Classical.choice`) with zero `native_decide`.
 

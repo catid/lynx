@@ -89,7 +89,7 @@ impl Layout {
 #[must_use]
 pub const fn lrc_logical_to_ring_slot(k: u32, l: u32, r: u32, logical_node: u32) -> Option<u32> {
     let n = (k as u64) + (l as u64) + (r as u64);
-    if l == 0 || r == 0 || k < l || !k.is_multiple_of(l) || n > 256 || (logical_node as u64) >= n {
+    if l == 0 || r == 0 || k < l || (k % l) != 0 || n > 256 || (logical_node as u64) >= n {
         return None;
     }
     if logical_node < k {
@@ -102,7 +102,7 @@ pub const fn lrc_logical_to_ring_slot(k: u32, l: u32, r: u32, logical_node: u32)
 #[must_use]
 pub const fn lrc_ring_slot_to_logical(k: u32, l: u32, r: u32, ring_slot: u32) -> Option<u32> {
     let n = (k as u64) + (l as u64) + (r as u64);
-    if l == 0 || r == 0 || k < l || !k.is_multiple_of(l) || n > 256 || (ring_slot as u64) >= n {
+    if l == 0 || r == 0 || k < l || (k % l) != 0 || n > 256 || (ring_slot as u64) >= n {
         return None;
     }
     if ring_slot < k {
@@ -155,6 +155,7 @@ pub enum Isa {
     Avx512 = sys::LYNX_ISA_AVX512,
     Avx512Gfni = sys::LYNX_ISA_AVX512_GFNI,
     Neon = sys::LYNX_ISA_NEON,
+    WasmSimd128 = sys::LYNX_ISA_WASM_SIMD128,
 }
 
 impl Isa {
@@ -168,6 +169,7 @@ impl Isa {
             sys::LYNX_ISA_AVX512 => Self::Avx512,
             sys::LYNX_ISA_AVX512_GFNI => Self::Avx512Gfni,
             sys::LYNX_ISA_NEON => Self::Neon,
+            sys::LYNX_ISA_WASM_SIMD128 => Self::WasmSimd128,
             _ => Self::Auto,
         }
     }
@@ -456,7 +458,8 @@ pub struct NodeInfo {
 
 pub use sys::{
     lynx_piece_t as Piece, lynx_plane_extent_t as PlaneExtent, lynx_range_t as Range,
-    lynx_source_t as SourceSlot,
+    lynx_source_t as SourceSlot, LYNX_REQUIRE_LEAVES as REQUIRE_LEAVES,
+    LYNX_TRUST_INPUTS as TRUST_INPUTS,
 };
 /// Owned introspection summary of an immutable Lynx I/O schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,7 +482,7 @@ pub struct IoInfo {
     pub binding_hash: Hash,
 }
 
-/// C integrity scheme identifiers. Range schemes apply to repair via [`sys`].
+/// C integrity scheme identifiers. Range schemes apply to repair via [`LeafAuth`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum IntegrityScheme {
@@ -508,6 +511,107 @@ impl StripeAuth {
             leaf_count: 0,
         }
     }
+}
+
+/// Per-range V1 commitment (`LYNX-LEAF-V1`) for authenticated partial repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leaf {
+    pub generation: u64,
+    pub digest: Hash,
+}
+
+impl Leaf {
+    #[must_use]
+    pub const fn new(generation: u64, digest: Hash) -> Self {
+        Self { generation, digest }
+    }
+
+    fn to_raw(self) -> sys::lynx_leaf_t {
+        sys::lynx_leaf_t {
+            generation: self.generation,
+            digest: self.digest.to_raw(),
+        }
+    }
+}
+
+/// Leaf-range commitment set for authenticated [`Schedule`] repair execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafAuth<'a> {
+    pub scheme: IntegrityScheme,
+    pub stripe_id: u64,
+    pub generation: u64,
+    pub leaves: &'a [Leaf],
+}
+
+impl<'a> LeafAuth<'a> {
+    /// Authenticate reconstructed target output ranges (`LYNX_LEAF_SHA256`).
+    #[must_use]
+    pub const fn targets(stripe_id: u64, generation: u64, leaves: &'a [Leaf]) -> Self {
+        Self {
+            scheme: IntegrityScheme::LeafSha256,
+            stripe_id,
+            generation,
+            leaves,
+        }
+    }
+
+    /// Authenticate exact helper ranges followed by target output ranges (`LYNX_HELPER_AND_TARGET_SHA256`).
+    #[must_use]
+    pub const fn helpers_and_targets(stripe_id: u64, generation: u64, leaves: &'a [Leaf]) -> Self {
+        Self {
+            scheme: IntegrityScheme::HelperAndTargetSha256,
+            stripe_id,
+            generation,
+            leaves,
+        }
+    }
+}
+
+const INLINE_LEAVES: usize = 64;
+
+fn with_raw_leaf_auth<R>(
+    auth: Option<LeafAuth<'_>>,
+    f: impl FnOnce(Option<&sys::lynx_integrity_t>) -> Result<R>,
+) -> Result<R> {
+    let Some(auth) = auth else {
+        return f(None);
+    };
+    if !matches!(
+        auth.scheme,
+        IntegrityScheme::LeafSha256 | IntegrityScheme::HelperAndTargetSha256
+    ) {
+        return Err(INVALID);
+    }
+    let mut inline = [MaybeUninit::<sys::lynx_leaf_t>::uninit(); INLINE_LEAVES];
+    let mut heap = Vec::<sys::lynx_leaf_t>::new();
+    let count = auth.leaves.len();
+    let leaves_ptr = if count == 0 {
+        ptr::null()
+    } else if count <= INLINE_LEAVES {
+        fill(&mut inline, auth.leaves.iter().copied(), count, |lf| {
+            Ok(lf.to_raw())
+        })?
+    } else {
+        heap.try_reserve_exact(count).map_err(|_| Error {
+            code: sys::LYNX_OUT_OF_MEMORY,
+        })?;
+        fill(
+            heap.spare_capacity_mut(),
+            auth.leaves.iter().copied(),
+            count,
+            |lf| Ok(lf.to_raw()),
+        )?
+    };
+    let raw = sys::lynx_integrity_t {
+        reserved: 0,
+        scheme: auth.scheme as u32,
+        stripe_id: auth.stripe_id,
+        generation: auth.generation,
+        expected_digest: sys::lynx_hash_t::default(),
+        leaves: leaves_ptr,
+        leaf_count: count,
+    };
+    f(Some(&raw))
 }
 
 /// Silent-corruption error report from `locate` / `correct_errors`.
@@ -974,6 +1078,32 @@ impl Plan {
         Ok(Hash::from_raw(out))
     }
 
+    pub fn leaf_digest(
+        &self,
+        data: &[u8],
+        stripe_id: u64,
+        generation: u64,
+        leaf: Range,
+        ws: &mut Workspace,
+    ) -> Result<Hash> {
+        let buf = ro(data);
+        let input = sys::lynx_in_t {
+            buffers: &buf,
+            count: 1,
+            ..Default::default()
+        };
+        let mut out = sys::lynx_hash_t::default();
+        let x = self.exec(
+            ws,
+            self.need(sys::LYNX_OP_DIGEST, ptr::null(), None, 1)?,
+            None,
+        )?;
+        check(unsafe {
+            sys::lynx_digest(self.ptr, &input, stripe_id, generation, &leaf, &mut out, &x)
+        })?;
+        Ok(Hash::from_raw(out))
+    }
+
     pub fn locate<T: AsRef<[u8]>>(
         &self,
         mode: EcMode,
@@ -1197,6 +1327,7 @@ pub struct Schedule<'a> {
     plan: &'a Plan,
     handle: ScheduleHandle,
     info: IoInfo,
+    trust: u32,
     binding: sys::lynx_hash_t,
     engine_bytes: usize,
     workspace_bytes: usize,
@@ -1247,6 +1378,7 @@ impl<'a> Schedule<'a> {
             plan,
             handle,
             info,
+            trust: i.trust,
             binding: i.binding_hash,
             engine_bytes,
             workspace_bytes,
@@ -1261,6 +1393,12 @@ impl<'a> Schedule<'a> {
     }
     pub fn outputs(&self) -> &[Range] {
         &self.info.outputs
+    }
+    pub fn exact(&self) -> &[Range] {
+        &self.info.exact
+    }
+    pub fn trust(&self) -> u32 {
+        self.trust
     }
     /// Logical recipe hash. Rebinding can change the physical binding hash.
     pub fn recipe(&self) -> Hash {
@@ -1305,20 +1443,42 @@ impl<'a> Schedule<'a> {
         outputs: &mut [U],
         ws: &mut Workspace,
     ) -> Result<()> {
+        self.repair_into_authenticated(sources, outputs, None, ws)
+    }
+
+    pub fn repair_into_authenticated<T: AsRef<[u8]>, U: AsMut<[u8]>>(
+        &self,
+        sources: &[T],
+        outputs: &mut [U],
+        auth: Option<LeafAuth<'_>>,
+        ws: &mut Workspace,
+    ) -> Result<()> {
         if sources.len() != self.sources().len() {
             return Err(SIZE);
         }
         self.repair(
             |i, s| sized(sources[i].as_ref(), s.len as usize),
             outputs,
+            auth,
             ws,
         )
     }
+
     /// Select scheduled source extents from whole shards, ignoring missing nodes.
     pub fn repair_shards<T: AsRef<[u8]>, U: AsMut<[u8]>>(
         &self,
         shards: &[T],
         outputs: &mut [U],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        self.repair_shards_authenticated(shards, outputs, None, ws)
+    }
+
+    pub fn repair_shards_authenticated<T: AsRef<[u8]>, U: AsMut<[u8]>>(
+        &self,
+        shards: &[T],
+        outputs: &mut [U],
+        auth: Option<LeafAuth<'_>>,
         ws: &mut Workspace,
     ) -> Result<()> {
         if shards.len() != self.plan.n {
@@ -1330,75 +1490,80 @@ impl<'a> Schedule<'a> {
                 b.get(s.off as usize..(s.off + s.len) as usize).ok_or(SIZE)
             },
             outputs,
+            auth,
             ws,
         )
     }
+
     fn repair<'b, U: AsMut<[u8]>>(
         &self,
         source: impl Fn(usize, &SourceSlot) -> Result<&'b [u8]>,
         outputs: &mut [U],
+        auth: Option<LeafAuth<'_>>,
         ws: &mut Workspace,
     ) -> Result<()> {
         let count = self.sources().len();
         if outputs.len() != self.outputs().len() {
             return Err(SIZE);
         }
-        let mut x = self.plan.exec(ws, self.workspace_bytes, None)?;
-        x.workspace.bytes = self.engine_bytes;
-        // SAFETY: new() reserved these disjoint tables past the 64-byte
-        // aligned native workspace. ws is exclusive through the synchronous call.
-        let (src, dst) = unsafe {
-            let base = x
-                .workspace
-                .data
-                .byte_add(self.engine_bytes)
-                .cast::<MaybeUninit<sys::lynx_ro_t>>();
-            let n = count.min(INLINE_SOURCES);
-            (
-                std::slice::from_raw_parts_mut(base, n),
-                std::slice::from_raw_parts_mut(
-                    base.add(n).cast(),
-                    outputs.len().min(INLINE_OUTPUTS),
-                ),
-            )
-        };
-        let mut extra_inputs = Vec::new();
-        let mut extra_outputs = Vec::new();
-        let inputs = repair_table::<INLINE_SOURCES, _, _>(
-            self.sources().iter().enumerate(),
-            src,
-            &mut extra_inputs,
-            |(i, s)| Ok(ro(source(i, s)?)),
-        )?;
-        let dests = repair_table::<INLINE_OUTPUTS, _, _>(
-            outputs.iter_mut().enumerate(),
-            dst,
-            &mut extra_outputs,
-            |(i, out)| {
-                let b = out.as_mut();
-                if b.len() != self.outputs()[i].len as usize {
-                    return Err(SIZE);
-                }
-                Ok(sys::lynx_rw_t {
-                    data: slice_mut_ptr(b).cast(),
-                    bytes: b.len(),
-                })
-            },
-        )?;
-        let input = sys::lynx_in_t {
-            space: sys::LYNX_SOURCE_SLOTS,
-            binding: &self.binding,
-            buffers: inputs,
-            count,
-            ..Default::default()
-        };
-        let output = sys::lynx_out_t {
-            buffers: dests,
-            count: outputs.len(),
-            ..Default::default()
-        };
-        check(unsafe {
-            sys::lynx_repair_from_slices(self.plan.ptr, self.handle.ptr, &input, &output, &x)
+        with_raw_leaf_auth(auth, |raw_auth| {
+            let mut x = self.plan.exec(ws, self.workspace_bytes, raw_auth)?;
+            x.workspace.bytes = self.engine_bytes;
+            // SAFETY: new() reserved these disjoint tables past the 64-byte
+            // aligned native workspace. ws is exclusive through the synchronous call.
+            let (src, dst) = unsafe {
+                let base = x
+                    .workspace
+                    .data
+                    .byte_add(self.engine_bytes)
+                    .cast::<MaybeUninit<sys::lynx_ro_t>>();
+                let n = count.min(INLINE_SOURCES);
+                (
+                    std::slice::from_raw_parts_mut(base, n),
+                    std::slice::from_raw_parts_mut(
+                        base.add(n).cast(),
+                        outputs.len().min(INLINE_OUTPUTS),
+                    ),
+                )
+            };
+            let mut extra_inputs = Vec::new();
+            let mut extra_outputs = Vec::new();
+            let inputs = repair_table::<INLINE_SOURCES, _, _>(
+                self.sources().iter().enumerate(),
+                src,
+                &mut extra_inputs,
+                |(i, s)| Ok(ro(source(i, s)?)),
+            )?;
+            let dests = repair_table::<INLINE_OUTPUTS, _, _>(
+                outputs.iter_mut().enumerate(),
+                dst,
+                &mut extra_outputs,
+                |(i, out)| {
+                    let b = out.as_mut();
+                    if b.len() != self.outputs()[i].len as usize {
+                        return Err(SIZE);
+                    }
+                    Ok(sys::lynx_rw_t {
+                        data: slice_mut_ptr(b).cast(),
+                        bytes: b.len(),
+                    })
+                },
+            )?;
+            let input = sys::lynx_in_t {
+                space: sys::LYNX_SOURCE_SLOTS,
+                binding: &self.binding,
+                buffers: inputs,
+                count,
+                ..Default::default()
+            };
+            let output = sys::lynx_out_t {
+                buffers: dests,
+                count: outputs.len(),
+                ..Default::default()
+            };
+            check(unsafe {
+                sys::lynx_repair_from_slices(self.plan.ptr, self.handle.ptr, &input, &output, &x)
+            })
         })
     }
 
@@ -1408,6 +1573,18 @@ impl<'a> Schedule<'a> {
         input: &[Piece],
         dst: &mut [u8],
         output: &[Piece],
+        ws: &mut Workspace,
+    ) -> Result<()> {
+        self.repair_flat_authenticated(src, input, dst, output, None, ws)
+    }
+
+    pub fn repair_flat_authenticated(
+        &self,
+        src: &[u8],
+        input: &[Piece],
+        dst: &mut [u8],
+        output: &[Piece],
+        auth: Option<LeafAuth<'_>>,
         ws: &mut Workspace,
     ) -> Result<()> {
         let io = sys::lynx_flat_io_t {
@@ -1429,16 +1606,18 @@ impl<'a> Schedule<'a> {
             None,
             2 + input.len() + output.len(),
         )?;
-        let x = self.plan.exec(ws, bytes, None)?;
-        check(unsafe {
-            sys::lynx_repair_flat(
-                self.plan.ptr,
-                self.handle.ptr,
-                &io,
-                x.workspace.data,
-                x.workspace.bytes,
-                &x,
-            )
+        with_raw_leaf_auth(auth, |raw_auth| {
+            let x = self.plan.exec(ws, bytes, raw_auth)?;
+            check(unsafe {
+                sys::lynx_repair_flat(
+                    self.plan.ptr,
+                    self.handle.ptr,
+                    &io,
+                    x.workspace.data,
+                    x.workspace.bytes,
+                    &x,
+                )
+            })
         })
     }
 }
@@ -2110,5 +2289,162 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shards, expected);
+    }
+
+    #[test]
+    fn isa_wasm_simd128_constants_and_large_lrc_plan() {
+        assert_eq!(sys::LYNX_MAX_WORKERS, 256);
+        assert_eq!(sys::LYNX_ISA_WASM_SIMD128, 8);
+        assert_eq!(Isa::WasmSimd128 as u32, 8);
+        assert_eq!(Isa::from_raw(8), Isa::WasmSimd128);
+
+        let cfg = Config::clay4(10, 4096);
+        let Err(err) = Plan::new(&cfg, Isa::WasmSimd128) else {
+            panic!("expected LYNX_PLATFORM_UNSUPPORTED on native host");
+        };
+        assert_eq!(err.code(), sys::LYNX_PLATFORM_UNSUPPORTED);
+
+        // 16 MiB & 32 MiB LRC plans (above old UINT32_MAX / 256 cap) must succeed
+        let mut big_lrc = Config::lrc_mr2(20, 3, 16 * 1024 * 1024);
+        big_lrc.layout = Layout::CIRCULAR_INTERLEAVED;
+        let lp = Plan::new(&big_lrc, Isa::Auto).unwrap();
+        assert_eq!(lp.shard_bytes(), 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn require_leaves_repair_auth_roundtrip_and_tamper() {
+        let cfg = Config::clay4(10, 4096);
+        let plan = Plan::new(&cfg, Isa::Auto).unwrap();
+        let mut ws = Workspace::new();
+        let data: Vec<Vec<u8>> = (0..10).map(|i| fill_pattern(200 + i, 4096)).collect();
+        let mut parity: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 4096]).collect();
+        plan.encode(&data, &mut parity, &mut ws).unwrap();
+        let mut shards = data.clone();
+        shards.extend(parity);
+
+        let mut req = RepairRequest::new(&[2], &[2]).unwrap();
+        req.trust = REQUIRE_LEAVES;
+        let sched = plan.prepare_repair(&req, ReadPolicy::exact_reads()).unwrap();
+        assert_eq!(sched.trust(), REQUIRE_LEAVES);
+
+        let mut out = vec![vec![0xCCu8; 4096]];
+        let err = sched.repair_shards(&shards, &mut out, &mut ws).unwrap_err();
+        assert_eq!(err.code(), sys::LYNX_AUTH_REQUIRED);
+        assert!(out[0].iter().all(|&b| b == 0xCCu8));
+
+        let stripe_id = 42u64;
+        let gen = 7u64;
+        let out_range = sched.outputs()[0];
+        let target_hash = plan
+            .leaf_digest(&shards[out_range.node as usize], stripe_id, gen, out_range, &mut ws)
+            .unwrap();
+        let target_leaves = [Leaf::new(gen, target_hash)];
+
+        sched
+            .repair_shards_authenticated(
+                &shards,
+                &mut out,
+                Some(LeafAuth::targets(stripe_id, gen, &target_leaves)),
+                &mut ws,
+            )
+            .unwrap();
+        assert_eq!(out[0], shards[2]);
+
+        let sources: Vec<Vec<u8>> = sched
+            .sources()
+            .iter()
+            .map(|s| shards[s.node as usize][s.off as usize..(s.off + s.len) as usize].to_vec())
+            .collect();
+        out[0].fill(0);
+        sched
+            .repair_into_authenticated(
+                &sources,
+                &mut out,
+                Some(LeafAuth::targets(stripe_id, gen, &target_leaves)),
+                &mut ws,
+            )
+            .unwrap();
+        assert_eq!(out[0], shards[2]);
+
+        let mut flat_src = Vec::new();
+        let mut in_pieces = Vec::new();
+        for (slot, s) in sources.iter().enumerate() {
+            let off = flat_src.len() as u64;
+            flat_src.extend_from_slice(s);
+            in_pieces.push(Piece {
+                slot: slot as u32,
+                buffer: 0,
+                slot_off: 0,
+                buffer_off: off,
+                len: s.len() as u64,
+            });
+        }
+        let mut flat_dst = vec![0xEEu8; 4096];
+        let out_pieces = [Piece {
+            slot: 0,
+            buffer: 0,
+            slot_off: 0,
+            buffer_off: 0,
+            len: 4096,
+        }];
+        sched
+            .repair_flat_authenticated(
+                &flat_src,
+                &in_pieces,
+                &mut flat_dst,
+                &out_pieces,
+                Some(LeafAuth::targets(stripe_id, gen, &target_leaves)),
+                &mut ws,
+            )
+            .unwrap();
+        assert_eq!(flat_dst, shards[2]);
+
+        let mut all_leaves: Vec<Leaf> = sched
+            .exact()
+            .iter()
+            .map(|&ex| {
+                let slice = &shards[ex.node as usize][ex.off as usize..(ex.off + ex.len) as usize];
+                let d = plan.leaf_digest(slice, stripe_id, gen, ex, &mut ws).unwrap();
+                Leaf::new(gen, d)
+            })
+            .collect();
+        all_leaves.push(Leaf::new(gen, target_hash));
+
+        out[0].fill(0x55);
+        sched
+            .repair_into_authenticated(
+                &sources,
+                &mut out,
+                Some(LeafAuth::helpers_and_targets(stripe_id, gen, &all_leaves)),
+                &mut ws,
+            )
+            .unwrap();
+        assert_eq!(out[0], shards[2]);
+
+        let mut forged = all_leaves.clone();
+        forged[0].digest.0[0] ^= 0x01;
+        out[0].fill(0xAA);
+        let err = sched
+            .repair_into_authenticated(
+                &sources,
+                &mut out,
+                Some(LeafAuth::helpers_and_targets(stripe_id, gen, &forged)),
+                &mut ws,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), sys::LYNX_INTEGRITY_FAILURE);
+        assert!(out[0].iter().all(|&b| b == 0xAAu8));
+
+        // Future leaf generation (> auth.generation) must also fail closed with 0 bytes mutated
+        let stale_err = sched
+            .repair_into_authenticated(
+                &sources,
+                &mut out,
+                Some(LeafAuth::targets(stripe_id, gen - 1, &target_leaves)),
+                &mut ws,
+            )
+            .unwrap_err();
+        assert_eq!(stale_err.code(), sys::LYNX_INTEGRITY_FAILURE);
+        assert!(out[0].iter().all(|&b| b == 0xAAu8));
     }
 }

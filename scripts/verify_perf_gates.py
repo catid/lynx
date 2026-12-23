@@ -187,18 +187,27 @@ SUMMARY_MATCH_KEY_COLS: Tuple[str, ...] = (
     "baseline_config_id",
 )
 
-CANONICAL_8_CONTENDERS: Tuple[Tuple[str, str], ...] = (
-    # Clay (2) — Profile 101 (LYNX_CLAY_SHARED16)
+CANONICAL_PINNED_6_CONTENDERS: Tuple[Tuple[str, str], ...] = (
+    # Clay (2) — Profile 101 (LYNX_PROFILE_CLAY_SHARED16)
     ("10+4", "lynx_clay101_shared16"),
     ("16+4", "lynx_clay101_shared16"),
     # Cyclic / Transposed-Parity MDS (1) — Profile 230 (LYNX_PROFILE_TRANSPOSE_FLAT_T16)
     ("64+16", "lynx_cyc230_flat_t16"),
-    # LRC (5) — Profiles 300 (LYNX_LRC_MR_SUMRANK) & 301 (LYNX_LRC_CAUCHY_OPT_DIST)
+    # LRC (3) — Profile 300 (LYNX_PROFILE_LRC_MR_SUMRANK)
     ("(12,2,2)", "lrc300_mr_sumrank"),
-    ("(12,2,2)", "lrc301_cauchy_opt_dist"),
     ("(16,2,4)", "lrc300_mr_sumrank"),
-    ("(16,2,4)", "lrc301_cauchy_opt_dist"),
     ("(32,4,4)", "lrc300_mr_sumrank"),
+)
+
+WAVE6_ACTIVE_MR_LRC_CONTENDERS: Tuple[Tuple[str, str], ...] = (
+    # Active GF(2^8) Exact-MR LRC Profiles 311 & 312 (replacing retired non-MR LRC301)
+    ("(12,2,2)", "lrc311_mr2_gf8"),
+    ("(20,2,3)", "lrc311_mr2_gf8"),
+    ("(21,3,3)", "lrc312_mr3_gf8"),
+)
+
+CANONICAL_9_CONTENDERS: Tuple[Tuple[str, str], ...] = (
+    CANONICAL_PINNED_6_CONTENDERS + WAVE6_ACTIVE_MR_LRC_CONTENDERS
 )
 
 REQUIRED_EXTERNAL_COMPETITOR_CODECS: Tuple[str, ...] = (
@@ -322,6 +331,7 @@ ARCHIVED_ARENA_VARIANTS: Set[str] = {
     "lynx_cyc211_f2_255",
     "lynx_cyc212_f2_257",
     "lynx_cyc213_f2_4369",
+    "lrc301_cauchy_opt_dist",
     "lrc305_h3_certified",
     "lrc308_h4_orbit_1b",
     "lrc309_h4_shift4_a4",
@@ -445,9 +455,12 @@ SHOOTOUT_10PLUS6_COLS: List[str] = [
 ]
 SHOOTOUT_10PLUS6_CACHE_MODES: Tuple[str, ...] = ("warm", "cold")
 SHOOTOUT_10PLUS6_SIZES: Tuple[int, ...] = (32768, 65536, 262144, 1048576)
+SHOOTOUT_10PLUS6_ARCHIVED_CONTENDERS: FrozenSet[str] = frozenset({
+    "lynx_lrc301_10_2_4",
+})
 SHOOTOUT_10PLUS6_INCUMBENT_OPS: Dict[str, Tuple[str, ...]] = {
     "lynx_lrc300_10_2_4": ("encode", "repair_1loss_data", "decode_5loss", "decode_6loss_split"),
-    "lynx_lrc301_10_2_4": ("encode", "repair_1loss_data", "decode_5loss", "decode_6loss_split"),
+    "lynx_lrc312_10_3_3": ("encode", "repair_1loss_data", "decode_5loss", "decode_6loss_split"),
     "cheetah_direct_rs_(10+6)": ("encode", "repair_1loss_data", "decode_5loss", "decode_6loss_split"),
     "cheetah_auto_rs_(10+6)": ("encode", "repair_1loss_data", "decode_5loss", "decode_6loss_split"),
     "isal_rs_unchunked_(10+6)": ("encode", "repair_1loss_data", "decode_5loss", "decode_6loss_split"),
@@ -472,7 +485,7 @@ SHOOTOUT_10PLUS6_FULL_CANDIDATE_OPS: Dict[str, Tuple[str, ...]] = {
         "encode", "repair_1loss_data", "repair_2loss",
         "decode_5loss", "decode_6loss_split", "decode_6loss_cyclic",
     ),
-    "lynx_lrc301_10_2_4": (
+    "lynx_lrc312_10_3_3": (
         "encode", "repair_1loss_data", "repair_2loss",
         "decode_5loss", "decode_6loss_split", "decode_6loss_cyclic",
     ),
@@ -3294,12 +3307,34 @@ def compare_results_dirs(
     compared_cells = 0
     red_cells: List[str] = []
 
+    base_has_wave6_lrc = any(
+        r.get("codec_id") == "lynx" and r.get("adapter_variant") in ("lrc311_mr2_gf8", "lrc312_mr3_gf8")
+        for tbl in base_summary_tables.values()
+        for r in tbl.values()
+    )
+    cand_has_wave6_lrc = any(
+        r.get("codec_id") == "lynx" and r.get("adapter_variant") in ("lrc311_mr2_gf8", "lrc312_mr3_gf8")
+        for tbl in cand_summary_tables.values()
+        for r in tbl.values()
+    )
+    cand_has_legacy_301 = any(
+        r.get("codec_id") == "lynx" and r.get("adapter_variant") == "lrc301_cauchy_opt_dist"
+        for tbl in cand_summary_tables.values()
+        for r in tbl.values()
+    )
+    req_base_contenders = CANONICAL_9_CONTENDERS if base_has_wave6_lrc else CANONICAL_PINNED_6_CONTENDERS
+    req_cand_contenders = (
+        CANONICAL_9_CONTENDERS
+        if (cand_has_wave6_lrc or (vfs is None and not cand_has_legacy_301))
+        else CANONICAL_PINNED_6_CONTENDERS
+    )
+
     for axis_fn in sorted(SUMMARY_AXIS_TAIL_COLS.keys()):
         axis_compared = 0
         b_sum = base_summary_tables.get(axis_fn, {})
         c_sum = cand_summary_tables.get(axis_fn, {})
 
-        # Independently enforce all 8/8 canonical 4-winner contenders on EVERY axis in BOTH baseline and candidate!
+        # Independently enforce all active canonical contenders on EVERY axis in BOTH baseline and candidate!
         base_axis_contenders = {
             (r.get("geometry", ""), r.get("adapter_variant", ""))
             for r in b_sum.values()
@@ -3310,17 +3345,17 @@ def compare_results_dirs(
             for r in c_sum.values()
             if r.get("codec_id") == "lynx" and r.get("status") == "OK" and not _is_archived_arena_row(r)
         }
-        miss_base = [c for c in CANONICAL_8_CONTENDERS if c not in base_axis_contenders]
-        miss_cand = [c for c in CANONICAL_8_CONTENDERS if c not in cand_axis_contenders]
+        miss_base = [c for c in req_base_contenders if c not in base_axis_contenders]
+        miss_cand = [c for c in req_cand_contenders if c not in cand_axis_contenders]
         if miss_base:
             errors.append(
-                f"[baseline/summary/{axis_fn}] Incomplete baseline matrix — missing {len(miss_base)}/8 "
-                "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_base[:8])
+                f"[baseline/summary/{axis_fn}] Incomplete baseline matrix — missing {len(miss_base)}/{len(req_base_contenders)} "
+                "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_base[:9])
             )
         if miss_cand:
             errors.append(
-                f"[candidate/summary/{axis_fn}] Incomplete candidate matrix — missing {len(miss_cand)}/8 "
-                "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_cand[:8])
+                f"[candidate/summary/{axis_fn}] Incomplete candidate matrix — missing {len(miss_cand)}/{len(req_cand_contenders)} "
+                "canonical contenders: " + ", ".join(f"{g}:{v}" for g, v in miss_cand[:9])
             )
 
         # Require both cold_dram and warm_cache regimes on Axes 2, 5, and 7 on BOTH sides.
@@ -3534,9 +3569,9 @@ def compare_results_dirs(
                     allow_unanchored_new_op=False,
                 )
 
-        if axis_compared < len(CANONICAL_8_CONTENDERS):
+        if axis_compared < len(CANONICAL_PINNED_6_CONTENDERS):
             errors.append(
-                f"[{axis_fn}] Insufficient matched OK comparisons ({axis_compared} < {len(CANONICAL_8_CONTENDERS)})"
+                f"[{axis_fn}] Insufficient matched OK comparisons ({axis_compared} < {len(CANONICAL_PINNED_6_CONTENDERS)})"
             )
 
     errors.extend(red_cells)
@@ -3622,11 +3657,15 @@ def _load_shootout_10plus6_csv(
             )
             continue
         # Information-theoretic / cut-set physical lower bounds on helpers, bytes_read & 4 KiB sectors.
-        is_lrc_cont = cont in ("lynx_lrc300_10_2_4", "lynx_lrc301_10_2_4")
+        is_lrc_2grp = cont in ("lynx_lrc300_10_2_4", "lynx_lrc301_10_2_4")
+        is_lrc_3grp = cont == "lynx_lrc312_10_3_3"
         is_r6_cont = cont in SHOOTOUT_10PLUS6_CLAY_R6_CONTENDERS
-        if is_lrc_cont and op == "repair_1loss_data":
+        if is_lrc_2grp and op == "repair_1loss_data":
             min_helpers = 5
             min_logical_b = 5 * s_b
+        elif is_lrc_3grp and op == "repair_1loss_data":
+            min_helpers = 4
+            min_logical_b = 4 * s_b
         elif is_r6_cont and (op == "repair_1loss_data" or (op == "repair_1loss_par" and cont == "lynx_shared16_r6_10_6")):
             # Dimakis MSR cut-set lower bound for (n=16, k=10, d<=15): d/(d-k+1)*S = 2.5*S
             min_helpers = 10
@@ -3736,6 +3775,11 @@ def compare_shootout_10plus6_csv(
         for cont, ops in SHOOTOUT_10PLUS6_FULL_CANDIDATE_OPS.items()
         for op in ops
     }
+    base_has_legacy_301_only = (
+        baseline_csv is not None
+        and any(k[3] in SHOOTOUT_10PLUS6_ARCHIVED_CONTENDERS for k in base_rows)
+        and not any(k[3] == "lynx_lrc312_10_3_3" for k in base_rows)
+    )
     for cmode in SHOOTOUT_10PLUS6_CACHE_MODES:
         for s_b in SHOOTOUT_10PLUS6_SIZES:
             for cont, req_ops in SHOOTOUT_10PLUS6_INCUMBENT_OPS.items():
@@ -3743,8 +3787,10 @@ def compare_shootout_10plus6_csv(
                     key = (cmode, s_b, op, cont)
                     if key not in cand_rows:
                         errors.append(f"[shootout_candidate] Missing incumbent cell {cmode}/S={s_b}/{op}/{cont}")
-                    if baseline_csv is not None and key not in base_rows:
-                        errors.append(f"[shootout_baseline] Missing pinned incumbent cell {cmode}/S={s_b}/{op}/{cont}")
+                    if baseline_csv is not None:
+                        base_cont = "lynx_lrc301_10_2_4" if (base_has_legacy_301_only and cont == "lynx_lrc312_10_3_3") else cont
+                        if (cmode, s_b, op, base_cont) not in base_rows:
+                            errors.append(f"[shootout_baseline] Missing pinned incumbent cell {cmode}/S={s_b}/{op}/{base_cont}")
     for extra_key in sorted(set(cand_rows) - expected_full_keys):
         cmode, s_b, op, cont = extra_key
         errors.append(
@@ -3923,8 +3969,10 @@ def compare_shootout_10plus6_csv(
         min_ratio = 1.0 - (max_noise_pct / 100.0)
         max_lat_ratio = 1.0 + (max_noise_pct / 100.0)
         for key, brow in sorted(base_rows.items()):
-            crow = cand_rows.get(key)
             cmode, s_b, op, cont = key
+            if cont in SHOOTOUT_10PLUS6_ARCHIVED_CONTENDERS:
+                continue
+            crow = cand_rows.get(key)
             lbl = f"[shootout_diff] {cmode}/S={s_b}/{op}/{cont}"
             if crow is None:
                 errors.append(f"{lbl} | DELETED baseline row missing from candidate shootout CSV")
@@ -4340,9 +4388,9 @@ def run_self_test() -> int:
             if k.startswith(base_dir + "/"):
                 vfs[cand_dir + k[len(base_dir):]] = v
 
-        # 0. Clean full 6,586-OK-cell pruned 4-winner + 6-competitor pass across all 10 CSVs.
+        # 0. Clean full 4,978-OK-cell pruned active-winner (retired LRC301 excluded) + 6-competitor pass across all 10 CSVs.
         errs, cnt = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs)
-        _expect(not errs and cnt == 6586, "0 clean 6586", (errs[:5], cnt))
+        _expect(not errs and cnt == 4978, "0 clean 4978", (errs[:5], cnt))
 
         # 1a. Header-only baseline CSVs -> must fail closed.
         vfs_hdr = dict(vfs)
@@ -4390,7 +4438,7 @@ def run_self_test() -> int:
         vfs_del_both[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
         vfs_del_both[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = trimmed_ax2
         errs_db, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_del_both)
-        _expect(any("missing 1/6589 pinned scenarios" in e for e in errs_db), "1f identical deletion both sides", errs_db)
+        _expect(any("missing 1/4981 pinned scenarios" in e for e in errs_db), "1f identical deletion both sides", errs_db)
 
         # 2a..2f: D4GK-P0-02, D5-P0-02, D6-P0-01, D5-P1-01 incumbent checks.
         ax2_b_lines = vfs[f"{base_dir}/summary/axis2_rebuild_walltime_summary.csv"].splitlines()
@@ -4572,6 +4620,18 @@ def run_self_test() -> int:
             any("Missing mandatory external OSS competitor OK rows: less_fast26" in e for e in errs_mext),
             "5b missing external OSS competitor fails",
             errs_mext,
+        )
+
+        # 5c: Partial Wave-6 MR-LRC candidate (contains lrc311_mr2_gf8 without lrc312_mr3_gf8) -> FAIL CLOSED
+        vfs_part_w6 = dict(vfs)
+        ax4_lines = vfs[f"{cand_dir}/summary/axis4_overwrite_summary.csv"].splitlines()
+        w6_dup = next(ln.replace("lrc300_mr_sumrank", "lrc311_mr2_gf8") for ln in ax4_lines if "(12,2,2)" in ln and "lrc300_mr_sumrank" in ln)
+        vfs_part_w6[f"{cand_dir}/summary/axis4_overwrite_summary.csv"] = "\n".join(ax4_lines + [w6_dup]) + "\n"
+        errs_pw6, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_part_w6)
+        _expect(
+            any("canonical contenders" in e and "lrc312_mr3_gf8" in e for e in errs_pw6),
+            "5c partial Wave-6 MR-LRC candidate missing lrc312_mr3_gf8 fails closed",
+            errs_pw6,
         )
 
         # 6a..6e: Axis 1 higher-is-better 4k_cut polarity & lower-is-better bytes/extents 0%-tol + incumbent checks.
@@ -4979,7 +5039,7 @@ def run_self_test() -> int:
             "\n".join(ax2_b_lines + [archived_base_row]) + "\n"
         )
         errs_29_4, cnt_29_4 = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_29_to_4)
-        _expect(not errs_29_4 and cnt_29_4 == 6586, "12a 29-arena base -> pruned 4-winner cand passes", (errs_29_4, cnt_29_4))
+        _expect(not errs_29_4 and cnt_29_4 == 4978, "12a 29-arena base -> pruned active-winner cand passes", (errs_29_4, cnt_29_4))
 
         smuggled_cand_row = sample_16_4.replace("lynx_clay101_shared16", "lrc1009_scalar_64_8_8")
         vfs_smuggle = dict(vfs)
@@ -4991,6 +5051,17 @@ def run_self_test() -> int:
             any("Archived Arena challenger 'lrc1009_scalar_64_8_8' prohibited on pruned main" in e for e in errs_smug),
             "12b smuggled archived challenger in candidate fails",
             errs_smug,
+        )
+        smuggled_301_row = sample_16_4.replace("lynx_clay101_shared16", "lrc301_cauchy_opt_dist")
+        vfs_smuggle_301 = dict(vfs)
+        vfs_smuggle_301[f"{cand_dir}/summary/axis2_rebuild_walltime_summary.csv"] = (
+            "\n".join(ax2_c_lines + [smuggled_301_row]) + "\n"
+        )
+        errs_smug_301, _ = compare_results_dirs(base_dir, cand_dir, max_noise_pct=5.0, vfs=vfs_smuggle_301)
+        _expect(
+            any("Archived Arena challenger 'lrc301_cauchy_opt_dist' prohibited on pruned main" in e for e in errs_smug_301),
+            "12b2 smuggled retired lrc301_cauchy_opt_dist in candidate fails",
+            errs_smug_301,
         )
 
         _build_synthetic_repo_vfs(vfs, "/vfs/repo_ret_arena", inject_retired_arena=True)
@@ -5135,7 +5206,8 @@ def run_self_test() -> int:
                 cold_scale = 0.25 if cmode == "cold" else 1.0
                 for s_b in SHOOTOUT_10PLUS6_SIZES:
                     rs_sec = 10 * (s_b // 4096)
-                    lrc_sec = 5 * (s_b // 4096)
+                    lrc2_sec = 5 * (s_b // 4096)
+                    lrc3_sec = 4 * (s_b // 4096)
                     inc_map = (
                         SHOOTOUT_10PLUS6_INCUMBENT_OPS
                         if (not include_clay_r6 or subset_312)
@@ -5143,11 +5215,12 @@ def run_self_test() -> int:
                     )
                     for cont, ops in inc_map.items():
                         is_lrc = cont.startswith("lynx_lrc")
+                        is_lrc3 = cont == "lynx_lrc312_10_3_3"
                         is_isal = cont.startswith("isal_rs")
                         base_gbs = 45.0 if is_isal else (60.0 if is_lrc else 55.0)
                         for op in ops:
-                            h = 5 if (is_lrc and op == "repair_1loss_data") else 10
-                            sec = lrc_sec if (is_lrc and op == "repair_1loss_data") else rs_sec
+                            h = (4 if is_lrc3 else 5) if (is_lrc and op == "repair_1loss_data") else 10
+                            sec = (lrc3_sec if is_lrc3 else lrc2_sec) if (is_lrc and op == "repair_1loss_data") else rs_sec
                             if op == "repair_1loss_data":
                                 g = (240.0 if is_lrc else 120.0) * cold_scale
                             elif op == "repair_2loss":
@@ -5311,7 +5384,7 @@ def run_self_test() -> int:
 
         # 13y: Deleted baseline incumbent row in candidate shootout CSV -> FAIL
         vfs["/vfs/shootout/del_base.csv"] = _build_synth_shootout_csv(
-            include_clay_r6=True, drop_key=("cold", 262144, "encode", "lynx_lrc301_10_2_4")
+            include_clay_r6=True, drop_key=("cold", 262144, "encode", "lynx_lrc312_10_3_3")
         )
         errs_delb, _ = compare_shootout_10plus6_csv("/vfs/shootout/del_base.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
         _expect(any("DELETED baseline row missing" in e for e in errs_delb), "13y deleted baseline shootout row fails", errs_delb)
@@ -5389,6 +5462,27 @@ def run_self_test() -> int:
         errs_psok, _ = compare_shootout_10plus6_csv("/vfs/shootout/partial_sec_ok.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
         _expect(not errs_psok, "13z8 valid partial-sector logical accounting passes", errs_psok)
 
+        # 13z9: Retired lynx_lrc301_10_2_4 rejected in candidate shootout CSV, while legacy 301 baseline CSV upgrades cleanly to 312
+        vfs["/vfs/shootout/cand_with_retired_301.csv"] = vfs["/vfs/shootout/partial_sec_ok.csv"].replace(
+            "lynx_lrc312_10_3_3", "lynx_lrc301_10_3_3_retired", 1
+        )
+        errs_ret301, _ = compare_shootout_10plus6_csv("/vfs/shootout/cand_with_retired_301.csv", s_base_p, max_noise_pct=5.0, vfs=vfs)
+        _expect(
+            any("Missing incumbent cell" in e or "Unexpected/substituted shootout cell" in e for e in errs_ret301),
+            "13z9a retired/substituted LRC contender rejected in candidate shootout CSV",
+            errs_ret301,
+        )
+        leg_lines = []
+        for ln in vfs[s_base_p].splitlines():
+            if "lynx_lrc312_10_3_3" in ln:
+                continue
+            leg_lines.append(ln)
+            if "lynx_lrc300_10_2_4" in ln:
+                leg_lines.append(ln.replace("lynx_lrc300_10_2_4", "lynx_lrc301_10_2_4"))
+        vfs["/vfs/shootout/legacy_301_base.csv"] = "\n".join(leg_lines) + "\n"
+        errs_leg_ok, _ = compare_shootout_10plus6_csv("/vfs/shootout/partial_sec_ok.csv", "/vfs/shootout/legacy_301_base.csv", max_noise_pct=5.0, vfs=vfs)
+        _expect(not errs_leg_ok, "13z9b Wave-6 312 candidate compares cleanly against legacy 301 shootout baseline", errs_leg_ok)
+
         # 14a..14g: Independent QA c68531e 512-bit ISA-L competitor upgrade + unified summary/ self-tests (ratchet-only).
         def _make_unified_isal_vfs(src_vfs: VirtualFS, src_root: str, dst_root: str) -> VirtualFS:
             out_v = dict(src_vfs)
@@ -5453,13 +5547,13 @@ def run_self_test() -> int:
         uni_cand = "/vfs/uni_cand"
         vfs_14a = _make_unified_isal_vfs(vfs, base_dir, uni_cand)
         errs_14a, cnt_14a = compare_results_dirs(base_dir, uni_cand, max_noise_pct=5.0, vfs=vfs_14a)
-        _expect(not errs_14a and cnt_14a == 6586, "14a legacy split -> unified ISAL_AUTO+ceph_lrc passes", (errs_14a[:5], cnt_14a))
+        _expect(not errs_14a and cnt_14a == 4978, "14a legacy split -> unified ISAL_AUTO+ceph_lrc passes", (errs_14a[:5], cnt_14a))
 
         # 14b: Unified ISAL_AUTO baseline -> Unified ISAL_AUTO candidate -> PASS
         uni_base = "/vfs/uni_base"
         vfs_14b = _make_unified_isal_vfs(vfs_14a, base_dir, uni_base)
         errs_14b, cnt_14b = compare_results_dirs(uni_base, uni_cand, max_noise_pct=5.0, vfs=vfs_14b)
-        _expect(not errs_14b and cnt_14b == 6588, "14b unified ISAL_AUTO -> unified ISAL_AUTO passes", (errs_14b[:5], cnt_14b))
+        _expect(not errs_14b and cnt_14b == 4980, "14b unified ISAL_AUTO -> unified ISAL_AUTO passes", (errs_14b[:5], cnt_14b))
 
         # 14c: Ratchet-only check: ISAL_AUTO baseline -> downgraded SCALAR_REF candidate -> FAIL
         vfs_14c = dict(vfs_14b)

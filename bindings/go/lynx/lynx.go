@@ -35,6 +35,12 @@ static LynxResult digest(const lynx_plan_t *p, const lynx_ro_t *src, size_t n,
     lynx_in_t in = {.buffers=src,.count=n};
     return lynx_digest(p,&in,stripe,generation,NULL,hash,x);
 }
+static LynxResult leaf_digest(const lynx_plan_t *p, const void *data, size_t bytes,
+        uint64_t stripe, uint64_t generation, lynx_range_t leaf, lynx_hash_t *hash, const lynx_exec_t *x) {
+    lynx_ro_t ro = {.data=data,.bytes=bytes};
+    lynx_in_t in = {.buffers=&ro,.count=1};
+    return lynx_digest(p,&in,stripe,generation,&leaf,hash,x);
+}
 */
 import "C"
 
@@ -55,6 +61,7 @@ const (
 	HashBytes                  = C.LYNX_HASH_BYTES
 	Alignment                  = C.LYNX_ALIGNMENT
 	MaxNodes                   = C.LYNX_MAX_NODES
+	MaxWorkers                 = C.LYNX_MAX_WORKERS
 )
 
 // Capability bitmasks.
@@ -74,6 +81,12 @@ const (
 	StripeSha256          IntegrityScheme = C.LYNX_STRIPE_SHA256
 	LeafSha256            IntegrityScheme = C.LYNX_LEAF_SHA256
 	HelperAndTargetSha256 IntegrityScheme = C.LYNX_HELPER_AND_TARGET_SHA256
+)
+
+// Repair input trust levels for RepairRequest.Trust.
+const (
+	TrustInputs   uint32 = C.LYNX_TRUST_INPUTS
+	RequireLeaves uint32 = C.LYNX_REQUIRE_LEAVES
 )
 
 // Profile selects a codec. Seven production profiles use byte grids (minimum m, multiple b).
@@ -138,6 +151,7 @@ const (
 	ISAAVX512     ISA = C.LYNX_ISA_AVX512
 	ISAAVX512GFNI ISA = C.LYNX_ISA_AVX512_GFNI
 	ISANEON       ISA = C.LYNX_ISA_NEON
+	ISAWASMSIMD128 ISA = C.LYNX_ISA_WASM_SIMD128
 )
 
 func (i ISA) String() string {
@@ -158,6 +172,8 @@ func (i ISA) String() string {
 		return "AVX512_GFNI"
 	case ISANEON:
 		return "NEON"
+	case ISAWASMSIMD128:
+		return "WASM_SIMD128"
 	default:
 		return fmt.Sprintf("ISA(%d)", uint32(i))
 	}
@@ -408,8 +424,10 @@ type IoInfo struct {
 	PhysicalBytes uint64
 	OverreadBytes uint64
 	OutputBytes   uint64
+	Trust         uint32
 	Sources       []SourceSlot
 	Outputs       []Range
+	Exact         []Range
 	WireHash      Hash
 	RecipeHash    Hash
 	BindingHash   Hash
@@ -420,6 +438,22 @@ type StripeAuth struct {
 	StripeID       uint64
 	Generation     uint64
 	ExpectedDigest Hash
+}
+
+// Leaf binds one repair helper or target range LYNX-LEAF-V1 digest to a generation.
+type Leaf struct {
+	Generation uint64
+	Digest     Hash
+}
+
+// LeafAuth authenticates reconstructed target ranges (LeafSha256) or both exact
+// helper ranges and target ranges (HelperAndTargetSha256) during Schedule repair.
+// A zero Scheme defaults to LeafSha256.
+type LeafAuth struct {
+	Scheme     IntegrityScheme
+	StripeID   uint64
+	Generation uint64
+	Leaves     []Leaf
 }
 
 // ErrorReport holds the result of Locate or CorrectErrors.
@@ -497,7 +531,9 @@ type workspaceState struct {
 	cap       int
 	closed    bool
 	temporary bool
-	auth      *C.lynx_integrity_t
+	cAuth     *C.lynx_integrity_t
+	cLeaves   *C.lynx_leaf_t
+	cLeafCap  int
 	// Each Pinner can keep five pointers inline on 64-bit Go. Reuse them across
 	// calls while this workspace is exclusively locked.
 	pins [2*MaxNodes/5 + 1]runtime.Pinner
@@ -509,6 +545,18 @@ type workspaceState struct {
 	extraPins    []runtime.Pinner
 }
 
+func (st *workspaceState) freeCMetaLocked() {
+	if st.cAuth != nil {
+		C.lynx_free_aligned(unsafe.Pointer(st.cAuth))
+		st.cAuth = nil
+	}
+	if st.cLeaves != nil {
+		C.lynx_free_aligned(unsafe.Pointer(st.cLeaves))
+		st.cLeaves = nil
+		st.cLeafCap = 0
+	}
+}
+
 func (st *workspaceState) finalize() {
 	st.mu.Lock()
 	if st.ptr != nil {
@@ -516,6 +564,7 @@ func (st *workspaceState) finalize() {
 		st.ptr = nil
 		st.cap = 0
 	}
+	st.freeCMetaLocked()
 	st.mu.Unlock()
 }
 
@@ -543,6 +592,7 @@ func (w *Workspace) Close() error {
 		st.ptr = nil
 		st.cap = 0
 	}
+	st.freeCMetaLocked()
 	st.closed = true
 	st.extraInputs = nil
 	st.extraOutputs = nil
@@ -613,6 +663,7 @@ func (st *workspaceState) release() {
 	st.used = 0
 	if st.temporary {
 		C.lynx_free_aligned(st.ptr)
+		st.freeCMetaLocked()
 	}
 	st.mu.Unlock()
 	runtime.KeepAlive(st)
@@ -797,18 +848,80 @@ func (st *planState) workspace(ws *Workspace, op C.LynxOperation, ec *C.lynx_ec_
 	}
 	return ws.acquire(size)
 }
-func (w *workspaceState) execution(st *planState, a *StripeAuth) C.lynx_exec_t {
+func (w *workspaceState) ensureCAuth() (*C.lynx_integrity_t, error) {
+	if w.cAuth == nil {
+		p := C.lynx_alloc_aligned(C.size_t(unsafe.Sizeof(C.lynx_integrity_t{})))
+		if p == nil {
+			return nil, &Error{Op: "Workspace.auth", Code: C.LYNX_OUT_OF_MEMORY}
+		}
+		w.cAuth = (*C.lynx_integrity_t)(p)
+	}
+	return w.cAuth, nil
+}
+
+func (w *workspaceState) execution(st *planState, a *StripeAuth) (C.lynx_exec_t, error) {
 	x := st.exec
 	x.workspace = C.lynx_rw_t{data: w.ptr, bytes: C.size_t(w.cap)}
 	if a != nil {
-		if w.auth == nil {
-			w.auth = new(C.lynx_integrity_t)
+		ca, err := w.ensureCAuth()
+		if err != nil {
+			return C.lynx_exec_t{}, err
 		}
-		*w.auth = C.lynx_integrity_t{scheme: C.LYNX_STRIPE_SHA256, stripe_id: C.uint64_t(a.StripeID), generation: C.uint64_t(a.Generation), expected_digest: hashToC(a.ExpectedDigest)}
-		w.pin(unsafe.Pointer(w.auth))
-		x.auth = w.auth
+		*ca = C.lynx_integrity_t{scheme: C.LYNX_STRIPE_SHA256, stripe_id: C.uint64_t(a.StripeID), generation: C.uint64_t(a.Generation), expected_digest: hashToC(a.ExpectedDigest)}
+		x.auth = ca
 	}
-	return x
+	return x, nil
+}
+
+func (w *workspaceState) repairExecution(st *planState, a *LeafAuth) (C.lynx_exec_t, error) {
+	x := st.exec
+	x.workspace = C.lynx_rw_t{data: w.ptr, bytes: C.size_t(w.cap)}
+	if a != nil {
+		scheme := a.Scheme
+		if scheme == 0 {
+			scheme = LeafSha256
+		}
+		if scheme != LeafSha256 && scheme != HelperAndTargetSha256 {
+			return C.lynx_exec_t{}, ErrInvalidArgument
+		}
+		ca, err := w.ensureCAuth()
+		if err != nil {
+			return C.lynx_exec_t{}, err
+		}
+		n := len(a.Leaves)
+		var leavesPtr *C.lynx_leaf_t
+		if n > 0 {
+			elemSize := int(unsafe.Sizeof(C.lynx_leaf_t{}))
+			if n > math.MaxInt/elemSize {
+				return C.lynx_exec_t{}, &Error{Op: "LeafAuth", Code: C.LYNX_OVERFLOW}
+			}
+			if n > w.cLeafCap {
+				p := C.lynx_alloc_aligned(C.size_t(n * elemSize))
+				if p == nil {
+					return C.lynx_exec_t{}, &Error{Op: "LeafAuth", Code: C.LYNX_OUT_OF_MEMORY}
+				}
+				if w.cLeaves != nil {
+					C.lynx_free_aligned(unsafe.Pointer(w.cLeaves))
+				}
+				w.cLeaves = (*C.lynx_leaf_t)(p)
+				w.cLeafCap = n
+			}
+			cSlice := unsafe.Slice(w.cLeaves, n)
+			for i, lf := range a.Leaves {
+				cSlice[i] = C.lynx_leaf_t{generation: C.uint64_t(lf.Generation), digest: hashToC(lf.Digest)}
+			}
+			leavesPtr = w.cLeaves
+		}
+		*ca = C.lynx_integrity_t{
+			scheme:     C.LynxIntegrityScheme(scheme),
+			stripe_id:  C.uint64_t(a.StripeID),
+			generation: C.uint64_t(a.Generation),
+			leaves:     leavesPtr,
+			leaf_count: C.size_t(n),
+		}
+		x.auth = ca
+	}
+	return x, nil
 }
 
 func (w *workspaceState) pointers(out []unsafe.Pointer, shards [][]byte, size int) error {
@@ -850,7 +963,10 @@ func (p *Plan) Encode(data, parity [][]byte, ws *Workspace) error {
 	if err = w.pointers(table[st.k:], parity, st.shardBytes); err != nil {
 		return err
 	}
-	x := w.execution(st, nil)
+	x, err := w.execution(st, nil)
+	if err != nil {
+		return err
+	}
 	return checkRC("Encode", C.lynx_encode_shards(st.ptr, tablePtr(table[:st.k]), tablePtr(table[st.k:]), w.ptr, C.size_t(w.cap), &x))
 }
 
@@ -872,7 +988,10 @@ func (p *Plan) Verify(shards [][]byte, auth *StripeAuth, ws *Workspace) error {
 	if err = w.pointers(table[:], shards, st.shardBytes); err != nil {
 		return err
 	}
-	x := w.execution(st, auth)
+	x, err := w.execution(st, auth)
+	if err != nil {
+		return err
+	}
 	return checkRC("Verify", C.lynx_verify_shards(st.ptr, tablePtr(table[:]), w.ptr, C.size_t(w.cap), &x))
 }
 
@@ -895,8 +1014,41 @@ func (p *Plan) StripeDigest(data [][]byte, stripeID, generation uint64, ws *Work
 		return Hash{}, err
 	}
 	var hash C.lynx_hash_t
-	x := w.execution(st, nil)
+	x, err := w.execution(st, nil)
+	if err != nil {
+		return Hash{}, err
+	}
 	err = checkRC("StripeDigest", C.digest(st.ptr, tablePtr(table[:]), C.size_t(st.k), C.uint64_t(stripeID), C.uint64_t(generation), &hash, &x))
+	return hashFromC(hash), err
+}
+
+func (p *Plan) LeafDigest(data []byte, stripeID, generation uint64, leaf Range, ws *Workspace) (Hash, error) {
+	st, err := p.lock()
+	if err != nil {
+		return Hash{}, err
+	}
+	defer st.unlock()
+	if len(data) == 0 || uint64(len(data)) != leaf.Len {
+		return Hash{}, &Error{"LeafDigest", C.LYNX_INVALID_SIZE}
+	}
+	w, err := st.workspace(ws, C.LYNX_OP_DIGEST, nil, 1)
+	if err != nil {
+		return Hash{}, err
+	}
+	defer w.release()
+	ptr := w.pin(unsafe.Pointer(&data[0]))
+	cLeaf := C.lynx_range_t{
+		node: C.uint32_t(leaf.Node),
+		role: C.uint32_t(leaf.Role),
+		off:  C.uint64_t(leaf.Off),
+		len:  C.uint64_t(leaf.Len),
+	}
+	var hash C.lynx_hash_t
+	x, err := w.execution(st, nil)
+	if err != nil {
+		return Hash{}, err
+	}
+	err = checkRC("LeafDigest", C.leaf_digest(st.ptr, ptr, C.size_t(len(data)), C.uint64_t(stripeID), C.uint64_t(generation), cLeaf, &hash, &x))
 	return hashFromC(hash), err
 }
 
@@ -933,7 +1085,10 @@ func (p *Plan) ec(op string, mode EcMode, erased []uint32, budget uint32, shards
 		return ErrorReport{}, err
 	}
 	defer w.release()
-	x := w.execution(st, auth)
+	x, err := w.execution(st, auth)
+	if err != nil {
+		return ErrorReport{}, err
+	}
 	var result C.lynx_ec_result_t
 	var rc C.LynxResult
 	if op == "Locate" {
@@ -1090,6 +1245,19 @@ func ioInfo(raw C.lynx_schedule_info_t) IoInfo {
 			}
 		}
 	}
+	var exact []Range
+	if raw.exact_count > 0 && raw.exact != nil {
+		cEx := unsafe.Slice(raw.exact, int(raw.exact_count))
+		exact = make([]Range, len(cEx))
+		for i, x := range cEx {
+			exact[i] = Range{
+				Node: uint32(x.node),
+				Role: uint32(x.role),
+				Off:  uint64(x.off),
+				Len:  uint64(x.len),
+			}
+		}
+	}
 	return IoInfo{
 		Op:            uint32(raw.op),
 		Method:        uint32(raw.method),
@@ -1100,8 +1268,10 @@ func ioInfo(raw C.lynx_schedule_info_t) IoInfo {
 		PhysicalBytes: uint64(raw.physical_bytes),
 		OverreadBytes: uint64(raw.overread_bytes),
 		OutputBytes:   uint64(raw.output_bytes),
+		Trust:         uint32(raw.trust),
 		Sources:       sources,
 		Outputs:       outputs,
+		Exact:         exact,
 		WireHash:      hashFromC(raw.wire_hash),
 		RecipeHash:    hashFromC(raw.recipe_hash),
 		BindingHash:   hashFromC(raw.binding_hash),
@@ -1192,6 +1362,18 @@ func (s *Schedule) Outputs() []Range {
 	}
 	return slices.Clone(s.state.info.Outputs)
 }
+func (s *Schedule) Exact() []Range {
+	if s == nil || s.state == nil {
+		return nil
+	}
+	return slices.Clone(s.state.info.Exact)
+}
+func (s *Schedule) Trust() uint32 {
+	if s == nil || s.state == nil {
+		return 0
+	}
+	return s.state.info.Trust
+}
 
 // Recipe returns the logical recipe hash, independent of the physical binding.
 func (s *Schedule) Recipe() Hash {
@@ -1227,14 +1409,21 @@ func (s *Schedule) IoInfo() (IoInfo, error) {
 	info := st.info
 	info.Sources = s.Sources()
 	info.Outputs = s.Outputs()
+	info.Exact = s.Exact()
 	return info, nil
 }
 
 func (s *Schedule) RepairInto(sources, outputs [][]byte, ws *Workspace) error {
-	return s.repair(sources, outputs, false, ws)
+	return s.repair(sources, outputs, false, nil, ws)
+}
+func (s *Schedule) RepairIntoAuth(sources, outputs [][]byte, auth *LeafAuth, ws *Workspace) error {
+	return s.repair(sources, outputs, false, auth, ws)
 }
 func (s *Schedule) RepairShards(shards, outputs [][]byte, ws *Workspace) error {
-	return s.repair(shards, outputs, true, ws)
+	return s.repair(shards, outputs, true, nil, ws)
+}
+func (s *Schedule) RepairShardsAuth(shards, outputs [][]byte, auth *LeafAuth, ws *Workspace) error {
+	return s.repair(shards, outputs, true, auth, ws)
 }
 
 func resizeTable[T any](table []T, n int) []T {
@@ -1244,7 +1433,7 @@ func resizeTable[T any](table []T, n int) []T {
 	return table[:n]
 }
 
-func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
+func (s *Schedule) repair(src, dst [][]byte, whole bool, auth *LeafAuth, ws *Workspace) error {
 	st, err := s.lock()
 	if err != nil {
 		return err
@@ -1300,11 +1489,18 @@ func (s *Schedule) repair(src, dst [][]byte, whole bool, ws *Workspace) error {
 		}
 		outputs[i] = C.lynx_rw_t{data: w.pin(unsafe.Pointer(&b[0])), bytes: C.size_t(len(b))}
 	}
-	x := w.execution(p, nil)
+	x, err := w.repairExecution(p, auth)
+	if err != nil {
+		return err
+	}
 	return checkRC("RepairInto", C.repair_slices(p.ptr, st.ptr, tablePtr(inputs[:n]), C.size_t(n), tablePtr(outputs[:m]), C.size_t(m), st.binding, &x))
 }
 
 func (s *Schedule) RepairFlat(src []byte, in []Piece, dst []byte, out []Piece, ws *Workspace) error {
+	return s.RepairFlatAuth(src, in, dst, out, nil, ws)
+}
+
+func (s *Schedule) RepairFlatAuth(src []byte, in []Piece, dst []byte, out []Piece, auth *LeafAuth, ws *Workspace) error {
 	st, err := s.lock()
 	if err != nil {
 		return err
@@ -1320,7 +1516,10 @@ func (s *Schedule) RepairFlat(src []byte, in []Piece, dst []byte, out []Piece, w
 		return err
 	}
 	defer w.release()
-	x := w.execution(p, nil)
+	x, err := w.repairExecution(p, auth)
+	if err != nil {
+		return err
+	}
 	return checkRC("RepairFlat", C.repair_flat(p.ptr, st.ptr, (*C.uint8_t)(unsafe.Pointer(tablePtr(src))), C.size_t(len(src)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(in))), C.size_t(len(in)),
 		(*C.uint8_t)(unsafe.Pointer(tablePtr(dst))), C.size_t(len(dst)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(out))), C.size_t(len(out)), st.binding, &x))
 }

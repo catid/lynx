@@ -575,7 +575,7 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
     }
 
     /* 6. Sparse all-zero columns with nullptr inputs (MUST never dereference on vector OR scalar tails!). */
-    const std::size_t sparse_lens[] = {1u, 3u, 15u, 17u, 31u, 33u, 63u, 64u, 65u, 129u};
+    const std::size_t sparse_lens[] = {1u, 3u, 15u, 17u, 31u, 33u, 63u, 64u, 65u, 129u, 4096u, 4098u, 8226u};
     for (const std::size_t len : sparse_lens) {
         const std::size_t off = kGuard + (len % 4u);
         const std::size_t total = off + len + kGuard;
@@ -666,6 +666,71 @@ bool test_isa_tier(const lynx_internal::KernelTable& kt, const lynx_internal::Ke
                         return false;
                     }
                 }
+            }
+        }
+    }
+
+    /* 6c. Wide cols = 300 (> 256) with multi-strip bytes = 8226 (> 2 * 4096) and sparse nullptr columns. */
+    {
+        const std::size_t rows = 7u, cols = 300u, len = 8226u;
+        const std::size_t off = kGuard + 2u;
+        const std::size_t total = off + len + kGuard;
+        std::vector<uint8_t> m8(rows * cols, 0u);
+        std::vector<uint16_t> m16(rows * cols, 0u);
+        std::vector<std::vector<uint8_t>> in_vecs;
+        in_vecs.reserve(cols);
+        std::vector<const uint8_t*> in_ptrs(cols, nullptr);
+        for (std::size_t c = 0u; c < cols; ++c) {
+            if ((c % 3u) == 0u) {
+                in_vecs.emplace_back();
+                in_ptrs[c] = nullptr;
+                continue;
+            }
+            in_vecs.emplace_back(total, kCanary);
+            fill_rand(in_vecs[c].data() + off, len, rng);
+            in_ptrs[c] = in_vecs[c].data() + off;
+            for (std::size_t r = 0u; r < rows; ++r) {
+                m8[r * cols + c]  = static_cast<uint8_t>((splitmix64(rng) % 255u) + 1u);
+                m16[r * cols + c] = static_cast<uint16_t>((splitmix64(rng) % 65535u) + 1u);
+            }
+        }
+        for (const bool acc : {false, true}) {
+            std::vector<std::vector<uint8_t>> got8(rows, std::vector<uint8_t>(total, kCanary));
+            std::vector<std::vector<uint8_t>> want8(rows, std::vector<uint8_t>(total, kCanary));
+            std::vector<std::vector<uint8_t>> got16(rows, std::vector<uint8_t>(total, kCanary));
+            std::vector<std::vector<uint8_t>> want16(rows, std::vector<uint8_t>(total, kCanary));
+            std::vector<uint8_t*> pg8(rows), pw8(rows), pg16(rows), pw16(rows);
+            for (std::size_t r = 0u; r < rows; ++r) {
+                fill_rand(got8[r].data() + off, len, rng);
+                want8[r] = got8[r];
+                fill_rand(got16[r].data() + off, len, rng);
+                want16[r] = got16[r];
+                pg8[r] = got8[r].data() + off;
+                pw8[r] = want8[r].data() + off;
+                pg16[r] = got16[r].data() + off;
+                pw16[r] = want16[r].data() + off;
+            }
+            kt.gf8_mul_add_batch(m8.data(), rows, cols, in_ptrs.data(), pg8.data(), len, acc);
+            ref_kt.gf8_mul_add_batch(m8.data(), rows, cols, in_ptrs.data(), pw8.data(), len, acc);
+            kt.gf16_mul_add_batch(m16.data(), rows, cols, in_ptrs.data(), pg16.data(), len, acc);
+            ref_kt.gf16_mul_add_batch(m16.data(), rows, cols, in_ptrs.data(), pw16.data(), len, acc);
+            for (std::size_t r = 0u; r < rows; ++r) {
+                if (got8[r] != want8[r] || got16[r] != want16[r] ||
+                    !check_canaries(got8[r], off, len, "gf8_cols300_sparse") ||
+                    !check_canaries(got16[r], off, len, "gf16_cols300_sparse")) {
+                    std::fprintf(stderr, "FAIL [%s]: cols=300 sparse null-col batch len=%zu acc=%d row=%zu\n",
+                                 isa_name(kt.isa), len, acc ? 1 : 0, r);
+                    return false;
+                }
+            }
+            kt.gf8_lincomb(pg8[0], in_ptrs.data(), m8.data(), cols, len, acc);
+            ref_kt.gf8_lincomb(pw8[0], in_ptrs.data(), m8.data(), cols, len, acc);
+            kt.gf16_matvec(m16.data(), 1u, cols, in_ptrs.data(), &pg16[0], len, acc);
+            ref_kt.gf16_matvec(m16.data(), 1u, cols, in_ptrs.data(), &pw16[0], len, acc);
+            if (got8[0] != want8[0] || got16[0] != want16[0]) {
+                std::fprintf(stderr, "FAIL [%s]: cols=300 sparse null-col lincomb len=%zu acc=%d\n",
+                             isa_name(kt.isa), len, acc ? 1 : 0);
+                return false;
             }
         }
     }
