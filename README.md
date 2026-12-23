@@ -147,7 +147,7 @@ c++ -std=c++20 -Iinclude rebuild.cpp build/liblynx.a -o rebuild && ./rebuild
 - **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and zero-copy **[WebAssembly SIMD128 (ESM/TypeScript)](bindings/wasm/)** bindings, plus **[SwiftPM](Package.swift)**, **[iOS XCFramework](scripts/build_ios_xcframework.sh)**, and **[Android NDK](scripts/build_android.sh)** builds.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full `Threadripper 9980X` cold-DRAM & network-modeled shootouts across `Clay101`, `Shared16`, `Flat64`, `Flat-T16`, and `LRC`.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[proofs/](proofs/transposed_parity_mds/README.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-distributed-storage-repair-io.md) derivations, and `26` machine-checked Lean 4 theorems.
-- **[Technical Whitepaper](docs/papers/01_block_tower_storage_fec.pdf)** ([Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and distributed storage erasure-coding paper.
+- **[Whitepaper / Defensive Prior Art](docs/papers/01_block_tower_storage_fec.pdf)** ([TDCommons #14269](https://www.tdcommons.org/dpubs_series/14269), [Zenodo DOI 10.5281/zenodo.25497474](https://doi.org/10.5281/zenodo.25497474), [LaTeX](docs/papers/01_block_tower_storage_fec.tex)) — Block fountain, tower-FFT, and distributed storage erasure-coding technical whitepaper and defensive publication.
 
 ## Acknowledgments & License
 
