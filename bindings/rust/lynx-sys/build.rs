@@ -186,6 +186,35 @@ fn probe_supported(root: &Path, is_msvc: bool, shell_escaped: bool, candidates: 
         .collect()
 }
 
+fn can_compile_snippet(
+    root: &Path,
+    is_msvc: bool,
+    shell_escaped: bool,
+    flags: &[&str],
+    snippet: &str,
+) -> bool {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let probe_dir = out_dir.join("_lynx_isa_probes");
+    let _ = fs::create_dir_all(&probe_dir);
+    let src = probe_dir.join("probe.cpp");
+    let obj = probe_dir.join(if is_msvc { "probe.obj" } else { "probe.o" });
+    if fs::write(&src, snippet).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&obj);
+    let mut b = base_cpp_build(root, is_msvc, shell_escaped);
+    for &f in flags {
+        b.flag(f);
+    }
+    let mut cmd = b.get_compiler().to_command();
+    if is_msvc {
+        cmd.arg("/c").arg(&src).arg(format!("/Fo{}", obj.display()));
+    } else {
+        cmd.arg("-c").arg(&src).arg("-o").arg(&obj);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
 include!("env_flag_guard.rs");
 
 /// Scrub ambient ISA/LTO/RTTI/exception flags from C/CXX/CPPFLAGS* inside this
@@ -302,57 +331,43 @@ fn main() {
     let is_gnu = probe_compiler.is_like_gnu() && !probe_compiler.is_like_clang();
     let is_clang = probe_compiler.is_like_clang();
 
-    let x86_baseline: Vec<String> = if !is_msvc && target_arch == "x86_64" {
+    let is_clang_cl = is_msvc && is_clang;
+    let is_native_msvc = is_msvc && !is_clang;
+    let wrap_clang = |flags: &[&str]| -> Vec<String> {
+        if is_clang_cl {
+            flags.iter().map(|f| format!("/clang:{}", f)).collect()
+        } else {
+            flags.iter().map(|f| (*f).to_string()).collect()
+        }
+    };
+    fn as_refs(v: &[String]) -> Vec<&str> { v.iter().map(String::as_str).collect() }
+
+    let x86_baseline: Vec<String> = if !is_native_msvc && target_arch == "x86_64" {
         let mut cands = vec![
-            "-march=x86-64",
-            "-mtune=generic",
-            "-mno-mmx",
-            "-mno-sse",
-            "-mno-sse2",
-            "-mno-sse3",
-            "-mno-ssse3",
-            "-mno-sse4.1",
-            "-mno-sse4.2",
-            "-mno-pclmul",
-            "-mno-vpclmulqdq",
-            "-mno-aes",
-            "-mno-vaes",
-            "-mno-sha",
-            "-mno-adx",
-            "-mno-rdrnd",
-            "-mno-rdseed",
-            "-mno-avx",
-            "-mno-avx2",
-            "-mno-avx512f",
-            "-mno-avx512vl",
-            "-mno-avx512bw",
-            "-mno-avx512dq",
-            "-mno-avx512cd",
-            "-mno-avx512vbmi",
-            "-mno-avx512vbmi2",
-            "-mno-gfni",
-            "-mno-bmi",
-            "-mno-bmi2",
-            "-mno-lzcnt",
-            "-mno-movbe",
-            "-mno-popcnt",
-            "-mno-fma",
-            "-mno-f16c",
-            "-mno-cx16",
+            "-march=x86-64", "-mtune=generic",
+            "-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-sse3", "-mno-ssse3",
+            "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+            "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+            "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw",
+            "-mno-avx512dq", "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+            "-mno-gfni", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+            "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
         ];
         if is_gnu {
             cands.push("-mno-sse2avx");
         }
-        probe_supported(&root, is_msvc, shell_escaped, &cands)
+        let wrapped = wrap_clang(&cands);
+        probe_supported(&root, is_msvc, shell_escaped, &as_refs(&wrapped))
     } else {
         Vec::new()
     };
 
-    let no_vec_flags: Vec<String> = if !is_msvc {
+    let no_vec_flags: Vec<String> = if !is_native_msvc {
         if is_gnu {
             probe_supported(&root, is_msvc, shell_escaped, &["-fno-tree-vectorize", "-fno-tree-slp-vectorize"])
         } else if is_clang {
-            probe_supported(&root, is_msvc, shell_escaped, &["-fno-vectorize", "-fno-slp-vectorize"])
+            let wrapped = wrap_clang(&["-fno-vectorize", "-fno-slp-vectorize"]);
+            probe_supported(&root, is_msvc, shell_escaped, &as_refs(&wrapped))
         } else {
             Vec::new()
         }
@@ -360,24 +375,16 @@ fn main() {
         Vec::new()
     };
 
-    let arm64_baseline: Vec<String> = if !is_msvc && target_arch == "aarch64" {
-        probe_supported(
-            &root,
-            is_msvc,
-            shell_escaped,
-            &["-mcpu=generic", "-march=armv8-a+nosve", "-mgeneral-regs-only"],
-        )
+    let arm64_baseline: Vec<String> = if !is_native_msvc && target_arch == "aarch64" {
+        let wrapped = wrap_clang(&["-mcpu=generic", "-march=armv8-a+nosve", "-mgeneral-regs-only"]);
+        probe_supported(&root, is_msvc, shell_escaped, &as_refs(&wrapped))
     } else {
         Vec::new()
     };
 
-    let arm64_neon: Vec<String> = if !is_msvc && target_arch == "aarch64" {
-        probe_supported(
-            &root,
-            is_msvc,
-            shell_escaped,
-            &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
-        )
+    let arm64_neon: Vec<String> = if !is_native_msvc && target_arch == "aarch64" {
+        let wrapped = wrap_clang(&["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"]);
+        probe_supported(&root, is_msvc, shell_escaped, &as_refs(&wrapped))
     } else {
         Vec::new()
     };
@@ -397,160 +404,278 @@ fn main() {
         tier_key: &'static str,
         lib_name: &'static str,
         macro_name: &'static str,
-        required_flags: &'static [&'static str],
-        extra_flags: &'static [&'static str],
+        required_flags: Vec<String>,
+        extra_flags: Vec<String>,
+        probe_snippet: Option<&'static str>,
     }
 
     let mut active_tiers: Vec<SimdTier> = Vec::new();
-    if !is_msvc && target_arch == "x86_64" {
-        let candidates = [
-            SimdTier {
-                tier_key: "X86_SHANI",
-                lib_name: "lynx_isa_x86_shani",
-                macro_name: "LYNX_HAS_X86_SHANI",
-                required_flags: &["-msse3", "-mssse3", "-msha"],
-                extra_flags: &[
-                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
-                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
-                    "-mno-aes", "-mno-vaes", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
-                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl",
-                    "-mno-avx512bw", "-mno-avx512dq", "-mno-avx512cd",
-                    "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
-                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
-                ],
-            },
-            SimdTier {
-                tier_key: "SSSE3",
-                lib_name: "lynx_isa_ssse3",
-                macro_name: "LYNX_HAS_SSSE3_KERNELS",
-                required_flags: &["-msse3", "-mssse3"],
-                extra_flags: &[
-                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
-                    "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
-                    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl",
-                    "-mno-avx512bw", "-mno-avx512dq", "-mno-avx512cd",
-                    "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
-                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
-                ],
-            },
-            SimdTier {
-                tier_key: "AVX2",
-                lib_name: "lynx_isa_avx2",
-                macro_name: "LYNX_HAS_AVX2_KERNELS",
-                required_flags: &["-mavx", "-mavx2"],
-                extra_flags: &[
-                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
-                    "-mno-pclmul", "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes", "-mno-sha",
-                    "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
-                    "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw", "-mno-avx512dq",
-                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
-                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
-                ],
-            },
-            SimdTier {
-                tier_key: "AVX2_GFNI",
-                lib_name: "lynx_isa_avx2_gfni",
-                macro_name: "LYNX_HAS_AVX2_GFNI_KERNELS",
-                required_flags: &["-mavx2", "-mgfni", "-mpclmul"],
-                extra_flags: &[
-                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2", "-mgfni", "-mpclmul",
-                    "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes", "-mno-sha",
-                    "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
-                    "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw", "-mno-avx512dq",
-                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
-                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
-                ],
-            },
-            SimdTier {
-                tier_key: "AVX512",
-                lib_name: "lynx_isa_avx512",
-                macro_name: "LYNX_HAS_AVX512_KERNELS",
-                required_flags: &["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"],
-                extra_flags: &[
-                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
-                    "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
-                    "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
-                    "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
-                    "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
-                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-cx16",
-                ],
-            },
-            SimdTier {
-                tier_key: "AVX512_GFNI",
-                lib_name: "lynx_isa_avx512_gfni",
-                macro_name: "LYNX_HAS_AVX512_GFNI_KERNELS",
-                required_flags: &[
-                    "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mgfni", "-mpclmul", "-mvpclmulqdq",
-                ],
-                extra_flags: &[
-                    "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
-                    "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
-                    "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
-                    "-mgfni", "-mpclmul", "-mvpclmulqdq",
-                    "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
-                    "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
-                    "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
-                    "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
-                    "-mno-popcnt", "-mno-cx16",
-                ],
-            },
-        ];
+    if target_arch == "x86_64" {
+        let candidates: Vec<SimdTier> = if is_native_msvc {
+            vec![
+                SimdTier {
+                    tier_key: "X86_SHANI",
+                    lib_name: "lynx_isa_x86_shani",
+                    macro_name: "LYNX_HAS_X86_SHANI",
+                    required_flags: Vec::new(),
+                    extra_flags: Vec::new(),
+                    probe_snippet: Some("#include <immintrin.h>
+int f(){__m128i z=_mm_setzero_si128();return _mm_cvtsi128_si32(_mm_sha256rnds2_epu32(z,z,z));}
+"),
+                },
+                SimdTier {
+                    tier_key: "SSSE3",
+                    lib_name: "lynx_isa_ssse3",
+                    macro_name: "LYNX_HAS_SSSE3_KERNELS",
+                    required_flags: Vec::new(),
+                    extra_flags: Vec::new(),
+                    probe_snippet: Some("#include <tmmintrin.h>
+int f(){__m128i z=_mm_setzero_si128();return _mm_cvtsi128_si32(_mm_shuffle_epi8(z,z));}
+"),
+                },
+                SimdTier {
+                    tier_key: "AVX2",
+                    lib_name: "lynx_isa_avx2",
+                    macro_name: "LYNX_HAS_AVX2_KERNELS",
+                    required_flags: vec!["/arch:AVX2".into()],
+                    extra_flags: vec!["/arch:AVX2".into()],
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "AVX2_GFNI",
+                    lib_name: "lynx_isa_avx2_gfni",
+                    macro_name: "LYNX_HAS_AVX2_GFNI_KERNELS",
+                    required_flags: vec!["/arch:AVX2".into()],
+                    extra_flags: vec!["/arch:AVX2".into()],
+                    probe_snippet: Some("#include <immintrin.h>
+int f(){__m256i z=_mm256_setzero_si256();__m256i r=_mm256_gf2p8affine_epi64_epi8(z,z,0);return _mm256_extract_epi32(r,0);}
+"),
+                },
+                SimdTier {
+                    tier_key: "AVX512",
+                    lib_name: "lynx_isa_avx512",
+                    macro_name: "LYNX_HAS_AVX512_KERNELS",
+                    required_flags: vec!["/arch:AVX512".into()],
+                    extra_flags: vec!["/arch:AVX512".into()],
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "AVX512_GFNI",
+                    lib_name: "lynx_isa_avx512_gfni",
+                    macro_name: "LYNX_HAS_AVX512_GFNI_KERNELS",
+                    required_flags: vec!["/arch:AVX512".into()],
+                    extra_flags: vec!["/arch:AVX512".into()],
+                    probe_snippet: Some("#include <immintrin.h>
+int f(){__m512i z=_mm512_setzero_si512();__m512i r=_mm512_gf2p8affine_epi64_epi8(z,z,0);return _mm_cvtsi128_si32(_mm512_castsi512_si128(r));}
+"),
+                },
+            ]
+        } else {
+            vec![
+                SimdTier {
+                    tier_key: "X86_SHANI",
+                    lib_name: "lynx_isa_x86_shani",
+                    macro_name: "LYNX_HAS_X86_SHANI",
+                    required_flags: wrap_clang(&["-msse3", "-mssse3", "-msha"]),
+                    extra_flags: wrap_clang(&[
+                        "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3", "-msha",
+                        "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                        "-mno-aes", "-mno-vaes", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                        "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl",
+                        "-mno-avx512bw", "-mno-avx512dq", "-mno-avx512cd",
+                        "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
+                        "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                        "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                    ]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "SSSE3",
+                    lib_name: "lynx_isa_ssse3",
+                    macro_name: "LYNX_HAS_SSSE3_KERNELS",
+                    required_flags: wrap_clang(&["-msse3", "-mssse3"]),
+                    extra_flags: wrap_clang(&[
+                        "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                        "-mno-sse4.1", "-mno-sse4.2", "-mno-pclmul", "-mno-vpclmulqdq",
+                        "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                        "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-avx512vl",
+                        "-mno-avx512bw", "-mno-avx512dq", "-mno-avx512cd",
+                        "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
+                        "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                        "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                    ]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "AVX2",
+                    lib_name: "lynx_isa_avx2",
+                    macro_name: "LYNX_HAS_AVX2_KERNELS",
+                    required_flags: wrap_clang(&["-mavx", "-mavx2"]),
+                    extra_flags: wrap_clang(&[
+                        "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                        "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+                        "-mno-pclmul", "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes", "-mno-sha",
+                        "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                        "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw", "-mno-avx512dq",
+                        "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2", "-mno-gfni",
+                        "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                        "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                    ]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "AVX2_GFNI",
+                    lib_name: "lynx_isa_avx2_gfni",
+                    macro_name: "LYNX_HAS_AVX2_GFNI_KERNELS",
+                    required_flags: wrap_clang(&["-mavx2", "-mgfni", "-mpclmul"]),
+                    extra_flags: wrap_clang(&[
+                        "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                        "-msse4.1", "-msse4.2", "-mavx", "-mavx2", "-mgfni", "-mpclmul",
+                        "-mno-vpclmulqdq", "-mno-aes", "-mno-vaes", "-mno-sha",
+                        "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                        "-mno-avx512f", "-mno-avx512vl", "-mno-avx512bw", "-mno-avx512dq",
+                        "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+                        "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                        "-mno-popcnt", "-mno-fma", "-mno-f16c", "-mno-cx16",
+                    ]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "AVX512",
+                    lib_name: "lynx_isa_avx512",
+                    macro_name: "LYNX_HAS_AVX512_KERNELS",
+                    required_flags: wrap_clang(&["-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq"]),
+                    extra_flags: wrap_clang(&[
+                        "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                        "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+                        "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
+                        "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+                        "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
+                        "-mno-gfni", "-mno-pclmul", "-mno-vpclmulqdq",
+                        "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                        "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                        "-mno-popcnt", "-mno-cx16",
+                    ]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "AVX512_GFNI",
+                    lib_name: "lynx_isa_avx512_gfni",
+                    macro_name: "LYNX_HAS_AVX512_GFNI_KERNELS",
+                    required_flags: wrap_clang(&[
+                        "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
+                        "-mgfni", "-mpclmul", "-mvpclmulqdq",
+                    ]),
+                    extra_flags: wrap_clang(&[
+                        "-march=x86-64", "-mtune=generic", "-msse3", "-mssse3",
+                        "-msse4.1", "-msse4.2", "-mavx", "-mavx2",
+                        "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq",
+                        "-mgfni", "-mpclmul", "-mvpclmulqdq",
+                        "-mno-avx512cd", "-mno-avx512vbmi", "-mno-avx512vbmi2",
+                        "-mno-avx512vnni", "-mno-avx512ifma", "-mno-avx512bitalg", "-mno-avx512vpopcntdq",
+                        "-mno-aes", "-mno-vaes", "-mno-sha", "-mno-adx", "-mno-rdrnd", "-mno-rdseed",
+                        "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-movbe",
+                        "-mno-popcnt", "-mno-cx16",
+                    ]),
+                    probe_snippet: None,
+                },
+            ]
+        };
 
         for tier in candidates {
-            if sources.contains_key(tier.tier_key)
-                && all_flags_supported(&root, is_msvc, shell_escaped, tier.required_flags)
-            {
+            let req_refs = as_refs(&tier.required_flags);
+            let flags_ok = all_flags_supported(&root, is_msvc, shell_escaped, &req_refs);
+            let snippet_ok = tier
+                .probe_snippet
+                .map(|code| can_compile_snippet(&root, is_msvc, shell_escaped, &req_refs, code))
+                .unwrap_or(true);
+            if sources.contains_key(tier.tier_key) && flags_ok && snippet_ok {
                 active_tiers.push(tier);
             }
         }
-    } else if !is_msvc && target_arch == "aarch64" && sources.contains_key("NEON") {
+    } else if target_arch == "aarch64" && sources.contains_key("NEON") {
         active_tiers.push(SimdTier {
             tier_key: "NEON",
             lib_name: "lynx_isa_neon",
             macro_name: "LYNX_HAS_NEON_KERNELS",
-            required_flags: &[],
-            extra_flags: &["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"],
+            required_flags: Vec::new(),
+            extra_flags: if is_native_msvc {
+                Vec::new()
+            } else {
+                wrap_clang(&["-mcpu=generic", "-march=armv8-a+simd+nosve+nosha3+nocrypto"])
+            },
+            probe_snippet: None,
         });
-        if is_gnu || is_clang {
-            for tier in [
+        let arm_opt_tiers = if is_native_msvc {
+            vec![
                 SimdTier {
                     tier_key: "ARM_PMULL",
                     lib_name: "lynx_isa_arm_pmull",
                     macro_name: "LYNX_HAS_ARM_PMULL",
-                    required_flags: &["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"],
-                    extra_flags: &["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"],
+                    required_flags: Vec::new(),
+                    extra_flags: Vec::new(),
+                    probe_snippet: Some("#include <arm_neon.h>
+int f(){poly64_t a=1,b=3;uint64x2_t r=vreinterpretq_u64_p128(vmull_p64(a,b));return (int)vgetq_lane_u64(r,0);}
+"),
                 },
                 SimdTier {
                     tier_key: "ARM_SHA2",
                     lib_name: "lynx_isa_arm_sha2",
                     macro_name: "LYNX_HAS_ARM_SHA2",
-                    required_flags: &["-mcpu=generic", "-march=armv8-a+sha2"],
-                    extra_flags: &["-mcpu=generic", "-march=armv8-a+sha2"],
+                    required_flags: Vec::new(),
+                    extra_flags: Vec::new(),
+                    probe_snippet: Some("#include <arm_neon.h>
+int f(){uint32x4_t z=vdupq_n_u32(0);return (int)vgetq_lane_u32(vsha256hq_u32(z,z,z),0);}
+"),
                 },
                 SimdTier {
                     tier_key: "ARM_SHA3",
                     lib_name: "lynx_isa_arm_sha3",
                     macro_name: "LYNX_HAS_ARM_SHA3",
-                    required_flags: &["-mcpu=generic", "-march=armv8-a+sha3"],
-                    extra_flags: &["-mcpu=generic", "-march=armv8-a+sha3"],
+                    required_flags: Vec::new(),
+                    extra_flags: Vec::new(),
+                    probe_snippet: Some("#include <arm_neon.h>
+int f(){uint8x16_t z=vdupq_n_u8(0);return (int)vgetq_lane_u8(veor3q_u8(z,z,z),0);}
+"),
                 },
-            ] {
-                if sources.contains_key(tier.tier_key)
-                    && all_flags_supported(&root, is_msvc, shell_escaped, tier.required_flags)
-                {
-                    active_tiers.push(tier);
-                }
+            ]
+        } else {
+            vec![
+                SimdTier {
+                    tier_key: "ARM_PMULL",
+                    lib_name: "lynx_isa_arm_pmull",
+                    macro_name: "LYNX_HAS_ARM_PMULL",
+                    required_flags: wrap_clang(&["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"]),
+                    extra_flags: wrap_clang(&["-mcpu=generic", "-march=armv8-a+simd+crypto+nosha3+nosve"]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "ARM_SHA2",
+                    lib_name: "lynx_isa_arm_sha2",
+                    macro_name: "LYNX_HAS_ARM_SHA2",
+                    required_flags: wrap_clang(&["-mcpu=generic", "-march=armv8-a+sha2"]),
+                    extra_flags: wrap_clang(&["-mcpu=generic", "-march=armv8-a+sha2"]),
+                    probe_snippet: None,
+                },
+                SimdTier {
+                    tier_key: "ARM_SHA3",
+                    lib_name: "lynx_isa_arm_sha3",
+                    macro_name: "LYNX_HAS_ARM_SHA3",
+                    required_flags: wrap_clang(&["-mcpu=generic", "-march=armv8-a+sha3"]),
+                    extra_flags: wrap_clang(&["-mcpu=generic", "-march=armv8-a+sha3"]),
+                    probe_snippet: None,
+                },
+            ]
+        };
+        for tier in arm_opt_tiers {
+            let req_refs = as_refs(&tier.required_flags);
+            let flags_ok = all_flags_supported(&root, is_msvc, shell_escaped, &req_refs);
+            let snippet_ok = tier
+                .probe_snippet
+                .map(|code| can_compile_snippet(&root, is_msvc, shell_escaped, &req_refs, code))
+                .unwrap_or(true);
+            if sources.contains_key(tier.tier_key) && flags_ok && snippet_ok {
+                active_tiers.push(tier);
             }
         }
     } else if !is_msvc && target_arch == "wasm32" && sources.contains_key("WASM_SIMD128") {
@@ -560,11 +685,13 @@ fn main() {
             tier_key: "WASM_SIMD128",
             lib_name: "lynx_isa_wasm_simd128",
             macro_name: "LYNX_HAS_WASM_SIMD128_KERNELS",
-            required_flags: &["-msimd128"],
-            extra_flags: &["-msimd128", "-mno-relaxed-simd"],
+            required_flags: vec!["-msimd128".into()],
+            extra_flags: vec!["-msimd128".into(), "-mno-relaxed-simd".into()],
+            probe_snippet: None,
         };
+        let wasm_req = as_refs(&wasm_tier.required_flags);
         if has_simd128
-            && all_flags_supported(&root, is_msvc, shell_escaped, wasm_tier.required_flags)
+            && all_flags_supported(&root, is_msvc, shell_escaped, &wasm_req)
         {
             active_tiers.push(wasm_tier);
         }
@@ -607,7 +734,8 @@ fn main() {
                 b.flag(f);
             }
         } else {
-            for f in probe_supported(&root, is_msvc, shell_escaped, tier.extra_flags) {
+            let extra_refs = as_refs(&tier.extra_flags);
+            for f in probe_supported(&root, is_msvc, shell_escaped, &extra_refs) {
                 b.flag(&f);
             }
             if matches!(tier.tier_key, "SSSE3" | "X86_SHANI") && is_gnu {

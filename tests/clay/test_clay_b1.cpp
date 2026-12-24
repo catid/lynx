@@ -19,7 +19,7 @@
 #include "io/lynx_io_coalescer.hpp"
 #include "profiles/clay/clay_engine.hpp"
 #include "profiles/clay/clay_kernels.hpp"
-#include "profiles/clay/clay_reference.hpp"
+#include "clay/clay_test_reference.hpp"
 
 #include <algorithm>
 #include <cinttypes>

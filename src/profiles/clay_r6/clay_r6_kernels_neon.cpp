@@ -499,7 +499,6 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_neon(
     std::size_t           cols,
     uint8_t* const*       dsts,
     std::size_t           rows_out,
-    const uint8_t*        G_mat,
     std::size_t           bytes,
     bool                  accumulate,
     bool                  stream_out) noexcept {
@@ -509,7 +508,7 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_neon(
     } else if (rows_out == 4u) {
         neon_asr_rs_encode_impl<false>(srcs, cols, dsts, 4u, bytes, accumulate);
     } else {
-        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows_out, G_mat, bytes, accumulate, stream_out);
+        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows_out, bytes, accumulate, stream_out);
     }
 }
 

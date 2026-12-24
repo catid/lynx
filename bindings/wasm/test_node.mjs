@@ -447,6 +447,70 @@ for (const suite of paritySuites) {
     assert.equal(flatT16PhysicalToLogicalSlot(pSlot, 13n), node);
   }
 
+
+  // (g) Round-3 WASM regressions: LX-BUG-04, LX-BUG-05, LX-BUG-06, LX-BUG-07
+  {
+    // LX-BUG-04: Profile 230 (64+16) at 4 MiB shards must use descriptors=0 in LynxStripe
+    // (encodeWsBytes < 4 * shardBytes and stripe._workspaceBytes < 4 * shardBytes, no 81*4MiB bloat!)
+    const sb4m = 4 * 1024 * 1024;
+    const p230 = simd.createPlan({
+      profile: LynxProfile.TRANSPOSE_FLAT_T16,
+      k: 64,
+      r: 16,
+      l: 0,
+      shardBytes: sb4m,
+    });
+    const encodeWsBytes = p230.requirements(LynxOp.ENCODE, 0, 0, 0).workspaceBytes;
+    assert.ok(encodeWsBytes < 4 * sb4m, `Expected encodeWsBytes (${encodeWsBytes}) < ${4 * sb4m}`);
+    const s230 = p230.createStripe();
+    assert.ok(
+      s230._workspaceBytes < 4 * sb4m,
+      `Expected LynxStripe._workspaceBytes (${s230._workspaceBytes}) < ${4 * sb4m}`,
+    );
+    s230.dispose();
+    p230.dispose();
+
+    // LX-BUG-05: Profile 300 (k=200, l=14, r=4) at 16 MiB and 18 MiB on wasm32:
+    // lynx_plan_create + local REPAIR requirements succeed while CORRECT returns LYNX_OVERFLOW (-9)!
+    for (const sbWide of [16 * 1024 * 1024, 18 * 1024 * 1024]) {
+      const p300w = simd.createPlan({
+        profile: LynxProfile.LRC_MR_SUMRANK,
+        k: 200,
+        l: 14,
+        r: 4,
+        shardBytes: sbWide,
+      });
+      assert.ok(p300w.requirements(LynxOp.ENCODE, 0, 0, 0).workspaceBytes > 0);
+      const sched0 = p300w.createRepairSchedule([0], [0], LynxRepairMode.SINGLE);
+      const repNeed = p300w.requirements(LynxOp.REPAIR, sched0.ptr, 0, 0);
+      assert.ok(repNeed.workspaceBytes > 0);
+      sched0.dispose();
+      assert.throws(
+        () => p300w.requirements(LynxOp.CORRECT, 0, 0, 0),
+        (err) => err instanceof LynxError && err.code === -14 && err.message.includes("LYNX_OVERFLOW"),
+      );
+      p300w.dispose();
+    }
+
+    // LX-BUG-06 & LX-BUG-07: writeMaskAt non-Array/TypedArray -> TypeError; createRepairSchedule bad method -> RangeError
+    const pSmall = simd.createPlan({
+      profile: LynxProfile.SHARED16_R6,
+      k: 10,
+      r: 6,
+      l: 0,
+      shardBytes: 4096,
+    });
+    const sSmall = pSmall.createStripe();
+    for (const badNodes of [new Set([3]), 3, "3", { length: 1, 0: 3 }, new DataView(new ArrayBuffer(4))]) {
+      assert.throws(() => sSmall.recoverErasures(badNodes), TypeError);
+    }
+    for (const badMethod of ["FULL", 1.9, -1, NaN, Infinity, null]) {
+      assert.throws(() => pSmall.createRepairSchedule([0], [0], badMethod), RangeError);
+    }
+    sSmall.dispose();
+    pSmall.dispose();
+  }
+
   console.log("[PASS] Hostile contract, post-dispose UAF, OOM rollback, 32-bit 16MiB+ LRC & C-header parity verified");
 
 // Profile 300 (LRC_MR_SUMRANK over GF(2^16)) multi-strip (65536 B > 4096 B) SIMD128 vs Scalar bit-exactness

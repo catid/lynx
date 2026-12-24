@@ -310,25 +310,14 @@ bool lrc_plan_valid(const LrcPlan* plan) noexcept {
 
     /* Verify exact canonical group partition & contiguous group_starts prefix sum */
     uint64_t sum_k = 0u;
-    if (plan->is_all_symbol == 0u) {
-        const uint32_t base_sz = plan->k / plan->l;
-        const uint32_t rem_sz  = plan->k % plan->l;
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            const uint32_t exp_sz = base_sz + ((g < rem_sz) ? 1u : 0u);
-            if (plan->group_sizes[g] != exp_sz || static_cast<uint64_t>(plan->group_starts[g]) != sum_k) {
-                return false;
-            }
-            sum_k += static_cast<uint64_t>(exp_sz);
+    const uint32_t base_sz = plan->k / plan->l;
+    const uint32_t rem_sz  = plan->k % plan->l;
+    for (uint32_t g = 0u; g < plan->l; ++g) {
+        const uint32_t exp_sz = base_sz + ((g < rem_sz) ? 1u : 0u);
+        if (plan->group_sizes[g] != exp_sz || static_cast<uint64_t>(plan->group_starts[g]) != sum_k) {
+            return false;
         }
-    } else {
-        /* All-symbol A32 / A64: group 0 has (9 - r) data nodes, groups 1..l-1 have 9 data nodes */
-        for (uint32_t g = 0u; g < plan->l; ++g) {
-            const uint32_t exp_sz = (g == 0u) ? (9u - plan->r) : 9u;
-            if (plan->group_sizes[g] != exp_sz || static_cast<uint64_t>(plan->group_starts[g]) != sum_k) {
-                return false;
-            }
-            sum_k += static_cast<uint64_t>(exp_sz);
-        }
+        sum_k += static_cast<uint64_t>(exp_sz);
     }
     if (sum_k != static_cast<uint64_t>(plan->k)) {
         return false;
@@ -361,44 +350,12 @@ uint32_t node_group_of(const LrcPlan* plan, uint32_t ext_node) noexcept {
     if (ext_node < plan->k + plan->l) {
         return ext_node - plan->k;
     }
-    /* Global parity node: belongs to group 0 in all-symbol A32/A64, else standalone (l). */
-    return (plan->is_all_symbol != 0u) ? 0u : plan->l;
-}
-
-uint32_t node_local_slot_of(const LrcPlan* plan, uint32_t ext_node) noexcept {
-    /*
-     * Group-local slot convention:
-     *   - slot 0: local XOR parity L_g
-     *   - separated codes: slots 1..k_g = data nodes in group g
-     *   - all-symbol A32/A64:
-     *       * group 0: slots 1..r = reserved global parities P_0..P_{r-1},
-     *                  slots r+1..r+k_0 = group-0 data nodes
-     *       * group g > 0: slots 1..k_g = data nodes in group g
-     */
-    if (ext_node >= plan->k && ext_node < plan->k + plan->l) {
-        return 0u;
-    }
-    if (ext_node >= plan->k + plan->l) {
-        const uint32_t j = ext_node - (plan->k + plan->l);
-        return (plan->is_all_symbol != 0u) ? (1u + j) : j;
-    }
-    const uint32_t g = node_group_of(plan, ext_node);
-    const uint32_t off = ext_node - plan->group_starts[g];
-    if (plan->is_all_symbol != 0u && g == 0u) {
-        return 1u + plan->r + off;
-    }
-    return 1u + off;
+    return plan->l;
 }
 
 uint32_t group_slot_to_ext(const LrcPlan* plan, uint32_t g, uint32_t slot) noexcept {
     if (slot == 0u) {
         return plan->k + g;
-    }
-    if (plan->is_all_symbol != 0u && g == 0u) {
-        if (slot <= plan->r) {
-            return plan->k + plan->l + (slot - 1u);
-        }
-        return plan->group_starts[0] + (slot - 1u - plan->r);
     }
     return plan->group_starts[g] + (slot - 1u);
 }

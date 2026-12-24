@@ -87,8 +87,8 @@ LYNX_WASM_R6_INLINE void madd_column(v128_t x, v128_t& a, v128_t& b, v128_t& c, 
     a = wasm_madd128_nib(a, lo, hi, wasm_v128_load(t->lo[A]), wasm_v128_load(t->hi[A]));
     if constexpr (B == C) {
         const v128_t term = wasm_v128_xor(
-            wasm_i8x16_swizzle(wasm_v128_load(t->lo[B]), lo),
-            wasm_i8x16_swizzle(wasm_v128_load(t->hi[B]), hi));
+            wasm_swizzle_nib(wasm_v128_load(t->lo[B]), lo),
+            wasm_swizzle_nib(wasm_v128_load(t->hi[B]), hi));
         b = wasm_v128_xor(b, term);
         c = wasm_v128_xor(c, term);
     } else {
@@ -134,8 +134,8 @@ LYNX_NOINLINE void wasm_asr_rs_encode_impl(
                 }
                 const v128_t fa  = wasm_v128_xor(da, p4a);
                 const v128_t fal = wasm_v128_and(fa, m0f), fah = wasm_hi_nib(fa, m0f);
-                const v128_t t1a = wasm_v128_xor(wasm_i8x16_swizzle(lo1, fal), wasm_i8x16_swizzle(hi1, fah));
-                const v128_t t2a = wasm_v128_xor(wasm_i8x16_swizzle(lo2, fal), wasm_i8x16_swizzle(hi2, fah));
+                const v128_t t1a = wasm_v128_xor(wasm_swizzle_nib(lo1, fal), wasm_swizzle_nib(hi1, fah));
+                const v128_t t2a = wasm_v128_xor(wasm_swizzle_nib(lo2, fal), wasm_swizzle_nib(hi2, fah));
                 p4a = wasm_v128_xor(p3a, t1a); p3a = wasm_v128_xor(p2a, t2a);
                 p2a = wasm_v128_xor(p1a, t2a); p1a = wasm_v128_xor(p0a, t1a);
                 p0a = fa;
@@ -147,8 +147,8 @@ LYNX_NOINLINE void wasm_asr_rs_encode_impl(
                 }
                 const v128_t fb  = wasm_v128_xor(db, p4b);
                 const v128_t fbl = wasm_v128_and(fb, m0f), fbh = wasm_hi_nib(fb, m0f);
-                const v128_t t1b = wasm_v128_xor(wasm_i8x16_swizzle(lo1, fbl), wasm_i8x16_swizzle(hi1, fbh));
-                const v128_t t2b = wasm_v128_xor(wasm_i8x16_swizzle(lo2, fbl), wasm_i8x16_swizzle(hi2, fbh));
+                const v128_t t1b = wasm_v128_xor(wasm_swizzle_nib(lo1, fbl), wasm_swizzle_nib(hi1, fbh));
+                const v128_t t2b = wasm_v128_xor(wasm_swizzle_nib(lo2, fbl), wasm_swizzle_nib(hi2, fbh));
                 p4b = wasm_v128_xor(p3b, t1b); p3b = wasm_v128_xor(p2b, t2b);
                 p2b = wasm_v128_xor(p1b, t2b); p1b = wasm_v128_xor(p0b, t1b);
                 p0b = fb;
@@ -193,8 +193,8 @@ LYNX_NOINLINE void wasm_asr_rs_encode_impl(
             const v128_t d  = (sp != nullptr) ? wasm_v128_load(sp + i) : zero;
             const v128_t f  = wasm_v128_xor(d, p4);
             const v128_t fl = wasm_v128_and(f, m0f), fh = wasm_hi_nib(f, m0f);
-            const v128_t t1 = wasm_v128_xor(wasm_i8x16_swizzle(lo1, fl), wasm_i8x16_swizzle(hi1, fh));
-            const v128_t t2 = wasm_v128_xor(wasm_i8x16_swizzle(lo2, fl), wasm_i8x16_swizzle(hi2, fh));
+            const v128_t t1 = wasm_v128_xor(wasm_swizzle_nib(lo1, fl), wasm_swizzle_nib(hi1, fh));
+            const v128_t t2 = wasm_v128_xor(wasm_swizzle_nib(lo2, fl), wasm_swizzle_nib(hi2, fh));
             p4 = wasm_v128_xor(p3, t1); p3 = wasm_v128_xor(p2, t2);
             p2 = wasm_v128_xor(p1, t2); p1 = wasm_v128_xor(p0, t1);
             p0 = f;
@@ -484,7 +484,6 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_wasm_simd128(
     std::size_t           cols,
     uint8_t* const*       dsts,
     std::size_t           rows_out,
-    const uint8_t*        G_mat,
     std::size_t           bytes,
     bool                  accumulate,
     bool                  stream_out) noexcept {
@@ -494,7 +493,7 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_wasm_simd128(
     } else if (rows_out == 4u) {
         wasm_asr_rs_encode_impl<false>(srcs, cols, dsts, 4u, bytes, accumulate);
     } else {
-        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows_out, G_mat, bytes, accumulate, stream_out);
+        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows_out, bytes, accumulate, stream_out);
     }
 }
 

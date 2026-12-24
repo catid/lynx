@@ -4,7 +4,7 @@ include pyproject.toml
 include setup.py
 include build_native.py
 include demo.py
-recursive-include lynx *.py *.h
+recursive-include lynx *.py
 recursive-include tests *.py
 graft _csrc
 global-exclude *.o *.obj *.a *.so *.dylib *.dll *.pyd *.pyc *.pyo __pycache__

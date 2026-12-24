@@ -80,7 +80,8 @@ void stripe_digest_begin(
     Sha256Ctx*         ctx,
     const lynx_hash_t& wire_hash,
     uint64_t           stripe_id,
-    uint64_t           generation) noexcept;
+    uint64_t           generation,
+    bool               disable_hw = false) noexcept;
 
 LynxResult compute_stripe_digest(
     const lynx_hash_t& wire_hash,
@@ -99,7 +100,8 @@ LynxResult verify_stripe_digest(
     const lynx_ro_t*        data_shards,
     std::size_t             k,
     std::size_t             shard_bytes,
-    const lynx_exec_t*      exec = nullptr) noexcept;
+    const lynx_exec_t*      exec = nullptr,
+    lynx_isa_t              isa  = LYNX_ISA_AUTO) noexcept;
 
 /*
  * Domain-separated partial-repair leaf SHA-256 ("LYNX-LEAF-V1\0", 13 bytes):
@@ -114,7 +116,8 @@ void leaf_digest_begin(
     const lynx_hash_t&  wire_hash,
     uint64_t            stripe_id,
     uint64_t            leaf_generation,
-    const lynx_range_t& range) noexcept;
+    const lynx_range_t& range,
+    bool                disable_hw = false) noexcept;
 
 LynxResult compute_leaf_digest(
     const lynx_hash_t&  wire_hash,
@@ -123,7 +126,8 @@ LynxResult compute_leaf_digest(
     const lynx_range_t& range,
     const void*         payload,
     std::size_t         payload_bytes,
-    lynx_hash_t*        out_digest) noexcept;
+    lynx_hash_t*        out_digest,
+    bool                disable_hw = false) noexcept;
 
 /*
  * Verify `count` partial-repair leaf payloads against a LYNX_LEAF_SHA256 manifest
@@ -270,7 +274,8 @@ LynxResult verify_and_commit_stripe(
     const lynx_rw_t*        caller_shards,
     ParityVerifyFn          parity_verify,
     lynx_ro_t               parity_ctx,
-    const lynx_exec_t*      exec = nullptr) noexcept;
+    const lynx_exec_t*      exec = nullptr,
+    lynx_isa_t              isa  = LYNX_ISA_AUTO) noexcept;
 
 /*
  * Atomic Verify-Then-Commit (VTC) partial-repair leaf publisher:

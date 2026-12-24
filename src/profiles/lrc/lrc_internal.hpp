@@ -36,7 +36,6 @@ std::size_t round_up_64(std::size_t n) noexcept;
 
 bool     lrc_plan_valid(const LrcPlan* plan) noexcept;
 uint32_t node_group_of(const LrcPlan* plan, uint32_t ext_node) noexcept;
-uint32_t node_local_slot_of(const LrcPlan* plan, uint32_t ext_node) noexcept;
 uint32_t group_slot_to_ext(const LrcPlan* plan, uint32_t g, uint32_t slot) noexcept;
 uint32_t count_phys_runs(const LrcPlan* plan, const uint8_t* node_phys_mask) noexcept;
 
@@ -68,13 +67,6 @@ LynxResult verify_active(
     uint8_t*              ws,
     std::size_t           ws_cap) noexcept;
 
-LynxResult verify_active_ec(
-    const LrcPlan*        plan,
-    const KernelTable&    kt,
-    const uint8_t* const* all_shards,
-    std::size_t           shard_bytes,
-    uint8_t*              ws,
-    std::size_t           ws_cap) noexcept;
 
 LynxResult plan_repair_active(
     const LrcPlan*  plan,
@@ -102,15 +94,6 @@ LynxResult repair_active_subpackets_compact(
     uint8_t*              ws,
     std::size_t           ws_cap) noexcept;
 
-LynxResult repair_active_subpackets(
-    const LrcPlan*        plan,
-    const KernelTable&    kt,
-    const LrcRepairPlan&  rp,
-    const uint8_t* const* helper_packets,
-    uint8_t* const*       out_recovered,
-    std::size_t           shard_bytes,
-    uint8_t*              ws,
-    std::size_t           ws_cap) noexcept;
 
 } // namespace lrc
 } // namespace lynx_internal

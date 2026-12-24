@@ -81,9 +81,9 @@ int main() {
     static_assert(arm_mask_from_hwcap(~UINT64_C(2), ~UINT64_C(0)) == kBitScalar);
     static_assert(arm_mask_from_hwcap(UINT64_C(2), 0u) == base);
     static_assert(arm_mask_from_hwcap(UINT64_C(0x10005a), 0u) ==
-                  (base | kArmAes | kArmPmull | kArmSha2 | kArmDotProd));
+                  (base | kArmPmull | kArmSha2));
     static_assert(arm_mask_from_hwcap(UINT64_C(0x20002), UINT64_C(0x2002)) ==
-                  (base | kArmSha3 | kArmI8mm | kArmSve2));
+                  (base | kArmSha3));
     const auto caps = getauxval(AT_HWCAP);
     const bool neon = (caps & HWCAP_ASIMD) != 0;
     if (isa_is_supported(LYNX_ISA_NEON) != neon) return 1;
@@ -196,9 +196,6 @@ int main() {
     constexpr uint32_t kArmSha2Bit   = 1u << 30u;
     constexpr uint32_t kArmSha3Bit   = 1u << 29u;
     constexpr uint32_t kArmPmullBit  = 1u << 27u;
-    constexpr uint32_t kArmAesBit    = 1u << 26u;
-    constexpr uint32_t kArmDpBit     = 1u << 25u;
-    constexpr uint32_t kArmI8mmBit   = 1u << 24u;
     constexpr uint64_t kHwAsimd      = UINT64_C(1) << 1;
     constexpr uint64_t kHwAes        = UINT64_C(1) << 3;
     constexpr uint64_t kHwPmull      = UINT64_C(1) << 4;
@@ -215,11 +212,11 @@ int main() {
             kBitScalar | kBitNeon, "arm64_pi3_pi4_base_neon")) return 22;
     if (!expect_mask(
             lynx_internal::compute_arm64_mask_from_hwcaps(kHwAsimd | kHwPmull | kHwAes | kHwSha2 | kHwDp, 0u),
-            kBitScalar | kBitNeon | kArmPmullBit | kArmAesBit | kArmSha2Bit | kArmDpBit,
+            kBitScalar | kBitNeon | kArmPmullBit | kArmSha2Bit,
             "arm64_pi5_cortex_a76_pmull_no_sha3")) return 23;
     if (!expect_mask(
             lynx_internal::compute_arm64_mask_from_hwcaps(kHwAsimd | kHwPmull | kHwAes | kHwSha2 | kHwSha3 | kHwDp, kHw2I8mm),
-            kBitScalar | kBitNeon | kArmPmullBit | kArmAesBit | kArmSha2Bit | kArmSha3Bit | kArmDpBit | kArmI8mmBit,
+            kBitScalar | kBitNeon | kArmPmullBit | kArmSha2Bit | kArmSha3Bit,
             "arm64_apple_neoverse_full")) return 24;
 
     std::printf("test_a0_cpu (C++20): PASS (synthetic x86 CPUID + ARM64 HWCAP/Pi5/Apple qualification verified)\n");

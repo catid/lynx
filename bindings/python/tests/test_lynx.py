@@ -611,6 +611,162 @@ class TestLynxBindings(unittest.TestCase):
                 self.assertEqual(future_exc.exception.code, _ffi.LYNX_INTEGRITY_FAILURE)
                 self.assertEqual(out[0], bytearray([0xAA]) * 4096)
 
+    def test_r3_bug01_workers_fork_and_parallel_for_edge_cases(self) -> None:
+        import ctypes
+        import signal
+        from lynx import _ffi, _workers
+
+        adapter = _workers.load()
+        calls: list[tuple[int, int, int]] = []
+
+        @_ffi.LynxTaskFn
+        def rec_task(_arg, wid, begin, end):
+            calls.append((int(wid), int(begin), int(end)))
+
+        # Null ctx, null task, workers=0, workers=1, count=0, count=1 must never SIGFPE or deref NULL
+        adapter.parallel_for(None, 4, 7, _ffi.LynxTaskFn(), None)
+        self.assertEqual(calls, [])
+        calls.clear()
+        adapter.parallel_for(None, 0, 7, rec_task, None)
+        self.assertEqual(calls, [(0, 0, 7)])
+
+        pool = adapter.binding_pool_create(3)  # created = 2 worker threads + caller = 3 max
+        self.assertTrue(bool(pool))
+        try:
+            for w_req, cnt, want_total in [
+                (0, 10, 10),        # workers = 0 (formerly SIGFPE!)
+                (1, 10, 10),        # workers = 1 (inline)
+                (4, 0, 0),          # count = 0 (no-op)
+                (4, 1, 1),          # count = 1 (inline)
+                (3 + 8, 19, 19),    # workers = created + 9 (formerly permanent cond_wait deadlock!)
+            ]:
+                calls.clear()
+                adapter.parallel_for(pool, w_req, cnt, rec_task, None)
+                covered = sum(e - b for _, b, e in calls)
+                self.assertEqual(covered, want_total)
+                for wid, b, e in calls:
+                    self.assertLess(b, e)
+                    self.assertLess(wid, 3)
+        finally:
+            adapter.binding_pool_destroy(pool)
+
+        # Post-os.fork() with workers=4 under 5-second SIGALRM timeout must complete cleanly
+        if hasattr(os, "fork"):
+            cfg = lynx.Config.shared6(10, 65536)
+            with lynx.Plan(cfg, workers=4) as plan:
+                data = [make_shard(i + 21, 65536) for i in range(10)]
+                expected = [bytes(p) for p in plan.encode(data)]
+                pid = os.fork()
+                if pid == 0:
+                    rc = 0
+                    try:
+                        if hasattr(signal, "SIGALRM"):
+                            signal.alarm(5)
+                        got = [bytes(p) for p in plan.encode(data)]
+                        if got != expected:
+                            rc = 2
+                        plan.close()
+                    except BaseException:  # noqa: BLE001
+                        rc = 3
+                    os._exit(rc)
+                _, status = os.waitpid(pid, 0)
+                self.assertTrue(
+                    os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
+                    f"forked child failed or timed out: status={status}",
+                )
+
+    def test_r3_bug03_fallback_workers_and_cross_platform_build_flags(self) -> None:
+        from pathlib import Path
+        import sys
+        from unittest import mock
+        from lynx import _workers
+
+        py_root = Path(__file__).resolve().parents[1]
+        if str(py_root) not in sys.path:
+            sys.path.insert(0, str(py_root))
+        import build_native
+
+        # (a) Missing prebuilt _liblynx_workers + disabled runtime cc must fall back cleanly
+        saved_lib = _workers._LIB
+        _workers.load.cache_clear()
+        _workers._LIB = None
+        try:
+            with (
+                mock.patch.object(_workers, "_find_prebuilt_workers", return_value=None),
+                mock.patch.object(_workers, "build", side_effect=FileNotFoundError("no cc")),
+            ):
+                cfg = lynx.Config.shared6(10, 32768)
+                with lynx.Plan(cfg, workers=4) as plan:
+                    self.assertIsInstance(plan._adapter, _workers._PythonFallbackAdapter)
+                    data = [make_shard(i + 5, 32768) for i in range(10)]
+                    par = plan.encode(data)
+                    shards = data + par
+                    plan.verify(shards)
+                    orig0 = bytes(shards[0])
+                    shards[0][:] = b"\x00" * 32768
+                    plan.recover_erasures(shards, [0])
+                    self.assertEqual(bytes(shards[0]), orig0)
+        finally:
+            _workers.load.cache_clear()
+            _workers._LIB = saved_lib
+
+        # (b) Cross-platform build_native.plan_native_build unit tests
+        src_root = build_native.find_lynx_root()
+        exports = build_native.parse_exports(src_root)
+        self.assertEqual(len(exports), 40)
+
+        # Linux x86_64 GNU: has ELF version-script & hardening flags
+        p_lin = build_native.plan_native_build(
+            src_root=src_root, exports=exports, sys_name="linux", arch="x86_64", compiler_kind="gnu",
+        )
+        lin_link = p_lin.link_command("g++", ["a.o"], Path("/tmp/lib.so"), Path("/tmp/lynx.ver"))
+        self.assertTrue(any("--version-script=" in f for f in lin_link))
+        self.assertIn("-Wl,-z,relro,-z,now", lin_link)
+
+        # FreeBSD x86_64 Clang: zero GNU-Linux-only version-script / relro / exclude-libs flags
+        p_bsd = build_native.plan_native_build(
+            src_root=src_root, exports=exports, sys_name="freebsd", arch="x86_64", compiler_kind="clang",
+        )
+        bsd_link = p_bsd.link_command("clang++", ["a.o"], Path("/tmp/lib.so"), None)
+        for bad in ("--version-script", "-z,relro", "--exclude-libs"):
+            self.assertFalse(any(bad in f for f in bsd_link), f"leaked {bad} into FreeBSD link: {bsd_link}")
+
+        # Darwin Universal2 ARCHFLAGS="-arch x86_64 -arch arm64"
+        archs = build_native.parse_darwin_archflags("-arch x86_64 -arch arm64")
+        self.assertEqual(archs, ["x86_64", "arm64"])
+        p_dar_arm = build_native.plan_native_build(
+            src_root=src_root, exports=exports, sys_name="darwin", arch="x86_64",
+            compiler_kind="clang", archflags="-arch arm64",
+        )
+        self.assertEqual(p_dar_arm.arch, "arm64")
+        self.assertIn("-arch", p_dar_arm.common_flags)
+        self.assertIn("NEON", p_dar_arm.tier_flags)
+        dar_link = p_dar_arm.link_command("clang++", ["a.o"], Path("/tmp/lib.dylib"), Path("/tmp/lynx.exp"))
+        self.assertIn("-Wl,-exported_symbols_list,/tmp/lynx.exp", dar_link)
+
+        # Windows win32 MinGW & MSVC cl.exe: zero ELF flags, .def exports, /arch:AVX2 & /arch:AVX512
+        p_mingw = build_native.plan_native_build(
+            src_root=src_root, exports=exports, sys_name="win32", arch="AMD64", compiler_kind="gnu",
+        )
+        self.assertEqual(p_mingw.default_lib_ext, ".dll")
+        self.assertNotIn("-fPIC", p_mingw.common_flags)
+        mingw_link = p_mingw.link_command("g++", ["a.o"], Path("/tmp/lib.dll"), Path("/tmp/lynx.def"))
+        self.assertIn("/tmp/lynx.def", mingw_link)
+        self.assertFalse(any("--version-script" in f or "relro" in f for f in mingw_link))
+
+        p_msvc = build_native.plan_native_build(
+            src_root=src_root, exports=exports, sys_name="win32", arch="AMD64", compiler_kind="msvc",
+        )
+        self.assertEqual(p_msvc.obj_ext, ".obj")
+        self.assertEqual(p_msvc.tier_flags["AVX2"], ["/arch:AVX2"])
+        self.assertEqual(p_msvc.tier_flags["AVX512_GFNI"], ["/arch:AVX512"])
+        msvc_cc = p_msvc.compile_command("cl.exe", "AVX512", Path("a.cpp"), Path("a.obj"))
+        self.assertIn("/arch:AVX512", msvc_cc)
+        self.assertIn("/Fo" + str(Path("a.obj")), msvc_cc)
+        msvc_link = p_msvc.link_command("cl.exe", ["a.obj"], Path("out.dll"), Path("lynx.def"))
+        self.assertIn("/LD", msvc_link)
+        self.assertIn("/DEF:lynx.def", msvc_link)
+
 
 if __name__ == "__main__":
     unittest.main()

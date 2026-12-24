@@ -4,6 +4,7 @@
  */
 
 #include "core/lynx_internal.hpp"
+#include "kernels_test_dispatch.hpp"
 
 #include <algorithm>
 #include <cstddef>

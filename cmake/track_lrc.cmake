@@ -19,7 +19,7 @@ lynx_add_sources(ISA BASELINE
 )
 
 if(LYNX_BUILD_TESTS)
-    add_executable(test_lrc_d0 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrc/test_lrc_d0.cpp)
+    add_executable(test_lrc_d0 ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrc/test_lrc_d0.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/lrc/lrc_write_histogram.cpp)
     set_target_properties(test_lrc_d0 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON

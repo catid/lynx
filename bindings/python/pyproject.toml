@@ -54,8 +54,6 @@ Issues = "https://github.com/catid/lynx/issues"
 where = ["."]
 include = ["lynx*"]
 
-[tool.setuptools.package-data]
-lynx = ["_workers.h"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

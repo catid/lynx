@@ -124,9 +124,6 @@ inline constexpr lynx_isa_t kLynxIsaLast = LYNX_ISA_WASM_SIMD128;
 
 /* Runtime CPU ISA detection & host capability check (src/core/lynx_cpu.cpp). */
 bool       arm_has_pmull() noexcept;
-bool       arm_has_aes() noexcept;
-bool       arm_has_dotprod() noexcept;
-bool       arm_has_i8mm() noexcept;
 bool       arm_has_sha2() noexcept;
 bool       arm_has_sha3() noexcept;
 bool       x86_has_shani() noexcept;
@@ -577,77 +574,7 @@ struct KernelTable {
 const KernelTable& active_kernel_table() noexcept;
 const KernelTable* kernel_table_for_isa(lynx_isa_t isa) noexcept;
 
-void xor_dispatch(uint8_t* dst, const uint8_t* src, std::size_t bytes) noexcept;
 void xor_diff_dispatch(const uint8_t* a, const uint8_t* b, uint8_t* dst, std::size_t bytes) noexcept;
-void gf8_mul_dispatch(uint8_t* dst, const uint8_t* src, uint8_t coeff, std::size_t bytes) noexcept;
-void gf8_muladd_dispatch(uint8_t* dst, const uint8_t* src, uint8_t coeff, std::size_t bytes) noexcept;
-void gf8_muladd_2way_dispatch(
-    uint8_t* dst,
-    const uint8_t* src0, uint8_t c0,
-    const uint8_t* src1, uint8_t c1,
-    std::size_t bytes) noexcept;
-void gf8_muladd_4way_dispatch(
-    uint8_t* dst,
-    const uint8_t* src0, uint8_t c0,
-    const uint8_t* src1, uint8_t c1,
-    const uint8_t* src2, uint8_t c2,
-    const uint8_t* src3, uint8_t c3,
-    std::size_t bytes) noexcept;
-void gf8_matvec_dispatch(
-    const uint8_t* matrix,
-    std::size_t rows,
-    std::size_t cols,
-    const uint8_t* const* inputs,
-    uint8_t* const* outputs,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void gf16_mul_dispatch(uint8_t* dst, const uint8_t* src, uint16_t coeff, std::size_t bytes) noexcept;
-void gf16_muladd_dispatch(uint8_t* dst, const uint8_t* src, uint16_t coeff, std::size_t bytes) noexcept;
-void gf16_matvec_dispatch(
-    const uint16_t* matrix,
-    std::size_t rows,
-    std::size_t cols,
-    const uint8_t* const* inputs,
-    uint8_t* const* outputs,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void xor_multi_region_dispatch(
-    uint8_t* dst,
-    const uint8_t* const* srcs,
-    std::size_t src_count,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void gf8_lincomb_dispatch(
-    uint8_t* dst,
-    const uint8_t* const* srcs,
-    const uint8_t* coeffs,
-    std::size_t src_count,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void gf8_mul_add_batch_dispatch(
-    const uint8_t* matrix,
-    std::size_t rows,
-    std::size_t cols,
-    const uint8_t* const* inputs,
-    uint8_t* const* outputs,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void gf16_mul_add_batch_dispatch(
-    const uint16_t* matrix,
-    std::size_t rows,
-    std::size_t cols,
-    const uint8_t* const* inputs,
-    uint8_t* const* outputs,
-    std::size_t bytes,
-    bool accumulate) noexcept;
-void aos16_to_soa16_dispatch(
-    const uint8_t* src,
-    uint8_t* const* dst_lanes,
-    std::size_t n_stripes) noexcept;
-void soa16_to_aos16_dispatch(
-    const uint8_t* const* src_lanes,
-    uint8_t* dst,
-    std::size_t n_stripes) noexcept;
 void e16_coupled_pair_inv_shift_dispatch(
     lynx_isa_t     isa,
     const uint8_t* a_src,
@@ -701,38 +628,6 @@ bool gf16_row1_ws_fast(
     std::size_t           bytes,
     uint8_t*              ws,
     std::size_t           ws_bytes) noexcept;
-
-/*
- * Alias-enforcing matvec entry points: validate non-null pointers, checked
- * metadata/payload byte-size and address-span representability (LYNX_OVERFLOW),
- * pairwise disjointness of outputs[0..rows), disjointness of outputs[0..rows)
- * from live metadata storage (selected KernelTable, matrix, inputs, outputs),
- * and disjointness from every non-zero matrix column inputs[c] BEFORE
- * dispatching to `kt` (or active_kernel_table() if `kt == nullptr`). On GF16,
- * validation and disjointness are enforced across the full supplied `bytes`
- * length (including `bytes == 1`, returning LYNX_SUCCESS with zero writes when
- * valid while processing `bytes & ~size_t(1)`). Returns LYNX_OVERLAP with
- * ZERO bytes mutated on any conflicting overlap.
- */
-LynxResult gf8_matvec_checked(
-    const KernelTable*    kt,
-    const uint8_t*        matrix,
-    std::size_t           rows,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept;
-
-LynxResult gf16_matvec_checked(
-    const KernelTable*    kt,
-    const uint16_t*       matrix,
-    std::size_t           rows,
-    std::size_t           cols,
-    const uint8_t* const* inputs,
-    uint8_t* const*       outputs,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept;
 
 /* ========================================================================== */
 /* Per-ISA Isolated Leaf Kernel Declarations                                  */

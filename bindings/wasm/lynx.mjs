@@ -163,7 +163,10 @@ function readCString(memBuf, ptr) {
 
 function writeMaskAt(dv, byteOffset, nodes) {
   for (let w = 0; w < 4; w++) dv.setBigUint64(byteOffset + w * 8, 0n, true);
-  if (!nodes) return;
+  if (nodes === null || nodes === undefined) return;
+  if (!Array.isArray(nodes) && (!ArrayBuffer.isView(nodes) || nodes instanceof DataView)) {
+    throw new TypeError("Node list must be an Array or TypedArray");
+  }
   for (let i = 0; i < nodes.length; i++) {
     const raw = nodes[i];
     if (!isU32Int(raw) || raw >= 256) {
@@ -440,24 +443,12 @@ export class LynxStripe {
         this._shardBufs[i] = this._lynx.allocAligned(this.shardBytes);
       }
 
-      // Query max workspace across ENCODE, VERIFY, REPAIR (full), CORRECT, DIGEST.
+      // Query direct-pointer (0-piece) workspace across ENCODE, VERIFY, and DIGEST;
+      // size CORRECT lazily on recoverErasures (errorBudget = 0) / correctErrors.
       let maxWs = 64;
-      for (const op of [LynxOp.ENCODE, LynxOp.VERIFY, LynxOp.REPAIR, LynxOp.DIGEST]) {
-        const ws = plan.requirements(op, 0, 0, this.n).workspaceBytes;
+      for (const op of [LynxOp.ENCODE, LynxOp.VERIFY, LynxOp.DIGEST]) {
+        const ws = plan.requirements(op, 0, 0, 0).workspaceBytes;
         if (ws > maxWs) maxWs = ws;
-      }
-      if ((plan.info.caps & (1n << 11n)) !== 0n) {
-        const ecReqBuf = this._lynx.allocAligned(64);
-        try {
-          const dv = new DataView(this._lynx.memory.buffer, ecReqBuf.ptr, 40);
-          dv.setUint32(0, LynxEcMode.BOUNDED_DISTANCE, true);
-          dv.setUint32(4, LYNX_EC_MAX_RADIUS, true);
-          for (let w = 0; w < 4; w++) dv.setBigUint64(8 + w * 8, 0n, true);
-          const ws = plan.requirements(LynxOp.CORRECT, 0, ecReqBuf.ptr, this.n).workspaceBytes;
-          if (ws > maxWs) maxWs = ws;
-        } finally {
-          ecReqBuf.free();
-        }
       }
       this._workspace = this._lynx.allocAligned(maxWs);
       this._workspaceBytes = maxWs;
@@ -563,12 +554,30 @@ export class LynxStripe {
     return false;
   }
 
-  /** Recover erased shard indices in-place inside WASM linear memory (zero allocations). */
+  _ensureCorrectWorkspace(ecReqPtr) {
+    const needWs = this.plan.requirements(LynxOp.CORRECT, 0, ecReqPtr, 0).workspaceBytes;
+    if (needWs > this._workspaceBytes) {
+      const nextWs = this._lynx.allocAligned(needWs);
+      this._workspace.free();
+      this._workspace = nextWs;
+      this._workspaceBytes = needWs;
+      const base = this._meta.ptr;
+      const edv = this._lynx._dv();
+      edv.setUint32(base + 3360 + 8, this._workspace.ptr, true);
+      edv.setUint32(base + 3360 + 12, this._workspaceBytes, true);
+    }
+  }
+
+  /** Recover erased shard indices in-place inside WASM linear memory (lazy-sized once, then zero allocations). */
   recoverErasures(erasedNodes) {
     this._ensureLive();
     const base = this._meta.ptr;
     const dv = this._lynx._dv();
     writeMaskAt(dv, base + 3072, erasedNodes);
+    dv.setUint32(base + 3136 + 0, LynxEcMode.BOUNDED_DISTANCE, true);
+    dv.setUint32(base + 3136 + 4, 0, true);
+    writeMaskAt(dv, base + 3136 + 8, erasedNodes);
+    this._ensureCorrectWorkspace(base + 3136);
     const rc = this._lynx.exports.lynx_recover_erasures(
       this.plan.ptr,
       base + 3072,
@@ -591,6 +600,7 @@ export class LynxStripe {
     dv.setUint32(base + 3136 + 0, LynxEcMode.BOUNDED_DISTANCE, true);
     dv.setUint32(base + 3136 + 4, errorBudget >>> 0, true);
     writeMaskAt(dv, base + 3136 + 8, erasedNodes);
+    this._ensureCorrectWorkspace(base + 3136);
 
     const rc = this._lynx.exports.lynx_correct_errors(
       this.plan.ptr,
@@ -689,6 +699,9 @@ export class LynxPlan {
 
   createRepairSchedule(wantedNodes, unavailableNodes = wantedNodes, method = LynxRepairMode.AUTO) {
     this._ensureLive();
+    if (!isU32Int(method)) {
+      throw new RangeError(`Invalid repair method: ${method}`);
+    }
     const scratch = this._lynx._scratchPtr;
     const dv = this._lynx._dv();
     // lynx_repair_request_t at scratch (112 bytes), out schedule* at scratch + 128, info at scratch + 256 (256 bytes)

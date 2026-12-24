@@ -18,7 +18,7 @@
 
 #include "core/lynx_internal.hpp"
 #include "profiles/clay/clay_layouts.hpp"
-#include "profiles/clay/clay_reference.hpp"
+#include "clay/clay_test_reference.hpp"
 
 #include <cstdint>
 #include <cstdio>

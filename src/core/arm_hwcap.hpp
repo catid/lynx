@@ -6,36 +6,25 @@
 // Private bits in the cached CPU mask, above the public lynx_isa_t values.
 namespace lynx_internal {
 enum ArmFeature : uint32_t {
-    kArmSha2    = 1u << 30,
-    kArmSha3    = 1u << 29,
+    kArmSha2  = 1u << 30,
+    kArmSha3  = 1u << 29,
     // Bit 28 is used for x86 SHA-NI.
-    kArmPmull   = 1u << 27,
-    kArmAes     = 1u << 26,
-    kArmDotProd = 1u << 25,
-    kArmI8mm    = 1u << 24,
-    kArmSve2    = 1u << 23,
+    kArmPmull = 1u << 27,
 };
 
 constexpr uint32_t arm_mask_from_hwcap(uint64_t caps, uint64_t caps2) noexcept {
-    constexpr uint64_t kHwcapAsimd   = UINT64_C(1) << 1;
-    constexpr uint64_t kHwcapAes     = UINT64_C(1) << 3;
-    constexpr uint64_t kHwcapPmull   = UINT64_C(1) << 4;
-    constexpr uint64_t kHwcapSha2    = UINT64_C(1) << 6;
-    constexpr uint64_t kHwcapSha3    = UINT64_C(1) << 17;
-    constexpr uint64_t kHwcapAsimdDp = UINT64_C(1) << 20;
-    constexpr uint64_t kHwcap2Sve2   = UINT64_C(1) << 1;
-    constexpr uint64_t kHwcap2I8mm   = UINT64_C(1) << 13;
+    (void)caps2;
+    constexpr uint64_t kHwcapAsimd = UINT64_C(1) << 1;
+    constexpr uint64_t kHwcapPmull = UINT64_C(1) << 4;
+    constexpr uint64_t kHwcapSha2  = UINT64_C(1) << 6;
+    constexpr uint64_t kHwcapSha3  = UINT64_C(1) << 17;
 
     uint32_t mask = 1u << LYNX_ISA_SCALAR;
     if ((caps & kHwcapAsimd) == 0u) return mask;
     mask |= 1u << LYNX_ISA_NEON;
-    if ((caps & kHwcapPmull) != 0u)   mask |= kArmPmull;
-    if ((caps & kHwcapAes) != 0u)     mask |= kArmAes;
-    if ((caps & kHwcapSha2) != 0u)    mask |= kArmSha2;
-    if ((caps & kHwcapSha3) != 0u)    mask |= kArmSha3;
-    if ((caps & kHwcapAsimdDp) != 0u) mask |= kArmDotProd;
-    if ((caps2 & kHwcap2I8mm) != 0u)  mask |= kArmI8mm;
-    if ((caps2 & kHwcap2Sve2) != 0u)  mask |= kArmSve2;
+    if ((caps & kHwcapPmull) != 0u) mask |= kArmPmull;
+    if ((caps & kHwcapSha2) != 0u)  mask |= kArmSha2;
+    if ((caps & kHwcapSha3) != 0u)  mask |= kArmSha3;
     return mask;
 }
 } // namespace lynx_internal

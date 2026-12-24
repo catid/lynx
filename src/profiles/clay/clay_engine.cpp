@@ -11697,7 +11697,7 @@ LynxResult clay_engine_verify_stripe(
             data_ro[i].bytes = shard_bytes;
         }
         return lynx_internal::integrity::verify_stripe_digest(
-            plan->wire_hash, auth, data_ro, g.k, shard_bytes);
+            plan->wire_hash, auth, data_ro, g.k, shard_bytes, nullptr, plan->isa);
     }
 
     return LYNX_SUCCESS;
@@ -11907,7 +11907,9 @@ LynxResult clay_engine_decode_vtc(
         commit_mask,
         caller_shards,
         &clay_vtc_parity_verify_cb,
-        parity_ctx);
+        parity_ctx,
+        nullptr,
+        plan->isa);
 }
 
 /* ========================================================================== */
@@ -12835,7 +12837,7 @@ LynxResult clay_engine_verify_stripe_mt(
             data_ro[i].bytes = shard_bytes;
         }
         return lynx_internal::integrity::verify_stripe_digest(
-            plan->wire_hash, auth, data_ro, g.k, shard_bytes, exec);
+            plan->wire_hash, auth, data_ro, g.k, shard_bytes, exec, plan->isa);
     }
     return LYNX_SUCCESS;
 }

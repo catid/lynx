@@ -857,7 +857,7 @@ if(LYNX_BUILD_TESTS)
         CXX_EXTENSIONS OFF
         INTERPROCEDURAL_OPTIMIZATION OFF
     )
-    target_include_directories(test_a1_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(test_a1_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(test_a1_kernels PRIVATE lynx::lynx)
     target_compile_options(test_a1_kernels PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
     if(NOT MSVC)
@@ -904,18 +904,30 @@ if(LYNX_BUILD_TESTS)
     if(LYNX_SANITIZER_FLAGS)
         target_link_options(test_a3_integrity PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
+       AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$"
+       AND NOT LYNX_ENABLE_SANITIZERS
+       AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+        target_compile_definitions(test_a3_integrity PRIVATE LYNX_TEST_WRAP_SCALAR_AUDIT=1)
+        target_link_options(test_a3_integrity PRIVATE
+            -Wl,--wrap=_ZN13lynx_internal15detect_host_isaEv
+            -Wl,--wrap=_ZN13lynx_internal19active_kernel_tableEv
+            -Wl,--wrap=_ZN13lynx_internal13x86_has_shaniEv
+            -Wl,--wrap=_ZN13lynx_internal12arm_has_sha2Ev
+        )
+    endif()
     add_test(NAME test_a3_integrity COMMAND test_a3_integrity)
 
     # 9. Wave-3 Universal Infrastructure: LX-308, LX-3 SIMD SHA-256, LX-MT (29/29) & 23-symbol zero-alloc wrap
     find_package(Threads REQUIRED)
-    add_executable(test_wave3_infra tests/test_wave3_infra.cpp)
+    add_executable(test_wave3_infra tests/test_wave3_infra.cpp tests/clay/clay_test_reference.cpp)
     set_target_properties(test_wave3_infra PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
         INTERPROCEDURAL_OPTIMIZATION OFF
     )
-    target_include_directories(test_wave3_infra PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(test_wave3_infra PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(test_wave3_infra PRIVATE lynx::lynx Threads::Threads)
     target_compile_options(test_wave3_infra PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
     if(NOT MSVC)

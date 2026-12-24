@@ -980,7 +980,6 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_avx512(
     std::size_t           cols,
     uint8_t* const*       dsts,
     std::size_t           rows_out,
-    const uint8_t*        /*G_mat*/,
     std::size_t           bytes,
     bool                  accumulate,
     bool                  stream_out) noexcept {
@@ -1007,7 +1006,7 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_avx512(
         }
         return;
     }
-    clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows_out, nullptr, bytes, accumulate, stream_out);
+    clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows_out, bytes, accumulate, stream_out);
 }
 
 LYNX_NOINLINE void clay_r6_flat_e2_twist_add_avx512(

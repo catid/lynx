@@ -394,7 +394,7 @@ void test_asr_rs_dense() {
         got[r] = actual[r];
     }
     for (unsigned k = 10u; k <= 24u; ++k) {
-        lynx_clay_r6::clay_r6_asr_rs_encode_scalar(inputs, k, ref, 6u, nullptr, bytes, false, false);
+        lynx_clay_r6::clay_r6_asr_rs_encode_scalar(inputs, k, ref, 6u, bytes, false, false);
         for (unsigned r = 0; r < 6; ++r) REQUIRE(expected[r][0] == kat[k-10u][r]);
         for (lynx_isa_t isa : {LYNX_ISA_AVX2_GFNI, LYNX_ISA_AVX512_GFNI}) {
             if (!lynx_internal::isa_is_supported(isa)) continue;
@@ -403,7 +403,7 @@ void test_asr_rs_dense() {
             for (unsigned rows : {4u, 6u}) {
                 for (bool stream : {false, true}) {
                     std::memset(actual, 0xa5, sizeof(actual));
-                    fn(inputs, k, got, rows, nullptr, bytes, false, stream);
+                    fn(inputs, k, got, rows, bytes, false, stream);
                     REQUIRE(std::memcmp(actual, expected, bytes * rows) == 0);
                     if (rows == 4u) REQUIRE(actual[4][0] == 0xa5u);
                 }
@@ -426,18 +426,6 @@ void test_asr_rs_tail_and_prefetch_bounds() {
         LYNX_ISA_NEON
     };
     const std::size_t kTailSizes[] = {1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 128u, 129u, 191u, 192u, 193u, 255u, 256u, 257u, 385u};
-    const lynx_config_t cfg16 = lynx::flat6(16u, 4096u);
-    lynx_info_t info16 = lynx_info_t{};
-    REQUIRE(lynx_describe(&cfg16, LYNX_ISA_SCALAR, &info16) == LYNX_SUCCESS);
-    lynx_clay_r6::ClayR6EnginePlan ep16{};
-    REQUIRE(lynx_clay_r6::clay_r6_engine_init(&cfg16, LYNX_ISA_SCALAR, info16.wire_hash, &ep16) == LYNX_SUCCESS);
-    uint8_t G_flat[6 * 16]{};
-    for (uint32_t r = 0u; r < 6u; ++r) {
-        for (uint32_t c = 0u; c < 16u; ++c) {
-            G_flat[r * 16u + c] = ep16.G[r][c];
-        }
-    }
-
     XorShift64 rng(UINT64_C(0xA5A2B41291911923));
     for (std::size_t sz : kTailSizes) {
         std::vector<std::vector<uint8_t>> cols_buf(16u);
@@ -461,7 +449,7 @@ void test_asr_rs_tail_and_prefetch_bounds() {
                     }
                     ref_ptrs[r] = ref_out[r].data();
                 }
-                lynx_clay_r6::clay_r6_asr_rs_encode_scalar(srcs, 16u, ref_ptrs, rows_out, G_flat, sz, accum, false);
+                lynx_clay_r6::clay_r6_asr_rs_encode_scalar(srcs, 16u, ref_ptrs, rows_out, sz, accum, false);
 
                 for (lynx_isa_t isa : isas) {
                     if (!lynx_internal::isa_is_supported(isa)) continue;
@@ -475,7 +463,7 @@ void test_asr_rs_tail_and_prefetch_bounds() {
                         }
                         got_ptrs[r] = got_out[r].data();
                     }
-                    fn(srcs, 16u, got_ptrs, rows_out, G_flat, sz, accum, false);
+                    fn(srcs, 16u, got_ptrs, rows_out, sz, accum, false);
                     for (std::size_t r = 0u; r < rows_out; ++r) {
                         REQUIRE(got_out[r] == ref_out[r]);
                     }

@@ -764,8 +764,9 @@ void flat64_encode_comp_range(
         ws->l1_p[0], ws->l1_p[1], ws->l1_p[2],
         ws->l1_p[3], ws->l1_p[4], ws->l1_p[5]
     };
+    const ClayR6AsrRsEncodeFn asr_fn = (plan->k > 10u) ? clay_r6_asr_rs_for_isa(kt->isa) : nullptr;
     uint8_t G_comp[6 * 24];
-    if (plan->k != 10u) {
+    if (plan->k != 10u && asr_fn == nullptr) {
         for (uint32_t r = 0u; r < 6u; ++r) {
             for (uint32_t j = 0u; j < plan->k; ++j) {
                 G_comp[r * plan->k + j] = plan->G[r][j];
@@ -793,8 +794,8 @@ void flat64_encode_comp_range(
             } else if (kt->isa == LYNX_ISA_AVX512_GFNI && plan->k == 24u && (b0 != 0u || b1 != L_a)) {
                 clay_r6_asr_rs_flat24_mt_avx512_gfni(d_in, l1_ptrs, blk);
 #endif
-            } else if (plan->k > 10u && clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
-                clay_r6_asr_rs_for_isa(kt->isa)(d_in, plan->k, l1_ptrs, 6u, G_comp, blk, false, false);
+            } else if (asr_fn != nullptr) {
+                asr_fn(d_in, plan->k, l1_ptrs, 6u, blk, false, false);
             } else {
                 run_matvec(kt, 6u, plan->k, G_comp, d_in, l1_ptrs, blk, false, false);
             }
@@ -1180,7 +1181,7 @@ void flat64_decode6_comp_range(
                             std::memcpy(c_dst, ws->S_buf[e][t], blk);
                             first = false;
                         } else {
-                            lynx_internal::xor_dispatch(c_dst, ws->S_buf[e][t], blk);
+                            lynx_internal::kernel_table_for_isa(kt->isa)->xor_acc(c_dst, ws->S_buf[e][t], blk);
                         }
                     }
                 }
@@ -1384,12 +1385,8 @@ void flat64_repair1_comp_range(
     const uint32_t km1 = plan->k - 1u;
     const uint32_t p_slot_base = (ci == 0u) ? 0u : 6u;
 
-    uint8_t G_comp_r1[6 * 24];
-    if (plan->k > 10u) {
-        for (uint32_t r = 0u; r < a; ++r) {
-            for (uint32_t j = 0u; j < plan->k; ++j) G_comp_r1[r * plan->k + j] = plan->G[r][j];
-        }
-    }
+    const ClayR6AsrRsEncodeFn asr_r1_fn = (plan->k > 10u) ? clay_r6_asr_rs_for_isa(kt->isa) : nullptr;
+    const auto xor_acc = lynx_internal::kernel_table_for_isa(kt->isa)->xor_acc;
     for (std::size_t b_off = b0; b_off < b1; b_off += kFlatEncTileBytes) {
         const std::size_t blk = (b1 - b_off < kFlatEncTileBytes) ? (b1 - b_off) : kFlatEncTileBytes;
 
@@ -1430,15 +1427,15 @@ void flat64_repair1_comp_range(
             };
             kt->xorsym_20mul_10to6(d10, xs_out, blk, false);
             for (uint32_t p = 0u; p < a; ++p) {
-                lynx_internal::xor_dispatch(ws->rhs[p], ws->tmp_xs[p], blk);
+                xor_acc(ws->rhs[p], ws->tmp_xs[p], blk);
             }
-        } else if (plan->k > 10u && clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+        } else if (asr_r1_fn != nullptr) {
             const uint8_t* d_all[24];
             for (uint32_t j = 0u; j < plan->k; ++j) {
                 d_all[j] = (j == f) ? nullptr : (node_plane_ptrs[j * plan->alpha + p_slot_base + gf] + b_off);
             }
             uint8_t* rhs_ptrs[6] = {ws->rhs[0], ws->rhs[1], ws->rhs[2], ws->rhs[3], ws->rhs[4], ws->rhs[5]};
-            clay_r6_asr_rs_for_isa(kt->isa)(d_all, plan->k, rhs_ptrs, a, G_comp_r1, blk, true, false);
+            asr_r1_fn(d_all, plan->k, rhs_ptrs, a, blk, true, false);
         } else {
             const uint8_t* surv_in[24];
             uint32_t sc = 0u;
@@ -2016,13 +2013,7 @@ void flat64_repair2_comp_range(
         }
     }
 
-    uint8_t G_comp_r2[6 * 24];
     const auto asr_fn = (plan->k > 10u) ? clay_r6_asr_rs_for_isa(kt->isa) : nullptr;
-    if (asr_fn != nullptr) {
-        for (uint32_t r = 0u; r < a; ++r) {
-            for (uint32_t j = 0u; j < plan->k; ++j) G_comp_r2[r * plan->k + j] = plan->G[r][j];
-        }
-    }
     const auto xor_acc = lynx_internal::kernel_table_for_isa(kt->isa)->xor_acc;
 
     const uint8_t* d10_base[2][10]{};
@@ -2104,8 +2095,8 @@ void flat64_repair2_comp_range(
             }
             uint8_t* r1_ptrs[6] = {ws->rhs1[0], ws->rhs1[1], ws->rhs1[2], ws->rhs1[3], ws->rhs1[4], ws->rhs1[5]};
             uint8_t* r2_ptrs[6] = {ws->rhs2[0], ws->rhs2[1], ws->rhs2[2], ws->rhs2[3], ws->rhs2[4], ws->rhs2[5]};
-            asr_fn(d1_all, plan->k, r1_ptrs, a, G_comp_r2, blk, true, false);
-            asr_fn(d2_all, plan->k, r2_ptrs, a, G_comp_r2, blk, true, false);
+            asr_fn(d1_all, plan->k, r1_ptrs, a, blk, true, false);
+            asr_fn(d2_all, plan->k, r2_ptrs, a, blk, true, false);
         } else {
             const uint8_t* s1_in[24];
             const uint8_t* s2_in[24];
@@ -2498,10 +2489,13 @@ void shared16_encode_range(
 
     std::memset(ws->zero_tile, 0, sizeof(ws->zero_tile));
 
+    const ClayR6AsrRsEncodeFn asr_sh_fn = (k0 != 10u) ? clay_r6_asr_rs_for_isa(kt->isa) : nullptr;
     uint8_t G_m[6 * 18]{};
-    for (uint32_t r = 0u; r < 6u; ++r) {
-        for (uint32_t c = 0u; c < k0; ++c) {
-            G_m[r * k0 + c] = plan->G[r][c];
+    if (k0 != 10u && asr_sh_fn == nullptr) {
+        for (uint32_t r = 0u; r < 6u; ++r) {
+            for (uint32_t c = 0u; c < k0; ++c) {
+                G_m[r * k0 + c] = plan->G[r][c];
+            }
         }
     }
 
@@ -2577,11 +2571,11 @@ void shared16_encode_range(
                 }
                 if (k0 == 10u) {
                     kt->xorsym_20mul_10to6(in_p, out_p, blk, false);
-                } else if (clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+                } else if (asr_sh_fn != nullptr) {
                     for (uint32_t c = 0u; c < k0; ++c) {
                         if (in_p[c] == ws->zero_tile) in_p[c] = nullptr;
                     }
-                    clay_r6_asr_rs_for_isa(kt->isa)(in_p, k0, out_p, 6u, G_m, blk, false, false);
+                    asr_sh_fn(in_p, k0, out_p, 6u, blk, false, false);
                 } else {
                     run_matvec(kt, 6u, k0, G_m, in_p, out_p, blk, false, false);
                 }
@@ -2619,11 +2613,11 @@ void shared16_encode_range(
                 }
                 if (k0 == 10u) {
                     kt->xorsym_20mul_10to6(in_p, out_p, blk, false);
-                } else if (clay_r6_asr_rs_for_isa(kt->isa) != nullptr) {
+                } else if (asr_sh_fn != nullptr) {
                     for (uint32_t c = 0u; c < k0; ++c) {
                         if (in_p[c] == ws->zero_tile) in_p[c] = nullptr;
                     }
-                    clay_r6_asr_rs_for_isa(kt->isa)(in_p, k0, out_p, 6u, G_m, blk, false, false);
+                    asr_sh_fn(in_p, k0, out_p, 6u, blk, false, false);
                 } else {
                     run_matvec(kt, 6u, k0, G_m, in_p, out_p, blk, false, false);
                 }
@@ -5625,8 +5619,6 @@ std::size_t clay_r6_engine_workspace_bytes(
                         ? ((plan->k == 10u) ? sizeof(SharedEnc10WorkerWs) : sizeof(SharedEncWorkerWs))
                         : sizeof(FlatEncWorkerWs);
             break;
-        case CLAY_R6_OP_PLAN_REPAIR:
-            return clay_r6_engine_plan_repair_workspace_bytes(plan, nullptr, 0u);
         case CLAY_R6_OP_REPAIR_SINGLE:
             plan_b = is_shared ? sizeof(SharedRep1Plan) : sizeof(FlatRep1Plan);
             per_w  = is_shared ? sizeof(SharedRep1WorkerWs) : sizeof(FlatRep1WorkerWs);
@@ -5642,12 +5634,16 @@ std::size_t clay_r6_engine_workspace_bytes(
         case CLAY_R6_OP_DECODE: {
             const std::size_t dec_plan  = (is_shared ? sizeof(SharedDec6Plan) : sizeof(FlatDec6Plan)) +
                                           sizeof(SharedDec6BuildScratch) + (144u * 432u);
+            const std::size_t rep1_plan = is_shared ? sizeof(SharedRep1Plan) : sizeof(FlatRep1Plan);
             const std::size_t rep2_plan = (is_shared ? sizeof(SharedRep2Plan) : sizeof(FlatRep2Plan)) +
                                           sizeof(SharedDec6BuildScratch) + sizeof(SharedRep2BuildLocals) + (144u * 432u);
-            plan_b = (num_erased >= 2u && rep2_plan > dec_plan) ? rep2_plan : dec_plan;
+            plan_b = (rep1_plan > dec_plan) ? rep1_plan : dec_plan;
+            if (num_erased >= 2u && rep2_plan > plan_b) plan_b = rep2_plan;
             const std::size_t dec_w  = is_shared ? sizeof(SharedDec6WorkerWs) : sizeof(FlatDec6WorkerWs);
+            const std::size_t rep1_w = is_shared ? sizeof(SharedRep1WorkerWs) : sizeof(FlatRep1WorkerWs);
             const std::size_t rep2_w = is_shared ? sizeof(SharedRep2FastWs) : (sizeof(FlatRep2FastWs) + sizeof(FlatDec6WorkerWs));
-            per_w = (num_erased >= 2u && rep2_w > dec_w) ? rep2_w : dec_w;
+            per_w = (rep1_w > dec_w) ? rep1_w : dec_w;
+            if (num_erased >= 2u && rep2_w > per_w) per_w = rep2_w;
             break;
         }
         case CLAY_R6_OP_VERIFY:
@@ -7165,12 +7161,16 @@ LynxResult clay_r6_decode_internal(
         caller_idx_of[nd] = static_cast<int32_t>(i);
     }
 
+    uint32_t all_surv_cnt = 0u;
     bool chosen_surv[kClayR6MaxN]{};
     uint32_t sf_cnt = 0u;
-    for (uint32_t h = 0u; h < plan->n && sf_cnt < plan->k; ++h) {
+    for (uint32_t h = 0u; h < plan->n; ++h) {
         if (!is_erased[h] && surviving_shards[h] != nullptr) {
-            chosen_surv[h] = true;
-            ++sf_cnt;
+            ++all_surv_cnt;
+            if (sf_cnt < plan->k) {
+                chosen_surv[h] = true;
+                ++sf_cnt;
+            }
         }
     }
     if (sf_cnt < plan->k) return LYNX_NEED_MORE_DATA;
@@ -7180,23 +7180,154 @@ LynxResult clay_r6_decode_internal(
         arena_alloc_zero(arena, static_cast<std::size_t>(kClayR6MaxN * 16u) * sizeof(const uint8_t*)));
     if (slot_ptrs == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
 
-    for (uint32_t h = 0u; h < plan->n; ++h) {
-        if (!chosen_surv[h]) continue;
-        const uint8_t* base = surviving_shards[h];
+    const bool full_surv_fast = (num_erased <= 2u && all_surv_cnt == (plan->n - num_erased));
+    auto bind_node_slots = [&](uint32_t h, const uint8_t* base) noexcept {
         if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
             for (uint32_t ps = 0u; ps < 16u; ++ps) {
-                slot_ptrs[h * 16u + ps] = base + static_cast<std::size_t>(ps) * static_cast<std::size_t>(plan->L16);
+                slot_ptrs[h * 16u + ps] = (base != nullptr)
+                    ? (base + static_cast<std::size_t>(ps) * static_cast<std::size_t>(plan->L16))
+                    : nullptr;
             }
         } else {
             const std::size_t L6 = static_cast<std::size_t>(plan->L6);
             const std::size_t L4 = static_cast<std::size_t>(plan->L4);
-            for (uint32_t p = 0u; p < 6u; ++p) slot_ptrs[h * 10u + p] = base + static_cast<std::size_t>(p) * L6;
-            for (uint32_t p = 0u; p < 4u; ++p) slot_ptrs[h * 10u + 6u + p] = base + 6u * L6 + static_cast<std::size_t>(p) * L4;
+            for (uint32_t p = 0u; p < 6u; ++p) {
+                slot_ptrs[h * 10u + p] = (base != nullptr) ? (base + static_cast<std::size_t>(p) * L6) : nullptr;
+            }
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                slot_ptrs[h * 10u + 6u + p] = (base != nullptr) ? (base + 6u * L6 + static_cast<std::size_t>(p) * L4) : nullptr;
+            }
+        }
+    };
+
+    for (uint32_t h = 0u; h < plan->n; ++h) {
+        if (full_surv_fast ? (!is_erased[h] && surviving_shards[h] != nullptr) : chosen_surv[h]) {
+            bind_node_slots(h, surviving_shards[h]);
         }
     }
 
     const std::size_t stripe_b = static_cast<std::size_t>(num_erased) * static_cast<std::size_t>(plan->shard_bytes);
     const bool stream_out = allow_stream && should_stream_out(stripe_b, workers);
+
+    if (full_surv_fast) {
+        const std::size_t saved_off = arena.off;
+        if (plan->profile == LYNX_PROFILE_SHARED16_R6) {
+            const std::size_t su = 128u;
+            const std::size_t n_units = static_cast<std::size_t>(plan->L16) / su;
+            const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_units)
+                                       ? workers
+                                       : static_cast<uint32_t>(n_units);
+            if (num_erased == 1u) {
+                const uint32_t f  = erased_nodes[0];
+                const uint32_t mf = clay_r6_external_to_mother(plan, f);
+                const uint32_t gf = mf / 4u, df = gf & 1u;
+                auto* rp = reinterpret_cast<SharedRep1Plan*>(arena_alloc_zero(arena, sizeof(SharedRep1Plan)));
+                if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                for (uint32_t cand_gp = df; cand_gp < plan->t_groups; cand_gp += 2u) {
+                    if (cand_gp == gf) continue;
+                    if (!build_shared16_rep1_plan(plan, f, cand_gp, rp)) continue;
+                    auto* ws = reinterpret_cast<SharedRep1WorkerWs*>(
+                        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep1WorkerWs)));
+                    if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                    if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                        shared16_repair1_range(plan, *rp, slot_ptrs, reconstructed_out[0], 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                    } else {
+                        SharedRep1TaskCtx ctx{plan, rp, slot_ptrs, reconstructed_out[0], ws, su, n_units, stream_out, eff_w, 0u};
+                        exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep1_task, &ctx);
+                        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
+                    }
+                    return LYNX_SUCCESS;
+                }
+            } else {
+                auto* rp = reinterpret_cast<SharedRep2Plan*>(arena_alloc_zero(arena, sizeof(SharedRep2Plan)));
+                if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (build_shared16_rep2_plan(plan, erased_nodes[0], erased_nodes[1], false, rp, arena) && rp->dag_ready) {
+                    auto* ws = reinterpret_cast<SharedRep2FastWs*>(
+                        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(SharedRep2FastWs)));
+                    if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                    uint8_t* dst1 = (caller_idx_of[rp->ext_f1] >= 0) ? reconstructed_out[caller_idx_of[rp->ext_f1]] : nullptr;
+                    uint8_t* dst2 = (caller_idx_of[rp->ext_f2] >= 0) ? reconstructed_out[caller_idx_of[rp->ext_f2]] : nullptr;
+                    if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                        shared16_repair2_range(plan, *rp, slot_ptrs, dst1, dst2, 0u, static_cast<std::size_t>(plan->L16), &ws[0], stream_out);
+                    } else {
+                        SharedRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, su, n_units, stream_out, eff_w, 0u};
+                        exec->parallel_for(exec->ctx, eff_w, n_units, &shared16_rep2_task, &ctx);
+                        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
+                    }
+                    return LYNX_SUCCESS;
+                }
+            }
+        } else {
+            const std::size_t su = static_cast<std::size_t>(plan->symbol_bytes) * 64u;
+            const std::size_t L6 = static_cast<std::size_t>(plan->L6);
+            const std::size_t L4 = static_cast<std::size_t>(plan->L4);
+            const std::size_t n6 = L6 / su;
+            const std::size_t n4 = L4 / su;
+            const std::size_t n_tot = n6 + n4;
+            const uint32_t eff_w = (static_cast<std::size_t>(workers) < n_tot)
+                                       ? workers
+                                       : static_cast<uint32_t>(n_tot);
+            if (num_erased == 1u) {
+                const uint32_t f = erased_nodes[0];
+                auto* rp = reinterpret_cast<FlatRep1Plan*>(arena_alloc_zero(arena, sizeof(FlatRep1Plan)));
+                auto* ws = reinterpret_cast<FlatRep1WorkerWs*>(
+                    arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep1WorkerWs)));
+                if (rp == nullptr || ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (build_flat64_rep1_plan(plan, f, rp)) {
+                    for (uint32_t w = 0u; w < eff_w; ++w) std::memset(ws[w].zero_tile, 0, sizeof(ws[w].zero_tile));
+                    if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                        if (f < plan->k) {
+                            flat64_repair1_comp_range(plan, *rp, 0u, slot_ptrs, reconstructed_out[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
+                            flat64_repair1_comp_range(plan, *rp, 1u, slot_ptrs, reconstructed_out[0], 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                        } else {
+                            flat64_rep1_parity_comp_range(plan, f - plan->k, 0u, slot_ptrs, reconstructed_out[0], 0u,      L6, 0u, L6, &ws[0], stream_out);
+                            flat64_rep1_parity_comp_range(plan, f - plan->k, 1u, slot_ptrs, reconstructed_out[0], 6u * L6, L4, 0u, L4, &ws[0], stream_out);
+                        }
+                    } else {
+                        FlatRep1TaskCtx ctx{plan, rp, slot_ptrs, reconstructed_out[0], ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
+                        exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep1_task, &ctx);
+                        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
+                    }
+                    return LYNX_SUCCESS;
+                }
+            } else {
+                auto* rp = reinterpret_cast<FlatRep2Plan*>(arena_alloc_zero(arena, sizeof(FlatRep2Plan)));
+                if (rp == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                if (build_flat64_rep2_plan(plan, erased_nodes[0], erased_nodes[1], rp, arena) &&
+                    (rp->comp[0].fast_2plane || rp->comp[1].fast_2plane)) {
+                    auto* ws = reinterpret_cast<FlatRep2FastWs*>(
+                        arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatRep2FastWs)));
+                    if (ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                    FlatDec6WorkerWs* fb_ws = nullptr;
+                    if (!rp->comp[0].fast_2plane || !rp->comp[1].fast_2plane) {
+                        fb_ws = reinterpret_cast<FlatDec6WorkerWs*>(
+                            arena_alloc(arena, static_cast<std::size_t>(eff_w) * sizeof(FlatDec6WorkerWs)));
+                        if (fb_ws == nullptr) return LYNX_WORKSPACE_TOO_SMALL;
+                    }
+                    uint8_t* dst1 = reconstructed_out[caller_idx_of[rp->f1]];
+                    uint8_t* dst2 = reconstructed_out[caller_idx_of[rp->f2]];
+                    if (eff_w <= 1u || exec == nullptr || exec->parallel_for == nullptr) {
+                        const bool flat_pair10_1t_nt =
+                            allow_stream && (plan->k == 10u) && (plan->isa == LYNX_ISA_AVX512_GFNI) &&
+                            (plan->shard_bytes >= 524288u);
+                        const bool s0 = stream_out || (flat_pair10_1t_nt && rp->comp[0].has_pair10_fast);
+                        const bool s1 = stream_out || (flat_pair10_1t_nt && rp->comp[1].has_pair10_fast);
+                        flat64_repair2_comp_range(plan, *rp, 0u, slot_ptrs, dst1, dst2, 0u,      L6, 0u, L6, &ws[0], fb_ws, s0);
+                        flat64_repair2_comp_range(plan, *rp, 1u, slot_ptrs, dst1, dst2, 6u * L6, L4, 0u, L4, &ws[0], fb_ws, s1);
+                    } else {
+                        FlatRep2TaskCtx ctx{plan, rp, slot_ptrs, dst1, dst2, ws, fb_ws, L6, L4, su, n6, n_tot, stream_out, eff_w, 0u};
+                        exec->parallel_for(exec->ctx, eff_w, n_tot, &flat64_rep2_task, &ctx);
+                        if (LYNX_ATOMIC_LOAD_U32_RELAXED(&ctx.bad_worker) != 0u) return LYNX_INVALID_ARGUMENT;
+                    }
+                    return LYNX_SUCCESS;
+                }
+            }
+        }
+        arena.off = saved_off;
+        for (uint32_t h = 0u; h < plan->n; ++h) {
+            if (!chosen_surv[h]) bind_node_slots(h, nullptr);
+        }
+    }
 
     uint32_t E6[6];
     uint8_t* out6[6]{};
@@ -7340,7 +7471,7 @@ LynxResult clay_r6_engine_verify_stripe_mt(
             data_ro[j].bytes = sb;
         }
         return lynx_internal::integrity::verify_stripe_digest(
-            plan->wire_hash, auth, data_ro, plan->k, sb, exec);
+            plan->wire_hash, auth, data_ro, plan->k, sb, exec, plan->isa);
     }
     return LYNX_SUCCESS;
 }
@@ -7464,12 +7595,19 @@ LynxResult clay_r6_engine_locate_and_correct_bdd(
         if (enc_rc != LYNX_SUCCESS) return enc_rc;
 
         bool found_diff = false;
+        constexpr std::size_t kCmpChunk = 4096u;
         for (uint32_t r = 0u; r < 6u && !found_diff; ++r) {
             const uint8_t* p_rx = shards[plan->k + r];
-            for (std::size_t pos = 0u; pos < sb; ++pos) {
-                if (staged[r][pos] != p_rx[pos]) {
-                    push_witness(extract_witness(pos));
-                    found_diff = true;
+            for (std::size_t base = 0u; base < sb; base += kCmpChunk) {
+                const std::size_t clen = (sb - base < kCmpChunk) ? (sb - base) : kCmpChunk;
+                if (std::memcmp(staged[r] + base, p_rx + base, clen) != 0) {
+                    for (std::size_t pos = base; pos < base + clen; ++pos) {
+                        if (staged[r][pos] != p_rx[pos]) {
+                            push_witness(extract_witness(pos));
+                            found_diff = true;
+                            break;
+                        }
+                    }
                     break;
                 }
             }

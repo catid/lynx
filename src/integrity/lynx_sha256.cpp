@@ -705,7 +705,8 @@ void stripe_digest_begin(
     Sha256Ctx*         ctx,
     const lynx_hash_t& wire_hash,
     uint64_t           stripe_id,
-    uint64_t           generation) noexcept {
+    uint64_t           generation,
+    bool               disable_hw) noexcept {
     if (ctx == nullptr) {
         return;
     }
@@ -713,6 +714,7 @@ void stripe_digest_begin(
     sha_store_le64(meta + 0u, stripe_id);
     sha_store_le64(meta + 8u, generation);
     sha256_init(ctx);
+    ctx->disable_hw = disable_hw;
     (void)sha256_update_checked(ctx, LYNX_STRIPE_DIGEST_DOMAIN, LYNX_STRIPE_DIGEST_DOMAIN_BYTES);
     (void)sha256_update_checked(ctx, wire_hash.bytes, LYNX_HASH_BYTES);
     (void)sha256_update_checked(ctx, meta, sizeof(meta));
@@ -753,7 +755,12 @@ void LYNX_CALL hash_shards(void* arg, uint32_t, std::size_t first, std::size_t e
     while (first < end) {
         const std::size_t left = end - first;
 #if defined(LYNX_HAS_X86_SHANI)
-        // Prefer two interleaved SHA-NI streams to a mostly empty vector.
+        // Prefer 4-way / 2-way interleaved 128-bit XMM SHA-NI streams to software SIMD or a sparse 16-lane vector.
+        if (job.prefer_sha && left >= 4u && (job.lanes < 16u || left < 16u) && x86_has_shani()) {
+            hash_shard_group<4u>(job, first, 4u, &sha256_x4_x86_shani);
+            first += 4u;
+            continue;
+        }
         if (job.prefer_sha && left >= 2u && (job.lanes < 16u || left < 13u) && x86_has_shani()) {
             hash_shard_group<2u>(job, first, 2u, &sha256_x2_x86_shani);
             first += 2u;
@@ -809,8 +816,7 @@ LynxResult compute_stripe_digest(
     std::size_t lanes = 0;
     if (!select_sha256_mb_backend(isa, &lanes, &fn)) return LYNX_PLATFORM_UNSUPPORTED;
     Sha256Ctx root;
-    stripe_digest_begin(&root, wire_hash, stripe_id, generation);
-    root.disable_hw = isa == LYNX_ISA_SCALAR;
+    stripe_digest_begin(&root, wire_hash, stripe_id, generation, isa == LYNX_ISA_SCALAR);
     // Bound stack use even for large LRC geometries. Workers write disjoint
     // slots and the synchronous join precedes the ordered fold into the root.
     constexpr std::size_t chunk = 32u;
@@ -819,9 +825,12 @@ LynxResult compute_stripe_digest(
         const std::size_t count = k - base < chunk ? k - base : chunk;
         ShardHashJob job{wire_hash, stripe_id, generation, data_shards + base,
                          hashes, base, lanes, fn, root.disable_hw,
-                         isa == LYNX_ISA_AUTO || lanes == 16u};
-        if (exec && exec->workers > 1u && exec->parallel_for) {
-            exec->parallel_for(exec->ctx, exec->workers, count, hash_shards, &job);
+                         !root.disable_hw};
+        const uint32_t eff_w = (exec != nullptr && static_cast<std::size_t>(exec->workers) > count)
+                                   ? static_cast<uint32_t>(count)
+                                   : (exec != nullptr ? exec->workers : 1u);
+        if (exec && eff_w > 1u && exec->parallel_for) {
+            exec->parallel_for(exec->ctx, eff_w, count, hash_shards, &job);
         } else {
             hash_shards(&job, 0u, 0u, count);
         }
@@ -837,7 +846,8 @@ LynxResult verify_stripe_digest(
     const lynx_ro_t*        data_shards,
     std::size_t             k,
     std::size_t             shard_bytes,
-    const lynx_exec_t*      exec) noexcept {
+    const lynx_exec_t*      exec,
+    lynx_isa_t              isa) noexcept {
     if (auth == nullptr) {
         return LYNX_AUTH_REQUIRED;
     }
@@ -851,7 +861,7 @@ LynxResult verify_stripe_digest(
     lynx_hash_t computed{};
     const LynxResult rc = compute_stripe_digest(
         wire_hash, auth->stripe_id, auth->generation,
-        data_shards, k, shard_bytes, &computed, LYNX_ISA_AUTO, exec);
+        data_shards, k, shard_bytes, &computed, isa, exec);
     if (rc != LYNX_SUCCESS) {
         return rc;
     }
@@ -865,7 +875,8 @@ void leaf_digest_begin(
     const lynx_hash_t&  wire_hash,
     uint64_t            stripe_id,
     uint64_t            leaf_generation,
-    const lynx_range_t& range) noexcept {
+    const lynx_range_t& range,
+    bool                disable_hw) noexcept {
     if (ctx == nullptr) {
         return;
     }
@@ -876,6 +887,7 @@ void leaf_digest_begin(
     sha_store_le64(meta + 20u, range.off);
     sha_store_le64(meta + 28u, range.len);
     sha256_init(ctx);
+    ctx->disable_hw = disable_hw;
     (void)sha256_update_checked(ctx, LYNX_LEAF_DIGEST_DOMAIN, LYNX_LEAF_DIGEST_DOMAIN_BYTES);
     (void)sha256_update_checked(ctx, wire_hash.bytes, LYNX_HASH_BYTES);
     (void)sha256_update_checked(ctx, meta, sizeof(meta));
@@ -888,7 +900,8 @@ LynxResult compute_leaf_digest(
     const lynx_range_t& range,
     const void*         payload,
     std::size_t         payload_bytes,
-    lynx_hash_t*        out_digest) noexcept {
+    lynx_hash_t*        out_digest,
+    bool                disable_hw) noexcept {
     if (out_digest == nullptr) {
         return LYNX_INVALID_ARGUMENT;
     }
@@ -898,7 +911,7 @@ LynxResult compute_leaf_digest(
     }
 
     Sha256Ctx ctx{};
-    leaf_digest_begin(&ctx, wire_hash, stripe_id, leaf_generation, range);
+    leaf_digest_begin(&ctx, wire_hash, stripe_id, leaf_generation, range, disable_hw);
     if (!sha256_update_checked(&ctx, payload, payload_bytes) ||
         !sha256_final_checked(&ctx, out_digest->bytes)) {
         return LYNX_OVERFLOW;
@@ -908,7 +921,7 @@ LynxResult compute_leaf_digest(
 
 namespace {
 
-LynxResult compute_leaf_digest_with_hw_policy(
+inline LynxResult compute_leaf_digest_with_hw_policy(
     const lynx_hash_t&  wire_hash,
     uint64_t            stripe_id,
     uint64_t            leaf_generation,
@@ -917,34 +930,8 @@ LynxResult compute_leaf_digest_with_hw_policy(
     std::size_t         payload_bytes,
     lynx_hash_t*        out_digest,
     bool                disable_hw) noexcept {
-    if (!disable_hw) {
-        return compute_leaf_digest(
-            wire_hash, stripe_id, leaf_generation, range, payload, payload_bytes, out_digest);
-    }
-    if (out_digest == nullptr) {
-        return LYNX_INVALID_ARGUMENT;
-    }
-    const LynxResult valid_rc = validate_leaf_range_and_payload(range, payload, payload_bytes);
-    if (valid_rc != LYNX_SUCCESS) {
-        return valid_rc;
-    }
-    Sha256Ctx ctx{};
-    sha256_init(&ctx);
-    ctx.disable_hw = true;
-    uint8_t meta[36];
-    sha_store_le64(meta + 0u,  stripe_id);
-    sha_store_le64(meta + 8u,  leaf_generation);
-    sha_store_le32(meta + 16u, range.node);
-    sha_store_le64(meta + 20u, range.off);
-    sha_store_le64(meta + 28u, range.len);
-    (void)sha256_update_checked(&ctx, LYNX_LEAF_DIGEST_DOMAIN, LYNX_LEAF_DIGEST_DOMAIN_BYTES);
-    (void)sha256_update_checked(&ctx, wire_hash.bytes, LYNX_HASH_BYTES);
-    (void)sha256_update_checked(&ctx, meta, sizeof(meta));
-    if (!sha256_update_checked(&ctx, payload, payload_bytes) ||
-        !sha256_final_checked(&ctx, out_digest->bytes)) {
-        return LYNX_OVERFLOW;
-    }
-    return LYNX_SUCCESS;
+    return compute_leaf_digest(
+        wire_hash, stripe_id, leaf_generation, range, payload, payload_bytes, out_digest, disable_hw);
 }
 
 template <std::size_t MaxLanes>
@@ -1836,7 +1823,8 @@ LynxResult verify_and_commit_stripe(
     const lynx_rw_t*        caller_shards,
     ParityVerifyFn          parity_verify,
     lynx_ro_t               parity_ctx,
-    const lynx_exec_t*      exec) noexcept {
+    const lynx_exec_t*      exec,
+    lynx_isa_t              isa) noexcept {
     /* Step 1: Mandatory pre-read authentication check BEFORE reading any payload byte! */
     const LynxResult auth_pre_rc = validate_ec_auth_preread(mode, auth);
     if (auth_pre_rc != LYNX_SUCCESS) {
@@ -1962,7 +1950,7 @@ LynxResult verify_and_commit_stripe(
     (void)syndrome_is_zero;
     if (auth != nullptr) {
         const LynxResult vtc_rc = verify_stripe_digest(
-            wire_hash, auth, staged_shards, k, shard_bytes, exec);
+            wire_hash, auth, staged_shards, k, shard_bytes, exec, isa);
         if (vtc_rc != LYNX_SUCCESS) {
             return vtc_rc;
         }

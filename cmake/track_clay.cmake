@@ -64,7 +64,7 @@ if(LYNX_ARCH_WASM32 AND LYNX_WASM_SIMD128)
 endif()
 
 if(LYNX_BUILD_TESTS)
-    add_executable(test_clay_b0 tests/clay/test_clay_b0.cpp)
+    add_executable(test_clay_b0 tests/clay/test_clay_b0.cpp tests/clay/clay_test_reference.cpp)
     set_target_properties(test_clay_b0 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -74,6 +74,7 @@ if(LYNX_BUILD_TESTS)
     target_include_directories(test_clay_b0 PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
     )
     target_link_libraries(test_clay_b0 PRIVATE lynx::lynx)
     if(DEFINED LYNX_COMMON_CXX_FLAGS)
@@ -85,7 +86,7 @@ if(LYNX_BUILD_TESTS)
     endif()
     add_test(NAME clay_b0 COMMAND test_clay_b0)
 
-    add_executable(test_clay_b1 tests/clay/test_clay_b1.cpp)
+    add_executable(test_clay_b1 tests/clay/test_clay_b1.cpp tests/clay/clay_test_reference.cpp)
     set_target_properties(test_clay_b1 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -95,6 +96,7 @@ if(LYNX_BUILD_TESTS)
     target_include_directories(test_clay_b1 PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
     )
     target_link_libraries(test_clay_b1 PRIVATE lynx::lynx)
     if(DEFINED LYNX_COMMON_CXX_FLAGS)

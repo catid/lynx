@@ -126,11 +126,6 @@ const ClayR6KernelTable* clay_r6_kernel_table_for_isa(lynx_isa_t isa) noexcept {
     }
 }
 
-const ClayR6KernelTable& active_clay_r6_kernel_table() noexcept {
-    const ClayR6KernelTable* tbl = clay_r6_kernel_table_for_isa(lynx_internal::detect_host_isa());
-    return (tbl != nullptr) ? *tbl : kClayR6KernelTableScalar;
-}
-
 ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(lynx_isa_t isa) noexcept {
     switch (isa) {
         case LYNX_ISA_SCALAR:

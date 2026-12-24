@@ -130,6 +130,72 @@ LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t*
     }
 }
 
+LYNX_NOINLINE void compress_x4(
+    State& s0, State& s1, State& s2, State& s3,
+    const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3,
+    std::size_t count) noexcept {
+    State a = s0;
+    State b = s1;
+    State c = s2;
+    State d = s3;
+    const __m128i bswap = _mm_load_si128(reinterpret_cast<const __m128i*>(kSha256Bswap32));
+    for (std::size_t i = 0u; i < count; ++i) {
+        alignas(16) uint32_t saved[32];
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 0),  a.abef);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 4),  a.cdgh);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 8),  b.abef);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 12), b.cdgh);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 16), c.abef);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 20), c.cdgh);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 24), d.abef);
+        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 28), d.cdgh);
+
+        Schedule w0 = load_schedule(p0 + 64u * i, bswap);
+        Schedule w1 = load_schedule(p1 + 64u * i, bswap);
+        Schedule w2 = load_schedule(p2 + 64u * i, bswap);
+        Schedule w3 = load_schedule(p3 + 64u * i, bswap);
+
+#if defined(__GNUC__) && !defined(__clang__)
+        #pragma GCC unroll 16
+#elif defined(__clang__)
+        #pragma clang loop unroll_count(16)
+#endif
+        for (unsigned j = 0u; j < 16u; ++j) {
+            const uint32_t* kp = kSha256K + 4u * j;
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(kp));
+#else
+            LYNX_COMPILER_BARRIER();
+#endif
+            const __m128i kv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp));
+            if (j < 12u) {
+                rounds4<true>(a, w0, kv);
+                rounds4<true>(b, w1, kv);
+                rounds4<true>(c, w2, kv);
+                rounds4<true>(d, w3, kv);
+            } else {
+                rounds4<false>(a, w0, kv);
+                rounds4<false>(b, w1, kv);
+                rounds4<false>(c, w2, kv);
+                rounds4<false>(d, w3, kv);
+            }
+        }
+
+        a.abef = _mm_add_epi32(a.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 0)));
+        a.cdgh = _mm_add_epi32(a.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 4)));
+        b.abef = _mm_add_epi32(b.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 8)));
+        b.cdgh = _mm_add_epi32(b.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 12)));
+        c.abef = _mm_add_epi32(c.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 16)));
+        c.cdgh = _mm_add_epi32(c.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 20)));
+        d.abef = _mm_add_epi32(d.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 24)));
+        d.cdgh = _mm_add_epi32(d.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 28)));
+    }
+    s0 = a;
+    s1 = b;
+    s2 = c;
+    s3 = d;
+}
+
 } // namespace
 
 void sha256_x86_shani(uint32_t state[8], const uint8_t* data, std::size_t count) noexcept {
@@ -159,6 +225,34 @@ void sha256_x2_x86_shani(uint32_t* state, const uint8_t* const data[], std::size
     for (unsigned r = 0u; r < 8u; ++r) {
         state[r * 2u + 0u] = s0[r];
         state[r * 2u + 1u] = s1[r];
+    }
+}
+
+void sha256_x4_x86_shani(uint32_t* state, const uint8_t* const data[], std::size_t count) noexcept {
+    if (count == 0u) {
+        return;
+    }
+    uint32_t s0[8], s1[8], s2[8], s3[8];
+    for (unsigned r = 0u; r < 8u; ++r) {
+        s0[r] = state[r * 4u + 0u];
+        s1[r] = state[r * 4u + 1u];
+        s2[r] = state[r * 4u + 2u];
+        s3[r] = state[r * 4u + 3u];
+    }
+    State a = pack_state(s0);
+    State b = pack_state(s1);
+    State c = pack_state(s2);
+    State d = pack_state(s3);
+    compress_x4(a, b, c, d, data[0], data[1], data[2], data[3], count);
+    unpack_state(a, s0);
+    unpack_state(b, s1);
+    unpack_state(c, s2);
+    unpack_state(d, s3);
+    for (unsigned r = 0u; r < 8u; ++r) {
+        state[r * 4u + 0u] = s0[r];
+        state[r * 4u + 1u] = s1[r];
+        state[r * 4u + 2u] = s2[r];
+        state[r * 4u + 3u] = s3[r];
     }
 }
 

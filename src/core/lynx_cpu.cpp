@@ -154,30 +154,21 @@ uint32_t probe_host_isa_mask() noexcept {
         }
         return size == sizeof(value) && value == 1;
     };
-    if (feature_v80_crypto("hw.optional.arm.FEAT_PMULL"))                  mask |= kArmPmull;
-    if (feature_v80_crypto("hw.optional.arm.FEAT_AES"))                    mask |= kArmAes;
-    if (feature_v80_crypto("hw.optional.arm.FEAT_SHA256"))                 mask |= kArmSha2;
-    if (feature("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3"))  mask |= kArmSha3;
-    if (feature("hw.optional.arm.FEAT_DotProd", "hw.optional.armv8_2_dp")) mask |= kArmDotProd;
-    if (feature("hw.optional.arm.FEAT_I8MM"))                              mask |= kArmI8mm;
+    if (feature_v80_crypto("hw.optional.arm.FEAT_PMULL"))                 mask |= kArmPmull;
+    if (feature_v80_crypto("hw.optional.arm.FEAT_SHA256"))                mask |= kArmSha2;
+    if (feature("hw.optional.arm.FEAT_SHA3", "hw.optional.armv8_2_sha3")) mask |= kArmSha3;
     return mask;
 #elif defined(_WIN32)
-    /* Windows ARM64 guarantees AdvSIMD/NEON baseline; probe optional Crypto/DotProd/SHA3 extensions. */
+    /* Windows ARM64 guarantees AdvSIMD/NEON baseline; probe optional Crypto/SHA3 extensions. */
     uint32_t mask = (1u << LYNX_ISA_SCALAR) | (1u << LYNX_ISA_NEON);
 #if !defined(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)
 #define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
-#endif
-#if !defined(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE)
-#define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
 #endif
 #if !defined(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)
 #define PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE 64
 #endif
     if (IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0) {
-        mask |= (kArmPmull | kArmAes | kArmSha2);
-    }
-    if (IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0) {
-        mask |= kArmDotProd;
+        mask |= (kArmPmull | kArmSha2);
     }
     if (IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE) != 0) {
         mask |= kArmSha3;
@@ -379,12 +370,9 @@ uint32_t compute_arm64_mask_from_hwcaps(uint64_t hwcap, uint64_t hwcap2) noexcep
     return arm_mask_from_hwcap(hwcap, hwcap2);
 }
 
-bool arm_has_pmull() noexcept   { return (host_isa_mask() & kArmPmull) != 0; }
-bool arm_has_aes() noexcept     { return (host_isa_mask() & kArmAes) != 0; }
-bool arm_has_dotprod() noexcept { return (host_isa_mask() & kArmDotProd) != 0; }
-bool arm_has_i8mm() noexcept    { return (host_isa_mask() & kArmI8mm) != 0; }
-bool arm_has_sha2() noexcept    { return (host_isa_mask() & kArmSha2) != 0; }
-bool arm_has_sha3() noexcept    { return (host_isa_mask() & kArmSha3) != 0; }
+bool arm_has_pmull() noexcept { return (host_isa_mask() & kArmPmull) != 0; }
+bool arm_has_sha2() noexcept  { return (host_isa_mask() & kArmSha2) != 0; }
+bool arm_has_sha3() noexcept  { return (host_isa_mask() & kArmSha3) != 0; }
 bool x86_has_shani() noexcept   { return (host_isa_mask() & kX86ShaNi) != 0; }
 
 bool isa_is_supported(lynx_isa_t isa) noexcept {

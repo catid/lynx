@@ -1728,7 +1728,7 @@ LynxResult cyclic_engine_verify_stripe_impl(const CyclicEnginePlan& plan,
                 data_ro[d].bytes = shard_bytes;
             }
             return lynx_internal::integrity::verify_stripe_digest(
-                plan.wire_hash, auth, data_ro, plan.k, shard_bytes);
+                plan.wire_hash, auth, data_ro, plan.k, shard_bytes, nullptr, plan.isa);
         })();
     }
     return LYNX_SUCCESS;
@@ -2841,7 +2841,7 @@ static LYNX_NOINLINE LynxResult commit_cyclic_decoded_stripe(
         ec_mode, plan.wire_hash, auth, syndrome_is_zero,
         plan.k, plan.n, shard_bytes,
         staged_shards, commit_mask, caller_shards,
-        verify_fn, parity_ctx, exec);
+        verify_fn, parity_ctx, exec, plan.isa);
     if (vtc_rc != LYNX_SUCCESS) {
         return vtc_rc;
     }
@@ -3953,7 +3953,7 @@ static LYNX_NOINLINE LynxResult cyclic_engine_verify_stripe_mt_pool(
                 data_ro[d].bytes = shard_bytes;
             }
             return lynx_internal::integrity::verify_stripe_digest(
-                plan.wire_hash, auth, data_ro, plan.k, shard_bytes, exec);
+                plan.wire_hash, auth, data_ro, plan.k, shard_bytes, exec, plan.isa);
         })();
     }
     return LYNX_SUCCESS;

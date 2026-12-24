@@ -6,6 +6,17 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#ifdef _WIN32
+#include <process.h>
+typedef int lynx_pid_t;
+#define lynx_getpid() _getpid()
+#else
+#include <sys/types.h>
+#include <unistd.h>
+typedef pid_t lynx_pid_t;
+#define lynx_getpid() getpid()
+#endif
+
 #ifdef LYNX_WORKER_DSO
 #define BINDING_API __attribute__((visibility("default")))
 #else
@@ -23,6 +34,7 @@ typedef struct {
 struct binding_pool {
     pthread_mutex_t dispatch, lock;
     pthread_cond_t start, done;
+    lynx_pid_t owner_pid;
     uint32_t created, active, pending;
     uint64_t epoch;
     int stop;
@@ -40,7 +52,7 @@ static void binding_run(binding_pool *p, uint32_t id) {
 }
 
 static void *binding_loop(void *ctx) {
-    binding_worker *w = ctx;
+    binding_worker *w = (binding_worker *)ctx;
     binding_pool *p = w->pool;
     uint64_t epoch = 0;
     pthread_mutex_lock(&p->lock);
@@ -60,13 +72,25 @@ static void *binding_loop(void *ctx) {
 
 BINDING_API void binding_parallel_for(void *ctx, uint32_t workers, size_t count,
                                       binding_task task, void *arg) {
-    binding_pool *p = ctx;
+    if (!task || count == 0) return;
+    binding_pool *p = (binding_pool *)ctx;
+    if (!p || p->created == 0 || workers <= 1 || count <= 1 || lynx_getpid() != p->owner_pid) {
+        task(arg, 0, 0, count);
+        return;
+    }
+    uint32_t eff = workers;
+    if (eff > p->created + 1) eff = p->created + 1;
+    if ((size_t)eff > count) eff = (uint32_t)count;
+    if (eff <= 1) {
+        task(arg, 0, 0, count);
+        return;
+    }
     /* Lynx may request fewer workers for short runs. Concurrent users of
      * the same plan serialize only their parallel sections. */
     pthread_mutex_lock(&p->dispatch);
     pthread_mutex_lock(&p->lock);
-    p->active = workers;
-    p->pending = workers - 1;
+    p->active = eff;
+    p->pending = eff - 1;
     p->count = count;
     p->arg = arg;
     p->task = task;
@@ -83,7 +107,7 @@ BINDING_API void binding_parallel_for(void *ctx, uint32_t workers, size_t count,
 }
 
 BINDING_API void binding_pool_destroy(binding_pool *p) {
-    if (!p) return;
+    if (!p || lynx_getpid() != p->owner_pid) return;
     pthread_mutex_lock(&p->lock);
     p->stop = 1;
     pthread_cond_broadcast(&p->start);
@@ -98,8 +122,9 @@ BINDING_API void binding_pool_destroy(binding_pool *p) {
 
 BINDING_API binding_pool *binding_pool_create(uint32_t workers) {
     if (workers < 2 || workers > 256) return NULL;
-    binding_pool *p = calloc(1, sizeof(*p) + (workers - 1) * sizeof(binding_worker));
+    binding_pool *p = (binding_pool *)calloc(1, sizeof(*p) + (workers - 1) * sizeof(binding_worker));
     if (!p) return NULL;
+    p->owner_pid = lynx_getpid();
     if (pthread_mutex_init(&p->dispatch, NULL)) goto fail;
     if (pthread_mutex_init(&p->lock, NULL)) goto dispatch;
     if (pthread_cond_init(&p->start, NULL)) goto lock;
@@ -125,5 +150,6 @@ fail:
     free(p);
     return NULL;
 }
+#undef lynx_getpid
 #undef BINDING_API
 #endif

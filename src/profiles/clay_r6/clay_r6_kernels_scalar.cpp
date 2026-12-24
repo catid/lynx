@@ -158,7 +158,6 @@ LYNX_NOINLINE void clay_r6_asr_rs_encode_scalar(
     std::size_t           cols,
     uint8_t* const*       dsts,
     std::size_t           rows_out,
-    const uint8_t*        /*G_mat*/,
     std::size_t           bytes,
     bool                  accumulate,
     bool                  /*stream_out*/) noexcept {

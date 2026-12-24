@@ -21,6 +21,7 @@ def _is_staged_complete(root: Path) -> bool:
         and (root / "cmake" / "c_api.cmake").is_file()
         and (root / "include" / "lynx" / "lynx.h").is_file()
         and (root / "src" / "api" / "lynx_api.cpp").is_file()
+        and (root / "workers.h").is_file()
     )
 
 
@@ -46,6 +47,8 @@ def _stage_lynx_csrc(src_root: Path, stage_dir: Path) -> None:
             shutil.copy2(src_cm, stage_dir / "cmake" / cmake_rel)
     shutil.copytree(src_root / "include", stage_dir / "include", ignore=ignore)
     shutil.copytree(src_root / "src", stage_dir / "src", ignore=ignore)
+    workers_src = build_native.find_workers_header(src_root)
+    shutil.copy2(workers_src, stage_dir / "workers.h")
     if not _is_staged_complete(stage_dir) or not build_native.parse_sources(stage_dir):
         raise RuntimeError(f"Staged Lynx _csrc directory {stage_dir} is incomplete")
     build_native.parse_exports(stage_dir)

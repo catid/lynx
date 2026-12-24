@@ -680,10 +680,15 @@ class Plan:
                 ptr, _check_u32("node", node), _check_u32("logical_plane", logical_plane), ctypes.byref(raw)))
             return PlaneExtent(raw.offset, raw.length, raw.component, raw.repair_group)
 
+    def _effective_workers(self) -> int:
+        if self._pool and self._pid != os.getpid():
+            return 1
+        return self._workers
+
     def _need(self, ptr, op, count, schedule=None, ec=None) -> int:
         need = _ffi.LynxNeed()
         _check("requirements", self._lib.lynx_requirements(
-            ptr, op, schedule, ec, self.workers, count, ctypes.byref(need)))
+            ptr, op, schedule, ec, self._effective_workers(), count, ctypes.byref(need)))
         return need.workspace_bytes
 
     @contextlib.contextmanager
@@ -695,7 +700,8 @@ class Plan:
         try:
             with ws._lock:
                 ws.ensure(size)
-                x = _ffi.LynxExec(workers=self.workers, workspace=_ffi.LynxRw(ws._ptr, ws._cap))
+                eff_w = self._effective_workers()
+                x = _ffi.LynxExec(workers=eff_w, workspace=_ffi.LynxRw(ws._ptr, ws._cap))
                 auth_c = None
                 auth_keepalive = None
                 if auth is not None:
@@ -706,9 +712,7 @@ class Plan:
                     else:
                         raise TypeError(f"lynx.auth: expected StripeAuth or LeafAuth, got {type(auth).__name__}")
                     x.auth = ctypes.pointer(auth_c)
-                if self._pool:
-                    if self._pid != os.getpid():
-                        raise LynxError("inherited worker pool", _ffi.LYNX_BAD_STATE)
+                if self._pool and eff_w > 1:
                     x.parallel_for = self._adapter.parallel_for
                     x.ctx = self._pool
                 yield x

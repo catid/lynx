@@ -21,8 +21,6 @@ if [[ -z "${WASI_SYSROOT:-}" ]]; then
         WASI_SYSROOT="/usr/share/wasi-sysroot"
     elif [[ -n "${HOME:-}" && -d "${HOME}/wasi-sdk/share/wasi-sysroot" ]]; then
         WASI_SYSROOT="${HOME}/wasi-sdk/share/wasi-sysroot"
-    elif [[ -n "${HOME:-}" && -d "${HOME}/wasm_simd128/carbon_tools/wasi-sysroot" ]]; then
-        WASI_SYSROOT="${HOME}/wasm_simd128/carbon_tools/wasi-sysroot"
     else
         echo "ERROR: WASI_SYSROOT not found (set WASI_SYSROOT or WASI_SDK_PATH)." >&2
         exit 1
@@ -49,13 +47,6 @@ elif [[ -n "${WASI_SDK_PATH:-}" && -d "${WASI_SDK_PATH}/lib/clang" ]]; then
     for d in "${WASI_SDK_PATH}/lib/clang"/*; do
         if [[ -d "${d}" ]]; then RES_FLAG="-resource-dir=${d}"; break; fi
     done
-else
-    SYS_RES="$("${CLANG_BIN}" -print-resource-dir 2>/dev/null || true)"
-    if [[ ! -f "${SYS_RES}/lib/wasm32-unknown-wasi/libclang_rt.builtins.a" && ! -f "${SYS_RES}/lib/wasi/libclang_rt.builtins-wasm32.a" ]]; then
-        if [[ -n "${HOME:-}" && -d "${HOME}/wasm_simd128/carbon_tools/clang-resource" ]]; then
-            RES_FLAG="-resource-dir=${HOME}/wasm_simd128/carbon_tools/clang-resource"
-        fi
-    fi
 fi
 
 JOBS="${JOBS:-5}"
@@ -188,6 +179,7 @@ build_one() {
     cmake -S "${REPO_ROOT}" -B "${bdir}" \
         -DCMAKE_TOOLCHAIN_FILE="${REPO_ROOT}/cmake/wasm32.toolchain.cmake" \
         -DWASI_SYSROOT="${WASI_SYSROOT}" \
+        ${WASI_CLANG_RESOURCE_DIR:+-DWASI_CLANG_RESOURCE_DIR="${WASI_CLANG_RESOURCE_DIR}"} \
         -DCMAKE_BUILD_TYPE=Release \
         -DLYNX_WASM_SIMD128="${simd_opt}" \
         -DLYNX_WASM_RELAXED_SIMD="${relaxed_opt}" \

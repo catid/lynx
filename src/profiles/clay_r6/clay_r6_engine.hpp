@@ -25,13 +25,11 @@ namespace lynx_clay_r6 {
 
 constexpr uint32_t kClayR6MaxK       = 24u;
 constexpr uint32_t kClayR6Parity     = 6u;
-constexpr uint32_t kClayR6MaxN       = 30u;
-constexpr uint32_t kClayR6MaxMotherN = 24u;
-constexpr uint32_t kClayR6PlanMagic  = 0x43523650u;
+constexpr uint32_t kClayR6MaxN      = 30u;
+constexpr uint32_t kClayR6PlanMagic = 0x43523650u;
 
 enum ClayR6EngineOp : uint32_t {
     CLAY_R6_OP_ENCODE        = 1u,
-    CLAY_R6_OP_PLAN_REPAIR   = 2u,
     CLAY_R6_OP_REPAIR_SINGLE = 3u,
     CLAY_R6_OP_REPAIR_PAIR   = 4u,
     CLAY_R6_OP_DECODE        = 5u,

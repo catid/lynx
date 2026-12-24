@@ -1553,12 +1553,49 @@ void test_suite13_large_shard_and_geom_bounds() {
             }
         }
 
-        // Exact geometry overflow threshold: stride > SIZE_MAX / n must fail closed with 0u.
+        // Exact geometry overflow threshold: stride > SIZE_MAX / n must fail closed with 0u,
+        // while at max_n_stride (where n * stride <= SIZE_MAX < (n + l + r + 2) * stride),
+        // ENCODE remains > 0u even though LOCATE_EC overflows to 0u (LX-BUG-05)!
         const std::size_t max_n_stride = (SIZE_MAX / static_cast<std::size_t>(plan.n)) & ~static_cast<std::size_t>(63u);
+        CHECK(lrc_workspace_bytes(&plan, LRC_OP_ENCODE, max_n_stride) > 0u);
+        CHECK(lrc_workspace_bytes(&plan, LRC_OP_LOCATE_EC, max_n_stride) == 0u);
         const std::size_t over_n_stride = max_n_stride + 64u;
         if (over_n_stride > max_n_stride) {
             CHECK(lrc_workspace_bytes(&plan, LRC_OP_ENCODE, over_n_stride) == 0u);
             CHECK(lrc_workspace_bytes(&plan, LRC_OP_LOCATE_EC, over_n_stride) == 0u);
+        }
+    }
+
+    // LX-BUG-05 public C API check: plan creation succeeds when ENCODE fits SIZE_MAX even if
+    // full-stripe CORRECT staging + LOCATE_EC overflows SIZE_MAX (e.g. wasm32 k=200, l=14, r=4 at 16-18 MiB,
+    // or 64-bit k=200, l=14, r=4 at max_n_stride if <= kMaxShardBytes).
+    {
+        const uint64_t huge_sb = (sizeof(std::size_t) == 4u)
+            ? uint64_t{18u * 1024u * 1024u}
+            : ((static_cast<uint64_t>((SIZE_MAX - 1048576u) / (218u + 20u)) & ~uint64_t{63u}));
+        lynx_config_t c300{};
+        c300.profile     = LYNX_PROFILE_LRC_MR_SUMRANK;
+        c300.k           = 200u;
+        c300.l           = 14u;
+        c300.r           = 4u;
+        c300.shard_bytes = huge_sb;
+        lynx_plan_t* p300 = nullptr;
+        CHECK(lynx_plan_create(&c300, LYNX_ISA_SCALAR, &p300) == LYNX_SUCCESS);
+        if (p300 != nullptr) {
+            lynx_repair_request_t rreq{};
+            rreq.unavailable.words[0] = 1ULL;
+            rreq.wanted.words[0]      = 1ULL;
+            lynx_schedule_t* sched = nullptr;
+            CHECK(lynx_schedule_create(p300, &rreq, nullptr, &sched) == LYNX_SUCCESS);
+            lynx_need_t rep_need{};
+            CHECK(lynx_requirements(p300, LYNX_OP_REPAIR, sched, nullptr, 1u, 0u, &rep_need) == LYNX_SUCCESS);
+            CHECK(rep_need.workspace_bytes > 0u);
+            lynx_need_t cor_need{};
+            CHECK(lynx_requirements(p300, LYNX_OP_CORRECT, nullptr, nullptr, 1u, 0u, &cor_need) == LYNX_OVERFLOW);
+            lynx_need_t loc_need{};
+            CHECK(lynx_requirements(p300, LYNX_OP_LOCATE, nullptr, nullptr, 1u, 0u, &loc_need) == LYNX_OVERFLOW);
+            lynx_schedule_destroy(sched);
+            lynx_plan_destroy(p300);
         }
     }
 }

@@ -21,9 +21,6 @@
 
 namespace lynx_clay_r6 {
 
-/* Per-worker L1D-resident scratch size (40 KiB <= 48 KiB Zen 5 L1D) for 10+6 SHARED16_R6 row-sweep. */
-constexpr std::size_t kClayR6Shared16Enc10ScratchBytes = 40960u;
-
 /*
  * Pre-ordered 7-multiply XOR-Symmetric 10 -> 2 row-pair descriptor:
  *   - P_ord[0..9] are 5 (x, y) pairs ordered so:
@@ -314,19 +311,17 @@ using ClayR6AsrRsEncodeFn = void (*)(
     std::size_t           cols,
     uint8_t* const*       dsts,
     std::size_t           rows_out,
-    const uint8_t*        G_mat,
     std::size_t           bytes,
     bool                  accumulate,
     bool                  stream_out) noexcept;
 
 const ClayR6KernelTable* clay_r6_kernel_table_for_isa(lynx_isa_t isa) noexcept;
-const ClayR6KernelTable& active_clay_r6_kernel_table() noexcept;
 ClayR6AsrRsEncodeFn clay_r6_asr_rs_for_isa(lynx_isa_t isa) noexcept;
 
 void clay_r6_xorsym_20mul_10to6_scalar(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_scalar(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
 void clay_r6_matvec_3rows_scalar(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
-void clay_r6_asr_rs_encode_scalar(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_encode_scalar(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_scalar(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_scalar(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e2_lincomb_128_scalar(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
@@ -387,7 +382,7 @@ void clay_r6_copy_stream_avx2_gfni(uint8_t* dst, const uint8_t* src, std::size_t
 void clay_r6_xorsym_20mul_10to6_avx512(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_avx512(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
 void clay_r6_matvec_3rows_avx512(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
-void clay_r6_asr_rs_encode_avx512(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_encode_avx512(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx512(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx512(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e2_lincomb_128_avx512(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
@@ -405,7 +400,7 @@ void clay_r6_xorsym_pair_10in_avx512_gfni(const uint8_t* const p_ord[10], uint8_
 void clay_r6_matvec_3rows_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_asr_rs_flat24_mt_avx512_gfni(
     const uint8_t* const* srcs, uint8_t* const* dsts, std::size_t bytes) noexcept;
-void clay_r6_asr_rs_encode_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_encode_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_avx512_gfni(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_avx512_gfni(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e2_lincomb_128_avx512_gfni(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
@@ -424,7 +419,7 @@ void clay_r6_flat64_rep2_pair10_avx512_gfni(const ClayR6FlatRep2Pair10Job* job, 
 void clay_r6_xorsym_20mul_10to6_neon(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_neon(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
 void clay_r6_matvec_3rows_neon(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
-void clay_r6_asr_rs_encode_neon(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_encode_neon(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_neon(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_neon(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e2_lincomb_128_neon(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
@@ -440,7 +435,7 @@ void clay_r6_copy_stream_neon(uint8_t* dst, const uint8_t* src, std::size_t bloc
 void clay_r6_xorsym_20mul_10to6_wasm_simd128(const uint8_t* const srcs[10], uint8_t* const dsts[6], std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_xorsym_pair_10in_wasm_simd128(const uint8_t* const p_ord[10], uint8_t* out_u, uint8_t* out_v, std::size_t bytes, const ClayR6XorSymPairOrd* desc, bool accumulate, bool stream_out) noexcept;
 void clay_r6_matvec_3rows_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, std::size_t rows_active, const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
-void clay_r6_asr_rs_encode_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, const uint8_t* G_mat, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
+void clay_r6_asr_rs_encode_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts, std::size_t rows_out, std::size_t bytes, bool accumulate, bool stream_out) noexcept;
 void clay_r6_flat_e2_twist_add_wasm_simd128(const uint8_t* d0, const uint8_t* d1, const uint8_t* d2, const uint8_t* base_src, uint8_t* dst, uint8_t a0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_flat_e4_twist_add_wasm_simd128(const uint8_t* const* srcs, std::size_t src_count, const uint8_t* base_src, uint8_t* dst, uint8_t c0, std::size_t bytes, bool stream_out) noexcept;
 void clay_r6_e2_lincomb_128_wasm_simd128(const uint8_t* const* srcs, std::size_t cols, uint8_t* dst0, uint8_t* dst1, uint8_t* dst2, uint8_t* dst3, std::size_t rows_active, const ClayR6E2Coeff* row0, const ClayR6E2Coeff* row1, const ClayR6E2Coeff* row2, const ClayR6E2Coeff* row3, std::size_t bytes, bool accumulate, bool stream_out) noexcept;

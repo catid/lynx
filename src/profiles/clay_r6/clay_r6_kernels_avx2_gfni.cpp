@@ -807,10 +807,10 @@ LYNX_NOINLINE void asr_rs_256(
 
 LYNX_NOINLINE void clay_r6_asr_rs_encode_avx2_gfni(
     const uint8_t* const* srcs, std::size_t cols, uint8_t* const* dsts,
-    std::size_t rows, const uint8_t* matrix, std::size_t bytes,
+    std::size_t rows, std::size_t bytes,
     bool accumulate, bool stream_out) noexcept {
     if (cols == 0u || (bytes & 63u) != 0u || (rows != 4u && rows != 6u)) {
-        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows, matrix, bytes, accumulate, stream_out);
+        clay_r6_asr_rs_encode_scalar(srcs, cols, dsts, rows, bytes, accumulate, stream_out);
     } else if (rows == 6u) {
         asr_rs_256<true>(srcs, cols, dsts, bytes, accumulate);
     } else {

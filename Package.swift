@@ -65,6 +65,7 @@ let package = Package(
                 "clay_r6",
                 "cyclic",
                 "device_regions.hpp",
+                "kernels_test_dispatch.hpp",
                 "lrc",
                 "test_a0_api.cpp",
                 "test_a0_cpu.cpp",

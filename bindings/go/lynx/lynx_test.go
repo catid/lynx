@@ -989,3 +989,35 @@ func TestRequireLeavesRepairAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestR3WorkerPoolOversubscribedAndShortCounts(t *testing.T) {
+	// workers = 16 > tile/shard count exercises binding_parallel_for clamping (count <= workers, count == 1).
+	cfg := lynx.Shared6Config(6, 4096)
+	plan, err := lynx.NewPlan(cfg, lynx.ISAAuto, lynx.ExecOptions{Workers: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+
+	shards := make([][]byte, 12)
+	for i := 0; i < 6; i++ {
+		shards[i] = makePattern(41+i, 4096)
+	}
+	for i := 6; i < 12; i++ {
+		shards[i] = make([]byte, 4096)
+	}
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+
+	if err := plan.Encode(shards[:6], shards[6:], ws); err != nil {
+		t.Fatalf("Encode with oversubscribed workers: %v", err)
+	}
+	dig, err := plan.StripeDigest(shards[:6], 7, 1, ws)
+	if err != nil {
+		t.Fatalf("StripeDigest with oversubscribed workers: %v", err)
+	}
+	auth := &lynx.StripeAuth{StripeID: 7, Generation: 1, ExpectedDigest: dig}
+	if err := plan.Verify(shards, auth, ws); err != nil {
+		t.Fatalf("Verify with oversubscribed workers: %v", err)
+	}
+}

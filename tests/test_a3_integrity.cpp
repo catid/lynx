@@ -9,6 +9,7 @@
 #include "integrity/lynx_sha256_mb.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1070,9 +1071,328 @@ bool test_four_leaves() {
     return true;
 }
 
+
+#if defined(LYNX_TEST_WRAP_SCALAR_AUDIT)
+std::atomic<bool>     g_scalar_audit_active{false};
+std::atomic<uint32_t> g_non_scalar_probe_calls{0u};
+#endif
+
+bool test_r3_bug02_scalar_isa_strict_isolation() {
+    // Verify LYNX_ISA_SCALAR on SHARED16_R6 (105) + FLAT64_R6 (106) + LRC (300) with
+    // LYNX_STRIPE_SHA256 & LYNX_LEAF_SHA256 executes 0 non-scalar kernel/SHA probes across
+    // encode, verify, 4..6-loss decode, 1-error BDD/AUTH_PMDS correct, and 1-buf + piece leaf lynx_digest!
+    for (lynx_profile_t prof : {LYNX_PROFILE_SHARED16_R6, LYNX_PROFILE_FLAT64_R6, LYNX_PROFILE_LRC_MR_SUMRANK}) {
+        lynx_config_t cfg{};
+        cfg.profile     = prof;
+        cfg.k           = (prof == LYNX_PROFILE_LRC_MR_SUMRANK) ? 12u : 10u;
+        cfg.l           = (prof == LYNX_PROFILE_LRC_MR_SUMRANK) ? 2u : 0u;
+        cfg.r           = (prof == LYNX_PROFILE_LRC_MR_SUMRANK) ? 4u : 6u;
+        cfg.shard_bytes = 61440u; // multiple of 16, 6, 4, and 64 for all 3 profiles
+
+        lynx_plan_t* plan = nullptr;
+        if (const auto rc = lynx_plan_create(&cfg, LYNX_ISA_SCALAR, &plan); rc != LYNX_SUCCESS || plan == nullptr) {
+            std::fprintf(stderr, "DBG plan_create prof=%u rc=%d\n", unsigned(prof), int(rc)); return false;
+        }
+        lynx_info_t info{};
+        if (lynx_plan_info(plan, &info) != LYNX_SUCCESS || info.isa != LYNX_ISA_SCALAR) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        const uint32_t k = cfg.k;
+        const uint32_t n = info.n;
+        const uint32_t m = n - k;
+        const std::size_t S = static_cast<std::size_t>(cfg.shard_bytes);
+
+        std::vector<uint8_t> slab(static_cast<std::size_t>(n) * S, 0u);
+        std::vector<lynx_ro_t> data_ro(k);
+        std::vector<lynx_rw_t> par_rw(m);
+        std::vector<lynx_ro_t> all_ro(n);
+        std::vector<lynx_rw_t> all_rw(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            uint8_t* ptr = slab.data() + static_cast<std::size_t>(i) * S;
+            if (i < k) {
+                for (std::size_t b = 0u; b < S; ++b) {
+                    ptr[b] = static_cast<uint8_t>((i * 53u + b * 17u + 9u) & 0xFFu);
+                }
+                data_ro[i] = {ptr, S};
+            } else {
+                par_rw[i - k] = {ptr, S};
+            }
+            all_ro[i] = {ptr, S};
+            all_rw[i] = {ptr, S};
+        }
+
+        std::size_t max_ws = 65536u;
+        lynx_ec_request_t ec_req_ws{};
+        ec_req_ws.mode         = LYNX_EC_BOUNDED_DISTANCE;
+        ec_req_ws.error_budget = 2u;
+        for (LynxOperation op : {LYNX_OP_ENCODE, LYNX_OP_VERIFY, LYNX_OP_DIGEST, LYNX_OP_CORRECT}) {
+            lynx_need_t need{};
+            const lynx_ec_request_t* ecp = (op == LYNX_OP_CORRECT) ? &ec_req_ws : nullptr;
+            if (const auto rc = lynx_requirements(plan, op, nullptr, ecp, 1u, n + 4u, &need); rc != LYNX_SUCCESS) {
+                std::fprintf(stderr, "DBG req prof=%u op=%u rc=%d\n", unsigned(prof), unsigned(op), int(rc)); lynx_plan_destroy(plan); return false;
+            }
+            if (need.workspace_bytes + need.staging_bytes > max_ws) {
+                max_ws = need.workspace_bytes + need.staging_bytes;
+            }
+        }
+        std::vector<uint8_t> ws(max_ws + 128u, 0u);
+        uint8_t* const ws_aligned = reinterpret_cast<uint8_t*>(
+            (reinterpret_cast<std::uintptr_t>(ws.data()) + 63u) & ~std::uintptr_t{63u});
+
+#if defined(LYNX_TEST_WRAP_SCALAR_AUDIT)
+        g_non_scalar_probe_calls.store(0u, std::memory_order_relaxed);
+        g_scalar_audit_active.store(true, std::memory_order_seq_cst);
+#endif
+        bool ok = true;
+        do {
+            lynx_in_t d_in{};
+            d_in.buffers = data_ro.data();
+            d_in.count   = k;
+
+            lynx_exec_t exec{};
+            exec.workers   = 1u;
+            exec.workspace = {ws_aligned, max_ws};
+
+            lynx_hash_t stripe_dig{};
+            if (const auto rc = lynx_digest(plan, &d_in, 101ULL, 7ULL, nullptr, &stripe_dig, &exec); rc != LYNX_SUCCESS) {
+                std::fprintf(stderr, "DBG stripe_dig prof=%u rc=%d\n", unsigned(prof), int(rc)); ok = false; break;
+            }
+
+            lynx_integrity_t auth{};
+            auth.scheme          = LYNX_STRIPE_SHA256;
+            auth.stripe_id       = 101ULL;
+            auth.generation      = 7ULL;
+            auth.expected_digest = stripe_dig;
+            exec.auth            = &auth;
+
+            lynx_out_t p_out{};
+            p_out.buffers = par_rw.data();
+            p_out.count   = m;
+            if (const auto rc = lynx_encode(plan, &d_in, &p_out, &exec); rc != LYNX_SUCCESS) {
+                std::fprintf(stderr, "DBG encode prof=%u rc=%d\n", unsigned(prof), int(rc)); ok = false; break;
+            }
+
+            lynx_in_t a_in{};
+            a_in.buffers = all_ro.data();
+            a_in.count   = n;
+            if (const auto rc = lynx_verify(plan, &a_in, &exec); rc != LYNX_SUCCESS) {
+                std::fprintf(stderr, "DBG verify prof=%u rc=%d\n", unsigned(prof), int(rc)); ok = false; break;
+            }
+
+            // Multi-loss authenticated decode (exercises flat64_decode6_comp_range & flat64_repair1_comp_range!)
+            for (uint32_t loss_cnt : {1u, (prof == LYNX_PROFILE_LRC_MR_SUMRANK) ? 4u : 6u}) {
+                std::vector<uint8_t> saved(loss_cnt * S);
+                lynx_ec_request_t ec{};
+                ec.mode         = LYNX_EC_BOUNDED_DISTANCE;
+                ec.error_budget = 0u;
+                for (uint32_t e = 0u; e < loss_cnt; ++e) {
+                    const uint32_t nd = (e < 3u) ? e : (k + (e - 3u));
+                    std::memcpy(saved.data() + e * S, all_rw[nd].data, S);
+                    std::memset(all_rw[nd].data, 0xCC, S);
+                    ec.erased.words[nd >> 6u] |= (1ULL << (nd & 63u));
+                }
+                lynx_out_t a_out{};
+                a_out.buffers = all_rw.data();
+                a_out.count   = n;
+                lynx_ec_result_t rep{};
+                if (const auto rc = lynx_correct_views(plan, &ec, &a_out, &rep, &exec); rc != LYNX_SUCCESS) {
+                    std::fprintf(stderr, "DBG correct_loss prof=%u loss=%u rc=%d\n", unsigned(prof), loss_cnt, int(rc)); ok = false; break;
+                }
+                for (uint32_t e = 0u; e < loss_cnt; ++e) {
+                    const uint32_t nd = (e < 3u) ? e : (k + (e - 3u));
+                    if (std::memcmp(saved.data() + e * S, all_rw[nd].data, S) != 0) {
+                        ok = false; break;
+                    }
+                }
+                if (!ok) break;
+            }
+            if (!ok) break;
+
+            // Silent 1-shard corruption + authenticated VTC commit
+            std::vector<uint8_t> saved1(S);
+            std::memcpy(saved1.data(), all_rw[1].data, S);
+            static_cast<uint8_t*>(all_rw[1].data)[17] ^= 0x5Au;
+            lynx_ec_request_t ec1{};
+            ec1.mode         = LYNX_EC_BOUNDED_DISTANCE;
+            ec1.error_budget = 1u;
+            lynx_out_t a_out1{};
+            a_out1.buffers = all_rw.data();
+            a_out1.count   = n;
+            lynx_ec_result_t rep1{};
+            if (const auto rc = lynx_correct_views(plan, &ec1, &a_out1, &rep1, &exec); rc != LYNX_SUCCESS ||
+                std::memcmp(saved1.data(), all_rw[1].data, S) != 0) {
+                std::fprintf(stderr, "DBG correct_err1 prof=%u rc=%d\n", unsigned(prof), int(rc)); ok = false; break;
+            }
+
+            // Partial-repair leaf lynx_digest: 1-buffer AND multi-piece paths
+            lynx_range_t leaf{};
+            leaf.node = 0u;
+            leaf.role = LYNX_STORED;
+            leaf.off  = 0u;
+            leaf.len  = S;
+            exec.auth = nullptr;
+
+            lynx_ro_t one_buf = {all_ro[0].data, S};
+            lynx_in_t leaf_in1{};
+            leaf_in1.buffers = &one_buf;
+            leaf_in1.count   = 1u;
+            lynx_hash_t leaf_d1{};
+            if (const auto rc = lynx_digest(plan, &leaf_in1, 101ULL, 7ULL, &leaf, &leaf_d1, &exec); rc != LYNX_SUCCESS) {
+                std::fprintf(stderr, "DBG leaf_d1 prof=%u rc=%d\n", unsigned(prof), int(rc)); ok = false; break;
+            }
+
+            lynx_ro_t two_bufs[2] = {
+                {static_cast<const uint8_t*>(all_ro[0].data), S / 2u},
+                {static_cast<const uint8_t*>(all_ro[0].data) + S / 2u, S - S / 2u},
+            };
+            lynx_piece_t two_pieces[2] = {
+                {0u, 0u, 0u, 0u, S / 2u},
+                {0u, 1u, S / 2u, 0u, S - S / 2u},
+            };
+            lynx_in_t leaf_in2{};
+            leaf_in2.buffers     = two_bufs;
+            leaf_in2.count       = 2u;
+            leaf_in2.pieces      = two_pieces;
+            leaf_in2.piece_count = 2u;
+            lynx_hash_t leaf_d2{};
+            if (const auto rc = lynx_digest(plan, &leaf_in2, 101ULL, 7ULL, &leaf, &leaf_d2, &exec); rc != LYNX_SUCCESS ||
+                std::memcmp(leaf_d1.bytes, leaf_d2.bytes, LYNX_HASH_BYTES) != 0) {
+                std::fprintf(stderr, "DBG leaf_d2 prof=%u rc=%d\n", unsigned(prof), int(rc)); ok = false; break;
+            }
+        } while (false);
+
+#if defined(LYNX_TEST_WRAP_SCALAR_AUDIT)
+        g_scalar_audit_active.store(false, std::memory_order_seq_cst);
+        const uint32_t leaked = g_non_scalar_probe_calls.load(std::memory_order_relaxed);
+        if (leaked != 0u) {
+            std::fprintf(stderr, "FAIL [LX-BUG-02]: LYNX_ISA_SCALAR leaked %u auto/hw dispatch probes on profile %u!\n",
+                         leaked, static_cast<unsigned>(prof));
+            ok = false;
+        }
+#endif
+        lynx_plan_destroy(plan);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool test_r3_x4_shani_cross_isa_stripe_digest_parity() {
+    namespace integ = lynx_internal::integrity;
+    lynx_hash_t wire{};
+    for (uint32_t i = 0u; i < 32u; ++i) wire.bytes[i] = static_cast<uint8_t>(0x5Au ^ (i * 13u));
+
+    constexpr std::size_t kMaxK = 20u;
+    constexpr std::size_t kMaxB = 4096u;
+    alignas(64) uint8_t arena[kMaxK * kMaxB];
+    for (std::size_t i = 0u; i < sizeof(arena); ++i) {
+        arena[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 7u));
+    }
+
+    const std::size_t ks[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 15u, 16u, 17u, 20u};
+    const std::size_t sizes[] = {64u, 192u, 4096u};
+    const lynx_isa_t isas[] = {
+        LYNX_ISA_AUTO, LYNX_ISA_SSSE3, LYNX_ISA_AVX2, LYNX_ISA_AVX2_GFNI,
+        LYNX_ISA_AVX512, LYNX_ISA_AVX512_GFNI, LYNX_ISA_NEON, LYNX_ISA_WASM_SIMD128
+    };
+
+    for (std::size_t sb : sizes) {
+        lynx_ro_t ro[kMaxK];
+        for (std::size_t i = 0u; i < kMaxK; ++i) {
+            ro[i] = {arena + i * kMaxB, sb};
+        }
+        for (std::size_t k : ks) {
+            lynx_hash_t ref{};
+            if (integ::compute_stripe_digest(wire, 99ULL, 7ULL, ro, k, sb, &ref, LYNX_ISA_SCALAR) != LYNX_SUCCESS) {
+                return false;
+            }
+            lynx_integrity_t auth{};
+            auth.scheme = LYNX_STRIPE_SHA256;
+            auth.stripe_id = 99ULL;
+            auth.generation = 7ULL;
+            auth.expected_digest = ref;
+
+            for (lynx_isa_t isa : isas) {
+                if (isa != LYNX_ISA_AUTO && !lynx_internal::isa_is_supported(isa)) {
+                    continue;
+                }
+                lynx_hash_t got{};
+                if (integ::compute_stripe_digest(wire, 99ULL, 7ULL, ro, k, sb, &got, isa) != LYNX_SUCCESS) {
+                    return false;
+                }
+                if (std::memcmp(got.bytes, ref.bytes, 32u) != 0) {
+                    std::fprintf(stderr, "FAIL: stripe digest mismatch k=%zu sb=%zu isa=%u\n",
+                                 k, sb, static_cast<unsigned>(isa));
+                    return false;
+                }
+#if defined(LYNX_TEST_WRAP_SCALAR_AUDIT) && (defined(__x86_64__) || defined(_M_X64))
+                const bool check_shani_probe =
+                    (k >= 2u && (isa == LYNX_ISA_SSSE3 || isa == LYNX_ISA_AVX2 || isa == LYNX_ISA_AVX2_GFNI) &&
+                     lynx_internal::x86_has_shani());
+                if (check_shani_probe) {
+                    g_non_scalar_probe_calls.store(0u, std::memory_order_relaxed);
+                    g_scalar_audit_active.store(true, std::memory_order_seq_cst);
+                }
+#endif
+                const LynxResult vrc = integ::verify_stripe_digest(wire, &auth, ro, k, sb, nullptr, isa);
+#if defined(LYNX_TEST_WRAP_SCALAR_AUDIT) && (defined(__x86_64__) || defined(_M_X64))
+                if (check_shani_probe) {
+                    g_scalar_audit_active.store(false, std::memory_order_seq_cst);
+                    if (g_non_scalar_probe_calls.load(std::memory_order_relaxed) == 0u) {
+                        std::fprintf(stderr, "FAIL: verify_stripe_digest skipped SHA-NI on isa=%u k=%zu!\n",
+                                     static_cast<unsigned>(isa), k);
+                        return false;
+                    }
+                }
+#endif
+                if (vrc != LYNX_SUCCESS) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
+#if defined(LYNX_TEST_WRAP_SCALAR_AUDIT)
+extern "C" {
+lynx_isa_t __real__ZN13lynx_internal15detect_host_isaEv() noexcept;
+const lynx_internal::KernelTable* __real__ZN13lynx_internal19active_kernel_tableEv() noexcept;
+bool __real__ZN13lynx_internal13x86_has_shaniEv() noexcept;
+bool __real__ZN13lynx_internal12arm_has_sha2Ev() noexcept;
+
+lynx_isa_t __wrap__ZN13lynx_internal15detect_host_isaEv() noexcept {
+    if (g_scalar_audit_active.load(std::memory_order_relaxed)) {
+        g_non_scalar_probe_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return __real__ZN13lynx_internal15detect_host_isaEv();
+}
+const lynx_internal::KernelTable* __wrap__ZN13lynx_internal19active_kernel_tableEv() noexcept {
+    if (g_scalar_audit_active.load(std::memory_order_relaxed)) {
+        g_non_scalar_probe_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return __real__ZN13lynx_internal19active_kernel_tableEv();
+}
+bool __wrap__ZN13lynx_internal13x86_has_shaniEv() noexcept {
+    if (g_scalar_audit_active.load(std::memory_order_relaxed)) {
+        g_non_scalar_probe_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return __real__ZN13lynx_internal13x86_has_shaniEv();
+}
+bool __wrap__ZN13lynx_internal12arm_has_sha2Ev() noexcept {
+    if (g_scalar_audit_active.load(std::memory_order_relaxed)) {
+        g_non_scalar_probe_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return __real__ZN13lynx_internal12arm_has_sha2Ev();
+}
+} // extern "C"
+#endif
+
 int main() {
+    if (!test_r3_bug02_scalar_isa_strict_isolation()) return 6;
+    if (!test_r3_x4_shani_cross_isa_stripe_digest_parity()) return 7;
     if (!test_four_leaves()) return 5;
     if (!test_nist_sha256_kats()) return 1;
     if (!test_golden_leaf_and_stripe_domains()) return 2;
