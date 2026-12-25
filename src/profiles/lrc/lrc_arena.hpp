@@ -101,6 +101,25 @@ LynxResult plan_subset(const LrcPlan* plan, const uint32_t* unavailable, uint32_
                        const uint32_t* wanted, uint32_t count, uint16_t* matrix,
                        void* coefficients, LrcRepairPlan* repair) noexcept;
 
+LynxResult plan_subset_cost_aware(
+    const LrcPlan*     plan,
+    const uint32_t*    unavailable,
+    uint32_t           losses,
+    const uint32_t*    wanted,
+    uint32_t           count,
+    uint32_t           objective,
+    uint32_t           max_helpers,
+    bool               force_local,
+    lynx_mask_t        slow_mask,
+    lynx_mask_t        resident_mask,
+    const lynx_cost_t* costs,
+    std::size_t        cost_count,
+    uint64_t           shard_bytes,
+    uint64_t*          scratch_costs,
+    uint16_t*          matrix,
+    void*              coefficients,
+    LrcRepairPlan*     repair) noexcept;
+
 LynxResult repair_subset(const KernelTable& kt, uint32_t width, const void* matrix, uint32_t rows,
                          const uint8_t* const* inputs, uint32_t cols, uint8_t* const* outputs,
                          size_t bytes, const lynx_exec_t* exec) noexcept;

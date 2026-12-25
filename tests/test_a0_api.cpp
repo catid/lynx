@@ -3297,6 +3297,356 @@ bool test_r4_diagonal_mds_burst_e2e() {
     return true;
 }
 
+bool test_r4_mrlrc_fused_cost_and_direct_solver() {
+    lynx::ParallelExecutor pool;
+    REQ_RC(lynx::ParallelExecutor::create(4u, pool), LYNX_SUCCESS, "create 4T pool");
+
+    /* 1. >18-node MR-LRC fused 16-bit encode bit-exact parity vs SCALAR across 1T & 4T
+     *    including 1408 B, 4 KiB, 4160 B (256 B + 64 B tail), 16 KiB (2 KiB 4T tiles), 64 KiB, 1 MiB. */
+    struct Geom { uint32_t k, l, r; };
+    const Geom geoms[] = {{14u, 2u, 4u}, {16u, 2u, 4u}, {24u, 3u, 4u}, {32u, 4u, 4u}, {48u, 6u, 4u}};
+    const std::size_t sizes[] = {1408u, 4096u, 4160u, 16384u, 65536u, 1048576u};
+    for (const auto& g : geoms) {
+        const uint32_t n = g.k + g.l + g.r;
+        const uint32_t p = g.l + g.r;
+        for (const std::size_t sb : sizes) {
+            if (g.k >= 32u && sb == 1048576u && g.k != 32u) continue;
+            const auto cfg = lynx::lrc(LYNX_PROFILE_LRC_MR_SUMRANK, g.k, g.l, g.r, sb);
+            lynx_plan_t* p_auto   = nullptr;
+            lynx_plan_t* p_scalar = nullptr;
+            REQ_RC(lynx_plan_create(&cfg, LYNX_ISA_AUTO, &p_auto), LYNX_SUCCESS, "lrc auto plan");
+            REQ_RC(lynx_plan_create(&cfg, LYNX_ISA_SCALAR, &p_scalar), LYNX_SUCCESS, "lrc scalar plan");
+
+            std::vector<std::vector<uint8_t>> data_bufs(g.k, std::vector<uint8_t>(sb));
+            std::vector<const void*> data_ptrs(g.k);
+            for (uint32_t d = 0u; d < g.k; ++d) {
+                fill_pattern(data_bufs[d], 0x51A00ULL + g.k * 101ULL + sb + d * 17ULL);
+                data_ptrs[d] = data_bufs[d].data();
+            }
+            std::vector<std::vector<uint8_t>> ref_par(p, std::vector<uint8_t>(sb, 0u));
+            std::vector<void*> ref_ptrs(p);
+            for (uint32_t j = 0u; j < p; ++j) ref_ptrs[j] = ref_par[j].data();
+
+            lynx_need_t n_sc{}, n_1t{}, n_4t{};
+            REQ_RC(lynx_requirements(p_scalar, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &n_sc), LYNX_SUCCESS, "sc req");
+            REQ_RC(lynx_requirements(p_auto,   LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, &n_1t), LYNX_SUCCESS, "1t req");
+            REQ_RC(lynx_requirements(p_auto,   LYNX_OP_ENCODE, nullptr, nullptr, 4u, n, &n_4t), LYNX_SUCCESS, "4t req");
+            lynx::Workspace ws_sc, ws_1t, ws_4t;
+            REQ_RC(ws_sc.allocate(n_sc.workspace_bytes), LYNX_SUCCESS, "ws_sc");
+            REQ_RC(ws_1t.allocate(n_1t.workspace_bytes), LYNX_SUCCESS, "ws_1t");
+            REQ_RC(ws_4t.allocate(n_4t.workspace_bytes), LYNX_SUCCESS, "ws_4t");
+
+            REQ_RC(lynx_encode_shards(p_scalar, data_ptrs.data(), ref_ptrs.data(), ws_sc.data(), ws_sc.size(), nullptr),
+                   LYNX_SUCCESS, "scalar encode");
+
+            std::vector<std::vector<uint8_t>> got_1t(p, std::vector<uint8_t>(sb, 0xCCu));
+            std::vector<std::vector<uint8_t>> got_4t(p, std::vector<uint8_t>(sb, 0xDDu));
+            std::vector<void*> ptrs_1t(p), ptrs_4t(p);
+            for (uint32_t j = 0u; j < p; ++j) {
+                ptrs_1t[j] = got_1t[j].data();
+                ptrs_4t[j] = got_4t[j].data();
+            }
+            REQ_RC(lynx_encode_shards(p_auto, data_ptrs.data(), ptrs_1t.data(), ws_1t.data(), ws_1t.size(), nullptr),
+                   LYNX_SUCCESS, "auto 1T encode");
+            const auto ex4 = pool.exec();
+            REQ_RC(lynx_encode_shards(p_auto, data_ptrs.data(), ptrs_4t.data(), ws_4t.data(), ws_4t.size(), &ex4),
+                   LYNX_SUCCESS, "auto 4T encode");
+
+            for (uint32_t j = 0u; j < p; ++j) {
+                REQ(got_1t[j] == ref_par[j], "1T fused >18-node encode matches SCALAR");
+                REQ(got_4t[j] == ref_par[j], "4T fused >18-node encode matches SCALAR");
+            }
+            lynx_plan_destroy(p_scalar);
+            lynx_plan_destroy(p_auto);
+        }
+    }
+
+    /* 2. Two-Candidate Cost-Aware MR-LRC Helper Selector (LYNX_MIN_COST, max_helpers, LYNX_LOCAL_GROUP)
+     *    + Direct Requested-Row Target Solver (1..8 losses, W=1..3, 1T & 4T, SHA-256 VTC, split rebind). */
+    {
+        constexpr std::size_t sb = 65536u;
+        constexpr uint32_t k = 32u, l = 4u, r = 4u, n = 40u;
+        lynx::Plan plan;
+        REQ_RC(plan.create(lynx::lrc(LYNX_PROFILE_LRC_MR_SUMRANK, k, l, r, sb)), LYNX_SUCCESS, "32+4+4 plan");
+
+        std::vector<std::vector<uint8_t>> shards(n, std::vector<uint8_t>(sb));
+        std::array<const void*, k> data_ptrs{};
+        std::array<void*, l + r>   par_ptrs{};
+        for (uint32_t i = 0u; i < k; ++i) {
+            fill_pattern(shards[i], 0x99320ULL + i * 43ULL);
+            data_ptrs[i] = shards[i].data();
+        }
+        for (uint32_t j = 0u; j < l + r; ++j) par_ptrs[j] = shards[k + j].data();
+
+        lynx_need_t eneed{};
+        lynx::Workspace ews;
+        REQ_RC(lynx::requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, n, eneed), LYNX_SUCCESS, "32+4+4 enc req");
+        REQ_RC(ews.allocate(eneed.workspace_bytes), LYNX_SUCCESS, "32+4+4 enc ws");
+        REQ_RC(lynx_encode_shards(plan.get(), data_ptrs.data(), par_ptrs.data(), ews.data(), ews.size(), nullptr),
+               LYNX_SUCCESS, "32+4+4 encode");
+
+        /* 2a. 1-loss {0} with 4 WAN nodes {1,2,3,4} in Group 0 (price 22900 vs 250). */
+        std::array<lynx_cost_t, n> costs{};
+        for (uint32_t i = 0u; i < n; ++i) {
+            costs[i] = lynx_cost_t{};
+            costs[i].price = (i >= 1u && i <= 4u) ? 22900ULL : 250ULL;
+        }
+        lynx_io_policy_t io_cost{};
+        io_cost.policy             = LYNX_OBJECT;
+        io_cost.helper_price       = costs.data();
+        io_cost.helper_price_count = costs.size();
+
+        lynx_repair_request_t req1{};
+        req1.method      = LYNX_REPAIR_AUTO;
+        req1.objective   = LYNX_MIN_COST;
+        req1.unavailable = make_mask(std::array<uint32_t, 1>{0u});
+        req1.wanted      = req1.unavailable;
+
+        lynx::Schedule sched_cost;
+        REQ_RC(sched_cost.create(plan, req1, &io_cost), LYNX_SUCCESS, "cost-aware 1-loss schedule");
+        lynx_schedule_info_t info_cost{};
+        REQ_RC(sched_cost.info(info_cost), LYNX_SUCCESS, "cost-aware info");
+        REQ(info_cost.helper_count == 32u && info_cost.method == LYNX_SINGLE, "cost-aware switches to 32 cheap helpers");
+        for (uint32_t wan = 1u; wan <= 4u; ++wan) {
+            REQ(!mask_has(info_cost.helpers, wan), "all 4 WAN nodes avoided");
+        }
+
+        auto run_and_verify = [&](const lynx::Schedule& sc, const lynx_schedule_info_t& inf,
+                                  uint32_t workers, bool check_sha256) -> bool {
+            std::vector<lynx_ro_t> srcs(inf.source_count);
+            for (std::size_t i = 0u; i < inf.source_count; ++i) {
+                const auto& s = inf.sources[i];
+                REQ(!mask_has(inf.helpers, s.node) == false, "source is in helpers mask");
+                srcs[i] = {shards[s.node].data() + static_cast<std::size_t>(s.off), static_cast<std::size_t>(s.len)};
+            }
+            std::vector<std::vector<uint8_t>> out_bufs(inf.output_count, std::vector<uint8_t>(sb, 0xCCu));
+            std::vector<lynx_rw_t> outs(inf.output_count);
+            for (std::size_t i = 0u; i < inf.output_count; ++i) outs[i] = {out_bufs[i].data(), sb};
+
+            lynx_need_t rneed{};
+            REQ_RC(lynx::requirements(plan, LYNX_OP_REPAIR, &sc, nullptr, workers,
+                                      srcs.size() + outs.size(), rneed), LYNX_SUCCESS, "repair req");
+            lynx::Workspace rws;
+            REQ_RC(rws.allocate(rneed.workspace_bytes), LYNX_SUCCESS, "repair ws");
+            const lynx_exec_t rex = (workers > 1u) ? pool.exec(rws.borrow()) : lynx::exec(rws.borrow());
+            REQ_RC(sc.repair_into(plan, lynx::inputs(srcs, {}, &inf.binding_hash),
+                                  lynx::outputs(outs), rex), LYNX_SUCCESS, "execute repair");
+            for (std::size_t i = 0u; i < inf.output_count; ++i) {
+                REQ(out_bufs[i] == shards[inf.output_nodes[i]], "reconstructed target bit-exact");
+            }
+
+            if (check_sha256) {
+                lynx_need_t dneed{};
+                REQ_RC(lynx::requirements(plan, LYNX_OP_DIGEST, nullptr, nullptr, 1u, 1u, dneed), LYNX_SUCCESS, "dig req");
+                lynx::Workspace dws;
+                REQ_RC(dws.allocate(dneed.workspace_bytes), LYNX_SUCCESS, "dig ws");
+                std::vector<lynx_leaf_t> manifest(inf.exact_count + inf.output_count);
+                for (std::size_t i = 0u; i < inf.exact_count; ++i) {
+                    const auto& er = inf.exact[i];
+                    std::array<lynx_ro_t, 1> eb{{{shards[er.node].data() + static_cast<std::size_t>(er.off),
+                                                  static_cast<std::size_t>(er.len)}}};
+                    manifest[i].generation = 9u;
+                    REQ_RC(lynx::digest(plan, lynx::inputs(eb), 314u, 9u, &er, manifest[i].digest,
+                                        lynx::exec(dws.borrow())), LYNX_SUCCESS, "helper sha256");
+                }
+                for (std::size_t i = 0u; i < inf.output_count; ++i) {
+                    const auto& orng = inf.outputs[i];
+                    std::array<lynx_ro_t, 1> ob{{{shards[orng.node].data(), sb}}};
+                    manifest[inf.exact_count + i].generation = 9u;
+                    REQ_RC(lynx::digest(plan, lynx::inputs(ob), 314u, 9u, &orng,
+                                        manifest[inf.exact_count + i].digest,
+                                        lynx::exec(dws.borrow())), LYNX_SUCCESS, "target sha256");
+                }
+                lynx_integrity_t auth{};
+                auth.scheme     = LYNX_HELPER_AND_TARGET_SHA256;
+                auth.stripe_id  = 314u;
+                auth.generation = 9u;
+                auth.leaves     = manifest.data();
+                auth.leaf_count = manifest.size();
+
+                lynx_need_t aneed{};
+                REQ_RC(lynx::requirements(plan, LYNX_OP_REPAIR, &sc, nullptr, workers,
+                                          srcs.size() + outs.size(), aneed), LYNX_SUCCESS, "auth repair req");
+                lynx::Workspace aws;
+                REQ_RC(aws.allocate(aneed.workspace_bytes), LYNX_SUCCESS, "auth repair ws");
+                for (auto& b : out_bufs) std::fill(b.begin(), b.end(), 0xEEu);
+                lynx_exec_t aex = (workers > 1u) ? pool.exec(aws.borrow()) : lynx::exec(aws.borrow());
+                aex.auth = &auth;
+                REQ_RC(sc.repair_into(plan, lynx::inputs(srcs, {}, &inf.binding_hash),
+                                      lynx::outputs(outs), aex), LYNX_SUCCESS, "auth repair pass");
+                for (std::size_t i = 0u; i < inf.output_count; ++i) {
+                    REQ(out_bufs[i] == shards[inf.output_nodes[i]], "auth target bit-exact");
+                }
+
+                /* Flip 1 bit in target leaf digest -> LYNX_INTEGRITY_FAILURE & zero output mutation! */
+                for (auto& b : out_bufs) std::fill(b.begin(), b.end(), 0x5Au);
+                const auto snap = out_bufs;
+                manifest.back().digest.bytes[0] ^= 0x01u;
+                REQ_RC(sc.repair_into(plan, lynx::inputs(srcs, {}, &inf.binding_hash),
+                                      lynx::outputs(outs), aex), LYNX_INTEGRITY_FAILURE, "reject bad target sha256");
+                REQ(out_bufs == snap, "zero output mutation on target sha256 failure");
+                manifest.back().digest.bytes[0] ^= 0x01u;
+
+                /* Flip 1 bit in helper leaf digest -> LYNX_INTEGRITY_FAILURE & zero output mutation! */
+                manifest.front().digest.bytes[0] ^= 0x01u;
+                REQ_RC(sc.repair_into(plan, lynx::inputs(srcs, {}, &inf.binding_hash),
+                                      lynx::outputs(outs), aex), LYNX_INTEGRITY_FAILURE, "reject bad helper sha256");
+                REQ(out_bufs == snap, "zero output mutation on helper sha256 failure");
+            }
+            return true;
+        };
+
+        if (!run_and_verify(sched_cost, info_cost, 1u, true)) return false;
+        if (!run_and_verify(sched_cost, info_cost, 4u, false)) return false;
+
+        /* max_helpers = 10 & explicit LYNX_LOCAL_GROUP both keep the 8-helper local group. */
+        lynx_repair_request_t req_cap = req1;
+        req_cap.max_helpers = 10u;
+        lynx::Schedule sched_cap;
+        REQ_RC(sched_cap.create(plan, req_cap, &io_cost), LYNX_SUCCESS, "max_helpers=10 keeps local group");
+        lynx_schedule_info_t info_cap{};
+        REQ_RC(sched_cap.info(info_cap), LYNX_SUCCESS, "cap info");
+        REQ(info_cap.helper_count == 8u && info_cap.method == LYNX_LOCAL_GROUP, "max_helpers=10 -> 8 local helpers");
+
+        lynx_repair_request_t req_loc = req1;
+        req_loc.method = LYNX_LOCAL_GROUP;
+        lynx::Schedule sched_loc;
+        REQ_RC(sched_loc.create(plan, req_loc, &io_cost), LYNX_SUCCESS, "explicit LYNX_LOCAL_GROUP");
+        lynx_schedule_info_t info_loc{};
+        REQ_RC(sched_loc.info(info_loc), LYNX_SUCCESS, "loc info");
+        REQ(info_loc.helper_count == 8u && info_loc.method == LYNX_LOCAL_GROUP, "LYNX_LOCAL_GROUP -> 8 helpers");
+
+        /* 2b. 8-loss global repair {0,1,8,9,16,17,24,25} with W={0} (1 target), W={0,1} (same-group row1+XOR),
+         *     and W={0,8,16} (3 cross-group targets), verifying reduced workspace & 1T/4T + SHA-256 VTC! */
+        const std::array<uint32_t, 8> unav8{0u, 1u, 8u, 9u, 16u, 17u, 24u, 25u};
+        lynx_repair_request_t req8_all{};
+        req8_all.unavailable = make_mask(unav8);
+        req8_all.wanted      = req8_all.unavailable;
+        lynx::Schedule sched8_all;
+        REQ_RC(sched8_all.create(plan, req8_all), LYNX_SUCCESS, "8-loss W=8 schedule");
+        lynx_need_t need8_all{};
+        REQ_RC(lynx::requirements(plan, LYNX_OP_REPAIR, &sched8_all, nullptr, 1u, 40u, need8_all),
+               LYNX_SUCCESS, "8-loss W=8 req");
+
+        /* W = {0} (1 target out of 8 losses) */
+        lynx_repair_request_t req8_w1{};
+        req8_w1.unavailable = make_mask(unav8);
+        req8_w1.wanted      = make_mask(std::array<uint32_t, 1>{0u});
+        lynx::Schedule sched8_w1;
+        REQ_RC(sched8_w1.create(plan, req8_w1), LYNX_SUCCESS, "8-loss W=1 schedule");
+        lynx_schedule_info_t info8_w1{};
+        REQ_RC(sched8_w1.info(info8_w1), LYNX_SUCCESS, "8-loss W=1 info");
+        REQ(info8_w1.output_count == 1u && info8_w1.helper_count == 32u, "8-loss W=1 outputs=1 helpers=32");
+        lynx_need_t need8_w1{};
+        REQ_RC(lynx::requirements(plan, LYNX_OP_REPAIR, &sched8_w1, nullptr, 1u, 33u, need8_w1),
+               LYNX_SUCCESS, "8-loss W=1 req");
+        REQ(need8_w1.workspace_bytes + 7u * sb <= need8_all.workspace_bytes,
+            "8-loss W=1 eliminates 7 full-shard discard buffers");
+        if (!run_and_verify(sched8_w1, info8_w1, 1u, true)) return false;
+        if (!run_and_verify(sched8_w1, info8_w1, 4u, true)) return false;
+
+        /* Rebind 8-loss W=1 onto 4 KiB max_transfer=16384 split device policy -> verifies stitching fallback too! */
+        auto split_regs = device_regions(n, sb, 16384u);
+        lynx_io_policy_t split_io{};
+        split_io.policy       = LYNX_IO_DEVICE;
+        split_io.sector_bytes = 4096u;
+        split_io.regions      = split_regs.data();
+        split_io.region_count = split_regs.size();
+        lynx_repair_sizes_t rbsz{};
+        REQ_RC(lynx_rebind_sizes(plan.get(), sched8_w1.get(), &split_io, &rbsz), LYNX_SUCCESS, "rebind sizes");
+        lynx::Workspace rbst, rbsc;
+        REQ_RC(rbst.allocate(rbsz.storage_bytes), LYNX_SUCCESS, "rebind storage");
+        REQ_RC(rbsc.allocate(rbsz.scratch_bytes), LYNX_SUCCESS, "rebind scratch");
+        lynx::Schedule sched8_split;
+        REQ_RC(sched8_split.rebind(plan, sched8_w1, &split_io, rbst.borrow(), rbsc.borrow()),
+               LYNX_SUCCESS, "rebind split");
+        lynx_schedule_info_t info8_split{};
+        REQ_RC(sched8_split.info(info8_split), LYNX_SUCCESS, "split info");
+        REQ(info8_split.source_count == 32u * 4u, "32 helpers * 4 chunks");
+        if (!run_and_verify(sched8_split, info8_split, 1u, true)) return false;
+        if (!run_and_verify(sched8_split, info8_split, 4u, false)) return false;
+
+        /* W = {0, 1} (same-group 2 targets -> exercises row1 + binary XOR diff fastpath!) */
+        lynx_repair_request_t req8_w2_same{};
+        req8_w2_same.unavailable = make_mask(unav8);
+        req8_w2_same.wanted      = make_mask(std::array<uint32_t, 2>{0u, 1u});
+        lynx::Schedule sched8_w2s;
+        REQ_RC(sched8_w2s.create(plan, req8_w2_same), LYNX_SUCCESS, "8-loss W={0,1} schedule");
+        lynx_schedule_info_t info8_w2s{};
+        REQ_RC(sched8_w2s.info(info8_w2s), LYNX_SUCCESS, "8-loss W={0,1} info");
+        if (!run_and_verify(sched8_w2s, info8_w2s, 1u, true)) return false;
+        if (!run_and_verify(sched8_w2s, info8_w2s, 4u, true)) return false;
+
+        /* W = {0, 8, 16} (3 cross-group targets -> exercises multi-row LRC_PREP_SUBSET_ROWS!) */
+        lynx_repair_request_t req8_w3{};
+        req8_w3.unavailable = make_mask(unav8);
+        req8_w3.wanted      = make_mask(std::array<uint32_t, 3>{0u, 8u, 16u});
+        lynx::Schedule sched8_w3;
+        REQ_RC(sched8_w3.create(plan, req8_w3), LYNX_SUCCESS, "8-loss W={0,8,16} schedule");
+        lynx_schedule_info_t info8_w3{};
+        REQ_RC(sched8_w3.info(info8_w3), LYNX_SUCCESS, "8-loss W={0,8,16} info");
+        if (!run_and_verify(sched8_w3, info8_w3, 1u, true)) return false;
+        if (!run_and_verify(sched8_w3, info8_w3, 4u, true)) return false;
+    }
+
+    /* 3. GF(2^8) MR-LRC Profile 311 (20+2+3) cost-aware & W=1..2 direct requested-row solver parity. */
+    {
+        constexpr std::size_t sb = 16384u;
+        lynx::Plan p311;
+        REQ_RC(p311.create(lynx::lrc(LYNX_PROFILE_LRC_MR2_GF8, 20u, 2u, 3u, sb)), LYNX_SUCCESS, "311 20+2+3 plan");
+        std::vector<std::vector<uint8_t>> shards(25u, std::vector<uint8_t>(sb));
+        std::array<const void*, 20> dptrs{};
+        std::array<void*, 5> pptrs{};
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            fill_pattern(shards[i], 0x31100ULL + i * 19ULL);
+            dptrs[i] = shards[i].data();
+        }
+        for (uint32_t j = 0u; j < 5u; ++j) pptrs[j] = shards[20u + j].data();
+        lynx_need_t en{};
+        lynx::Workspace ews;
+        REQ_RC(lynx::requirements(p311, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 25u, en), LYNX_SUCCESS, "311 enc req");
+        REQ_RC(ews.allocate(en.workspace_bytes), LYNX_SUCCESS, "311 enc ws");
+        REQ_RC(lynx_encode_shards(p311.get(), dptrs.data(), pptrs.data(), ews.data(), ews.size(), nullptr),
+               LYNX_SUCCESS, "311 encode");
+
+        std::array<lynx_cost_t, 25> costs{};
+        for (uint32_t i = 0u; i < 25u; ++i) {
+            costs[i] = lynx_cost_t{};
+            costs[i].price = (i == 1u || i == 2u || i == 3u) ? 50000ULL : 100ULL;
+        }
+        lynx_io_policy_t io{};
+        io.policy             = LYNX_OBJECT;
+        io.helper_price       = costs.data();
+        io.helper_price_count = costs.size();
+
+        lynx_repair_request_t req{};
+        req.objective   = LYNX_MIN_COST;
+        req.unavailable = make_mask(std::array<uint32_t, 2>{0u, 10u});
+        req.wanted      = make_mask(std::array<uint32_t, 1>{0u});
+        lynx::Schedule sc;
+        REQ_RC(sc.create(p311, req, &io), LYNX_SUCCESS, "311 cost-aware W=1");
+        lynx_schedule_info_t inf{};
+        REQ_RC(sc.info(inf), LYNX_SUCCESS, "311 info");
+        REQ(!mask_has(inf.helpers, 1u) && !mask_has(inf.helpers, 2u) && !mask_has(inf.helpers, 3u),
+            "311 avoids all 3 expensive nodes in Group 0 while cancelling unavailable node 10");
+        std::vector<lynx_ro_t> srcs(inf.source_count);
+        for (std::size_t i = 0u; i < inf.source_count; ++i) {
+            srcs[i] = {shards[inf.sources[i].node].data(), sb};
+        }
+        std::vector<uint8_t> out0(sb, 0x77u);
+        std::array<lynx_rw_t, 1> outs{{{out0.data(), sb}}};
+        lynx_need_t rn{};
+        lynx::Workspace rws;
+        REQ_RC(lynx::requirements(p311, LYNX_OP_REPAIR, &sc, nullptr, 4u, srcs.size() + 1u, rn), LYNX_SUCCESS, "311 rep req");
+        REQ_RC(rws.allocate(rn.workspace_bytes), LYNX_SUCCESS, "311 rep ws");
+        REQ_RC(sc.repair_into(p311, lynx::inputs(srcs, {}, &inf.binding_hash),
+                              lynx::outputs(outs), pool.exec(rws.borrow())), LYNX_SUCCESS, "311 4T repair");
+        REQ(out0 == shards[0u], "311 bit-exact");
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -3318,6 +3668,7 @@ int main() {
     if (!test_executor_worker_counts()) return 15;
     if (!test_tri_audit_isa_and_lrc_bounds()) return 16;
     if (!test_r4_diagonal_mds_burst_e2e()) return 17;
+    if (!test_r4_mrlrc_fused_cost_and_direct_solver()) return 18;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

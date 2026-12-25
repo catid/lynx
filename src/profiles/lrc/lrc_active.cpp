@@ -2029,7 +2029,11 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
     // benefit from the shorter working set of the tiled matvec.
     const bool use_avx2 = kt.isa == LYNX_ISA_AVX2_GFNI && plan->k <= 16u &&
                           (!worker || plan->k <= 12u || shard_bytes < 65536u);
-    const bool fuse = (kt.isa == LYNX_ISA_AVX512_GFNI && plan->k + plan->l + rows <= 18u) ||
+    const bool fuse = (kt.isa == LYNX_ISA_AVX512_GFNI &&
+                       (plan->k + plan->l + rows <= 18u ||
+                        worker ||
+                        plan->k >= 28u ||
+                        shard_bytes <= 524288u)) ||
                       (shard_bytes >= 8192u && (kt.isa == LYNX_ISA_AVX512 || use_avx2)) ||
 #if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
                       kt.isa == LYNX_ISA_WASM_SIMD128 ||
@@ -2585,6 +2589,411 @@ LynxResult plan_subset(const LrcPlan* plan, const uint32_t* unavailable, uint32_
             if (c >= plan->k + plan->l) ++repair->remote_packets_read;
             if (bits == 8u) static_cast<uint8_t*>(coefficients)[i * n + c] = static_cast<uint8_t>(solution[c]);
             else static_cast<uint16_t*>(coefficients)[i * n + c] = solution[c];
+        }
+    }
+    return LYNX_SUCCESS;
+}
+
+namespace {
+
+inline bool lrc_mask_bit(const lynx_mask_t& m, uint32_t nd) noexcept {
+    return ((m.words[nd >> 6u] >> (nd & 63u)) & 1ULL) != 0ULL;
+}
+
+inline bool lrc_mask_any(const lynx_mask_t& m, uint32_t n) noexcept {
+    for (uint32_t c = 0u; c < n; ++c) {
+        if (lrc_mask_bit(m, c)) return true;
+    }
+    return false;
+}
+
+inline uint64_t lrc_sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+inline uint32_t lrc_node_local_group(const LrcPlan* plan, uint32_t nd) noexcept {
+    if (nd >= plan->k && nd < plan->k + plan->l) {
+        return nd - plan->k;
+    }
+    if (nd < plan->k) {
+        for (uint32_t gi = 0u; gi < plan->l; ++gi) {
+            const uint32_t st = plan->group_starts[gi];
+            if (nd >= st && nd < st + plan->group_sizes[gi]) {
+                return gi;
+            }
+        }
+    }
+    return UINT32_MAX;
+}
+
+inline uint64_t lrc_eval_node_cost(
+    uint32_t           nd,
+    bool               is_res,
+    uint32_t           objective,
+    const lynx_cost_t* costs,
+    std::size_t        cost_count,
+    uint64_t           shard_bytes) noexcept {
+    if (is_res) return 0ULL;
+    if (objective == LYNX_MIN_FANOUT) return 1ULL;
+    if (objective == LYNX_MIN_BYTES || cost_count == 0u || costs == nullptr ||
+        static_cast<std::size_t>(nd) >= cost_count) {
+        return shard_bytes;
+    }
+    const lynx_cost_t& c = costs[nd];
+    if (objective == LYNX_MIN_COST) {
+        if (c.price == 0ULL) return 0ULL;
+        return (shard_bytes > UINT64_MAX / c.price) ? UINT64_MAX : (shard_bytes * c.price);
+    }
+    if (objective == LYNX_MIN_TIME) {
+        uint64_t term = shard_bytes;
+        if (c.bytes_per_sec > 0ULL) {
+            term = (term > UINT64_MAX / 1000000000ULL)
+                       ? UINT64_MAX
+                       : ((term * 1000000000ULL) / c.bytes_per_sec);
+        }
+        term = lrc_sat_add_u64(term, c.request_ns);
+        term = lrc_sat_add_u64(term, c.setup_ns);
+        return term;
+    }
+    return shard_bytes;
+}
+
+} // namespace
+
+LYNX_NOINLINE LynxResult plan_subset_cost_aware(
+    const LrcPlan*     plan,
+    const uint32_t*    unavailable,
+    uint32_t           losses,
+    const uint32_t*    wanted,
+    uint32_t           count,
+    uint32_t           objective,
+    uint32_t           max_helpers,
+    bool               force_local,
+    lynx_mask_t        slow_mask,
+    lynx_mask_t        resident_mask,
+    const lynx_cost_t* costs,
+    std::size_t        cost_count,
+    uint64_t           shard_bytes,
+    uint64_t*          scratch_costs,
+    uint16_t*          matrix,
+    void*              coefficients,
+    LrcRepairPlan*     repair) noexcept {
+    const uint32_t rows = plan->l + plan->r;
+    const uint32_t n    = plan->n;
+    const uint32_t bits = plan->base_field_bits;
+    if (count == 0u || count > rows || n > kLrcMaxNodes ||
+        scratch_costs == nullptr || matrix == nullptr ||
+        coefficients == nullptr || repair == nullptr) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+
+    uint8_t is_unavail[kLrcMaxNodes]{};
+    for (uint32_t u = 0u; u < losses; ++u) {
+        if (unavailable[u] >= n) return LYNX_INVALID_ARGUMENT;
+        is_unavail[unavailable[u]] = 1u;
+    }
+
+    auto emit_cand_a = [&]() noexcept {
+        std::memset(repair, 0, sizeof(*repair));
+        std::memset(coefficients, 0,
+                    static_cast<std::size_t>(bits == 8u ? 1u : 2u) *
+                    static_cast<std::size_t>(n) * static_cast<std::size_t>(count));
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t w  = wanted[i];
+            const uint32_t g  = lrc_node_local_group(plan, w);
+            const uint32_t st = plan->group_starts[g];
+            const uint32_t sz = plan->group_sizes[g];
+            for (uint32_t j = 0u; j < sz; ++j) {
+                const uint32_t nd = st + j;
+                if (nd == w) continue;
+                repair->helper_mask[nd] = 1u;
+                if (bits == 8u) static_cast<uint8_t*>(coefficients)[i * n + nd] = 1u;
+                else            static_cast<uint16_t*>(coefficients)[i * n + nd] = 1u;
+            }
+            const uint32_t loc_nd = plan->k + g;
+            if (loc_nd != w) {
+                repair->helper_mask[loc_nd] = 1u;
+                if (bits == 8u) static_cast<uint8_t*>(coefficients)[i * n + loc_nd] = 1u;
+                else            static_cast<uint16_t*>(coefficients)[i * n + loc_nd] = 1u;
+            }
+        }
+    };
+
+    /* Candidate A: Local group-complement XOR shortcut. */
+    bool    cand_a_valid = (plan->alpha == 1u);
+    uint8_t cand_a_mask[kLrcMaxNodes]{};
+    for (uint32_t i = 0u; i < count && cand_a_valid; ++i) {
+        const uint32_t w = wanted[i];
+        const uint32_t g = lrc_node_local_group(plan, w);
+        if (g >= plan->l) {
+            cand_a_valid = false;
+            break;
+        }
+        const uint32_t st = plan->group_starts[g];
+        const uint32_t sz = plan->group_sizes[g];
+        for (uint32_t j = 0u; j < sz; ++j) {
+            const uint32_t nd = st + j;
+            if (nd == w) continue;
+            if (is_unavail[nd] != 0u) {
+                cand_a_valid = false;
+                break;
+            }
+            cand_a_mask[nd] = 1u;
+        }
+        const uint32_t loc_nd = plan->k + g;
+        if (cand_a_valid && loc_nd != w) {
+            if (is_unavail[loc_nd] != 0u) {
+                cand_a_valid = false;
+                break;
+            }
+            cand_a_mask[loc_nd] = 1u;
+        }
+    }
+
+    uint32_t helpers_a = 0u;
+    uint32_t slow_a    = 0u;
+    uint64_t score_a   = UINT64_MAX;
+    uint64_t bytes_a   = UINT64_MAX;
+    const bool has_het_cost = (cost_count > 0u && costs != nullptr &&
+                               (objective == LYNX_MIN_COST || objective == LYNX_MIN_TIME));
+    const bool has_resident = lrc_mask_any(resident_mask, n);
+    if (cand_a_valid) {
+        score_a = 0ULL;
+        bytes_a = 0ULL;
+        for (uint32_t c = 0u; c < n; ++c) {
+            if (cand_a_mask[c] == 0u) continue;
+            const bool is_res = lrc_mask_bit(resident_mask, c);
+            if (!is_res) {
+                ++helpers_a;
+                bytes_a = lrc_sat_add_u64(bytes_a, shard_bytes);
+                if (lrc_mask_bit(slow_mask, c)) ++slow_a;
+            }
+            score_a = lrc_sat_add_u64(
+                score_a, lrc_eval_node_cost(c, is_res, objective, costs, cost_count, shard_bytes));
+        }
+        if (force_local ||
+            (!has_het_cost && !has_resident && slow_a == 0u &&
+             helpers_a <= plan->k && (max_helpers == 0u || helpers_a <= max_helpers))) {
+            emit_cand_a();
+            return LYNX_SUCCESS;
+        }
+    }
+
+    /* Candidate B: Rado-Edmonds matroid greedy descending-cost survivor avoidance. */
+    for (uint32_t r0 = 0u; r0 < rows; ++r0) {
+        for (uint32_t c = 0u; c < n; ++c) {
+            matrix[r0 * n + c] = h_entry(plan, r0, c);
+        }
+    }
+
+    auto do_pivot = [&](uint32_t rank_idx, uint32_t piv_row, uint32_t column) noexcept {
+        uint16_t* row = matrix + rank_idx * n;
+        uint16_t* src = matrix + piv_row * n;
+        const uint16_t inv = field_inv(src[column], bits);
+        for (uint32_t c = 0u; c < n; ++c) {
+            const uint16_t value = src[c];
+            src[c] = row[c];
+            row[c] = field_mul(value, inv, bits);
+        }
+        for (uint32_t r0 = 0u; r0 < rows; ++r0) {
+            uint16_t* other = matrix + r0 * n;
+            const uint16_t scale = other[column];
+            if (r0 == rank_idx || scale == 0u) continue;
+            for (uint32_t c = 0u; c < n; ++c) {
+                other[c] = static_cast<uint16_t>(other[c] ^ field_mul(row[c], scale, bits));
+            }
+        }
+    };
+
+    uint32_t rank = 0u;
+    for (uint32_t u = 0u; u < losses && rank < rows; ++u) {
+        const uint32_t column = unavailable[u];
+        uint32_t pivot = rank;
+        while (pivot < rows && matrix[pivot * n + column] == 0u) ++pivot;
+        if (pivot == rows) continue;
+        do_pivot(rank, pivot, column);
+        ++rank;
+    }
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        bool ok = false;
+        for (uint32_t r0 = 0u; r0 < rank; ++r0) {
+            const uint16_t* row = matrix + r0 * n;
+            if (row[wanted[i]] != 1u) continue;
+            bool unit = true;
+            for (uint32_t u = 0u; u < losses; ++u) {
+                if (unavailable[u] != wanted[i] && row[unavailable[u]] != 0u) {
+                    unit = false;
+                    break;
+                }
+            }
+            if (unit) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) return LYNX_UNCORRECTABLE;
+    }
+
+    if (force_local) {
+        return LYNX_UNSUPPORTED;
+    }
+
+    if (rank < rows) {
+        uint8_t  surv[kLrcMaxNodes]{};
+        uint8_t  smeta[kLrcMaxNodes]{};
+        uint32_t scnt = 0u;
+        for (uint32_t c = 0u; c < n; ++c) {
+            if (is_unavail[c] != 0u) continue;
+            const bool is_res = lrc_mask_bit(resident_mask, c);
+            const uint8_t av_class = is_res ? 0u : (lrc_mask_bit(slow_mask, c) ? 2u : 1u);
+            uint8_t prio = 0u;
+            if (c >= plan->k + plan->l) {
+                prio = 2u;
+            } else if (c >= plan->k) {
+                const uint32_t g  = c - plan->k;
+                const uint32_t st = plan->group_starts[g];
+                const uint32_t sz = plan->group_sizes[g];
+                bool grp_touched = false;
+                for (uint32_t j = 0u; j < sz; ++j) {
+                    if (is_unavail[st + j] != 0u) {
+                        grp_touched = true;
+                        break;
+                    }
+                }
+                prio = grp_touched ? 1u : 3u;
+            }
+            surv[scnt]          = static_cast<uint8_t>(c);
+            smeta[scnt]         = static_cast<uint8_t>((av_class << 4u) | prio);
+            scratch_costs[scnt] = lrc_eval_node_cost(c, is_res, objective, costs, cost_count, shard_bytes);
+            ++scnt;
+        }
+        for (uint32_t i = 1u; i < scnt; ++i) {
+            const uint8_t  vc = surv[i];
+            const uint8_t  vm = smeta[i];
+            const uint64_t vk = scratch_costs[i];
+            const uint8_t  va = static_cast<uint8_t>(vm >> 4u);
+            const uint8_t  vp = static_cast<uint8_t>(vm & 0x0Fu);
+            uint32_t j = i;
+            while (j > 0u) {
+                const uint8_t  pa = static_cast<uint8_t>(smeta[j - 1u] >> 4u);
+                const uint8_t  pp = static_cast<uint8_t>(smeta[j - 1u] & 0x0Fu);
+                const uint64_t pk = scratch_costs[j - 1u];
+                const uint8_t  pc = surv[j - 1u];
+                const bool swap_needed =
+                    (va > pa) ||
+                    (va == pa && vk > pk) ||
+                    (va == pa && vk == pk && vp > pp) ||
+                    (va == pa && vk == pk && vp == pp && vc > pc);
+                if (!swap_needed) break;
+                surv[j]          = pc;
+                smeta[j]         = smeta[j - 1u];
+                scratch_costs[j] = pk;
+                --j;
+            }
+            surv[j]          = vc;
+            smeta[j]         = vm;
+            scratch_costs[j] = vk;
+        }
+        for (uint32_t s = 0u; s < scnt && rank < rows; ++s) {
+            const uint32_t column = surv[s];
+            uint32_t pivot = rank;
+            while (pivot < rows && matrix[pivot * n + column] == 0u) ++pivot;
+            if (pivot == rows) continue;
+            do_pivot(rank, pivot, column);
+            ++rank;
+        }
+    }
+
+    uint8_t cand_b_mask[kLrcMaxNodes]{};
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint16_t* sol = nullptr;
+        for (uint32_t r0 = 0u; r0 < rank; ++r0) {
+            const uint16_t* row = matrix + r0 * n;
+            if (row[wanted[i]] != 1u) continue;
+            bool unit = true;
+            for (uint32_t u = 0u; u < losses; ++u) {
+                if (unavailable[u] != wanted[i] && row[unavailable[u]] != 0u) {
+                    unit = false;
+                    break;
+                }
+            }
+            if (unit) {
+                sol = row;
+                break;
+            }
+        }
+        if (sol == nullptr) return LYNX_UNCORRECTABLE;
+        for (uint32_t c = 0u; c < n; ++c) {
+            if (c != wanted[i] && sol[c] != 0u) cand_b_mask[c] = 1u;
+        }
+    }
+
+    uint32_t helpers_b = 0u;
+    uint32_t slow_b    = 0u;
+    uint64_t score_b   = 0ULL;
+    uint64_t bytes_b   = 0ULL;
+    for (uint32_t c = 0u; c < n; ++c) {
+        if (cand_b_mask[c] == 0u) continue;
+        const bool is_res = lrc_mask_bit(resident_mask, c);
+        if (!is_res) {
+            ++helpers_b;
+            bytes_b = lrc_sat_add_u64(bytes_b, shard_bytes);
+            if (lrc_mask_bit(slow_mask, c)) ++slow_b;
+        }
+        score_b = lrc_sat_add_u64(
+            score_b, lrc_eval_node_cost(c, is_res, objective, costs, cost_count, shard_bytes));
+    }
+
+    const bool a_feas = cand_a_valid && (max_helpers == 0u || helpers_a <= max_helpers);
+    const bool b_feas = (max_helpers == 0u || helpers_b <= max_helpers);
+    const bool choose_a =
+        (a_feas && !b_feas) ||
+        (cand_a_valid && !a_feas && !b_feas && helpers_a <= helpers_b) ||
+        (a_feas && b_feas &&
+         (slow_a < slow_b ||
+          (slow_a == slow_b &&
+           (score_a < score_b || (score_a == score_b && bytes_a <= bytes_b)))));
+    if (choose_a) {
+        emit_cand_a();
+        return LYNX_SUCCESS;
+    }
+
+    std::memset(repair, 0, sizeof(*repair));
+    std::memset(coefficients, 0,
+                static_cast<std::size_t>(bits == 8u ? 1u : 2u) *
+                static_cast<std::size_t>(n) * static_cast<std::size_t>(count));
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t w   = wanted[i];
+        const uint32_t w_g = lrc_node_local_group(plan, w);
+        const uint16_t* sol = nullptr;
+        for (uint32_t r0 = 0u; r0 < rank; ++r0) {
+            const uint16_t* row = matrix + r0 * n;
+            if (row[w] != 1u) continue;
+            bool unit = true;
+            for (uint32_t u = 0u; u < losses; ++u) {
+                if (unavailable[u] != w && row[unavailable[u]] != 0u) {
+                    unit = false;
+                    break;
+                }
+            }
+            if (unit) {
+                sol = row;
+                break;
+            }
+        }
+        if (sol == nullptr) return LYNX_UNCORRECTABLE;
+        for (uint32_t c = 0u; c < n; ++c) {
+            if (c == w || sol[c] == 0u) continue;
+            repair->helper_mask[c] = 1u;
+            if (w_g >= plan->l || lrc_node_local_group(plan, c) != w_g) {
+                ++repair->remote_packets_read;
+            }
+            if (bits == 8u) {
+                static_cast<uint8_t*>(coefficients)[i * n + c] = static_cast<uint8_t>(sol[c]);
+            } else {
+                static_cast<uint16_t*>(coefficients)[i * n + c] = sol[c];
+            }
         }
     }
     return LYNX_SUCCESS;
