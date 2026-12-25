@@ -1,7 +1,7 @@
 # Lynx Verified Multi-Axis Benchmark Summary Tables
 
 - **Verified Rows Loaded:** Axis 1 = `89`, Axis 2 = `5686`, Axis 4 = `48`, Axis 5 = `537`, Axis 7 = `780`
-- **Lynx Contenders Present:** `6` active `LYNX_2.0` `(geometry, variant)` contenders in this historical baseline archive (`101`, `230`, `300`), plus `2` archived rows for retired non-MR `301` (`lrc301_cauchy_opt_dist`, superseded in `LYNX_2.0` by active `GF(2^8)` Exact-MR Profiles `311` and `312`; target headline ISA: `AVX512_GFNI`, cache selector: `auto`)
+- **Lynx Contenders Present:** `6` `LYNX_2.0` `(geometry, variant)` configurations across `Clay101` (`101`), `Flat-T16` (`230`), and `MR-SumRank` (`300`) (target headline ISA: `AVX512_GFNI`, cache selector: `auto`; see [docs/BENCHMARKS.md](BENCHMARKS.md) §1–§2 for `105`/`106` `r = 6` tables)
 - **Verified Competitor Families Present:** `ceph_clay`, `ceph_lrc`, `cheetah_rs_ec`, `clay_ref`, `isal_rs`, `leopard2`, `less_fast26`
 - **Verified-Only Gates:** `100%` KAT pass on all `[MEASURED]` Axis 2 & Axis 5 rows; `0` hot-path `malloc`/`mmap`/`sbrk` bytes across all Lynx Axis 5 rows; `100%` corruption/forgery detection, `0%` blind-spot overread, and `0 B` mutated output on Axis 7.
 

@@ -8,7 +8,7 @@ Classical Reed–Solomon forces a storage cluster to read `k` full shards across
 - **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%`** (**`7.37×` less I/O** in one contiguous read per helper drive) while surviving **any 16** failures.
 - **Rack-aware Maximally Recoverable Local Reconstruction Codes (`MR-LRC`):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) while guaranteeing recovery of every erasure pattern permitted by the local + global parity budget.
 
-Lynx supports simultaneous multi-drive recovery, configurable repair planners (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking — implemented in zero-allocation C11/C++20 (`SIMD`-accelerated across x86-64, ARM64 for Linux/macOS/iOS/Android/Raspberry Pi, and freestanding WebAssembly SIMD128) with Rust, Go, Python, SwiftPM, and TypeScript/ESM bindings.
+Lynx supports simultaneous multi-drive recovery, configurable repair objectives (`LYNX_MIN_BYTES`, `LYNX_MIN_FANOUT`, `LYNX_MIN_COST`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking in zero-allocation C11/C++20 with Rust, Go, Python, Swift, and WebAssembly bindings.
 
 ![Lynx storage cluster FEC animation: local Group 1 fast repair with Group 2 idle, plus global parity G1 and G2 rescuing double failures](docs/charts/lynx_cluster_demo.gif)
 
@@ -17,7 +17,7 @@ Lynx supports simultaneous multi-drive recovery, configurable repair planners (`
 Classical Reed–Solomon encodes each byte offset independently across drives, so solving for one missing byte forces you to read that byte offset from `k` surviving drives. Lynx changes the geometry across three code families:
 
 - **Coupled sub-stripe slices (`Clay101`, `Shared16`, `Flat64`):** Each shard is divided into `16` or `64` `4 KiB`-aligned slices, and pairs of slices across drives are mixed through invertible `2×2` MDS transforms. Because slices are coupled across nodes, healing a dead drive only needs `1` or `2` contiguous `4 KiB`-aligned reads from each helper drive while preserving full **any-`r`** MDS fault tolerance.
-- **Transposed wide archives (`Flat-T16`) & Maximally Recoverable `LRC`:** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) read just `8.69` shards worth of data instead of `64`, and optional stripe phase rotation (`lynx_flat_t16_logical_to_physical_slot`) spreads two-drive failure pairs down to `19.49` shards over each `16`-stripe cycle. For small `4 KiB+` objects, 1-byte `GF(256)` mother curves (`LRC_MR2_GF8`, `LRC_MR3_GF8`) and Sum-Rank `LRC_MR_SUMRANK` heal single failures inside one local rack with optional circular ring interleaving (`LYNX_LAYOUT_CIRCULAR_INTERLEAVED`).
+- **Transposed wide archives (`Flat-T16`) & Maximally Recoverable `LRC`:** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) read just `8.69` shards worth of data instead of `64`, with optional cyclic and diagonal plane rotation across drives (`19.49` shards mean on two-drive failures). For small `4 KiB+` objects, 1-byte `GF(256)` mother curves (`LRC_MR2_GF8`, `LRC_MR3_GF8`) and Sum-Rank `LRC_MR_SUMRANK` heal single failures inside one local rack with optional ring-interleaved rack placement.
 - **Schedule-bound `SHA-256` verification:** Optional Verify-Then-Commit integrity checking (`LYNX_HELPER_AND_TARGET_SHA256`) validates helper slices against trusted digests before decoding and verifies reconstructed shards before writing outputs.
 
 ## Which Profile Should I Pick?
@@ -30,7 +30,7 @@ Classical Reed–Solomon encodes each byte offset independently across drives, s
 | **Wide archive (`1.25×` storage)** | `LYNX_PROFILE_TRANSPOSE_FLAT_T16` | `64+16` | **`86%` less** (`8.69 S` vs. `64 S`, `1` read/drive) | Survives **any 16** losses |
 | **Small `4 KiB+` objects / racks** | `LYNX_PROFILE_LRC_MR2_GF8` / `LYNX_PROFILE_LRC_MR3_GF8` / `LYNX_PROFILE_LRC_MR_SUMRANK` | e.g. `(12,2,2)`, `(20,2,3)`, `(21,3,3)`, `(16,2,4)`, `(32,4,4)` | **`50%–75%` less** (`1` read/drive inside local group) | Exact-MR local + global parities |
 
-Detailed single- and multi-failure read schedules, repair planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), and integrity options live in **[docs/USAGE.md](docs/USAGE.md)**.
+Detailed single- and multi-failure read schedules, repair planner policies (`LYNX_MIN_BYTES`, `LYNX_MIN_FANOUT`, `LYNX_MIN_COST`), and integrity options live in **[docs/USAGE.md](docs/USAGE.md)**.
 
 ## Performance & Cluster Rebuild Impact
 
@@ -143,7 +143,7 @@ c++ -std=c++20 -Iinclude rebuild.cpp build/liblynx.a -o rebuild && ./rebuild
 
 ## Documentation & Formal Proofs
 
-- **[docs/USAGE.md](docs/USAGE.md)** — Exact `1`..`6`-failure read-volume breakdowns, planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), throughput metrics, `SHA-256` slice verification, and C11/C++20 workspace sizing.
+- **[docs/USAGE.md](docs/USAGE.md)** — Exact `1`..`6`-failure read-volume breakdowns, planner policies (`LYNX_MIN_BYTES`, `LYNX_MIN_FANOUT`, `LYNX_MIN_COST`), throughput metrics, `SHA-256` slice verification, and C11/C++20 workspace sizing.
 - **[bindings/](bindings/)** — **[Rust](bindings/rust/)**, **[Go](bindings/go/)**, **[Python](bindings/python/)**, and zero-copy **[WebAssembly SIMD128 (ESM/TypeScript)](bindings/wasm/)** bindings, plus **[SwiftPM](Package.swift)**, **[iOS XCFramework](scripts/build_ios_xcframework.sh)**, and **[Android NDK](scripts/build_android.sh)** builds.
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — Full `Threadripper 9980X` cold-DRAM & network-modeled shootouts across `Clay101`, `Shared16`, `Flat64`, `Flat-T16`, and `LRC`.
 - **[code_details.md](code_details.md)** — Visual matrix & sub-packet plane walkthrough showing how encoding and sub-shard repair traverse every Lynx profile.

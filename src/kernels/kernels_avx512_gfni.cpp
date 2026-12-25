@@ -2832,9 +2832,9 @@ LYNX_NOINLINE void gf16_lrc_fused_encode_avx512_gfni(
         total_k += group_sizes[g];
     }
     /* Defensive fallback for direct out-of-envelope calls; production caller
-     * encode_active_gf16_strip_k64 routes strictly <= 18-stream contiguous GF(2^16)
-     * LRC codes with rows in {3, 4} and 4 KiB <= n <= 1 MiB (e.g. LRC300(13,2,3),
-     * LRC300(10,2,4)) here and handles all other cases on its strip-tiled path. */
+     * encode_active_gf16_strip_k64 routes <= 64-column contiguous GF(2^16)
+     * LRC codes with rows in {3, 4} and 4 KiB <= n <= 1 MiB here and handles
+     * all other cases on its strip-tiled path. */
     if (total_k == 0u || total_k > 64u || rows < 3u || rows > 4u || num_groups > 64u) {
         std::size_t col_off = 0u;
         for (std::size_t g = 0u; g < num_groups; ++g) {

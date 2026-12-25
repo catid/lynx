@@ -1,0 +1,12 @@
+prefix=@LYNX_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@LYNX_PC_LIBDIR@
+includedir=@LYNX_PC_INCLUDEDIR@
+
+Name: lynx
+Description: @PROJECT_DESCRIPTION@
+Version: @PROJECT_VERSION@
+URL: https://github.com/catid/lynx
+Libs: -L${libdir} -l@LYNX_PC_LIBNAME@
+Libs.private: @LYNX_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

@@ -1,4 +1,4 @@
-# Lynx Benchmark Harness and Competitor Suite (Track F)
+# Lynx Benchmark Harness and Competitor Suite
 
 This directory contains the reproducible competitor lockfile, dual logical/physical I/O accounting headers, process-isolated competitor adapters, and quiet-host orchestration tooling for Lynx.
 
@@ -52,7 +52,7 @@ python3 -B scripts/run_lynx_benchmarks.py \
   --smoke-test
 ```
 
-Mode-B Quiet Microscope 0 / Checkpoint / Final Arena Sweep (strictly enforces sustained `1`-min `loadavg < 0.15` for `30s`, `0` competing processes, per-core external CPU contamination `<= 5%`, host-supported ISA sweep, separate `cold_dram` and `warm_cache` regimes with per-op cold-ring sizing via `--max-ring-mib` and per-op adaptive budget `--max-op-ms`, and emits `diagnostics_report.json` with `arena_analysis` highlighting `worst_bottleneck_cliff`, `strongest_flagship_shape` on `cold_dram`, separate `warm_cache_flagship` and `worst_auth_ec_cliff`, exact-op `isa_ladder`, and cohort-separated `integrity_vtc` across all wired contenders):
+Mode-B Quiet-Host Full Benchmark Sweep (strictly enforces sustained `1`-min `loadavg < 0.15` for `30s`, `0` competing processes, per-core external CPU contamination `<= 5%`, host-supported ISA sweep, separate `cold_dram` and `warm_cache` regimes with per-op cold-ring sizing via `--max-ring-mib` and per-op adaptive budget `--max-op-ms`, and emits `diagnostics_report.json` with `arena_analysis` highlighting `worst_bottleneck_cliff`, `strongest_flagship_shape` on `cold_dram`, separate `warm_cache_flagship` and `worst_auth_ec_cliff`, exact-op `isa_ladder`, and cohort-separated `integrity_vtc` across all wired contenders):
 
 ```bash
 python3 -B scripts/run_lynx_benchmarks.py \

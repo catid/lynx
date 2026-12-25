@@ -1,6 +1,6 @@
 # Lynx Integration & Rebuild Planning Guide
 
-This guide covers exact sub-shard rebuild read volumes across single and multiple failures, repair planner policies (`LYNX_MIN_BYTES` vs. `LYNX_MIN_FANOUT`), throughput and network-link accounting, schedule-bound `SHA-256` verification, and zero-allocation workspace sizing.
+This guide covers exact sub-shard rebuild read volumes across single and multiple failures, repair planner policies (`LYNX_MIN_BYTES`, `LYNX_MIN_FANOUT`, and `LYNX_MIN_COST`), throughput and network-link accounting, schedule-bound `SHA-256` verification, and zero-allocation workspace sizing.
 
 For Rust, Go, Python, and WebAssembly (`ESM`/`TypeScript`) packages, see **[bindings/](../bindings/)**. For mobile and edge builds, see [Package.swift](../Package.swift), [scripts/build_ios_xcframework.sh](../scripts/build_ios_xcframework.sh), [scripts/build_android.sh](../scripts/build_android.sh), and [scripts/build_wasm.sh](../scripts/build_wasm.sh). For full benchmark tables, see **[docs/BENCHMARKS.md](BENCHMARKS.md)**.
 
@@ -24,6 +24,8 @@ Let `S` denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each).
 
 ### Schedule & Subpacketization Notes
 
+- **Cost-aware rack & WAN repair (`LYNX_MIN_COST`):** Set `req.objective = LYNX_MIN_COST` with per-node transit weights in `io.helper_price` (`lynx_cost_t.price`) when surviving helpers span asymmetric rack, availability-zone, or WAN links. On `MR-LRC` stripes, the planner selects a minimum-cost valid recovery basis so higher-cost remote helpers are read only when local capacity is exhausted.
+- **Diagonal wide-stripe rotation (`LYNX_LAYOUT_DIAGONAL_MDS`):** On `64+16` `TRANSPOSE_FLAT_T16` stripes (`S >= 64 KiB`), `lynx_wide16_diagonal(shard_bytes)` rotates sector planes diagonally across drives while keeping single-drive repair at `8.69 S` (`1` contiguous read per helper).
 - **`Clay101` helper caps:** With no cached reads or slow-node exclusions, `LYNX_REPAIR_AUTO` with `LYNX_MIN_BYTES` selects `Pair16` on two losses (`16` full helpers) and reads all surviving nodes (`17` or `16`) on three or four losses. Setting `max_helpers = 16` therefore rules out the `17`-helper three-loss schedule unless relaxed.
 - **`Flat64` plane granularity:** On a `1 MiB` shard (`256` `4 KiB` sectors), a single `4 KiB` plane is `0.390625%` of a shard, and a 4-plane component totals `16 KiB` (`1.5625%`). Single-data repairs span `649–859` sectors (`815.8` mean; node `0` used in the benchmark suite sits at the `859`-sector worst case).
 - **Two-loss distributions (`10+6`):** `SHARED16_R6` reads `6.00 S` for `48` of `120` failure pairs, `6.125 S` for `64` pairs, and `10.00 S` for `8` pairs (`6.33 S` uniform mean). `FLAT64_R6` achieves `~6.03 S` across cross-group pairs and falls back to full-component reads when both failed nodes share a coupled group.
@@ -38,7 +40,7 @@ Let `S` denote one shard (for example, `1 MiB` = `256` sectors of `4 KiB` each).
 In **[docs/BENCHMARKS.md](BENCHMARKS.md)** and the benchmark CSVs:
 
 - **Stripe CPU goodput (`GB/s`):** Counts the full logical data stripe `G_CPU = (k * S) / t_CPU`.
-- **Reconstructed-byte throughput (`GB/s`):** Counts only the `e` rebuilt shards `(e * S) / t_CPU`. For example, `56.43 GB/s` of `10+6` stripe CPU goodput for `e = 1` failed drive corresponds to `5.643 GB/s` of reconstructed output bytes before network transfer.
+- **Reconstructed-byte throughput (`GB/s`):** Counts only the `e` rebuilt shards `(e * S) / t_CPU`. For example, `56.18 GB/s` of `10+6` stripe CPU goodput for `e = 1` failed drive corresponds to `5.618 GB/s` of reconstructed output bytes before network transfer.
 - **Serialized CPU-plus-link rate (`MB/s`):** Models end-to-end rebuild throughput over a bottleneck link of rate `R` bytes/s (`25 GbE` or `100 GbE`) with no CPU/network overlap: `G_link = (e * S) / (t_CPU + B_read / R)`, where `B_read` is the exact physical helper read volume scheduled by `lynx_schedule_create`.
 
 ---

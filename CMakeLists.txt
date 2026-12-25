@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(lynx
-    VERSION 2.0.0
+    VERSION 2.0.2
     DESCRIPTION "Lynx: Storage-Native Erasure Coding Library with Explicit Physical I/O Scheduling"
     LANGUAGES C CXX
 )
@@ -1276,5 +1276,69 @@ if(LYNX_INSTALL)
         "${CMAKE_CURRENT_BINARY_DIR}/lynxConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/lynxConfigVersion.cmake"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/lynx
+    )
+
+    cmake_path(NORMAL_PATH CMAKE_INSTALL_LIBDIR OUTPUT_VARIABLE _lynx_libdir_norm)
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+        set(LYNX_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(LYNX_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+    elseif(_lynx_libdir_norm MATCHES "^\\.\\.(/|$)")
+        set(LYNX_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+        set(LYNX_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+    else()
+        file(RELATIVE_PATH _lynx_pc_rel_prefix "/${_lynx_libdir_norm}/pkgconfig" "/")
+        string(REGEX REPLACE "/+$" "" _lynx_pc_rel_prefix "${_lynx_pc_rel_prefix}")
+        if(_lynx_pc_rel_prefix STREQUAL "")
+            set(LYNX_PC_PREFIX "\${pcfiledir}")
+        else()
+            set(LYNX_PC_PREFIX "\${pcfiledir}/${_lynx_pc_rel_prefix}")
+        endif()
+        set(LYNX_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+    endif()
+    if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+        set(LYNX_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+    else()
+        set(LYNX_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+    endif()
+    if(WIN32 AND NOT LYNX_BUILD_SHARED)
+        set(LYNX_PC_LIBNAME "lynx_static")
+    else()
+        set(LYNX_PC_LIBNAME "lynx")
+    endif()
+    set(_lynx_pc_private_list "")
+    if(NOT MSVC AND NOT LYNX_WASM32)
+        set(_lynx_pc_has_cxx_rt FALSE)
+        foreach(_imp_lib IN LISTS CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+            if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+|c\\+\\+abi|supc\\+\\+|m|pthread|atomic)$")
+                list(APPEND _lynx_pc_private_list "-l${_imp_lib}")
+                if(_imp_lib MATCHES "^(stdc\\+\\+|c\\+\\+)$")
+                    set(_lynx_pc_has_cxx_rt TRUE)
+                endif()
+            endif()
+        endforeach()
+        if(NOT _lynx_pc_has_cxx_rt)
+            if(APPLE)
+                list(APPEND _lynx_pc_private_list "-lc++")
+            elseif(UNIX OR MINGW)
+                list(APPEND _lynx_pc_private_list "-lstdc++")
+            endif()
+        endif()
+        if((UNIX AND NOT APPLE AND NOT ANDROID) OR MINGW)
+            list(APPEND _lynx_pc_private_list "-lpthread")
+        endif()
+        if((UNIX AND NOT APPLE) OR MINGW)
+            list(APPEND _lynx_pc_private_list "-lm")
+        endif()
+        list(REMOVE_DUPLICATES _lynx_pc_private_list)
+    endif()
+    string(JOIN " " LYNX_PC_LIBS_PRIVATE ${_lynx_pc_private_list})
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/lynx.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/lynx.pc"
+        @ONLY
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/lynx.pc"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
     )
 endif()

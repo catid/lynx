@@ -1,6 +1,6 @@
 # Lynx Rust bindings
 
-`lynx-sys` builds the 40-export `LYNX_2.0` C API from source with `cc`. The safe `lynx` crate owns plans and schedules. Stored wire descriptors remain v1.
+`purrfec-lynx-sys` builds the 40-export `LYNX_2.0` C API from source with `cc`. The safe `purrfec-lynx` crate owns plans and schedules. Stored wire descriptors remain v1.
 
 ```bash
 cargo test --workspace

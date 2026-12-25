@@ -2033,7 +2033,7 @@ LYNX_NOINLINE void encode_active_gf16_strip_k64(
                        (plan->k + plan->l + rows <= 18u ||
                         worker ||
                         plan->k >= 28u ||
-                        shard_bytes <= 524288u)) ||
+                        (shard_bytes >= 32768u && shard_bytes <= 524288u))) ||
                       (shard_bytes >= 8192u && (kt.isa == LYNX_ISA_AVX512 || use_avx2)) ||
 #if defined(LYNX_HAS_WASM_SIMD128_KERNELS)
                       kt.isa == LYNX_ISA_WASM_SIMD128 ||

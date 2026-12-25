@@ -450,9 +450,9 @@ for (const suite of paritySuites) {
   }
 
 
-  // (g) Round-3 WASM regressions: LX-BUG-04, LX-BUG-05, LX-BUG-06, LX-BUG-07
+  // (g) WASM workspace & validation edge cases
   {
-    // LX-BUG-04: Profile 230 (64+16) at 4 MiB shards must use descriptors=0 in LynxStripe
+    // Profile 230 (64+16) at 4 MiB shards uses descriptors=0 in LynxStripe
     // (encodeWsBytes < 4 * shardBytes and stripe._workspaceBytes < 4 * shardBytes, no 81*4MiB bloat!)
     const sb4m = 4 * 1024 * 1024;
     const p230 = simd.createPlan({
@@ -472,7 +472,7 @@ for (const suite of paritySuites) {
     s230.dispose();
     p230.dispose();
 
-    // LX-BUG-05: Profile 300 (k=200, l=14, r=4) at 16 MiB and 18 MiB on wasm32:
+    // Profile 300 (k=200, l=14, r=4) at 16 MiB and 18 MiB on wasm32:
     // lynx_plan_create + local REPAIR requirements succeed while CORRECT returns LYNX_OVERFLOW (-9)!
     for (const sbWide of [16 * 1024 * 1024, 18 * 1024 * 1024]) {
       const p300w = simd.createPlan({
@@ -494,7 +494,7 @@ for (const suite of paritySuites) {
       p300w.dispose();
     }
 
-    // LX-BUG-06 & LX-BUG-07: writeMaskAt non-Array/TypedArray -> TypeError; createRepairSchedule bad method -> RangeError
+    // writeMaskAt non-Array/TypedArray -> TypeError; createRepairSchedule bad method -> RangeError
     const pSmall = simd.createPlan({
       profile: LynxProfile.SHARED16_R6,
       k: 10,
@@ -720,7 +720,7 @@ for (const r of rows) {
   );
 }
 
-// Diagonal-MDS Flat-T16 (LX-ALG-R4-03): bijection + SIMD128 vs Scalar differential parity & 8.6875S repair
+// Diagonal-MDS Flat-T16: sector bijection + SIMD128 vs Scalar differential parity & 8.6875S repair
 {
   assert.equal(LynxLayout.DIAGONAL_MDS, 9);
   for (const L of [1, 4, 16]) {

@@ -12,7 +12,7 @@ Sources: [`results/lynx_10plus6_shootout_9980x_r6.csv`](../results/lynx_10plus6_
 
 ![Lynx r = 6 10+6 Cold-DRAM Shootout](charts/lynx_r6_shootout.png)
 
-**How to read the rates.** The R6 tables report CPU goodput $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$ in decimal GB/s, counting the full data stripe even when only $`e`$ shards are missing. Reconstructed-byte throughput is $`e S / t`$, so the `10+6` one-loss CPU result of `56.43 GB/s` corresponds to `5.643 GB/s` of reconstructed bytes before transfer. The network columns give a **serialized CPU-plus-link estimate** in decimal MB/s,
+**How to read the rates.** The R6 tables report CPU goodput $`G_{\mathrm{CPU}} = k S / t_{\mathrm{CPU}}`$ in decimal GB/s, counting the full data stripe even when only $`e`$ shards are missing. Reconstructed-byte throughput is $`e S / t`$, so the `10+6` one-loss CPU result of `56.18 GB/s` corresponds to `5.618 GB/s` of reconstructed bytes before transfer. The network columns give a **serialized CPU-plus-link estimate** in decimal MB/s,
 
 ```math
 G_{\mathrm{rebuild}} = \frac{e S}{t_{\mathrm{CPU}} + B_{\mathrm{read}}/R}.
@@ -84,7 +84,7 @@ Source: [`results/lynx_r6_multigeom_9980x.csv`](../results/lynx_r6_multigeom_998
 
 ## 3. Core `r = 4` MDS, Wide-Stripe `64+16`, LRC & Multi-ISA Scaling
 
-Source: unified [`results/summary/`](../results/summary/) (`run_id = lynx_v2_78eefb8_9980x`, pinned `1T`, `AVX-512+GFNI` vs. `512`-bit Intel ISA-L `v2.32.1`, Cheetah RS, and Leopard2, verified [`results/provenance_manifest.json`](../results/provenance_manifest.json), `0` hot allocs).
+Source: unified [`results/summary/`](../results/summary/) (pinned `1T`, `AVX-512+GFNI` vs. `512`-bit Intel ISA-L `v2.32.1`, Cheetah RS, and Leopard2, verified [`results/provenance_manifest.json`](../results/provenance_manifest.json), `0` hot allocs).
 
 ### 3.1 Core profiles (`AVX-512+GFNI`, `1T`)
 
