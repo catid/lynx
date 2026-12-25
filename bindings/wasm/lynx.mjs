@@ -26,6 +26,7 @@ export const LynxLayout = Object.freeze({
   LINEAR: 1,
   SHARED_ROTATE: 7,
   CIRCULAR_INTERLEAVED: 8,
+  DIAGONAL_MDS: 9,
 });
 
 function isU32Int(x) {
@@ -111,6 +112,37 @@ export function flatT16LogicalToPhysicalSlot(logicalNode, stripeId) {
 
 export function flatT16PhysicalToLogicalSlot(physicalSlot, stripeId) {
   return flatT16LogicalToPhysicalSlot(physicalSlot, stripeId);
+}
+
+export function flatT16DiagonalLogicalToPhysicalSector(node, totalSectors, logicalPlane, planeSector) {
+  if (!isU32Int(node) || !isU32Int(totalSectors) || !isU32Int(logicalPlane) || !isU32Int(planeSector)) {
+    return 0xFFFFFFFF;
+  }
+  const nu = node >>> 0, tot = totalSectors >>> 0, tu = logicalPlane >>> 0, uu = planeSector >>> 0;
+  if (nu >= 80 || tot < 16 || (tot & 15) !== 0 || tu >= 16) return 0xFFFFFFFF;
+  const L = tot >>> 4;
+  if (uu >= L) return 0xFFFFFFFF;
+  const a = nu >= 64 ? 0 : (1 + (nu >>> 4));
+  const g = nu & 15;
+  const delta = Math.floor((a * L) / 5) >>> 0;
+  const pu = uu + delta >= L ? (uu + delta - L) : (uu + delta);
+  return (((tu ^ g) * L) + pu) >>> 0;
+}
+
+export function flatT16DiagonalPhysicalToLogicalSector(node, totalSectors, physicalSector) {
+  if (!isU32Int(node) || !isU32Int(totalSectors) || !isU32Int(physicalSector)) {
+    return null;
+  }
+  const nu = node >>> 0, tot = totalSectors >>> 0, psu = physicalSector >>> 0;
+  if (nu >= 80 || tot < 16 || (tot & 15) !== 0 || psu >= tot) return null;
+  const L = tot >>> 4;
+  const a = nu >= 64 ? 0 : (1 + (nu >>> 4));
+  const g = nu & 15;
+  const b = (psu / L) >>> 0;
+  const pu = (psu % L) >>> 0;
+  const delta = Math.floor((a * L) / 5) >>> 0;
+  const sector = (pu >= delta ? (pu - delta) : (pu + L - delta)) >>> 0;
+  return { plane: (b ^ g) >>> 0, sector };
 }
 
 export const LynxIsa = Object.freeze({

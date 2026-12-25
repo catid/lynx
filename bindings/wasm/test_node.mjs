@@ -24,6 +24,8 @@ import {
   LynxRepairMode,
   flatT16LogicalToPhysicalSlot,
   flatT16PhysicalToLogicalSlot,
+  flatT16DiagonalLogicalToPhysicalSector,
+  flatT16DiagonalPhysicalToLogicalSector,
   loadLynxWasm,
   lrcLogicalToRingSlot,
   lrcRingSlotToLogical,
@@ -716,6 +718,58 @@ for (const r of rows) {
   console.log(
     `${r.op.padEnd(56)} | ${r.simdMbs.toFixed(1).padStart(14)} | ${r.scalMbs.toFixed(1).padStart(13)} | ${r.simdUs.toFixed(1).padStart(12)} | ${r.scalUs.toFixed(1).padStart(11)} | ${(r.speedup.toFixed(2) + "x").padStart(8)}`
   );
+}
+
+// Diagonal-MDS Flat-T16 (LX-ALG-R4-03): bijection + SIMD128 vs Scalar differential parity & 8.6875S repair
+{
+  assert.equal(LynxLayout.DIAGONAL_MDS, 9);
+  for (const L of [1, 4, 16]) {
+    const tot = 16 * L;
+    for (const nd of [0, 7, 23, 63, 64, 79]) {
+      for (let t = 0; t < 16; t++) {
+        for (let u = 0; u < L; u++) {
+          const ps = flatT16DiagonalLogicalToPhysicalSector(nd, tot, t, u);
+          const inv = flatT16DiagonalPhysicalToLogicalSector(nd, tot, ps);
+          assert.deepEqual(inv, { plane: t, sector: u });
+        }
+      }
+    }
+  }
+  const cfg = {
+    profile: LynxProfile.TRANSPOSE_FLAT_T16,
+    layout: LynxLayout.DIAGONAL_MDS,
+    k: 64,
+    r: 16,
+    l: 0,
+    shardBytes: 65536,
+  };
+  const pS = simd.createPlan(cfg, LynxIsa.WASM_SIMD128);
+  const pC = scalar.createPlan(cfg, LynxIsa.SCALAR);
+  const sS = pS.createStripe();
+  const sC = pC.createStripe();
+  for (let i = 0; i < 64; i++) {
+    fillDeterministic(sS.shardView(i), 0xD1A6 + i);
+    sC.shardView(i).set(sS.shardView(i));
+  }
+  sS.encode();
+  sC.encode();
+  for (let i = 64; i < 80; i++) {
+    assert.equal(Buffer.compare(Buffer.from(sS.shardView(i)), Buffer.from(sC.shardView(i))), 0);
+  }
+  assert.equal(sS.verify(), true);
+  assert.equal(sC.verify(), true);
+
+  const schedS = pS.createRepairSchedule([11]);
+  assert.equal(schedS.logicalBytes, (139 * 65536) / 16);
+  assert.equal(schedS.exactExtents.length, 79);
+  schedS.gatherFromStripe(sS);
+  schedS.execute();
+  assert.equal(Buffer.compare(Buffer.from(schedS.dstView), Buffer.from(sS.shardView(11))), 0);
+  schedS.dispose();
+  sS.dispose();
+  sC.dispose();
+  pS.dispose();
+  pC.dispose();
 }
 
 simd.dispose();

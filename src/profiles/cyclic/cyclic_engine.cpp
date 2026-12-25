@@ -14,6 +14,7 @@
 #endif
 
 #include "cyclic_simd_internal.hpp"
+#include "diagonal_mds_t16.hpp"
 
 #include <limits.h>
 #include <string.h>
@@ -211,7 +212,10 @@ LynxResult check_engine_shard_bytes(const CyclicEnginePlan& plan,
         return LYNX_INVALID_SIZE;
     }
     if (is_t16_profile(plan.profile)) {
-        if (sub_bytes < kT16SymbolBytes || (sub_bytes % kT16SymbolBytes) != 0u) {
+        const size_t min_sub = (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS)
+                                   ? detail::kT16DiagSectorBytes
+                                   : static_cast<size_t>(kT16SymbolBytes);
+        if (sub_bytes < min_sub || (sub_bytes % min_sub) != 0u) {
             return LYNX_INVALID_SIZE;
         }
     }
@@ -289,12 +293,16 @@ size_t backend_verify_ws_bytes(const CyclicEnginePlan& plan) noexcept {
 }
 
 size_t backend_repair_ws_bytes(const CyclicEnginePlan& plan) noexcept {
-    (void)plan;
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        return detail::t16_simd_repair_ws_bytes() + detail::t16_diag_repair_extra_ws_bytes();
+    }
     return detail::t16_simd_repair_ws_bytes();
 }
 
 size_t backend_decode_ws_bytes(const CyclicEnginePlan& plan) noexcept {
-    (void)plan;
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        return detail::t16_simd_decode_ws_bytes() + detail::t16_diag_decode_extra_ws_bytes();
+    }
     return detail::t16_simd_decode_ws_bytes();
 }
 
@@ -691,6 +699,9 @@ LynxResult cyclic_parity_verify_cb(const void*      ctx,
 
     if (vctx.has_preverified_parity) {
         return vctx.preverified_parity_rc;
+    }
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        return detail::t16_diag_verify_simd(plan.impl.t16, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
     }
     return detail::t16_verify_simd(plan.impl.t16, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
 }
@@ -1277,6 +1288,11 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                 helper_planes[j][pl] = need ? row[pl] : nullptr;
             }
         }
+        if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            return detail::t16_diag_repair_subk_planes(
+                plan.impl.t16, *plan.kt, targets_local, 1u, helper_planes,
+                staged, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
+        }
         return detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
             sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
@@ -1301,6 +1317,11 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                 helper_planes[j][pl] = need ? row[pl] : nullptr;
             }
         }
+        if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            return detail::t16_diag_repair_subk_planes(
+                plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
+                staged, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
+        }
         return detail::t16_repair_distinct_groups_planes_subws(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
             staged, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
@@ -1322,6 +1343,11 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
                 helper_planes[j][pl] = need ? row[pl] : nullptr;
             }
         }
+        if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            return detail::t16_diag_repair_subk_planes(
+                plan.impl.t16, *plan.kt, targets_local, 2u, helper_planes,
+                staged, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
+        }
         return detail::t16_repair_two_cross_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
             sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
@@ -1337,6 +1363,11 @@ LYNX_NOINLINE LynxResult repair_from_sources_t16_subk(const CyclicEnginePlan& pl
             }
             helper_planes[j][pl] = need ? row[pl] : nullptr;
         }
+    }
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        return detail::t16_diag_repair_subk_planes(
+            plan.impl.t16, *plan.kt, targets_local, 2u, helper_planes,
+            staged, sub_bytes, sub_ws, sub_ws_bytes, nullptr);
     }
     return detail::t16_repair_two_same_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
         sub_bytes, sub_ws, sub_ws_bytes, nullptr);
@@ -1370,8 +1401,10 @@ LynxResult cyclic_engine_init(CyclicEnginePlan*    plan,
         return d_rc;
     }
 
+    lynx_wire_header_t wire_hdr{};
+    memcpy(&wire_hdr, info.wire.bytes, sizeof(wire_hdr));
     const lynx_profile_t resolved_profile = info.profile;
-    const LynxLayout resolved_layout = LYNX_LAYOUT_LINEAR;
+    const LynxLayout resolved_layout = static_cast<LynxLayout>(wire_hdr.layout);
     const uint32_t raw_k = cfg->k, raw_r = cfg->r;
     if (!is_t16_profile(resolved_profile)) {
         return LYNX_UNSUPPORTED;
@@ -1626,6 +1659,10 @@ LynxResult cyclic_engine_encode_impl(const CyclicEnginePlan& plan,
         }
     }
 
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        return detail::t16_diag_encode_simd(plan.impl.t16, *plan.kt, data_shards, parity_shards,
+                                            sub_bytes, workspace, workspace_bytes);
+    }
     return detail::t16_encode_simd(plan.impl.t16, *plan.kt, data_shards, parity_shards,
                                    sub_bytes, workspace, workspace_bytes);
 }
@@ -1710,7 +1747,11 @@ LynxResult cyclic_engine_verify_stripe_impl(const CyclicEnginePlan& plan,
     }
 
     LynxResult par_rc = LYNX_INTERNAL_ERROR;
-    par_rc = detail::t16_verify_simd(plan.impl.t16, *plan.kt, shards, sub_bytes, workspace, workspace_bytes);
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        par_rc = detail::t16_diag_verify_simd(plan.impl.t16, *plan.kt, shards, sub_bytes, workspace, workspace_bytes);
+    } else {
+        par_rc = detail::t16_verify_simd(plan.impl.t16, *plan.kt, shards, sub_bytes, workspace, workspace_bytes);
+    }
     if (par_rc != LYNX_SUCCESS) {
         return par_rc;
     }
@@ -1918,6 +1959,7 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
     lynx_range_t* raw_ranges = start_range_array(ws_u8 + lay.ranges_off, lay.max_raw_ranges);
     size_t raw_count = 0u;
 
+    const bool is_diag_mds = (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS);
     if (!force_full && req->target_count == 1u && is_t16_profile(plan.profile)) {
         const uint32_t t = targets_local[0];
         const uint32_t g = t16_ext_group(t);
@@ -1925,14 +1967,16 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
             if (j == t) {
                 continue;
             }
+            const uint32_t gj = t16_ext_group(j);
             lynx_range_t r{};
             r.node = j;
             r.role = LYNX_STORED;
-            if (t16_ext_group(j) == g) {
+            if (gj == g) {
                 r.off = 0u;
                 r.len = static_cast<uint64_t>(shard_bytes);
             } else {
-                r.off = static_cast<uint64_t>(g) * static_cast<uint64_t>(sub_bytes);
+                const uint32_t slot = is_diag_mds ? (g ^ gj) : g;
+                r.off = static_cast<uint64_t>(slot) * static_cast<uint64_t>(sub_bytes);
                 r.len = static_cast<uint64_t>(sub_bytes);
             }
             raw_ranges[raw_count++] = r;
@@ -1954,6 +1998,7 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
                 } else {
                     pm = static_cast<uint16_t>((uint16_t{1u} << g1) | (uint16_t{1u} << g2));
                 }
+                if (is_diag_mds) pm = detail::t16_diag_logical_to_phys_plane_mask(j, pm);
                 emit_contiguous_bitmask_ranges(j, pm, sub_bytes, raw_ranges, &raw_count);
             }
         } else {
@@ -1961,7 +2006,10 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
             build_t16_same_group_plane_masks(t1, t2, masks);
             for (uint32_t j = 0u; j < kT16N; ++j) {
                 if (masks[j] != 0u) {
-                    emit_contiguous_bitmask_ranges(j, masks[j], sub_bytes, raw_ranges, &raw_count);
+                    const uint16_t pm = is_diag_mds
+                                            ? detail::t16_diag_logical_to_phys_plane_mask(j, masks[j])
+                                            : masks[j];
+                    emit_contiguous_bitmask_ranges(j, pm, sub_bytes, raw_ranges, &raw_count);
                 }
             }
         }
@@ -1974,7 +2022,8 @@ LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
                 continue;
             }
             const uint32_t gj = t16_ext_group(j);
-            const uint16_t pm = (((g_mask >> gj) & 1u) != 0u) ? uint16_t{0xFFFFu} : g_mask;
+            uint16_t pm = (((g_mask >> gj) & 1u) != 0u) ? uint16_t{0xFFFFu} : g_mask;
+            if (is_diag_mds) pm = detail::t16_diag_logical_to_phys_plane_mask(j, pm);
             emit_contiguous_bitmask_ranges(j, pm, sub_bytes, raw_ranges, &raw_count);
         }
     } else {
@@ -2194,34 +2243,43 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
         if (!detail::t16_carve_helper_planes_ws(backend_ws, backend_ws_bytes, &helper_planes, &sub_ws, &sub_ws_bytes, false)) {
             return LYNX_WORKSPACE_TOO_SMALL;
         }
+        const bool is_diag_mds = (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS);
         uint32_t planes_read = 0u;
         if (target_count == 1u) {
             const uint32_t t = targets_local[0];
             const uint32_t g = t16_ext_group(t);
             for (uint32_t j = 0u; j < kT16N; ++j) {
+                const uint32_t gj_xor = is_diag_mds ? t16_ext_group(j) : 0u;
                 for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
                     if (j != t && (t16_ext_group(j) == g || pl == g)) {
-                        helper_planes[j][pl] = shards[j] + static_cast<size_t>(pl) * sub_bytes;
+                        helper_planes[j][pl] = shards[j] + static_cast<size_t>(pl ^ gj_xor) * sub_bytes;
                     } else {
                         helper_planes[j][pl] = nullptr;
                     }
                 }
             }
-            rec_rc = detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
-                sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
+            rec_rc = is_diag_mds
+                ? detail::t16_diag_repair_subk_planes(plan.impl.t16, *plan.kt, targets_local, 1u, helper_planes,
+                    staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read)
+                : detail::t16_repair_single_planes_subws(plan.impl.t16, *plan.kt, t, helper_planes, staged[0],
+                    sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
         } else if (target_count >= 3u) {
             for (uint32_t j = 0u; j < kT16N; ++j) {
+                const uint32_t gj_xor = is_diag_mds ? t16_ext_group(j) : 0u;
                 const bool is_peer = (((t16_dist_gmask >> t16_ext_group(j)) & 1u) != 0u);
                 for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
                     const bool need = (is_target[j] == 0u) &&
                                       (is_peer || (((t16_dist_gmask >> pl) & 1u) != 0u));
                     helper_planes[j][pl] = need
-                        ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
+                        ? (shards[j] + static_cast<size_t>(pl ^ gj_xor) * sub_bytes)
                         : nullptr;
                 }
             }
-            rec_rc = detail::t16_repair_distinct_groups_planes_subws(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
-                staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
+            rec_rc = is_diag_mds
+                ? detail::t16_diag_repair_subk_planes(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
+                    staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read)
+                : detail::t16_repair_distinct_groups_planes_subws(plan.impl.t16, *plan.kt, targets_local, target_count, helper_planes,
+                    staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
         } else {
             const uint32_t t1 = targets_local[0];
             const uint32_t t2 = targets_local[1];
@@ -2230,35 +2288,47 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
             if (g1 != g2) {
                 for (uint32_t j = 0u; j < kT16N; ++j) {
                     const uint32_t gj = t16_ext_group(j);
+                    const uint32_t gj_xor = is_diag_mds ? gj : 0u;
                     for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
                         const bool need = (j != t1 && j != t2) &&
                                           (gj == g1 || gj == g2 || pl == g1 || pl == g2);
                         helper_planes[j][pl] = need
-                            ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
+                            ? (shards[j] + static_cast<size_t>(pl ^ gj_xor) * sub_bytes)
                             : nullptr;
                     }
                 }
-                rec_rc = detail::t16_repair_two_cross_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-                    sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
+                rec_rc = is_diag_mds
+                    ? detail::t16_diag_repair_subk_planes(plan.impl.t16, *plan.kt, targets_local, 2u, helper_planes,
+                        staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read)
+                    : detail::t16_repair_two_cross_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+                        sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
             } else {
                 uint16_t masks[kT16N];
                 build_t16_same_group_plane_masks(t1, t2, masks);
                 for (uint32_t j = 0u; j < kT16N; ++j) {
+                    const uint32_t gj_xor = is_diag_mds ? t16_ext_group(j) : 0u;
                     for (uint32_t pl = 0u; pl < kT16Alpha; ++pl) {
                         const bool need = (((masks[j] >> pl) & 1u) != 0u);
                         helper_planes[j][pl] = need
-                            ? (shards[j] + static_cast<size_t>(pl) * sub_bytes)
+                            ? (shards[j] + static_cast<size_t>(pl ^ gj_xor) * sub_bytes)
                             : nullptr;
                     }
                 }
-                rec_rc = detail::t16_repair_two_same_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
-                    sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
+                rec_rc = is_diag_mds
+                    ? detail::t16_diag_repair_subk_planes(plan.impl.t16, *plan.kt, targets_local, 2u, helper_planes,
+                        staged, sub_bytes, sub_ws, sub_ws_bytes, &planes_read)
+                    : detail::t16_repair_two_same_group_planes_subws(plan.impl.t16, *plan.kt, t1, t2, helper_planes, staged[0], staged[1],
+                        sub_bytes, sub_ws, sub_ws_bytes, &planes_read);
             }
         }
         logical_bytes_read = static_cast<uint64_t>(planes_read) * static_cast<uint64_t>(sub_bytes);
     } else {
         // Multi-erasure / full-MDS fallback into staged target buffers.
-        {
+        if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            rec_rc = detail::t16_diag_decode_erasures_staged(
+                plan.impl.t16, *plan.kt, shards, targets_local, target_count,
+                sub_bytes, staged, backend_ws, backend_ws_bytes, false);
+        } else {
             rec_rc = detail::t16_decode_erasures_staged_simd(
                 plan.impl.t16, *plan.kt, shards, targets_local, target_count,
                 sub_bytes, staged, backend_ws, backend_ws_bytes, false);
@@ -2443,9 +2513,10 @@ LYNX_NOINLINE LynxResult repair_from_sources_assembled_path(
         const uint64_t u_begin = (er.off == 0u) ? 0u : (1u + (er.off - 1u) / sb);
         const uint64_t u_end = (er.off + er.len) / sb;
         const uint8_t** node_row = sub_grid + static_cast<size_t>(er.node) * plan.alpha;
+        const uint32_t gj_xor = (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) ? t16_ext_group(er.node) : 0u;
         for (uint64_t u = u_begin; u < u_end && u < static_cast<uint64_t>(plan.alpha); ++u) {
             const uint64_t rel_off = u * sb - er.off;
-            node_row[static_cast<size_t>(u)] = exact_ptr + static_cast<size_t>(rel_off);
+            node_row[static_cast<size_t>(u) ^ gj_xor] = exact_ptr + static_cast<size_t>(rel_off);
         }
     }
 
@@ -2469,7 +2540,11 @@ LYNX_NOINLINE LynxResult repair_from_sources_assembled_path(
         if (!have_all_whole_survivors) {
             return LYNX_BAD_SLICE;
         }
-        {
+        if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            rec_rc = detail::t16_diag_decode_erasures_staged(
+                plan.impl.t16, *plan.kt, whole_shards, targets_local, target_count,
+                sub_bytes, staged, backend_ws, backend_ws_bytes, false);
+        } else {
             rec_rc = detail::t16_decode_erasures_staged_simd(
                 plan.impl.t16, *plan.kt, whole_shards, targets_local, target_count,
                 sub_bytes, staged, backend_ws, backend_ws_bytes, false);
@@ -2627,7 +2702,7 @@ LynxResult cyclic_engine_repair_from_sources_impl(
     const size_t backend_ws_bytes = lay.backend_bytes;
 
     // Fast 1:1 direct-mapped path (zero sub_grid 2.6 MiB memmove/zero, zero slot_meta 1.28 MiB!):
-    if (lay.fast_all_direct) {
+    if (lay.fast_all_direct && plan.layout != LYNX_LAYOUT_DIAGONAL_MDS) {
         LynxResult fast_rc = LYNX_INTERNAL_ERROR;
         if (try_repair_from_sources_direct(
                 plan, targets_local, target_count, is_target, io_plan, source_buffers,
@@ -2878,37 +2953,85 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
     if (pf_rc != LYNX_SUCCESS) {
         return pf_rc;
     }
-    if (allow_silent_errors) {
-        uint32_t node = kT16N;
-        const auto rc = detail::t16_locate_one(plan.impl.t16, *plan.kt, shards, sub_bytes,
-                                               workspace, workspace_bytes, &node);
-        if (rc != LYNX_SUCCESS) return rc;
-        if (node < kT16N) {
-            eras_local[0] = node;
-            erasure_count = 1u;
-        }
-    }
-
     uint8_t* ws_u8 = static_cast<uint8_t*>(workspace);
     uint8_t* staged_pool[kT16R];
-    for (uint32_t i = 0u; i < erasure_count; ++i) {
-        staged_pool[i] = ws_u8 + static_cast<size_t>(i) * staged_stride;
-    }
-    const size_t active_staged    = static_cast<size_t>(erasure_count) * staged_stride;
-    void*        backend_ws       = ws_u8 + active_staged;
-    const size_t backend_ws_bytes = workspace_bytes - active_staged;
 
-    bool       syndrome_is_zero       = (erasure_count == 0u);
-    bool       has_preverified_parity = allow_silent_errors && syndrome_is_zero;
+    bool       syndrome_is_zero       = false;
+    bool       has_preverified_parity = false;
     LynxResult preverified_parity_rc  = LYNX_SUCCESS;
-    if (erasure_count > 0u) {
+    void*      backend_ws             = nullptr;
+    size_t     backend_ws_bytes       = 0u;
+
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
         const uint8_t* const* ro_shards = const_cast<const uint8_t* const*>(shards);
-        const LynxResult dec_rc = detail::t16_decode_erasures_staged_simd(
-            plan.impl.t16, *plan.kt, ro_shards, eras_local, erasure_count,
-            sub_bytes, staged_pool, backend_ws, backend_ws_bytes, true,
-            &has_preverified_parity, &preverified_parity_rc);
-        if (dec_rc != LYNX_SUCCESS) {
-            return dec_rc;
+        if (allow_silent_errors) {
+            staged_pool[0]   = ws_u8;
+            backend_ws       = ws_u8 + staged_stride;
+            backend_ws_bytes = workspace_bytes - staged_stride;
+            uint32_t node = kT16N;
+            const LynxResult lrc = detail::t16_diag_locate_and_heal_one(
+                plan.impl.t16, *plan.kt, ro_shards, sub_bytes,
+                staged_pool[0], backend_ws, backend_ws_bytes, &node);
+            if (lrc != LYNX_SUCCESS) return lrc;
+            if (node < kT16N) {
+                eras_local[0] = node;
+                erasure_count = 1u;
+            }
+            syndrome_is_zero       = (erasure_count == 0u);
+            has_preverified_parity = true;
+        } else {
+            for (uint32_t i = 0u; i < erasure_count; ++i) {
+                staged_pool[i] = ws_u8 + static_cast<size_t>(i) * staged_stride;
+            }
+            const size_t active_staged = static_cast<size_t>(erasure_count) * staged_stride;
+            backend_ws       = ws_u8 + active_staged;
+            backend_ws_bytes = workspace_bytes - active_staged;
+            syndrome_is_zero = (erasure_count == 0u);
+            if (erasure_count > 0u) {
+                const LynxResult dec_rc = detail::t16_diag_decode_erasures_staged(
+                    plan.impl.t16, *plan.kt, ro_shards, eras_local, erasure_count,
+                    sub_bytes, staged_pool, backend_ws, backend_ws_bytes, false);
+                if (dec_rc != LYNX_SUCCESS) {
+                    if (dec_rc == LYNX_INTEGRITY_FAILURE) {
+                        has_preverified_parity = true;
+                        preverified_parity_rc  = LYNX_INTEGRITY_FAILURE;
+                    } else {
+                        return dec_rc;
+                    }
+                } else {
+                    has_preverified_parity = true;
+                }
+            }
+        }
+    } else {
+        if (allow_silent_errors) {
+            uint32_t node = kT16N;
+            const auto rc = detail::t16_locate_one(plan.impl.t16, *plan.kt, shards, sub_bytes,
+                                                   workspace, workspace_bytes, &node);
+            if (rc != LYNX_SUCCESS) return rc;
+            if (node < kT16N) {
+                eras_local[0] = node;
+                erasure_count = 1u;
+            }
+        }
+        for (uint32_t i = 0u; i < erasure_count; ++i) {
+            staged_pool[i] = ws_u8 + static_cast<size_t>(i) * staged_stride;
+        }
+        const size_t active_staged = static_cast<size_t>(erasure_count) * staged_stride;
+        backend_ws       = ws_u8 + active_staged;
+        backend_ws_bytes = workspace_bytes - active_staged;
+
+        syndrome_is_zero       = (erasure_count == 0u);
+        has_preverified_parity = allow_silent_errors && syndrome_is_zero;
+        if (erasure_count > 0u) {
+            const uint8_t* const* ro_shards = const_cast<const uint8_t* const*>(shards);
+            const LynxResult dec_rc = detail::t16_decode_erasures_staged_simd(
+                plan.impl.t16, *plan.kt, ro_shards, eras_local, erasure_count,
+                sub_bytes, staged_pool, backend_ws, backend_ws_bytes, true,
+                &has_preverified_parity, &preverified_parity_rc);
+            if (dec_rc != LYNX_SUCCESS) {
+                return dec_rc;
+            }
         }
     }
 
@@ -3028,7 +3151,10 @@ LynxResult cyc_mt_compute_pool_geometry(
         return LYNX_SUCCESS;
     }
 
-    const size_t sub_unit = (plan.alpha >= 1020u || sub_bytes < 128u) ? 16u : 64u;
+    const bool is_diag_mds = (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS);
+    const size_t sub_unit = is_diag_mds
+                                ? detail::kT16DiagSectorBytes
+                                : ((plan.alpha >= 1020u || sub_bytes < 128u) ? 16u : 64u);
     if (sub_bytes < 2u * sub_unit) {
         g.use_mt      = false;
         g.eff_workers = 1u;
@@ -3036,7 +3162,7 @@ LynxResult cyc_mt_compute_pool_geometry(
         return LYNX_SUCCESS;
     }
 
-    size_t max_tile_shard = 16384u;
+    size_t max_tile_shard = is_diag_mds ? 65536u : 16384u;
     if (subk_mode) {
         max_tile_shard = 65536u;
     } else if (plan.alpha >= 1020u) {
@@ -3177,12 +3303,18 @@ LynxResult cyc_mt_reduce_status(
 }
 
 void cyc_mt_pack_shard(
-    const uint8_t* src_shard,
-    uint8_t*       dst_tile,
-    uint32_t       alpha,
-    size_t         full_sub_bytes,
-    size_t         sub_off,
-    size_t         cur_sub_len) noexcept {
+    const CyclicEnginePlan& plan,
+    uint32_t                ext_node,
+    const uint8_t*          src_shard,
+    uint8_t*                dst_tile,
+    uint32_t                alpha,
+    size_t                  full_sub_bytes,
+    size_t                  sub_off,
+    size_t                  cur_sub_len) noexcept {
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        detail::t16_diag_pack_shard_tile(ext_node, src_shard, dst_tile, full_sub_bytes, sub_off, cur_sub_len);
+        return;
+    }
     for (uint32_t u = 0u; u < alpha; ++u) {
         memcpy(
             dst_tile + static_cast<size_t>(u) * cur_sub_len,
@@ -3192,12 +3324,18 @@ void cyc_mt_pack_shard(
 }
 
 void cyc_mt_unpack_shard(
-    const uint8_t* src_tile,
-    uint8_t*       dst_shard,
-    uint32_t       alpha,
-    size_t         full_sub_bytes,
-    size_t         sub_off,
-    size_t         cur_sub_len) noexcept {
+    const CyclicEnginePlan& plan,
+    uint32_t                ext_node,
+    const uint8_t*          src_tile,
+    uint8_t*                dst_shard,
+    uint32_t                alpha,
+    size_t                  full_sub_bytes,
+    size_t                  sub_off,
+    size_t                  cur_sub_len) noexcept {
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        detail::t16_diag_unpack_shard_tile(ext_node, src_tile, dst_shard, full_sub_bytes, sub_off, cur_sub_len);
+        return;
+    }
     for (uint32_t u = 0u; u < alpha; ++u) {
         memcpy(
             dst_shard + static_cast<size_t>(u) * full_sub_bytes + sub_off,
@@ -3258,7 +3396,7 @@ void LYNX_CALL cyc_mt_encode_task(
 
         for (uint32_t d = 0u; d < plan.k; ++d) {
             uint8_t* dt = stage_base + static_cast<size_t>(d) * ctx->geom.tile_shard_bytes;
-            cyc_mt_pack_shard(ctx->data_shards[d], dt, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            cyc_mt_pack_shard(plan, d, ctx->data_shards[d], dt, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
             d_ptrs[d] = dt;
         }
 
@@ -3273,7 +3411,7 @@ void LYNX_CALL cyc_mt_encode_task(
             return;
         }
         for (uint32_t p = 0u; p < plan.r; ++p) {
-            cyc_mt_unpack_shard(p_ptrs[p], ctx->parity_shards[p], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            cyc_mt_unpack_shard(plan, plan.k + p, p_ptrs[p], ctx->parity_shards[p], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
         }
     }
 }
@@ -3321,7 +3459,7 @@ void LYNX_CALL cyc_mt_verify_task(
 
         for (uint32_t i = 0u; i < plan.n; ++i) {
             uint8_t* st = stage_base + static_cast<size_t>(i) * ctx->geom.tile_shard_bytes;
-            cyc_mt_pack_shard(ctx->shards[i], st, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            cyc_mt_pack_shard(plan, i, ctx->shards[i], st, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
             s_ptrs[i] = st;
         }
 
@@ -3396,10 +3534,12 @@ LYNX_NOINLINE LynxResult prepare_subk_planes(CycMtSubkRepairCtx& ctx) noexcept {
         if (missing[j]) continue;
         const bool peer = ((groups >> t16_ext_group(j)) & 1u) != 0u;
         const uint16_t mask = same ? ctx.t16_same_masks[j] : (peer ? UINT16_MAX : groups);
+        const uint32_t gj_xor = (ctx.plan->layout == LYNX_LAYOUT_DIAGONAL_MDS) ? t16_ext_group(j) : 0u;
         for (uint32_t pl = 0; pl < kT16Alpha; ++pl) {
             if (((mask >> pl) & 1u) == 0u) continue;
             const uint32_t idx = j * kT16Alpha + pl;
-            const auto* bp = ctx.whole_shards ? ctx.whole_shards[j] + pl * geom.sub_bytes
+            const uint32_t phys_slot = pl ^ gj_xor;
+            const auto* bp = ctx.whole_shards ? ctx.whole_shards[j] + phys_slot * geom.sub_bytes
                                               : ctx.base_sub_grid[idx];
             if (!bp) return LYNX_BAD_SLICE;
             active->index[active->count] = static_cast<uint16_t>(idx);
@@ -3456,9 +3596,26 @@ void LYNX_CALL cyc_mt_subk_repair_task(
         const size_t cur_sub = (rem_sub < ctx->geom.tile_sub_bytes) ? rem_sub : ctx->geom.tile_sub_bytes;
 
         LynxResult rc = LYNX_INTERNAL_ERROR;
-        for (size_t i = 0; i < active.count; ++i) {
-            const uint32_t idx = active.index[i];
-            helper_planes[idx / kT16Alpha][idx % kT16Alpha] = active.base[i] + sub_off;
+        if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            const size_t l_sec = ctx->geom.sub_bytes >> 12u;
+            const size_t u_sec = sub_off >> 12u;
+            size_t bank_off[5];
+            for (uint32_t a = 0u; a < 5u; ++a) {
+                const size_t delta = (static_cast<size_t>(a) * l_sec) / 5u;
+                const size_t pu = (u_sec + delta >= l_sec) ? (u_sec + delta - l_sec) : (u_sec + delta);
+                bank_off[a] = pu << 12u;
+            }
+            for (size_t i = 0; i < active.count; ++i) {
+                const uint32_t idx = active.index[i];
+                const uint32_t nd  = idx / kT16Alpha;
+                const uint32_t a   = (nd < kT16K) ? (1u + (nd >> 4u)) : 0u;
+                helper_planes[nd][idx % kT16Alpha] = active.base[i] + bank_off[a];
+            }
+        } else {
+            for (size_t i = 0; i < active.count; ++i) {
+                const uint32_t idx = active.index[i];
+                helper_planes[idx / kT16Alpha][idx % kT16Alpha] = active.base[i] + sub_off;
+            }
         }
         uint32_t units_read = 0u;
         auto* read = t == 0u ? &units_read : nullptr;
@@ -3490,7 +3647,7 @@ void LYNX_CALL cyc_mt_subk_repair_task(
             ctx->status[worker].tile0_units_read = units_read;
         }
         for (uint32_t i = 0u; i < ctx->target_count; ++i) {
-            cyc_mt_unpack_shard(tile_outs[i], ctx->staged_outs[i], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            cyc_mt_unpack_shard(plan, ctx->targets_local[i], tile_outs[i], ctx->staged_outs[i], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
         }
     }
 }
@@ -3582,7 +3739,7 @@ void LYNX_CALL cyc_mt_decode_erasures_task(
                 in_ptrs[j] = nullptr;
             } else {
                 uint8_t* st = stage_base + static_cast<size_t>(j) * ctx->geom.tile_shard_bytes;
-                cyc_mt_pack_shard(ctx->in_shards[j], st, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+                cyc_mt_pack_shard(plan, j, ctx->in_shards[j], st, plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
                 in_ptrs[j] = st;
             }
         }
@@ -3607,7 +3764,7 @@ void LYNX_CALL cyc_mt_decode_erasures_task(
             break;
         }
         for (uint32_t i = 0u; i < ctx->erasure_count; ++i) {
-            cyc_mt_unpack_shard(out_ptrs[i], ctx->staged_outs[i], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
+            cyc_mt_unpack_shard(plan, ctx->eras_local[i], out_ptrs[i], ctx->staged_outs[i], plan.alpha, ctx->geom.sub_bytes, sub_off, cur_sub);
         }
     }
 }
@@ -3668,6 +3825,9 @@ LynxResult cyclic_parity_verify_mt_cb(
     const LynxResult sz_rc = check_engine_shard_bytes(plan, shard_bytes, &sub_bytes);
     if (sz_rc != LYNX_SUCCESS) {
         return sz_rc;
+    }
+    if (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+        return detail::t16_diag_verify_simd(plan.impl.t16, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
     }
     return detail::t16_verify_simd(plan.impl.t16, *plan.kt, ptrs, sub_bytes, vctx.ws, vctx.ws_bytes);
 }
@@ -4601,9 +4761,10 @@ static LYNX_NOINLINE LynxResult prepare_sources_mt_pool(
         const uint64_t u_begin = (er.off == 0u) ? 0u : (1u + (er.off - 1u) / sb);
         const uint64_t u_end = (er.off + er.len) / sb;
         const uint8_t** node_row = sub_grid + static_cast<size_t>(er.node) * plan.alpha;
+        const uint32_t gj_xor = (plan.layout == LYNX_LAYOUT_DIAGONAL_MDS) ? t16_ext_group(er.node) : 0u;
         for (uint64_t u = u_begin; u < u_end && u < static_cast<uint64_t>(plan.alpha); ++u) {
             const uint64_t rel_off = u * sb - er.off;
-            node_row[static_cast<size_t>(u)] = exact_ptr + static_cast<size_t>(rel_off);
+            node_row[static_cast<size_t>(u) ^ gj_xor] = exact_ptr + static_cast<size_t>(rel_off);
         }
     }
 

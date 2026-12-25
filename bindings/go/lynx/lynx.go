@@ -117,6 +117,7 @@ const (
 	LayoutLinear              Layout = C.LYNX_LAYOUT_LINEAR
 	LayoutSharedRotate        Layout = C.LYNX_LAYOUT_SHARED_ROTATE
 	LayoutCircularInterleaved Layout = C.LYNX_LAYOUT_CIRCULAR_INTERLEAVED
+	LayoutDiagonalMDS         Layout = C.LYNX_LAYOUT_DIAGONAL_MDS
 )
 
 func LrcLogicalToRingSlot(k, l, r, logicalNode uint32) (uint32, bool) {
@@ -137,6 +138,22 @@ func FlatT16LogicalToPhysicalSlot(logicalNode uint32, stripeID uint64) (uint32, 
 func FlatT16PhysicalToLogicalSlot(physicalSlot uint32, stripeID uint64) (uint32, bool) {
 	v := uint32(C.lynx_flat_t16_physical_to_logical_slot(C.uint32_t(physicalSlot), C.uint64_t(stripeID)))
 	return v, v != ^uint32(0)
+}
+
+func FlatT16DiagonalLogicalToPhysicalSector(node uint32, totalSectors uint64, logicalPlane uint32, planeSector uint64) (uint64, bool) {
+	v := uint64(C.lynx_flat_t16_diagonal_logical_to_physical_sector(
+		C.uint32_t(node), C.uint64_t(totalSectors), C.uint32_t(logicalPlane), C.uint64_t(planeSector)))
+	return v, v != ^uint64(0)
+}
+
+func FlatT16DiagonalPhysicalToLogicalSector(node uint32, totalSectors uint64, physicalSector uint64) (plane uint32, planeSector uint64, ok bool) {
+	var cSec C.uint64_t
+	v := uint32(C.lynx_flat_t16_diagonal_physical_to_logical_sector(
+		C.uint32_t(node), C.uint64_t(totalSectors), C.uint64_t(physicalSector), &cSec))
+	if v == ^uint32(0) {
+		return ^uint32(0), ^uint64(0), false
+	}
+	return v, uint64(cSec), true
 }
 
 // ISA selects a CPU execution tier.
@@ -329,6 +346,9 @@ func Flat6Config(k uint32, bytes uint64) Config {
 }
 func Wide16Config(bytes uint64) Config {
 	return Config{Profile: ProfileTransposeFlatT16, K: 64, R: 16, ShardBytes: bytes}
+}
+func Wide16DiagonalConfig(bytes uint64) Config {
+	return Config{Profile: ProfileTransposeFlatT16, Layout: LayoutDiagonalMDS, K: 64, R: 16, ShardBytes: bytes}
 }
 func LrcMRConfig(k, groups, globals uint32, bytes uint64) Config {
 	return Config{Profile: ProfileLRCMRSumrank, K: k, L: groups, R: globals, ShardBytes: bytes}

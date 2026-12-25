@@ -153,7 +153,12 @@ inline lynx_config_t shared6(uint32_t k, uint64_t bytes, LynxLayout layout = LYN
     return c;
 }
 inline lynx_config_t flat6(uint32_t k, uint64_t bytes) noexcept { return lynx_flat6(k, bytes); }
-inline lynx_config_t wide16(uint64_t bytes) noexcept { return lynx_wide16(bytes); }
+inline lynx_config_t wide16(uint64_t bytes, LynxLayout layout = LYNX_LAYOUT_AUTO) noexcept {
+    auto c = lynx_wide16(bytes);
+    c.layout = layout;
+    return c;
+}
+inline lynx_config_t wide16_diagonal(uint64_t bytes) noexcept { return lynx_wide16_diagonal(bytes); }
 inline lynx_config_t lrc(lynx_profile_t profile, uint32_t k, uint32_t l, uint32_t r, uint64_t bytes,
                          LynxLayout layout = LYNX_LAYOUT_AUTO) noexcept {
     auto c = lynx_lrc(profile, k, l, r, bytes);
@@ -174,6 +179,14 @@ inline lynx_config_t lrc_interleaved(lynx_profile_t profile, uint32_t k, uint32_
 }
 [[nodiscard]] inline uint32_t flat_t16_physical_to_logical_slot(uint32_t physical_slot, uint64_t stripe_id) noexcept {
     return lynx_flat_t16_physical_to_logical_slot(physical_slot, stripe_id);
+}
+[[nodiscard]] inline uint64_t flat_t16_diagonal_logical_to_physical_sector(
+    uint32_t node, uint64_t total_sectors, uint32_t logical_plane, uint64_t plane_sector) noexcept {
+    return lynx_flat_t16_diagonal_logical_to_physical_sector(node, total_sectors, logical_plane, plane_sector);
+}
+[[nodiscard]] inline uint32_t flat_t16_diagonal_physical_to_logical_sector(
+    uint32_t node, uint64_t total_sectors, uint64_t physical_sector, uint64_t* out_plane_sector = nullptr) noexcept {
+    return lynx_flat_t16_diagonal_physical_to_logical_sector(node, total_sectors, physical_sector, out_plane_sector);
 }
 
 [[nodiscard]] inline lynx_exec_t exec(

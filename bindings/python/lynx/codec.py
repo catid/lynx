@@ -49,6 +49,7 @@ class Layout(IntEnum):
     LINEAR = 1
     SHARED_ROTATE = 7
     CIRCULAR_INTERLEAVED = 8
+    DIAGONAL_MDS = 9
 
 
 def lrc_logical_to_ring_slot(k: int, l: int, r: int, logical_node: int) -> int:
@@ -91,6 +92,46 @@ def flat_t16_logical_to_physical_slot(logical_node: int, stripe_id: int) -> int:
 
 def flat_t16_physical_to_logical_slot(physical_slot: int, stripe_id: int) -> int:
     return flat_t16_logical_to_physical_slot(physical_slot, stripe_id)
+
+
+def flat_t16_diagonal_logical_to_physical_sector(
+    node: int, total_sectors: int, logical_plane: int, plane_sector: int
+) -> int:
+    if (
+        node < 0 or node >= 80
+        or total_sectors < 16 or (total_sectors & 15) != 0
+        or logical_plane < 0 or logical_plane >= 16
+    ):
+        raise ValueError("invalid Flat-T16 diagonal sector coordinates")
+    l_sec = total_sectors >> 4
+    if plane_sector < 0 or plane_sector >= l_sec:
+        raise ValueError("invalid Flat-T16 diagonal plane_sector")
+    a = 0 if node >= 64 else (1 + (node >> 4))
+    g = node & 15
+    delta = (a * l_sec) // 5
+    pu = plane_sector + delta
+    if pu >= l_sec:
+        pu -= l_sec
+    return (logical_plane ^ g) * l_sec + pu
+
+
+def flat_t16_diagonal_physical_to_logical_sector(
+    node: int, total_sectors: int, physical_sector: int
+) -> tuple[int, int]:
+    if (
+        node < 0 or node >= 80
+        or total_sectors < 16 or (total_sectors & 15) != 0
+        or physical_sector < 0 or physical_sector >= total_sectors
+    ):
+        raise ValueError("invalid Flat-T16 diagonal physical sector")
+    l_sec = total_sectors >> 4
+    a = 0 if node >= 64 else (1 + (node >> 4))
+    g = node & 15
+    b = physical_sector // l_sec
+    pu = physical_sector % l_sec
+    delta = (a * l_sec) // 5
+    sector = pu - delta if pu >= delta else pu + l_sec - delta
+    return (b ^ g, sector)
 
 
 class Isa(IntEnum):
@@ -206,8 +247,12 @@ class Config:
         return cls(Profile.FLAT64_R6, k, 6, 0, shard_bytes)
 
     @classmethod
-    def wide16(cls, shard_bytes: int) -> Config:
-        return cls(Profile.TRANSPOSE_FLAT_T16, 64, 16, 0, shard_bytes)
+    def wide16(cls, shard_bytes: int, *, layout: Layout = Layout.AUTO) -> Config:
+        return cls(Profile.TRANSPOSE_FLAT_T16, 64, 16, 0, shard_bytes, layout)
+
+    @classmethod
+    def wide16_diagonal(cls, shard_bytes: int) -> Config:
+        return cls(Profile.TRANSPOSE_FLAT_T16, 64, 16, 0, shard_bytes, Layout.DIAGONAL_MDS)
 
     @classmethod
     def lrc_mr(cls, k: int, *, groups: int, globals: int, shard_bytes: int, layout: Layout = Layout.AUTO) -> Config:
@@ -252,21 +297,41 @@ class RepairRequest:
         )
 
 
+def _attach_resident(io: _ffi.LynxIoPolicy, resident: Sequence[Range]) -> _ffi.LynxIoPolicy:
+    if resident:
+        cnt = len(resident)
+        arr = (_ffi.LynxRange * cnt)()
+        for i, r in enumerate(resident):
+            arr[i] = _ffi.LynxRange(
+                _check_u32("resident.node", r.node),
+                _check_u32("resident.role", r.role),
+                _check_u64("resident.off", r.off),
+                _check_u64("resident.length", r.length),
+            )
+        io.resident = arr
+        io.resident_count = cnt
+        io._resident_keepalive = arr  # type: ignore[attr-defined]
+    return io
+
+
 @dataclass(frozen=True)
 class ExactReads:
+    resident: Sequence[Range] = ()
+
     def _to_c(self) -> _ffi.LynxIoPolicy:
-        return _ffi.LynxIoPolicy(policy=_ffi.LYNX_IO_EXACT)
+        return _attach_resident(_ffi.LynxIoPolicy(policy=_ffi.LYNX_IO_EXACT), self.resident)
 
 
 @dataclass(frozen=True)
 class DeviceReads:
     sector_bytes: int
+    resident: Sequence[Range] = ()
 
     def _to_c(self) -> _ffi.LynxIoPolicy:
         size = _check_u32("sector_bytes", self.sector_bytes)
         if not size or size & (size - 1):
             raise LynxError("sector_bytes", _ffi.LYNX_INVALID_ARGUMENT)
-        return _ffi.LynxIoPolicy(policy=_ffi.LYNX_IO_DEVICE, sector_bytes=size)
+        return _attach_resident(_ffi.LynxIoPolicy(policy=_ffi.LYNX_IO_DEVICE, sector_bytes=size), self.resident)
 
 
 @dataclass(frozen=True)
@@ -776,8 +841,9 @@ class Plan:
     def prepare_repair(self, request: RepairRequest, read_policy: ExactReads | DeviceReads = ExactReads()) -> Schedule:
         with self._pin() as ptr:
             raw = ctypes.c_void_p()
+            io = read_policy._to_c()
             _check("prepare_repair", self._lib.lynx_schedule_create(
-                ptr, request._to_c(self.n), read_policy._to_c(), ctypes.byref(raw)))
+                ptr, request._to_c(self.n), io, ctypes.byref(raw)))
             return Schedule(self, raw.value)
 
     def recover_erasures(self, shards: Sequence, erased: Sequence[int], ws: Workspace | None = None) -> None:

@@ -990,6 +990,70 @@ func TestRequireLeavesRepairAuth(t *testing.T) {
 	}
 }
 
+func TestDiagonalMDSBijectionAndRepair(t *testing.T) {
+	for _, L := range []uint64{1, 4, 16} {
+		tot := 16 * L
+		for _, nd := range []uint32{0, 7, 23, 63, 64, 79} {
+			for plane := uint32(0); plane < 16; plane++ {
+				for sec := uint64(0); sec < L; sec++ {
+					ps, ok := lynx.FlatT16DiagonalLogicalToPhysicalSector(nd, tot, plane, sec)
+					if !ok {
+						t.Fatalf("LogicalToPhysical failed for nd=%d tot=%d plane=%d sec=%d", nd, tot, plane, sec)
+					}
+					gotPlane, gotSec, ok2 := lynx.FlatT16DiagonalPhysicalToLogicalSector(nd, tot, ps)
+					if !ok2 || gotPlane != plane || gotSec != sec {
+						t.Fatalf("PhysicalToLogical mismatch: got (%d,%d,%v) want (%d,%d,true)",
+							gotPlane, gotSec, ok2, plane, sec)
+					}
+				}
+			}
+		}
+	}
+
+	const sb = 65536
+	plan, err := lynx.NewPlan(lynx.Wide16DiagonalConfig(sb), lynx.ISAAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+
+	shards := make([][]byte, 80)
+	for i := 0; i < 64; i++ {
+		shards[i] = makePattern(101+i, sb)
+	}
+	for i := 64; i < 80; i++ {
+		shards[i] = make([]byte, sb)
+	}
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+
+	if err := plan.Encode(shards[:64], shards[64:], ws); err != nil {
+		t.Fatalf("Encode diagonal: %v", err)
+	}
+	if err := plan.Verify(shards, nil, ws); err != nil {
+		t.Fatalf("Verify diagonal: %v", err)
+	}
+
+	sched, err := plan.PrepareRepair(lynx.RepairRequest{Unavailable: []uint32{21}, Wanted: []uint32{21}}, lynx.DeviceReads(4096))
+	if err != nil {
+		t.Fatalf("PrepareRepair diagonal: %v", err)
+	}
+	defer sched.Close()
+	if got, want := sched.LogicalBytes(), uint64((139*sb)/16); got != want {
+		t.Fatalf("LogicalBytes = %d, want %d", got, want)
+	}
+	if got := len(sched.Sources()); got != 79 {
+		t.Fatalf("len(Sources) = %d, want 79 (1 extent/helper)", got)
+	}
+	out := [][]byte{make([]byte, sb)}
+	if err := sched.RepairShards(shards, out, ws); err != nil {
+		t.Fatalf("RepairShards diagonal: %v", err)
+	}
+	if !bytes.Equal(out[0], shards[21]) {
+		t.Fatal("RepairShards diagonal mismatch")
+	}
+}
+
 func TestR3WorkerPoolOversubscribedAndShortCounts(t *testing.T) {
 	// workers = 16 > tile/shard count exercises binding_parallel_for clamping (count <= workers, count == 1).
 	cfg := lynx.Shared6Config(6, 4096)

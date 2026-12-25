@@ -144,7 +144,8 @@ enum {
     LYNX_LAYOUT_AUTO = 0,
     LYNX_LAYOUT_LINEAR = 1,
     LYNX_LAYOUT_SHARED_ROTATE = 7,
-    LYNX_LAYOUT_CIRCULAR_INTERLEAVED = 8
+    LYNX_LAYOUT_CIRCULAR_INTERLEAVED = 8,
+    LYNX_LAYOUT_DIAGONAL_MDS = 9
 };
 enum {
     LYNX_ISA_AUTO = 0, LYNX_ISA_SCALAR = 1, LYNX_ISA_SSSE3 = 2,
@@ -339,6 +340,10 @@ static inline lynx_config_t lynx_wide16(uint64_t shard_bytes) {
     lynx_config_t c = {LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_AUTO, 0, 64, 16, 0, shard_bytes};
     return c;
 }
+static inline lynx_config_t lynx_wide16_diagonal(uint64_t shard_bytes) {
+    lynx_config_t c = {LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_DIAGONAL_MDS, 0, 64, 16, 0, shard_bytes};
+    return c;
+}
 static inline lynx_config_t lynx_lrc(lynx_profile_t profile, uint32_t k, uint32_t l,
                                     uint32_t r, uint64_t shard_bytes) {
     lynx_config_t c = {profile, LYNX_LAYOUT_AUTO, 0, k, r, l, shard_bytes};
@@ -412,6 +417,51 @@ static inline uint32_t lynx_flat_t16_logical_to_physical_slot(
 static inline uint32_t lynx_flat_t16_physical_to_logical_slot(
     uint32_t physical_slot, uint64_t stripe_id) {
     return lynx_flat_t16_logical_to_physical_slot(physical_slot, stripe_id);
+}
+
+/* Diagonal-MDS 4 KiB physical <-> logical sector bijection for Flat-T16 (64+16, LYNX_LAYOUT_DIAGONAL_MDS).
+ * Requires total_sectors >= 16 and (total_sectors % 16) == 0 (L = total_sectors / 16 sectors per plane).
+ * External node in [0..63] has data bank a = 1 + (node >> 4) in {1..4}, group g = node & 15;
+ * external node in [64..79] has parity bank a = 0, group g = node - 64.
+ * Maps logical (plane t in [0..15], within-plane sector u in [0..L)) <-> physical sector in [0..total_sectors):
+ *   phys = (t ^ g) * L + ((u + floor(a * L / 5)) % L). */
+static inline uint64_t lynx_flat_t16_diagonal_logical_to_physical_sector(
+    uint32_t node, uint64_t total_sectors, uint32_t logical_plane, uint64_t plane_sector) {
+    if (node >= 80u || logical_plane >= 16u || total_sectors < 16ULL || (total_sectors & 15ULL) != 0ULL) {
+        return UINT64_MAX;
+    }
+    const uint64_t l_sec = total_sectors >> 4u;
+    if (plane_sector >= l_sec) return UINT64_MAX;
+    const uint64_t a = (node < 64u) ? (UINT64_C(1) + (node >> 4u)) : UINT64_C(0);
+    const uint32_t g = (node < 64u) ? (node & 15u) : (node - 64u);
+    const uint64_t delta = (a * l_sec) / UINT64_C(5);
+    const uint64_t slot = logical_plane ^ g;
+    const uint64_t rem = (plane_sector + delta >= l_sec)
+                             ? (plane_sector + delta - l_sec)
+                             : (plane_sector + delta);
+    return slot * l_sec + rem;
+}
+
+static inline uint32_t lynx_flat_t16_diagonal_physical_to_logical_sector(
+    uint32_t node, uint64_t total_sectors, uint64_t physical_sector, uint64_t *out_plane_sector) {
+    if (node >= 80u || total_sectors < 16ULL || (total_sectors & 15ULL) != 0ULL ||
+        physical_sector >= total_sectors) {
+        return UINT32_MAX;
+    }
+    const uint64_t l_sec = total_sectors >> 4u;
+    const uint64_t a = (node < 64u) ? (UINT64_C(1) + (node >> 4u)) : UINT64_C(0);
+    const uint32_t g = (node < 64u) ? (node & 15u) : (node - 64u);
+    const uint64_t delta = (a * l_sec) / UINT64_C(5);
+    const uint64_t slot64 = physical_sector / l_sec;
+    const uint64_t r = physical_sector % l_sec;
+    uint32_t slot = 0u;
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        if (((slot64 >> b) & UINT64_C(1)) != UINT64_C(0)) slot |= (1u << b);
+    }
+    if (out_plane_sector != NULL) {
+        *out_plane_sector = (r >= delta) ? (r - delta) : (r + l_sec - delta);
+    }
+    return slot ^ g;
 }
 
 typedef struct lynx_plane_extent_t {
@@ -627,7 +677,7 @@ LYNX_API LynxResult LYNX_CALL lynx_describe(const lynx_config_t *cfg, lynx_isa_t
 LYNX_API LynxResult LYNX_CALL lynx_inspect_wire(const lynx_wire_t *wire, lynx_isa_t isa, lynx_info_t *out);
 /* For a resolved profile, pad to b * ceil(max(requested_bytes, m) / b).
  * (m = min_shard_bytes, b = shard_multiple), in bytes:
- * 101 (1024,1024), 105 (2048,2048), 106 (4096,512), 230 (1024,1024),
+ * 101 (1024,1024), 105 (2048,2048), 106 (4096,512), 230 (1024,1024; DIAGONAL_MDS 65536,65536),
  * 300, 311 and 312 (64,64). For 106, subpacket_bytes is gcd(L6,L4), not b.
  * This query does not modify the config or pad the caller's buffers. */
 LYNX_API LynxResult LYNX_CALL lynx_round_shard_bytes(

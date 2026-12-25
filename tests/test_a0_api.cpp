@@ -2668,6 +2668,635 @@ bool test_tri_audit_isa_and_lrc_bounds() {
     return true;
 }
 
+
+struct DiagMtPool {
+    uint32_t workers = 1u;
+    static void LYNX_CALL run(void* ctx, uint32_t, size_t count, LynxTaskFn task, void* task_ctx) noexcept {
+        const uint32_t w = *static_cast<const uint32_t*>(ctx);
+        const uint32_t eff = (w == 0u) ? 1u : ((static_cast<size_t>(w) < count) ? w : static_cast<uint32_t>(count));
+        if (eff <= 1u) {
+            task(task_ctx, 0u, 0u, count);
+            return;
+        }
+        std::vector<std::thread> threads;
+        threads.reserve(eff - 1u);
+        for (uint32_t tid = 1u; tid < eff; ++tid) {
+            const size_t b = (count * tid) / eff;
+            const size_t e = (count * (tid + 1u)) / eff;
+            threads.emplace_back([=]() {
+                if (b < e) task(task_ctx, tid, b, e);
+            });
+        }
+        const size_t e0 = count / eff;
+        if (0u < e0) task(task_ctx, 0u, 0u, e0);
+        for (auto& th : threads) th.join();
+    }
+};
+
+bool run_diag_burst_case(
+    lynx_plan_t*                     plan,
+    const std::vector<uint8_t>&      orig_slab,
+    std::size_t                      shard_bytes,
+    const lynx_mask_t&               unavail_mask,
+    const lynx_mask_t&               wanted_mask,
+    const std::vector<lynx_range_t>& resident_ranges,
+    uint32_t                         workers,
+    bool                             use_exact_slots,
+    bool                             use_flat_io,
+    bool                             use_leaf_auth,
+    bool                             corrupt_leaf_auth,
+    uint32_t                         expected_max_extents = 0u) {
+    lynx_repair_request_t req{};
+    req.unavailable = unavail_mask;
+    req.wanted      = wanted_mask;
+    req.method      = LYNX_REPAIR_AUTO;
+    req.objective   = LYNX_MIN_BYTES;
+    req.trust       = use_leaf_auth ? LYNX_REQUIRE_LEAVES : LYNX_TRUST_INPUTS;
+
+    lynx_io_policy_t io{};
+    io.policy         = LYNX_IO_DEVICE;
+    io.sector_bytes   = 4096u;
+    io.resident       = resident_ranges.empty() ? nullptr : resident_ranges.data();
+    io.resident_count = resident_ranges.size();
+
+    lynx_schedule_t* sched = nullptr;
+    REQ_RC(lynx_schedule_create(plan, &req, &io, &sched), LYNX_SUCCESS, "diag burst schedule_create");
+    lynx_schedule_info_t sinfo{};
+    REQ_RC(lynx_schedule_info(sched, &sinfo), LYNX_SUCCESS, "diag burst schedule_info");
+    if (expected_max_extents > 0u) {
+        uint32_t data_ext_cnt[64] = {};
+        for (std::size_t s = 0u; s < sinfo.source_count; ++s) {
+            if (sinfo.sources[s].node < 64u) {
+                ++data_ext_cnt[sinfo.sources[s].node];
+            }
+        }
+        for (uint32_t d = 0u; d < 64u; ++d) {
+            REQ(data_ext_cnt[d] <= expected_max_extents, "diag burst data-disk extent bound");
+        }
+    }
+
+    // Build poisoned disk image: start with 0xDE everywhere on unavailable disks, copy ONLY resident surviving sectors!
+    std::vector<uint8_t> disk_img(80u * shard_bytes, 0xDEu);
+    for (uint32_t nd = 0u; nd < 80u; ++nd) {
+        if (!mask_has(unavail_mask, nd)) {
+            std::memcpy(disk_img.data() + nd * shard_bytes,
+                        orig_slab.data() + nd * shard_bytes,
+                        shard_bytes);
+        }
+    }
+    for (const auto& r : resident_ranges) {
+        std::memcpy(disk_img.data() + static_cast<std::size_t>(r.node) * shard_bytes + static_cast<std::size_t>(r.off),
+                    orig_slab.data() + static_cast<std::size_t>(r.node) * shard_bytes + static_cast<std::size_t>(r.off),
+                    static_cast<std::size_t>(r.len));
+    }
+
+    // Gather ONLY scheduled input slices from disk_img (proving zero dependency on erased sectors!)
+    const std::size_t in_cnt = use_exact_slots ? sinfo.exact_count : sinfo.source_count;
+    std::vector<std::vector<uint8_t>> in_vecs(in_cnt);
+    std::vector<lynx_ro_t> in_ro(in_cnt);
+    std::size_t packed_in_bytes = 0u;
+    for (std::size_t i = 0u; i < in_cnt; ++i) {
+        const uint32_t nd  = use_exact_slots ? sinfo.exact[i].node : sinfo.sources[i].node;
+        const uint64_t off = use_exact_slots ? sinfo.exact[i].off  : sinfo.sources[i].off;
+        const std::size_t len = static_cast<std::size_t>(
+            use_exact_slots ? sinfo.exact[i].len : sinfo.sources[i].len);
+        in_vecs[i].resize(len);
+        std::memcpy(in_vecs[i].data(), disk_img.data() + static_cast<std::size_t>(nd) * shard_bytes + static_cast<std::size_t>(off), len);
+        in_ro[i] = lynx_ro_t{in_vecs[i].data(), len};
+        packed_in_bytes += len;
+    }
+
+    // Optional HELPER_AND_TARGET_SHA256 leaf commitments
+    std::vector<lynx_leaf_t> leaves;
+    lynx_integrity_t auth{};
+    if (use_leaf_auth) {
+        const uint64_t stripe_id = 0x4203ULL;
+        const uint64_t gen = 7ULL;
+        lynx_need_t dneed{};
+        REQ_RC(lynx_requirements(plan, LYNX_OP_DIGEST, nullptr, nullptr, 1u, 0u, &dneed), LYNX_SUCCESS, "digest req");
+        lynx::Workspace dws;
+        REQ(ensure_ws(dws, dneed.workspace_bytes), "digest ws");
+        lynx_exec_t dex = make_exec(dws);
+
+        leaves.resize(sinfo.exact_count + sinfo.output_count);
+        for (std::size_t e = 0u; e < sinfo.exact_count; ++e) {
+            const auto& r = sinfo.exact[e];
+            lynx_ro_t one_ro{orig_slab.data() + static_cast<std::size_t>(r.node) * shard_bytes + static_cast<std::size_t>(r.off),
+                             static_cast<std::size_t>(r.len)};
+            lynx_in_t one_in{LYNX_EXACT_SLOTS, 0u, &one_ro, 1u, nullptr, 0u, nullptr};
+            leaves[e].generation = gen;
+            REQ_RC(lynx_digest(plan, &one_in, stripe_id, gen, &r, &leaves[e].digest, &dex),
+                   LYNX_SUCCESS, "helper leaf digest");
+        }
+        for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+            const auto& r = sinfo.outputs[o];
+            lynx_ro_t one_ro{orig_slab.data() + static_cast<std::size_t>(r.node) * shard_bytes + static_cast<std::size_t>(r.off),
+                             static_cast<std::size_t>(r.len)};
+            lynx_in_t one_in{LYNX_EXACT_SLOTS, 0u, &one_ro, 1u, nullptr, 0u, nullptr};
+            leaves[sinfo.exact_count + o].generation = gen;
+            REQ_RC(lynx_digest(plan, &one_in, stripe_id, gen, &r,
+                               &leaves[sinfo.exact_count + o].digest, &dex),
+                   LYNX_SUCCESS, "target leaf digest");
+        }
+        if (corrupt_leaf_auth) {
+            leaves.back().digest.bytes[0] ^= 0x01u;
+        }
+        auth.scheme     = LYNX_HELPER_AND_TARGET_SHA256;
+        auth.stripe_id  = stripe_id;
+        auth.generation = gen;
+        auth.leaves     = leaves.data();
+        auth.leaf_count = leaves.size();
+    }
+
+    const std::size_t desc_cnt = use_flat_io ? (in_cnt + sinfo.output_count + 2u) : 0u;
+    lynx_need_t rneed{};
+    REQ_RC(lynx_requirements(plan, LYNX_OP_REPAIR, sched, nullptr, workers, desc_cnt, &rneed),
+           LYNX_SUCCESS, "diag burst repair requirements");
+    lynx::Workspace rws;
+    REQ(ensure_ws(rws, rneed.workspace_bytes), "diag burst repair ws");
+
+    DiagMtPool pool{workers};
+    lynx_exec_t rex = lynx::exec(
+        rws.borrow(), workers,
+        (workers > 1u) ? &DiagMtPool::run : nullptr,
+        (workers > 1u) ? &pool.workers : nullptr,
+        use_leaf_auth ? &auth : nullptr);
+
+    LynxResult run_rc = LYNX_INTERNAL_ERROR;
+    if (!use_flat_io) {
+        std::vector<std::vector<uint8_t>> out_vecs(sinfo.output_count);
+        std::vector<lynx_rw_t> out_rw(sinfo.output_count);
+        for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+            const std::size_t len = static_cast<std::size_t>(sinfo.outputs[o].len);
+            out_vecs[o].assign(len, 0xAAu);
+            out_rw[o] = lynx_rw_t{out_vecs[o].data(), len};
+        }
+        lynx_in_t rin{};
+        rin.space   = use_exact_slots ? LYNX_EXACT_SLOTS : LYNX_SOURCE_SLOTS;
+        rin.buffers = in_ro.data();
+        rin.count   = in_ro.size();
+        rin.binding = use_exact_slots ? nullptr : &sinfo.binding_hash;
+        lynx_out_t rout{};
+        rout.buffers = out_rw.data();
+        rout.count   = out_rw.size();
+
+        run_rc = lynx_repair_from_slices(plan, sched, &rin, &rout, &rex);
+        if (corrupt_leaf_auth) {
+            REQ_RC(run_rc, LYNX_INTEGRITY_FAILURE, "corrupted target leaf rejected");
+            for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+                for (uint8_t b : out_vecs[o]) {
+                    REQ(b == 0xAAu, "zero mutation on target leaf VTC failure");
+                }
+            }
+            lynx_schedule_destroy(sched);
+            return true;
+        }
+        REQ_RC(run_rc, LYNX_SUCCESS, "diag burst repair_from_slices");
+        for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+            const auto& sp = sinfo.outputs[o];
+            REQ(std::memcmp(out_vecs[o].data(),
+                            orig_slab.data() + static_cast<std::size_t>(sp.node) * shard_bytes + static_cast<std::size_t>(sp.off),
+                            static_cast<std::size_t>(sp.len)) == 0,
+                "diag burst output extent bit-exact");
+        }
+    } else {
+        std::vector<uint8_t> flat_src(packed_in_bytes);
+        std::vector<lynx_piece_t> in_pcs(in_cnt);
+        std::size_t cur = 0u;
+        for (std::size_t i = 0u; i < in_cnt; ++i) {
+            std::memcpy(flat_src.data() + cur, in_vecs[i].data(), in_vecs[i].size());
+            in_pcs[i] = lynx_piece_t{static_cast<uint32_t>(i), 0u, 0u, cur, in_vecs[i].size()};
+            cur += in_vecs[i].size();
+        }
+        std::vector<uint8_t> flat_dst(static_cast<std::size_t>(sinfo.output_bytes), 0xAAu);
+        std::vector<lynx_piece_t> out_pcs(sinfo.output_count);
+        std::size_t ocur = 0u;
+        for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+            const std::size_t olen = static_cast<std::size_t>(sinfo.outputs[o].len);
+            out_pcs[o] = lynx_piece_t{static_cast<uint32_t>(o), 0u, 0u, ocur, olen};
+            ocur += olen;
+        }
+        lynx_flat_io_t fio{};
+        fio.space              = use_exact_slots ? LYNX_EXACT_SLOTS : LYNX_SOURCE_SLOTS;
+        fio.binding            = use_exact_slots ? nullptr : &sinfo.binding_hash;
+        fio.src_data           = flat_src.data();
+        fio.src_bytes          = flat_src.size();
+        fio.input_pieces       = in_pcs.data();
+        fio.input_piece_count  = in_pcs.size();
+        fio.dst_data           = flat_dst.data();
+        fio.dst_bytes          = flat_dst.size();
+        fio.output_pieces      = out_pcs.data();
+        fio.output_piece_count = out_pcs.size();
+
+        run_rc = lynx_repair_flat(plan, sched, &fio, rws.data(), rws.size(), &rex);
+        REQ_RC(run_rc, LYNX_SUCCESS, "diag burst repair_flat");
+        ocur = 0u;
+        for (std::size_t o = 0u; o < sinfo.output_count; ++o) {
+            const auto& sp = sinfo.outputs[o];
+            const std::size_t olen = static_cast<std::size_t>(sp.len);
+            REQ(std::memcmp(flat_dst.data() + ocur,
+                            orig_slab.data() + static_cast<std::size_t>(sp.node) * shard_bytes + static_cast<std::size_t>(sp.off),
+                            olen) == 0,
+                "diag burst flat output extent bit-exact");
+            ocur += olen;
+        }
+    }
+
+    lynx_schedule_destroy(sched);
+    return true;
+}
+
+bool test_r4_diagonal_mds_burst_e2e() {
+    // 1. Default wide16 remains LINEAR (1024 B grid); opt-in wide16_diagonal resolves to DIAGONAL_MDS (65536 B grid)
+    {
+        lynx_info_t def_info{}, diag_info{};
+        const lynx_config_t def_cfg  = lynx::wide16(1024u);
+        const lynx_config_t diag_cfg = lynx::wide16_diagonal(65536u);
+        REQ_RC(lynx_describe(&def_cfg, LYNX_ISA_AUTO, &def_info), LYNX_SUCCESS, "default wide16 1024B valid");
+        REQ_RC(lynx_describe(&diag_cfg, LYNX_ISA_AUTO, &diag_info), LYNX_SUCCESS, "wide16_diagonal 64KiB valid");
+        REQ(def_info.min_shard_bytes == 1024u && def_info.shard_multiple == 1024u, "default wide16 grid 1024B");
+        REQ(diag_info.min_shard_bytes == 65536u && diag_info.shard_multiple == 65536u, "diagonal wide16 grid 64KiB");
+
+        const lynx_config_t bad_cfg = lynx::wide16_diagonal(32768u);
+        REQ_RC(lynx_describe(&bad_cfg, LYNX_ISA_AUTO, &diag_info), LYNX_INVALID_SIZE, "diagonal wide16 <64KiB rejected");
+        uint64_t rounded = 0u;
+        const lynx_config_t unb_cfg = lynx::wide16_diagonal(0u);
+        REQ_RC(lynx_round_shard_bytes(&unb_cfg, 70000u, &rounded), LYNX_SUCCESS, "round_shard_bytes diagonal");
+        REQ(rounded == 131072u, "round_shard_bytes 70000 -> 131072");
+
+        // Wire roundtrip & plane_info check
+        lynx_plan_t* pl = nullptr;
+        REQ_RC(lynx_plan_create(&diag_cfg, LYNX_ISA_AUTO, &pl), LYNX_SUCCESS, "diag plan_create");
+        lynx_plan_t* pl_w = nullptr;
+        REQ_RC(lynx_plan_from_wire(&diag_info.wire, LYNX_ISA_AUTO, &pl_w), LYNX_SUCCESS, "diag plan_from_wire");
+        lynx_info_t inspected{};
+        REQ_RC(lynx_inspect_wire(&diag_info.wire, LYNX_ISA_AUTO, &inspected), LYNX_SUCCESS, "diag inspect_wire");
+        lynx_wire_header_t wh{};
+        std::memcpy(&wh, diag_info.wire.bytes, sizeof(wh));
+        REQ(wh.layout == LYNX_LAYOUT_DIAGONAL_MDS, "wire layout == DIAGONAL_MDS");
+        for (uint32_t nd : {0u, 7u, 23u, 64u, 79u}) {
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                lynx_plane_extent_t pe{};
+                REQ_RC(lynx_plane_info(pl_w, nd, t, &pe), LYNX_SUCCESS, "diag plane_info");
+                REQ(pe.offset == static_cast<uint64_t>(t ^ (nd & 15u)) * 4096ULL && pe.length == 4096ULL,
+                    "diag plane_info slot == t ^ g");
+            }
+        }
+        lynx_plan_destroy(pl_w);
+        lynx_plan_destroy(pl);
+    }
+
+    lynx_mask_t all80{};
+    all80.words[0] = ~UINT64_C(0);
+    all80.words[1] = UINT64_C(0xFFFF);
+    lynx_mask_t data64{};
+    data64.words[0] = ~UINT64_C(0);
+
+    auto make_common_survivor_ranges = [](uint32_t total_sec, const std::vector<uint8_t>& erased_sec,
+                                          uint32_t n_nodes = 80u) {
+        std::vector<lynx_range_t> res;
+        for (uint32_t nd = 0u; nd < n_nodes; ++nd) {
+            uint32_t ps = 0u;
+            while (ps < total_sec) {
+                if (erased_sec[ps] != 0u) { ++ps; continue; }
+                const uint32_t st = ps;
+                while (ps < total_sec && erased_sec[ps] == 0u) ++ps;
+                res.push_back(lynx_range_t{nd, LYNX_STORED,
+                                           static_cast<uint64_t>(st) * 4096ULL,
+                                           static_cast<uint64_t>(ps - st) * 4096ULL});
+            }
+        }
+        return res;
+    };
+
+    // 2. S = 64 KiB (N = 16, L = 1): all 16 circular 3/16 common-sector bursts + 4/16 over-capacity rejection + kc=16 single-bank lane erasure
+    {
+        const std::size_t sb = 65536u;
+        const lynx_config_t cfg = lynx::wide16_diagonal(sb);
+        lynx_plan_t* plan = nullptr;
+        REQ_RC(lynx_plan_create(&cfg, LYNX_ISA_AUTO, &plan), LYNX_SUCCESS, "64K diag plan");
+        std::vector<uint8_t> slab(80u * sb);
+        fill_pattern(slab, 0x64001ULL);
+        std::vector<const void*> dptrs(64u);
+        std::vector<void*> pptrs(16u);
+        for (uint32_t i = 0u; i < 64u; ++i) dptrs[i] = slab.data() + i * sb;
+        for (uint32_t j = 0u; j < 16u; ++j) pptrs[j] = slab.data() + (64u + j) * sb;
+        lynx_need_t eneed{};
+        REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 0u, &eneed), LYNX_SUCCESS, "64K encode req");
+        lynx::Workspace ews;
+        REQ(ensure_ws(ews, eneed.workspace_bytes), "64K encode ws");
+        REQ_RC(lynx_encode_shards(plan, dptrs.data(), pptrs.data(), ews.data(), ews.size(), nullptr),
+               LYNX_SUCCESS, "64K diag encode_shards");
+
+        for (uint32_t s0 = 0u; s0 < 16u; ++s0) {
+            std::vector<uint8_t> er(16u, 0u);
+            for (uint32_t k = 0u; k < 3u; ++k) er[(s0 + k) % 16u] = 1u;
+            auto res = make_common_survivor_ranges(16u, er);
+            if (!run_diag_burst_case(plan, slab, sb, all80, (s0 & 1u) ? data64 : all80, res,
+                                     1u, (s0 & 2u) != 0u, (s0 & 4u) != 0u, false, false, 2u)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+        }
+
+        // Over-capacity: 4/16 common sectors touches 4 * 5 = 20 > 16 diagonals -> LYNX_UNCORRECTABLE
+        {
+            std::vector<uint8_t> er4(16u, 0u);
+            er4[2] = er4[3] = er4[4] = er4[5] = 1u;
+            auto res4 = make_common_survivor_ranges(16u, er4);
+            lynx_repair_request_t req{};
+            req.unavailable = all80;
+            req.wanted      = all80;
+            lynx_io_policy_t io{};
+            io.policy = LYNX_IO_DEVICE;
+            io.sector_bytes = 4096u;
+            io.resident = res4.data();
+            io.resident_count = res4.size();
+            lynx_schedule_t* bad_sched = nullptr;
+            REQ_RC(lynx_schedule_create(plan, &req, &io, &bad_sched), LYNX_UNCORRECTABLE,
+                   "4/16 common sectors rejected as LYNX_UNCORRECTABLE");
+        }
+
+        // Force kc = 16 (maximal Schur coupling!): erase ALL 16 physical sectors on data bank 1 (nodes 0..15),
+        // while keeping banks 2, 3, 4 and parity bank 0 intact -> d = 16, R_s = {0..15}, kc = 16!
+        {
+            std::vector<lynx_range_t> res_kc16;
+            for (uint32_t nd = 16u; nd < 80u; ++nd) {
+                res_kc16.push_back(lynx_range_t{nd, LYNX_STORED, 0u, sb});
+            }
+            if (!run_diag_burst_case(plan, slab, sb, all80, data64, res_kc16, 1u, false, false, false, false)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+        }
+        lynx_plan_destroy(plan);
+    }
+
+    // 3. S = 256 KiB (N = 64, L = 4): 12/64 common-sector burst + non-contiguous masks + VTC SHA-256 + rebind_io
+    {
+        const std::size_t sb = 262144u;
+        const lynx_config_t cfg = lynx::wide16_diagonal(sb);
+        lynx_plan_t* plan = nullptr;
+        REQ_RC(lynx_plan_create(&cfg, LYNX_ISA_AUTO, &plan), LYNX_SUCCESS, "256K diag plan");
+        std::vector<uint8_t> slab(80u * sb);
+        fill_pattern(slab, 0x256002ULL);
+        std::vector<const void*> dptrs(64u);
+        std::vector<void*> pptrs(16u);
+        for (uint32_t i = 0u; i < 64u; ++i) dptrs[i] = slab.data() + i * sb;
+        for (uint32_t j = 0u; j < 16u; ++j) pptrs[j] = slab.data() + (64u + j) * sb;
+        lynx_need_t eneed{};
+        REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 0u, &eneed), LYNX_SUCCESS, "256K encode req");
+        lynx::Workspace ews;
+        REQ(ensure_ws(ews, eneed.workspace_bytes), "256K encode ws");
+        REQ_RC(lynx_encode_shards(plan, dptrs.data(), pptrs.data(), ews.data(), ews.size(), nullptr),
+               LYNX_SUCCESS, "256K diag encode_shards");
+
+        for (uint32_t s0 : {0u, 3u, 11u, 27u, 58u}) {
+            std::vector<uint8_t> er(64u, 0u);
+            for (uint32_t k = 0u; k < 12u; ++k) er[(s0 + k) % 64u] = 1u;
+            auto res = make_common_survivor_ranges(64u, er);
+            const bool auth_on = (s0 == 11u);
+            if (!run_diag_burst_case(plan, slab, sb, all80, all80, res, (s0 == 27u) ? 4u : 1u,
+                                     false, (s0 == 58u), auth_on, false, 2u)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+            if (auth_on) {
+                // Verify 1-bit corrupted leaf digest fails closed with zero output mutation!
+                if (!run_diag_burst_case(plan, slab, sb, all80, all80, res, 1u,
+                                         false, false, true, true, 2u)) {
+                    lynx_plan_destroy(plan);
+                    return false;
+                }
+            }
+        }
+
+        // Non-contiguous lane-overload check (6 sectors == 1 mod 4 + 5 sectors == 2 mod 4 -> 18 > 16 diagonals in lane 1)
+        {
+            std::vector<uint8_t> er_ov(64u, 0u);
+            for (uint32_t ps : {1u, 6u, 9u, 14u, 19u, 25u, 30u, 37u, 42u, 49u, 54u, 61u}) er_ov[ps] = 1u;
+            auto res_ov = make_common_survivor_ranges(64u, er_ov);
+            lynx_repair_request_t req_ov{};
+            req_ov.unavailable = all80;
+            req_ov.wanted      = all80;
+            lynx_io_policy_t io_ov{};
+            io_ov.policy = LYNX_IO_EXACT;
+            io_ov.resident = res_ov.data();
+            io_ov.resident_count = res_ov.size();
+            lynx_schedule_t* bad_ov = nullptr;
+            REQ_RC(lynx_schedule_create(plan, &req_ov, &io_ov, &bad_ov), LYNX_UNCORRECTABLE,
+                   "non-contiguous 18-diagonal lane overload rejected");
+        }
+
+        // Non-contiguous 12-sector common erasure mask (15 <= 16 diagonals/lane) across all 80 drives + lynx_rebind_io
+        {
+            std::vector<uint8_t> er_nc(64u, 0u);
+            for (uint32_t ps : {0u, 5u, 10u, 15u, 20u, 25u, 30u, 35u, 44u, 49u, 54u, 59u}) {
+                er_nc[ps] = 1u;
+            }
+            auto res_nc = make_common_survivor_ranges(64u, er_nc);
+            lynx_repair_request_t req{};
+            req.unavailable = all80;
+            req.wanted      = all80;
+            lynx_io_policy_t io{};
+            io.policy         = LYNX_IO_EXACT;
+            io.resident       = res_nc.data();
+            io.resident_count = res_nc.size();
+            lynx_schedule_t* s1 = nullptr;
+            REQ_RC(lynx_schedule_create(plan, &req, &io, &s1), LYNX_SUCCESS, "nc burst schedule");
+
+            // Rebind with 16 KiB region max_transfer across all 80 drives to force multi-piece stitching!
+            std::vector<lynx_region_t> regs16(80u);
+            for (uint32_t nd = 0u; nd < 80u; ++nd) {
+                regs16[nd].node         = nd;
+                regs16[nd].device       = nd;
+                regs16[nd].offset_align = 4096u;
+                regs16[nd].mem_align    = 64u;
+                regs16[nd].node_off     = 0u;
+                regs16[nd].len          = sb;
+                regs16[nd].base         = 0u;
+                regs16[nd].lo           = 0u;
+                regs16[nd].hi           = sb;
+                regs16[nd].max_transfer = 16384u;
+            }
+            lynx_io_policy_t reb_io{};
+            reb_io.policy       = LYNX_IO_DEVICE;
+            reb_io.sector_bytes = 4096u;
+            reb_io.regions      = regs16.data();
+            reb_io.region_count = regs16.size();
+            lynx_repair_sizes_t rsz{};
+            REQ_RC(lynx_rebind_sizes(plan, s1, &reb_io, &rsz), LYNX_SUCCESS, "nc burst rebind_sizes");
+            lynx::Workspace rst, rsc;
+            REQ(ensure_ws(rst, rsz.storage_bytes) && ensure_ws(rsc, rsz.scratch_bytes), "nc burst rebind arenas");
+            lynx_schedule_t* s2 = nullptr;
+            REQ_RC(lynx_rebind_io(plan, s1, &reb_io, rst.data(), rst.size(), rsc.data(), rsc.size(), &s2),
+                   LYNX_SUCCESS, "nc burst rebind_io");
+            lynx_schedule_info_t si1{}, si2{};
+            REQ_RC(lynx_schedule_info(s1, &si1), LYNX_SUCCESS, "si1");
+            REQ_RC(lynx_schedule_info(s2, &si2), LYNX_SUCCESS, "si2");
+            REQ(std::memcmp(si1.recipe_hash.bytes, si2.recipe_hash.bytes, 32u) == 0, "rebind preserves recipe_hash");
+            REQ(si2.source_count > si1.source_count, "max_read_bytes=16K splits source reads");
+
+            std::vector<std::vector<uint8_t>> in_vecs(si2.source_count);
+            std::vector<lynx_ro_t> in_ro(si2.source_count);
+            for (std::size_t i = 0u; i < si2.source_count; ++i) {
+                const auto& sc = si2.sources[i];
+                in_vecs[i].resize(static_cast<std::size_t>(sc.len));
+                std::memcpy(in_vecs[i].data(),
+                            slab.data() + static_cast<std::size_t>(sc.node) * sb + static_cast<std::size_t>(sc.off),
+                            static_cast<std::size_t>(sc.len));
+                in_ro[i] = lynx_ro_t{in_vecs[i].data(), static_cast<std::size_t>(sc.len)};
+            }
+            std::vector<std::vector<uint8_t>> out_vecs(si2.output_count);
+            std::vector<lynx_rw_t> out_rw(si2.output_count);
+            for (std::size_t o = 0u; o < si2.output_count; ++o) {
+                const std::size_t olen = static_cast<std::size_t>(si2.outputs[o].len);
+                out_vecs[o].assign(olen, 0u);
+                out_rw[o] = lynx_rw_t{out_vecs[o].data(), olen};
+            }
+            lynx_need_t need{};
+            REQ_RC(lynx_requirements(plan, LYNX_OP_REPAIR, s2, nullptr, 2u, 0u, &need), LYNX_SUCCESS, "rebind req");
+            lynx::Workspace xws;
+            REQ(ensure_ws(xws, need.workspace_bytes), "rebind ws");
+            DiagMtPool pool{2u};
+            lynx_exec_t rex = lynx::exec(xws.borrow(), 2u, &DiagMtPool::run, &pool.workers);
+            lynx_in_t rin{};
+            rin.space = LYNX_SOURCE_SLOTS;
+            rin.buffers = in_ro.data();
+            rin.count = in_ro.size();
+            rin.binding = &si2.binding_hash;
+            lynx_out_t rout{};
+            rout.buffers = out_rw.data();
+            rout.count = out_rw.size();
+            REQ_RC(lynx_repair_from_slices(plan, s2, &rin, &rout, &rex), LYNX_SUCCESS, "rebind burst repair");
+            for (std::size_t o = 0u; o < si2.output_count; ++o) {
+                const auto& sp = si2.outputs[o];
+                REQ(std::memcmp(out_vecs[o].data(),
+                                slab.data() + static_cast<std::size_t>(sp.node) * sb + static_cast<std::size_t>(sp.off),
+                                static_cast<std::size_t>(sp.len)) == 0,
+                    "rebind stitched burst output bit-exact");
+            }
+            lynx_schedule_destroy(s2);
+            lynx_schedule_destroy(s1);
+        }
+        lynx_plan_destroy(plan);
+    }
+
+    // 4. S = 1 MiB (N = 256, L = 16): MAXIMAL 51/256 (19.92% = 15.94 MiB across all 80 drives!) in 1T & 8T
+    //    + wrap-around burst + mixed 4-whole-disk + 35/256 common-sector burst + 52/256 rejection
+    {
+        const std::size_t sb = 1048576u;
+        const lynx_config_t cfg = lynx::wide16_diagonal(sb);
+        lynx_plan_t* plan = nullptr;
+        REQ_RC(lynx_plan_create(&cfg, LYNX_ISA_AUTO, &plan), LYNX_SUCCESS, "1MiB diag plan");
+        std::vector<uint8_t> slab(80u * sb);
+        fill_pattern(slab, 0x1048576ULL);
+        std::vector<const void*> dptrs(64u);
+        std::vector<void*> pptrs(16u);
+        for (uint32_t i = 0u; i < 64u; ++i) dptrs[i] = slab.data() + i * sb;
+        for (uint32_t j = 0u; j < 16u; ++j) pptrs[j] = slab.data() + (64u + j) * sb;
+        lynx_need_t eneed{};
+        REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 0u, &eneed), LYNX_SUCCESS, "1MiB encode req");
+        lynx::Workspace ews;
+        REQ(ensure_ws(ews, eneed.workspace_bytes), "1MiB encode ws");
+        REQ_RC(lynx_encode_shards(plan, dptrs.data(), pptrs.data(), ews.data(), ews.size(), nullptr),
+               LYNX_SUCCESS, "1MiB diag encode_shards");
+
+        // 51/256 interior burst [20..71) across all 80 drives (1T and 8T) -> <= 2 extents/disk
+        {
+            std::vector<uint8_t> er51(256u, 0u);
+            for (uint32_t ps = 20u; ps < 71u; ++ps) er51[ps] = 1u;
+            auto res51 = make_common_survivor_ranges(256u, er51);
+            if (!run_diag_burst_case(plan, slab, sb, all80, all80, res51, 1u, false, false, false, false, 2u)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+            if (!run_diag_burst_case(plan, slab, sb, all80, all80, res51, 8u, false, false, false, false, 2u)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+        }
+
+        // 51/256 circular wrap-around burst [230..256) U [0..25) across all 80 drives -> 1 extent/disk!
+        {
+            std::vector<uint8_t> er_wrap(256u, 0u);
+            for (uint32_t k = 0u; k < 51u; ++k) er_wrap[(230u + k) % 256u] = 1u;
+            auto res_wrap = make_common_survivor_ranges(256u, er_wrap);
+            if (!run_diag_burst_case(plan, slab, sb, all80, data64, res_wrap, 4u, false, false, false, false, 1u)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+        }
+
+        // Asymmetric + common burst: bank 1 (16 drives 0..15) loses 50% of disk [0..128) + all 80 drives lose [32..64) (16/16 diagonals)!
+        {
+            std::vector<lynx_range_t> res_mix;
+            for (uint32_t nd = 0u; nd < 80u; ++nd) {
+                if (nd < 16u) {
+                    res_mix.push_back(lynx_range_t{nd, LYNX_STORED, 128ULL * 4096ULL, 128ULL * 4096ULL});
+                } else {
+                    res_mix.push_back(lynx_range_t{nd, LYNX_STORED, 0u, 32ULL * 4096ULL});
+                    res_mix.push_back(lynx_range_t{nd, LYNX_STORED, 64ULL * 4096ULL, (256ULL - 64ULL) * 4096ULL});
+                }
+            }
+            if (!run_diag_burst_case(plan, slab, sb, all80, all80, res_mix, 4u, false, false, false, false, 2u)) {
+                lynx_plan_destroy(plan);
+                return false;
+            }
+        }
+
+        // Over-capacity: 52/256 common sectors -> LYNX_UNCORRECTABLE
+        {
+            std::vector<uint8_t> er52(256u, 0u);
+            for (uint32_t ps = 20u; ps < 72u; ++ps) er52[ps] = 1u;
+            auto res52 = make_common_survivor_ranges(256u, er52);
+            lynx_repair_request_t req{};
+            req.unavailable = all80;
+            req.wanted      = all80;
+            lynx_io_policy_t io{};
+            io.policy         = LYNX_IO_DEVICE;
+            io.sector_bytes   = 4096u;
+            io.resident       = res52.data();
+            io.resident_count = res52.size();
+            lynx_schedule_t* bad_sched = nullptr;
+            REQ_RC(lynx_schedule_create(plan, &req, &io, &bad_sched), LYNX_UNCORRECTABLE,
+                   "52/256 common sectors rejected as LYNX_UNCORRECTABLE");
+        }
+        lynx_plan_destroy(plan);
+    }
+
+    // 5. S = 4 MiB (N = 1024, L = 64): MAXIMAL 204/1024 (63.75 MiB erased across all 80 drives!) in 8T
+    {
+        const std::size_t sb = 4194304u;
+        const lynx_config_t cfg = lynx::wide16_diagonal(sb);
+        lynx_plan_t* plan = nullptr;
+        REQ_RC(lynx_plan_create(&cfg, LYNX_ISA_AUTO, &plan), LYNX_SUCCESS, "4MiB diag plan");
+        std::vector<uint8_t> slab(80u * sb);
+        fill_pattern(slab, 0x4194304ULL);
+        std::vector<const void*> dptrs(64u);
+        std::vector<void*> pptrs(16u);
+        for (uint32_t i = 0u; i < 64u; ++i) dptrs[i] = slab.data() + i * sb;
+        for (uint32_t j = 0u; j < 16u; ++j) pptrs[j] = slab.data() + (64u + j) * sb;
+        lynx_need_t eneed{};
+        REQ_RC(lynx_requirements(plan, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 0u, &eneed), LYNX_SUCCESS, "4MiB encode req");
+        lynx::Workspace ews;
+        REQ(ensure_ws(ews, eneed.workspace_bytes), "4MiB encode ws");
+        REQ_RC(lynx_encode_shards(plan, dptrs.data(), pptrs.data(), ews.data(), ews.size(), nullptr),
+               LYNX_SUCCESS, "4MiB diag encode_shards");
+
+        std::vector<uint8_t> er204(1024u, 0u);
+        for (uint32_t ps = 100u; ps < 304u; ++ps) er204[ps] = 1u;
+        auto res204 = make_common_survivor_ranges(1024u, er204);
+        if (!run_diag_burst_case(plan, slab, sb, all80, data64, res204, 8u, false, false, false, false, 2u)) {
+            lynx_plan_destroy(plan);
+            return false;
+        }
+        lynx_plan_destroy(plan);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2688,6 +3317,7 @@ int main() {
     if (!test_one_sided_pieces()) return 14;
     if (!test_executor_worker_counts()) return 15;
     if (!test_tri_audit_isa_and_lrc_bounds()) return 16;
+    if (!test_r4_diagonal_mds_burst_e2e()) return 17;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

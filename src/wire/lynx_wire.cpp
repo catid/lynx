@@ -225,12 +225,13 @@ LynxResult resolve_profile(
         case LYNX_PROFILE_TRANSPOSE_FLAT_T16: {
             if (cfg.l != 0u || cfg.k != 64u || cfg.r != 16u) return LYNX_INVALID_GEOMETRY;
             if (lay == LYNX_LAYOUT_AUTO) lay = LYNX_LAYOUT_LINEAR;
-            if (lay != LYNX_LAYOUT_LINEAR) {
+            if (lay != LYNX_LAYOUT_LINEAR && lay != LYNX_LAYOUT_DIAGONAL_MDS) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_UNSUPPORTED;
             }
             if (cfg.layout_parameter != 0u) {
                 return from_wire ? LYNX_WIRE_MISMATCH : LYNX_INVALID_ARGUMENT;
             }
+            const uint64_t grid = (lay == LYNX_LAYOUT_DIAGONAL_MDS) ? 65536u : 1024u;
             out.family          = LYNX_CODE_WIDE;
             out.profile         = LYNX_PROFILE_TRANSPOSE_FLAT_T16;
             out.layout          = lay;
@@ -239,8 +240,8 @@ LynxResult resolve_profile(
             out.distance        = 17u;
             /* Flat T16 qualifies e <= 1 with no simultaneous erasures. */
             out.caps            = LYNX_CAP_MDS | LYNX_CAP_BDD | LYNX_CAP_LEAVES;
-            out.min_shard_bytes = 1024u;
-            out.shard_multiple  = 1024u;
+            out.min_shard_bytes = grid;
+            out.shard_multiple  = grid;
             out.plan_bytes      = 8192u;
             out.field_tag       = 0x0000011Du;
             out.ring_param      = 16u; /* Extension degree a = 16 over GF(2^8) */

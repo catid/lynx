@@ -768,5 +768,58 @@ class TestLynxBindings(unittest.TestCase):
         self.assertIn("/DEF:lynx.def", msvc_link)
 
 
+class DiagonalMdsR4Test(unittest.TestCase):
+    def test_diagonal_mds_bijection_and_80disk_burst_repair(self) -> None:
+        for L in (1, 4, 16):
+            tot = 16 * L
+            for node in (0, 7, 23, 63, 64, 79):
+                for plane in range(16):
+                    for sec in range(L):
+                        ps = lynx.flat_t16_diagonal_logical_to_physical_sector(node, tot, plane, sec)
+                        self.assertEqual(
+                            lynx.flat_t16_diagonal_physical_to_logical_sector(node, tot, ps),
+                            (plane, sec),
+                        )
+
+        sb = 262144  # 256 KiB -> N = 64 sectors, floor(64/5) = 12 common sectors across all 80 drives
+        cfg = lynx.Config.wide16_diagonal(sb)
+        with lynx.Plan(cfg, workers=4) as plan:
+            shards = [bytearray(((i * 37 + j * 13) & 0xFF) for j in range(sb)) for i in range(64)]
+            shards.extend(bytearray(sb) for _ in range(16))
+            plan.encode_into(shards[:64], shards[64:])
+            plan.verify(shards)
+
+            # Single-disk repair preserves exact 8.6875 S (139/16) and 1 physical extent per helper
+            with plan.prepare_repair(lynx.RepairRequest(unavailable=[19], wanted=[19]), lynx.DeviceReads(4096)) as s1:
+                self.assertEqual(s1.logical_bytes(), (139 * sb) // 16)
+                self.assertEqual(len(s1.sources()), 79)
+                rec1 = s1.repair_shards(shards)
+                self.assertEqual(bytes(rec1[0]), bytes(shards[19]))
+
+            # 80-disk common-sector burst: erase sectors [10..22) (12 * 4 KiB = 48 KiB) on ALL 80 drives!
+            all80 = list(range(80))
+            resident = []
+            for nd in all80:
+                resident.append(lynx.Range(node=nd, role=0, off=0, length=10 * 4096))
+                resident.append(lynx.Range(node=nd, role=0, off=22 * 4096, length=(64 - 22) * 4096))
+
+            # Poison erased sectors [10..22) on every drive in our disk copy so unread/dead reads would fail
+            damaged = [bytearray(s) for s in shards]
+            for nd in all80:
+                damaged[nd][10 * 4096 : 22 * 4096] = b"\xDE" * (12 * 4096)
+
+            with plan.prepare_repair(
+                lynx.RepairRequest(unavailable=all80, wanted=all80),
+                lynx.DeviceReads(4096, resident=resident),
+            ) as burst_sched:
+                self.assertEqual(len(burst_sched.outputs()), 80)
+                rebuilt = burst_sched.repair_shards(damaged)
+                for nd in all80:
+                    self.assertEqual(bytes(rebuilt[nd]), bytes(shards[nd][10 * 4096 : 22 * 4096]))
+                rebuilt_flat = burst_sched.repair_flat(damaged)
+                for nd in all80:
+                    self.assertEqual(bytes(rebuilt_flat[nd]), bytes(shards[nd][10 * 4096 : 22 * 4096]))
+
+
 if __name__ == "__main__":
     unittest.main()

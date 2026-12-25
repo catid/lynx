@@ -104,6 +104,7 @@ pub const LYNX_LAYOUT_AUTO: u32 = 0;
 pub const LYNX_LAYOUT_LINEAR: u32 = 1;
 pub const LYNX_LAYOUT_SHARED_ROTATE: u32 = 7;
 pub const LYNX_LAYOUT_CIRCULAR_INTERLEAVED: u32 = 8;
+pub const LYNX_LAYOUT_DIAGONAL_MDS: u32 = 9;
 
 pub const LYNX_ISA_AUTO: u32 = 0;
 pub const LYNX_ISA_SCALAR: u32 = 1;

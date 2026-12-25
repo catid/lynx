@@ -11,7 +11,7 @@ _Static_assert(LYNX_PROFILE_AUTO == 0 && LYNX_PROFILE_CLAY_SHARED16 == 101 &&
                LYNX_PROFILE_SHARED16_R6 == 105 && LYNX_PROFILE_FLAT64_R6 == 106 &&
                LYNX_PROFILE_TRANSPOSE_FLAT_T16 == 230 && LYNX_PROFILE_LRC_MR_SUMRANK == 300 &&
                LYNX_PROFILE_LRC_MR2_GF8 == 311 && LYNX_PROFILE_LRC_MR3_GF8 == 312 &&
-               LYNX_LAYOUT_CIRCULAR_INTERLEAVED == 8, "persistent IDs");
+               LYNX_LAYOUT_CIRCULAR_INTERLEAVED == 8 && LYNX_LAYOUT_DIAGONAL_MDS == 9, "persistent IDs");
 
 #define WIRE_OFFSET(field, tag) _Static_assert(offsetof(lynx_wire_header_t, field) == LYNX_WIRE_OFF_##tag, #field)
 WIRE_OFFSET(magic, MAGIC);

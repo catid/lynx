@@ -17,6 +17,7 @@
 #include "io/lynx_io_coalescer.hpp"
 #include "cyclic_engine.hpp"
 #include "cyclic_simd_internal.hpp"
+#include "diagonal_mds_t16.hpp"
 
 using namespace lynx::cyclic;
 
@@ -1871,6 +1872,262 @@ void test_cycle2_optimizations_and_edge_cases(const std::vector<lynx_isa_t>& isa
     printf("  PASS: Cycle-2 planner parity, T4/B_Q, axis-pruned DFT, Rader-NTT255 & bp_8way passed.\n");
 }
 
+
+void test_diagonal_mds_t16_r4(const std::vector<lynx_isa_t>& isas) {
+    printf("[8/8] Diagonal-MDS Flat-T16 (LX-ALG-R4-03): bijection, all-ISA parity, 80/80 8.6875S 1-extent repair & BDD...\n");
+
+    // 1. Sector bijection invertibility across S in {64 KiB, 256 KiB, 1 MiB, 4 MiB} + error guards
+    const uint64_t l_vals[4] = {1ULL, 4ULL, 16ULL, 64ULL};
+    for (int li = 0; li < 4; ++li) {
+        const uint64_t L = l_vals[li];
+        const uint64_t tot = 16ULL * L;
+        std::vector<uint8_t> seen(static_cast<size_t>(tot), 0u);
+        for (uint32_t nd = 0u; nd < 80u; ++nd) {
+            std::fill(seen.begin(), seen.end(), 0u);
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                for (uint64_t u = 0u; u < L; ++u) {
+                    const uint64_t ps = lynx_flat_t16_diagonal_logical_to_physical_sector(nd, tot, t, u);
+                    CHECK(ps < tot);
+                    CHECK_EQ(seen[static_cast<size_t>(ps)], 0u);
+                    seen[static_cast<size_t>(ps)] = 1u;
+                    uint64_t ru = 999ULL;
+                    const uint32_t rt = lynx_flat_t16_diagonal_physical_to_logical_sector(nd, tot, ps, &ru);
+                    CHECK_EQ(rt, t);
+                    CHECK_EQ(ru, u);
+                }
+            }
+        }
+    }
+    uint64_t dummy_u = 0u;
+    CHECK_EQ(lynx_flat_t16_diagonal_logical_to_physical_sector(80u, 64ULL, 0u, 0u), UINT64_MAX);
+    CHECK_EQ(lynx_flat_t16_diagonal_logical_to_physical_sector(0u, 0ULL, 0u, 0u), UINT64_MAX);
+    CHECK_EQ(lynx_flat_t16_diagonal_logical_to_physical_sector(0u, 63ULL, 0u, 0u), UINT64_MAX);
+    CHECK_EQ(lynx_flat_t16_diagonal_logical_to_physical_sector(0u, 64ULL, 16u, 0u), UINT64_MAX);
+    CHECK_EQ(lynx_flat_t16_diagonal_logical_to_physical_sector(0u, 64ULL, 0u, 4u), UINT64_MAX);
+    CHECK_EQ(lynx_flat_t16_diagonal_physical_to_logical_sector(0u, 64ULL, 64ULL, &dummy_u), UINT32_MAX);
+    CHECK_EQ(lynx_flat_t16_diagonal_physical_to_logical_sector(0u, 63ULL, 0ULL, &dummy_u), UINT32_MAX);
+
+    // 2. Algebraic isomorphism vs LINEAR + all-ISA encode/verify (+0 B workspace) at S = 256 KiB (L = 4)
+    const size_t sb = 262144u;
+    const size_t sub_b = sb / 16u;
+    const uint32_t L = 4u;
+    const lynx_config_t cfg_lin = make_cfg(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_LINEAR, 64u, 16u, sb);
+    const lynx_config_t cfg_diag = make_cfg(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_DIAGONAL_MDS, 64u, 16u, sb);
+
+    CyclicEnginePlan pl_lin{};
+    CHECK_EQ(cyclic_engine_init(&pl_lin, &cfg_lin, LYNX_ISA_SCALAR), LYNX_SUCCESS);
+
+    AlignedBuf lin_slab(80u * sb);
+    AlignedBuf diag_slab(80u * sb);
+    AlignedBuf ref_diag_slab(80u * sb);
+    C0Rng rng(0xD1A604032026ULL);
+    for (size_t i = 0u; i < 64u * sb; ++i) {
+        lin_slab.u8()[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    }
+    const uint8_t* lin_data[64];
+    uint8_t* lin_par[16];
+    const uint8_t* lin_all[80];
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        lin_data[i] = lin_slab.u8() + i * sb;
+        lin_all[i] = lin_data[i];
+    }
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        lin_par[j] = lin_slab.u8() + (64u + j) * sb;
+        lin_all[64u + j] = lin_par[j];
+    }
+    size_t ws_lin_enc = 0u, ws_lin_ver = 0u;
+    CHECK_EQ(cyclic_engine_workspace_bytes(pl_lin, CYCLIC_OP_ENCODE, sb, &ws_lin_enc), LYNX_SUCCESS);
+    CHECK_EQ(cyclic_engine_workspace_bytes(pl_lin, CYCLIC_OP_VERIFY, sb, &ws_lin_ver), LYNX_SUCCESS);
+    AlignedBuf ws_buf((ws_lin_ver > ws_lin_enc ? ws_lin_ver : ws_lin_enc) + 64u);
+    CHECK_EQ(cyclic_engine_encode(pl_lin, lin_data, lin_par, sb, ws_buf.ptr, ws_buf.bytes), LYNX_SUCCESS);
+    CHECK_EQ(cyclic_engine_verify_stripe(pl_lin, lin_all, sb, nullptr, ws_buf.ptr, ws_buf.bytes), LYNX_SUCCESS);
+
+    // Permute all 80 LINEAR shards into physical DIAGONAL_MDS coordinates as exact ground truth
+    for (uint32_t nd = 0u; nd < 80u; ++nd) {
+        const uint8_t* s_nd = lin_slab.u8() + nd * sb;
+        uint8_t* d_nd = ref_diag_slab.u8() + nd * sb;
+        for (uint32_t t = 0u; t < 16u; ++t) {
+            for (uint64_t u = 0u; u < L; ++u) {
+                const uint64_t ps = lynx_flat_t16_diagonal_logical_to_physical_sector(nd, 16ULL * L, t, u);
+                memcpy(d_nd + static_cast<size_t>(ps) * 4096u,
+                       s_nd + static_cast<size_t>(t) * sub_b + static_cast<size_t>(u) * 4096u,
+                       4096u);
+            }
+        }
+    }
+
+    for (size_t ii = 0u; ii < isas.size(); ++ii) {
+        CyclicEnginePlan pl_d{};
+        CHECK_EQ(cyclic_engine_init(&pl_d, &cfg_diag, isas[ii]), LYNX_SUCCESS);
+        size_t ws_d_enc = 99u, ws_d_ver = 99u;
+        CHECK_EQ(cyclic_engine_workspace_bytes(pl_d, CYCLIC_OP_ENCODE, sb, &ws_d_enc), LYNX_SUCCESS);
+        CHECK_EQ(cyclic_engine_workspace_bytes(pl_d, CYCLIC_OP_VERIFY, sb, &ws_d_ver), LYNX_SUCCESS);
+        CHECK_EQ(ws_d_enc, ws_lin_enc);
+        CHECK_EQ(ws_d_ver, ws_lin_ver);
+
+        memcpy(diag_slab.u8(), ref_diag_slab.u8(), 64u * sb);
+        memset(diag_slab.u8() + 64u * sb, 0xCC, 16u * sb);
+        const uint8_t* d_data[64];
+        uint8_t* d_par[16];
+        const uint8_t* d_all[80];
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            d_data[i] = diag_slab.u8() + i * sb;
+            d_all[i] = d_data[i];
+        }
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            d_par[j] = diag_slab.u8() + (64u + j) * sb;
+            d_all[64u + j] = d_par[j];
+        }
+        CHECK_EQ(cyclic_engine_encode(pl_d, d_data, d_par, sb, ws_buf.ptr, ws_buf.bytes), LYNX_SUCCESS);
+        CHECK_EQ(memcmp(diag_slab.u8() + 64u * sb, ref_diag_slab.u8() + 64u * sb, 16u * sb), 0);
+        CHECK_EQ(cyclic_engine_verify_stripe(pl_d, d_all, sb, nullptr, ws_buf.ptr, ws_buf.bytes), LYNX_SUCCESS);
+
+        // 1-bit flip detection on data & parity shards
+        diag_slab.u8()[17u * sb + 12345u] ^= 0x04u;
+        CHECK_EQ(cyclic_engine_verify_stripe(pl_d, d_all, sb, nullptr, ws_buf.ptr, ws_buf.bytes), LYNX_INTEGRITY_FAILURE);
+        diag_slab.u8()[17u * sb + 12345u] ^= 0x04u;
+        diag_slab.u8()[73u * sb + 4095u] ^= 0x80u;
+        CHECK_EQ(cyclic_engine_verify_stripe(pl_d, d_all, sb, nullptr, ws_buf.ptr, ws_buf.bytes), LYNX_INTEGRITY_FAILURE);
+        diag_slab.u8()[73u * sb + 4095u] ^= 0x80u;
+    }
+
+    // 3. All 80/80 single-disk repairs at S = 64 KiB across SCALAR and highest SIMD ISA:
+    //    verify exact 8.6875 S (139 planes), 1 contiguous physical extent per helper, & poisoned unread bytes!
+    {
+        const size_t sb64 = 65536u;
+        const size_t sub64 = 4096u;
+        const lynx_config_t cfg64 = make_cfg(LYNX_PROFILE_TRANSPOSE_FLAT_T16, LYNX_LAYOUT_DIAGONAL_MDS, 64u, 16u, sb64);
+        AlignedBuf slab64(80u * sb64);
+        for (size_t i = 0u; i < 64u * sb64; ++i) {
+            slab64.u8()[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        }
+        const uint8_t* d64[64];
+        uint8_t* p64[16];
+        for (uint32_t i = 0u; i < 64u; ++i) d64[i] = slab64.u8() + i * sb64;
+        for (uint32_t j = 0u; j < 16u; ++j) p64[j] = slab64.u8() + (64u + j) * sb64;
+
+        const lynx_isa_t pair_isas[2] = {isas.front(), isas.back()};
+        for (int ii = 0; ii < 2; ++ii) {
+            CyclicEnginePlan pl64{};
+            CHECK_EQ(cyclic_engine_init(&pl64, &cfg64, pair_isas[ii]), LYNX_SUCCESS);
+            CHECK_EQ(cyclic_engine_encode(pl64, d64, p64, sb64, ws_buf.ptr, ws_buf.bytes), LYNX_SUCCESS);
+
+            AlignedBuf out_target(sb64);
+            AlignedBuf src_pack(80u * sb64);
+            for (uint32_t target = 0u; target < 80u; ++target) {
+                CyclicRepairPlanRequest rreq{};
+                rreq.targets = &target;
+                rreq.target_count = 1u;
+                rreq.method = LYNX_SINGLE;
+                size_t pws_b = 0u, max_ex = 0u, max_src = 0u, max_map = 0u;
+                CHECK_EQ(cyclic_engine_plan_repair_workspace_bytes(pl64, sb64, &rreq, &pws_b), LYNX_SUCCESS);
+                CHECK_EQ(cyclic_engine_plan_repair_bounds(pl64, 1u, &max_ex, &max_src, &max_map), LYNX_SUCCESS);
+                AlignedBuf pws(pws_b);
+                std::vector<lynx_range_t> ex_vec(max_ex);
+                std::vector<lynx_source_t> src_vec(max_src);
+                std::vector<lynx_piece_t> map_vec(max_map);
+                lynx_internal::io::CoalesceOutputs co{};
+                co.exact = ex_vec.data(); co.exact_cap = max_ex;
+                co.sources = src_vec.data(); co.sources_cap = max_src;
+                co.map = map_vec.data(); co.map_cap = max_map;
+                CHECK_EQ(cyclic_engine_plan_repair(pl64, sb64, &rreq, pws.ptr, pws.bytes, &co), LYNX_SUCCESS);
+
+                // Exact 8.6875 S = 139 planes, and 1 contiguous physical extent per helper!
+                CHECK_EQ(co.stats.logical_bytes, 139ULL * sub64);
+                CHECK_EQ(co.stats.physical_bytes, 139ULL * sub64);
+                CHECK_EQ(co.stats.max_helper_extents, 1u);
+                CHECK_EQ(co.source_count, 79u);
+
+                std::vector<lynx_ro_t> ro_srcs(co.source_count);
+                memset(src_pack.u8(), 0xDE, src_pack.bytes);
+                size_t pack_off = 0u;
+                for (size_t s = 0u; s < co.source_count; ++s) {
+                    const lynx_source_t& sc = co.sources[s];
+                    CHECK(sc.node != target);
+                    memcpy(src_pack.u8() + pack_off,
+                           slab64.u8() + static_cast<size_t>(sc.node) * sb64 + static_cast<size_t>(sc.off),
+                           static_cast<size_t>(sc.len));
+                    ro_srcs[s].data = src_pack.u8() + pack_off;
+                    ro_srcs[s].bytes = static_cast<size_t>(sc.len);
+                    pack_off += ((static_cast<size_t>(sc.len) + 63u) & ~size_t{63u});
+                }
+                size_t rws_b = 0u;
+                CHECK_EQ(cyclic_engine_repair_from_sources_workspace_bytes(pl64, 1u, &co, sb64, &rws_b), LYNX_SUCCESS);
+                AlignedBuf rws(rws_b);
+                memset(out_target.u8(), 0xAA, sb64);
+                uint8_t* out_ptr = out_target.u8();
+                CHECK_EQ(cyclic_engine_repair_from_sources(
+                             pl64, &target, 1u, &co, ro_srcs.data(), ro_srcs.size(),
+                             &out_ptr, sb64, false, nullptr, rws.ptr, rws.bytes),
+                         LYNX_SUCCESS);
+                CHECK_EQ(memcmp(out_target.u8(), slab64.u8() + target * sb64, sb64), 0);
+            }
+
+            // 4. Pair (cross-group 16.75S & same-group 60.625S), 16-disk MDS decode, & e=1 BDD
+            const uint32_t pair_cases[2][2] = {{3u, 20u}, {5u, 21u}};
+            const uint64_t exp_planes[2] = {268ULL, 970ULL};
+            for (int pc = 0; pc < 2; ++pc) {
+                uint64_t bytes_read = 0u;
+                size_t rws2_b = 0u;
+                CHECK_EQ(cyclic_engine_workspace_bytes(pl64, CYCLIC_OP_REPAIR, sb64, &rws2_b), LYNX_SUCCESS);
+                AlignedBuf rws2(rws2_b);
+                AlignedBuf out2(2u * sb64);
+                uint8_t* outs2[2] = {out2.u8(), out2.u8() + sb64};
+                const uint8_t* sh64[80];
+                for (uint32_t n = 0u; n < 80u; ++n) sh64[n] = slab64.u8() + n * sb64;
+                sh64[pair_cases[pc][0]] = nullptr;
+                sh64[pair_cases[pc][1]] = nullptr;
+                CHECK_EQ(cyclic_engine_repair(
+                             pl64, pair_cases[pc], 2u, sh64, outs2, sb64, false, nullptr,
+                             rws2.ptr, rws2.bytes, &bytes_read),
+                         LYNX_SUCCESS);
+                CHECK_EQ(bytes_read, exp_planes[pc] * sub64);
+                CHECK_EQ(memcmp(outs2[0], slab64.u8() + pair_cases[pc][0] * sb64, sb64), 0);
+                CHECK_EQ(memcmp(outs2[1], slab64.u8() + pair_cases[pc][1] * sb64, sb64), 0);
+            }
+
+            // 16-disk mixed data+parity full erasure decode
+            const uint32_t er16[16] = {0u, 3u, 15u, 16u, 19u, 31u, 33u, 47u, 48u, 52u, 63u, 64u, 67u, 71u, 75u, 79u};
+            AlignedBuf dec_slab(80u * sb64);
+            memcpy(dec_slab.u8(), slab64.u8(), 80u * sb64);
+            uint8_t* dec_ptrs[80];
+            for (uint32_t n = 0u; n < 80u; ++n) dec_ptrs[n] = dec_slab.u8() + n * sb64;
+            for (uint32_t e = 0u; e < 16u; ++e) memset(dec_ptrs[er16[e]], 0xEE, sb64);
+            size_t dws_b = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl64, CYCLIC_OP_DECODE_ERASURES, sb64, &dws_b), LYNX_SUCCESS);
+            AlignedBuf dws(dws_b);
+            uint32_t err_cnt = 99u;
+            CHECK_EQ(cyclic_engine_decode(
+                         pl64, dec_ptrs, er16, 16u, sb64, LYNX_EC_BOUNDED_DISTANCE, false, nullptr,
+                         dws.ptr, dws.bytes, nullptr, &err_cnt),
+                     LYNX_SUCCESS);
+            CHECK_EQ(err_cnt, 0u);
+            CHECK_EQ(memcmp(dec_slab.u8(), slab64.u8(), 80u * sb64), 0);
+
+            // e = 1 silent corruption BDD on both a data node (29) and a parity node (70)
+            const uint32_t bad_nodes[2] = {29u, 70u};
+            size_t bdd_ws_b = 0u;
+            CHECK_EQ(cyclic_engine_workspace_bytes(pl64, CYCLIC_OP_DECODE_BDD, sb64, &bdd_ws_b), LYNX_SUCCESS);
+            AlignedBuf bdd_ws(bdd_ws_b);
+            for (int bi = 0; bi < 2; ++bi) {
+                const uint32_t bnd = bad_nodes[bi];
+                dec_ptrs[bnd][1234u] ^= 0x5Au;
+                dec_ptrs[bnd][45000u] ^= 0xC3u;
+                uint32_t found_pos = 999u, found_cnt = 0u;
+                CHECK_EQ(cyclic_engine_decode(
+                             pl64, dec_ptrs, nullptr, 0u, sb64, LYNX_EC_BOUNDED_DISTANCE, true, nullptr,
+                             bdd_ws.ptr, bdd_ws.bytes, &found_pos, &found_cnt),
+                         LYNX_SUCCESS);
+                CHECK_EQ(found_cnt, 1u);
+                CHECK_EQ(found_pos, bnd);
+                CHECK_EQ(memcmp(dec_ptrs[bnd], slab64.u8() + bnd * sb64, sb64), 0);
+            }
+        }
+    }
+
+    printf("  PASS: Diagonal-MDS Flat-T16 (LX-ALG-R4-03) bijection, all-ISA parity, 80/80 8.6875S repair & BDD verified.\n");
+}
+
 } // namespace
 
 int main() {
@@ -1894,6 +2151,7 @@ int main() {
     test_edge_and_hygiene_guards();
     test_cycle1_regressions_and_ws_contracts(isas);
     test_cycle2_optimizations_and_edge_cases(isas);
+    test_diagonal_mds_t16_r4(isas);
 
     if (g_failures != 0) {
         fprintf(stderr, "test_cyclic_c1: FAILED with %d error(s)\n", g_failures);

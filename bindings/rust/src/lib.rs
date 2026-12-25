@@ -84,6 +84,7 @@ impl Layout {
     pub const LINEAR: Self = Self(sys::LYNX_LAYOUT_LINEAR);
     pub const SHARED_ROTATE: Self = Self(sys::LYNX_LAYOUT_SHARED_ROTATE);
     pub const CIRCULAR_INTERLEAVED: Self = Self(sys::LYNX_LAYOUT_CIRCULAR_INTERLEAVED);
+    pub const DIAGONAL_MDS: Self = Self(sys::LYNX_LAYOUT_DIAGONAL_MDS);
 }
 
 #[must_use]
@@ -141,6 +142,50 @@ pub const fn flat_t16_logical_to_physical_slot(logical_node: u32, stripe_id: u64
 #[must_use]
 pub const fn flat_t16_physical_to_logical_slot(physical_slot: u32, stripe_id: u64) -> Option<u32> {
     flat_t16_logical_to_physical_slot(physical_slot, stripe_id)
+}
+
+#[must_use]
+pub const fn flat_t16_diagonal_logical_to_physical_sector(
+    node: u32,
+    total_sectors: u64,
+    logical_plane: u32,
+    plane_sector: u64,
+) -> Option<u64> {
+    if node >= 80 || logical_plane >= 16 || total_sectors < 16 || (total_sectors & 15) != 0 {
+        return None;
+    }
+    let l_sec = total_sectors >> 4;
+    if plane_sector >= l_sec {
+        return None;
+    }
+    let a = if node < 64 { 1u64 + ((node >> 4) as u64) } else { 0u64 };
+    let g = ((node & 15) as u64) ^ (logical_plane as u64);
+    let delta = (a * l_sec) / 5;
+    let pu = if plane_sector + delta >= l_sec {
+        plane_sector + delta - l_sec
+    } else {
+        plane_sector + delta
+    };
+    Some(g * l_sec + pu)
+}
+
+#[must_use]
+pub const fn flat_t16_diagonal_physical_to_logical_sector(
+    node: u32,
+    total_sectors: u64,
+    physical_sector: u64,
+) -> Option<(u32, u64)> {
+    if node >= 80 || total_sectors < 16 || (total_sectors & 15) != 0 || physical_sector >= total_sectors {
+        return None;
+    }
+    let l_sec = total_sectors >> 4;
+    let a = if node < 64 { 1u64 + ((node >> 4) as u64) } else { 0u64 };
+    let g = node & 15;
+    let slot = (physical_sector / l_sec) as u32;
+    let pu = physical_sector % l_sec;
+    let delta = (a * l_sec) / 5;
+    let sector = if pu >= delta { pu - delta } else { pu + l_sec - delta };
+    Some((slot ^ g, sector))
 }
 
 /// CPU ISA execution tier.
@@ -352,6 +397,9 @@ impl Config {
     }
     pub const fn wide16(bytes: u64) -> Self {
         Self::geometry(Profile::TRANSPOSE_FLAT_T16, 64, 0, 16, bytes)
+    }
+    pub const fn wide16_diagonal(bytes: u64) -> Self {
+        Self::geometry(Profile::TRANSPOSE_FLAT_T16, 64, 0, 16, bytes).with_layout(Layout::DIAGONAL_MDS)
     }
     pub const fn lrc_mr(k: u32, groups: u32, globals: u32, bytes: u64) -> Self {
         Self::geometry(Profile::LRC_MR_SUMRANK, k, groups, globals, bytes)
@@ -2039,6 +2087,46 @@ mod tests {
             let slot = flat_t16_logical_to_physical_slot(i, 11).unwrap();
             assert_eq!(flat_t16_physical_to_logical_slot(slot, 11), Some(i));
         }
+    }
+
+    #[test]
+    fn diagonal_mds_bijection_and_wide16_repair() {
+        for l in [1u64, 4, 16] {
+            let tot = 16 * l;
+            for nd in [0u32, 7, 23, 63, 64, 79] {
+                for t in 0..16u32 {
+                    for u in 0..l {
+                        let ps = flat_t16_diagonal_logical_to_physical_sector(nd, tot, t, u).unwrap();
+                        assert_eq!(
+                            flat_t16_diagonal_physical_to_logical_sector(nd, tot, ps),
+                            Some((t, u))
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(flat_t16_diagonal_logical_to_physical_sector(80, 64, 0, 0), None);
+        assert_eq!(flat_t16_diagonal_physical_to_logical_sector(0, 64, 64), None);
+
+        let size = 65536usize;
+        let plan = Plan::new(&Config::wide16_diagonal(size as u64), Isa::Auto).unwrap();
+        let mut shards: Vec<_> = (0..80).map(|i| fill_pattern(i + 1, size)).collect();
+        let (data, parity) = shards.split_at_mut(64);
+        let data_refs: Vec<&[u8]> = data.iter().map(|s| s.as_slice()).collect();
+        let mut par_refs: Vec<&mut [u8]> = parity.iter_mut().map(|s| s.as_mut_slice()).collect();
+        let mut ws = Workspace::new();
+        plan.encode(&data_refs, &mut par_refs, &mut ws).unwrap();
+
+        let all_refs: Vec<&[u8]> = shards.iter().map(|s| s.as_slice()).collect();
+        plan.verify(&all_refs, None, &mut ws).unwrap();
+
+        let req = RepairRequest::new(&[13], &[13]).unwrap();
+        let sched = plan.prepare_repair(&req, ReadPolicy::Device(4096)).unwrap();
+        assert_eq!(sched.logical_bytes(), ((139 * size) / 16) as u64);
+        assert_eq!(sched.sources().len(), 79);
+        let mut recovered = vec![vec![0u8; size]];
+        sched.repair_shards(&all_refs, &mut recovered, &mut ws).unwrap();
+        assert_eq!(recovered[0], shards[13]);
     }
 
     #[test]

@@ -6,6 +6,7 @@ lynx_add_sources(ISA BASELINE
     src/profiles/cyclic/cyclic_gf.cpp
     src/profiles/cyclic/transpose_flat_t16.cpp
     src/profiles/cyclic/cyclic_simd_t16.cpp
+    src/profiles/cyclic/diagonal_mds_t16.cpp
     src/profiles/cyclic/cyclic_engine.cpp
 )
 

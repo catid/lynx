@@ -309,11 +309,15 @@ LynxResult t16_validate_config(lynx_profile_t profile,
         return LYNX_INVALID_GEOMETRY;
     }
     if (layout != static_cast<LynxLayout>(LYNX_LAYOUT_AUTO) &&
-        layout != static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR)) {
+        layout != static_cast<LynxLayout>(LYNX_LAYOUT_LINEAR) &&
+        layout != static_cast<LynxLayout>(LYNX_LAYOUT_DIAGONAL_MDS)) {
         return LYNX_UNSUPPORTED;
     }
     if (shard_bytes != 0u) {
-        if (shard_bytes < 1024u || (shard_bytes % 1024u) != 0u) {
+        const uint64_t grid = (layout == static_cast<LynxLayout>(LYNX_LAYOUT_DIAGONAL_MDS))
+                                  ? 65536u
+                                  : 1024u;
+        if (shard_bytes < grid || (shard_bytes % grid) != 0u) {
             return LYNX_INVALID_SIZE;
         }
     }

@@ -24,12 +24,15 @@ export const LynxLayout: Readonly<{
   LINEAR: 1;
   SHARED_ROTATE: 7;
   CIRCULAR_INTERLEAVED: 8;
+  DIAGONAL_MDS: 9;
 }>;
 
 export function lrcLogicalToRingSlot(k: number, l: number, r: number, logicalNode: number): number;
 export function lrcRingSlotToLogical(k: number, l: number, r: number, ringSlot: number): number;
 export function flatT16LogicalToPhysicalSlot(logicalNode: number, stripeId: number | bigint): number;
 export function flatT16PhysicalToLogicalSlot(physicalSlot: number, stripeId: number | bigint): number;
+export function flatT16DiagonalLogicalToPhysicalSector(node: number, totalSectors: number, logicalPlane: number, planeSector: number): number;
+export function flatT16DiagonalPhysicalToLogicalSector(node: number, totalSectors: number, physicalSector: number): { plane: number; sector: number } | null;
 
 export const LynxIsa: Readonly<{
   AUTO: 0;

@@ -21,6 +21,7 @@
 #include "profiles/clay/clay_engine.hpp"
 #include "profiles/clay_r6/clay_r6_engine.hpp"
 #include "profiles/cyclic/cyclic_engine.hpp"
+#include "profiles/cyclic/diagonal_mds_t16.hpp"
 #include "profiles/lrc/lrc_arena.hpp"
 
 #include <bit>
@@ -418,12 +419,19 @@ bool schedule_is_valid(const lynx_schedule_t* sched) noexcept {
     if (sched == nullptr || sched->magic != kLynxIoPlanMagic) {
         return false;
     }
+    const bool is_diag_burst =
+        (sched->reserved0 == lynx::cyclic::detail::kT16DiagBurstProvenance);
+    const bool out_cnt_ok = is_diag_burst
+        ? (sched->info.output_count >= 1u &&
+           sched->info.outputs != nullptr &&
+           sched->info.output_nodes != nullptr)
+        : (sched->info.output_count == static_cast<std::size_t>(sched->wanted_count));
     if (sched->total_storage_bytes < sizeof(lynx_schedule_t) ||
         sched->n == 0u || sched->n > LYNX_MAX_NODES ||
         sched->shard_bytes == 0u || sched->shard_bytes > static_cast<uint64_t>(SIZE_MAX) ||
         sched->repair_erased_count == 0u || sched->repair_erased_count > sched->n ||
         sched->wanted_count == 0u || sched->wanted_count > sched->repair_erased_count ||
-        sched->info.output_count != static_cast<std::size_t>(sched->wanted_count) ||
+        !out_cnt_ok ||
         (sched->engine_prepared_bytes > 0u && sched->engine_prepared == nullptr)) {
         return false;
     }
@@ -1680,6 +1688,123 @@ void scatter_outputs(
     }
 }
 
+LynxResult prepare_variable_outputs(
+    const lynx_out_t*   out,
+    const lynx_range_t* out_specs,
+    std::size_t         slot_count,
+    bool                force_stage,
+    BumpArena&          arena,
+    uint8_t**           out_ptrs,
+    uint8_t*            slot_staged) noexcept {
+    if (out->flags != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
+    if (out->pieces == nullptr) {
+        if (out->count != slot_count) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        for (std::size_t s = 0u; s < slot_count; ++s) {
+            const uint64_t spec_len = out_specs[s].len;
+            if (spec_len > static_cast<uint64_t>(SIZE_MAX)) {
+                return LYNX_OVERFLOW;
+            }
+            const std::size_t slen = static_cast<std::size_t>(spec_len);
+            const lynx_rw_t& b = out->buffers[s];
+            if (b.bytes != slen) {
+                return LYNX_INVALID_SIZE;
+            }
+            if (b.bytes > 0u && b.data == nullptr) {
+                return LYNX_INVALID_ARGUMENT;
+            }
+            if (force_stage) {
+                uint8_t* st = bump_alloc(arena, slen);
+                if (st == nullptr) {
+                    return LYNX_WORKSPACE_TOO_SMALL;
+                }
+                out_ptrs[s]    = st;
+                slot_staged[s] = 1u;
+            } else {
+                out_ptrs[s]    = static_cast<uint8_t*>(b.data);
+                slot_staged[s] = 0u;
+            }
+        }
+        return LYNX_SUCCESS;
+    }
+
+    const std::size_t pc_cnt = out->piece_count;
+    for (std::size_t i = 0u; i < pc_cnt; ++i) {
+        const lynx_piece_t& pc = out->pieces[i];
+        if (pc.slot >= slot_count || pc.buffer == LYNX_ZERO || pc.buffer >= out->count || pc.len == 0u) {
+            return LYNX_BAD_SLICE;
+        }
+        const uint64_t slen = out_specs[pc.slot].len;
+        if (pc.slot_off > slen || pc.len > slen - pc.slot_off) {
+            return LYNX_BAD_SLICE;
+        }
+        const lynx_rw_t& b = out->buffers[pc.buffer];
+        if (pc.buffer_off > static_cast<uint64_t>(b.bytes) ||
+            pc.len > static_cast<uint64_t>(b.bytes) - pc.buffer_off ||
+            b.data == nullptr) {
+            return LYNX_BAD_SLICE;
+        }
+    }
+
+    const auto* pieces = out->pieces;
+    LynxResult rc = order_pieces(pieces, pc_cnt, arena);
+    if (rc != LYNX_SUCCESS) return rc;
+    std::size_t next = 0u;
+    for (std::size_t s = 0u; s < slot_count; ++s) {
+        const uint64_t spec_len = out_specs[s].len;
+        if (spec_len > static_cast<uint64_t>(SIZE_MAX)) {
+            return LYNX_OVERFLOW;
+        }
+        const std::size_t slen = static_cast<std::size_t>(spec_len);
+        const std::size_t first = next;
+        rc = take_slot(pieces, pc_cnt, s, spec_len, false, next);
+        if (rc != LYNX_SUCCESS) return rc;
+        if (!force_stage && next == first + 1u) {
+            const auto& pc = pieces[first];
+            out_ptrs[s]    = static_cast<uint8_t*>(out->buffers[pc.buffer].data) + pc.buffer_off;
+            slot_staged[s] = 0u;
+            continue;
+        }
+        uint8_t* st = bump_alloc(arena, slen);
+        if (!st) return LYNX_WORKSPACE_TOO_SMALL;
+        out_ptrs[s]    = st;
+        slot_staged[s] = 1u;
+    }
+    return next == pc_cnt ? LYNX_SUCCESS : LYNX_BAD_SLICE;
+}
+
+void scatter_variable_outputs(
+    const lynx_out_t*   out,
+    const lynx_range_t* out_specs,
+    std::size_t         slot_count,
+    uint8_t* const*     staged_ptrs,
+    const uint8_t*      slot_staged) noexcept {
+    if (out->pieces == nullptr) {
+        for (std::size_t s = 0u; s < slot_count; ++s) {
+            if (slot_staged[s] == 0u) {
+                continue;
+            }
+            if (out->buffers[s].data != staged_ptrs[s]) {
+                std::memcpy(out->buffers[s].data, staged_ptrs[s], static_cast<std::size_t>(out_specs[s].len));
+            }
+        }
+        return;
+    }
+    for (std::size_t k = 0u; k < out->piece_count; ++k) {
+        const lynx_piece_t& pc = out->pieces[k];
+        if (slot_staged[pc.slot] == 0u) {
+            continue;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(out->buffers[pc.buffer].data) +
+                       static_cast<std::size_t>(pc.buffer_off);
+        const uint8_t* src = staged_ptrs[pc.slot] + static_cast<std::size_t>(pc.slot_off);
+        std::memcpy(dst, src, static_cast<std::size_t>(pc.len));
+    }
+}
+
 /* ========================================================================== */
 /* Schedule Storage Sizing & Canonical Recipe / Binding Hashing               */
 /* ========================================================================== */
@@ -1695,9 +1820,9 @@ bool calc_io_plan_storage_bytes(
     std::size_t hdr_a = 0u;
     std::size_t reg_raw = 0u, reg_a = 0u;
     std::size_t ex_raw = 0u, ex_a = 0u;
-    std::size_t src_raw = 0u, src_a = 0u, nodes_a = 0u;
+    std::size_t src_raw = 0u, src_a = 0u, nodes_raw = 0u, nodes_a = 0u;
     std::size_t map_raw = 0u, map_a = 0u;
-    std::size_t out_raw = 0u, out_a = 0u;
+    std::size_t out_raw = 0u, out_a = 0u, out_nodes_raw = 0u, out_nodes_a = 0u;
     std::size_t eng_a = 0u;
     if (!checked_align64_sz(sizeof(lynx_schedule_t), &hdr_a) ||
         !checked_mul_sz(region_count, sizeof(lynx_region_t), &reg_raw) ||
@@ -1706,11 +1831,14 @@ bool calc_io_plan_storage_bytes(
         !checked_align64_sz(ex_raw, &ex_a) ||
         !checked_mul_sz(source_count, sizeof(lynx_source_t), &src_raw) ||
         !checked_align64_sz(src_raw, &src_a) ||
-        !checked_align64_sz(source_count * sizeof(uint32_t), &nodes_a) ||
+        !checked_mul_sz(source_count, sizeof(uint32_t), &nodes_raw) ||
+        !checked_align64_sz(nodes_raw, &nodes_a) ||
         !checked_mul_sz(map_count, sizeof(lynx_piece_t), &map_raw) ||
         !checked_align64_sz(map_raw, &map_a) ||
         !checked_mul_sz(output_count, sizeof(lynx_range_t), &out_raw) ||
         !checked_align64_sz(out_raw, &out_a) ||
+        !checked_mul_sz(output_count, sizeof(uint32_t), &out_nodes_raw) ||
+        !checked_align64_sz(out_nodes_raw, &out_nodes_a) ||
         !checked_align64_sz(extra_engine_bytes, &eng_a)) {
         return false;
     }
@@ -1721,6 +1849,7 @@ bool calc_io_plan_storage_bytes(
         !checked_add_sz(total, nodes_a, &total) ||
         !checked_add_sz(total, map_a, &total) ||
         !checked_add_sz(total, out_a, &total) ||
+        !checked_add_sz(total, out_nodes_a, &total) ||
         !checked_add_sz(total, eng_a, &total)) {
         return false;
     }
@@ -1979,7 +2108,11 @@ LynxResult materialize_io_plan(
     const lynx_hash_t*                        reuse_recipe_hash,
     ScheduleBuild*                             build,
     std::size_t                               exact_storage_bytes,
-    uint32_t                                  provenance_tag = 0u) noexcept {
+    uint32_t                                  provenance_tag = 0u,
+    const lynx_range_t*                       custom_outputs = nullptr,
+    std::size_t                               custom_output_count = 0u,
+    const void*                               custom_eng_prep = nullptr,
+    std::size_t                               custom_eng_prep_bytes = 0u) noexcept {
     BumpArena st_arena = make_bump_arena(build->storage.data, build->storage.bytes);
     void* hdr_raw = bump_alloc_zero(st_arena, sizeof(lynx_schedule_t));
     if (hdr_raw == nullptr) {
@@ -2043,21 +2176,45 @@ LynxResult materialize_io_plan(
             std::memcpy(raw, co.map, co.map_count * sizeof(lynx_piece_t)));
     }
 
+    const std::size_t eff_out_cnt =
+        (custom_outputs != nullptr) ? custom_output_count : static_cast<std::size_t>(wanted_count);
     auto* dst_outputs = static_cast<lynx_range_t*>(
-        bump_alloc_zero(st_arena, static_cast<std::size_t>(wanted_count) * sizeof(lynx_range_t)));
-    if (dst_outputs == nullptr) {
+        bump_alloc_zero(st_arena, eff_out_cnt * sizeof(lynx_range_t)));
+    if (eff_out_cnt > 0u && dst_outputs == nullptr) {
         return LYNX_STORAGE_TOO_SMALL;
     }
-    for (uint32_t i = 0u; i < wanted_count; ++i) {
-        dst_outputs[i].node = sched->wanted_nodes[i];
-        dst_outputs[i].role = LYNX_STORED;
-        dst_outputs[i].off  = 0u;
-        dst_outputs[i].len  = plan->shard_bytes;
+    uint32_t* dst_output_nodes = sched->wanted_nodes;
+    if (custom_outputs != nullptr) {
+        if (eff_out_cnt > 0u) {
+            std::memcpy(dst_outputs, custom_outputs, eff_out_cnt * sizeof(lynx_range_t));
+        }
+        dst_output_nodes = static_cast<uint32_t*>(
+            bump_alloc_pod(st_arena, eff_out_cnt * sizeof(uint32_t)));
+        if (eff_out_cnt > 0u && dst_output_nodes == nullptr) {
+            return LYNX_STORAGE_TOO_SMALL;
+        }
+        for (std::size_t i = 0u; i < eff_out_cnt; ++i) {
+            dst_output_nodes[i] = dst_outputs[i].node;
+        }
+    } else {
+        for (uint32_t i = 0u; i < wanted_count; ++i) {
+            dst_outputs[i].node = sched->wanted_nodes[i];
+            dst_outputs[i].role = LYNX_STORED;
+            dst_outputs[i].off  = 0u;
+            dst_outputs[i].len  = plan->shard_bytes;
+        }
     }
 
     void* dst_eng_prep = nullptr;
     std::size_t dst_eng_prep_bytes = 0u;
-    if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
+    if (custom_eng_prep != nullptr && custom_eng_prep_bytes > 0u) {
+        dst_eng_prep_bytes = custom_eng_prep_bytes;
+        dst_eng_prep = bump_alloc_pod(st_arena, dst_eng_prep_bytes);
+        if (dst_eng_prep == nullptr) {
+            return LYNX_STORAGE_TOO_SMALL;
+        }
+        std::memcpy(dst_eng_prep, custom_eng_prep, dst_eng_prep_bytes);
+    } else if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
         dst_eng_prep_bytes = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
             &as_clay_r6_plan(plan)->engine, repair_erased_count);
         if (dst_eng_prep_bytes == 0u) {
@@ -2172,7 +2329,7 @@ LynxResult materialize_io_plan(
     info.method             = resolved_method;
     info.objective          = request.objective;
     info.max_helpers        = request.max_helpers;
-    info.output_nodes       = sched->wanted_nodes;
+    info.output_nodes       = dst_output_nodes;
     info.source_nodes       = source_nodes;
     info.helper_count       = co.stats.helper_count;
     info.read_count         = co.stats.read_count;
@@ -2181,11 +2338,13 @@ LynxResult materialize_io_plan(
     info.cached_bytes       = co.stats.cached_bytes;
     info.physical_bytes     = co.stats.physical_bytes;
     info.overread_bytes     = co.stats.overread_bytes;
-    if (wanted_count > 0u &&
-        static_cast<uint64_t>(wanted_count) > UINT64_MAX / plan->shard_bytes) {
-        return LYNX_OVERFLOW;
+    uint64_t out_bytes_sum = 0u;
+    for (std::size_t i = 0u; i < eff_out_cnt; ++i) {
+        if (!checked_add_u64(out_bytes_sum, dst_outputs[i].len, &out_bytes_sum)) {
+            return LYNX_OVERFLOW;
+        }
     }
-    info.output_bytes       = static_cast<uint64_t>(wanted_count) * plan->shard_bytes;
+    info.output_bytes       = out_bytes_sum;
     info.max_helper_bytes   = co.stats.max_helper_bytes;
     info.max_helper_extents = co.stats.max_helper_extents;
     info.trust              = request.trust;
@@ -2198,7 +2357,7 @@ LynxResult materialize_io_plan(
     info.map                = dst_map;
     info.map_count          = co.map_count;
     info.outputs            = dst_outputs;
-    info.output_count       = wanted_count;
+    info.output_count       = eff_out_cnt;
     info.wire_hash          = plan->info.wire_hash;
 
     if (reuse_recipe_hash != nullptr) {
@@ -2207,7 +2366,7 @@ LynxResult materialize_io_plan(
         compute_recipe_hash(
             plan->info.wire_hash, LYNX_OP_REPAIR, resolved_method, request,
             sched->repair_erased, repair_erased_count,
-            dst_exact, co.exact_count, dst_outputs, wanted_count, &info.recipe_hash);
+            dst_exact, co.exact_count, dst_outputs, eff_out_cnt, &info.recipe_hash);
     }
     compute_binding_hash(
         info.recipe_hash, dst_regions, region_count,
@@ -2339,7 +2498,7 @@ LynxResult execute_repair_core(
     if (exec->auth) {
         const std::size_t extra = with_helpers ? schedule->info.exact_count : 0u;
         if ((!with_helpers && exec->auth->scheme != LYNX_LEAF_SHA256) ||
-            !exec->auth->leaves || exec->auth->leaf_count != extra + schedule->wanted_count)
+            !exec->auth->leaves || exec->auth->leaf_count != extra + schedule->info.output_count)
             return LYNX_INVALID_ARGUMENT;
         if (with_helpers) {
             helpers = targets = *exec->auth;
@@ -2606,6 +2765,91 @@ LynxResult execute_repair_core(
             if (rc == LYNX_SUCCESS && matched != mapped.piece_count) rc = LYNX_BAD_SLICE;
         }
         if (rc != LYNX_SUCCESS) return record_repair_diag(exec, rc);
+    }
+
+    /* Diagonal-MDS 4 KiB sector-burst repair execution path (variable-length sector extents). */
+    if (schedule->reserved0 == lynx::cyclic::detail::kT16DiagBurstProvenance) {
+        if (plan->profile != LYNX_PROFILE_TRANSPOSE_FLAT_T16 ||
+            plan->layout != LYNX_LAYOUT_DIAGONAL_MDS ||
+            schedule->engine_prepared == nullptr) {
+            return record_repair_diag(exec, LYNX_BAD_STATE);
+        }
+        const std::size_t   out_cnt   = schedule->info.output_count;
+        const lynx_range_t* out_specs = schedule->info.outputs;
+        const bool          stage_out = (exec->auth != nullptr);
+
+        auto* out_ptrs = static_cast<uint8_t**>(
+            bump_alloc_pod(arena, out_cnt * sizeof(uint8_t*)));
+        auto* out_staged = static_cast<uint8_t*>(
+            bump_alloc_pod(arena, out_cnt * sizeof(uint8_t)));
+        lynx_ro_t* burst_staged_ro = nullptr;
+        if (stage_out && out_cnt > 0u) {
+            burst_staged_ro = static_cast<lynx_ro_t*>(
+                bump_alloc_pod(arena, out_cnt * sizeof(lynx_ro_t)));
+        }
+        if (out_cnt > 0u &&
+            (out_ptrs == nullptr || out_staged == nullptr || (stage_out && burst_staged_ro == nullptr))) {
+            return record_repair_diag(exec, LYNX_WORKSPACE_TOO_SMALL);
+        }
+        rc = prepare_variable_outputs(
+            out, out_specs, out_cnt, stage_out, arena, out_ptrs, out_staged);
+        if (rc != LYNX_SUCCESS) {
+            return record_repair_diag(exec, rc);
+        }
+
+        void* sub_ws = nullptr;
+        std::size_t sub_ws_bytes = 0u;
+        bump_remaining(arena, &sub_ws, &sub_ws_bytes);
+        if (sub_ws == nullptr) {
+            return record_repair_diag(exec, LYNX_WORKSPACE_TOO_SMALL);
+        }
+
+        LynxResult run_rc = lynx::cyclic::detail::t16_diag_execute_burst_repair_mt(
+            as_cyclic_plan(plan)->engine.impl.t16,
+            *plan->kt,
+            schedule->engine_prepared,
+            schedule->engine_prepared_bytes,
+            &co_view,
+            in_ro,
+            expected_in_slots,
+            out_specs,
+            out_cnt,
+            out_ptrs,
+            exec,
+            sub_ws,
+            sub_ws_bytes);
+
+        if (run_rc == LYNX_SUCCESS && target_auth != nullptr) {
+            for (std::size_t i = 0u; i < out_cnt; ++i) {
+                burst_staged_ro[i].data  = out_ptrs[i];
+                burst_staged_ro[i].bytes = static_cast<std::size_t>(out_specs[i].len);
+            }
+            const lynx_isa_t auth_isa =
+                (plan->isa != LYNX_ISA_SCALAR &&
+                 plan->isa == lynx_internal::active_kernel_table().isa)
+                    ? static_cast<lynx_isa_t>(LYNX_ISA_AUTO)
+                    : plan->isa;
+            lynx_integrity_t batch_auth = *target_auth;
+            for (std::size_t i = 0u; i < out_cnt;) {
+                std::size_t end = i + 1u;
+                while (end < out_cnt && burst_staged_ro[end].bytes == burst_staged_ro[i].bytes) {
+                    ++end;
+                }
+                batch_auth.leaf_count = end - i;
+                run_rc = lynx_internal::integrity::verify_leaf_digests_for_isa(
+                    plan->info.wire_hash, &batch_auth, out_specs + i, burst_staged_ro + i, end - i, auth_isa);
+                if (run_rc != LYNX_SUCCESS) {
+                    break;
+                }
+                batch_auth.leaves += (end - i);
+                i = end;
+            }
+        }
+
+        if (run_rc == LYNX_SUCCESS) {
+            scatter_variable_outputs(out, out_specs, out_cnt, out_ptrs, out_staged);
+        }
+        return record_repair_diag(exec, run_rc);
     }
 
     /* Prepare caller output targets (stage if LRC + auth, or strict_subset + auth, or multi-piece). */
@@ -3882,6 +4126,9 @@ LYNX_API LynxResult LYNX_CALL lynx_plane_info(
         if (plan->family == LYNX_CODE_CLAY) {
             rc = lynx_clay::clay_layout_plane_slot(as_clay_plan(plan)->engine.base.geom, node, plane, &slot);
             if (rc != LYNX_SUCCESS) return rc;
+        } else if (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 &&
+                   plan->layout == LYNX_LAYOUT_DIAGONAL_MDS) {
+            slot = plane ^ lynx::cyclic::t16_ext_group(node);
         }
         extent.offset = slot * plan->subpacket_bytes;
         extent.length = plan->subpacket_bytes;
@@ -4152,14 +4399,34 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
                 source_b = logical_b;
             }
 
+            const bool is_diag_burst_sched =
+                (schedule != nullptr &&
+                 schedule->reserved0 == lynx::cyclic::detail::kT16DiagBurstProvenance);
+
             /* Staging for targets + multi-piece/split input stitching + shared LYNX_ZERO + identity map. */
             std::size_t tgt_stage = 0u;
             std::size_t in_meta_b = 0u;
             std::size_t id_map_b  = 0u;
             std::size_t in_stitch = 0u;
             std::size_t slot_pad  = 0u;
-            if (!checked_mul_sz(static_cast<std::size_t>(rep_cnt), shard_a64, &tgt_stage) ||
-                !checked_mul_sz(max_in, sizeof(std::size_t) + sizeof(lynx_ro_t), &in_meta_b) ||
+            if (is_diag_burst_sched) {
+                for (std::size_t o = 0u; o < schedule->info.output_count; ++o) {
+                    const uint64_t olen = schedule->info.outputs[o].len;
+                    if (olen > static_cast<uint64_t>(SIZE_MAX)) {
+                        return LYNX_OVERFLOW;
+                    }
+                    std::size_t oa64 = 0u;
+                    if (!checked_align64_sz(static_cast<std::size_t>(olen), &oa64) ||
+                        !checked_add_sz(tgt_stage, oa64, &tgt_stage)) {
+                        return LYNX_OVERFLOW;
+                    }
+                }
+            } else {
+                if (!checked_mul_sz(static_cast<std::size_t>(rep_cnt), shard_a64, &tgt_stage)) {
+                    return LYNX_OVERFLOW;
+                }
+            }
+            if (!checked_mul_sz(max_in, sizeof(std::size_t) + sizeof(lynx_ro_t), &in_meta_b) ||
                 !checked_mul_sz(ex_cnt, sizeof(lynx_source_t) + sizeof(lynx_piece_t), &id_map_b) ||
                 !checked_mul_sz(max_in, 64u, &slot_pad) ||
                 !checked_add_sz(source_b, max_slot_a64, &in_stitch) ||
@@ -4178,15 +4445,64 @@ LYNX_API LynxResult LYNX_CALL lynx_requirements(
             if (!checked_add_sz(tgt_stage, in_stage_need, &staging)) {
                 return LYNX_OVERFLOW;
             }
-            std::size_t rep_meta = 0u;
-            if (!checked_align64_sz(static_cast<std::size_t>(rep_cnt) * 57u + 320u, &rep_meta) ||
+            const std::size_t meta_slots = is_diag_burst_sched
+                ? schedule->info.output_count
+                : static_cast<std::size_t>(rep_cnt);
+            std::size_t rep_meta = 0u, rep_meta_raw = 0u;
+            if (!checked_mul_sz(meta_slots, 64u, &rep_meta_raw) ||
+                !checked_add_sz(rep_meta_raw, 512u, &rep_meta_raw) ||
+                !checked_align64_sz(rep_meta_raw, &rep_meta) ||
                 !checked_add_sz(in_meta_b, id_map_b, &extra) ||
                 !checked_add_sz(extra, rep_meta, &extra) ||
                 !checked_add_sz(extra, 1024u, &extra)) {
                 return LYNX_OVERFLOW;
             }
 
-            if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
+            if (is_diag_burst_sched) {
+                const LynxResult drc = lynx::cyclic::detail::t16_diag_burst_exec_workspace_bytes(
+                    plan->shard_bytes,
+                    schedule->engine_prepared,
+                    schedule->engine_prepared_bytes,
+                    ex_cnt,
+                    workers,
+                    &eng_ws);
+                if (drc != LYNX_SUCCESS) {
+                    return drc;
+                }
+                /* Only multi-piece or LYNX_ZERO exact ranges need assembly scratch; 1:1 slices are zero-copy! */
+                std::size_t asm_need = 0u;
+                std::size_t mi = 0u;
+                const std::size_t map_cnt = schedule->info.map_count;
+                for (std::size_t e = 0u; e < ex_cnt; ++e) {
+                    std::size_t cnt = 0u;
+                    bool has_zero = false;
+                    while (mi < map_cnt && schedule->info.map[mi].slot == e) {
+                        if (schedule->info.map[mi].buffer == LYNX_ZERO) {
+                            has_zero = true;
+                        }
+                        ++cnt;
+                        ++mi;
+                    }
+                    if (cnt != 1u || has_zero) {
+                        std::size_t ea64 = 0u;
+                        if (!checked_align64_sz(static_cast<std::size_t>(schedule->info.exact[e].len), &ea64) ||
+                            !checked_add_sz(asm_need, ea64, &asm_need)) {
+                            return LYNX_OVERFLOW;
+                        }
+                    }
+                }
+                if (mi != map_cnt) {
+                    /* Unsorted map fallback: conservatively reserve logical_b + ex_cnt * 64. */
+                    std::size_t ex_pad = 0u;
+                    if (!checked_mul_sz(ex_cnt, 64u, &ex_pad) ||
+                        !checked_add_sz(logical_b, ex_pad, &asm_need)) {
+                        return LYNX_OVERFLOW;
+                    }
+                }
+                if (!checked_add_sz(eng_ws, asm_need, &eng_ws)) {
+                    return LYNX_OVERFLOW;
+                }
+            } else if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
                 eng_ws = lynx_clay_r6::clay_r6_engine_coalesced_repair_workspace_bytes(
                     &as_clay_r6_plan(plan)->engine, rep_cnt, true, workers);
                 if (eng_ws == 0u) return LYNX_OVERFLOW;
@@ -4609,8 +4925,15 @@ static LynxResult prepare_schedule(
         return LYNX_UNSUPPORTED;
     }
 
+    const bool is_diag_burst =
+        (plan->profile == LYNX_PROFILE_TRANSPOSE_FLAT_T16 &&
+         plan->layout == LYNX_LAYOUT_DIAGONAL_MDS &&
+         lynx::cyclic::detail::t16_diag_has_unavailable_resident(
+             request->unavailable, plan->n, limits));
+
     /* MDS / LRC hard erasure-count capacity checks (allow LRC local subsets when unavail_cnt > l + r). */
-    if ((plan->family == LYNX_CODE_CLAY || plan->family == LYNX_CODE_WIDE) &&
+    if (!is_diag_burst &&
+        (plan->family == LYNX_CODE_CLAY || plan->family == LYNX_CODE_WIDE) &&
         unavail_cnt > plan->r) {
         return LYNX_UNCORRECTABLE;
     }
@@ -4644,8 +4967,18 @@ static LynxResult prepare_schedule(
         ? request->method : static_cast<LynxRepairMode>(LYNX_REPAIR_AUTO);
 
     /* Compute worst-case bounds & required build scratch. */
-    std::size_t max_raw_ranges = 0u;
-    if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
+    std::size_t diag_max_raw_ex  = 0u;
+    std::size_t diag_max_outputs = 0u;
+    std::size_t diag_prep_b      = 0u;
+    std::size_t diag_plan_sc_b   = 0u;
+    std::size_t max_raw_ranges   = 0u;
+    if (is_diag_burst) {
+        rc = lynx::cyclic::detail::t16_diag_burst_bounds(
+            plan->shard_bytes, limits,
+            &diag_max_raw_ex, &diag_max_outputs, &diag_prep_b, &diag_plan_sc_b);
+        if (rc != LYNX_SUCCESS) return rc;
+        max_raw_ranges = diag_max_raw_ex;
+    } else if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
         max_raw_ranges = lynx_clay_r6::clay_r6_max_raw_ranges(&as_clay_r6_plan(plan)->engine);
     } else if (plan->family == LYNX_CODE_CLAY) {
         max_raw_ranges = clay_max_raw_ranges(as_clay_plan(plan)->engine.base.geom);
@@ -4665,7 +4998,9 @@ static LynxResult prepare_schedule(
     if (rc != LYNX_SUCCESS) return rc;
 
     std::size_t extra_eng_b = 0u;
-    if (is_r6) {
+    if (is_diag_burst) {
+        extra_eng_b = diag_prep_b;
+    } else if (is_r6) {
         extra_eng_b = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
             &as_clay_r6_plan(plan)->engine, unavail_cnt);
         if (extra_eng_b == 0u) return LYNX_OVERFLOW;
@@ -4680,8 +5015,11 @@ static LynxResult prepare_schedule(
     const size_t subset_bytes = (plan->family == LYNX_CODE_LRC && wanted_cnt < unavail_cnt)
         ? plan->symbol_bytes * plan->n * wanted_cnt : 0u;
     extra_eng_b += subset_bytes;
+    const std::size_t bound_out_cnt = is_diag_burst
+        ? diag_max_outputs
+        : static_cast<std::size_t>(wanted_cnt);
     std::size_t bound_storage = 0u;
-    if (!calc_io_plan_storage_bytes(reg_cnt, max_exact, max_sources, max_map, wanted_cnt, extra_eng_b, &bound_storage)) {
+    if (!calc_io_plan_storage_bytes(reg_cnt, max_exact, max_sources, max_map, bound_out_cnt, extra_eng_b, &bound_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -4693,7 +5031,24 @@ static LynxResult prepare_schedule(
 
     std::size_t eng_plan_ws = 0u;
     const uint32_t coal_flags = 0u;
-    if (is_r6) {
+    if (is_diag_burst) {
+        std::size_t d_raw_b = 0u, d_out_b = 0u, d_fres_b = 0u, d_prep_a = 0u;
+        const std::size_t work_ws = (diag_plan_sc_b > a2_ws) ? diag_plan_sc_b : a2_ws;
+        if (!checked_mul_sz(diag_max_raw_ex, sizeof(lynx_range_t), &d_raw_b) ||
+            !checked_align64_sz(d_raw_b, &d_raw_b) ||
+            !checked_mul_sz(diag_max_outputs, sizeof(lynx_range_t), &d_out_b) ||
+            !checked_align64_sz(d_out_b, &d_out_b) ||
+            !checked_mul_sz(res_cnt, sizeof(lynx_range_t), &d_fres_b) ||
+            !checked_align64_sz(d_fres_b, &d_fres_b) ||
+            !checked_align64_sz(diag_prep_b, &d_prep_a) ||
+            !checked_add_sz(d_raw_b, d_out_b, &eng_plan_ws) ||
+            !checked_add_sz(eng_plan_ws, d_fres_b, &eng_plan_ws) ||
+            !checked_add_sz(eng_plan_ws, d_prep_a, &eng_plan_ws) ||
+            !checked_add_sz(eng_plan_ws, work_ws, &eng_plan_ws) ||
+            !checked_add_sz(eng_plan_ws, 512u, &eng_plan_ws)) {
+            return LYNX_OVERFLOW;
+        }
+    } else if (is_r6) {
         const std::size_t r6_ws = lynx_clay_r6::clay_r6_engine_plan_repair_workspace_bytes(
             &as_clay_r6_plan(plan)->engine, limits, max_sources);
         const std::size_t prep_ws = lynx_clay_r6::clay_r6_engine_prepare_io_plan_scratch_bytes(
@@ -4807,9 +5162,83 @@ static LynxResult prepare_schedule(
     uint32_t repair_erased_cnt = mask_extract_sorted(decode_mask, plan->n, repair_erased);
     LynxRepairMode resolved_method = LYNX_FULL;
     uint32_t       provenance_tag  = 0u;
-    void* coefficients = nullptr;
+    void*          coefficients    = nullptr;
+    const lynx_range_t* custom_outputs      = nullptr;
+    std::size_t         custom_output_count = 0u;
+    const void*         custom_eng_prep     = nullptr;
+    std::size_t         custom_eng_prep_b   = 0u;
 
-    if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
+    if (is_diag_burst) {
+        auto* diag_raw_ex = static_cast<lynx_range_t*>(
+            bump_alloc_pod(sc_arena, diag_max_raw_ex * sizeof(lynx_range_t)));
+        auto* diag_outputs = static_cast<lynx_range_t*>(
+            bump_alloc_pod(sc_arena, diag_max_outputs * sizeof(lynx_range_t)));
+        lynx_range_t* diag_filt_res = nullptr;
+        if (res_cnt > 0u) {
+            diag_filt_res = static_cast<lynx_range_t*>(
+                bump_alloc_pod(sc_arena, res_cnt * sizeof(lynx_range_t)));
+        }
+        void* diag_prep_buf = bump_alloc_zero(sc_arena, diag_prep_b);
+        if ((diag_max_raw_ex > 0u && diag_raw_ex == nullptr) ||
+            (diag_max_outputs > 0u && diag_outputs == nullptr) ||
+            (res_cnt > 0u && diag_filt_res == nullptr) ||
+            diag_prep_buf == nullptr) {
+            return LYNX_WORKSPACE_TOO_SMALL;
+        }
+        void* sub_sc = nullptr;
+        std::size_t sub_sc_bytes = 0u;
+        bump_remaining(sc_arena, &sub_sc, &sub_sc_bytes);
+        std::size_t raw_ex_cnt = 0u;
+        std::size_t out_cnt    = 0u;
+        std::size_t filt_cnt   = 0u;
+        lynx_io_limits_t coal_limits{};
+        rc = lynx::cyclic::detail::t16_diag_plan_burst_repair(
+            as_cyclic_plan(plan)->engine.impl.t16,
+            plan->shard_bytes,
+            request->unavailable,
+            request->wanted,
+            limits,
+            sub_sc,
+            sub_sc_bytes,
+            diag_raw_ex,
+            diag_max_raw_ex,
+            &raw_ex_cnt,
+            diag_outputs,
+            diag_max_outputs,
+            &out_cnt,
+            &coal_limits,
+            diag_filt_res,
+            &filt_cnt,
+            diag_prep_buf,
+            diag_prep_b);
+        if (rc == LYNX_SUCCESS) {
+            lynx_internal::io::CoalesceRequest a2_req{};
+            a2_req.ranges        = diag_raw_ex;
+            a2_req.range_count   = raw_ex_cnt;
+            a2_req.limits        = &coal_limits;
+            a2_req.shard_bytes   = plan->shard_bytes;
+            a2_req.request_flags = coal_flags;
+            rc = lynx_internal::io::coalesce_io_ranges(&a2_req, sub_sc, sub_sc_bytes, &co);
+        }
+        if (rc == LYNX_SUCCESS) {
+            repair_erased     = unavail_nodes;
+            repair_erased_cnt = unavail_cnt;
+            provenance_tag    = lynx::cyclic::detail::kT16DiagBurstProvenance;
+            custom_outputs      = diag_outputs;
+            custom_output_count = out_cnt;
+            custom_eng_prep     = diag_prep_buf;
+            custom_eng_prep_b   = diag_prep_b;
+            if (request->method == LYNX_FULL) {
+                resolved_method = LYNX_FULL;
+            } else if (unavail_cnt == 1u) {
+                resolved_method = LYNX_SINGLE;
+            } else if (unavail_cnt == 2u && request->method == LYNX_PAIR) {
+                resolved_method = LYNX_PAIR;
+            } else {
+                resolved_method = LYNX_MULTI;
+            }
+        }
+    } else if (lynx_clay_r6::is_clay_r6_profile(static_cast<lynx_profile_t>(plan->profile))) {
         void* sub_sc = nullptr;
         std::size_t sub_sc_bytes = 0u;
         bump_remaining(sc_arena, &sub_sc, &sub_sc_bytes);
@@ -5080,9 +5509,11 @@ static LynxResult prepare_schedule(
         return LYNX_IO_BUDGET_EXCEEDED;
     }
 
+    const std::size_t exact_out_cnt =
+        (custom_outputs != nullptr) ? custom_output_count : static_cast<std::size_t>(wanted_cnt);
     std::size_t exact_storage = 0u;
     if (!calc_io_plan_storage_bytes(
-            reg_cnt, co.exact_count, co.source_count, co.map_count, wanted_cnt, extra_eng_b, &exact_storage)) {
+            reg_cnt, co.exact_count, co.source_count, co.map_count, exact_out_cnt, extra_eng_b, &exact_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -5094,7 +5525,8 @@ static LynxResult prepare_schedule(
         plan, resolved_method, *request, coefficients,
         repair_erased, repair_erased_cnt, wanted_nodes, wanted_cnt,
         limits->regions, reg_cnt,
-        co, nullptr, build, exact_storage, provenance_tag);
+        co, nullptr, build, exact_storage, provenance_tag,
+        custom_outputs, custom_output_count, custom_eng_prep, custom_eng_prep_b);
 }
 
 static LynxResult rebind_schedule(
@@ -5128,6 +5560,8 @@ static LynxResult rebind_schedule(
     rc = validate_build(build, ro_spans, 7u);
     if (rc != LYNX_SUCCESS) return rc;
 
+    const bool is_diag_burst_reb =
+        (schedule->reserved0 == lynx::cyclic::detail::kT16DiagBurstProvenance);
     const bool is_r6 = lynx_clay_r6::is_clay_r6_profile(plan->profile);
     std::size_t max_exact = 0u, max_sources = 0u, max_map = 0u;
     rc = compute_coalesce_bounds(
@@ -5136,7 +5570,10 @@ static LynxResult rebind_schedule(
 
     std::size_t extra_eng_b = 0u;
     std::size_t r6_prep_ws  = 0u;
-    if (is_r6) {
+    if (is_diag_burst_reb) {
+        extra_eng_b = schedule->engine_prepared_bytes;
+        if (extra_eng_b == 0u || schedule->engine_prepared == nullptr) return LYNX_BAD_STATE;
+    } else if (is_r6) {
         extra_eng_b = lynx_clay_r6::clay_r6_engine_prepared_io_plan_bytes(
             &as_clay_r6_plan(plan)->engine, schedule->repair_erased_count);
         r6_prep_ws  = lynx_clay_r6::clay_r6_engine_prepare_io_plan_scratch_bytes(
@@ -5150,9 +5587,12 @@ static LynxResult rebind_schedule(
         if (extra_eng_b == 0u) return LYNX_OVERFLOW;
     }
 
+    const std::size_t reb_out_cnt = is_diag_burst_reb
+        ? schedule->info.output_count
+        : static_cast<std::size_t>(schedule->wanted_count);
     std::size_t bound_storage = 0u;
     if (!calc_io_plan_storage_bytes(
-            reg_cnt, max_exact, max_sources, max_map, schedule->wanted_count, extra_eng_b, &bound_storage)) {
+            reg_cnt, max_exact, max_sources, max_map, reb_out_cnt, extra_eng_b, &bound_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -5232,7 +5672,7 @@ static LynxResult rebind_schedule(
     std::size_t exact_storage = 0u;
     if (!calc_io_plan_storage_bytes(
             reg_cnt, co.exact_count, co.source_count, co.map_count,
-            schedule->wanted_count, extra_eng_b, &exact_storage)) {
+            reb_out_cnt, extra_eng_b, &exact_storage)) {
         return LYNX_OVERFLOW;
     }
 
@@ -5241,19 +5681,25 @@ static LynxResult rebind_schedule(
     }
 
     const uint32_t reb_provenance =
-        (schedule->reserved0 == kClayPair16ProvenanceMagic &&
-         plan_supports_clay_pair16(plan) &&
-         schedule->info.method == LYNX_PAIR &&
-         schedule->repair_erased_count == 2u &&
-         co.exact_count == 16u)
-            ? kClayPair16ProvenanceMagic
-            : 0u;
+        is_diag_burst_reb
+            ? lynx::cyclic::detail::kT16DiagBurstProvenance
+            : ((schedule->reserved0 == kClayPair16ProvenanceMagic &&
+                plan_supports_clay_pair16(plan) &&
+                schedule->info.method == LYNX_PAIR &&
+                schedule->repair_erased_count == 2u &&
+                co.exact_count == 16u)
+                   ? kClayPair16ProvenanceMagic
+                   : 0u);
     return materialize_io_plan(
         plan, schedule->info.method, schedule->request, schedule->subset_coefficients,
         schedule->repair_erased, schedule->repair_erased_count,
         schedule->wanted_nodes, schedule->wanted_count,
         limits->regions, reg_cnt,
-        co, &schedule->info.recipe_hash, build, exact_storage, reb_provenance);
+        co, &schedule->info.recipe_hash, build, exact_storage, reb_provenance,
+        is_diag_burst_reb ? schedule->info.outputs : nullptr,
+        is_diag_burst_reb ? schedule->info.output_count : 0u,
+        is_diag_burst_reb ? schedule->engine_prepared : nullptr,
+        is_diag_burst_reb ? schedule->engine_prepared_bytes : 0u);
 }
 
 LYNX_API LynxResult LYNX_CALL lynx_repair_sizes(
