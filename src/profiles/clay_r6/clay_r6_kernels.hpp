@@ -413,6 +413,7 @@ void clay_r6_copy_stream_avx512_gfni(uint8_t* dst, const uint8_t* src, std::size
 void clay_r6_shared16_pair10_avx512_gfni(const ClayR6Pair10Job* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
 void clay_r6_shared16_rep2_dag_avx512_gfni(const ClayR6Rep2DagJob* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
 void clay_r6_flat64_rep2_pair10_avx512_gfni(const ClayR6FlatRep2Pair10Job* job, std::size_t begin, std::size_t end, bool stream_out) noexcept;
+void clay_r6_flat64_enc10_strip_avx512_gfni(const uint8_t* const* data_shards, uint8_t* const* parity_shards, uint32_t alpha_comp, std::size_t base_off, std::size_t L_a, std::size_t b0, std::size_t b1, uint8_t a0) noexcept;
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)

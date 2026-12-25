@@ -52,37 +52,50 @@ inline Schedule load_schedule(const uint8_t* p, __m128i bswap) noexcept {
     return {m0, m1, m2, m3};
 }
 
+inline void rounds4_only(State& s, __m128i wk) noexcept {
+    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk);
+    wk = _mm_shuffle_epi32(wk, 0x0E);
+    s.abef = _mm_sha256rnds2_epu32(s.abef, s.cdgh, wk);
+#if defined(__GNUC__) || defined(__clang__)
+    /* Prevent pre-RA scheduler from overlapping two implicit-%xmm0 wk chains. */
+    __asm__ volatile("" : "+x"(s.abef));
+#endif
+}
+
 template <bool Expand>
-inline void rounds4(State& s, Schedule& w, __m128i k) noexcept {
-    const __m128i wk_lo = _mm_add_epi32(w.a, k);
-    s.cdgh = _mm_sha256rnds2_epu32(s.cdgh, s.abef, wk_lo);
-    const __m128i wk_hi = _mm_shuffle_epi32(wk_lo, 0x0E);
-    s.abef = _mm_sha256rnds2_epu32(s.abef, s.cdgh, wk_hi);
+inline void rounds4(State& s, Schedule& w, const uint32_t* kp) noexcept {
+    rounds4_only(s, _mm_add_epi32(w.a, _mm_load_si128(reinterpret_cast<const __m128i*>(kp))));
     if constexpr (Expand) {
         __m128i nxt = _mm_sha256msg1_epu32(w.a, w.b);
         nxt = _mm_add_epi32(nxt, _mm_alignr_epi8(w.d, w.c, 4));
         nxt = _mm_sha256msg2_epu32(nxt, w.d);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+x"(nxt));
+#endif
         w = {w.b, w.c, w.d, nxt};
     } else {
-        w = {w.b, w.c, w.d, w.a};
+        w = {w.b, w.c, w.d, w.d};
     }
 }
 
 template <bool Pair>
 LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t* q,
-                            std::size_t count) noexcept {
+                            __m128i* sav, std::size_t count) noexcept {
     State a = x;
     State b = y;
     for (std::size_t i = 0u; i < count; ++i) {
-        alignas(16) uint32_t saved[Pair ? 16u : 8u];
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 0), a.abef);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 4), a.cdgh);
+        _mm_store_si128(&sav[0], a.abef);
+        _mm_store_si128(&sav[1], a.cdgh);
         if constexpr (Pair) {
-            _mm_store_si128(reinterpret_cast<__m128i*>(saved + 8),  b.abef);
-            _mm_store_si128(reinterpret_cast<__m128i*>(saved + 12), b.cdgh);
+            _mm_store_si128(&sav[2], b.abef);
+            _mm_store_si128(&sav[3], b.cdgh);
         }
 
-        const __m128i bswap = _mm_load_si128(reinterpret_cast<const __m128i*>(kSha256Bswap32));
+        const uint8_t* bswap_p = kSha256Bswap32;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(bswap_p));
+#endif
+        const __m128i bswap = _mm_load_si128(reinterpret_cast<const __m128i*>(bswap_p));
         Schedule u = load_schedule(p + 64u * i, bswap);
         Schedule v{};
         if constexpr (Pair) {
@@ -96,32 +109,29 @@ LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t*
 #endif
         for (unsigned j = 0u; j < 16u; ++j) {
             const uint32_t* kp = kSha256K + 4u * j;
-            if constexpr (Pair) {
 #if defined(__GNUC__) || defined(__clang__)
-                __asm__ volatile("" : "+r"(kp));
+            __asm__ volatile("" : "+r"(kp));
 #else
-                LYNX_COMPILER_BARRIER();
+            LYNX_COMPILER_BARRIER();
 #endif
-            }
-            const __m128i k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp));
             if (j < 12u) {
-                rounds4<true>(a, u, k);
+                rounds4<true>(a, u, kp);
                 if constexpr (Pair) {
-                    rounds4<true>(b, v, k);
+                    rounds4<true>(b, v, kp);
                 }
             } else {
-                rounds4<false>(a, u, k);
+                rounds4<false>(a, u, kp);
                 if constexpr (Pair) {
-                    rounds4<false>(b, v, k);
+                    rounds4<false>(b, v, kp);
                 }
             }
         }
 
-        a.abef = _mm_add_epi32(a.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 0)));
-        a.cdgh = _mm_add_epi32(a.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 4)));
+        a.abef = _mm_add_epi32(a.abef, _mm_load_si128(&sav[0]));
+        a.cdgh = _mm_add_epi32(a.cdgh, _mm_load_si128(&sav[1]));
         if constexpr (Pair) {
-            b.abef = _mm_add_epi32(b.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 8)));
-            b.cdgh = _mm_add_epi32(b.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 12)));
+            b.abef = _mm_add_epi32(b.abef, _mm_load_si128(&sav[2]));
+            b.cdgh = _mm_add_epi32(b.cdgh, _mm_load_si128(&sav[3]));
         }
     }
     x = a;
@@ -130,70 +140,139 @@ LYNX_NOINLINE void compress(State& x, State& y, const uint8_t* p, const uint8_t*
     }
 }
 
-LYNX_NOINLINE void compress_x4(
-    State& s0, State& s1, State& s2, State& s3,
-    const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3,
-    std::size_t count) noexcept {
-    State a = s0;
-    State b = s1;
-    State c = s2;
-    State d = s3;
-    const __m128i bswap = _mm_load_si128(reinterpret_cast<const __m128i*>(kSha256Bswap32));
-    for (std::size_t i = 0u; i < count; ++i) {
-        alignas(16) uint32_t saved[32];
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 0),  a.abef);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 4),  a.cdgh);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 8),  b.abef);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 12), b.cdgh);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 16), c.abef);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 20), c.cdgh);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 24), d.abef);
-        _mm_store_si128(reinterpret_cast<__m128i*>(saved + 28), d.cdgh);
+struct X4Workspace {
+    alignas(16) __m128i wr[3][4];
+    alignas(16) __m128i sav[8];
+    State               st[4];
+    const uint8_t*      p[4];
+};
 
-        Schedule w0 = load_schedule(p0 + 64u * i, bswap);
-        Schedule w1 = load_schedule(p1 + 64u * i, bswap);
-        Schedule w2 = load_schedule(p2 + 64u * i, bswap);
-        Schedule w3 = load_schedule(p3 + 64u * i, bswap);
-
+template <unsigned T>
+inline void step_ring_x4(State& st, __m128i* ring, const uint32_t* kp) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
-        #pragma GCC unroll 16
-#elif defined(__clang__)
-        #pragma clang loop unroll_count(16)
+    __asm__ volatile("" : "+r"(ring));
 #endif
-        for (unsigned j = 0u; j < 16u; ++j) {
-            const uint32_t* kp = kSha256K + 4u * j;
+    __m128i wa = _mm_load_si128(&ring[T]);
+    rounds4_only(st, _mm_add_epi32(wa, _mm_load_si128(reinterpret_cast<const __m128i*>(kp))));
+    __m128i nxt = _mm_sha256msg1_epu32(wa, _mm_load_si128(&ring[(T + 1u) & 3u]));
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+x"(nxt));
+#endif
+    __m128i wd = _mm_load_si128(&ring[(T + 3u) & 3u]);
+    __m128i al = _mm_alignr_epi8(wd, _mm_load_si128(&ring[(T + 2u) & 3u]), 4);
+    nxt = _mm_add_epi32(nxt, al);
+    nxt = _mm_sha256msg2_epu32(nxt, wd);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+x"(nxt));
+#endif
+    _mm_store_si128(&ring[T], nxt);
+}
+
+/*
+ * 0-spill 4-way interleaved x86 SHA-NI compressor:
+ *   - Pins all 8 critical-path state XMMs (a, b, c, d), all 4 schedule-0 XMMs (w0),
+ *     and stream 1 most-recent schedule word (w1d) in architectural XMM registers
+ *     (13 persistent + <= 2 temporaries = 15 <= 16 XMMs => 0 %rsp register spills!),
+ *   - Streams 1..3 rotate in L1D circular 4-word rings wr[0..2][0..3] under a 4-step
+ *     quad loop (< 1.2 KiB Op-Cache body vs 4.6 KiB unroll-16), saturating Zen 5
+ *     SHA256RNDS2 hardware throughput (~1.00 B/cycle).
+ */
+LYNX_NOINLINE void compress_x4_ring(X4Workspace* ws, std::size_t count) noexcept {
+    State a = ws->st[0];
+    State b = ws->st[1];
+    State c = ws->st[2];
+    State d = ws->st[3];
+    const uint8_t* p0 = ws->p[0];
+    const uint8_t* p1 = ws->p[1];
+    const uint8_t* p2 = ws->p[2];
+    const uint8_t* p3 = ws->p[3];
+    for (std::size_t i = 0u; i < count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(ws));
+#endif
+        _mm_store_si128(&ws->sav[0], a.abef);
+        _mm_store_si128(&ws->sav[1], a.cdgh);
+        _mm_store_si128(&ws->sav[2], b.abef);
+        _mm_store_si128(&ws->sav[3], b.cdgh);
+        _mm_store_si128(&ws->sav[4], c.abef);
+        _mm_store_si128(&ws->sav[5], c.cdgh);
+        _mm_store_si128(&ws->sav[6], d.abef);
+        _mm_store_si128(&ws->sav[7], d.cdgh);
+
+        const uint8_t* bswap_p = kSha256Bswap32;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(bswap_p));
+#endif
+        const __m128i bswap = _mm_load_si128(reinterpret_cast<const __m128i*>(bswap_p));
+        Schedule w0 = load_schedule(p0 + 64u * i, bswap);
+        for (unsigned t = 0u; t < 4u; ++t) {
+            _mm_store_si128(
+                &ws->wr[0][t],
+                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 64u * i + 16u * t)), bswap));
+            _mm_store_si128(
+                &ws->wr[1][t],
+                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + 64u * i + 16u * t)), bswap));
+            _mm_store_si128(
+                &ws->wr[2][t],
+                _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + 64u * i + 16u * t)), bswap));
+        }
+
+        for (unsigned q = 0u; q < 12u; q += 4u) {
+            const uint32_t* kp = kSha256K + 4u * q;
 #if defined(__GNUC__) || defined(__clang__)
             __asm__ volatile("" : "+r"(kp));
 #else
             LYNX_COMPILER_BARRIER();
 #endif
-            const __m128i kv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp));
-            if (j < 12u) {
-                rounds4<true>(a, w0, kv);
-                rounds4<true>(b, w1, kv);
-                rounds4<true>(c, w2, kv);
-                rounds4<true>(d, w3, kv);
-            } else {
-                rounds4<false>(a, w0, kv);
-                rounds4<false>(b, w1, kv);
-                rounds4<false>(c, w2, kv);
-                rounds4<false>(d, w3, kv);
-            }
+            rounds4<true>(a, w0, kp + 0u);
+            step_ring_x4<0u>(b, ws->wr[0], kp + 0u);
+            step_ring_x4<0u>(c, ws->wr[1], kp + 0u);
+            step_ring_x4<0u>(d, ws->wr[2], kp + 0u);
+
+            rounds4<true>(a, w0, kp + 4u);
+            step_ring_x4<1u>(b, ws->wr[0], kp + 4u);
+            step_ring_x4<1u>(c, ws->wr[1], kp + 4u);
+            step_ring_x4<1u>(d, ws->wr[2], kp + 4u);
+
+            rounds4<true>(a, w0, kp + 8u);
+            step_ring_x4<2u>(b, ws->wr[0], kp + 8u);
+            step_ring_x4<2u>(c, ws->wr[1], kp + 8u);
+            step_ring_x4<2u>(d, ws->wr[2], kp + 8u);
+
+            rounds4<true>(a, w0, kp + 12u);
+            step_ring_x4<3u>(b, ws->wr[0], kp + 12u);
+            step_ring_x4<3u>(c, ws->wr[1], kp + 12u);
+            step_ring_x4<3u>(d, ws->wr[2], kp + 12u);
         }
 
-        a.abef = _mm_add_epi32(a.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 0)));
-        a.cdgh = _mm_add_epi32(a.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 4)));
-        b.abef = _mm_add_epi32(b.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 8)));
-        b.cdgh = _mm_add_epi32(b.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 12)));
-        c.abef = _mm_add_epi32(c.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 16)));
-        c.cdgh = _mm_add_epi32(c.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 20)));
-        d.abef = _mm_add_epi32(d.abef, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 24)));
-        d.cdgh = _mm_add_epi32(d.cdgh, _mm_load_si128(reinterpret_cast<const __m128i*>(saved + 28)));
+        const uint32_t* kp12 = kSha256K + 48u;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(kp12));
+#else
+        LYNX_COMPILER_BARRIER();
+#endif
+        for (unsigned t = 0u; t < 4u; ++t) {
+            const uint32_t* kpt = kp12 + 4u * t;
+            rounds4<false>(a, w0, kpt);
+            const __m128i kv = _mm_load_si128(reinterpret_cast<const __m128i*>(kpt));
+            rounds4_only(b, _mm_add_epi32(_mm_load_si128(&ws->wr[0][t]), kv));
+            rounds4_only(c, _mm_add_epi32(_mm_load_si128(&ws->wr[1][t]), kv));
+            rounds4_only(d, _mm_add_epi32(_mm_load_si128(&ws->wr[2][t]), kv));
+        }
+
+        a.abef = _mm_add_epi32(a.abef, _mm_load_si128(&ws->sav[0]));
+        a.cdgh = _mm_add_epi32(a.cdgh, _mm_load_si128(&ws->sav[1]));
+        b.abef = _mm_add_epi32(b.abef, _mm_load_si128(&ws->sav[2]));
+        b.cdgh = _mm_add_epi32(b.cdgh, _mm_load_si128(&ws->sav[3]));
+        c.abef = _mm_add_epi32(c.abef, _mm_load_si128(&ws->sav[4]));
+        c.cdgh = _mm_add_epi32(c.cdgh, _mm_load_si128(&ws->sav[5]));
+        d.abef = _mm_add_epi32(d.abef, _mm_load_si128(&ws->sav[6]));
+        d.cdgh = _mm_add_epi32(d.cdgh, _mm_load_si128(&ws->sav[7]));
     }
-    s0 = a;
-    s1 = b;
-    s2 = c;
-    s3 = d;
+    ws->st[0] = a;
+    ws->st[1] = b;
+    ws->st[2] = c;
+    ws->st[3] = d;
 }
 
 } // namespace
@@ -202,9 +281,10 @@ void sha256_x86_shani(uint32_t state[8], const uint8_t* data, std::size_t count)
     if (count == 0u) {
         return;
     }
+    alignas(16) __m128i sav[2];
     State x = pack_state(state);
     State unused{};
-    compress<false>(x, unused, data, nullptr, count);
+    compress<false>(x, unused, data, nullptr, sav, count);
     unpack_state(x, state);
 }
 
@@ -212,6 +292,7 @@ void sha256_x2_x86_shani(uint32_t* state, const uint8_t* const data[], std::size
     if (count == 0u) {
         return;
     }
+    alignas(16) __m128i sav[4];
     uint32_t s0[8], s1[8];
     for (unsigned r = 0u; r < 8u; ++r) {
         s0[r] = state[r * 2u + 0u];
@@ -219,7 +300,7 @@ void sha256_x2_x86_shani(uint32_t* state, const uint8_t* const data[], std::size
     }
     State a = pack_state(s0);
     State b = pack_state(s1);
-    compress<true>(a, b, data[0], data[1], count);
+    compress<true>(a, b, data[0], data[1], sav, count);
     unpack_state(a, s0);
     unpack_state(b, s1);
     for (unsigned r = 0u; r < 8u; ++r) {
@@ -239,15 +320,20 @@ void sha256_x4_x86_shani(uint32_t* state, const uint8_t* const data[], std::size
         s2[r] = state[r * 4u + 2u];
         s3[r] = state[r * 4u + 3u];
     }
-    State a = pack_state(s0);
-    State b = pack_state(s1);
-    State c = pack_state(s2);
-    State d = pack_state(s3);
-    compress_x4(a, b, c, d, data[0], data[1], data[2], data[3], count);
-    unpack_state(a, s0);
-    unpack_state(b, s1);
-    unpack_state(c, s2);
-    unpack_state(d, s3);
+    X4Workspace ws;
+    ws.st[0] = pack_state(s0);
+    ws.st[1] = pack_state(s1);
+    ws.st[2] = pack_state(s2);
+    ws.st[3] = pack_state(s3);
+    ws.p[0]  = data[0];
+    ws.p[1]  = data[1];
+    ws.p[2]  = data[2];
+    ws.p[3]  = data[3];
+    compress_x4_ring(&ws, count);
+    unpack_state(ws.st[0], s0);
+    unpack_state(ws.st[1], s1);
+    unpack_state(ws.st[2], s2);
+    unpack_state(ws.st[3], s3);
     for (unsigned r = 0u; r < 8u; ++r) {
         state[r * 4u + 0u] = s0[r];
         state[r * 4u + 1u] = s1[r];

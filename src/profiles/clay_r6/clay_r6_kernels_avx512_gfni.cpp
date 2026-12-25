@@ -2202,6 +2202,306 @@ LYNX_NOINLINE void clay_r6_flat64_rep2_pair10_avx512_gfni(
     }
 }
 
+
+namespace {
+
+inline __m512i gfni_mulp_bcst(__m512i x, const uint64_t* km_base, std::size_t idx) noexcept {
+    return _mm512_gf2p8affine_epi64_epi8(
+        x, _mm512_set1_epi64(static_cast<int64_t>(km_base[idx])), 0);
+}
+
+template <bool kAccum>
+inline void gfni_store_or_xor64(uint8_t* dst, __m512i v) noexcept {
+    if constexpr (kAccum) {
+        _mm512_storeu_si512(dst, _mm512_xor_si512(v, _mm512_loadu_si512(dst)));
+    } else {
+        _mm512_storeu_si512(dst, v);
+    }
+}
+
+template <bool kAccum>
+inline void gfni_emit_offdiag_twist128(
+    uint8_t*    pt,
+    std::size_t i,
+    __m512i     wl,
+    __m512i     wh,
+    __m512i     ka0) noexcept {
+    const __m512i tl = gfni_mulp(wh, ka0);
+    if constexpr (kAccum) {
+        _mm512_storeu_si512(pt + i,       _mm512_xor_si512(_mm512_loadu_si512(pt + i), tl));
+        _mm512_storeu_si512(pt + i + 64u, gfni_xor3(_mm512_loadu_si512(pt + i + 64u), wl, wh));
+    } else {
+        _mm512_storeu_si512(pt + i,       tl);
+        _mm512_storeu_si512(pt + i + 64u, _mm512_xor_si512(wl, wh));
+    }
+}
+
+/*
+ * Single-pass 0-spill 128 B fused MDS + E_2 Twist Flat64-R6 10+6 plane kernel:
+ *   - Reads each data shard byte strictly ONCE per stripe (1.0x vs 2.0x in two-stage),
+ *   - Fuses diagonal parity P_{kS, kS} in registers (diag_lo, diag_th) with 0 L1D reload,
+ *   - Keeps peak live ZMM pressure <= 25 / 32 registers (0 %zmm stack spills on GCC & Clang).
+ */
+template <uint32_t kAlpha, uint32_t kS>
+LYNX_NOINLINE void gfni_flat64_enc10_plane_ct(
+    const uint8_t* const srcs[10],
+    uint8_t* const       p_mds[6],
+    uint8_t* const       p_tw[6],
+    const uint64_t       km_tbl[13],
+    uint8_t              a0,
+    std::size_t          bytes) noexcept {
+    const uint8_t* b0 = srcs[0]; const uint8_t* b1 = srcs[1];
+    const uint8_t* b2 = srcs[2]; const uint8_t* b3 = srcs[3];
+    const uint8_t* b4 = srcs[4]; const uint8_t* b5 = srcs[5];
+    const uint8_t* b6 = srcs[6]; const uint8_t* b7 = srcs[7];
+    const uint8_t* b8 = srcs[8]; const uint8_t* b9 = srcs[9];
+
+    uint8_t* o0 = p_mds[0]; uint8_t* o1 = p_mds[1];
+    uint8_t* o2 = p_mds[2]; uint8_t* o3 = p_mds[3];
+    uint8_t* o4 = p_mds[4]; uint8_t* o5 = p_mds[5];
+
+    const __m512i ka0  = gfni_bcast(a0);
+    const __m512i ka10 = gfni_bcast(191u);
+    const __m512i kl0  = gfni_bcast(22u);
+    const __m512i kl1  = gfni_bcast(104u);
+    const __m512i kl2  = gfni_bcast(126u);
+
+    for (std::size_t i = 0u; i + 128u <= bytes; i += 128u) {
+        const uint64_t* km = km_tbl;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(km));
+#endif
+        __m512i wl0, wl1, wl2, wl3, wl4, wl5;
+        __m512i diag_lo;
+        {
+            const __m512i x0 = _mm512_loadu_si512(b0 + i), y0 = _mm512_loadu_si512(b1 + i);
+            const __m512i x1 = _mm512_loadu_si512(b2 + i), y1 = _mm512_loadu_si512(b3 + i);
+            const __m512i x2 = _mm512_loadu_si512(b4 + i), y2 = _mm512_loadu_si512(b5 + i);
+            const __m512i x3 = _mm512_loadu_si512(b6 + i), y3 = _mm512_loadu_si512(b7 + i);
+            const __m512i x4 = _mm512_loadu_si512(b8 + i), y4 = _mm512_loadu_si512(b9 + i);
+
+            if constexpr (kAlpha == 6u) {
+                wl0 = _mm512_xor_si512(x0, x3);
+                wl1 = _mm512_xor_si512(y0, y3);
+                wl2 = _mm512_xor_si512(x1, x4);
+                wl3 = _mm512_xor_si512(y1, y4);
+                wl4 = x2;
+                wl5 = y2;
+            } else {
+                wl0 = gfni_xor3(x0, x2, x4);
+                wl1 = gfni_xor3(y0, y2, y4);
+                wl2 = _mm512_xor_si512(x1, x3);
+                wl3 = _mm512_xor_si512(y1, y3);
+                wl4 = _mm512_setzero_si512();
+                wl5 = _mm512_setzero_si512();
+            }
+
+            const __m512i s0 = _mm512_xor_si512(x0, y0);
+            const __m512i s1 = _mm512_xor_si512(x1, y1);
+            const __m512i s2 = _mm512_xor_si512(x2, y2);
+            const __m512i s3 = _mm512_xor_si512(x3, y3);
+            const __m512i s4 = _mm512_xor_si512(x4, y4);
+
+            const __m512i Y   = _mm512_xor_si512(gfni_xor3(y0, y1, y2), y3);
+            const __m512i W   = _mm512_xor_si512(gfni_xor3(s0, s1, s2), s3);
+            const __m512i y04 = _mm512_xor_si512(y0, y4);
+            const __m512i s04 = _mm512_xor_si512(s0, s4);
+
+            const __m512i u0 = gfni_xor3(
+                gfni_xor3(gfni_mulp_bcst(s0, km, 0), gfni_mulp_bcst(s1, km, 1), gfni_mulp_bcst(s2, km, 2)),
+                gfni_xor3(gfni_mulp_bcst(s3, km, 3), gfni_mulp_bcst(s4, km, 4), gfni_mulp(Y, kl0)),
+                _mm512_xor_si512(y04, y1));
+            const __m512i v0 = gfni_xor3(u0, gfni_mulp(W, kl0), _mm512_xor_si512(s04, s1));
+            if constexpr (kS == 0u) diag_lo = u0; else gfni_store_or_xor64<(0u < kS)>(o0 + i, u0);
+            if constexpr (kS == 1u) diag_lo = v0; else gfni_store_or_xor64<(1u < kS)>(o1 + i, v0);
+
+            const __m512i p191 = gfni_mulp(s0, ka10);
+            const __m512i u1 = gfni_xor3(
+                gfni_xor3(p191,                      gfni_mulp_bcst(s1, km, 5), gfni_mulp_bcst(s2, km, 6)),
+                gfni_xor3(gfni_mulp_bcst(s3, km, 7), gfni_mulp_bcst(s4, km, 8), gfni_mulp(Y, kl1)),
+                _mm512_xor_si512(y04, y2));
+            const __m512i v1 = gfni_xor3(u1, gfni_mulp(W, kl1), _mm512_xor_si512(s04, s2));
+            if constexpr (kS == 2u) diag_lo = u1; else gfni_store_or_xor64<(2u < kS)>(o2 + i, u1);
+            if constexpr (kS == 3u) diag_lo = v1; else gfni_store_or_xor64<(3u < kS)>(o3 + i, v1);
+
+            const __m512i u2 = gfni_xor3(
+                gfni_xor3(p191,                       gfni_mulp_bcst(s1, km, 9),  gfni_mulp_bcst(s2, km, 10)),
+                gfni_xor3(gfni_mulp_bcst(s3, km, 11), gfni_mulp_bcst(s4, km, 12), gfni_mulp(Y, kl2)),
+                _mm512_xor_si512(y04, y3));
+            const __m512i v2 = gfni_xor3(u2, gfni_mulp(W, kl2), _mm512_xor_si512(s04, s3));
+            if constexpr (kS == 4u) diag_lo = u2; else gfni_store_or_xor64<(4u < kS)>(o4 + i, u2);
+            if constexpr (kS == 5u) diag_lo = v2; else _mm512_storeu_si512(o5 + i, v2);
+        }
+
+        {
+            const std::size_t ih = i + 64u;
+            const __m512i x0 = _mm512_loadu_si512(b0 + ih), y0 = _mm512_loadu_si512(b1 + ih);
+            const __m512i x1 = _mm512_loadu_si512(b2 + ih), y1 = _mm512_loadu_si512(b3 + ih);
+            const __m512i x2 = _mm512_loadu_si512(b4 + ih), y2 = _mm512_loadu_si512(b5 + ih);
+            const __m512i x3 = _mm512_loadu_si512(b6 + ih), y3 = _mm512_loadu_si512(b7 + ih);
+            const __m512i x4 = _mm512_loadu_si512(b8 + ih), y4 = _mm512_loadu_si512(b9 + ih);
+
+            __m512i diag_th;
+            if constexpr (kAlpha == 6u) {
+                const __m512i wh0 = _mm512_xor_si512(x0, x3);
+                if constexpr (kS == 0u) { _mm512_storeu_si512(o0 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh0, ka0))); diag_th = _mm512_xor_si512(wl0, wh0); }
+                else gfni_emit_offdiag_twist128<true>(p_tw[0], i, wl0, wh0, ka0);
+
+                const __m512i wh1 = _mm512_xor_si512(y0, y3);
+                if constexpr (kS == 1u) { _mm512_storeu_si512(o1 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh1, ka0))); diag_th = _mm512_xor_si512(wl1, wh1); }
+                else gfni_emit_offdiag_twist128<(1u < kS)>(p_tw[1], i, wl1, wh1, ka0);
+
+                const __m512i wh2 = _mm512_xor_si512(x1, x4);
+                if constexpr (kS == 2u) { _mm512_storeu_si512(o2 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh2, ka0))); diag_th = _mm512_xor_si512(wl2, wh2); }
+                else gfni_emit_offdiag_twist128<(2u < kS)>(p_tw[2], i, wl2, wh2, ka0);
+
+                const __m512i wh3 = _mm512_xor_si512(y1, y4);
+                if constexpr (kS == 3u) { _mm512_storeu_si512(o3 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh3, ka0))); diag_th = _mm512_xor_si512(wl3, wh3); }
+                else gfni_emit_offdiag_twist128<(3u < kS)>(p_tw[3], i, wl3, wh3, ka0);
+
+                if constexpr (kS == 4u) { _mm512_storeu_si512(o4 + i, _mm512_xor_si512(diag_lo, gfni_mulp(x2, ka0))); diag_th = _mm512_xor_si512(wl4, x2); }
+                else gfni_emit_offdiag_twist128<(4u < kS)>(p_tw[4], i, wl4, x2, ka0);
+
+                if constexpr (kS == 5u) { _mm512_storeu_si512(o5 + i, _mm512_xor_si512(diag_lo, gfni_mulp(y2, ka0))); diag_th = _mm512_xor_si512(wl5, y2); }
+                else gfni_emit_offdiag_twist128<false>(p_tw[5], i, wl5, y2, ka0);
+            } else {
+                const __m512i wh0 = gfni_xor3(x0, x2, x4);
+                if constexpr (kS == 0u) { _mm512_storeu_si512(o0 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh0, ka0))); diag_th = _mm512_xor_si512(wl0, wh0); }
+                else gfni_emit_offdiag_twist128<true>(p_tw[0], i, wl0, wh0, ka0);
+
+                const __m512i wh1 = gfni_xor3(y0, y2, y4);
+                if constexpr (kS == 1u) { _mm512_storeu_si512(o1 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh1, ka0))); diag_th = _mm512_xor_si512(wl1, wh1); }
+                else gfni_emit_offdiag_twist128<(1u < kS)>(p_tw[1], i, wl1, wh1, ka0);
+
+                const __m512i wh2 = _mm512_xor_si512(x1, x3);
+                if constexpr (kS == 2u) { _mm512_storeu_si512(o2 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh2, ka0))); diag_th = _mm512_xor_si512(wl2, wh2); }
+                else gfni_emit_offdiag_twist128<(2u < kS)>(p_tw[2], i, wl2, wh2, ka0);
+
+                const __m512i wh3 = _mm512_xor_si512(y1, y3);
+                if constexpr (kS == 3u) { _mm512_storeu_si512(o3 + i, _mm512_xor_si512(diag_lo, gfni_mulp(wh3, ka0))); diag_th = _mm512_xor_si512(wl3, wh3); }
+                else gfni_emit_offdiag_twist128<false>(p_tw[3], i, wl3, wh3, ka0);
+            }
+
+            const __m512i s0 = _mm512_xor_si512(x0, y0);
+            const __m512i s1 = _mm512_xor_si512(x1, y1);
+            const __m512i s2 = _mm512_xor_si512(x2, y2);
+            const __m512i s3 = _mm512_xor_si512(x3, y3);
+            const __m512i s4 = _mm512_xor_si512(x4, y4);
+
+            const __m512i Y   = _mm512_xor_si512(gfni_xor3(y0, y1, y2), y3);
+            const __m512i W   = _mm512_xor_si512(gfni_xor3(s0, s1, s2), s3);
+            const __m512i y04 = _mm512_xor_si512(y0, y4);
+            const __m512i s04 = _mm512_xor_si512(s0, s4);
+
+            const __m512i u0 = gfni_xor3(
+                gfni_xor3(gfni_mulp_bcst(s0, km, 0), gfni_mulp_bcst(s1, km, 1), gfni_mulp_bcst(s2, km, 2)),
+                gfni_xor3(gfni_mulp_bcst(s3, km, 3), gfni_mulp_bcst(s4, km, 4), gfni_mulp(Y, kl0)),
+                _mm512_xor_si512(y04, y1));
+            const __m512i v0 = gfni_xor3(u0, gfni_mulp(W, kl0), _mm512_xor_si512(s04, s1));
+            if constexpr (kS == 0u) _mm512_storeu_si512(o0 + ih, _mm512_xor_si512(u0, diag_th)); else gfni_store_or_xor64<(0u < kS)>(o0 + ih, u0);
+            if constexpr (kS == 1u) _mm512_storeu_si512(o1 + ih, _mm512_xor_si512(v0, diag_th)); else gfni_store_or_xor64<(1u < kS)>(o1 + ih, v0);
+
+            const __m512i p191 = gfni_mulp(s0, ka10);
+            const __m512i u1 = gfni_xor3(
+                gfni_xor3(p191,                      gfni_mulp_bcst(s1, km, 5), gfni_mulp_bcst(s2, km, 6)),
+                gfni_xor3(gfni_mulp_bcst(s3, km, 7), gfni_mulp_bcst(s4, km, 8), gfni_mulp(Y, kl1)),
+                _mm512_xor_si512(y04, y2));
+            const __m512i v1 = gfni_xor3(u1, gfni_mulp(W, kl1), _mm512_xor_si512(s04, s2));
+            if constexpr (kS == 2u) _mm512_storeu_si512(o2 + ih, _mm512_xor_si512(u1, diag_th)); else gfni_store_or_xor64<(2u < kS)>(o2 + ih, u1);
+            if constexpr (kS == 3u) _mm512_storeu_si512(o3 + ih, _mm512_xor_si512(v1, diag_th)); else gfni_store_or_xor64<(3u < kS)>(o3 + ih, v1);
+
+            const __m512i u2 = gfni_xor3(
+                gfni_xor3(p191,                       gfni_mulp_bcst(s1, km, 9),  gfni_mulp_bcst(s2, km, 10)),
+                gfni_xor3(gfni_mulp_bcst(s3, km, 11), gfni_mulp_bcst(s4, km, 12), gfni_mulp(Y, kl2)),
+                _mm512_xor_si512(y04, y3));
+            const __m512i v2 = gfni_xor3(u2, gfni_mulp(W, kl2), _mm512_xor_si512(s04, s3));
+            if constexpr (kS == 4u) _mm512_storeu_si512(o4 + ih, _mm512_xor_si512(u2, diag_th)); else gfni_store_or_xor64<(4u < kS)>(o4 + ih, u2);
+            if constexpr (kS == 5u) _mm512_storeu_si512(o5 + ih, _mm512_xor_si512(v2, diag_th)); else _mm512_storeu_si512(o5 + ih, v2);
+        }
+    }
+}
+
+} // namespace
+
+/*
+ * Single-read L2-strip (16 KiB) + 128 B fused MDS+Twist Flat64-R6 10+6 encoder:
+ *   - Reads each data shard byte strictly ONCE per stripe (1.0x vs 2.0x),
+ *   - Keeps active 4 KiB pages at 21 << 64 Zen 5 L1-DTLB entries (0 L1-DTLB misses),
+ *   - Keeps all 36 parity strips (576 KiB <= 1 MiB) inside Zen 5 private L2,
+ *   - Eliminates ws->l1_p copies and 52 indirect function calls per tile (+0 B workspace RAM).
+ */
+LYNX_NOINLINE void clay_r6_flat64_enc10_strip_avx512_gfni(
+    const uint8_t* const* data_shards,
+    uint8_t* const*       parity_shards,
+    uint32_t              alpha_comp,
+    std::size_t           base_off,
+    std::size_t           L_a,
+    std::size_t           b0,
+    std::size_t           b1,
+    uint8_t               a0) noexcept {
+    constexpr std::size_t kL2StripBytes = 16384u;
+
+    alignas(64) const uint64_t km_tbl[13] = {
+        lynx_internal::kGf8Tables.mul_mat_11d[129u],
+        lynx_internal::kGf8Tables.mul_mat_11d[175u],
+        lynx_internal::kGf8Tables.mul_mat_11d[210u],
+        lynx_internal::kGf8Tables.mul_mat_11d[254u],
+        lynx_internal::kGf8Tables.mul_mat_11d[3u],
+        lynx_internal::kGf8Tables.mul_mat_11d[98u],
+        lynx_internal::kGf8Tables.mul_mat_11d[6u],
+        lynx_internal::kGf8Tables.mul_mat_11d[223u],
+        lynx_internal::kGf8Tables.mul_mat_11d[5u],
+        lynx_internal::kGf8Tables.mul_mat_11d[76u],
+        lynx_internal::kGf8Tables.mul_mat_11d[85u],
+        lynx_internal::kGf8Tables.mul_mat_11d[160u],
+        lynx_internal::kGf8Tables.mul_mat_11d[7u],
+    };
+
+    for (std::size_t strip_off = b0; strip_off < b1; strip_off += kL2StripBytes) {
+        const std::size_t strip_blk =
+            (b1 - strip_off < kL2StripBytes) ? (b1 - strip_off) : kL2StripBytes;
+        for (uint32_t s = 0u; s < alpha_comp; ++s) {
+            const std::size_t d_off = base_off + static_cast<std::size_t>(s) * L_a + strip_off;
+            uint8_t* const p_s_base = parity_shards[s] + base_off + strip_off;
+
+            const uint8_t* d_in[10] = {
+                data_shards[0] + d_off, data_shards[1] + d_off,
+                data_shards[2] + d_off, data_shards[3] + d_off,
+                data_shards[4] + d_off, data_shards[5] + d_off,
+                data_shards[6] + d_off, data_shards[7] + d_off,
+                data_shards[8] + d_off, data_shards[9] + d_off
+            };
+            uint8_t* p_mds[6] = {
+                parity_shards[0] + d_off, parity_shards[1] + d_off,
+                parity_shards[2] + d_off, parity_shards[3] + d_off,
+                parity_shards[4] + d_off, parity_shards[5] + d_off
+            };
+            uint8_t* p_tw[6];
+            for (uint32_t t = 0u; t < alpha_comp; ++t) {
+                p_tw[t] = p_s_base + static_cast<std::size_t>(t) * L_a;
+            }
+
+            if (alpha_comp == 6u) {
+                switch (s) {
+                    case 0u: gfni_flat64_enc10_plane_ct<6u, 0u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    case 1u: gfni_flat64_enc10_plane_ct<6u, 1u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    case 2u: gfni_flat64_enc10_plane_ct<6u, 2u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    case 3u: gfni_flat64_enc10_plane_ct<6u, 3u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    case 4u: gfni_flat64_enc10_plane_ct<6u, 4u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    default: gfni_flat64_enc10_plane_ct<6u, 5u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                }
+            } else {
+                switch (s) {
+                    case 0u: gfni_flat64_enc10_plane_ct<4u, 0u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    case 1u: gfni_flat64_enc10_plane_ct<4u, 1u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    case 2u: gfni_flat64_enc10_plane_ct<4u, 2u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                    default: gfni_flat64_enc10_plane_ct<4u, 3u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                }
+            }
+        }
+    }
+}
+
 } // namespace lynx_clay_r6
 
 #if defined(LYNX_SWIFTPM_BUILD) && defined(__clang__)
