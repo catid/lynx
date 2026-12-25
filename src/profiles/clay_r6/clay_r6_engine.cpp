@@ -761,10 +761,10 @@ void flat64_encode_comp_range(
     bool                    stream_out) noexcept {
     const ClayR6KernelTable* kt = plan->kt;
 #if defined(LYNX_HAS_AVX512_GFNI_KERNELS)
-    if (!stream_out && plan->k == 10u && plan->symbol_bytes == 2u && kt->isa == LYNX_ISA_AVX512_GFNI) {
-        const uint8_t a0 = (alpha_comp == 6u) ? plan->a0_6 : plan->a0_4;
+    if (!stream_out && alpha_comp == 6u && (b1 - b0) > 4096u &&
+        plan->k == 10u && plan->symbol_bytes == 2u && kt->isa == LYNX_ISA_AVX512_GFNI) {
         clay_r6_flat64_enc10_strip_avx512_gfni(
-            data_shards, parity_shards, alpha_comp, base_off, L_a, b0, b1, a0);
+            data_shards, parity_shards, 6u, base_off, L_a, b0, b1, plan->a0_6);
         return;
     }
 #endif

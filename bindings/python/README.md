@@ -1,4 +1,4 @@
-# PurrFEC Lynx Python Bindings (`purrfec-lynx` 2.0.0)
+# PurrFEC Lynx Python Bindings (`purrfec-lynx` 2.0.1)
 
 Self-contained Python bindings (`lynx`) for **Lynx** (`LYNX_2.0`, 40 C99 ABI exports and wire format v1) storage-native sub-packetized MSR/Clay and Maximally Recoverable LRC erasure coding.
 

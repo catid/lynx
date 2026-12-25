@@ -2439,6 +2439,7 @@ LYNX_NOINLINE void clay_r6_flat64_enc10_strip_avx512_gfni(
     std::size_t           b0,
     std::size_t           b1,
     uint8_t               a0) noexcept {
+    if (alpha_comp != 6u) return;
     constexpr std::size_t kL2StripBytes = 16384u;
 
     alignas(64) const uint64_t km_tbl[13] = {
@@ -2481,22 +2482,13 @@ LYNX_NOINLINE void clay_r6_flat64_enc10_strip_avx512_gfni(
                 p_tw[t] = p_s_base + static_cast<std::size_t>(t) * L_a;
             }
 
-            if (alpha_comp == 6u) {
-                switch (s) {
-                    case 0u: gfni_flat64_enc10_plane_ct<6u, 0u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    case 1u: gfni_flat64_enc10_plane_ct<6u, 1u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    case 2u: gfni_flat64_enc10_plane_ct<6u, 2u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    case 3u: gfni_flat64_enc10_plane_ct<6u, 3u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    case 4u: gfni_flat64_enc10_plane_ct<6u, 4u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    default: gfni_flat64_enc10_plane_ct<6u, 5u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                }
-            } else {
-                switch (s) {
-                    case 0u: gfni_flat64_enc10_plane_ct<4u, 0u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    case 1u: gfni_flat64_enc10_plane_ct<4u, 1u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    case 2u: gfni_flat64_enc10_plane_ct<4u, 2u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                    default: gfni_flat64_enc10_plane_ct<4u, 3u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
-                }
+            switch (s) {
+                case 0u: gfni_flat64_enc10_plane_ct<6u, 0u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                case 1u: gfni_flat64_enc10_plane_ct<6u, 1u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                case 2u: gfni_flat64_enc10_plane_ct<6u, 2u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                case 3u: gfni_flat64_enc10_plane_ct<6u, 3u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                case 4u: gfni_flat64_enc10_plane_ct<6u, 4u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
+                default: gfni_flat64_enc10_plane_ct<6u, 5u>(d_in, p_mds, p_tw, km_tbl, a0, strip_blk); break;
             }
         }
     }
