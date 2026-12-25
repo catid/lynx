@@ -26,21 +26,21 @@ The model adds measured CPU time to the time to transfer all helper bytes $`B_{\
 
 | Op / Shard | `FLAT64_R6` (106) | `SHARED16_R6` (105) | Intel ISA-L (best) | Cheetah RS (best) | `4K` Sectors (F64 / S16 / RS) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Encode `32K`** | **15.05 GB/s** | 14.78 GB/s | 12.93 GB/s | 14.49 GB/s | `80 / 80 / 80` |
-| **Encode `64K`** | 15.18 GB/s | 13.64 GB/s | 12.72 GB/s | **17.73 GB/s** | `160 / 160 / 160` |
-| **Encode `256K`** | 14.70 GB/s | 13.63 GB/s | 11.64 GB/s | **18.31 GB/s** | `640 / 640 / 640` |
-| **Encode `1M`** | 14.39 GB/s | 13.70 GB/s | 11.89 GB/s | **18.46 GB/s** | `2,560 / 2,560 / 2,560` |
-| **1-Loss Data `32K`** | **42.54 GB/s** | 38.72 GB/s | 19.45 GB/s | 22.63 GB/s | **`35` / `36`** / `80` (`-56%` / `-55%`) |
-| **1-Loss Data `64K`** | **46.28 GB/s** | 39.56 GB/s | 19.63 GB/s | 23.63 GB/s | **`59` / `56`** / `160` (`-63%` / `-65%`) |
-| **1-Loss Data `256K`** | **53.64 GB/s** | 40.29 GB/s | 19.45 GB/s | 23.58 GB/s | **`219` / `224`** / `640` (`-66%` / `-65%`) |
-| **1-Loss Data `1M`** | **56.43 GB/s** | 41.00 GB/s | 18.91 GB/s | 23.48 GB/s | **`859` / `896`** / `2,560` (`-66%` / `-65%`) |
-| **1-Loss Par `64K`** | 19.23 GB/s | **39.66 GB/s** | 19.63 GB/s\* | 23.63 GB/s\* | `160` / **`56`** / `160` (`-65%`) |
-| **1-Loss Par `256K`** | 19.86 GB/s | **40.17 GB/s** | 19.45 GB/s\* | 23.58 GB/s\* | `640` / **`224`** / `640` (`-65%`) |
-| **1-Loss Par `1M`** | 19.95 GB/s | **41.15 GB/s** | 18.91 GB/s\* | 23.48 GB/s\* | `2,560` / **`896`** / `2,560` (`-65%`) |
-| **2-Loss `32K`** | **32.59 GB/s** | 31.25 GB/s | 19.98 GB/s | 16.69 GB/s | `52` / **`48`** / `80` (`-35%` / `-40%`) |
-| **2-Loss `64K`** | **35.28 GB/s** | 34.55 GB/s | 19.97 GB/s | 16.57 GB/s | `104` / **`96`** / `160` (`-35%` / `-40%`) |
-| **2-Loss `256K`** | **40.26 GB/s** | 37.23 GB/s | 19.73 GB/s | 16.58 GB/s | `392` / **`384`** / `640` (`-39%` / `-40%`) |
-| **2-Loss `1M`** | **41.86 GB/s** | 37.75 GB/s | 19.70 GB/s | 16.23 GB/s | `1,544` / **`1,536`** / `2,560` (`-40%`) |
+| **Encode `32K`** | **15.30 GB/s** | 14.68 GB/s | 12.13 GB/s | 13.98 GB/s | `80 / 80 / 80` |
+| **Encode `64K`** | **17.96 GB/s** | 13.60 GB/s | 13.03 GB/s | 17.61 GB/s | `160 / 160 / 160` |
+| **Encode `256K`** | **18.76 GB/s** | 13.62 GB/s | 12.03 GB/s | 18.28 GB/s | `640 / 640 / 640` |
+| **Encode `1M`** | **19.00 GB/s** | 13.70 GB/s | 11.87 GB/s | 18.56 GB/s | `2,560 / 2,560 / 2,560` |
+| **1-Loss Data `32K`** | **43.10 GB/s** | 39.61 GB/s | 20.07 GB/s | 22.32 GB/s | **`35` / `36`** / `80` (`-56%` / `-55%`) |
+| **1-Loss Data `64K`** | **46.94 GB/s** | 40.12 GB/s | 19.70 GB/s | 23.32 GB/s | **`59` / `56`** / `160` (`-63%` / `-65%`) |
+| **1-Loss Data `256K`** | **53.62 GB/s** | 40.70 GB/s | 19.44 GB/s | 23.13 GB/s | **`219` / `224`** / `640` (`-66%` / `-65%`) |
+| **1-Loss Data `1M`** | **56.18 GB/s** | 41.16 GB/s | 18.89 GB/s | 23.16 GB/s | **`859` / `896`** / `2,560` (`-66%` / `-65%`) |
+| **1-Loss Par `64K`** | 19.06 GB/s | **40.30 GB/s** | 19.70 GB/s\* | 23.32 GB/s\* | `160` / **`56`** / `160` (`-65%`) |
+| **1-Loss Par `256K`** | 19.80 GB/s | **40.51 GB/s** | 19.44 GB/s\* | 23.13 GB/s\* | `640` / **`224`** / `640` (`-65%`) |
+| **1-Loss Par `1M`** | 19.72 GB/s | **41.11 GB/s** | 18.89 GB/s\* | 23.16 GB/s\* | `2,560` / **`896`** / `2,560` (`-65%`) |
+| **2-Loss `32K`** | 31.37 GB/s | **31.80 GB/s** | 20.15 GB/s | 16.38 GB/s | `52` / **`48`** / `80` (`-35%` / `-40%`) |
+| **2-Loss `64K`** | **34.68 GB/s** | 34.26 GB/s | 19.98 GB/s | 16.48 GB/s | `104` / **`96`** / `160` (`-35%` / `-40%`) |
+| **2-Loss `256K`** | **38.77 GB/s** | 37.29 GB/s | 19.98 GB/s | 16.56 GB/s | `392` / **`384`** / `640` (`-39%` / `-40%`) |
+| **2-Loss `1M`** | **39.82 GB/s** | 38.65 GB/s | 19.37 GB/s | 16.29 GB/s | `1,544` / **`1,536`** / `2,560` (`-40%`) |
 
 *\*Symmetric MDS Reed–Solomon (`Intel ISA-L`, `Cheetah RS`) reads all `k = 10` surviving shards identically for any single data or parity failure; `1-Loss Par` RS cells show the measured symmetric `1-Loss` (`repair_1loss_data`) RS reference rate. Dual-loss (`2-Loss`) measurements use paired erasure `{0,1}` (`SHARED16_R6` reads `1,536` sectors on `48/120` paired erasures, `1,568` on `64/120` cross-pair, and `2,560` on `8/120` same-partner; mean `6.33 S` across all `120` pairs).*
 
@@ -49,18 +49,18 @@ The model adds measured CPU time to the time to transfer all helper bytes $`B_{\
 | Op / Shard | `1T` `25 GbE` (F64 / S16 / ISA-L, MB/s) | `1T` `100 GbE` (F64 / S16 / ISA-L, MB/s) | `8T` Cold CPU (F64 / S16 / ISA-L, GB/s) |
 | :--- | :---: | :---: | :---: |
 | **Encode `256K` / `1M`** | — | — | **67.38** / 51.87 / 66.60 · **75.32** / 71.32 / 49.17 |
-| **1-Loss Data `32K`** | **611.6** / 588.9 / 269.3 | **1,709.3** / 1,617.5 / 761.0 | 49.42 / 44.22 / **59.28** |
-| **1-Loss Data `64K`** | 716.3 / **728.5** / 269.6 | **1,956.6** / 1,877.0 / 763.8 | 70.06 / **75.30** / 69.69 |
-| **1-Loss Data `256K`** | **780.4** / 730.9 / 269.2 | **2,173.0** / 1,893.2 / 760.9 | **183.18** / 166.08 / 105.50 |
-| **1-Loss Data `1M`** | **799.4** / 733.2 / 268.2 | **2,243.9** / 1,908.7 / 752.6 | **299.05** / 249.88 / 152.18 |
-| **1-Loss Par `1M`** | 270.2 / **733.7** / 268.2\* | 768.6 / **1,912.1** / 752.6\* | 98.25 / **244.17** / 152.18\* |
-| **2-Loss `32K`** | 837.9 / **892.9** / 540.5 | 2,418.8 / **2,500.1** / 1,537.7 | 47.35 / 45.70 / **56.22** |
-| **2-Loss `64K`** | 846.2 / **905.2** / 540.4 | 2,489.2 / **2,599.3** / 1,537.5 | **69.99** / 62.62 / 68.88 |
-| **2-Loss `256K`** | 905.7 / **913.8** / 539.5 | **2,708.7** / 2,671.8 / 1,530.3 | **120.24** / 109.20 / 102.65 |
-| **2-Loss `1M`** | **922.1** / 915.4 / 539.4 | **2,772.5** / 2,685.0 / 1,529.6 | 135.87 / **166.03** / 124.45 |
+| **1-Loss Data `32K`** | **612.8** / 590.9 / 270.4 | **1,718.2** / 1,632.8 / 770.3 | 49.42 / 44.22 / **59.28** |
+| **1-Loss Data `64K`** | 717.9 / **730.3** / 269.7 | **1,968.4** / 1,889.5 / 764.8 | 70.06 / **75.30** / 69.69 |
+| **1-Loss Data `256K`** | **780.3** / 732.2 / 269.2 | **2,172.7** / 1,902.1 / 760.8 | **183.18** / 166.08 / 105.50 |
+| **1-Loss Data `1M`** | **798.9** / 733.7 / 268.1 | **2,239.9** / 1,912.1 / 752.2 | **299.05** / 249.88 / 152.18 |
+| **1-Loss Par `1M`** | 269.8 / **733.5** / 268.1\* | 765.1 / **1,911.2** / 752.2\* | 98.25 / **244.17** / 152.18\* |
+| **2-Loss `32K`** | 833.8 / **895.1** / 541.1 | 2,384.5 / **2,517.4** / 1,542.8 | 47.35 / 45.70 / **56.22** |
+| **2-Loss `64K`** | 844.5 / **904.2** / 540.5 | 2,474.1 / **2,591.1** / 1,537.7 | **69.99** / 62.62 / 68.88 |
+| **2-Loss `256K`** | 901.7 / **914.0** / 540.5 | **2,674.0** / 2,673.1 / 1,538.0 | **120.24** / 109.20 / 102.65 |
+| **2-Loss `1M`** | 917.0 / **918.0** / 538.2 | **2,726.2** / 2,707.4 / 1,519.5 | 135.87 / **166.03** / 124.45 |
 | **6-Loss Split `1M`** | — | — | 36.84 / 32.60 / **49.94** |
 
-*Key `r = 6` summary:* Both `FLAT64_R6` (`2-loss`: `32.59–41.86 GB/s`, `1.63×–2.12×` ISA-L) and `SHARED16_R6` (`2-loss`: `31.25–37.75 GB/s`, `1.56×–1.92×` ISA-L) beat `512`-bit Intel ISA-L on `100%` of `1T` cold encode, 1-loss data, and 2-loss cells across `32K–1M`, cutting physical `4 KiB` NVMe sectors by `-65%..-66%` (`1-loss`) and `-39%..-40%` (`2-loss` paired) at `256 KiB–1 MiB` (`-63%..-65%` / `-35%..-40%` at `64 KiB`, and `-56%` / `-35%` Flat64, `-55%` / `-40%` Shared16 at `32 KiB`). Network rebuild columns estimate effective throughput by summing measured CPU compute time and modeled network transfer time. In `8T` cold scaling, tiny `32 KiB` stripes are thread-dispatch-bound (`44–49 GB/s` vs ISA-L `56–59 GB/s`), whereas `256 KiB–1 MiB` scales strongly ahead of ISA-L up to **`299 GB/s`** (`10+6`) and **`394 GB/s`** (`24+6`, `FLAT64_R6`; `SHARED16_R6` covers `6+6..18+6`). (\*ISA-L `1-Loss Par` columns reuse the measured symmetric `1-Loss` RS reference rate.)
+*Key `r = 6` summary:* Both `FLAT64_R6` (`encode`: `15.30–19.00 GB/s` cold / `58.51–69.35 GB/s` warm; `2-loss`: `31.37–39.82 GB/s`, `1.56×–2.06×` ISA-L) and `SHARED16_R6` (`2-loss`: `31.80–38.65 GB/s`, `1.58×–2.00×` ISA-L) beat `512`-bit Intel ISA-L on `100%` of `1T` cold encode, 1-loss data, and 2-loss cells across `32K–1M` (`FLAT64_R6` also leads Cheetah RS on all four `1T` cold encode sizes), cutting physical `4 KiB` NVMe sectors by `-65%..-66%` (`1-loss`) and `-39%..-40%` (`2-loss` paired) at `256 KiB–1 MiB` (`-63%..-65%` / `-35%..-40%` at `64 KiB`, and `-56%` / `-35%` Flat64, `-55%` / `-40%` Shared16 at `32 KiB`). Network rebuild columns estimate effective throughput by summing measured CPU compute time and modeled network transfer time. In `8T` cold scaling, tiny `32 KiB` stripes are thread-dispatch-bound (`44–49 GB/s` vs ISA-L `56–59 GB/s`), whereas `256 KiB–1 MiB` scales strongly ahead of ISA-L up to **`299 GB/s`** (`10+6`) and **`394 GB/s`** (`24+6`, `FLAT64_R6`; `SHARED16_R6` covers `6+6..18+6`). (\*ISA-L `1-Loss Par` columns reuse the measured symmetric `1-Loss` RS reference rate.)
 
 ---
 
