@@ -219,14 +219,23 @@ class ParallelExecutor {
 #ifdef _WIN32
     using Thread = HANDLE;
     using Condition = CONDITION_VARIABLE;
-    CRITICAL_SECTION mutex_{};
+    CRITICAL_SECTION dispatch_mutex_{}, mutex_{};
     bool init_sync() noexcept {
-        if (!InitializeCriticalSectionEx(&mutex_, 0, 0)) return false;
+        if (!InitializeCriticalSectionEx(&dispatch_mutex_, 0, 0)) return false;
+        if (!InitializeCriticalSectionEx(&mutex_, 0, 0)) {
+            DeleteCriticalSection(&dispatch_mutex_);
+            return false;
+        }
         InitializeConditionVariable(&start_);
         InitializeConditionVariable(&done_);
         return true;
     }
-    void destroy_sync() noexcept { DeleteCriticalSection(&mutex_); }
+    void destroy_sync() noexcept {
+        DeleteCriticalSection(&mutex_);
+        DeleteCriticalSection(&dispatch_mutex_);
+    }
+    void lock_dispatch() noexcept { EnterCriticalSection(&dispatch_mutex_); }
+    void unlock_dispatch() noexcept { LeaveCriticalSection(&dispatch_mutex_); }
     void lock() noexcept { EnterCriticalSection(&mutex_); }
     void unlock() noexcept { LeaveCriticalSection(&mutex_); }
     void wait(Condition& cv) noexcept { SleepConditionVariableCS(&cv, &mutex_, INFINITE); }
@@ -247,21 +256,27 @@ class ParallelExecutor {
 #else
     using Thread = pthread_t;
     using Condition = pthread_cond_t;
-    pthread_mutex_t mutex_{};
+    pthread_mutex_t dispatch_mutex_{}, mutex_{};
     bool init_sync() noexcept {
-        if (pthread_mutex_init(&mutex_, nullptr)) return false;
-        if (!pthread_cond_init(&start_, nullptr)) {
-            if (!pthread_cond_init(&done_, nullptr)) return true;
-            pthread_cond_destroy(&start_);
+        if (pthread_mutex_init(&dispatch_mutex_, nullptr)) return false;
+        if (!pthread_mutex_init(&mutex_, nullptr)) {
+            if (!pthread_cond_init(&start_, nullptr)) {
+                if (!pthread_cond_init(&done_, nullptr)) return true;
+                pthread_cond_destroy(&start_);
+            }
+            pthread_mutex_destroy(&mutex_);
         }
-        pthread_mutex_destroy(&mutex_);
+        pthread_mutex_destroy(&dispatch_mutex_);
         return false;
     }
     void destroy_sync() noexcept {
         pthread_cond_destroy(&done_);
         pthread_cond_destroy(&start_);
         pthread_mutex_destroy(&mutex_);
+        pthread_mutex_destroy(&dispatch_mutex_);
     }
+    void lock_dispatch() noexcept { pthread_mutex_lock(&dispatch_mutex_); }
+    void unlock_dispatch() noexcept { pthread_mutex_unlock(&dispatch_mutex_); }
     void lock() noexcept { pthread_mutex_lock(&mutex_); }
     void unlock() noexcept { pthread_mutex_unlock(&mutex_); }
     void wait(Condition& cv) noexcept { pthread_cond_wait(&cv, &mutex_); }
@@ -325,11 +340,17 @@ class ParallelExecutor {
 
     static void LYNX_CALL dispatch(void* ctx, uint32_t workers, size_t count,
                                    LynxTaskFn task, void* arg) noexcept {
-        auto& pool = *static_cast<ParallelExecutor*>(ctx);
-        if (workers <= 1u || pool.workers_ <= 1u) {
-            if (count) task(arg, 0u, 0u, count);
+        if (!task || count == 0u) return;
+        if (!ctx || workers <= 1u || count <= 1u) {
+            task(arg, 0u, 0u, count);
             return;
         }
+        auto& pool = *static_cast<ParallelExecutor*>(ctx);
+        if (pool.workers_ <= 1u) {
+            task(arg, 0u, 0u, count);
+            return;
+        }
+        pool.lock_dispatch();
         pool.lock();
         pool.task_ = task;
         pool.arg_ = arg;
@@ -345,6 +366,7 @@ class ParallelExecutor {
         pool.task_ = nullptr;
         pool.arg_ = nullptr;
         pool.unlock();
+        pool.unlock_dispatch();
     }
 
     void shutdown(uint32_t created) noexcept {
@@ -750,7 +772,14 @@ template <BorrowedContiguous<lynx_rw_t>    B = std::span<const lynx_rw_t, 0>,
     if (irc != LYNX_SUCCESS) {
         return irc;
     }
-    if (data_shards.size() + parity_shards.size() != info.n) {
+    lynx_wire_header_t hdr{};
+    const LynxResult wrc = lynx_wire_unpack(&info.wire, &hdr);
+    if (wrc != LYNX_SUCCESS) {
+        return wrc;
+    }
+    if (hdr.k > info.n ||
+        data_shards.size() != static_cast<std::size_t>(hdr.k) ||
+        parity_shards.size() != static_cast<std::size_t>(info.n - hdr.k)) {
         return LYNX_INVALID_SIZE;
     }
     return lynx_encode_shards(

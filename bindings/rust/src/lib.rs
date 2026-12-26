@@ -1579,7 +1579,7 @@ impl<'a> Schedule<'a> {
             return Err(SIZE);
         }
         self.repair(
-            |i, s| sized(sources[i].as_ref(), s.len as usize),
+            |i, s| sized(sources[i].as_ref(), usize::try_from(s.len).map_err(|_| SIZE)?),
             outputs,
             auth,
             ws,
@@ -1608,8 +1608,16 @@ impl<'a> Schedule<'a> {
         }
         self.repair(
             |_, s| {
-                let b = sized(shards[s.node as usize].as_ref(), self.plan.shard_bytes)?;
-                b.get(s.off as usize..(s.off + s.len) as usize).ok_or(SIZE)
+                let idx = usize::try_from(s.node).map_err(|_| SIZE)?;
+                let shard = shards.get(idx).ok_or(SIZE)?;
+                let b = sized(shard.as_ref(), self.plan.shard_bytes)?;
+                let off = usize::try_from(s.off).map_err(|_| SIZE)?;
+                let end = s
+                    .off
+                    .checked_add(s.len)
+                    .and_then(|e| usize::try_from(e).ok())
+                    .ok_or(SIZE)?;
+                b.get(off..end).ok_or(SIZE)
             },
             outputs,
             auth,
@@ -1662,7 +1670,7 @@ impl<'a> Schedule<'a> {
                 &mut extra_outputs,
                 |(i, out)| {
                     let b = out.as_mut();
-                    if b.len() != self.outputs()[i].len as usize {
+                    if usize::try_from(self.outputs()[i].len).ok() != Some(b.len()) {
                         return Err(SIZE);
                     }
                     Ok(sys::lynx_rw_t {
@@ -2667,5 +2675,82 @@ mod tests {
         assert_eq!(corrupted[0], shards[0]);
         assert_eq!(corrupted[1], shards[1]);
         assert_eq!(corrupted[5], shards[5]);
+    }
+
+    #[test]
+    fn pool_dispatch_adversarial_bounds_and_concurrent_plan() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        unsafe extern "C" fn mark_range(
+            arg: *mut c_void,
+            worker: u32,
+            begin: usize,
+            end: usize,
+        ) {
+            assert!(worker < 3, "worker id {worker} exceeded pool capacity");
+            let hits = unsafe { std::slice::from_raw_parts(arg.cast::<AtomicU32>(), 137) };
+            for slot in &hits[begin..end] {
+                slot.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let p = pool::Pool::new(3).unwrap();
+        let mut x = sys::lynx_exec_t::default();
+        p.bind(&mut x);
+
+        let hits: Vec<AtomicU32> = (0..137).map(|_| AtomicU32::new(0)).collect();
+        let arg = hits.as_ptr().cast_mut().cast::<c_void>();
+
+        // Edge cases: None task, count == 0, null ctx, workers == 0, and workers (64) > pool threads (3)
+        unsafe {
+            pool::dispatch(x.ctx, 0, 0, None, ptr::null_mut());
+            pool::dispatch(x.ctx, 3, 0, Some(mark_range), arg);
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 0));
+
+            pool::dispatch(x.ctx, 0, 137, Some(mark_range), arg);
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+
+            for h in &hits {
+                h.store(0, Ordering::Relaxed);
+            }
+            pool::dispatch(ptr::null_mut(), 8, 137, Some(mark_range), arg);
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+
+            for h in &hits {
+                h.store(0, Ordering::Relaxed);
+            }
+            pool::dispatch(x.ctx, 64, 137, Some(mark_range), arg);
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+        }
+
+        // Concurrent multi-thread encode + repair sharing a single multi-worker Plan
+        let plan = Arc::new(
+            Plan::new(&Config::clay4(6, 4096), Isa::Auto)
+                .unwrap()
+                .with_workers(3)
+                .unwrap(),
+        );
+        let handles: Vec<_> = (0..4usize)
+            .map(|tid| {
+                let pl = Arc::clone(&plan);
+                std::thread::spawn(move || {
+                    let mut ws = Workspace::new();
+                    let data: Vec<Vec<u8>> = (0..6usize)
+                        .map(|i| fill_pattern(tid * 100 + i, 4096))
+                        .collect();
+                    let mut parity: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 4096]).collect();
+                    for _ in 0..8 {
+                        pl.encode(&data, &mut parity, &mut ws).unwrap();
+                        let mut shards = data.clone();
+                        shards.extend(parity.iter().cloned());
+                        pl.verify(&shards, None, &mut ws).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

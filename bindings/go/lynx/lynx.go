@@ -499,6 +499,16 @@ type Piece struct {
 	Len       uint64
 }
 
+var (
+	_ [unsafe.Sizeof(C.lynx_piece_t{}) - unsafe.Sizeof(Piece{})]byte
+	_ [unsafe.Sizeof(Piece{}) - unsafe.Sizeof(C.lynx_piece_t{})]byte
+	_ [unsafe.Offsetof(C.lynx_piece_t{}.slot) - unsafe.Offsetof(Piece{}.Slot)]byte
+	_ [unsafe.Offsetof(C.lynx_piece_t{}.buffer) - unsafe.Offsetof(Piece{}.Buffer)]byte
+	_ [unsafe.Offsetof(C.lynx_piece_t{}.slot_off) - unsafe.Offsetof(Piece{}.SlotOff)]byte
+	_ [unsafe.Offsetof(C.lynx_piece_t{}.buffer_off) - unsafe.Offsetof(Piece{}.BufferOff)]byte
+	_ [unsafe.Offsetof(C.lynx_piece_t{}.len) - unsafe.Offsetof(Piece{}.Len)]byte
+)
+
 // IoInfo holds introspection data for an immutable Lynx I/O schedule.
 type IoInfo struct {
 	Op            uint32
@@ -1725,8 +1735,12 @@ func (s *Schedule) RepairFlatAuth(src []byte, in []Piece, dst []byte, out []Piec
 	if err != nil {
 		return err
 	}
-	return checkRC("RepairFlat", C.repair_flat(p.ptr, st.ptr, (*C.uint8_t)(unsafe.Pointer(tablePtr(src))), C.size_t(len(src)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(in))), C.size_t(len(in)),
-		(*C.uint8_t)(unsafe.Pointer(tablePtr(dst))), C.size_t(len(dst)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(out))), C.size_t(len(out)), st.binding, &x))
+	srcPtr := (*C.uint8_t)(pinTable(w, src))
+	inPtr := (*C.lynx_piece_t)(pinTable(w, in))
+	dstPtr := (*C.uint8_t)(pinTable(w, dst))
+	outPtr := (*C.lynx_piece_t)(pinTable(w, out))
+	return checkRC("RepairFlat", C.repair_flat(p.ptr, st.ptr, srcPtr, C.size_t(len(src)), inPtr, C.size_t(len(in)),
+		dstPtr, C.size_t(len(dst)), outPtr, C.size_t(len(out)), st.binding, &x))
 }
 
 // BatchJob describes one stripe repair inside Schedule.RepairBatch.
@@ -1763,7 +1777,7 @@ func (s *Schedule) RepairBatch(jobs []BatchJob) ([]error, error) {
 			var b []byte
 			if jb.WholeShards {
 				b = jb.Sources[r.Node]
-				if len(b) != p.shardBytes || r.Off+r.Len > uint64(len(b)) {
+				if len(b) != p.shardBytes || r.Off > uint64(len(b)) || r.Len > uint64(len(b))-r.Off {
 					return nil, bad()
 				}
 				b = b[r.Off : r.Off+r.Len]
@@ -1779,6 +1793,14 @@ func (s *Schedule) RepairBatch(jobs []BatchJob) ([]error, error) {
 				return nil, bad()
 			}
 		}
+	}
+
+	maxElem := unsafe.Sizeof(C.lynx_in_t{})
+	if unsafe.Sizeof(C.lynx_exec_t{}) > maxElem {
+		maxElem = unsafe.Sizeof(C.lynx_exec_t{})
+	}
+	if uint64(count) > uint64(^C.size_t(0))/uint64(maxElem) {
+		return nil, &Error{"RepairBatch", C.LYNX_OVERFLOW}
 	}
 
 	var pinner runtime.Pinner
@@ -1941,4 +1963,11 @@ func tablePtr[T any](table []T) *T {
 		return nil
 	}
 	return &table[0]
+}
+
+func pinTable[T any](w *workspaceState, table []T) unsafe.Pointer {
+	if len(table) == 0 {
+		return nil
+	}
+	return w.pin(unsafe.Pointer(&table[0]))
 }

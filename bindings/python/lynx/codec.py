@@ -52,7 +52,14 @@ class Layout(IntEnum):
     DIAGONAL_MDS = 9
 
 
+def _require_ints(op: str, *vals: int) -> None:
+    for v in vals:
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise TypeError(f"lynx.{op}: expected integer, got {type(v).__name__}")
+
+
 def lrc_logical_to_ring_slot(k: int, l: int, r: int, logical_node: int) -> int:
+    _require_ints("lrc_logical_to_ring_slot", k, l, r, logical_node)
     n = k + l + r
     if l <= 0 or r <= 0 or k < l or (k % l) != 0 or n > 256 or logical_node < 0 or logical_node >= n:
         raise ValueError("invalid balanced LRC ring parameters")
@@ -63,6 +70,7 @@ def lrc_logical_to_ring_slot(k: int, l: int, r: int, logical_node: int) -> int:
 
 
 def lrc_ring_slot_to_logical(k: int, l: int, r: int, ring_slot: int) -> int:
+    _require_ints("lrc_ring_slot_to_logical", k, l, r, ring_slot)
     n = k + l + r
     if l <= 0 or r <= 0 or k < l or (k % l) != 0 or n > 256 or ring_slot < 0 or ring_slot >= n:
         raise ValueError("invalid balanced LRC ring parameters")
@@ -73,7 +81,8 @@ def lrc_ring_slot_to_logical(k: int, l: int, r: int, ring_slot: int) -> int:
 
 
 def flat_t16_logical_to_physical_slot(logical_node: int, stripe_id: int) -> int:
-    if logical_node < 0 or logical_node >= 80 or stripe_id < 0:
+    _require_ints("flat_t16_logical_to_physical_slot", logical_node, stripe_id)
+    if logical_node < 0 or logical_node >= 80 or stripe_id < 0 or stripe_id > 0xFFFFFFFFFFFFFFFF:
         raise ValueError("invalid Flat-T16 node or stripe_id")
     if logical_node >= 64:
         return logical_node
@@ -97,6 +106,7 @@ def flat_t16_physical_to_logical_slot(physical_slot: int, stripe_id: int) -> int
 def flat_t16_diagonal_logical_to_physical_sector(
     node: int, total_sectors: int, logical_plane: int, plane_sector: int
 ) -> int:
+    _require_ints("flat_t16_diagonal_logical_to_physical_sector", node, total_sectors, logical_plane, plane_sector)
     if (
         node < 0 or node >= 80
         or total_sectors < 16 or (total_sectors & 15) != 0
@@ -118,6 +128,7 @@ def flat_t16_diagonal_logical_to_physical_sector(
 def flat_t16_diagonal_physical_to_logical_sector(
     node: int, total_sectors: int, physical_sector: int
 ) -> tuple[int, int]:
+    _require_ints("flat_t16_diagonal_physical_to_logical_sector", node, total_sectors, physical_sector)
     if (
         node < 0 or node >= 80
         or total_sectors < 16 or (total_sectors & 15) != 0
@@ -211,12 +222,28 @@ def _check(op: str, rc: int) -> None:
         raise LynxError(op, rc)
 
 
+def _check_u16(op: str, val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"lynx.{op}: expected integer, got {type(val).__name__}")
+    if val < 0 or val > 0xFFFF:
+        raise LynxError(op, _ffi.LYNX_INVALID_ARGUMENT)
+    return val
+
+
 def _check_u32(op: str, val: int) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise TypeError(f"lynx.{op}: expected integer, got {type(val).__name__}")
     if val < 0 or val > 0xFFFFFFFF:
         raise LynxError(op, _ffi.LYNX_INVALID_ARGUMENT)
     return val
+
+
+def _exact_bytes(op: str, data: object, expected_len: int) -> bytes:
+    with buffers(1) as pin:
+        view = pin(data)
+        if view.len != expected_len:
+            raise ValueError(f"{op} must be {expected_len} bytes")
+        return ctypes.string_at(view.buf, expected_len)
 
 
 def _check_u64(op: str, val: int) -> int:
@@ -316,7 +343,7 @@ class Workload:
 
     def _to_c(self) -> _ffi.LynxWorkload:
         return _ffi.LynxWorkload(
-            _check_u32("workload", int(self.workload)),
+            _check_u32("workload", self.workload),
             _check_u32("min_distance", self.min_distance),
             _check_u64("require_caps", self.require_caps),
         )
@@ -491,13 +518,12 @@ class StripeAuth:
     expected_digest: bytes
 
     def _to_c(self) -> _ffi.LynxIntegrity:
-        if len(self.expected_digest) != _ffi.LYNX_HASH_BYTES:
-            raise ValueError("expected_digest must be 32 bytes")
+        dig = _exact_bytes("expected_digest", self.expected_digest, _ffi.LYNX_HASH_BYTES)
         a = _ffi.LynxIntegrity()
         a.scheme = IntegrityScheme.STRIPE_SHA256
         a.stripe_id = _check_u64("StripeAuth.stripe_id", self.stripe_id)
         a.generation = _check_u64("StripeAuth.generation", self.generation)
-        a.expected_digest.bytes[:] = self.expected_digest
+        a.expected_digest.bytes[:] = dig
         return a
 
 
@@ -527,10 +553,9 @@ class LeafAuth:
         for i, leaf in enumerate(self.leaves):
             if not isinstance(leaf, Leaf):
                 raise TypeError(f"lynx.LeafAuth.leaves[{i}]: expected Leaf, got {type(leaf).__name__}")
-            if len(leaf.digest) != _ffi.LYNX_HASH_BYTES:
-                raise ValueError("Leaf.digest must be 32 bytes")
+            ldig = _exact_bytes("Leaf.digest", leaf.digest, _ffi.LYNX_HASH_BYTES)
             arr[i].generation = _check_u64("Leaf.generation", leaf.generation)
-            arr[i].digest.bytes[:] = leaf.digest
+            arr[i].digest.bytes[:] = ldig
         a = _ffi.LynxIntegrity()
         a.scheme = scheme_u32
         a.stripe_id = _check_u64("LeafAuth.stripe_id", self.stripe_id)
@@ -579,6 +604,8 @@ def _info_from_c(raw: _ffi.LynxInfo) -> PlanInfo:
 
 
 def describe(cfg: Config, isa: Isa = Isa.AUTO) -> PlanInfo:
+    if not isinstance(cfg, Config):
+        raise TypeError(f"lynx.describe: expected Config, got {type(cfg).__name__}")
     isa_u32 = _check_u32("describe.isa", isa)
     lib = _ffi.load_lib()
     c_cfg = cfg._to_c()
@@ -588,10 +615,13 @@ def describe(cfg: Config, isa: Isa = Isa.AUTO) -> PlanInfo:
 
 
 def round_shard_bytes(cfg: Config, requested: int) -> int:
+    if not isinstance(cfg, Config):
+        raise TypeError(f"lynx.round_shard_bytes: expected Config, got {type(cfg).__name__}")
+    c_cfg = cfg._to_c()
     size = ctypes.c_uint64()
     _check("round_shard_bytes", _ffi.load_lib().lynx_round_shard_bytes(
-        cfg._to_c(), _check_u64("requested", requested), ctypes.byref(size)))
-    return size.value
+        ctypes.byref(c_cfg), _check_u64("requested", requested), ctypes.byref(size)))
+    return int(size.value)
 
 
 def _wire(wire: bytes) -> _ffi.LynxWire:
@@ -606,15 +636,19 @@ def _wire(wire: bytes) -> _ffi.LynxWire:
 
 def _config_from_wire(raw: _ffi.LynxWire) -> Config:
     h = _ffi.LynxWireHeader()
-    _check("wire_unpack", _ffi.load_lib().lynx_wire_unpack(raw, ctypes.byref(h)))
-    return Config(Profile(h.profile), h.k, h.r, h.l, h.shard_bytes, Layout(h.layout), h.layout_parameter)
+    _check("wire_unpack", _ffi.load_lib().lynx_wire_unpack(ctypes.byref(raw), ctypes.byref(h)))
+    return Config(Profile(int(h.profile)), int(h.k), int(h.r), int(h.l), int(h.shard_bytes), Layout(int(h.layout)), int(h.layout_parameter))
 
 
 def recommend_profile(requested: Config, workload: Workload | None = None) -> Config:
+    if not isinstance(requested, Config):
+        raise TypeError(f"lynx.recommend_profile: expected Config, got {type(requested).__name__}")
     c_req = requested._to_c()
     out = _ffi.LynxConfig()
     wl_ptr = None
     if workload is not None:
+        if not isinstance(workload, Workload):
+            raise TypeError(f"lynx.recommend_profile: expected Workload or None, got {type(workload).__name__}")
         c_wl = workload._to_c()
         wl_ptr = ctypes.byref(c_wl)
     _check("recommend_profile", _ffi.load_lib().lynx_recommend_profile(ctypes.byref(c_req), wl_ptr, ctypes.byref(out)))
@@ -665,15 +699,16 @@ def wire_unpack(wire: bytes) -> WireHeader:
 
 
 def wire_pack(header: WireHeader) -> bytes:
-    if len(header.magic) != _ffi.LYNX_WIRE_MAGIC_BYTES:
-        raise ValueError("WireHeader.magic must be 4 bytes")
+    if not isinstance(header, WireHeader):
+        raise TypeError(f"lynx.wire_pack: expected WireHeader, got {type(header).__name__}")
+    magic_b = _exact_bytes("WireHeader.magic", header.magic, _ffi.LYNX_WIRE_MAGIC_BYTES)
     h = _ffi.LynxWireHeader()
-    for i, b in enumerate(header.magic):
+    for i, b in enumerate(magic_b):
         h.magic[i] = b
-    h.wire_version = _check_u32("wire_version", header.wire_version) & 0xFFFF
-    h.family = _check_u32("family", header.family) & 0xFFFF
-    h.profile = _check_u32("profile", int(header.profile)) & 0xFFFF
-    h.layout = _check_u32("layout", int(header.layout)) & 0xFFFF
+    h.wire_version = _check_u16("wire_version", header.wire_version)
+    h.family = _check_u16("family", header.family)
+    h.profile = _check_u16("profile", header.profile)
+    h.layout = _check_u16("layout", header.layout)
     h.layout_parameter = _check_u32("layout_parameter", header.layout_parameter)
     h.k = _check_u32("k", header.k)
     h.r = _check_u32("r", header.r)
@@ -701,7 +736,7 @@ def describe_wire(wire: bytes, isa: Isa = Isa.AUTO) -> PlanInfo:
 def inspect_wire(wire: bytes, isa: Isa = Isa.AUTO) -> Config:
     raw = _wire(wire)
     info = _ffi.LynxInfo()
-    _check("inspect_wire", _ffi.load_lib().lynx_inspect_wire(raw, _check_u32("isa", isa), ctypes.byref(info)))
+    _check("inspect_wire", _ffi.load_lib().lynx_inspect_wire(ctypes.byref(raw), _check_u32("isa", isa), ctypes.byref(info)))
     return _config_from_wire(raw)
 
 
@@ -818,10 +853,13 @@ class Plan:
             raise LynxError("workers", _ffi.LYNX_INVALID_ARGUMENT)
         tier = _check_u32("isa", isa)
         out = ctypes.c_void_p()
+        if not isinstance(cfg, Config):
+            raise TypeError(f"lynx.Plan: expected Config, got {type(cfg).__name__}")
         if wire is None:
-            _check("plan_create", self._lib.lynx_plan_create(cfg._to_c(), tier, ctypes.byref(out)))
+            c_cfg = cfg._to_c()
+            _check("plan_create", self._lib.lynx_plan_create(ctypes.byref(c_cfg), tier, ctypes.byref(out)))
         else:
-            _check("plan_from_wire", self._lib.lynx_plan_from_wire(wire, tier, ctypes.byref(out)))
+            _check("plan_from_wire", self._lib.lynx_plan_from_wire(ctypes.byref(wire), tier, ctypes.byref(out)))
         self._ptr = out.value
         try:
             self._k = cfg.k
@@ -1032,11 +1070,16 @@ class Plan:
             return bytes(digest.bytes)
 
     def prepare_repair(self, request: RepairRequest, read_policy: ExactReads | DeviceReads = ExactReads()) -> Schedule:
+        if not isinstance(request, RepairRequest):
+            raise TypeError(f"lynx.Plan.prepare_repair: expected RepairRequest, got {type(request).__name__}")
+        if not isinstance(read_policy, (ExactReads, DeviceReads)):
+            raise TypeError(f"lynx.Plan.prepare_repair: expected ExactReads or DeviceReads, got {type(read_policy).__name__}")
         with self._pin() as ptr:
             raw = ctypes.c_void_p()
             io = read_policy._to_c()
+            c_req = request._to_c(self.n)
             _check("prepare_repair", self._lib.lynx_schedule_create(
-                ptr, request._to_c(self.n), io, ctypes.byref(raw)))
+                ptr, ctypes.byref(c_req), ctypes.byref(io), ctypes.byref(raw)))
             return Schedule(self, raw.value)
 
     def recover_erasures(self, shards: Sequence, erased: Sequence[int], ws: Workspace | None = None) -> None:

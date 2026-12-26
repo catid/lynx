@@ -1140,6 +1140,9 @@ LynxResult validate_ec_auth_preread(
         if (auth == nullptr) {
             return LYNX_AUTH_REQUIRED;
         }
+        if (auth->reserved != 0u) {
+            return LYNX_INVALID_ARGUMENT;
+        }
         if (auth->scheme != LYNX_STRIPE_SHA256) {
             return LYNX_AUTH_REQUIRED;
         }
@@ -1153,7 +1156,7 @@ LynxResult validate_ec_auth_preread(
     if (auth == nullptr) {
         return LYNX_SUCCESS;
     }
-    if (auth->scheme != LYNX_STRIPE_SHA256) {
+    if (auth->reserved != 0u || auth->scheme != LYNX_STRIPE_SHA256) {
         return LYNX_INVALID_ARGUMENT;
     }
     if (auth->leaves != nullptr || auth->leaf_count != 0u) {

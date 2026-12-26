@@ -29,8 +29,16 @@ export const LynxLayout = Object.freeze({
   DIAGONAL_MDS: 9,
 });
 
+function isU16Int(x) {
+  return typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 0xFFFF;
+}
+
 function isU32Int(x) {
   return typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 0xFFFFFFFF;
+}
+
+function isPlainObject(x) {
+  return typeof x === "object" && x !== null && !Array.isArray(x) && !ArrayBuffer.isView(x);
 }
 
 function parseU64BigInt(val, label) {
@@ -520,6 +528,10 @@ export class LynxRepairSchedule {
  */
 export class LynxStripe {
   constructor(plan) {
+    if (!(plan instanceof LynxPlan)) {
+      throw new TypeError("LynxStripe requires a live LynxPlan");
+    }
+    plan._ensureLive();
     this.plan = plan;
     this._lynx = plan._lynx;
     this.k = plan.k;
@@ -650,7 +662,7 @@ export class LynxStripe {
       dv.setUint32(base + 3360 + 24, 0, true);
       return 0;
     }
-    if (typeof auth !== "object" || !(auth.expectedDigest instanceof Uint8Array) || auth.expectedDigest.length !== LYNX_HASH_BYTES) {
+    if (!isPlainObject(auth) || !(auth.expectedDigest instanceof Uint8Array) || auth.expectedDigest.length !== LYNX_HASH_BYTES) {
       throw new TypeError("StripeAuth requires { stripeId, generation, expectedDigest: Uint8Array(32) }");
     }
     const sid = parseU64BigInt(auth.stripeId ?? 1n, "auth.stripeId");
@@ -856,6 +868,9 @@ export class LynxPlan {
 
   requirements(op, schedulePtr = 0, ecReqPtr = 0, descriptors = 0) {
     this._ensureLive();
+    if (!isU32Int(op) || !isU32Int(schedulePtr) || !isU32Int(ecReqPtr) || !isU32Int(descriptors)) {
+      throw new RangeError("requirements arguments must be uint32 integers");
+    }
     const tmp = this._lynx._scratchPtr;
     const rc = this._lynx.exports.lynx_requirements(
       this.ptr,
@@ -916,7 +931,10 @@ export class LynxPlan {
   }
 
   _writeIoPolicy(ptr, ioPolicy) {
-    if (!ioPolicy) return 0;
+    if (ioPolicy === null || ioPolicy === undefined) return 0;
+    if (!isPlainObject(ioPolicy)) {
+      throw new TypeError("LynxIoPolicy must be an object or null");
+    }
     const policy = ioPolicy.policy ?? (ioPolicy.sectorBytes ? LynxIoPolicyMode.DEVICE : LynxIoPolicyMode.EXACT);
     const sectorBytes = ioPolicy.sectorBytes ?? 0;
     const maxExtents = ioPolicy.maxExtentsPerHelper ?? 0;
@@ -945,6 +963,9 @@ export class LynxPlan {
     let maxHelpers = 0;
     let ioPolicy = null;
     if (methodOrOptions !== undefined && methodOrOptions !== null && typeof methodOrOptions === "object") {
+      if (!isPlainObject(methodOrOptions)) {
+        throw new TypeError("methodOrOptions must be a LynxRepairMode integer or options object");
+      }
       if (methodOrOptions.unavailable !== undefined) unavail = methodOrOptions.unavailable;
       if (methodOrOptions.slow !== undefined) slow = methodOrOptions.slow;
       if (methodOrOptions.method !== undefined) method = methodOrOptions.method;
@@ -1174,11 +1195,41 @@ export class LynxPlan {
     const nOut = outExt.length;
     const wsBytes = Math.max(64, schedule._workspaceBytes);
 
-    // Validate all jobs before allocating C batch descriptors.
+    // Validate all jobs (live stripe, matching plan/wireHash/shardBytes, and extent bounds) before allocating C batch descriptors.
     for (let j = 0; j < count; j++) {
       const jb = jobs[j];
-      if (!jb || !(jb.stripe instanceof LynxStripe) || jb.stripe._lynx !== this._lynx || jb.stripe.n !== this.n) {
-        throw new TypeError(`repairBatch job[${j}].stripe must be a live LynxStripe matching this plan`);
+      if (
+        !isPlainObject(jb) ||
+        !(jb.stripe instanceof LynxStripe) ||
+        jb.stripe._lynx !== this._lynx ||
+        !jb.stripe._shardBufs ||
+        !jb.stripe._meta ||
+        !jb.stripe.plan ||
+        jb.stripe.plan.ptr === 0
+      ) {
+        throw new TypeError(`repairBatch job[${j}].stripe must be a live LynxStripe from this LynxWasm module`);
+      }
+      if (
+        jb.stripe.plan !== this &&
+        (jb.stripe.n !== this.n ||
+         jb.stripe.k !== this.k ||
+         jb.stripe.shardBytes !== this.shardBytes ||
+         !bytes32Equal(jb.stripe.plan.info.wireHash, this.info.wireHash))
+      ) {
+        throw new RangeError(`repairBatch job[${j}].stripe plan/geometry/shardBytes mismatch with repair schedule`);
+      }
+      for (let i = 0; i < nSrc; i++) {
+        const se = srcExt[i];
+        if (!Number.isInteger(se.node) || se.node < 0 || se.node >= jb.stripe.n) {
+          throw new RangeError(`repairBatch job[${j}] extent node ${se.node} out of bounds`);
+        }
+        const sb = jb.stripe._shardBufs[se.node];
+        if (!sb || sb.ptr === 0) {
+          throw new Error(`repairBatch job[${j}] shard ${se.node} buffer has been freed`);
+        }
+        if (!Number.isSafeInteger(se.off) || !Number.isSafeInteger(se.len) || se.off < 0 || se.len < 0 || se.off + se.len > sb.byteLength) {
+          throw new RangeError(`repairBatch job[${j}] extent [${se.off}, ${se.off + se.len}) exceeds shardBytes ${sb.byteLength}`);
+        }
       }
       if (!Array.isArray(jb.outputs) || jb.outputs.length !== nOut) {
         throw new RangeError(`repairBatch job[${j}].outputs must have length ${nOut}`);
@@ -1193,11 +1244,12 @@ export class LynxPlan {
 
     // Allocate metadata arena + disjoint per-job workspace buffers.
     // Per job metadata: job_ptr(4) + status(4) + lynx_job_t(20) + lynx_in_t(28) + lynx_out_t(24) + lynx_exec_t(32) + ro[nSrc](8*nSrc) + rw[nOut](8*nOut)
+    const align64 = (n) => Math.ceil(n / 64) * 64;
     const bindingOff = 0;
     const jobPtrsOff = 64;
-    const statusesOff = jobPtrsOff + ((count * 4 + 63) & ~63);
-    const perJobBytes = ((20 + 28 + 24 + 32 + nSrc * 8 + nOut * 8) + 63) & ~63;
-    const jobsMetaOff = statusesOff + ((count * 4 + 63) & ~63);
+    const statusesOff = jobPtrsOff + align64(count * 4);
+    const perJobBytes = align64(20 + 28 + 24 + 32 + nSrc * 8 + nOut * 8);
+    const jobsMetaOff = statusesOff + align64(count * 4);
     const metaBuf = this._lynx.allocAligned(jobsMetaOff + count * perJobBytes);
     const wsBufs = [];
     try {
@@ -1353,7 +1405,7 @@ export class LynxWasm {
   }
 
   _writeConfig(ptr, cfg) {
-    if (!cfg || typeof cfg !== "object") {
+    if (!isPlainObject(cfg)) {
       throw new TypeError("LynxConfig object is required");
     }
     const prof = cfg.profile ?? LynxProfile.AUTO;
@@ -1421,7 +1473,7 @@ export class LynxWasm {
     this._writeConfig(reqPtr, requested);
     let cWlPtr = 0;
     if (workload !== null && workload !== undefined) {
-      if (typeof workload !== "object") throw new TypeError("workload must be an object or null");
+      if (!isPlainObject(workload)) throw new TypeError("workload must be an object or null");
       const wk = workload.workload ?? 0;
       const minDist = workload.minDistance ?? 0;
       if (!isU32Int(wk) || !isU32Int(minDist)) {
@@ -1481,31 +1533,58 @@ export class LynxWasm {
 
   wirePack(header) {
     this._ensureLive();
-    if (!header || typeof header !== "object") throw new TypeError("LynxWireHeader object is required");
-    const hdrPtr = this._scratchPtr;
-    const outPtr = hdrPtr + 64;
-    const magic = header.magic ?? new Uint8Array([0x4c, 0x59, 0x4e, 0x58]); // "LYNX"
-    if (!(magic instanceof Uint8Array) || magic.length !== 4) {
+    if (!isPlainObject(header)) throw new TypeError("LynxWireHeader object is required");
+    const rawMagic = header.magic ?? new Uint8Array([0x4c, 0x59, 0x4e, 0x58]); // "LYNX"
+    if (!(rawMagic instanceof Uint8Array) || rawMagic.length !== 4) {
       throw new TypeError("header.magic must be a 4-byte Uint8Array");
     }
+    const magic = rawMagic.buffer === this.memory.buffer ? rawMagic.slice() : rawMagic;
+    const wireVersion = header.wireVersion ?? 1;
+    const family = header.family;
+    const profile = header.profile;
+    const layout = header.layout;
+    if (!isU16Int(wireVersion) || !isU16Int(family) || !isU16Int(profile) || !isU16Int(layout)) {
+      throw new RangeError("wirePack wireVersion, family, profile, and layout must be uint16 integers");
+    }
+    const layoutParameter = header.layoutParameter ?? 0;
+    const k = header.k;
+    const r = header.r;
+    const l = header.l ?? 0;
+    const alpha = header.alpha;
+    const fieldTag = header.fieldTag;
+    const ringParam = header.ringParam ?? 0;
+    const generatorTag = header.generatorTag;
+    const groupTag = header.groupTag ?? 0;
+    const reserved0 = header.reserved0 ?? 0;
+    const reserved1 = header.reserved1 ?? 0;
+    if (
+      !isU32Int(layoutParameter) || !isU32Int(k) || !isU32Int(r) || !isU32Int(l) || !isU32Int(alpha) ||
+      !isU32Int(fieldTag) || !isU32Int(ringParam) || !isU32Int(generatorTag) || !isU32Int(groupTag) ||
+      !isU32Int(reserved0) || !isU32Int(reserved1)
+    ) {
+      throw new RangeError("wirePack 32-bit header fields must be uint32 integers");
+    }
+    const shardBytes = parseU64BigInt(header.shardBytes, "header.shardBytes");
+    const hdrPtr = this._scratchPtr;
+    const outPtr = hdrPtr + 64;
     new Uint8Array(this.memory.buffer, hdrPtr, 4).set(magic);
     const dv = new DataView(this.memory.buffer, hdrPtr, 64);
-    dv.setUint16(4, (header.wireVersion ?? 1) & 0xffff, true);
-    dv.setUint16(6, header.family & 0xffff, true);
-    dv.setUint16(8, header.profile & 0xffff, true);
-    dv.setUint16(10, header.layout & 0xffff, true);
-    dv.setUint32(12, (header.layoutParameter ?? 0) >>> 0, true);
-    dv.setUint32(16, header.k >>> 0, true);
-    dv.setUint32(20, header.r >>> 0, true);
-    dv.setUint32(24, (header.l ?? 0) >>> 0, true);
-    dv.setUint32(28, header.alpha >>> 0, true);
-    dv.setBigUint64(32, parseU64BigInt(header.shardBytes, "header.shardBytes"), true);
-    dv.setUint32(40, header.fieldTag >>> 0, true);
-    dv.setUint32(44, (header.ringParam ?? 0) >>> 0, true);
-    dv.setUint32(48, header.generatorTag >>> 0, true);
-    dv.setUint32(52, (header.groupTag ?? 0) >>> 0, true);
-    dv.setUint32(56, (header.reserved0 ?? 0) >>> 0, true);
-    dv.setUint32(60, (header.reserved1 ?? 0) >>> 0, true);
+    dv.setUint16(4, wireVersion, true);
+    dv.setUint16(6, family, true);
+    dv.setUint16(8, profile, true);
+    dv.setUint16(10, layout, true);
+    dv.setUint32(12, layoutParameter >>> 0, true);
+    dv.setUint32(16, k >>> 0, true);
+    dv.setUint32(20, r >>> 0, true);
+    dv.setUint32(24, l >>> 0, true);
+    dv.setUint32(28, alpha >>> 0, true);
+    dv.setBigUint64(32, shardBytes, true);
+    dv.setUint32(40, fieldTag >>> 0, true);
+    dv.setUint32(44, ringParam >>> 0, true);
+    dv.setUint32(48, generatorTag >>> 0, true);
+    dv.setUint32(52, groupTag >>> 0, true);
+    dv.setUint32(56, reserved0 >>> 0, true);
+    dv.setUint32(60, reserved1 >>> 0, true);
     const rc = this.exports.lynx_wire_pack(hdrPtr, outPtr);
     this._check(rc, "lynx_wire_pack");
     return new Uint8Array(this.memory.buffer, outPtr, LYNX_WIRE_BYTES).slice();
@@ -1555,11 +1634,15 @@ export class LynxWasm {
   createPlanFromWire(wire, isa = LynxIsa.AUTO) {
     this._ensureLive();
     if (!isU32Int(isa)) throw new RangeError(`Invalid ISA selector: ${isa}`);
-    const hdr = this.wireUnpack(wire);
+    if (!(wire instanceof Uint8Array) || wire.length !== LYNX_WIRE_BYTES) {
+      throw new TypeError("wire descriptor must be a 64-byte Uint8Array");
+    }
+    const safeWire = wire.buffer === this.memory.buffer ? wire.slice() : wire;
+    const hdr = this.wireUnpack(safeWire);
     const wirePtr = this._scratchPtr;
     const outPlanPtr = wirePtr + 64;
     const infoPtr = wirePtr + 128;
-    this._writeWire(wirePtr, wire);
+    this._writeWire(wirePtr, safeWire);
     let rc = this.exports.lynx_plan_from_wire(wirePtr, isa >>> 0, outPlanPtr);
     this._check(rc, "lynx_plan_from_wire");
     const planPtr = new DataView(this.memory.buffer).getUint32(outPlanPtr, true);

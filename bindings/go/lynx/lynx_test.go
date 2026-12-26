@@ -1235,4 +1235,64 @@ func TestR5RecommendWirePackNodeInfoBatchAndAuthPMDS(t *testing.T) {
 			t.Fatalf("shard %d mismatch after EcAuthPMDS", i)
 		}
 	}
+
+	// Multi-worker RepairFlat & RepairFlatAuth with cgocheck2 pinning + concurrent GC stress
+	mtPlan, err := lynx.NewPlanFromWire(repacked, lynx.ISAAuto, lynx.ExecOptions{Workers: 4})
+	if err != nil {
+		t.Fatalf("NewPlanFromWire(Workers: 4): %v", err)
+	}
+	defer mtPlan.Close()
+	fSched, err := mtPlan.PrepareRepair(lynx.RepairRequest{
+		Unavailable: []uint32{0},
+		Wanted:      []uint32{0},
+	}, lynx.ExactReads())
+	if err != nil {
+		t.Fatalf("PrepareRepair flat: %v", err)
+	}
+	defer fSched.Close()
+	srcs := fSched.Sources()
+	outs := fSched.Outputs()
+	var flatSrc []byte
+	inPcs := make([]lynx.Piece, len(srcs))
+	for i, sr := range srcs {
+		off := uint64(len(flatSrc))
+		flatSrc = append(flatSrc, s1[sr.Node][sr.Off:sr.Off+sr.Len]...)
+		inPcs[i] = lynx.Piece{Slot: uint32(i), Buffer: 0, SlotOff: 0, BufferOff: off, Len: sr.Len}
+	}
+	outPcs := []lynx.Piece{{Slot: 0, Buffer: 0, SlotOff: 0, BufferOff: 0, Len: outs[0].Len}}
+	leafDig, err := mtPlan.LeafDigest(s1[0], 55, 9, outs[0], ws)
+	if err != nil {
+		t.Fatalf("LeafDigest: %v", err)
+	}
+	leafAuth := &lynx.LeafAuth{
+		Scheme:     lynx.LeafSha256,
+		StripeID:   55,
+		Generation: 9,
+		Leaves:     []lynx.Leaf{{Generation: 9, Digest: leafDig}},
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lws := lynx.NewWorkspace()
+			defer lws.Close()
+			srcCopy := slices.Clone(flatSrc)
+			inCopy := slices.Clone(inPcs)
+			outCopy := slices.Clone(outPcs)
+			dstBuf := make([]byte, outs[0].Len)
+			for iter := 0; iter < 12; iter++ {
+				clear(dstBuf)
+				if err := fSched.RepairFlatAuth(srcCopy, inCopy, dstBuf, outCopy, leafAuth, lws); err != nil {
+					t.Errorf("RepairFlatAuth: %v", err)
+					return
+				}
+				if !bytes.Equal(dstBuf, s1[0]) {
+					t.Errorf("RepairFlatAuth output mismatch")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

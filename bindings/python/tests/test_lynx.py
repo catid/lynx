@@ -901,6 +901,44 @@ class DiagonalMdsR4Test(unittest.TestCase):
             for idx in range(17):
                 self.assertEqual(bytes(corrupted[idx]), bytes(s1[idx]))
 
+    def test_adversarial_type_and_wire_bounds(self) -> None:
+        import dataclasses
+
+        cfg = lynx.Config.clay4(6, 4096)
+        info = lynx.describe(cfg)
+        self.assertEqual(lynx.inspect_wire(info.wire), lynx.Config(lynx.Profile.CLAY_SHARED16, 6, 4, 0, 4096, lynx.Layout.SHARED_ROTATE, 0))
+        hdr = lynx.wire_unpack(info.wire)
+        self.assertEqual(lynx.wire_pack(hdr), info.wire)
+
+        # uint16 overflow (> 0xFFFF) MUST NOT wrap mod 65536 into valid fields
+        for field, bad_val in (("wire_version", 0x10001), ("family", 0x10001), ("profile", 0x10000 + 101), ("layout", 0x10000 + 7)):
+            with self.assertRaises(lynx.LynxError):
+                lynx.wire_pack(dataclasses.replace(hdr, **{field: bad_val}))
+
+        # bool / float / str / non-bytes rejection across wire_pack, Workload, StripeAuth, LeafAuth, and topology helpers
+        with self.assertRaises(TypeError):
+            lynx.wire_pack(dataclasses.replace(hdr, profile=True))  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            lynx.wire_pack(dataclasses.replace(hdr, magic="LYNX"))  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            lynx.recommend_profile(lynx.Config.auto(10, r=6, shard_bytes=4096), lynx.Workload(workload=True))  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            lynx.lrc_logical_to_ring_slot(True, 1, 1, 0)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            lynx.flat_t16_logical_to_physical_slot(True, 0)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            lynx.flat_t16_diagonal_logical_to_physical_sector(True, 16, 0, 0)  # type: ignore[arg-type]
+
+        with lynx.Plan(cfg) as plan:
+            shards = [bytearray(4096) for _ in range(10)]
+            shards[6:] = plan.encode(shards[:6])
+            with self.assertRaises(TypeError):
+                plan.verify(shards, auth=lynx.StripeAuth(1, 1, "a" * 32))  # type: ignore[arg-type]
+            # Strided non-contiguous memoryview MUST fail closed with BufferError
+            strided = memoryview(bytearray(8192))[::2]
+            with self.assertRaises(BufferError):
+                plan.encode([strided] + shards[1:6])
+
 
 if __name__ == "__main__":
     unittest.main()

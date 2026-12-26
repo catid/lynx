@@ -3719,6 +3719,149 @@ bool test_r5_cpp20_parity_wrappers() {
         REQ_RC(lynx::correct_errors(pl, ec, all_rw, rep, x), LYNX_SUCCESS, "cpp20 correct_errors");
         REQ(rep.errors == 1u && mask_has(rep.error_nodes, 3u), "cpp20 correct_errors report");
         REQ_RC(lynx::verify_shards(pl, all_ro, x), LYNX_SUCCESS, "cpp20 verify after correct_errors");
+
+        // Wrong (data, parity) split whose sum equals n=13 MUST fail closed with LYNX_INVALID_SIZE!
+        std::array<const void*, 9> bad_d9{};
+        std::array<void*, 4> bad_p4{};
+        std::array<const void*, 7> bad_d7{};
+        std::array<void*, 6> bad_p6{};
+        for (std::size_t i = 0u; i < 9u; ++i) bad_d9[i] = bufs[i].data();
+        for (std::size_t i = 0u; i < 4u; ++i) bad_p4[i] = bufs[9u + i].data();
+        for (std::size_t i = 0u; i < 7u; ++i) bad_d7[i] = bufs[i].data();
+        for (std::size_t i = 0u; i < 6u; ++i) bad_p6[i] = bufs[7u + i].data();
+        REQ_RC(lynx::encode_shards(pl, bad_d9, bad_p4, x), LYNX_INVALID_SIZE, "cpp20 encode_shards 9+4!=8+5");
+        REQ_RC(lynx::encode_shards(pl, bad_d7, bad_p6, x), LYNX_INVALID_SIZE, "cpp20 encode_shards 7+6!=8+5");
+        REQ_RC(lynx::encode_shards(pl, all_ro, std::span<void* const>{}, x), LYNX_INVALID_SIZE, "cpp20 encode_shards 13+0");
+        REQ_RC(lynx::encode_shards(pl, std::span<const void* const>{}, all_rw, x), LYNX_INVALID_SIZE, "cpp20 encode_shards 0+13");
+    }
+    return true;
+}
+
+bool test_r6_adversarial_contracts() {
+    // 1. Strict reserved / flags == 0 enforcement across lynx_in_t, lynx_out_t, lynx_exec_t, lynx_integrity_t, lynx_job_t
+    const lynx_config_t cfg = lynx::clay4(6u, 4096ULL);
+    lynx::Plan pl;
+    REQ_RC(pl.create(cfg), LYNX_SUCCESS, "r6 plan create");
+    std::vector<std::vector<uint8_t>> bufs(10u, std::vector<uint8_t>(4096u, 0x3Cu));
+    std::array<lynx_ro_t, 6> dro{};
+    std::array<lynx_rw_t, 4> prw{};
+    std::array<lynx_ro_t, 10> nro{};
+    std::array<lynx_rw_t, 10> nrw{};
+    for (std::size_t i = 0u; i < 6u; ++i) dro[i] = {bufs[i].data(), 4096u};
+    for (std::size_t i = 0u; i < 4u; ++i) prw[i] = {bufs[6u + i].data(), 4096u};
+    for (std::size_t i = 0u; i < 10u; ++i) {
+        nro[i] = {bufs[i].data(), 4096u};
+        nrw[i] = {bufs[i].data(), 4096u};
+    }
+    lynx_need_t need{};
+    REQ_RC(lynx::requirements(pl, LYNX_OP_ENCODE, nullptr, nullptr, 1u, 10u, need), LYNX_SUCCESS, "r6 enc reqs");
+    lynx::Workspace ws;
+    REQ_RC(ws.allocate(need.workspace_bytes + 131072u), LYNX_SUCCESS, "r6 ws alloc");
+    lynx_in_t in = lynx::inputs(dro);
+    lynx_out_t out = lynx::outputs(prw);
+    lynx_exec_t x = lynx::exec(ws.borrow());
+
+    in.reserved = 1u;
+    REQ_RC(lynx_encode(pl.get(), &in, &out, &x), LYNX_INVALID_ARGUMENT, "r6 lynx_in_t.reserved != 0");
+    in.reserved = 0u;
+    out.reserved = 1u;
+    REQ_RC(lynx_encode(pl.get(), &in, &out, &x), LYNX_INVALID_ARGUMENT, "r6 lynx_out_t.reserved != 0");
+    out.reserved = 0u;
+    out.flags = 1u;
+    REQ_RC(lynx_encode(pl.get(), &in, &out, &x), LYNX_INVALID_ARGUMENT, "r6 lynx_out_t.flags != 0");
+    out.flags = 0u;
+    x.reserved = 1u;
+    REQ_RC(lynx_encode(pl.get(), &in, &out, &x), LYNX_INVALID_ARGUMENT, "r6 lynx_exec_t.reserved != 0");
+    x.reserved = 0u;
+    REQ_RC(lynx_encode(pl.get(), &in, &out, &x), LYNX_SUCCESS, "r6 valid encode");
+
+    lynx_hash_t dig{};
+    REQ_RC(lynx_digest(pl.get(), &in, 11ULL, 2ULL, nullptr, &dig, &x), LYNX_SUCCESS, "r6 digest");
+    lynx_integrity_t auth{1u, LYNX_STRIPE_SHA256, 11ULL, 2ULL, dig, nullptr, 0u};
+    lynx_exec_t ax = x;
+    ax.auth = &auth;
+    lynx_in_t vin = lynx::inputs(nro);
+    lynx_out_t vout = lynx::outputs(nrw);
+    REQ_RC(lynx_verify(pl.get(), &vin, &ax), LYNX_INVALID_ARGUMENT, "r6 lynx_integrity_t.reserved != 0 verify");
+    lynx_ec_request_t ec{LYNX_EC_AUTH_PMDS, 1u, {}};
+    lynx_ec_result_t ecrep{};
+    REQ_RC(lynx_correct_views(pl.get(), &ec, &vout, &ecrep, &ax), LYNX_INVALID_ARGUMENT, "r6 lynx_integrity_t.reserved != 0 pmds");
+
+    lynx_repair_request_t rreq{};
+    rreq.unavailable = make_mask(std::array<uint32_t, 1>{0u});
+    rreq.wanted = rreq.unavailable;
+    lynx::Schedule sch;
+    REQ_RC(sch.create(pl, rreq), LYNX_SUCCESS, "r6 sched create");
+    lynx_schedule_info_t sinfo{};
+    REQ_RC(sch.info(sinfo), LYNX_SUCCESS, "r6 sched info");
+    std::vector<std::vector<uint8_t>> sbufs(sinfo.source_count);
+    std::vector<lynx_ro_t> sro(sinfo.source_count);
+    for (std::size_t i = 0u; i < sinfo.source_count; ++i) {
+        const auto& s = sinfo.sources[i];
+        sbufs[i].assign(bufs[s.node].data() + s.off, bufs[s.node].data() + s.off + s.len);
+        sro[i] = {sbufs[i].data(), static_cast<std::size_t>(s.len)};
+    }
+    std::vector<uint8_t> obuf(4096u, 0u);
+    lynx_rw_t orw{obuf.data(), 4096u};
+    lynx_in_t bin{0u, LYNX_SOURCE_SLOTS, sro.data(), sro.size(), nullptr, 0u, &sinfo.binding_hash};
+    lynx_out_t bout{0u, 0u, &orw, 1u, nullptr, 0u};
+    lynx_job_t jb{1u, 0u, &bin, &bout, &x};
+    const lynx_job_t* jptrs[1] = {&jb};
+    LynxResult jst[1] = {LYNX_INTERNAL_ERROR};
+    REQ_RC(lynx_repair_batch(pl.get(), sch.get(), jptrs, 1u, jst), LYNX_INVALID_ARGUMENT, "r6 lynx_job_t.reserved != 0");
+
+    // 2. DIAGONAL_MDS unavailable-node resident slice len == 0 and uint64 overflow rejection
+    {
+        lynx::Plan dpl;
+        REQ_RC(dpl.create(lynx::wide16_diagonal(65536ULL)), LYNX_SUCCESS, "r6 diag plan");
+        lynx_repair_request_t dreq{};
+        dreq.unavailable = make_mask(std::array<uint32_t, 1>{0u});
+        dreq.wanted = dreq.unavailable;
+        lynx_range_t zero_res{0u, LYNX_STORED, 4096ULL, 0ULL};
+        lynx_io_policy_t pol{};
+        pol.policy = LYNX_IO_DEVICE;
+        pol.sector_bytes = 4096u;
+        pol.resident = &zero_res;
+        pol.resident_count = 1u;
+        lynx_schedule_t* raw_sch = nullptr;
+        REQ_RC(lynx_schedule_create(dpl.get(), &dreq, &pol, &raw_sch), LYNX_BAD_SLICE, "r6 diag zero-len resident");
+        lynx_range_t ovf_res{0u, LYNX_STORED, UINT64_MAX - 1024ULL, 4096ULL};
+        pol.resident = &ovf_res;
+        REQ_RC(lynx_schedule_create(dpl.get(), &dreq, &pol, &raw_sch), LYNX_OVERFLOW, "r6 diag overflow resident");
+    }
+
+    // 3. Concurrent multi-thread callers sharing a single lynx::ParallelExecutor (TSan + deadlock regression)
+    {
+        lynx::ParallelExecutor pool;
+        REQ_RC(lynx::ParallelExecutor::create(3u, pool), LYNX_SUCCESS, "r6 pool create");
+        lynx::Workspace ws_a, ws_b;
+        REQ_RC(ws_a.allocate(need.workspace_bytes + 65536u), LYNX_SUCCESS, "r6 ws_a");
+        REQ_RC(ws_b.allocate(need.workspace_bytes + 65536u), LYNX_SUCCESS, "r6 ws_b");
+        bool ok_a = true, ok_b = true;
+        auto worker_fn = [&](lynx::Workspace& w, bool& ok_out) {
+            std::vector<std::vector<uint8_t>> local_p(4u, std::vector<uint8_t>(4096u, 0u));
+            std::array<lynx_rw_t, 4> lrw{};
+            for (std::size_t i = 0u; i < 4u; ++i) lrw[i] = {local_p[i].data(), 4096u};
+            lynx_out_t lout = lynx::outputs(lrw);
+            const lynx_exec_t lx = pool.exec(w.borrow());
+            for (int iter = 0; iter < 24; ++iter) {
+                if (lynx_encode(pl.get(), &in, &lout, &lx) != LYNX_SUCCESS) {
+                    ok_out = false;
+                    return;
+                }
+                for (std::size_t i = 0u; i < 4u; ++i) {
+                    if (local_p[i] != bufs[6u + i]) {
+                        ok_out = false;
+                        return;
+                    }
+                }
+            }
+        };
+        std::thread t1(worker_fn, std::ref(ws_a), std::ref(ok_a));
+        std::thread t2(worker_fn, std::ref(ws_b), std::ref(ok_b));
+        t1.join();
+        t2.join();
+        REQ(ok_a && ok_b, "r6 concurrent shared ParallelExecutor");
     }
     return true;
 }
@@ -3746,6 +3889,7 @@ int main() {
     if (!test_r4_diagonal_mds_burst_e2e()) return 17;
     if (!test_r4_mrlrc_fused_cost_and_direct_solver()) return 18;
     if (!test_r5_cpp20_parity_wrappers()) return 19;
+    if (!test_r6_adversarial_contracts()) return 20;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

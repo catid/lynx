@@ -47,6 +47,38 @@ if(LYNX_ARCH_WASM32 AND LYNX_WASM_SIMD128)
     )
 endif()
 
+# Pin Clay-R6 hot inner loops to 64-byte boundaries (Zen 5 Op-Cache / L1I window
+# invariance across both shared liblynx.so and static liblynx.a links) without
+# perturbing Track D LRC or baseline API translation units.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC AND NOT LYNX_ARCH_WASM32)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-falign-loops=64" LYNX_CXX_HAS_FALIGN_LOOPS_64)
+    if(LYNX_CXX_HAS_FALIGN_LOOPS_64)
+        set(_lynx_clay_r6_align_sources
+            src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp
+            src/profiles/clay_r6/clay_r6_engine.cpp
+            src/profiles/clay_r6/clay_r6_kernels_scalar.cpp
+        )
+        if(LYNX_ARCH_X86_64)
+            list(APPEND _lynx_clay_r6_align_sources
+                src/profiles/clay_r6/clay_r6_kernels_ssse3.cpp
+                src/profiles/clay_r6/clay_r6_kernels_avx2.cpp
+                src/profiles/clay_r6/clay_r6_kernels_avx2_gfni.cpp
+                src/profiles/clay_r6/clay_r6_kernels_avx512.cpp
+                src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp
+            )
+        endif()
+        if(LYNX_ARCH_ARM64)
+            list(APPEND _lynx_clay_r6_align_sources
+                src/profiles/clay_r6/clay_r6_kernels_neon.cpp
+            )
+        endif()
+        set_property(SOURCE ${_lynx_clay_r6_align_sources}
+            APPEND PROPERTY COMPILE_OPTIONS "-falign-loops=64"
+        )
+    endif()
+endif()
+
 if(LYNX_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/clay_r6/test_clay_r6.cpp")
     add_executable(test_clay_r6 tests/clay_r6/test_clay_r6.cpp)
     set_target_properties(test_clay_r6 PROPERTIES
@@ -67,10 +99,10 @@ if(LYNX_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/clay_r6/test_c
         target_compile_options(test_clay_r6 PRIVATE ${LYNX_SANITIZER_FLAGS})
         target_link_options(test_clay_r6 PRIVATE ${LYNX_SANITIZER_FLAGS})
     endif()
-    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND NOT LYNX_ENABLE_SANITIZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND NOT LYNX_ENABLE_SANITIZERS AND NOT LYNX_BUILD_FUZZERS AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
         target_compile_definitions(test_clay_r6 PRIVATE LYNX_BENCH_WRAP_ALLOC=1 LYNX_SANITIZERS_ACTIVE=0)
         lynx_wrap_allocations(test_clay_r6)
-    elseif(LYNX_ENABLE_SANITIZERS OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
+    elseif(LYNX_ENABLE_SANITIZERS OR LYNX_BUILD_FUZZERS OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}" MATCHES "-fsanitize=")
         target_compile_definitions(test_clay_r6 PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=1)
     else()
         target_compile_definitions(test_clay_r6 PRIVATE LYNX_BENCH_WRAP_ALLOC=0 LYNX_SANITIZERS_ACTIVE=0)

@@ -152,7 +152,9 @@ if(TARGET lynx_shared)
             "-Wl,--version-script=${_lynx_ver_file}"
             "-Wl,--exclude-libs,ALL"
         )
-        if(NOT LYNX_ENABLE_SANITIZERS)
+        if(NOT LYNX_ENABLE_SANITIZERS
+           AND NOT LYNX_BUILD_FUZZERS
+           AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_C_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}" MATCHES "-fsanitize=")
             target_link_options(lynx_shared PRIVATE "-Wl,--no-undefined")
         endif()
         set_property(TARGET lynx_shared APPEND PROPERTY LINK_DEPENDS "${_lynx_ver_file}")

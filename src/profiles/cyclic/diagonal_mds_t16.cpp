@@ -942,8 +942,16 @@ LYNX_NOINLINE LynxResult t16_diag_plan_burst_repair(
     size_t filt_cnt = 0u;
     for (size_t i = 0u; i < limits->resident_count; ++i) {
         const lynx_range_t& r = limits->resident[i];
-        if (r.role != LYNX_STORED || r.node >= kT16N ||
-            r.off > shard_bytes || r.len > shard_bytes - r.off) {
+        if (r.node >= LYNX_MAX_NODES) {
+            return LYNX_INVALID_ARGUMENT;
+        }
+        if (r.len == 0u) {
+            return LYNX_BAD_SLICE;
+        }
+        if (r.off > UINT64_MAX - r.len) {
+            return LYNX_OVERFLOW;
+        }
+        if (r.role != LYNX_STORED || r.node >= kT16N || r.off + r.len > shard_bytes) {
             return LYNX_BAD_SLICE;
         }
         res_sorted[i] = r;

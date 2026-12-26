@@ -898,6 +898,46 @@ for (const [label, lynx, isa] of [
   assert.equal(Buffer.compare(Buffer.from(st1.shardView(1)), Buffer.from(orig1_1)), 0);
   assert.equal(Buffer.compare(Buffer.from(st1.shardView(5)), Buffer.from(orig1_5)), 0);
 
+  // Adversarial WASM FFI regression checks:
+  // 1) Cross-plan stripe with same n (17) but smaller shardBytes (1024 vs 4096) & disposed stripe in repairBatch
+  const smallPlan = lynx.createPlan({ profile: LynxProfile.LRC_MR2_GF8, k: 12, l: 2, r: 3, shardBytes: 1024 });
+  const smallStripe = smallPlan.createStripe();
+  const advSched = plan.createRepairSchedule([0], [0]);
+  const advOut = lynx.allocAligned(4096);
+  assert.throws(
+    () => plan.repairBatch(advSched, [{ stripe: smallStripe, outputs: [advOut] }]),
+    RangeError,
+    `${label} cross-plan stripe in repairBatch must throw RangeError`
+  );
+  smallStripe.dispose();
+  assert.throws(
+    () => plan.repairBatch(advSched, [{ stripe: smallStripe, outputs: [advOut] }]),
+    TypeError,
+    `${label} disposed stripe in repairBatch must throw TypeError`
+  );
+  advOut.free();
+  advSched.dispose();
+  smallPlan.dispose();
+
+  // 2) wirePack strict uint16/uint32 bounds (no silent & 0xffff or >>> 0 wrap)
+  const unpacked = lynx.wireUnpack(plan.info.wire);
+  assert.throws(() => lynx.wirePack({ ...unpacked, profile: 0x10000 + unpacked.profile }), RangeError);
+  assert.throws(() => lynx.wirePack({ ...unpacked, wireVersion: 0x10001 }), RangeError);
+  assert.throws(() => lynx.wirePack({ ...unpacked, k: -1 }), RangeError);
+  assert.throws(() => lynx.wirePack({ ...unpacked, k: 2 ** 32 }), RangeError);
+  assert.throws(() => lynx.wirePack({ ...unpacked, alpha: NaN }), RangeError);
+
+  // 3) createPlanFromWire when wire is a Uint8Array view directly overlapping _scratchPtr + 64..128
+  const scratchOverlapView = new Uint8Array(lynx.memory.buffer, lynx._scratchPtr + 64, 64);
+  scratchOverlapView.set(plan.info.wire);
+  const fromOverlapPlan = lynx.createPlanFromWire(scratchOverlapView);
+  assert.equal(fromOverlapPlan.n, plan.n, `${label} createPlanFromWire scratch-overlap resilience`);
+  fromOverlapPlan.dispose();
+
+  // 4) Non-plain-object ioPolicy / methodOrOptions rejection
+  assert.throws(() => plan.createRepairSchedule([0], [0], { ioPolicy: 123 }), TypeError);
+  assert.throws(() => plan.createRepairSchedule([0], [0], [1]), TypeError);
+
   st1.dispose();
   st2.dispose();
   plan.dispose();

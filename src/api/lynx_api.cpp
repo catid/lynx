@@ -499,6 +499,9 @@ LynxResult validate_integrity(const lynx_integrity_t* auth) noexcept {
     if (!addr_range_valid(auth, sizeof(lynx_integrity_t))) {
         return LYNX_OVERFLOW;
     }
+    if (auth->reserved != 0u) {
+        return LYNX_INVALID_ARGUMENT;
+    }
     if (auth->scheme == LYNX_STRIPE_SHA256) {
         if (auth->leaves != nullptr || auth->leaf_count != 0u) {
             return LYNX_INVALID_ARGUMENT;
@@ -518,7 +521,7 @@ LynxResult validate_exec(const lynx_exec_t* exec) noexcept {
     if (!addr_range_valid(exec, sizeof(lynx_exec_t))) {
         return LYNX_OVERFLOW;
     }
-    if (exec->workers == 0u) {
+    if (exec->reserved != 0u || exec->workers == 0u) {
         return LYNX_INVALID_ARGUMENT;
     }
     if (exec->parallel_for == nullptr && exec->workers != 1u) {
@@ -546,6 +549,9 @@ LynxResult validate_in(const lynx_in_t* in) noexcept {
     }
     if (!addr_range_valid(in, sizeof(lynx_in_t))) {
         return LYNX_OVERFLOW;
+    }
+    if (in->reserved != 0u) {
+        return LYNX_INVALID_ARGUMENT;
     }
     LynxResult rc = check_elem_span(in->buffers, in->count, sizeof(lynx_ro_t), false);
     if (rc != LYNX_SUCCESS) {
@@ -584,6 +590,9 @@ LynxResult validate_out(const lynx_out_t* out) noexcept {
     }
     if (!addr_range_valid(out, sizeof(lynx_out_t))) {
         return LYNX_OVERFLOW;
+    }
+    if (out->reserved != 0u || out->flags != 0u) {
+        return LYNX_INVALID_ARGUMENT;
     }
     LynxResult rc = check_elem_span(out->buffers, out->count, sizeof(lynx_rw_t), false);
     if (rc != LYNX_SUCCESS) {
@@ -6162,7 +6171,7 @@ LYNX_API LynxResult LYNX_CALL lynx_repair_batch(
         if (!addr_range_valid(jobs[i], sizeof(lynx_job_t))) {
             return LYNX_OVERFLOW;
         }
-        if (jobs[i]->flags != 0u) {
+        if (jobs[i]->reserved != 0u || jobs[i]->flags != 0u) {
             return LYNX_INVALID_ARGUMENT;
         }
         rc = validate_in(jobs[i]->in);
