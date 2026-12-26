@@ -89,6 +89,72 @@ const (
 	RequireLeaves uint32 = C.LYNX_REQUIRE_LEAVES
 )
 
+// Repair objective selectors for RepairRequest.Objective.
+const (
+	MinCost   uint32 = C.LYNX_MIN_COST
+	MinFanout uint32 = C.LYNX_MIN_FANOUT
+	MinTime   uint32 = C.LYNX_MIN_TIME
+	MinBytes  uint32 = C.LYNX_MIN_BYTES
+)
+
+// WorkloadKind hints workload tradeoffs to RecommendProfile.
+type WorkloadKind uint32
+
+const (
+	WorkloadAuto    WorkloadKind = 0
+	WorkloadObject  WorkloadKind = C.LYNX_OBJECT
+	WorkloadMutable WorkloadKind = C.LYNX_MUTABLE
+	WorkloadArchive WorkloadKind = C.LYNX_ARCHIVE
+)
+
+// Workload supplies optional distance and capability requirements to RecommendProfile.
+type Workload struct {
+	Workload    WorkloadKind
+	MinDistance uint32
+	RequireCaps uint64
+}
+
+// NodeKind identifies a stripe node's algebraic role.
+type NodeKind uint32
+
+const (
+	NodeData   NodeKind = C.LYNX_DATA
+	NodeLocal  NodeKind = C.LYNX_LOCAL
+	NodeGlobal NodeKind = C.LYNX_GLOBAL
+)
+
+// NodeInfo describes one node's role and locality/repair groups inside a Plan.
+type NodeInfo struct {
+	Node        uint32
+	Kind        NodeKind
+	LocalGroup  uint32
+	RackGroup   uint32
+	RepairGroup uint32
+	Position    uint32
+	Caps        uint64
+}
+
+// WireHeader is the unpacked host-endian representation of a 64-byte WireDescriptor.
+type WireHeader struct {
+	Magic           [4]byte
+	WireVersion     uint16
+	Family          uint16
+	Profile         Profile
+	Layout          Layout
+	LayoutParameter uint32
+	K               uint32
+	R               uint32
+	L               uint32
+	Alpha           uint32
+	ShardBytes      uint64
+	FieldTag        uint32
+	RingParam       uint32
+	GeneratorTag    uint32
+	GroupTag        uint32
+	Reserved0       uint32
+	Reserved1       uint32
+}
+
 // Profile selects a codec. Seven production profiles use byte grids (minimum m, multiple b).
 // 101 (1024, 1024), 105 (2048, 2048), 106 (4096, 512), 230 (1024, 1024),
 // and 300, 311, 312 (64, 64). Pad to b * ceil(max(requested, m) / b).
@@ -517,6 +583,105 @@ func (cfg Config) RoundShardBytes(requested uint64) (uint64, error) {
 	return RoundShardBytes(cfg, requested)
 }
 
+// RecommendProfile resolves a concrete profile and layout for requested geometry and optional workload constraints.
+func RecommendProfile(requested Config, workload *Workload) (Config, error) {
+	cReq := requested.toC()
+	var cOut C.lynx_config_t
+	var wlPtr *C.lynx_workload_t
+	var cWl C.lynx_workload_t
+	if workload != nil {
+		cWl = C.lynx_workload_t{
+			workload:     C.uint32_t(workload.Workload),
+			min_distance: C.uint32_t(workload.MinDistance),
+			require_caps: C.uint64_t(workload.RequireCaps),
+		}
+		wlPtr = &cWl
+	}
+	if err := checkRC("RecommendProfile", C.lynx_recommend_profile(&cReq, wlPtr, &cOut)); err != nil {
+		return Config{}, err
+	}
+	return Config{
+		Profile:         Profile(cOut.profile),
+		Layout:          Layout(cOut.layout),
+		LayoutParameter: uint32(cOut.layout_parameter),
+		K:               uint32(cOut.k),
+		R:               uint32(cOut.r),
+		L:               uint32(cOut.l),
+		ShardBytes:      uint64(cOut.shard_bytes),
+	}, nil
+}
+
+// WirePack packs a host-endian WireHeader into a canonical 64-byte WireDescriptor.
+func WirePack(hdr WireHeader) (WireDescriptor, error) {
+	var h C.lynx_wire_header_t
+	for i := 0; i < 4; i++ {
+		h.magic[i] = C.uint8_t(hdr.Magic[i])
+	}
+	h.wire_version = C.uint16_t(hdr.WireVersion)
+	h.family = C.uint16_t(hdr.Family)
+	h.profile = C.uint16_t(hdr.Profile)
+	h.layout = C.uint16_t(hdr.Layout)
+	h.layout_parameter = C.uint32_t(hdr.LayoutParameter)
+	h.k = C.uint32_t(hdr.K)
+	h.r = C.uint32_t(hdr.R)
+	h.l = C.uint32_t(hdr.L)
+	h.alpha = C.uint32_t(hdr.Alpha)
+	h.shard_bytes = C.uint64_t(hdr.ShardBytes)
+	h.field_tag = C.uint32_t(hdr.FieldTag)
+	h.ring_param = C.uint32_t(hdr.RingParam)
+	h.generator_tag = C.uint32_t(hdr.GeneratorTag)
+	h.group_tag = C.uint32_t(hdr.GroupTag)
+	h.reserved0 = C.uint32_t(hdr.Reserved0)
+	h.reserved1 = C.uint32_t(hdr.Reserved1)
+	var out C.lynx_wire_t
+	if err := checkRC("WirePack", C.lynx_wire_pack(&h, &out)); err != nil {
+		return WireDescriptor{}, err
+	}
+	return wireFromC(out), nil
+}
+
+// WireUnpack unpacks a canonical 64-byte WireDescriptor into a host-endian WireHeader.
+func WireUnpack(wire WireDescriptor) (WireHeader, error) {
+	w := wireToC(wire)
+	var h C.lynx_wire_header_t
+	if err := checkRC("WireUnpack", C.lynx_wire_unpack(&w, &h)); err != nil {
+		return WireHeader{}, err
+	}
+	var magic [4]byte
+	for i := 0; i < 4; i++ {
+		magic[i] = byte(h.magic[i])
+	}
+	return WireHeader{
+		Magic:           magic,
+		WireVersion:     uint16(h.wire_version),
+		Family:          uint16(h.family),
+		Profile:         Profile(h.profile),
+		Layout:          Layout(h.layout),
+		LayoutParameter: uint32(h.layout_parameter),
+		K:               uint32(h.k),
+		R:               uint32(h.r),
+		L:               uint32(h.l),
+		Alpha:           uint32(h.alpha),
+		ShardBytes:      uint64(h.shard_bytes),
+		FieldTag:        uint32(h.field_tag),
+		RingParam:       uint32(h.ring_param),
+		GeneratorTag:    uint32(h.generator_tag),
+		GroupTag:        uint32(h.group_tag),
+		Reserved0:       uint32(h.reserved0),
+		Reserved1:       uint32(h.reserved1),
+	}, nil
+}
+
+// DescribeWire inspects a persisted 64-byte WireDescriptor and returns full PlanInfo metadata.
+func DescribeWire(wire WireDescriptor, isa ISA) (PlanInfo, error) {
+	w := wireToC(wire)
+	var info C.lynx_info_t
+	if err := checkRC("DescribeWire", C.lynx_inspect_wire(&w, C.lynx_isa_t(isa), &info)); err != nil {
+		return PlanInfo{}, err
+	}
+	return infoFromC(info), nil
+}
+
 func InspectWire(wire WireDescriptor) (Config, error) {
 	w := wireToC(wire)
 	var info C.lynx_info_t
@@ -839,6 +1004,26 @@ func (p *Plan) Info() (PlanInfo, error) {
 		return PlanInfo{}, err
 	}
 	return infoFromC(cInfo), nil
+}
+
+// NodeInfo queries per-node role and locality/repair group metadata.
+func (p *Plan) NodeInfo(node uint32) (NodeInfo, error) {
+	st, err := p.lock()
+	if err != nil {
+		return NodeInfo{}, err
+	}
+	defer st.unlock()
+	var r C.lynx_node_info_t
+	err = checkRC("NodeInfo", C.lynx_node_info(st.ptr, C.uint32_t(node), &r))
+	return NodeInfo{
+		Node:        uint32(r.node),
+		Kind:        NodeKind(r.kind),
+		LocalGroup:  uint32(r.local_group),
+		RackGroup:   uint32(r.rack_group),
+		RepairGroup: uint32(r.repair_group),
+		Position:    uint32(r.position),
+		Caps:        uint64(r.caps),
+	}, err
 }
 
 type PlaneExtent struct {
@@ -1542,6 +1727,211 @@ func (s *Schedule) RepairFlatAuth(src []byte, in []Piece, dst []byte, out []Piec
 	}
 	return checkRC("RepairFlat", C.repair_flat(p.ptr, st.ptr, (*C.uint8_t)(unsafe.Pointer(tablePtr(src))), C.size_t(len(src)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(in))), C.size_t(len(in)),
 		(*C.uint8_t)(unsafe.Pointer(tablePtr(dst))), C.size_t(len(dst)), (*C.lynx_piece_t)(unsafe.Pointer(tablePtr(out))), C.size_t(len(out)), st.binding, &x))
+}
+
+// BatchJob describes one stripe repair inside Schedule.RepairBatch.
+// When WholeShards is true, Sources holds all N stripe shards indexed by node;
+// otherwise Sources holds exact Schedule.Sources() slices in schedule order.
+type BatchJob struct {
+	Sources     [][]byte
+	Outputs     [][]byte
+	Auth        *LeafAuth
+	WholeShards bool
+}
+
+// RepairBatch executes multiple independent stripe repairs sharing a single Schedule
+// via lynx_repair_batch (disjoint C workspaces, parallel across Plan workers).
+func (s *Schedule) RepairBatch(jobs []BatchJob) ([]error, error) {
+	st, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer st.unlock()
+	count := len(jobs)
+	if count == 0 {
+		return nil, nil
+	}
+	p := st.parent
+	n, m := len(st.info.Sources), len(st.info.Outputs)
+	bad := func() error { return &Error{"RepairBatch", C.LYNX_INVALID_SIZE} }
+
+	for _, jb := range jobs {
+		if (jb.WholeShards && len(jb.Sources) != p.n) || (!jb.WholeShards && len(jb.Sources) != n) || len(jb.Outputs) != m {
+			return nil, bad()
+		}
+		for i, r := range st.info.Sources {
+			var b []byte
+			if jb.WholeShards {
+				b = jb.Sources[r.Node]
+				if len(b) != p.shardBytes || r.Off+r.Len > uint64(len(b)) {
+					return nil, bad()
+				}
+				b = b[r.Off : r.Off+r.Len]
+			} else {
+				b = jb.Sources[i]
+			}
+			if uint64(len(b)) != r.Len {
+				return nil, bad()
+			}
+		}
+		for i, b := range jb.Outputs {
+			if uint64(len(b)) != st.info.Outputs[i].Len {
+				return nil, bad()
+			}
+		}
+	}
+
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+
+	cJobPtrsPtr := C.lynx_alloc_aligned(C.size_t(count) * C.size_t(unsafe.Sizeof((*C.lynx_job_t)(nil))))
+	cJobsPtr := C.lynx_alloc_aligned(C.size_t(count) * C.size_t(unsafe.Sizeof(C.lynx_job_t{})))
+	cInsPtr := C.lynx_alloc_aligned(C.size_t(count) * C.size_t(unsafe.Sizeof(C.lynx_in_t{})))
+	cOutsPtr := C.lynx_alloc_aligned(C.size_t(count) * C.size_t(unsafe.Sizeof(C.lynx_out_t{})))
+	cExecsPtr := C.lynx_alloc_aligned(C.size_t(count) * C.size_t(unsafe.Sizeof(C.lynx_exec_t{})))
+	cStatusesPtr := C.lynx_alloc_aligned(C.size_t(count) * C.size_t(unsafe.Sizeof(C.LynxResult(0))))
+	cBindingPtr := C.lynx_alloc_aligned(C.size_t(unsafe.Sizeof(C.lynx_hash_t{})))
+	if cJobPtrsPtr == nil || cJobsPtr == nil || cInsPtr == nil || cOutsPtr == nil ||
+		cExecsPtr == nil || cStatusesPtr == nil || cBindingPtr == nil {
+		C.lynx_free_aligned(cJobPtrsPtr)
+		C.lynx_free_aligned(cJobsPtr)
+		C.lynx_free_aligned(cInsPtr)
+		C.lynx_free_aligned(cOutsPtr)
+		C.lynx_free_aligned(cExecsPtr)
+		C.lynx_free_aligned(cStatusesPtr)
+		C.lynx_free_aligned(cBindingPtr)
+		return nil, &Error{"RepairBatch", C.LYNX_OUT_OF_MEMORY}
+	}
+	defer C.lynx_free_aligned(cJobPtrsPtr)
+	defer C.lynx_free_aligned(cJobsPtr)
+	defer C.lynx_free_aligned(cInsPtr)
+	defer C.lynx_free_aligned(cOutsPtr)
+	defer C.lynx_free_aligned(cExecsPtr)
+	defer C.lynx_free_aligned(cStatusesPtr)
+	defer C.lynx_free_aligned(cBindingPtr)
+
+	*(*C.lynx_hash_t)(cBindingPtr) = st.binding
+	cJobPtrs := unsafe.Slice((**C.lynx_job_t)(cJobPtrsPtr), count)
+	cJobs := unsafe.Slice((*C.lynx_job_t)(cJobsPtr), count)
+	cIns := unsafe.Slice((*C.lynx_in_t)(cInsPtr), count)
+	cOuts := unsafe.Slice((*C.lynx_out_t)(cOutsPtr), count)
+	cExecs := unsafe.Slice((*C.lynx_exec_t)(cExecsPtr), count)
+	cStatuses := unsafe.Slice((*C.LynxResult)(cStatusesPtr), count)
+
+	var allocs []unsafe.Pointer
+	defer func() {
+		for _, ptr := range allocs {
+			C.lynx_free_aligned(ptr)
+		}
+	}()
+	alloc := func(bytes C.size_t) (unsafe.Pointer, error) {
+		if bytes == 0 {
+			return nil, nil
+		}
+		ptr := C.lynx_alloc_aligned(bytes)
+		if ptr == nil {
+			return nil, &Error{"RepairBatch", C.LYNX_OUT_OF_MEMORY}
+		}
+		allocs = append(allocs, ptr)
+		return ptr, nil
+	}
+
+	for j, jb := range jobs {
+		roPtr, err := alloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.lynx_ro_t{})))
+		if err != nil {
+			return nil, err
+		}
+		rwPtr, err := alloc(C.size_t(m) * C.size_t(unsafe.Sizeof(C.lynx_rw_t{})))
+		if err != nil {
+			return nil, err
+		}
+		wsPtr, err := alloc(st.size)
+		if err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			ros := unsafe.Slice((*C.lynx_ro_t)(roPtr), n)
+			for i, r := range st.info.Sources {
+				var b []byte
+				if jb.WholeShards {
+					b = jb.Sources[r.Node][r.Off : r.Off+r.Len]
+				} else {
+					b = jb.Sources[i]
+				}
+				p := unsafe.Pointer(&b[0])
+				pinner.Pin(p)
+				ros[i] = C.lynx_ro_t{data: p, bytes: C.size_t(len(b))}
+			}
+		}
+		if m > 0 {
+			rws := unsafe.Slice((*C.lynx_rw_t)(rwPtr), m)
+			for i, b := range jb.Outputs {
+				p := unsafe.Pointer(&b[0])
+				pinner.Pin(p)
+				rws[i] = C.lynx_rw_t{data: p, bytes: C.size_t(len(b))}
+			}
+		}
+		cIns[j] = C.lynx_in_t{
+			space:   C.LYNX_SOURCE_SLOTS,
+			buffers: (*C.lynx_ro_t)(roPtr),
+			count:   C.size_t(n),
+			binding: (*C.lynx_hash_t)(cBindingPtr),
+		}
+		cOuts[j] = C.lynx_out_t{
+			buffers: (*C.lynx_rw_t)(rwPtr),
+			count:   C.size_t(m),
+		}
+		x := p.exec
+		x.workspace = C.lynx_rw_t{data: wsPtr, bytes: st.size}
+		if jb.Auth != nil {
+			scheme := jb.Auth.Scheme
+			if scheme == 0 {
+				scheme = LeafSha256
+			}
+			if scheme != LeafSha256 && scheme != HelperAndTargetSha256 {
+				return nil, ErrInvalidArgument
+			}
+			authPtr, err := alloc(C.size_t(unsafe.Sizeof(C.lynx_integrity_t{})))
+			if err != nil {
+				return nil, err
+			}
+			var leavesPtr *C.lynx_leaf_t
+			nl := len(jb.Auth.Leaves)
+			if nl > 0 {
+				lp, err := alloc(C.size_t(nl) * C.size_t(unsafe.Sizeof(C.lynx_leaf_t{})))
+				if err != nil {
+					return nil, err
+				}
+				cLeaves := unsafe.Slice((*C.lynx_leaf_t)(lp), nl)
+				for li, lf := range jb.Auth.Leaves {
+					cLeaves[li] = C.lynx_leaf_t{generation: C.uint64_t(lf.Generation), digest: hashToC(lf.Digest)}
+				}
+				leavesPtr = (*C.lynx_leaf_t)(lp)
+			}
+			*(*C.lynx_integrity_t)(authPtr) = C.lynx_integrity_t{
+				scheme:     C.LynxIntegrityScheme(scheme),
+				stripe_id:  C.uint64_t(jb.Auth.StripeID),
+				generation: C.uint64_t(jb.Auth.Generation),
+				leaves:     leavesPtr,
+				leaf_count: C.size_t(nl),
+			}
+			x.auth = (*C.lynx_integrity_t)(authPtr)
+		}
+		cExecs[j] = x
+		cJobs[j] = C.lynx_job_t{
+			in:   &cIns[j],
+			out:  &cOuts[j],
+			exec: &cExecs[j],
+		}
+		cJobPtrs[j] = &cJobs[j]
+	}
+
+	rc := C.lynx_repair_batch(p.ptr, st.ptr, (**C.lynx_job_t)(cJobPtrsPtr), C.size_t(count), (*C.LynxResult)(cStatusesPtr))
+	outErrs := make([]error, count)
+	for i := 0; i < count; i++ {
+		outErrs[i] = checkRC("RepairBatch", cStatuses[i])
+	}
+	return outErrs, checkRC("RepairBatch", rc)
 }
 
 // Pass a pointer to the descriptor table. Only the pinned byte ranges are

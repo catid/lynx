@@ -3,7 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-_Static_assert(LYNX_ABI_VERSION == 0x00020000u && LYNX_VERSION_MAJOR == 2, "ABI version");
+_Static_assert(LYNX_ABI_VERSION == 0x00020000u && LYNX_VERSION_MAJOR == 2u &&
+               LYNX_VERSION_MINOR == 0u && LYNX_VERSION_PATCH == 2u, "ABI version");
 _Static_assert(LYNX_WIRE_VERSION == 1 && LYNX_WIRE_DESCRIPTOR_BYTES == 64, "persistent format");
 _Static_assert(LYNX_ALIGNMENT == 64u && LYNX_MAX_PLAN_BYTES == 8192u, "placement contract");
 _Static_assert(LYNX_EC_MAX_RADIUS == UINT32_MAX, "explicit full BDD radius");

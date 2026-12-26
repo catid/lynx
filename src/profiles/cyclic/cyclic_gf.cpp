@@ -96,9 +96,6 @@ struct Gf8Traits {
     static Elem inv(Elem a) noexcept {
         return gf8_inv(a);
     }
-    static Elem div(Elem a, Elem b) noexcept {
-        return gf8_div(a, b);
-    }
 };
 
 

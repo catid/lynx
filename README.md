@@ -4,9 +4,9 @@ Classical Reed–Solomon forces a storage cluster to read `k` full shards across
 
 **Lynx** replaces full-stripe rebuild storms with sub-shard and rack-local repair schedules across three erasure-coding families:
 
-- **General MDS storage stripes (`6+4` through `20+4`, and `6+6` through `24+6`):** Cuts single-drive rebuild traffic by **`63%–68%`** with **zero extra storage overhead**, surviving the exact same **any 4** or **any 6** simultaneous drive failures.
+- **General MDS storage stripes (`Clay101` at `k = 6, 10, 12, 16, 20` + `4`, `Shared16` at `6+6..18+6`, and `Flat64` at `6+6..24+6`):** Cuts single-drive rebuild traffic by **`63%–68%`** with **zero extra storage overhead**, surviving the exact same **any 4** or **any 6** simultaneous drive failures.
 - **Wide archival stripes (`64+16` at `1.25×` storage overhead):** Cuts single-drive rebuild reads by **`86%`** (**`7.37×` less I/O** in one contiguous read per helper drive) while surviving **any 16** failures.
-- **Rack-aware Maximally Recoverable Local Reconstruction Codes (`MR-LRC`):** Works down to **`4 KiB+` small objects**, healing single failures inside one local rack (`50%–75%` less I/O) while guaranteeing recovery of every erasure pattern permitted by the local + global parity budget.
+- **Rack-aware Maximally Recoverable Local Reconstruction Codes (`MR-LRC`):** Works down to **`4 KiB+` small objects** (`64 B` algebraic floor), healing any single lost data or local-parity shard inside one local rack (`50%–75%` less I/O) while guaranteeing recovery of every erasure pattern permitted by the local + global parity budget.
 
 Lynx supports simultaneous multi-drive recovery, configurable repair objectives (`LYNX_MIN_BYTES`, `LYNX_MIN_FANOUT`, `LYNX_MIN_COST`), and optional schedule-bound `SHA-256` Verify-Then-Commit integrity checking in zero-allocation C11/C++20 with Rust, Go, Python, Swift, and WebAssembly bindings.
 
@@ -16,7 +16,7 @@ Lynx supports simultaneous multi-drive recovery, configurable repair objectives 
 
 Classical Reed–Solomon encodes each byte offset independently across drives, so solving for one missing byte forces you to read that byte offset from `k` surviving drives. Lynx changes the geometry across three code families:
 
-- **Coupled sub-stripe slices (`Clay101`, `Shared16`, `Flat64`):** Each shard is divided into `16` or `64` `4 KiB`-aligned slices, and pairs of slices across drives are mixed through invertible `2×2` MDS transforms. Because slices are coupled across nodes, healing a dead drive only needs `1` or `2` contiguous `4 KiB`-aligned reads from each helper drive while preserving full **any-`r`** MDS fault tolerance.
+- **Coupled sub-stripe slices (`Clay101`, `Shared16`, `Flat64`):** Each shard is divided into `16` slices (`4 KiB`-aligned for `S >= 64 KiB`) or `64` slices (`4 KiB`-aligned for `S >= 256 KiB`), and pairs of slices across drives are mixed through invertible `2×2` MDS transforms. Because slices are coupled across nodes, healing a dead drive only needs `1` or `2` contiguous `4 KiB`-aligned reads from each helper drive while preserving full **any-`r`** MDS fault tolerance.
 - **Transposed wide archives (`Flat-T16`) & Maximally Recoverable `LRC`:** On wide `64+16` archival stripes, transposed parity layouts (`TRANSPOSE_FLAT_T16`) read just `8.69` shards worth of data instead of `64`, with optional cyclic and diagonal plane rotation across drives (`19.49` shards mean on two-drive failures). For small `4 KiB+` objects, 1-byte `GF(256)` mother curves (`LRC_MR2_GF8`, `LRC_MR3_GF8`) and Sum-Rank `LRC_MR_SUMRANK` heal single failures inside one local rack with optional ring-interleaved rack placement.
 - **Schedule-bound `SHA-256` verification:** Optional Verify-Then-Commit integrity checking (`LYNX_HELPER_AND_TARGET_SHA256`) validates helper slices against trusted digests before decoding and verifies reconstructed shards before writing outputs.
 
@@ -24,8 +24,8 @@ Classical Reed–Solomon encodes each byte offset independently across drives, s
 
 | Cluster Workload | Lynx Profile | Stripes | 1-Drive Rebuild Read Savings | Fault Tolerance |
 | :--- | :--- | :---: | :---: | :--- |
-| **6-parity, fastest data rebuilds** | `LYNX_PROFILE_FLAT64_R6` | `6+6..24+6` | **`68%` less** (`3.19 S` mean on `10+6` data) | Survives **any 6** losses |
-| **6-parity, low parity-drive I/O too** | `LYNX_PROFILE_SHARED16_R6` | `6+6..18+6` | **`65%` less** (`3.50 S` on `10+6` data & parity) | Survives **any 6** losses |
+| **6-parity, fastest data-drive rebuilds** | `LYNX_PROFILE_FLAT64_R6` | `6+6..24+6` | **`68%` less** (`3.19 S` on `10+6` data; `10 S` on parity) | Survives **any 6** losses |
+| **6-parity, uniform data & parity rebuilds** | `LYNX_PROFILE_SHARED16_R6` | `6+6..18+6` | **`65%` less** (`3.50 S` on every `10+6` data & parity drive) | Survives **any 6** losses |
 | **4-parity general storage** | `LYNX_PROFILE_CLAY_SHARED16` | `k = 6, 10, 12, 16, 20` | **`63%` less** (`5.95 S` mean on `16+4`, `<= 2` reads/drive) | Survives **any 4** losses |
 | **Wide archive (`1.25×` storage)** | `LYNX_PROFILE_TRANSPOSE_FLAT_T16` | `64+16` | **`86%` less** (`8.69 S` vs. `64 S`, `1` read/drive) | Survives **any 16** losses |
 | **Small `4 KiB+` objects / racks** | `LYNX_PROFILE_LRC_MR2_GF8` / `LYNX_PROFILE_LRC_MR3_GF8` / `LYNX_PROFILE_LRC_MR_SUMRANK` | e.g. `(12,2,2)`, `(20,2,3)`, `(21,3,3)`, `(16,2,4)`, `(32,4,4)` | **`50%–75%` less** (`1` read/drive inside local group) | Exact-MR local + global parities |
@@ -59,7 +59,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctes
 
 ### Sub-Shard Rebuild Example (`rebuild.cpp`)
 
-This example encodes a `16+4` `Clay101` stripe (`64 KiB` shards), asks Lynx for the sub-shard read schedule to heal drive `0`, reads *only* the scheduled byte slices (`6.25` shards worth of data instead of `16`), and verifies exact reconstruction:
+Resolve a profile once on the write path via `lynx_recommend_profile()`, store the `64`-byte `info.wire` (`lynx_wire_t`) alongside stripe metadata, and reopen persisted stripes via `lynx_plan_from_wire()` (never reopen persisted data with `LYNX_PROFILE_AUTO`). This example encodes a `16+4` `Clay101` stripe (`64 KiB` shards), reopens it from `info.wire`, schedules the sub-shard reads to heal drive `0` (`6.25` shards worth of data instead of `16`), and verifies exact reconstruction:
 
 ```cpp
 #include <lynx/lynx.h>
@@ -77,9 +77,16 @@ void check(LynxResult rc) {
 
 int main() {
     constexpr size_t k = 16, r = 4, S = 65536;
-    auto cfg = lynx_clay4(k, S);
+    lynx_config_t auto_cfg = {LYNX_PROFILE_AUTO, LYNX_LAYOUT_AUTO, 0, k, r, 0, S};
+    lynx_config_t resolved{};
+    check(lynx_recommend_profile(&auto_cfg, nullptr, &resolved));
+
+    lynx_info_t meta{};
+    check(lynx_describe(&resolved, LYNX_ISA_AUTO, &meta));
+    const lynx_wire_t persisted_wire = meta.wire; // Persist these 64 bytes with the stripe!
+
     lynx_plan_t* plan = nullptr;
-    check(lynx_plan_create(&cfg, LYNX_ISA_AUTO, &plan));
+    check(lynx_plan_from_wire(&persisted_wire, LYNX_ISA_AUTO, &plan));
 
     std::vector<uint8_t> shards((k + r) * S);
     const void* data[k];

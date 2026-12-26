@@ -600,6 +600,29 @@ template <BorrowedContiguous<lynx_rw_t>    B = std::span<const lynx_rw_t, 0>,
     return rc;
 }
 
+[[nodiscard]] inline LynxResult recommend_profile(
+    const lynx_config_t& requested,
+    lynx_config_t&       out_cfg) noexcept {
+    lynx_config_t tmp{};
+    const LynxResult rc = lynx_recommend_profile(&requested, nullptr, &tmp);
+    if (rc == LYNX_SUCCESS) {
+        out_cfg = tmp;
+    }
+    return rc;
+}
+
+[[nodiscard]] inline LynxResult round_shard_bytes(
+    const lynx_config_t& cfg,
+    uint64_t             requested_bytes,
+    uint64_t&            out_rounded_bytes) noexcept {
+    uint64_t tmp = 0u;
+    const LynxResult rc = lynx_round_shard_bytes(&cfg, requested_bytes, &tmp);
+    if (rc == LYNX_SUCCESS) {
+        out_rounded_bytes = tmp;
+    }
+    return rc;
+}
+
 [[nodiscard]] inline LynxResult plan_info(
     const Plan&  plan,
     lynx_info_t& out_info) noexcept {
@@ -619,6 +642,45 @@ template <BorrowedContiguous<lynx_rw_t>    B = std::span<const lynx_rw_t, 0>,
     const LynxResult rc = lynx_node_info(plan.get(), node_index, &tmp);
     if (rc == LYNX_SUCCESS) {
         out_info = tmp;
+    }
+    return rc;
+}
+
+[[nodiscard]] inline LynxResult plane_info(
+    const Plan&          plan,
+    uint32_t             node_index,
+    uint32_t             logical_plane,
+    lynx_plane_extent_t& out_extent) noexcept {
+    lynx_plane_extent_t tmp{};
+    const LynxResult rc = lynx_plane_info(plan.get(), node_index, logical_plane, &tmp);
+    if (rc == LYNX_SUCCESS) {
+        out_extent = tmp;
+    }
+    return rc;
+}
+
+[[nodiscard]] inline LynxResult repair_sizes(
+    const Plan&                  plan,
+    const lynx_repair_request_t& req,
+    const lynx_io_policy_t*      io,
+    lynx_repair_sizes_t&         out_sizes) noexcept {
+    lynx_repair_sizes_t tmp{};
+    const LynxResult rc = lynx_repair_sizes(plan.get(), &req, io, &tmp);
+    if (rc == LYNX_SUCCESS) {
+        out_sizes = tmp;
+    }
+    return rc;
+}
+
+[[nodiscard]] inline LynxResult rebind_sizes(
+    const Plan&             plan,
+    const Schedule&         src,
+    const lynx_io_policy_t* io,
+    lynx_repair_sizes_t&    out_sizes) noexcept {
+    lynx_repair_sizes_t tmp{};
+    const LynxResult rc = lynx_rebind_sizes(plan.get(), src.get(), io, &tmp);
+    if (rc == LYNX_SUCCESS) {
+        out_sizes = tmp;
     }
     return rc;
 }
@@ -676,6 +738,94 @@ template <BorrowedContiguous<lynx_rw_t>    B = std::span<const lynx_rw_t, 0>,
     lynx_ec_result_t& out_report,
     const lynx_exec_t&   x) noexcept {
     return lynx_correct_views(plan.get(), &ec, &nodes, &out_report, &x);
+}
+
+[[nodiscard]] inline LynxResult encode_shards(
+    const Plan&                   plan,
+    std::span<const void* const>  data_shards,
+    std::span<void* const>        parity_shards,
+    const lynx_exec_t&            x) noexcept {
+    lynx_info_t info{};
+    const LynxResult irc = lynx_plan_info(plan.get(), &info);
+    if (irc != LYNX_SUCCESS) {
+        return irc;
+    }
+    if (data_shards.size() + parity_shards.size() != info.n) {
+        return LYNX_INVALID_SIZE;
+    }
+    return lynx_encode_shards(
+        plan.get(),
+        span_ptr(data_shards),
+        span_ptr(parity_shards),
+        x.workspace.data,
+        x.workspace.bytes,
+        &x);
+}
+
+[[nodiscard]] inline LynxResult verify_shards(
+    const Plan&                  plan,
+    std::span<const void* const> shards,
+    const lynx_exec_t&           x) noexcept {
+    lynx_info_t info{};
+    const LynxResult irc = lynx_plan_info(plan.get(), &info);
+    if (irc != LYNX_SUCCESS) {
+        return irc;
+    }
+    if (shards.size() != info.n) {
+        return LYNX_INVALID_SIZE;
+    }
+    return lynx_verify_shards(
+        plan.get(),
+        span_ptr(shards),
+        x.workspace.data,
+        x.workspace.bytes,
+        &x);
+}
+
+[[nodiscard]] inline LynxResult recover_erasures(
+    const Plan&            plan,
+    const lynx_mask_t&     erased,
+    std::span<void* const> shards,
+    const lynx_exec_t&     x) noexcept {
+    lynx_info_t info{};
+    const LynxResult irc = lynx_plan_info(plan.get(), &info);
+    if (irc != LYNX_SUCCESS) {
+        return irc;
+    }
+    if (shards.size() != info.n) {
+        return LYNX_INVALID_SIZE;
+    }
+    return lynx_recover_erasures(
+        plan.get(),
+        erased,
+        span_ptr(shards),
+        x.workspace.data,
+        x.workspace.bytes,
+        &x);
+}
+
+[[nodiscard]] inline LynxResult correct_errors(
+    const Plan&              plan,
+    const lynx_ec_request_t& ec,
+    std::span<void* const>   shards,
+    lynx_ec_result_t&        out_report,
+    const lynx_exec_t&       x) noexcept {
+    lynx_info_t info{};
+    const LynxResult irc = lynx_plan_info(plan.get(), &info);
+    if (irc != LYNX_SUCCESS) {
+        return irc;
+    }
+    if (shards.size() != info.n) {
+        return LYNX_INVALID_SIZE;
+    }
+    return lynx_correct_errors(
+        plan.get(),
+        &ec,
+        span_ptr(shards),
+        x.workspace.data,
+        x.workspace.bytes,
+        &out_report,
+        &x);
 }
 
 [[nodiscard]] inline LynxResult digest(

@@ -180,6 +180,50 @@ export const LynxEcMode = Object.freeze({
   AUTH_PMDS: 2,
 });
 
+export const LYNX_MIN_COST = 1;
+export const LYNX_MIN_FANOUT = 2;
+export const LYNX_MIN_TIME = 3;
+export const LYNX_MIN_BYTES = 4;
+
+export const LynxRepairObjective = Object.freeze({
+  AUTO: 0,
+  MIN_COST: LYNX_MIN_COST,
+  MIN_FANOUT: LYNX_MIN_FANOUT,
+  MIN_TIME: LYNX_MIN_TIME,
+  MIN_BYTES: LYNX_MIN_BYTES,
+});
+
+export const LynxWorkloadKind = Object.freeze({
+  AUTO: 0,
+  OBJECT: 1,
+  MUTABLE: 2,
+  ARCHIVE: 3,
+});
+
+export const LynxNodeKind = Object.freeze({
+  DATA: 1,
+  LOCAL: 2,
+  GLOBAL: 3,
+});
+
+export const LynxIoPolicyMode = Object.freeze({
+  EXACT: 0,
+  DEVICE: 1,
+});
+
+export const LynxTrust = Object.freeze({
+  TRUST_INPUTS: 1,
+  REQUIRE_LEAVES: 2,
+});
+
+export const LynxCap = Object.freeze({
+  MDS: 1n << 0n,
+  MR: 1n << 1n,
+  BDD: 1n << 11n,
+  AUTH_PMDS: 1n << 13n,
+  LEAVES: 1n << 14n,
+});
+
 export const LYNX_EC_MAX_RADIUS = 0xffffffff;
 
 function readCString(memBuf, ptr) {
@@ -289,13 +333,23 @@ export class LynxRepairSchedule {
     if (this.ptr !== 0) {
       this.plan._openSchedules += 1;
     }
+    this.objective = info.objective;
+    this.method = info.method;
+    this.maxHelpers = info.maxHelpers;
+    this.trust = info.trust;
     this.helperCount = info.helperCount;
     this.readCount = info.readCount;
+    this.helpers = info.helpers;
     this.logicalBytes = info.logicalBytes;
     this.physicalBytes = info.physicalBytes;
+    this.overreadBytes = info.overreadBytes;
     this.outputBytes = info.outputBytes;
     this.exactExtents = info.exactExtents;
+    this.sourceExtents = info.sourceExtents;
     this.outputExtents = info.outputExtents;
+    this.wireHash = info.wireHash;
+    this.recipeHash = info.recipeHash;
+    this.bindingHash = info.bindingHash;
     this.srcBuffer = null;
     this.dstBuffer = null;
     this._workspace = null;
@@ -307,18 +361,21 @@ export class LynxRepairSchedule {
       this.dstBuffer = this._lynx.allocAligned(Math.max(64, this.outputBytes));
       this._workspace = workspaceBytes > 0 ? this._lynx.allocAligned(workspaceBytes) : null;
 
-      // Pre-allocate lynx_flat_io_t (44B at +0) + input_pieces (32B each at +64) + output_pieces (32B each).
-      const inCnt = this.exactExtents.length;
+      // Pre-allocate lynx_flat_io_t (44B at +0), binding_hash (32B at +64),
+      // input_pieces (32B each at +96) in LYNX_SOURCE_SLOTS order, and output_pieces (32B each).
+      const inCnt = this.sourceExtents.length;
       const outCnt = this.outputExtents.length;
-      const inPiecesOff = 64;
+      const bindingOff = 64;
+      const inPiecesOff = 96;
       const outPiecesOff = inPiecesOff + inCnt * 32;
       this._flatIoBuf = this._lynx.allocAligned(outPiecesOff + outCnt * 32 + 64);
       const base = this._flatIoBuf.ptr;
+      new Uint8Array(this._lynx.memory.buffer, base + bindingOff, LYNX_HASH_BYTES).set(this.bindingHash);
       const dv = this._lynx._dv();
       let inBufOff = 0;
       for (let i = 0; i < inCnt; i++) {
         const pp = base + inPiecesOff + i * 32;
-        const len = this.exactExtents[i].len;
+        const len = this.sourceExtents[i].len;
         dv.setUint32(pp + 0, i, true);
         dv.setUint32(pp + 4, 0, true);
         dv.setBigUint64(pp + 8, 0n, true);
@@ -337,9 +394,9 @@ export class LynxRepairSchedule {
         dv.setBigUint64(pp + 24, BigInt(len), true);
         outBufOff += len;
       }
-      dv.setUint32(base + 0, 0, true); // LYNX_EXACT_SLOTS
+      dv.setUint32(base + 0, 1, true); // LYNX_SOURCE_SLOTS
       dv.setUint32(base + 4, 0, true);
-      dv.setUint32(base + 8, 0, true); // binding = NULL
+      dv.setUint32(base + 8, base + bindingOff, true);
       dv.setUint32(base + 12, this.srcBuffer.ptr, true);
       dv.setUint32(base + 16, this.physicalBytes, true);
       dv.setUint32(base + 20, inCnt > 0 ? base + inPiecesOff : 0, true);
@@ -400,7 +457,7 @@ export class LynxRepairSchedule {
     const dstBase = this.srcBuffer.ptr;
     const dstCap = this.srcBuffer.byteLength;
     let writeOff = 0;
-    const exts = this.exactExtents;
+    const exts = this.sourceExtents;
     for (let i = 0; i < exts.length; i++) {
       const e = exts[i];
       if (!Number.isInteger(e.node) || e.node < 0 || e.node >= stripe.n) {
@@ -435,6 +492,12 @@ export class LynxRepairSchedule {
       0,
     );
     this._lynx._check(rc, "lynx_repair_flat");
+  }
+
+  /** Rebind this schedule's logical repair recipe to a new I/O policy (zero re-solving). */
+  rebindIo(ioPolicy = null) {
+    this._ensureLive();
+    return this.plan._rebindSchedule(this, ioPolicy);
   }
 
   dispose() {
@@ -495,6 +558,8 @@ export class LynxStripe {
       //   [3328..3356): lynx_in_t (28B)
       //   [3360..3392): lynx_exec_t (32B)
       //   [3392..3424): lynx_hash_t (32B)
+      //   [3424..3452): lynx_in_t (28B, all n shards for locate)
+      //   [3456..3520): lynx_integrity_t (64B for verify / locate / correctErrors)
       //   [3584..3584+n*8): lynx_ro_t[n] (8B each)
       this._meta = this._lynx.allocAligned(3584 + this.n * 8);
       const base = this._meta.ptr;
@@ -519,6 +584,15 @@ export class LynxStripe {
       dv.setUint32(base + 3328 + 16, 0, true);
       dv.setUint32(base + 3328 + 20, 0, true);
       dv.setUint32(base + 3328 + 24, 0, true);
+
+      // Pre-populate lynx_in_t for lynx_locate (EXACT_SLOTS = 0, buffers = ro_t[0..n), count = n)
+      dv.setUint32(base + 3424 + 0, 0, true);
+      dv.setUint32(base + 3424 + 4, 0, true);
+      dv.setUint32(base + 3424 + 8, base + 3584, true);
+      dv.setUint32(base + 3424 + 12, this.n, true);
+      dv.setUint32(base + 3424 + 16, 0, true);
+      dv.setUint32(base + 3424 + 20, 0, true);
+      dv.setUint32(base + 3424 + 24, 0, true);
 
       // Pre-populate lynx_exec_t for 1-worker workspace execution
       dv.setUint32(base + 3360 + 0, 0, true);
@@ -569,25 +643,55 @@ export class LynxStripe {
     this._lynx._check(rc, "lynx_encode_shards");
   }
 
-  /** Verify stripe parity consistency; returns true if valid, false if corrupted. */
-  verify() {
+  _bindStripeAuth(auth) {
+    const base = this._meta.ptr;
+    const dv = this._lynx._dv();
+    if (!auth) {
+      dv.setUint32(base + 3360 + 24, 0, true);
+      return 0;
+    }
+    if (typeof auth !== "object" || !(auth.expectedDigest instanceof Uint8Array) || auth.expectedDigest.length !== LYNX_HASH_BYTES) {
+      throw new TypeError("StripeAuth requires { stripeId, generation, expectedDigest: Uint8Array(32) }");
+    }
+    const sid = parseU64BigInt(auth.stripeId ?? 1n, "auth.stripeId");
+    const gen = parseU64BigInt(auth.generation ?? 1n, "auth.generation");
+    const authPtr = base + 3456;
+    dv.setUint32(authPtr + 0, 0, true);
+    dv.setUint32(authPtr + 4, 1, true); // LYNX_STRIPE_SHA256
+    dv.setBigUint64(authPtr + 8, sid, true);
+    dv.setBigUint64(authPtr + 16, gen, true);
+    new Uint8Array(this._lynx.memory.buffer, authPtr + 24, LYNX_HASH_BYTES).set(auth.expectedDigest);
+    dv.setUint32(authPtr + 56, 0, true);
+    dv.setUint32(authPtr + 60, 0, true);
+    dv.setUint32(base + 3360 + 24, authPtr, true);
+    return base + 3360;
+  }
+
+  /** Verify stripe parity consistency (and optional StripeAuth digest); returns true if valid, false if corrupted. */
+  verify(auth = null) {
     this._ensureLive();
     const base = this._meta.ptr;
-    const rc = this._lynx.exports.lynx_verify_shards(
-      this.plan.ptr,
-      base + 2048,
-      this._workspace.ptr,
-      this._workspaceBytes,
-      0,
-    );
+    const execPtr = this._bindStripeAuth(auth);
+    let rc;
+    try {
+      rc = this._lynx.exports.lynx_verify_shards(
+        this.plan.ptr,
+        base + 2048,
+        this._workspace.ptr,
+        this._workspaceBytes,
+        execPtr,
+      );
+    } finally {
+      this._bindStripeAuth(null);
+    }
     if (rc === 0) return true;
     if (rc === -11 || rc === -18) return false; // LYNX_DATA_CORRUPTED / LYNX_INTEGRITY_FAILURE
     this._lynx._check(rc, "lynx_verify_shards");
     return false;
   }
 
-  _ensureCorrectWorkspace(ecReqPtr) {
-    const needWs = this.plan.requirements(LynxOp.CORRECT, 0, ecReqPtr, 0).workspaceBytes;
+  _ensureEcWorkspace(op, ecReqPtr, descriptors = 0) {
+    const needWs = this.plan.requirements(op, 0, ecReqPtr, descriptors).workspaceBytes;
     if (needWs > this._workspaceBytes) {
       const nextWs = this._lynx.allocAligned(needWs);
       this._workspace.free();
@@ -609,7 +713,7 @@ export class LynxStripe {
     dv.setUint32(base + 3136 + 0, LynxEcMode.BOUNDED_DISTANCE, true);
     dv.setUint32(base + 3136 + 4, 0, true);
     writeMaskAt(dv, base + 3136 + 8, erasedNodes);
-    this._ensureCorrectWorkspace(base + 3136);
+    this._ensureEcWorkspace(LynxOp.CORRECT, base + 3136, 0);
     const rc = this._lynx.exports.lynx_recover_erasures(
       this.plan.ptr,
       base + 3072,
@@ -621,34 +725,81 @@ export class LynxStripe {
     this._lynx._check(rc, "lynx_recover_erasures");
   }
 
-  /** Bounded-distance error + erasure correction in-place. Returns { errors, erasures, errorNodes }. */
-  correctErrors(erasedNodes = [], errorBudget = LYNX_EC_MAX_RADIUS) {
+  /** Non-mutating silent-corruption error location via lynx_locate. */
+  locate(erasedNodes = [], errorBudget = LYNX_EC_MAX_RADIUS, mode = LynxEcMode.BOUNDED_DISTANCE, auth = null) {
     this._ensureLive();
-    if (!isU32Int(errorBudget)) {
-      throw new RangeError(`Invalid errorBudget: ${errorBudget}`);
+    if (!isU32Int(errorBudget) || !isU32Int(mode)) {
+      throw new RangeError("Invalid errorBudget or EC mode");
     }
     const base = this._meta.ptr;
     const dv = this._lynx._dv();
-    dv.setUint32(base + 3136 + 0, LynxEcMode.BOUNDED_DISTANCE, true);
+    dv.setUint32(base + 3136 + 0, mode >>> 0, true);
     dv.setUint32(base + 3136 + 4, errorBudget >>> 0, true);
     writeMaskAt(dv, base + 3136 + 8, erasedNodes);
-    this._ensureCorrectWorkspace(base + 3136);
+    this._ensureEcWorkspace(LynxOp.LOCATE, base + 3136, this.n);
+    this._bindStripeAuth(auth);
+    let rc;
+    try {
+      rc = this._lynx.exports.lynx_locate(
+        this.plan.ptr,
+        base + 3136,
+        base + 3424,
+        base + 3200,
+        base + 3360,
+      );
+    } finally {
+      this._bindStripeAuth(null);
+    }
+    this._lynx._check(rc, "lynx_locate");
+    const rdv = this._lynx._dv();
+    return {
+      mode: rdv.getUint32(base + 3200 + 4, true),
+      errors: rdv.getUint32(base + 3200 + 8, true),
+      erasures: rdv.getUint32(base + 3200 + 12, true),
+      rank: rdv.getUint32(base + 3200 + 16, true),
+      authenticated: rdv.getUint32(base + 3200 + 20, true) !== 0,
+      errorNodes: readMaskNodes(rdv, base + 3200 + 24),
+      erasedNodes: readMaskNodes(rdv, base + 3200 + 56),
+    };
+  }
 
-    const rc = this._lynx.exports.lynx_correct_errors(
-      this.plan.ptr,
-      base + 3136,
-      base + 2048,
-      this._workspace.ptr,
-      this._workspaceBytes,
-      base + 3200,
-      0,
-    );
+  /** Bounded-distance or AUTH_PMDS error + erasure correction in-place. */
+  correctErrors(erasedNodes = [], errorBudget = LYNX_EC_MAX_RADIUS, mode = LynxEcMode.BOUNDED_DISTANCE, auth = null) {
+    this._ensureLive();
+    if (!isU32Int(errorBudget) || !isU32Int(mode)) {
+      throw new RangeError("Invalid errorBudget or EC mode");
+    }
+    const base = this._meta.ptr;
+    const dv = this._lynx._dv();
+    dv.setUint32(base + 3136 + 0, mode >>> 0, true);
+    dv.setUint32(base + 3136 + 4, errorBudget >>> 0, true);
+    writeMaskAt(dv, base + 3136 + 8, erasedNodes);
+    this._ensureEcWorkspace(LynxOp.CORRECT, base + 3136, 0);
+    const execPtr = auth || mode !== LynxEcMode.BOUNDED_DISTANCE ? (this._bindStripeAuth(auth), base + 3360) : 0;
+    let rc;
+    try {
+      rc = this._lynx.exports.lynx_correct_errors(
+        this.plan.ptr,
+        base + 3136,
+        base + 2048,
+        this._workspace.ptr,
+        this._workspaceBytes,
+        base + 3200,
+        execPtr,
+      );
+    } finally {
+      this._bindStripeAuth(null);
+    }
     this._lynx._check(rc, "lynx_correct_errors");
     const rdv = this._lynx._dv();
     return {
+      mode: rdv.getUint32(base + 3200 + 4, true),
       errors: rdv.getUint32(base + 3200 + 8, true),
       erasures: rdv.getUint32(base + 3200 + 12, true),
+      rank: rdv.getUint32(base + 3200 + 16, true),
+      authenticated: rdv.getUint32(base + 3200 + 20, true) !== 0,
       errorNodes: readMaskNodes(rdv, base + 3200 + 24),
+      erasedNodes: readMaskNodes(rdv, base + 3200 + 56),
     };
   }
 
@@ -724,45 +875,123 @@ export class LynxPlan {
     };
   }
 
+  nodeInfo(nodeIndex) {
+    this._ensureLive();
+    if (!isU32Int(nodeIndex)) throw new RangeError(`Invalid nodeIndex: ${nodeIndex}`);
+    const outPtr = this._lynx._scratchPtr;
+    const rc = this._lynx.exports.lynx_node_info(this.ptr, nodeIndex >>> 0, outPtr);
+    this._lynx._check(rc, "lynx_node_info");
+    const dv = new DataView(this._lynx.memory.buffer, outPtr, 32);
+    return {
+      node: dv.getUint32(0, true),
+      kind: dv.getUint32(4, true),
+      localGroup: dv.getUint32(8, true),
+      rackGroup: dv.getUint32(12, true),
+      repairGroup: dv.getUint32(16, true),
+      position: dv.getUint32(20, true),
+      caps: dv.getBigUint64(24, true),
+    };
+  }
+
+  planeInfo(nodeIndex, logicalPlane) {
+    this._ensureLive();
+    if (!isU32Int(nodeIndex) || !isU32Int(logicalPlane)) {
+      throw new RangeError("nodeIndex and logicalPlane must be uint32 integers");
+    }
+    const outPtr = this._lynx._scratchPtr;
+    const rc = this._lynx.exports.lynx_plane_info(this.ptr, nodeIndex >>> 0, logicalPlane >>> 0, outPtr);
+    this._lynx._check(rc, "lynx_plane_info");
+    const dv = new DataView(this._lynx.memory.buffer, outPtr, 24);
+    return {
+      offset: Number(dv.getBigUint64(0, true)),
+      length: Number(dv.getBigUint64(8, true)),
+      component: dv.getUint32(16, true),
+      repairGroup: dv.getUint32(20, true),
+    };
+  }
+
   createStripe() {
     this._ensureLive();
     return new LynxStripe(this);
   }
 
-  createRepairSchedule(wantedNodes, unavailableNodes = wantedNodes, method = LynxRepairMode.AUTO) {
-    this._ensureLive();
-    if (!isU32Int(method)) {
-      throw new RangeError(`Invalid repair method: ${method}`);
+  _writeIoPolicy(ptr, ioPolicy) {
+    if (!ioPolicy) return 0;
+    const policy = ioPolicy.policy ?? (ioPolicy.sectorBytes ? LynxIoPolicyMode.DEVICE : LynxIoPolicyMode.EXACT);
+    const sectorBytes = ioPolicy.sectorBytes ?? 0;
+    const maxExtents = ioPolicy.maxExtentsPerHelper ?? 0;
+    if (!isU32Int(policy) || !isU32Int(sectorBytes) || !isU32Int(maxExtents)) {
+      throw new RangeError("LynxIoPolicy integer fields must be uint32 integers");
     }
-    const scratch = this._lynx._scratchPtr;
+    const maxOverread = parseU64BigInt(ioPolicy.maxOverreadBytes ?? 0, "maxOverreadBytes");
+    const maxRead = parseU64BigInt(ioPolicy.maxReadBytes ?? 0, "maxReadBytes");
+    const dv = new DataView(this._lynx.memory.buffer, ptr, 56);
+    dv.setUint32(0, policy >>> 0, true);
+    dv.setUint32(4, sectorBytes >>> 0, true);
+    dv.setUint32(8, maxExtents >>> 0, true);
+    dv.setUint32(12, 0, true);
+    dv.setBigUint64(16, maxOverread, true);
+    dv.setBigUint64(24, maxRead, true);
+    for (let off = 32; off < 56; off += 4) dv.setUint32(off, 0, true);
+    return ptr;
+  }
+
+  _parseRepairArgs(wantedNodes, unavailableNodes, methodOrOptions) {
+    let unavail = unavailableNodes ?? wantedNodes;
+    let slow = [];
+    let method = LynxRepairMode.AUTO;
+    let objective = 0;
+    let trust = 0;
+    let maxHelpers = 0;
+    let ioPolicy = null;
+    if (methodOrOptions !== undefined && methodOrOptions !== null && typeof methodOrOptions === "object") {
+      if (methodOrOptions.unavailable !== undefined) unavail = methodOrOptions.unavailable;
+      if (methodOrOptions.slow !== undefined) slow = methodOrOptions.slow;
+      if (methodOrOptions.method !== undefined) method = methodOrOptions.method;
+      if (methodOrOptions.objective !== undefined) objective = methodOrOptions.objective;
+      if (methodOrOptions.trust !== undefined) trust = methodOrOptions.trust;
+      if (methodOrOptions.maxHelpers !== undefined) maxHelpers = methodOrOptions.maxHelpers;
+      if (methodOrOptions.ioPolicy !== undefined) ioPolicy = methodOrOptions.ioPolicy;
+    } else if (methodOrOptions !== undefined) {
+      method = methodOrOptions;
+    }
+    if (!isU32Int(method) || !isU32Int(objective) || !isU32Int(trust) || !isU32Int(maxHelpers)) {
+      throw new RangeError("RepairRequest method, objective, trust, and maxHelpers must be uint32 integers");
+    }
+    return { unavail, slow, method, objective, trust, maxHelpers, ioPolicy };
+  }
+
+  _writeRepairRequest(ptr, wantedNodes, parsed) {
     const dv = this._lynx._dv();
-    // lynx_repair_request_t at scratch (112 bytes), out schedule* at scratch + 128, info at scratch + 256 (256 bytes)
-    writeMaskAt(dv, scratch + 0, unavailableNodes);
-    writeMaskAt(dv, scratch + 32, wantedNodes);
-    writeMaskAt(dv, scratch + 64, []);
-    dv.setUint32(scratch + 96, method >>> 0, true);
-    dv.setUint32(scratch + 100, 0, true); // MIN_BYTES
-    dv.setUint32(scratch + 104, 0, true); // TRUST_INPUTS
-    dv.setUint32(scratch + 108, 0, true); // uncapped
+    writeMaskAt(dv, ptr + 0, parsed.unavail);
+    writeMaskAt(dv, ptr + 32, wantedNodes);
+    writeMaskAt(dv, ptr + 64, parsed.slow);
+    dv.setUint32(ptr + 96, parsed.method >>> 0, true);
+    dv.setUint32(ptr + 100, parsed.objective >>> 0, true);
+    dv.setUint32(ptr + 104, parsed.trust >>> 0, true);
+    dv.setUint32(ptr + 108, parsed.maxHelpers >>> 0, true);
+  }
 
-    let rc = this._lynx.exports.lynx_schedule_create(this.ptr, scratch, 0, scratch + 128);
-    this._lynx._check(rc, "lynx_schedule_create");
-    const dvAfter = this._lynx._dv();
-    const schedPtr = dvAfter.getUint32(scratch + 128, true);
-
-    rc = this._lynx.exports.lynx_schedule_info(schedPtr, scratch + 256);
+  _wrapSchedulePtr(schedPtr) {
+    const scratch = this._lynx._scratchPtr;
+    const base = scratch + 256;
+    const rc = this._lynx.exports.lynx_schedule_info(schedPtr, base);
     if (rc !== 0) {
       this._lynx.exports.lynx_schedule_destroy(schedPtr);
       this._lynx._check(rc, "lynx_schedule_info");
     }
-
     const dv2 = this._lynx._dv();
-    const base = scratch + 256;
+    const objective = dv2.getUint32(base + 0, true);
+    const method = dv2.getUint32(base + 8, true);
     const helperCount = dv2.getUint32(base + 12, true);
     const readCount = dv2.getUint32(base + 16, true);
+    const maxHelpers = dv2.getUint32(base + 20, true);
+    const helpers = readMaskNodes(dv2, base + 24);
     const logicalBytes = Number(dv2.getBigUint64(base + 56, true));
     const physicalBytes = Number(dv2.getBigUint64(base + 72, true));
+    const overreadBytes = Number(dv2.getBigUint64(base + 80, true));
     const outputBytes = Number(dv2.getBigUint64(base + 88, true));
+    const trust = dv2.getUint32(base + 108, true);
 
     const exactPtr = dv2.getUint32(base + 120, true);
     const exactCount = dv2.getUint32(base + 124, true);
@@ -774,6 +1003,21 @@ export class LynxPlan {
         role: dv2.getUint32(rp + 4, true),
         off: Number(dv2.getBigUint64(rp + 8, true)),
         len: Number(dv2.getBigUint64(rp + 16, true)),
+      });
+    }
+
+    const srcPtr = dv2.getUint32(base + 128, true);
+    const srcCount = dv2.getUint32(base + 132, true);
+    const sourceExtents = [];
+    for (let i = 0; i < srcCount; i++) {
+      const sp = srcPtr + i * 32;
+      sourceExtents.push({
+        kind: dv2.getUint32(sp + 0, true),
+        node: dv2.getUint32(sp + 4, true),
+        region: dv2.getUint32(sp + 8, true),
+        memAlign: dv2.getUint32(sp + 12, true),
+        off: Number(dv2.getBigUint64(sp + 16, true)),
+        len: Number(dv2.getBigUint64(sp + 24, true)),
       });
     }
 
@@ -790,9 +1034,13 @@ export class LynxPlan {
       });
     }
 
+    const wireHash = new Uint8Array(this._lynx.memory.buffer, base + 160, LYNX_HASH_BYTES).slice();
+    const recipeHash = new Uint8Array(this._lynx.memory.buffer, base + 192, LYNX_HASH_BYTES).slice();
+    const bindingHash = new Uint8Array(this._lynx.memory.buffer, base + 224, LYNX_HASH_BYTES).slice();
+
     let need;
     try {
-      need = this.requirements(LynxOp.REPAIR, schedPtr, 0, exactCount + outCount + 2);
+      need = this.requirements(LynxOp.REPAIR, schedPtr, 0, srcCount + outCount + 2);
     } catch (err) {
       this._lynx.exports.lynx_schedule_destroy(schedPtr);
       throw err;
@@ -800,9 +1048,241 @@ export class LynxPlan {
     return new LynxRepairSchedule(
       this,
       schedPtr,
-      { helperCount, readCount, logicalBytes, physicalBytes, outputBytes, exactExtents, outputExtents },
+      {
+        objective,
+        method,
+        maxHelpers,
+        trust,
+        helperCount,
+        readCount,
+        helpers,
+        logicalBytes,
+        physicalBytes,
+        overreadBytes,
+        outputBytes,
+        exactExtents,
+        sourceExtents,
+        outputExtents,
+        wireHash,
+        recipeHash,
+        bindingHash,
+      },
       need.workspaceBytes,
     );
+  }
+
+  repairSizes(wantedNodes, unavailableNodes = wantedNodes, methodOrOptions = LynxRepairMode.AUTO) {
+    this._ensureLive();
+    const parsed = this._parseRepairArgs(wantedNodes, unavailableNodes, methodOrOptions);
+    const scratch = this._lynx._scratchPtr;
+    this._writeRepairRequest(scratch, wantedNodes, parsed);
+    const ioPtr = this._writeIoPolicy(scratch + 144, parsed.ioPolicy);
+    const outPtr = scratch + 224;
+    const rc = this._lynx.exports.lynx_repair_sizes(this.ptr, scratch, ioPtr, outPtr);
+    this._lynx._check(rc, "lynx_repair_sizes");
+    const dv = new DataView(this._lynx.memory.buffer, outPtr, 8);
+    return {
+      storageBytes: dv.getUint32(0, true),
+      scratchBytes: dv.getUint32(4, true),
+    };
+  }
+
+  rebindSizes(schedule, ioPolicy = null) {
+    this._ensureLive();
+    if (!(schedule instanceof LynxRepairSchedule) || schedule.plan !== this || schedule.ptr === 0) {
+      throw new TypeError("rebindSizes requires a live LynxRepairSchedule from this LynxPlan");
+    }
+    const scratch = this._lynx._scratchPtr;
+    const ioPtr = this._writeIoPolicy(scratch + 144, ioPolicy);
+    const outPtr = scratch + 224;
+    const rc = this._lynx.exports.lynx_rebind_sizes(this.ptr, schedule.ptr, ioPtr, outPtr);
+    this._lynx._check(rc, "lynx_rebind_sizes");
+    const dv = new DataView(this._lynx.memory.buffer, outPtr, 8);
+    return {
+      storageBytes: dv.getUint32(0, true),
+      scratchBytes: dv.getUint32(4, true),
+    };
+  }
+
+  _rebindSchedule(schedule, ioPolicy) {
+    const sizes = this.rebindSizes(schedule, ioPolicy);
+    const storageBuf = this._lynx.allocAligned(Math.max(64, sizes.storageBytes));
+    const scratchBuf = sizes.scratchBytes > 0 ? this._lynx.allocAligned(sizes.scratchBytes) : null;
+    try {
+      const scratch = this._lynx._scratchPtr;
+      const ioPtr = this._writeIoPolicy(scratch + 144, ioPolicy);
+      const outPtr = scratch + 128;
+      const rc = this._lynx.exports.lynx_rebind_io(
+        this.ptr,
+        schedule.ptr,
+        ioPtr,
+        storageBuf.ptr,
+        sizes.storageBytes,
+        scratchBuf ? scratchBuf.ptr : 0,
+        sizes.scratchBytes,
+        outPtr,
+      );
+      this._lynx._check(rc, "lynx_rebind_io");
+      const schedPtr = this._lynx._dv().getUint32(outPtr, true);
+      const rebound = this._wrapSchedulePtr(schedPtr);
+      // Placement schedule borrows storageBuf; transfer ownership so dispose() frees it AFTER lynx_schedule_destroy!
+      rebound._placementArena = storageBuf;
+      const origDispose = rebound.dispose.bind(rebound);
+      rebound.dispose = () => {
+        origDispose();
+        if (rebound._placementArena) {
+          rebound._placementArena.free();
+          rebound._placementArena = null;
+        }
+      };
+      return rebound;
+    } catch (err) {
+      storageBuf.free();
+      throw err;
+    } finally {
+      if (scratchBuf) scratchBuf.free();
+    }
+  }
+
+  createRepairSchedule(wantedNodes, unavailableNodes = wantedNodes, methodOrOptions = LynxRepairMode.AUTO) {
+    this._ensureLive();
+    const parsed = this._parseRepairArgs(wantedNodes, unavailableNodes, methodOrOptions);
+    const scratch = this._lynx._scratchPtr;
+    this._writeRepairRequest(scratch, wantedNodes, parsed);
+    const ioPtr = this._writeIoPolicy(scratch + 144, parsed.ioPolicy);
+    const rc = this._lynx.exports.lynx_schedule_create(this.ptr, scratch, ioPtr, scratch + 128);
+    this._lynx._check(rc, "lynx_schedule_create");
+    const schedPtr = this._lynx._dv().getUint32(scratch + 128, true);
+    return this._wrapSchedulePtr(schedPtr);
+  }
+
+  /** Execute multiple stripe repairs sharing a LynxRepairSchedule via lynx_repair_batch. */
+  repairBatch(schedule, jobs, throwOnError = true) {
+    this._ensureLive();
+    if (!(schedule instanceof LynxRepairSchedule) || schedule.plan !== this || schedule.ptr === 0) {
+      throw new TypeError("repairBatch requires a live LynxRepairSchedule from this LynxPlan");
+    }
+    if (!Array.isArray(jobs)) {
+      throw new TypeError("repairBatch jobs must be an Array");
+    }
+    const count = jobs.length;
+    if (count === 0) return new Int32Array(0);
+
+    const srcExt = schedule.sourceExtents;
+    const outExt = schedule.outputExtents;
+    const nSrc = srcExt.length;
+    const nOut = outExt.length;
+    const wsBytes = Math.max(64, schedule._workspaceBytes);
+
+    // Validate all jobs before allocating C batch descriptors.
+    for (let j = 0; j < count; j++) {
+      const jb = jobs[j];
+      if (!jb || !(jb.stripe instanceof LynxStripe) || jb.stripe._lynx !== this._lynx || jb.stripe.n !== this.n) {
+        throw new TypeError(`repairBatch job[${j}].stripe must be a live LynxStripe matching this plan`);
+      }
+      if (!Array.isArray(jb.outputs) || jb.outputs.length !== nOut) {
+        throw new RangeError(`repairBatch job[${j}].outputs must have length ${nOut}`);
+      }
+      for (let o = 0; o < nOut; o++) {
+        const ob = jb.outputs[o];
+        if (!(ob instanceof LynxBuffer) || ob._lynx !== this._lynx || ob.ptr === 0 || ob.byteLength < outExt[o].len) {
+          throw new TypeError(`repairBatch job[${j}].outputs[${o}] must be a live LynxBuffer >= ${outExt[o].len} bytes`);
+        }
+      }
+    }
+
+    // Allocate metadata arena + disjoint per-job workspace buffers.
+    // Per job metadata: job_ptr(4) + status(4) + lynx_job_t(20) + lynx_in_t(28) + lynx_out_t(24) + lynx_exec_t(32) + ro[nSrc](8*nSrc) + rw[nOut](8*nOut)
+    const bindingOff = 0;
+    const jobPtrsOff = 64;
+    const statusesOff = jobPtrsOff + ((count * 4 + 63) & ~63);
+    const perJobBytes = ((20 + 28 + 24 + 32 + nSrc * 8 + nOut * 8) + 63) & ~63;
+    const jobsMetaOff = statusesOff + ((count * 4 + 63) & ~63);
+    const metaBuf = this._lynx.allocAligned(jobsMetaOff + count * perJobBytes);
+    const wsBufs = [];
+    try {
+      for (let j = 0; j < count; j++) {
+        wsBufs.push(this._lynx.allocAligned(wsBytes));
+      }
+      const mBase = metaBuf.ptr;
+      new Uint8Array(this._lynx.memory.buffer, mBase + bindingOff, LYNX_HASH_BYTES).set(schedule.bindingHash);
+      const dv = this._lynx._dv();
+
+      for (let j = 0; j < count; j++) {
+        const jb = jobs[j];
+        const jBase = mBase + jobsMetaOff + j * perJobBytes;
+        const jobOff = jBase;
+        const inOff = jBase + 20;
+        const outOff = jBase + 48;
+        const execOff = jBase + 72;
+        const roOff = jBase + 104;
+        const rwOff = roOff + nSrc * 8;
+
+        for (let i = 0; i < nSrc; i++) {
+          const se = srcExt[i];
+          const sb = jb.stripe._shardBufs[se.node];
+          dv.setUint32(roOff + i * 8 + 0, sb.ptr + se.off, true);
+          dv.setUint32(roOff + i * 8 + 4, se.len, true);
+        }
+        for (let o = 0; o < nOut; o++) {
+          const ob = jb.outputs[o];
+          dv.setUint32(rwOff + o * 8 + 0, ob.ptr, true);
+          dv.setUint32(rwOff + o * 8 + 4, outExt[o].len, true);
+        }
+
+        // lynx_in_t (28B): SOURCE_SLOTS = 1, binding = mBase + bindingOff
+        dv.setUint32(inOff + 0, 0, true);
+        dv.setUint32(inOff + 4, 1, true);
+        dv.setUint32(inOff + 8, nSrc > 0 ? roOff : 0, true);
+        dv.setUint32(inOff + 12, nSrc, true);
+        dv.setUint32(inOff + 16, 0, true);
+        dv.setUint32(inOff + 20, 0, true);
+        dv.setUint32(inOff + 24, mBase + bindingOff, true);
+
+        // lynx_out_t (24B)
+        dv.setUint32(outOff + 0, 0, true);
+        dv.setUint32(outOff + 4, 0, true);
+        dv.setUint32(outOff + 8, nOut > 0 ? rwOff : 0, true);
+        dv.setUint32(outOff + 12, nOut, true);
+        dv.setUint32(outOff + 16, 0, true);
+        dv.setUint32(outOff + 20, 0, true);
+
+        // lynx_exec_t (32B)
+        dv.setUint32(execOff + 0, 0, true);
+        dv.setUint32(execOff + 4, 1, true);
+        dv.setUint32(execOff + 8, wsBufs[j].ptr, true);
+        dv.setUint32(execOff + 12, wsBytes, true);
+        dv.setUint32(execOff + 16, 0, true);
+        dv.setUint32(execOff + 20, 0, true);
+        dv.setUint32(execOff + 24, 0, true);
+        dv.setUint32(execOff + 28, 0, true);
+
+        // lynx_job_t (20B)
+        dv.setUint32(jobOff + 0, 0, true);
+        dv.setUint32(jobOff + 4, 0, true);
+        dv.setUint32(jobOff + 8, inOff, true);
+        dv.setUint32(jobOff + 12, outOff, true);
+        dv.setUint32(jobOff + 16, execOff, true);
+
+        dv.setUint32(mBase + jobPtrsOff + j * 4, jobOff, true);
+      }
+
+      const rc = this._lynx.exports.lynx_repair_batch(
+        this.ptr,
+        schedule.ptr,
+        mBase + jobPtrsOff,
+        count,
+        mBase + statusesOff,
+      );
+      const outStatuses = new Int32Array(this._lynx.memory.buffer, mBase + statusesOff, count).slice();
+      if (throwOnError && rc !== 0) {
+        this._lynx._check(rc, "lynx_repair_batch");
+      }
+      return outStatuses;
+    } finally {
+      for (const wb of wsBufs) wb.free();
+      metaBuf.free();
+    }
   }
 
   dispose() {
@@ -913,6 +1393,124 @@ export class LynxWasm {
     };
   }
 
+  _readConfig(ptr) {
+    const dv = new DataView(this.memory.buffer, ptr, 32);
+    return {
+      profile: dv.getUint32(0, true),
+      layout: dv.getUint32(4, true),
+      layoutParameter: dv.getUint32(8, true),
+      k: dv.getUint32(12, true),
+      r: dv.getUint32(16, true),
+      l: dv.getUint32(20, true),
+      shardBytes: Number(dv.getBigUint64(24, true)),
+    };
+  }
+
+  _writeWire(ptr, wire) {
+    if (!(wire instanceof Uint8Array) || wire.length !== LYNX_WIRE_BYTES) {
+      throw new TypeError("wire descriptor must be a 64-byte Uint8Array");
+    }
+    new Uint8Array(this.memory.buffer, ptr, LYNX_WIRE_BYTES).set(wire);
+  }
+
+  recommendProfile(requested, workload = null) {
+    this._ensureLive();
+    const reqPtr = this._scratchPtr;
+    const wlPtr = reqPtr + 64;
+    const outPtr = reqPtr + 128;
+    this._writeConfig(reqPtr, requested);
+    let cWlPtr = 0;
+    if (workload !== null && workload !== undefined) {
+      if (typeof workload !== "object") throw new TypeError("workload must be an object or null");
+      const wk = workload.workload ?? 0;
+      const minDist = workload.minDistance ?? 0;
+      if (!isU32Int(wk) || !isU32Int(minDist)) {
+        throw new RangeError("workload and minDistance must be uint32 integers");
+      }
+      const reqCaps = parseU64BigInt(workload.requireCaps ?? 0n, "requireCaps");
+      const wdv = new DataView(this.memory.buffer, wlPtr, 16);
+      wdv.setUint32(0, wk >>> 0, true);
+      wdv.setUint32(4, minDist >>> 0, true);
+      wdv.setBigUint64(8, reqCaps, true);
+      cWlPtr = wlPtr;
+    }
+    const rc = this.exports.lynx_recommend_profile(reqPtr, cWlPtr, outPtr);
+    this._check(rc, "lynx_recommend_profile");
+    return this._readConfig(outPtr);
+  }
+
+  roundShardBytes(cfg, requestedBytes) {
+    this._ensureLive();
+    const cfgPtr = this._scratchPtr;
+    const outPtr = cfgPtr + 64;
+    this._writeConfig(cfgPtr, cfg);
+    const req64 = parseU64BigInt(requestedBytes, "requestedBytes");
+    const rc = this.exports.lynx_round_shard_bytes(cfgPtr, req64, outPtr);
+    this._check(rc, "lynx_round_shard_bytes");
+    return Number(new DataView(this.memory.buffer, outPtr, 8).getBigUint64(0, true));
+  }
+
+  wireUnpack(wire) {
+    this._ensureLive();
+    const wirePtr = this._scratchPtr;
+    const hdrPtr = wirePtr + 64;
+    this._writeWire(wirePtr, wire);
+    const rc = this.exports.lynx_wire_unpack(wirePtr, hdrPtr);
+    this._check(rc, "lynx_wire_unpack");
+    const dv = new DataView(this.memory.buffer, hdrPtr, 64);
+    return {
+      magic: new Uint8Array(this.memory.buffer, hdrPtr, 4).slice(),
+      wireVersion: dv.getUint16(4, true),
+      family: dv.getUint16(6, true),
+      profile: dv.getUint16(8, true),
+      layout: dv.getUint16(10, true),
+      layoutParameter: dv.getUint32(12, true),
+      k: dv.getUint32(16, true),
+      r: dv.getUint32(20, true),
+      l: dv.getUint32(24, true),
+      alpha: dv.getUint32(28, true),
+      shardBytes: Number(dv.getBigUint64(32, true)),
+      fieldTag: dv.getUint32(40, true),
+      ringParam: dv.getUint32(44, true),
+      generatorTag: dv.getUint32(48, true),
+      groupTag: dv.getUint32(52, true),
+      reserved0: dv.getUint32(56, true),
+      reserved1: dv.getUint32(60, true),
+    };
+  }
+
+  wirePack(header) {
+    this._ensureLive();
+    if (!header || typeof header !== "object") throw new TypeError("LynxWireHeader object is required");
+    const hdrPtr = this._scratchPtr;
+    const outPtr = hdrPtr + 64;
+    const magic = header.magic ?? new Uint8Array([0x4c, 0x59, 0x4e, 0x58]); // "LYNX"
+    if (!(magic instanceof Uint8Array) || magic.length !== 4) {
+      throw new TypeError("header.magic must be a 4-byte Uint8Array");
+    }
+    new Uint8Array(this.memory.buffer, hdrPtr, 4).set(magic);
+    const dv = new DataView(this.memory.buffer, hdrPtr, 64);
+    dv.setUint16(4, (header.wireVersion ?? 1) & 0xffff, true);
+    dv.setUint16(6, header.family & 0xffff, true);
+    dv.setUint16(8, header.profile & 0xffff, true);
+    dv.setUint16(10, header.layout & 0xffff, true);
+    dv.setUint32(12, (header.layoutParameter ?? 0) >>> 0, true);
+    dv.setUint32(16, header.k >>> 0, true);
+    dv.setUint32(20, header.r >>> 0, true);
+    dv.setUint32(24, (header.l ?? 0) >>> 0, true);
+    dv.setUint32(28, header.alpha >>> 0, true);
+    dv.setBigUint64(32, parseU64BigInt(header.shardBytes, "header.shardBytes"), true);
+    dv.setUint32(40, header.fieldTag >>> 0, true);
+    dv.setUint32(44, (header.ringParam ?? 0) >>> 0, true);
+    dv.setUint32(48, header.generatorTag >>> 0, true);
+    dv.setUint32(52, (header.groupTag ?? 0) >>> 0, true);
+    dv.setUint32(56, (header.reserved0 ?? 0) >>> 0, true);
+    dv.setUint32(60, (header.reserved1 ?? 0) >>> 0, true);
+    const rc = this.exports.lynx_wire_pack(hdrPtr, outPtr);
+    this._check(rc, "lynx_wire_pack");
+    return new Uint8Array(this.memory.buffer, outPtr, LYNX_WIRE_BYTES).slice();
+  }
+
   describe(cfg, isa = LynxIsa.AUTO) {
     this._ensureLive();
     if (!isU32Int(isa)) throw new RangeError(`Invalid ISA selector: ${isa}`);
@@ -921,6 +1519,17 @@ export class LynxWasm {
     this._writeConfig(cfgPtr, cfg);
     const rc = this.exports.lynx_describe(cfgPtr, isa >>> 0, infoPtr);
     this._check(rc, "lynx_describe");
+    return this._readInfo(infoPtr);
+  }
+
+  inspectWire(wire, isa = LynxIsa.AUTO) {
+    this._ensureLive();
+    if (!isU32Int(isa)) throw new RangeError(`Invalid ISA selector: ${isa}`);
+    const wirePtr = this._scratchPtr;
+    const infoPtr = wirePtr + 64;
+    this._writeWire(wirePtr, wire);
+    const rc = this.exports.lynx_inspect_wire(wirePtr, isa >>> 0, infoPtr);
+    this._check(rc, "lynx_inspect_wire");
     return this._readInfo(infoPtr);
   }
 
@@ -940,6 +1549,34 @@ export class LynxWasm {
       this.exports.lynx_plan_destroy(planPtr);
       this._check(rc, "lynx_plan_info");
     }
+    return new LynxPlan(this, planPtr, cfg, this._readInfo(infoPtr));
+  }
+
+  createPlanFromWire(wire, isa = LynxIsa.AUTO) {
+    this._ensureLive();
+    if (!isU32Int(isa)) throw new RangeError(`Invalid ISA selector: ${isa}`);
+    const hdr = this.wireUnpack(wire);
+    const wirePtr = this._scratchPtr;
+    const outPlanPtr = wirePtr + 64;
+    const infoPtr = wirePtr + 128;
+    this._writeWire(wirePtr, wire);
+    let rc = this.exports.lynx_plan_from_wire(wirePtr, isa >>> 0, outPlanPtr);
+    this._check(rc, "lynx_plan_from_wire");
+    const planPtr = new DataView(this.memory.buffer).getUint32(outPlanPtr, true);
+    rc = this.exports.lynx_plan_info(planPtr, infoPtr);
+    if (rc !== 0) {
+      this.exports.lynx_plan_destroy(planPtr);
+      this._check(rc, "lynx_plan_info");
+    }
+    const cfg = {
+      profile: hdr.profile,
+      layout: hdr.layout,
+      layoutParameter: hdr.layoutParameter,
+      k: hdr.k,
+      r: hdr.r,
+      l: hdr.l,
+      shardBytes: hdr.shardBytes,
+    };
     return new LynxPlan(this, planPtr, cfg, this._readInfo(infoPtr));
   }
 

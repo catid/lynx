@@ -821,5 +821,86 @@ class DiagonalMdsR4Test(unittest.TestCase):
                     self.assertEqual(bytes(rebuilt_flat[nd]), bytes(shards[nd][10 * 4096 : 22 * 4096]))
 
 
+    def test_recommend_profile_wire_pack_repair_batch_objectives_and_auth_pmds(self) -> None:
+        # 1. recommend_profile + Workload + wire_pack/wire_unpack/describe_wire + node_info
+        req_obj = lynx.Config.auto(10, r=6, shard_bytes=4096)
+        rec_obj = lynx.recommend_profile(req_obj, lynx.Workload(lynx.WorkloadKind.OBJECT, min_distance=7))
+        self.assertEqual(rec_obj.profile, lynx.Profile.SHARED16_R6)
+
+        req_mut = lynx.Config.auto(10, r=6, shard_bytes=4096)
+        rec_mut = lynx.recommend_profile(req_mut, lynx.Workload(lynx.WorkloadKind.MUTABLE, min_distance=7))
+        self.assertEqual(rec_mut.profile, lynx.Profile.FLAT64_R6)
+
+        req_512_grid = lynx.Config.auto(10, r=6, shard_bytes=4608)
+        rec_512_grid = lynx.recommend_profile(req_512_grid)
+        self.assertEqual(rec_512_grid.profile, lynx.Profile.FLAT64_R6)
+
+        req_lrc = lynx.Config.auto(12, r=3, l=2, shard_bytes=4096)
+        wl_pmds = lynx.Workload(lynx.WorkloadKind.MUTABLE, require_caps=lynx.LYNX_CAP_AUTH_PMDS)
+        rec_lrc = lynx.recommend_profile(req_lrc, wl_pmds)
+        self.assertEqual(rec_lrc.profile, lynx.Profile.LRC_MR2_GF8)
+
+        info = lynx.describe(rec_lrc)
+        hdr = lynx.wire_unpack(info.wire)
+        self.assertEqual(hdr.magic, b"LYNX")
+        self.assertEqual(hdr.profile, lynx.Profile.LRC_MR2_GF8)
+        repacked = lynx.wire_pack(hdr)
+        self.assertEqual(repacked, info.wire)
+        self.assertEqual(lynx.describe_wire(repacked).wire_hash, info.wire_hash)
+
+        with lynx.Plan.from_wire(repacked, workers=2) as plan:
+            n0 = plan.node_info(0)
+            n12 = plan.node_info(12)
+            n14 = plan.node_info(14)
+            self.assertEqual(n0.kind, lynx.NodeKind.DATA)
+            self.assertEqual(n12.kind, lynx.NodeKind.LOCAL)
+            self.assertEqual(n14.kind, lynx.NodeKind.GLOBAL)
+
+            # 2. Repair objectives (MIN_BYTES, MIN_FANOUT, MIN_COST, MIN_TIME), slow, max_helpers, and repair_batch
+            s1 = [bytearray(((i * 31 + j * 7) & 0xFF) for j in range(4096)) for i in range(12)]
+            s1.extend(plan.encode(s1))
+            s2 = [bytearray(((i * 53 + j * 11) & 0xFF) for j in range(4096)) for i in range(12)]
+            s2.extend(plan.encode(s2))
+
+            for obj in (lynx.MIN_BYTES, lynx.MIN_FANOUT, lynx.MIN_COST, lynx.MIN_TIME):
+                rreq = lynx.RepairRequest(
+                    unavailable=[0],
+                    wanted=[0],
+                    slow=[1],
+                    objective=obj,
+                    max_helpers=6,
+                )
+                with plan.prepare_repair(rreq) as sched:
+                    out1 = [bytearray(4096)]
+                    out2 = [bytearray(4096)]
+                    statuses = sched.repair_batch([
+                        lynx.BatchJob(sources=s1, outputs=out1, whole_shards=True),
+                        lynx.BatchJob(sources=s2, outputs=out2, whole_shards=True),
+                    ])
+                    self.assertEqual(statuses, (0, 0))
+                    self.assertEqual(bytes(out1[0]), bytes(s1[0]))
+                    self.assertEqual(bytes(out2[0]), bytes(s2[0]))
+
+            # 3. EcMode.AUTH_PMDS beyond-half-distance recovery (2 erasures + 1 silent corruption on d=5 MR-LRC)
+            digest = plan.stripe_digest(s1[:12], stripe_id=77, generation=5)
+            auth = lynx.StripeAuth(stripe_id=77, generation=5, expected_digest=digest)
+            corrupted = [bytearray(x) for x in s1]
+            corrupted[0][:] = b"\xEE" * 4096
+            corrupted[1][:] = b"\xDD" * 4096
+            corrupted[4][23] ^= 0xA5
+            rep = plan.correct_errors(
+                lynx.EcMode.AUTH_PMDS,
+                corrupted,
+                error_budget=1,
+                erased=[0, 1],
+                auth=auth,
+            )
+            self.assertTrue(rep.authenticated)
+            self.assertEqual(rep.errors, 1)
+            self.assertIn(4, rep.error_nodes)
+            for idx in range(17):
+                self.assertEqual(bytes(corrupted[idx]), bytes(s1[idx]))
+
+
 if __name__ == "__main__":
     unittest.main()

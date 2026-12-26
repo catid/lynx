@@ -18,6 +18,7 @@
 #include "cyclic_engine.hpp"
 #include "cyclic_simd_internal.hpp"
 #include "diagonal_mds_t16.hpp"
+#include "t16_test_reference.hpp"
 
 using namespace lynx::cyclic;
 

@@ -1667,16 +1667,6 @@ LynxResult cyclic_engine_encode_impl(const CyclicEnginePlan& plan,
                                    sub_bytes, workspace, workspace_bytes);
 }
 
-LynxResult cyclic_engine_encode(const CyclicEnginePlan& plan,
-                                const uint8_t* const*   data_shards,
-                                uint8_t* const*         parity_shards,
-                                size_t                  shard_bytes,
-                                void*                   workspace,
-                                size_t                  workspace_bytes) noexcept {
-    return cyclic_engine_encode_impl(plan, data_shards, parity_shards, shard_bytes,
-                                     workspace, workspace_bytes, nullptr);
-}
-
 LynxResult cyclic_engine_verify_stripe_impl(const CyclicEnginePlan& plan,
                                             const uint8_t* const*   shards,
                                             size_t                  shard_bytes,
@@ -1773,16 +1763,6 @@ LynxResult cyclic_engine_verify_stripe_impl(const CyclicEnginePlan& plan,
         })();
     }
     return LYNX_SUCCESS;
-}
-
-LynxResult cyclic_engine_verify_stripe(const CyclicEnginePlan& plan,
-                                       const uint8_t* const*   shards,
-                                       size_t                  shard_bytes,
-                                       const lynx_integrity_t* auth,
-                                       void*                   workspace,
-                                       size_t                  workspace_bytes) noexcept {
-    return cyclic_engine_verify_stripe_impl(plan, shards, shard_bytes, auth,
-                                            workspace, workspace_bytes, nullptr);
 }
 
 LynxResult cyclic_engine_plan_repair(const CyclicEnginePlan&             plan,
@@ -2353,22 +2333,6 @@ LynxResult cyclic_engine_repair_impl(const CyclicEnginePlan& plan,
     return LYNX_SUCCESS;
 }
 
-LynxResult cyclic_engine_repair(const CyclicEnginePlan& plan,
-                                const uint32_t*         targets,
-                                uint32_t                target_count,
-                                const uint8_t* const*   shards,
-                                uint8_t* const*         target_outs,
-                                size_t                  shard_bytes,
-                                bool                    verify_witness,
-                                const lynx_integrity_t* auth,
-                                void*                   workspace,
-                                size_t                  workspace_bytes,
-                                uint64_t*               out_logical_bytes_read) noexcept {
-    return cyclic_engine_repair_impl(
-        plan, targets, target_count, shards, target_outs, shard_bytes,
-        verify_witness, auth, workspace, workspace_bytes, out_logical_bytes_read, nullptr);
-}
-
 LYNX_NOINLINE LynxResult repair_from_sources_assembled_path(
     const CyclicEnginePlan&                   plan,
     const uint32_t*                           targets_local,
@@ -2718,24 +2682,6 @@ LynxResult cyclic_engine_repair_from_sources_impl(
         ws_u8, lay, backend_ws, backend_ws_bytes);
 }
 
-LynxResult cyclic_engine_repair_from_sources(
-    const CyclicEnginePlan&                   plan,
-    const uint32_t*                           targets,
-    uint32_t                                  target_count,
-    const lynx_internal::io::CoalesceOutputs* io_plan,
-    const lynx_ro_t*                          source_buffers,
-    size_t                                    source_count,
-    uint8_t* const*                           target_outs,
-    size_t                                    shard_bytes,
-    bool                                      verify_witness,
-    const lynx_integrity_t*                   auth,
-    void*                                     workspace,
-    size_t                                    workspace_bytes) noexcept {
-    return cyclic_engine_repair_from_sources_impl(
-        plan, targets, target_count, io_plan, source_buffers, source_count,
-        target_outs, shard_bytes, verify_witness, auth, workspace, workspace_bytes, nullptr);
-}
-
 static LYNX_NOINLINE LynxResult preflight_cyclic_decode_spans(
     const CyclicEnginePlan& plan,
     uint8_t* const*         shards,
@@ -3054,24 +3000,6 @@ LynxResult cyclic_engine_decode_impl(const CyclicEnginePlan& plan,
 // ============================================================================
 // Strip-Parallel (LX-MT) Engine Implementation (0 edits to DFT/T16 SIMD leaves)
 // ============================================================================
-
-LynxResult cyclic_engine_decode(const CyclicEnginePlan& plan,
-                                uint8_t* const*         shards,
-                                const uint32_t*         erasure_pos,
-                                uint32_t                erasure_count,
-                                size_t                  shard_bytes,
-                                LynxEcMode              ec_mode,
-                                bool                    allow_silent_errors,
-                                const lynx_integrity_t* auth,
-                                void*                   workspace,
-                                size_t                  workspace_bytes,
-                                uint32_t*               out_err_pos,
-                                uint32_t*               out_err_count) noexcept {
-    return cyclic_engine_decode_impl(
-        plan, shards, erasure_pos, erasure_count, shard_bytes,
-        ec_mode, allow_silent_errors, auth, workspace, workspace_bytes,
-        out_err_pos, out_err_count, nullptr, false);
-}
 
 namespace {
 

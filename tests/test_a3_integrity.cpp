@@ -7,6 +7,7 @@
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
 #include "integrity/lynx_sha256_mb.hpp"
+#include "integrity/sha256_test_helpers.hpp"
 
 #include <algorithm>
 #include <atomic>

@@ -155,6 +155,33 @@ class RepairMode(IntEnum):
     MULTI = 8
 
 
+class RepairObjective(IntEnum):
+    AUTO = 0
+    MIN_COST = _ffi.LYNX_MIN_COST
+    MIN_FANOUT = _ffi.LYNX_MIN_FANOUT
+    MIN_TIME = _ffi.LYNX_MIN_TIME
+    MIN_BYTES = _ffi.LYNX_MIN_BYTES
+
+
+MIN_COST = _ffi.LYNX_MIN_COST
+MIN_FANOUT = _ffi.LYNX_MIN_FANOUT
+MIN_TIME = _ffi.LYNX_MIN_TIME
+MIN_BYTES = _ffi.LYNX_MIN_BYTES
+
+
+class WorkloadKind(IntEnum):
+    AUTO = 0
+    OBJECT = _ffi.LYNX_OBJECT
+    MUTABLE = _ffi.LYNX_MUTABLE
+    ARCHIVE = _ffi.LYNX_ARCHIVE
+
+
+class NodeKind(IntEnum):
+    DATA = _ffi.LYNX_DATA
+    LOCAL = _ffi.LYNX_LOCAL
+    GLOBAL = _ffi.LYNX_GLOBAL
+
+
 class Trust(IntEnum):
     TRUST_INPUTS = _ffi.LYNX_TRUST_INPUTS
     REQUIRE_LEAVES = _ffi.LYNX_REQUIRE_LEAVES
@@ -273,8 +300,67 @@ class Config:
             _check_u32("r", self.r), _check_u32("l", self.l), _check_u64("shard_bytes", self.shard_bytes),
         )
 
+    @classmethod
+    def auto(cls, k: int, *, r: int, l: int = 0, shard_bytes: int, layout: Layout = Layout.AUTO) -> Config:
+        return cls(Profile.AUTO, k, r, l, shard_bytes, layout)
+
     def round_shard_bytes(self, requested: int) -> int:
         return round_shard_bytes(self, requested)
+
+
+@dataclass(frozen=True)
+class Workload:
+    workload: WorkloadKind | int = WorkloadKind.AUTO
+    min_distance: int = 0
+    require_caps: int = 0
+
+    def _to_c(self) -> _ffi.LynxWorkload:
+        return _ffi.LynxWorkload(
+            _check_u32("workload", int(self.workload)),
+            _check_u32("min_distance", self.min_distance),
+            _check_u64("require_caps", self.require_caps),
+        )
+
+
+@dataclass(frozen=True)
+class NodeInfo:
+    node: int
+    kind: NodeKind | int
+    local_group: int
+    rack_group: int
+    repair_group: int
+    position: int
+    caps: int
+
+
+@dataclass(frozen=True)
+class WireHeader:
+    magic: bytes
+    wire_version: int
+    family: int
+    profile: Profile | int
+    layout: Layout | int
+    layout_parameter: int
+    k: int
+    r: int
+    l: int
+    alpha: int
+    shard_bytes: int
+    field_tag: int
+    ring_param: int
+    generator_tag: int
+    group_tag: int
+    reserved0: int = 0
+    reserved1: int = 0
+
+
+@dataclass(frozen=True)
+class BatchJob:
+    sources: Sequence
+    outputs: Sequence
+    workspace: Workspace | None = None
+    auth: LeafAuth | None = None
+    whole_shards: bool = False
 
 
 @dataclass(frozen=True)
@@ -524,6 +610,94 @@ def _config_from_wire(raw: _ffi.LynxWire) -> Config:
     return Config(Profile(h.profile), h.k, h.r, h.l, h.shard_bytes, Layout(h.layout), h.layout_parameter)
 
 
+def recommend_profile(requested: Config, workload: Workload | None = None) -> Config:
+    c_req = requested._to_c()
+    out = _ffi.LynxConfig()
+    wl_ptr = None
+    if workload is not None:
+        c_wl = workload._to_c()
+        wl_ptr = ctypes.byref(c_wl)
+    _check("recommend_profile", _ffi.load_lib().lynx_recommend_profile(ctypes.byref(c_req), wl_ptr, ctypes.byref(out)))
+    return Config(
+        Profile(int(out.profile)),
+        int(out.k),
+        int(out.r),
+        int(out.l),
+        int(out.shard_bytes),
+        Layout(int(out.layout)),
+        int(out.layout_parameter),
+    )
+
+
+def wire_unpack(wire: bytes) -> WireHeader:
+    raw = _wire(wire)
+    h = _ffi.LynxWireHeader()
+    _check("wire_unpack", _ffi.load_lib().lynx_wire_unpack(ctypes.byref(raw), ctypes.byref(h)))
+    prof: Profile | int = int(h.profile)
+    lay: Layout | int = int(h.layout)
+    try:
+        prof = Profile(prof)
+    except ValueError:
+        pass
+    try:
+        lay = Layout(lay)
+    except ValueError:
+        pass
+    return WireHeader(
+        magic=bytes(h.magic),
+        wire_version=int(h.wire_version),
+        family=int(h.family),
+        profile=prof,
+        layout=lay,
+        layout_parameter=int(h.layout_parameter),
+        k=int(h.k),
+        r=int(h.r),
+        l=int(h.l),
+        alpha=int(h.alpha),
+        shard_bytes=int(h.shard_bytes),
+        field_tag=int(h.field_tag),
+        ring_param=int(h.ring_param),
+        generator_tag=int(h.generator_tag),
+        group_tag=int(h.group_tag),
+        reserved0=int(h.reserved0),
+        reserved1=int(h.reserved1),
+    )
+
+
+def wire_pack(header: WireHeader) -> bytes:
+    if len(header.magic) != _ffi.LYNX_WIRE_MAGIC_BYTES:
+        raise ValueError("WireHeader.magic must be 4 bytes")
+    h = _ffi.LynxWireHeader()
+    for i, b in enumerate(header.magic):
+        h.magic[i] = b
+    h.wire_version = _check_u32("wire_version", header.wire_version) & 0xFFFF
+    h.family = _check_u32("family", header.family) & 0xFFFF
+    h.profile = _check_u32("profile", int(header.profile)) & 0xFFFF
+    h.layout = _check_u32("layout", int(header.layout)) & 0xFFFF
+    h.layout_parameter = _check_u32("layout_parameter", header.layout_parameter)
+    h.k = _check_u32("k", header.k)
+    h.r = _check_u32("r", header.r)
+    h.l = _check_u32("l", header.l)
+    h.alpha = _check_u32("alpha", header.alpha)
+    h.shard_bytes = _check_u64("shard_bytes", header.shard_bytes)
+    h.field_tag = _check_u32("field_tag", header.field_tag)
+    h.ring_param = _check_u32("ring_param", header.ring_param)
+    h.generator_tag = _check_u32("generator_tag", header.generator_tag)
+    h.group_tag = _check_u32("group_tag", header.group_tag)
+    h.reserved0 = _check_u32("reserved0", header.reserved0)
+    h.reserved1 = _check_u32("reserved1", header.reserved1)
+    out = _ffi.LynxWire()
+    _check("wire_pack", _ffi.load_lib().lynx_wire_pack(ctypes.byref(h), ctypes.byref(out)))
+    return bytes(out.bytes)
+
+
+def describe_wire(wire: bytes, isa: Isa = Isa.AUTO) -> PlanInfo:
+    raw = _wire(wire)
+    info = _ffi.LynxInfo()
+    _check("describe_wire", _ffi.load_lib().lynx_inspect_wire(ctypes.byref(raw), _check_u32("isa", isa), ctypes.byref(info)))
+    return _info_from_c(info)
+
+
 def inspect_wire(wire: bytes, isa: Isa = Isa.AUTO) -> Config:
     raw = _wire(wire)
     info = _ffi.LynxInfo()
@@ -737,6 +911,25 @@ class Plan:
             raw = _ffi.LynxInfo()
             _check("Plan.info", self._lib.lynx_plan_info(ptr, ctypes.byref(raw)))
             return _info_from_c(raw)
+
+    def node_info(self, node: int) -> NodeInfo:
+        with self._pin() as ptr:
+            raw = _ffi.LynxNodeInfo()
+            _check("node_info", self._lib.lynx_node_info(ptr, _check_u32("node", node), ctypes.byref(raw)))
+            kind: NodeKind | int = int(raw.kind)
+            try:
+                kind = NodeKind(kind)
+            except ValueError:
+                pass
+            return NodeInfo(
+                node=int(raw.node),
+                kind=kind,
+                local_group=int(raw.local_group),
+                rack_group=int(raw.rack_group),
+                repair_group=int(raw.repair_group),
+                position=int(raw.position),
+                caps=int(raw.caps),
+            )
 
     def plane_info(self, node: int, logical_plane: int) -> PlaneExtent:
         with self._pin() as ptr:
@@ -1149,3 +1342,60 @@ class Schedule:
             need = plan._need(ptr, _ffi.LYNX_OP_REPAIR, len(inputs) + len(outputs) + 2, sched)
             with plan._exec(need, workspace, auth) as x:
                 _check("repair_flat", self._lib.lynx_repair_flat(ptr, sched, io, x.workspace.data, x.workspace.bytes, x))
+
+    def repair_batch(self, jobs: Sequence[BatchJob], *, check: bool = True) -> tuple[int, ...]:
+        """Execute multiple independent stripe repairs sharing this schedule."""
+        count = len(jobs)
+        if count == 0:
+            with self._pin(), self._parent._pin():
+                return ()
+        plan = self._parent
+        n, m = len(self.sources()), len(self.outputs())
+        with self._pin() as sched, plan._pin() as ptr, contextlib.ExitStack() as stack:
+            pin = stack.enter_context(buffers(count * (n + m)))
+            c_jobs = (_ffi.LynxJob * count)()
+            c_job_ptrs = (ctypes.POINTER(_ffi.LynxJob) * count)()
+            c_ins = (_ffi.LynxIn * count)()
+            c_outs = (_ffi.LynxOut * count)()
+            statuses = (ctypes.c_int32 * count)()
+            keepalive: list[object] = []
+            for j_idx, jb in enumerate(jobs):
+                if not isinstance(jb, BatchJob):
+                    raise TypeError(f"lynx.Schedule.repair_batch: expected BatchJob, got {type(jb).__name__}")
+                if jb.auth is not None and not isinstance(jb.auth, LeafAuth):
+                    raise TypeError(f"lynx.Schedule.repair_batch: expected LeafAuth, got {type(jb.auth).__name__}")
+                _check_count("sources", jb.sources, plan.n if jb.whole_shards else n)
+                _check_count("outputs", jb.outputs, m)
+                src_arr = (_ffi.LynxRo * n)()
+                dst_arr = (_ffi.LynxRw * m)()
+                for i, r in enumerate(self.sources()):
+                    src_arr[i] = _ffi.LynxRo(self._source(pin, jb.sources, i, r, jb.whole_shards), r.length)
+                for i, r in enumerate(self.outputs()):
+                    buf = pin(jb.outputs[i], True)
+                    if buf.len != r.length:
+                        raise LynxError("repair output", _ffi.LYNX_INVALID_SIZE)
+                    dst_arr[i] = _ffi.LynxRw(buf.buf, buf.len)
+                c_ins[j_idx] = _ffi.LynxIn(
+                    space=_ffi.LYNX_SOURCE_SLOTS,
+                    buffers=src_arr,
+                    count=n,
+                    binding=ctypes.pointer(self._binding),
+                )
+                c_outs[j_idx] = _ffi.LynxOut(buffers=dst_arr, count=m)
+                x = stack.enter_context(plan._exec(self._size, jb.workspace, jb.auth))
+                c_jobs[j_idx] = _ffi.LynxJob(
+                    reserved=0,
+                    flags=0,
+                    **{"in": ctypes.pointer(c_ins[j_idx])},
+                    out=ctypes.pointer(c_outs[j_idx]),
+                    exec=ctypes.pointer(x),
+                )
+                c_job_ptrs[j_idx] = ctypes.pointer(c_jobs[j_idx])
+                keepalive.extend((src_arr, dst_arr, x))
+            rc = self._lib.lynx_repair_batch(ptr, sched, c_job_ptrs, count, statuses)
+            res = tuple(int(statuses[i]) for i in range(count))
+            if check and rc != _ffi.LYNX_SUCCESS:
+                err = LynxError("repair_batch", rc)
+                err.statuses = res  # type: ignore[attr-defined]
+                raise err
+            return res

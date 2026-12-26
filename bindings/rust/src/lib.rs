@@ -506,9 +506,83 @@ pub struct NodeInfo {
 
 pub use sys::{
     lynx_piece_t as Piece, lynx_plane_extent_t as PlaneExtent, lynx_range_t as Range,
-    lynx_source_t as SourceSlot, LYNX_REQUIRE_LEAVES as REQUIRE_LEAVES,
-    LYNX_TRUST_INPUTS as TRUST_INPUTS,
+    lynx_source_t as SourceSlot, LYNX_MIN_BYTES as MIN_BYTES, LYNX_MIN_COST as MIN_COST,
+    LYNX_MIN_FANOUT as MIN_FANOUT, LYNX_MIN_TIME as MIN_TIME,
+    LYNX_REQUIRE_LEAVES as REQUIRE_LEAVES, LYNX_TRUST_INPUTS as TRUST_INPUTS,
 };
+
+/// Workload category hint for [`recommend_profile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum WorkloadKind {
+    /// Unspecified workload (geometry-only profile selection).
+    #[default]
+    Auto = 0,
+    /// Immutable object-store stripes (`LYNX_OBJECT`).
+    Object = sys::LYNX_OBJECT,
+    /// Mutable / frequent partial-update stripes (`LYNX_MUTABLE`).
+    Mutable = sys::LYNX_MUTABLE,
+    /// Deep-archive wide/high-parity stripes (`LYNX_ARCHIVE`).
+    Archive = sys::LYNX_ARCHIVE,
+}
+
+/// Safe workload constraints for [`recommend_profile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Workload {
+    pub workload: WorkloadKind,
+    pub min_distance: u32,
+    pub require_caps: u64,
+}
+
+impl Workload {
+    #[must_use]
+    pub const fn object() -> Self {
+        Self {
+            workload: WorkloadKind::Object,
+            min_distance: 0,
+            require_caps: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn mutable() -> Self {
+        Self {
+            workload: WorkloadKind::Mutable,
+            min_distance: 0,
+            require_caps: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn archive() -> Self {
+        Self {
+            workload: WorkloadKind::Archive,
+            min_distance: 0,
+            require_caps: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_min_distance(mut self, min_distance: u32) -> Self {
+        self.min_distance = min_distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_require_caps(mut self, require_caps: u64) -> Self {
+        self.require_caps = require_caps;
+        self
+    }
+
+    #[must_use]
+    pub const fn to_raw(self) -> sys::lynx_workload_t {
+        sys::lynx_workload_t {
+            workload: self.workload as u32,
+            min_distance: self.min_distance,
+            require_caps: self.require_caps,
+        }
+    }
+}
 /// Owned introspection summary of an immutable Lynx I/O schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IoInfo {
@@ -790,13 +864,13 @@ pub fn describe_wire(wire: &WireDescriptor, isa: Isa) -> Result<PlanInfo> {
 }
 
 /// Ask Lynx's cold-path recommender to resolve a profile for `requested`.
-pub fn recommend_profile(
-    requested: &Config,
-    workload: Option<&sys::lynx_workload_t>,
-) -> Result<Config> {
+pub fn recommend_profile(requested: &Config, workload: Option<&Workload>) -> Result<Config> {
     let raw_req = requested.to_raw();
+    let raw_wl = workload.map(|w| w.to_raw());
+    let wl_ptr = raw_wl
+        .as_ref()
+        .map_or(ptr::null(), |w| w as *const sys::lynx_workload_t);
     let mut out: sys::lynx_config_t = unsafe { zeroed() };
-    let wl_ptr = workload.map_or(ptr::null(), |w| w as *const sys::lynx_workload_t);
     check(unsafe { sys::lynx_recommend_profile(&raw_req, wl_ptr, &mut out) })?;
     Ok(Config::from_raw(out))
 }
@@ -2534,5 +2608,64 @@ mod tests {
             .unwrap_err();
         assert_eq!(stale_err.code(), sys::LYNX_INTEGRITY_FAILURE);
         assert!(out[0].iter().all(|&b| b == 0xAAu8));
+    }
+
+    #[test]
+    fn recommend_profile_objectives_and_auth_pmds() {
+        let req_auto = Config::auto(10, 0, 6, 4096);
+        let rec_obj = recommend_profile(&req_auto, Some(&Workload::object().with_min_distance(7))).unwrap();
+        assert_eq!(rec_obj.profile, Profile::SHARED16_R6);
+        let rec_mut = recommend_profile(&req_auto, Some(&Workload::mutable().with_min_distance(7))).unwrap();
+        assert_eq!(rec_mut.profile, Profile::FLAT64_R6);
+
+        let req_512_grid = Config::auto(10, 0, 6, 4608);
+        let rec_512_grid = recommend_profile(&req_512_grid, None).unwrap();
+        assert_eq!(rec_512_grid.profile, Profile::FLAT64_R6);
+
+        let req_lrc = Config::auto(12, 2, 3, 4096);
+        let wl_pmds = Workload::mutable().with_require_caps(sys::LYNX_CAP_AUTH_PMDS);
+        let rec_lrc = recommend_profile(&req_lrc, Some(&wl_pmds)).unwrap();
+        assert_eq!(rec_lrc.profile, Profile::LRC_MR2_GF8);
+
+        let info = describe(&rec_lrc, Isa::Auto).unwrap();
+        let plan = Plan::from_wire(&info.wire, Isa::Auto).unwrap();
+        let mut ws = Workspace::new();
+        let data: Vec<Vec<u8>> = (0..12).map(|i| fill_pattern(300 + i, 4096)).collect();
+        let mut parity: Vec<Vec<u8>> = (0..5).map(|_| vec![0u8; 4096]).collect();
+        plan.encode(&data, &mut parity, &mut ws).unwrap();
+        let mut shards = data.clone();
+        shards.extend(parity);
+
+        // Objectives MIN_BYTES / MIN_FANOUT / MIN_COST / MIN_TIME + slow + max_helpers
+        for &obj in &[MIN_BYTES, MIN_FANOUT, MIN_COST, MIN_TIME] {
+            let mut rreq = RepairRequest::new(&[0], &[0]).unwrap();
+            rreq.objective = obj;
+            rreq.slow = NodeMask::try_from_nodes(&[1]).unwrap();
+            rreq.max_helpers = 6;
+            let sched = plan.prepare_repair(&rreq, ReadPolicy::exact_reads()).unwrap();
+            let mut out = vec![vec![0u8; 4096]];
+            sched.repair_shards(&shards, &mut out, &mut ws).unwrap();
+            assert_eq!(out[0], shards[0]);
+        }
+
+        // Authenticated PMDS beyond-half-distance recovery (2 erasures + 1 silent error on d=5 MR-LRC)
+        let digest = plan.stripe_digest(&data, 99, 3, &mut ws).unwrap();
+        let auth = StripeAuth {
+            stripe_id: 99,
+            generation: 3,
+            expected_digest: digest,
+        };
+        let mut corrupted = shards.clone();
+        corrupted[0].fill(0xDE);
+        corrupted[1].fill(0xAD);
+        corrupted[5][13] ^= 0x5A;
+        let rep = plan
+            .correct_errors(EcMode::AuthPmds, NodeMask::try_from_nodes(&[0, 1]).unwrap(), 1, &mut corrupted, Some(auth), &mut ws)
+            .unwrap();
+        assert!(rep.authenticated);
+        assert_eq!(rep.errors, 1);
+        assert_eq!(corrupted[0], shards[0]);
+        assert_eq!(corrupted[1], shards[1]);
+        assert_eq!(corrupted[5], shards[5]);
     }
 }

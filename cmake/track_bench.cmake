@@ -193,7 +193,11 @@ if(LYNX_BUILD_BENCHMARKS)
         endif()
     endif()
 
-    add_executable(bench_adapter_lynx "${_lynx_bench_dir}/adapters/bench_adapter_lynx.cpp" "${_lynx_repo_root}/tests/lrc/lrc_write_histogram.cpp")
+    add_executable(bench_adapter_lynx
+        "${_lynx_bench_dir}/adapters/bench_adapter_lynx.cpp"
+        "${_lynx_repo_root}/tests/lrc/lrc_write_histogram.cpp"
+        "${_lynx_repo_root}/tests/support/lynx_test_wrappers.cpp"
+    )
     set_target_properties(bench_adapter_lynx PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON

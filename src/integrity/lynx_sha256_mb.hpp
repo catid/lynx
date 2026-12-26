@@ -17,6 +17,16 @@
 namespace lynx_internal {
 namespace integrity {
 
+using Sha256MbCompressFn = void (*)(
+    uint32_t*            state,
+    const uint8_t* const blocks[],
+    std::size_t          num_blocks) noexcept;
+
+bool select_sha256_mb_backend(
+    lynx_isa_t          isa,
+    std::size_t*        out_lanes,
+    Sha256MbCompressFn* out_fn) noexcept;
+
 #if defined(LYNX_HAS_X86_SHANI)
 void sha256_x86_shani(uint32_t state[8], const uint8_t* data, std::size_t count) noexcept;
 void sha256_x2_x86_shani(uint32_t* state, const uint8_t* const data[], std::size_t count) noexcept;

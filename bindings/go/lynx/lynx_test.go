@@ -1085,3 +1085,154 @@ func TestR3WorkerPoolOversubscribedAndShortCounts(t *testing.T) {
 		t.Fatalf("Verify with oversubscribed workers: %v", err)
 	}
 }
+
+func TestR5RecommendWirePackNodeInfoBatchAndAuthPMDS(t *testing.T) {
+	reqAuto := lynx.Config{Profile: lynx.ProfileAuto, K: 10, R: 6, ShardBytes: 4096}
+	recObj, err := lynx.RecommendProfile(reqAuto, &lynx.Workload{Workload: lynx.WorkloadObject, MinDistance: 7})
+	if err != nil {
+		t.Fatalf("RecommendProfile object: %v", err)
+	}
+	if recObj.Profile != lynx.ProfileShared16R6 {
+		t.Fatalf("got profile %v, want Shared16R6", recObj.Profile)
+	}
+	recMut, err := lynx.RecommendProfile(reqAuto, &lynx.Workload{Workload: lynx.WorkloadMutable, MinDistance: 7})
+	if err != nil {
+		t.Fatalf("RecommendProfile mutable: %v", err)
+	}
+	if recMut.Profile != lynx.ProfileFlat64R6 {
+		t.Fatalf("got profile %v, want Flat64R6", recMut.Profile)
+	}
+
+	req512 := lynx.Config{Profile: lynx.ProfileAuto, K: 10, R: 6, ShardBytes: 4608}
+	rec512, err := lynx.RecommendProfile(req512, nil)
+	if err != nil {
+		t.Fatalf("RecommendProfile 4608: %v", err)
+	}
+	if rec512.Profile != lynx.ProfileFlat64R6 {
+		t.Fatalf("got profile %v, want Flat64R6", rec512.Profile)
+	}
+
+	reqLRC := lynx.Config{Profile: lynx.ProfileAuto, K: 12, L: 2, R: 3, ShardBytes: 4096}
+	recLRC, err := lynx.RecommendProfile(reqLRC, &lynx.Workload{
+		Workload:    lynx.WorkloadMutable,
+		RequireCaps: lynx.CapAuthPMDS,
+	})
+	if err != nil {
+		t.Fatalf("RecommendProfile LRC: %v", err)
+	}
+	if recLRC.Profile != lynx.ProfileLRCMR2GF8 {
+		t.Fatalf("got profile %v, want LRCMR2GF8", recLRC.Profile)
+	}
+
+	info, err := lynx.Describe(recLRC, lynx.ISAAuto)
+	if err != nil {
+		t.Fatalf("Describe: %v", err)
+	}
+	hdr, err := lynx.WireUnpack(info.Wire)
+	if err != nil {
+		t.Fatalf("WireUnpack: %v", err)
+	}
+	repacked, err := lynx.WirePack(hdr)
+	if err != nil {
+		t.Fatalf("WirePack: %v", err)
+	}
+	if repacked != info.Wire {
+		t.Fatal("WirePack roundtrip mismatch")
+	}
+	dw, err := lynx.DescribeWire(repacked, lynx.ISAAuto)
+	if err != nil {
+		t.Fatalf("DescribeWire: %v", err)
+	}
+	if dw.WireHash != info.WireHash {
+		t.Fatal("DescribeWire WireHash mismatch")
+	}
+
+	plan, err := lynx.NewPlanFromWire(repacked, lynx.ISAAuto, lynx.ExecOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("NewPlanFromWire: %v", err)
+	}
+	defer plan.Close()
+
+	n0, err := plan.NodeInfo(0)
+	if err != nil || n0.Kind != lynx.NodeData {
+		t.Fatalf("NodeInfo(0) = %+v, %v", n0, err)
+	}
+	n12, err := plan.NodeInfo(12)
+	if err != nil || n12.Kind != lynx.NodeLocal {
+		t.Fatalf("NodeInfo(12) = %+v, %v", n12, err)
+	}
+	n14, err := plan.NodeInfo(14)
+	if err != nil || n14.Kind != lynx.NodeGlobal {
+		t.Fatalf("NodeInfo(14) = %+v, %v", n14, err)
+	}
+
+	ws := lynx.NewWorkspace()
+	defer ws.Close()
+	makeStripe := func(seed int) [][]byte {
+		sh := make([][]byte, 17)
+		for i := 0; i < 12; i++ {
+			sh[i] = makePattern(seed+i, 4096)
+		}
+		for i := 12; i < 17; i++ {
+			sh[i] = make([]byte, 4096)
+		}
+		if err := plan.Encode(sh[:12], sh[12:], ws); err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		return sh
+	}
+	s1 := makeStripe(100)
+	s2 := makeStripe(200)
+
+	for _, obj := range []uint32{lynx.MinBytes, lynx.MinFanout, lynx.MinCost, lynx.MinTime} {
+		sched, err := plan.PrepareRepair(lynx.RepairRequest{
+			Unavailable: []uint32{0},
+			Wanted:      []uint32{0},
+			Slow:        []uint32{1},
+			Objective:   obj,
+			MaxHelpers:  6,
+		}, lynx.ExactReads())
+		if err != nil {
+			t.Fatalf("PrepareRepair obj=%d: %v", obj, err)
+		}
+		out1 := [][]byte{make([]byte, 4096)}
+		out2 := [][]byte{make([]byte, 4096)}
+		errs, err := sched.RepairBatch([]lynx.BatchJob{
+			{Sources: s1, Outputs: out1, WholeShards: true},
+			{Sources: s2, Outputs: out2, WholeShards: true},
+		})
+		sched.Close()
+		if err != nil || len(errs) != 2 || errs[0] != nil || errs[1] != nil {
+			t.Fatalf("RepairBatch obj=%d: err=%v errs=%v", obj, err, errs)
+		}
+		if !bytes.Equal(out1[0], s1[0]) || !bytes.Equal(out2[0], s2[0]) {
+			t.Fatalf("RepairBatch output mismatch obj=%d", obj)
+		}
+	}
+
+	// Authenticated PMDS beyond-half-distance recovery (2 erasures + 1 silent error on d=5 MR-LRC)
+	dig, err := plan.StripeDigest(s1[:12], 55, 9, ws)
+	if err != nil {
+		t.Fatalf("StripeDigest: %v", err)
+	}
+	auth := &lynx.StripeAuth{StripeID: 55, Generation: 9, ExpectedDigest: dig}
+	corrupted := make([][]byte, 17)
+	for i := range s1 {
+		corrupted[i] = slices.Clone(s1[i])
+	}
+	clear(corrupted[0])
+	clear(corrupted[1])
+	corrupted[6][19] ^= 0x3C
+	rep, err := plan.CorrectErrors(lynx.EcAuthPMDS, []uint32{0, 1}, 1, corrupted, auth, ws)
+	if err != nil {
+		t.Fatalf("CorrectErrors(EcAuthPMDS): %v", err)
+	}
+	if !rep.Authenticated || rep.Errors != 1 || !rep.ErrorNodes.Contains(6) {
+		t.Fatalf("unexpected ErrorReport: %+v", rep)
+	}
+	for i := range s1 {
+		if !bytes.Equal(corrupted[i], s1[i]) {
+			t.Fatalf("shard %d mismatch after EcAuthPMDS", i)
+		}
+	}
+}

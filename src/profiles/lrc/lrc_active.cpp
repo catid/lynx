@@ -2533,65 +2533,6 @@ LynxResult repair_active_subpackets_compact(
         helper_packets, out_recovered, shard_bytes, ws, ws_bytes);
 }
 
-// Reduce H on the unavailable columns, carrying the survivor columns through
-// the same row operations. A unit row on U gives H_U^T lambda = e_i. Its
-// survivor part is lambda^T H_S, even when the other losses are ambiguous.
-LynxResult plan_subset(const LrcPlan* plan, const uint32_t* unavailable, uint32_t losses,
-                       const uint32_t* wanted, uint32_t count, uint16_t* matrix,
-                       void* coefficients, LrcRepairPlan* repair) noexcept {
-    const uint32_t rows = plan->l + plan->r, n = plan->n, bits = plan->base_field_bits;
-    for (uint32_t r = 0; r < rows; ++r)
-        for (uint32_t c = 0; c < n; ++c)
-            matrix[r * n + c] = h_entry(plan, r, c);
-
-    uint32_t rank = 0;
-    for (uint32_t u = 0; u < losses && rank < rows; ++u) {
-        const uint32_t column = unavailable[u];
-        uint32_t pivot = rank;
-        while (pivot < rows && matrix[pivot * n + column] == 0u) ++pivot;
-        if (pivot == rows) continue;
-        auto* row = matrix + rank * n;
-        auto* src = matrix + pivot * n;
-        const auto inv = field_inv(src[column], bits);
-        for (uint32_t c = 0; c < n; ++c) {
-            const auto value = src[c];
-            src[c] = row[c];
-            row[c] = field_mul(value, inv, bits);
-        }
-        for (uint32_t r = 0; r < rows; ++r) {
-            auto* other = matrix + r * n;
-            const auto scale = other[column];
-            if (r == rank || scale == 0u) continue;
-            for (uint32_t c = 0; c < n; ++c) other[c] ^= field_mul(row[c], scale, bits);
-        }
-        ++rank;
-    }
-
-    std::memset(repair, 0, sizeof(*repair));
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint16_t* solution = nullptr;
-        for (uint32_t r = 0; r < rank; ++r) {
-            auto* row = matrix + r * n;
-            if (row[wanted[i]] != 1u) continue;
-            bool unit = true;
-            for (uint32_t u = 0; u < losses; ++u)
-                if (unavailable[u] != wanted[i] && row[unavailable[u]]) unit = false;
-            if (unit) {
-                solution = row;
-                break;
-            }
-        }
-        if (!solution) return LYNX_UNCORRECTABLE;
-        for (uint32_t c = 0; c < n; ++c) {
-            if (c == wanted[i] || !solution[c]) continue;
-            repair->helper_mask[c] = 1u;
-            if (c >= plan->k + plan->l) ++repair->remote_packets_read;
-            if (bits == 8u) static_cast<uint8_t*>(coefficients)[i * n + c] = static_cast<uint8_t>(solution[c]);
-            else static_cast<uint16_t*>(coefficients)[i * n + c] = solution[c];
-        }
-    }
-    return LYNX_SUCCESS;
-}
 
 namespace {
 

@@ -97,10 +97,6 @@ struct LrcRepairPlan {
     uint8_t  helper_mask[kLrcMaxNodes * kLrcMaxAlpha];
 };
 
-LynxResult plan_subset(const LrcPlan* plan, const uint32_t* unavailable, uint32_t losses,
-                       const uint32_t* wanted, uint32_t count, uint16_t* matrix,
-                       void* coefficients, LrcRepairPlan* repair) noexcept;
-
 LynxResult plan_subset_cost_aware(
     const LrcPlan*     plan,
     const uint32_t*    unavailable,

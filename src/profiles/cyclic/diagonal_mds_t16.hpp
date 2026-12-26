@@ -60,12 +60,6 @@ struct alignas(64) T16DiagPreparedBurstPlan {
     // Followed immediately in arena by `T16DiagLanePlan lanes[num_lanes]`.
 };
 
-size_t t16_diag_phys_byte_off(
-    uint32_t ext_node,
-    size_t   subpacket_bytes,
-    uint32_t logical_plane,
-    size_t   logical_byte_off) noexcept;
-
 void t16_diag_pack_shard_tile(
     uint32_t       ext_node,
     const uint8_t* src_shard,

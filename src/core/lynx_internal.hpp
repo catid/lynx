@@ -666,9 +666,6 @@ bool gf16_row1_ws_fast(
     void gf8_lincomb_##suffix(                                                \
         uint8_t* dst, const uint8_t* const* srcs, const uint8_t* coeffs,      \
         std::size_t src_count, std::size_t bytes, bool accumulate) noexcept;  \
-    void gf16_lincomb_##suffix(                                               \
-        uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs,     \
-        std::size_t src_count, std::size_t bytes, bool accumulate) noexcept;  \
     void gf8_mul_add_batch_##suffix(                                          \
         const uint8_t* matrix, std::size_t rows, std::size_t cols,            \
         const uint8_t* const* inputs, uint8_t* const* outputs,                \

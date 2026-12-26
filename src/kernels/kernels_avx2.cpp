@@ -1417,6 +1417,10 @@ static LYNX_NOINLINE void avx2_gf16_batch_multi(
 
 } // namespace
 
+static LYNX_NOINLINE void gf16_lincomb_avx2(
+    uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs,
+    std::size_t src_count, std::size_t bytes, bool accumulate) noexcept;
+
 LYNX_NOINLINE void gf16_mul_add_batch_avx2(
     const uint16_t*       matrix,
     std::size_t           rows,
@@ -1595,7 +1599,7 @@ static LYNX_NOINLINE void avx2_gf16_lincomb_core(
 
 
 
-LYNX_NOINLINE void gf16_lincomb_avx2(
+static LYNX_NOINLINE void gf16_lincomb_avx2(
     uint8_t*              dst,
     const uint8_t* const* srcs,
     const uint16_t*       coeffs,

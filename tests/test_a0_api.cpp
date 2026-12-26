@@ -3647,6 +3647,82 @@ bool test_r4_mrlrc_fused_cost_and_direct_solver() {
     return true;
 }
 
+bool test_r5_cpp20_parity_wrappers() {
+    {
+        /* C++20 parity wrappers: round_shard_bytes, recommend_profile(2-arg), plane_info,
+         * repair_sizes, rebind_sizes, encode_shards, verify_shards, recover_erasures, correct_errors. */
+        lynx_config_t req = lynx::clay4(10u, 4096u);
+        req.profile = LYNX_PROFILE_AUTO;
+        lynx_config_t rec{};
+        REQ_RC(lynx::recommend_profile(req, rec), LYNX_SUCCESS, "cpp20 recommend_profile 2-arg");
+        REQ(rec.profile == LYNX_PROFILE_CLAY_SHARED16, "cpp20 recommended 101");
+        uint64_t rounded = 0u;
+        REQ_RC(lynx::round_shard_bytes(rec, 3000u, rounded), LYNX_SUCCESS, "cpp20 round_shard_bytes");
+        REQ(rounded == 3072u, "cpp20 rounded 3072");
+
+        lynx_config_t lrc_cfg = lynx::lrc(LYNX_PROFILE_LRC_MR2_GF8, 8u, 2u, 3u, 4096u);
+        lynx::Plan pl;
+        REQ_RC(pl.create(lrc_cfg), LYNX_SUCCESS, "cpp20 plan create");
+        lynx_plane_extent_t pext{};
+        REQ_RC(lynx::plane_info(pl, 0u, 0u, pext), LYNX_SUCCESS, "cpp20 plane_info");
+        REQ(pext.length == 4096u, "cpp20 plane_info length");
+
+        lynx_repair_request_t rreq{};
+        rreq.unavailable = make_mask(std::array<uint32_t, 1>{0u});
+        rreq.wanted      = make_mask(std::array<uint32_t, 1>{0u});
+        lynx_repair_sizes_t rsz{}, rbsz{};
+        REQ_RC(lynx::repair_sizes(pl, rreq, nullptr, rsz), LYNX_SUCCESS, "cpp20 repair_sizes");
+        REQ(rsz.storage_bytes > 0u, "cpp20 repair_sizes storage");
+        lynx::Schedule sc;
+        REQ_RC(sc.create(pl, rreq), LYNX_SUCCESS, "cpp20 schedule create");
+        lynx_io_policy_t dev_io{};
+        dev_io.policy = LYNX_IO_DEVICE;
+        dev_io.sector_bytes = 4096u;
+        REQ_RC(lynx::rebind_sizes(pl, sc, &dev_io, rbsz), LYNX_SUCCESS, "cpp20 rebind_sizes");
+        REQ(rbsz.storage_bytes > 0u, "cpp20 rebind_sizes storage");
+
+        std::vector<std::vector<uint8_t>> bufs(13u, std::vector<uint8_t>(4096u));
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            for (std::size_t b = 0u; b < 4096u; ++b) {
+                bufs[i][b] = static_cast<uint8_t>((i * 41u + b * 17u) & 0xFFu);
+            }
+        }
+        std::array<const void*, 8> dptrs{};
+        std::array<void*, 5> pptrs{};
+        std::array<const void*, 13> all_ro{};
+        std::array<void*, 13> all_rw{};
+        for (std::size_t i = 0u; i < 8u; ++i) dptrs[i] = bufs[i].data();
+        for (std::size_t i = 0u; i < 5u; ++i) pptrs[i] = bufs[8u + i].data();
+        for (std::size_t i = 0u; i < 13u; ++i) {
+            all_ro[i] = bufs[i].data();
+            all_rw[i] = bufs[i].data();
+        }
+        lynx_need_t need{};
+        lynx_ec_request_t ec{};
+        ec.mode = LYNX_EC_BOUNDED_DISTANCE;
+        ec.error_budget = 1u;
+        REQ_RC(lynx::requirements(pl, LYNX_OP_CORRECT, nullptr, &ec, 1u, 13u, need), LYNX_SUCCESS, "cpp20 reqs");
+        lynx::Workspace ws;
+        REQ_RC(ws.allocate(need.workspace_bytes + 65536u), LYNX_SUCCESS, "cpp20 ws alloc");
+        const auto x = lynx::exec(ws.borrow());
+        REQ_RC(lynx::encode_shards(pl, dptrs, pptrs, x), LYNX_SUCCESS, "cpp20 encode_shards");
+        REQ_RC(lynx::verify_shards(pl, all_ro, x), LYNX_SUCCESS, "cpp20 verify_shards");
+
+        const auto saved2 = bufs[2];
+        std::fill(bufs[2].begin(), bufs[2].end(), 0xEEu);
+        const auto er_mask = make_mask(std::array<uint32_t, 1>{2u});
+        REQ_RC(lynx::recover_erasures(pl, er_mask, all_rw, x), LYNX_SUCCESS, "cpp20 recover_erasures");
+        REQ(bufs[2] == saved2, "cpp20 recover_erasures exact");
+
+        bufs[3][17] ^= 0xA5u;
+        lynx_ec_result_t rep{};
+        REQ_RC(lynx::correct_errors(pl, ec, all_rw, rep, x), LYNX_SUCCESS, "cpp20 correct_errors");
+        REQ(rep.errors == 1u && mask_has(rep.error_nodes, 3u), "cpp20 correct_errors report");
+        REQ_RC(lynx::verify_shards(pl, all_ro, x), LYNX_SUCCESS, "cpp20 verify after correct_errors");
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -3669,6 +3745,7 @@ int main() {
     if (!test_tri_audit_isa_and_lrc_bounds()) return 16;
     if (!test_r4_diagonal_mds_burst_e2e()) return 17;
     if (!test_r4_mrlrc_fused_cost_and_direct_solver()) return 18;
+    if (!test_r5_cpp20_parity_wrappers()) return 19;
     std::printf("C++20 API passed %llu checks\n", static_cast<unsigned long long>(g_checks));
     return 0;
 }

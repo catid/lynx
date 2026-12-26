@@ -17,7 +17,10 @@ set_property(SOURCE
 )
 
 if(LYNX_BUILD_TESTS)
-    add_executable(test_cyclic_c0 ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/test_cyclic_c0.cpp)
+    add_executable(test_cyclic_c0
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/test_cyclic_c0.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/t16_test_reference.cpp
+    )
     set_target_properties(test_cyclic_c0 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -27,6 +30,7 @@ if(LYNX_BUILD_TESTS)
     target_include_directories(test_cyclic_c0 PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src/profiles/cyclic
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic
     )
     target_compile_options(test_cyclic_c0 PRIVATE
         ${LYNX_COMMON_CXX_FLAGS}
@@ -41,7 +45,11 @@ if(LYNX_BUILD_TESTS)
     target_link_libraries(test_cyclic_c0 PRIVATE lynx)
     add_test(NAME test_cyclic_c0 COMMAND test_cyclic_c0)
 
-    add_executable(test_cyclic_c1 ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/test_cyclic_c1.cpp)
+    add_executable(test_cyclic_c1
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/test_cyclic_c1.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic/t16_test_reference.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/support/lynx_test_wrappers.cpp
+    )
     set_target_properties(test_cyclic_c1 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -52,6 +60,7 @@ if(LYNX_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/profiles/cyclic
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cyclic
     )
     target_compile_options(test_cyclic_c1 PRIVATE
         ${LYNX_COMMON_CXX_FLAGS}

@@ -130,14 +130,6 @@ static inline uint8_t gf8_inv(uint8_t a) noexcept {
     return kGf8Inv[a];
 }
 
-static inline uint8_t gf8_div(uint8_t a, uint8_t b) noexcept {
-    if (a == 0u || b == 0u) {
-        return 0u;
-    }
-    return kGf8Exp[static_cast<uint32_t>(kGf8Log[a]) + 255u -
-                   static_cast<uint32_t>(kGf8Log[b])];
-}
-
 uint8_t gf8_pow(uint8_t a, uint32_t e) noexcept;
 
 // GF(2^16) quadratic tower arithmetic: lo + hi*u, u^2 + u + 0x20 = 0.

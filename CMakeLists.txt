@@ -888,14 +888,14 @@ if(LYNX_BUILD_TESTS)
     add_test(NAME test_a2_io COMMAND test_a2_io)
 
     # 8. A3: Portable SHA-256 KATs & Verify-Then-Commit integrity tests (static link)
-    add_executable(test_a3_integrity tests/test_a3_integrity.cpp)
+    add_executable(test_a3_integrity tests/test_a3_integrity.cpp tests/integrity/sha256_test_helpers.cpp)
     set_target_properties(test_a3_integrity PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
         INTERPROCEDURAL_OPTIMIZATION OFF
     )
-    target_include_directories(test_a3_integrity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(test_a3_integrity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(test_a3_integrity PRIVATE lynx::lynx)
     target_compile_options(test_a3_integrity PRIVATE ${LYNX_COMMON_CXX_FLAGS} ${LYNX_SANITIZER_FLAGS})
     if(NOT MSVC)
@@ -920,7 +920,12 @@ if(LYNX_BUILD_TESTS)
 
     # 9. Wave-3 Universal Infrastructure: LX-308, LX-3 SIMD SHA-256, LX-MT (29/29) & 23-symbol zero-alloc wrap
     find_package(Threads REQUIRED)
-    add_executable(test_wave3_infra tests/test_wave3_infra.cpp tests/clay/clay_test_reference.cpp)
+    add_executable(test_wave3_infra
+        tests/test_wave3_infra.cpp
+        tests/clay/clay_test_reference.cpp
+        tests/integrity/sha256_test_helpers.cpp
+        tests/support/lynx_test_wrappers.cpp
+    )
     set_target_properties(test_wave3_infra PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -950,6 +955,7 @@ if(LYNX_BUILD_TESTS)
         target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_SSSE3_KERNELS=1)
         if(LYNX_COMPILER_SUPPORTS_X86_SHANI)
             target_compile_definitions(test_a3_integrity PRIVATE LYNX_HAS_X86_SHANI=1)
+            target_compile_definitions(test_wave3_infra PRIVATE LYNX_HAS_X86_SHANI=1)
         endif()
     endif()
     if(LYNX_ARCH_ARM64)

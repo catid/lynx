@@ -13,15 +13,24 @@ import {
   LYNX_ALIGNMENT,
   LYNX_EC_MAX_RADIUS,
   LYNX_HASH_BYTES,
+  LYNX_MIN_BYTES,
+  LYNX_MIN_COST,
+  LYNX_MIN_FANOUT,
+  LYNX_MIN_TIME,
   LYNX_WIRE_BYTES,
   LynxBuffer,
+  LynxCap,
   LynxEcMode,
   LynxError,
+  LynxIoPolicyMode,
   LynxIsa,
   LynxLayout,
+  LynxNodeKind,
   LynxOp,
   LynxProfile,
   LynxRepairMode,
+  LynxRepairObjective,
+  LynxWorkloadKind,
   flatT16LogicalToPhysicalSlot,
   flatT16PhysicalToLogicalSlot,
   flatT16DiagonalLogicalToPhysicalSector,
@@ -770,6 +779,128 @@ for (const r of rows) {
   sC.dispose();
   pS.dispose();
   pC.dispose();
+}
+
+// Full parity verification: recommendProfile, roundShardBytes, wirePack/wireUnpack,
+// inspectWire, createPlanFromWire, nodeInfo, planeInfo, repairSizes, rebindSizes,
+// rebindIo, RepairOptions.{slow, objective, maxHelpers}, repairBatch, locate, AUTH_PMDS!
+for (const [label, lynx, isa] of [
+  ["SIMD128", simd, LynxIsa.WASM_SIMD128],
+  ["Scalar", scalar, LynxIsa.SCALAR],
+]) {
+  assert.equal(LYNX_MIN_COST, 1);
+  assert.equal(LYNX_MIN_FANOUT, 2);
+  assert.equal(LYNX_MIN_TIME, 3);
+  assert.equal(LYNX_MIN_BYTES, 4);
+  assert.equal(LynxRepairObjective.MIN_BYTES, 4);
+
+  const recObj = lynx.recommendProfile(
+    { profile: LynxProfile.AUTO, k: 10, r: 6, shardBytes: 4096 },
+    { workload: LynxWorkloadKind.OBJECT, minDistance: 7 },
+  );
+  assert.equal(recObj.profile, LynxProfile.SHARED16_R6, `${label} recommendProfile object`);
+
+  const recMut = lynx.recommendProfile(
+    { profile: LynxProfile.AUTO, k: 10, r: 6, shardBytes: 4096 },
+    { workload: LynxWorkloadKind.MUTABLE, minDistance: 7 },
+  );
+  assert.equal(recMut.profile, LynxProfile.FLAT64_R6, `${label} recommendProfile mutable`);
+
+  const recLrc = lynx.recommendProfile(
+    { profile: LynxProfile.AUTO, k: 12, l: 2, r: 3, shardBytes: 4096 },
+    { workload: LynxWorkloadKind.MUTABLE, requireCaps: LynxCap.AUTH_PMDS },
+  );
+  assert.equal(recLrc.profile, LynxProfile.LRC_MR2_GF8, `${label} recommendProfile LRC_MR2`);
+  assert.equal(lynx.roundShardBytes(recLrc, 300), 320, `${label} roundShardBytes`);
+
+  const desc = lynx.describe(recLrc, isa);
+  const hdr = lynx.wireUnpack(desc.wire);
+  assert.equal(hdr.profile, LynxProfile.LRC_MR2_GF8);
+  const repacked = lynx.wirePack(hdr);
+  assert.equal(Buffer.compare(Buffer.from(repacked), Buffer.from(desc.wire)), 0, `${label} wirePack`);
+  const inspected = lynx.inspectWire(repacked, isa);
+  assert.equal(Buffer.compare(Buffer.from(inspected.wireHash), Buffer.from(desc.wireHash)), 0, `${label} inspectWire`);
+
+  const plan = lynx.createPlanFromWire(repacked, isa);
+  assert.equal(plan.nodeInfo(0).kind, LynxNodeKind.DATA);
+  assert.equal(plan.nodeInfo(12).kind, LynxNodeKind.LOCAL);
+  assert.equal(plan.nodeInfo(14).kind, LynxNodeKind.GLOBAL);
+  assert.equal(plan.planeInfo(0, 0).length, 4096);
+
+  const st1 = plan.createStripe();
+  const st2 = plan.createStripe();
+  for (let i = 0; i < 12; i++) {
+    fillDeterministic(st1.shardView(i), 0x5100 + i);
+    fillDeterministic(st2.shardView(i), 0x6200 + i);
+  }
+  st1.encode();
+  st2.encode();
+  const orig1_0 = st1.shardView(0).slice();
+  const orig2_0 = st2.shardView(0).slice();
+
+  const rSizes = plan.repairSizes([0], [0], {
+    slow: [1],
+    objective: LynxRepairObjective.MIN_COST,
+    maxHelpers: 6,
+  });
+  assert.ok(rSizes.storageBytes > 0, `${label} repairSizes`);
+
+  const sched = plan.createRepairSchedule([0], [0], {
+    slow: [1],
+    objective: LynxRepairObjective.MIN_COST,
+    maxHelpers: 6,
+  });
+  const rbSizes = plan.rebindSizes(sched, { policy: LynxIoPolicyMode.DEVICE, sectorBytes: 4096 });
+  assert.ok(rbSizes.storageBytes > 0, `${label} rebindSizes`);
+  const rebound = sched.rebindIo({ policy: LynxIoPolicyMode.DEVICE, sectorBytes: 4096 });
+  assert.equal(
+    Buffer.compare(Buffer.from(rebound.recipeHash), Buffer.from(sched.recipeHash)),
+    0,
+    `${label} rebindIo preserves recipeHash`,
+  );
+
+  // Batch repair across two independent stripes
+  const outBuf1 = lynx.allocAligned(4096);
+  const outBuf2 = lynx.allocAligned(4096);
+  const statuses = plan.repairBatch(rebound, [
+    { stripe: st1, outputs: [outBuf1] },
+    { stripe: st2, outputs: [outBuf2] },
+  ]);
+  assert.deepEqual(Array.from(statuses), [0, 0], `${label} repairBatch statuses`);
+  assert.equal(Buffer.compare(Buffer.from(outBuf1.view), Buffer.from(orig1_0)), 0, `${label} batch out1`);
+  assert.equal(Buffer.compare(Buffer.from(outBuf2.view), Buffer.from(orig2_0)), 0, `${label} batch out2`);
+  outBuf1.free();
+  outBuf2.free();
+  rebound.dispose();
+  sched.dispose();
+
+  // locate + verify(auth) + AUTH_PMDS beyond-half-distance recovery (2 erasures + 1 silent error on d=5 MR-LRC)
+  const digest = st1.digest(88n, 4n);
+  const auth = { stripeId: 88n, generation: 4n, expectedDigest: digest };
+  assert.equal(st1.verify(auth), true, `${label} verify(auth)`);
+
+  const orig1_1 = st1.shardView(1).slice();
+  const orig1_5 = st1.shardView(5).slice();
+  st1.shardView(5)[17] ^= 0x7b;
+  assert.equal(st1.verify(auth), false, `${label} verify(auth) detects silent error`);
+
+  const loc = st1.locate([], 1, LynxEcMode.BOUNDED_DISTANCE);
+  assert.equal(loc.errors, 1);
+  assert.deepEqual(loc.errorNodes, [5]);
+
+  st1.shardView(0).fill(0xee);
+  st1.shardView(1).fill(0xdd);
+  const rep = st1.correctErrors([0, 1], 1, LynxEcMode.AUTH_PMDS, auth);
+  assert.equal(rep.authenticated, true, `${label} AUTH_PMDS authenticated`);
+  assert.equal(rep.errors, 1);
+  assert.deepEqual(rep.errorNodes, [5]);
+  assert.equal(Buffer.compare(Buffer.from(st1.shardView(0)), Buffer.from(orig1_0)), 0);
+  assert.equal(Buffer.compare(Buffer.from(st1.shardView(1)), Buffer.from(orig1_1)), 0);
+  assert.equal(Buffer.compare(Buffer.from(st1.shardView(5)), Buffer.from(orig1_5)), 0);
+
+  st1.dispose();
+  st2.dispose();
+  plan.dispose();
 }
 
 simd.dispose();

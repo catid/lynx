@@ -1,9 +1,33 @@
-/* Lynx C11 ABI v2. Persistent wire format v1.
- * Nonempty arenas and workspaces require LYNX_ALIGNMENT. Only create,
- * from_wire and explicit allocator calls acquire memory. Destroy releases
- * owned storage only. Caller arenas must outlive their placement handles.
- * A zero-byte buffer ignores its data pointer. Optional tables require
- * NULL exactly when count is zero. All operations are synchronous.
+/* Lynx C11 ABI v2 (2.0.2). Persistent wire format v1 (64-byte lynx_wire_t).
+ *
+ * Canonical persistence workflow:
+ *   1. Resolve a profile once on the write path via lynx_recommend_profile()
+ *      (optionally probing grid floors first via lynx_describe() with
+ *      shard_bytes == 0 and padding via lynx_round_shard_bytes()).
+ *   2. Persist the 64-byte info.wire (lynx_wire_t) from lynx_describe() /
+ *      lynx_plan_info() alongside stripe metadata.
+ *   3. Reopen persisted stripes EXCLUSIVELY via lynx_plan_from_wire() or
+ *      lynx_plan_init_from_wire(). NEVER reopen persisted data with
+ *      LYNX_PROFILE_AUTO: AUTO selection can switch between SHARED16_R6 (105)
+ *      and FLAT64_R6 (106) across shard_bytes grids or workloads, or between
+ *      LRC_MR2_GF8 / LRC_MR3_GF8 (311/312) and LRC_MR_SUMRANK (300).
+ *
+ * Contract summary:
+ *   - Nonempty arenas and workspaces require LYNX_ALIGNMENT (64 B).
+ *   - Only *_create, *_from_wire and lynx_alloc_aligned acquire heap memory;
+ *     placement *_init / lynx_prepare_repair / lynx_rebind_io / hot-path calls
+ *     perform zero allocations. Caller arenas must outlive placement handles.
+ *   - layout_parameter MUST be 0 across all 7 production profiles; reserved
+ *     fields and flags (lynx_out_t.flags, lynx_job_t.flags) MUST be 0.
+ *   - Note argument ordering: lynx_config_t stores {k, r, l}, whereas the LRC
+ *     builder lynx_lrc(profile, k, l, r, shard_bytes) takes local groups l
+ *     before global parities r to match standard (k, l, r) LRC notation.
+ *   - Plans address logical nodes [0..n); physical drive/sector rotation
+ *     (lynx_flat_t16_logical_to_physical_slot with agreed stripe_id, diagonal
+ *     sector mapping, or lynx_lrc_logical_to_ring_slot) is caller-managed.
+ *   - Full-stripe digests use "LYNX-STRIPE-V2\0" + "LYNX-SHARD-V2\0" (1.x V1
+ *     stripe digests must be recomputed via lynx_digest); partial-repair range
+ *     digests use "LYNX-LEAF-V1\0".
  */
 #ifndef LYNX_H
 #define LYNX_H
@@ -40,7 +64,7 @@ extern "C" {
 
 #define LYNX_VERSION_MAJOR 2u
 #define LYNX_VERSION_MINOR 0u
-#define LYNX_VERSION_PATCH 0u
+#define LYNX_VERSION_PATCH 2u
 #define LYNX_ABI_VERSION 0x00020000u
 #define LYNX_MAX_PLAN_BYTES 8192u
 #define LYNX_WIRE_VERSION 1u
@@ -260,13 +284,13 @@ typedef struct lynx_out_t {
 } lynx_out_t;
 
 typedef struct lynx_config_t {
-    lynx_profile_t profile;
-    LynxLayout  layout;
-    uint32_t    layout_parameter;
-    uint32_t    k;
-    uint32_t    r;
-    uint32_t    l;
-    uint64_t    shard_bytes; /* 0 allowed for size-agnostic lynx_describe() */
+    lynx_profile_t profile;          /* Explicit profile, or LYNX_PROFILE_AUTO on cold creation only */
+    LynxLayout  layout;              /* LYNX_LAYOUT_AUTO or profile-compatible explicit layout */
+    uint32_t    layout_parameter;    /* Reserved across all 7 v2.0 profiles; MUST be 0 */
+    uint32_t    k;                   /* Data shards K */
+    uint32_t    r;                   /* Global parity shards R (note: lynx_lrc() takes (k, l, r)) */
+    uint32_t    l;                   /* Local parity groups L (0 for MDS profiles 101/105/106/230) */
+    uint64_t    shard_bytes;         /* 0 allowed for size-agnostic lynx_describe() (wire zeroed) */
 } lynx_config_t;
 
 typedef struct lynx_workload_t {
@@ -486,13 +510,21 @@ typedef struct lynx_io_policy_t {
     size_t helper_price_count;
 } lynx_io_policy_t;
 
+/* Repair planner request.
+ * Note on objective & lynx_io_policy_t::helper_price:
+ *   - LYNX_CODE_LRC (300/311/312) runs general cost/latency/fanout subset
+ *     optimization over helper_price (MIN_COST, MIN_TIME, MIN_FANOUT, MIN_BYTES).
+ *   - CLAY_SHARED16 (101) compares Pair16 (16 helpers) vs LYNX_FULL (18 helpers)
+ *     on 2 losses (selecting Pair16 under both MIN_BYTES and MIN_FANOUT when uncached).
+ *   - SHARED16_R6 (105), FLAT64_R6 (106), and TRANSPOSE_FLAT_T16 (230) use
+ *     algebraically fixed sub-shard plane schedules independent of helper_price. */
 typedef struct lynx_repair_request_t {
     lynx_mask_t unavailable;
     lynx_mask_t wanted; /* nonempty subset of unavailable */
     lynx_mask_t slow;
     LynxRepairMode method;
-    uint32_t objective; /* zero defaults to MIN_BYTES */
-    uint32_t trust; /* zero defaults to TRUST_INPUTS */
+    uint32_t objective; /* zero defaults to LYNX_MIN_BYTES */
+    uint32_t trust; /* zero defaults to LYNX_TRUST_INPUTS */
     uint32_t max_helpers; /* zero means uncapped */
 } lynx_repair_request_t;
 

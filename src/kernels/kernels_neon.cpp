@@ -1113,15 +1113,6 @@ LYNX_NOINLINE void gf16_matvec_neon(
     gf16_mul_add_batch_neon(matrix, rows, cols, inputs, outputs, bytes, accumulate);
 }
 
-LYNX_NOINLINE void gf16_lincomb_neon(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint16_t*       coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    gf16_mul_add_batch_neon(coeffs, 1u, src_count, srcs, &dst, bytes, accumulate);
-}
 
 
 

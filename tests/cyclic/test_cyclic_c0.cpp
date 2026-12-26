@@ -6,7 +6,7 @@
 //   - Profiles 211 (F2_255), 212 (F2_257), 213 (F2_4369)
 //   - Profile  230 (LYNX_PROFILE_TRANSPOSE_FLAT_T16)
 
-#include "cyclic_profiles.hpp"
+#include "t16_test_reference.hpp"
 
 #include <stdint.h>
 #include <stdio.h>

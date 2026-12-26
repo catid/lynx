@@ -284,22 +284,6 @@ void sort_ranges_by_node_off(lynx_range_t* arr, size_t n) noexcept {
 
 } // namespace
 
-size_t t16_diag_phys_byte_off(
-    uint32_t ext_node,
-    size_t   subpacket_bytes,
-    uint32_t logical_plane,
-    size_t   logical_byte_off) noexcept {
-    const size_t l_sec = subpacket_bytes >> 12u;
-    const size_t u_sec = logical_byte_off >> 12u;
-    const size_t rem   = logical_byte_off & 4095u;
-    const uint32_t a   = ext_bank(ext_node);
-    const uint32_t g   = ext_grp(ext_node);
-    const size_t delta = (static_cast<size_t>(a) * l_sec) / 5u;
-    const size_t phys_u = (u_sec + delta >= l_sec) ? (u_sec + delta - l_sec) : (u_sec + delta);
-    const size_t slot   = static_cast<size_t>(logical_plane ^ g);
-    return ((slot * l_sec + phys_u) << 12u) + rem;
-}
-
 void t16_diag_pack_shard_tile(
     uint32_t       ext_node,
     const uint8_t* src_shard,

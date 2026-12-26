@@ -1210,6 +1210,10 @@ static LYNX_NOINLINE void ssse3_gf16_batch_multi(
     }
 }
 
+static LYNX_NOINLINE void gf16_lincomb_ssse3(
+    uint8_t* dst, const uint8_t* const* srcs, const uint16_t* coeffs,
+    std::size_t src_count, std::size_t bytes, bool accumulate) noexcept;
+
 LYNX_NOINLINE void gf16_mul_add_batch_ssse3(
     const uint16_t*       matrix,
     std::size_t           rows,
@@ -1248,7 +1252,7 @@ LYNX_NOINLINE void gf16_matvec_ssse3(
     gf16_mul_add_batch_ssse3(matrix, rows, cols, inputs, outputs, bytes, accumulate);
 }
 
-LYNX_NOINLINE void gf16_lincomb_ssse3(
+static LYNX_NOINLINE void gf16_lincomb_ssse3(
     uint8_t*              dst,
     const uint8_t* const* srcs,
     const uint16_t*       coeffs,

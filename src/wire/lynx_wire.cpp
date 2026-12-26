@@ -637,7 +637,6 @@ LynxResult recommend_profile_impl(
     bool       saw_size_mismatch       = false;
     bool       saw_cap_unsupported     = false;
     bool       saw_layout_compat_arg   = false;
-    bool       saw_layout_compat_geom  = false;
     bool       saw_unsupported         = false;
     LynxResult first_err               = LYNX_UNSUPPORTED;
     bool       has_first_err           = false;
@@ -683,20 +682,6 @@ LynxResult recommend_profile_impl(
                 first_err     = rc;
                 has_first_err = true;
             }
-        } else if (rc == LYNX_INVALID_GEOMETRY) {
-            if (cand.layout_parameter != 0u) {
-                lynx_config_t probe    = cand;
-                probe.layout_parameter = 0u;
-                probe.shard_bytes      = 0u;
-                ResolvedProfileSpec probe_spec{};
-                if (resolve_profile(probe, false, probe_spec) == LYNX_SUCCESS) {
-                    saw_layout_compat_geom = true;
-                }
-            }
-            if (!has_first_err) {
-                first_err     = rc;
-                has_first_err = true;
-            }
         } else if (!has_first_err) {
             first_err     = rc;
             has_first_err = true;
@@ -714,9 +699,6 @@ LynxResult recommend_profile_impl(
     }
     if (saw_layout_compat_arg) {
         return LYNX_INVALID_ARGUMENT;
-    }
-    if (saw_layout_compat_geom) {
-        return LYNX_INVALID_GEOMETRY;
     }
     if (saw_unsupported) {
         return LYNX_UNSUPPORTED;

@@ -63,6 +63,16 @@ static_assert(Output<std::vector<lynx_rw_t>&> && !Output<std::vector<lynx_rw_t>>
 template<class T>
 concept BorrowInfo = requires(T&& s, lynx_schedule_info_t& info) { std::forward<T>(s).info(info); };
 static_assert(BorrowInfo<lynx::Schedule&> && !BorrowInfo<lynx::Schedule>);
+static_assert(noexcept(lynx::round_shard_bytes(
+    std::declval<const lynx_config_t&>(), uint64_t{0}, std::declval<uint64_t&>())));
+static_assert(noexcept(lynx::plane_info(
+    std::declval<const lynx::Plan&>(), 0u, 0u, std::declval<lynx_plane_extent_t&>())));
+static_assert(noexcept(lynx::rebind_sizes(
+    std::declval<const lynx::Plan&>(), std::declval<const lynx::Schedule&>(),
+    nullptr, std::declval<lynx_repair_sizes_t&>())));
+static_assert(noexcept(lynx::encode_shards(
+    std::declval<const lynx::Plan&>(), std::span<const void* const>{},
+    std::span<void* const>{}, std::declval<const lynx_exec_t&>())));
 
 #ifdef LYNX_ABI_BUILD_MAIN
 int main() {

@@ -86,7 +86,11 @@ if(LYNX_BUILD_TESTS)
     endif()
     add_test(NAME clay_b0 COMMAND test_clay_b0)
 
-    add_executable(test_clay_b1 tests/clay/test_clay_b1.cpp tests/clay/clay_test_reference.cpp)
+    add_executable(test_clay_b1
+        tests/clay/test_clay_b1.cpp
+        tests/clay/clay_test_reference.cpp
+        tests/support/lynx_test_wrappers.cpp
+    )
     set_target_properties(test_clay_b1 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -108,7 +112,10 @@ if(LYNX_BUILD_TESTS)
     endif()
     add_test(NAME clay_b1 COMMAND test_clay_b1)
 
-    add_executable(test_clay_pair16 tests/clay/test_clay_pair16.cpp)
+    add_executable(test_clay_pair16
+        tests/clay/test_clay_pair16.cpp
+        tests/support/lynx_test_wrappers.cpp
+    )
     set_target_properties(test_clay_pair16 PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON

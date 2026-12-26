@@ -2528,15 +2528,6 @@ LYNX_NOINLINE void gf16_matvec_avx512_gfni(
     gf16_mul_add_batch_avx512_gfni(matrix, rows, cols, inputs, outputs, bytes, accumulate);
 }
 
-LYNX_NOINLINE void gf16_lincomb_avx512_gfni(
-    uint8_t*              dst,
-    const uint8_t* const* srcs,
-    const uint16_t*       coeffs,
-    std::size_t           src_count,
-    std::size_t           bytes,
-    bool                  accumulate) noexcept {
-    gf16_mul_add_batch_avx512_gfni(coeffs, 1u, src_count, srcs, &dst, bytes, accumulate);
-}
 
 namespace {
 

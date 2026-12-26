@@ -1073,7 +1073,7 @@ LYNX_NOINLINE void gf16_muladd_scalar(
     }
 }
 
-LYNX_NOINLINE void gf16_lincomb_scalar(
+static LYNX_NOINLINE void gf16_lincomb_scalar(
     uint8_t*              dst,
     const uint8_t* const* srcs,
     const uint16_t*       coeffs,

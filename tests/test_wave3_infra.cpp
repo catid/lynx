@@ -25,6 +25,7 @@
 
 #include "core/lynx_internal.hpp"
 #include "integrity/lynx_sha256.hpp"
+#include "integrity/sha256_test_helpers.hpp"
 #include "profiles/clay/clay_engine.hpp"
 #include "clay/clay_test_reference.hpp"
 #include "profiles/cyclic/cyclic_engine.hpp"
