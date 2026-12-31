@@ -389,3 +389,8 @@ export class LynxWasm {
 export function loadLynxWasm(
   source: BufferSource | WebAssembly.Module | Response | PromiseLike<Response>
 ): Promise<LynxWasm>;
+
+/** Return null from readBytes for a tier that is not installed. */
+export function loadLynxWasmAuto(
+  readBytes: (filename: string) => ArrayBuffer | Uint8Array | null | PromiseLike<ArrayBuffer | Uint8Array | null>
+): Promise<{ tier: "relaxed_simd128" | "simd128" | "scalar"; codec: LynxWasm }>;

@@ -27,15 +27,15 @@ inline __mmask64 avx512_gfni_tail_mask(std::size_t rem) noexcept {
     return static_cast<__mmask64>((UINT64_C(1) << rem) - UINT64_C(1));
 }
 
-inline __m512i avx512_gfni_bcast512(uint8_t c) noexcept {
-    return _mm512_set1_epi64(static_cast<int64_t>(lynx_internal::kGf8Tables.mul_mat_11d[c]));
-}
-
 inline __m512i clay_avx512g_bcast_i64(int64_t v) noexcept {
 #if defined(__clang__) && (__clang_major__ < 19)
     __asm__("" : "+r"(v));
 #endif
     return _mm512_set1_epi64(v);
+}
+
+inline __m512i avx512_gfni_bcast512(uint8_t c) noexcept {
+    return clay_avx512g_bcast_i64(static_cast<int64_t>(lynx_internal::kGf8Tables.mul_mat_11d[c]));
 }
 
 inline void avx512_gfni_scale_one(

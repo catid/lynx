@@ -190,7 +190,7 @@ The [R6 dispatcher](src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp) supplies 
 
 Add the prefix `LYNX_ISA_` to each name. With `SCALAR` there are eight concrete public choices.
 
-The [kernel dispatcher](src/kernels/kernels_dispatch.cpp) has ten general tables across all targets because NEON also has private [PMULL](src/kernels/kernels_arm_pmull.cpp) and [SHA3](src/kernels/kernels_arm_sha3.cpp) variants. The SHA3 variant gets first preference and can use `EOR3` for a three-way XOR.
+The [kernel dispatcher](src/kernels/kernels_dispatch.cpp) has ten general tables across all targets because NEON also has private [PMULL](src/kernels/kernels_arm_pmull.cpp) and [SHA3](src/kernels/kernels_arm_sha3.cpp) variants. The SHA3 variant gets first preference and can use `EOR3` for a three-way XOR. On Linux AArch64, `-DLYNX_SVE2=ON` (off by default) compiles an optional [SVE2 leaf](src/lynx_sve2.cpp) gated at runtime on `AT_HWCAP` and `AT_HWCAP2` (`SVE2`, `SHA3`, `SVEAES`, `SVEPMULL` and `SVEBITPERM`).
 
 Reopen a stripe written on x86 with the same [64-byte descriptor](codec_details.md#7-what-do-i-save-with-the-stripe) on Arm. The code and field are unchanged. Only the implementation is chosen again.
 
@@ -207,7 +207,7 @@ Arm uses [feature bits](src/core/arm_hwcap.hpp) from platform probes. Digest cod
 
 GCC and Clang builds use `-fno-lto` to keep the compiler from inlining a specialized routine into the baseline path. Profile-guided optimization is off by default.
 
-On WebAssembly the runtime must accept the instructions in the module before dispatch can run. For engines without SIMD support build with `-DLYNX_WASM_SIMD128=OFF`. Relaxed SIMD for masked nibble lookups is opt-in with `LYNX_WASM_RELAXED_SIMD`.
+On WebAssembly the runtime must accept the instructions in the module before dispatch can run. For engines without SIMD support build with `-DLYNX_WASM_SIMD128=OFF`. Relaxed SIMD for masked nibble lookups is opt-in with `LYNX_WASM_RELAXED_SIMD` (or `WASM_RELAXED_SIMD=ON` in `scripts/build_wasm.sh`, paired with `loadLynxWasmAuto`).
 
 </details>
 

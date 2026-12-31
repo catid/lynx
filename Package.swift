@@ -39,6 +39,8 @@ let package = Package(
                 "proofs",
                 "results",
                 "scripts",
+                "src/lynx_sve2.cpp",
+                "src/lynx_sve2.hpp",
                 "src/integrity/lynx_sha256_wasm_simd128.cpp",
                 "src/kernels/kernels_wasm_simd128.cpp",
                 "src/profiles/clay/clay_kernels_wasm_simd128.cpp",

@@ -404,6 +404,8 @@ bash scripts/build_wasm.sh build-wasm
 node bindings/wasm/test_node.mjs build-wasm
 ```
 
+Set `WASM_RELAXED_SIMD=ON` when running `scripts/build_wasm.sh` to emit an additional `lynx_relaxed_simd128.wasm` module, and use `loadLynxWasmAuto(readBytes)` from `bindings/wasm/lynx.mjs` to probe `relaxed_simd128`, `simd128` and `scalar` in order.
+
 Save this as `repair.mjs` in the repository root and run `node repair.mjs`. For a runtime without SIMD128, use `lynx_scalar.wasm`.
 
 ```js

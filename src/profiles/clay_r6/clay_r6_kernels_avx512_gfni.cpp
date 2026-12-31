@@ -31,8 +31,17 @@ inline __mmask64 gfni_tmask(std::size_t rem) noexcept {
     return static_cast<__mmask64>((UINT64_C(1) << rem) - UINT64_C(1));
 }
 
+/* Prevent LLVM <= 18 from folding non-zero offsets into EVEX disp8 VGF2P8AFFINEQB {1to8}
+ * (LLVM <= 18 MC encodes VGF2P8AFFINE* broadcast disp8 with CD8_Scale=1 instead of 8). */
+inline __m512i gfni_bcast_i64(int64_t v) noexcept {
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm512_set1_epi64(v);
+}
+
 inline __m512i gfni_bcast(uint8_t c) noexcept {
-    return _mm512_set1_epi64(static_cast<int64_t>(lynx_internal::kGf8Tables.mul_mat_11d[c]));
+    return gfni_bcast_i64(static_cast<int64_t>(lynx_internal::kGf8Tables.mul_mat_11d[c]));
 }
 
 inline __m512i gfni_mulp(__m512i x, __m512i k) noexcept {
@@ -2207,7 +2216,7 @@ namespace {
 
 inline __m512i gfni_mulp_bcst(__m512i x, const uint64_t* km_base, std::size_t idx) noexcept {
     return _mm512_gf2p8affine_epi64_epi8(
-        x, _mm512_set1_epi64(static_cast<int64_t>(km_base[idx])), 0);
+        x, gfni_bcast_i64(static_cast<int64_t>(km_base[idx])), 0);
 }
 
 template <bool kAccum>

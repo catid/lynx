@@ -1349,3 +1349,23 @@ if(LYNX_INSTALL)
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
     )
 endif()
+
+# The extension flags belong only to the leaf. Keep the capability probe in the caller.
+option(LYNX_SVE2 "Build optional Linux AArch64 SVE2 kernels" OFF)
+if(LYNX_SVE2 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    add_library(lynx_sve2 OBJECT src/lynx_sve2.cpp)
+    set_target_properties(lynx_sve2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(lynx_sve2 PRIVATE -march=armv8-a+sve2+sha3+sve2-aes+sve2-bitperm
+        -msve-vector-bits=scalable -fstack-usage -fvisibility=hidden -fno-exceptions -fno-rtti -fno-lto)
+    set_property(SOURCE
+        src/kernels/kernels_neon.cpp
+        src/kernels/kernels_arm_sha3.cpp
+        src/kernels/kernels_arm_pmull.cpp
+        src/profiles/clay/clay_kernels_neon.cpp
+        src/profiles/clay/clay_kernels_arm_sha3.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS LYNX_SVE2=1)
+    target_sources(lynx PRIVATE $<TARGET_OBJECTS:lynx_sve2>)
+    if(TARGET lynx_shared)
+        target_sources(lynx_shared PRIVATE $<TARGET_OBJECTS:lynx_sve2>)
+    endif()
+endif()

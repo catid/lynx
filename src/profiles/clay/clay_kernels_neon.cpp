@@ -8,6 +8,9 @@
  * zero unguarded ARMv8.2+ EOR3/SHA3/SVE instructions.
  */
 
+#if defined(LYNX_SVE2)
+#include "../../lynx_sve2.hpp"
+#endif
 #include "core/lynx_internal.hpp"
 #include "profiles/clay/clay_kernels.hpp"
 
@@ -104,6 +107,11 @@ inline void neon_scale_one(
         return;
     }
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
+#if defined(LYNX_SVE2)
+    if (bytes >= 256 && lynx_sve2::available())
+        return lynx_sve2::multiply(out, src, bytes, lynx_internal::kGf8Tables.lo[c],
+                                   lynx_internal::kGf8Tables.hi[c], false);
+#endif
     const uint8x16_t lo_tbl  = neon_load_lo(c);
     const uint8x16_t hi_tbl  = neon_load_hi(c);
     std::size_t i = 0u;

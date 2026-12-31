@@ -48,15 +48,23 @@ LYNX_AVX512G_FORCEINLINE __m512i avx512_gfni_bcast_i64(int64_t v) noexcept {
 }
 
 LYNX_AVX512G_FORCEINLINE __m512i avx512_gfni_bcast512(uint8_t c) noexcept {
-    return _mm512_set1_epi64(static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]));
+    return avx512_gfni_bcast_i64(static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]));
 }
 
 inline __m256i avx512_gfni_bcast256(uint8_t c) noexcept {
-    return _mm256_set1_epi64x(static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]));
+    int64_t v = static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]);
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm256_set1_epi64x(v);
 }
 
 inline __m128i avx512_gfni_bcast128(uint8_t c) noexcept {
-    return _mm_set1_epi64x(static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]));
+    int64_t v = static_cast<int64_t>(kGf8Tables.mul_mat_11d[c]);
+#if defined(__clang__) && (__clang_major__ < 19)
+    __asm__("" : "+r"(v));
+#endif
+    return _mm_set1_epi64x(v);
 }
 
 LYNX_AVX512G_FORCEINLINE __m512i avx512_gfni_deint_mask512() noexcept {

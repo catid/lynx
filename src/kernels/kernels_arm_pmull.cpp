@@ -2,6 +2,9 @@
 // Dispatched internally under LYNX_ISA_NEON when FEAT_PMULL is present and FEAT_SHA3 is absent.
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define LYNX_ARM_PMULL_LEAF 1
+#if defined(LYNX_SVE2)
+#include "../lynx_sve2.hpp"
+#endif
 #include "kernels_neon.cpp"
 
 namespace lynx_internal::arm_pmull {

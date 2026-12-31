@@ -1712,3 +1712,14 @@ export async function loadLynxWasm(source) {
   const instance = await WebAssembly.instantiate(mod, {});
   return new LynxWasm(mod, instance);
 }
+
+/** readBytes(filename) returns a BufferSource, or null if the variant is absent. */
+export async function loadLynxWasmAuto(readBytes) {
+  for (const tier of ["relaxed_simd128", "simd128", "scalar"]) {
+    const bytes = await readBytes("lynx_" + tier + ".wasm");
+    if (bytes != null && WebAssembly.validate(bytes)) {
+      return { tier, codec: await loadLynxWasm(bytes) };
+    }
+  }
+  throw new WebAssembly.CompileError("No compatible Lynx module");
+}

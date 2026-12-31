@@ -6,6 +6,9 @@
  */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(LYNX_SVE2)
+#include "../lynx_sve2.hpp"
+#endif
 #include "core/lynx_internal.hpp"
 #include "kernels/lrc_tables.hpp"
 
@@ -669,6 +672,10 @@ LYNX_NOINLINE void gf8_muladd_neon(
     std::size_t    bytes) noexcept {
     if (bytes == 0u || coeff == 0u) return;
     if (coeff == 1u) { xor_neon(dst, src, bytes); return; }
+#if defined(LYNX_SVE2)
+    if (bytes >= 256 && lynx_sve2::available())
+        return lynx_sve2::multiply(dst, src, bytes, kGf8Tables.lo[coeff], kGf8Tables.hi[coeff], true);
+#endif
     const uint8x16_t mask_0f = vdupq_n_u8(0x0Fu);
     const uint8x16_t lo_tbl  = neon_load_lo(coeff);
     const uint8x16_t hi_tbl  = neon_load_hi(coeff);
@@ -772,6 +779,10 @@ LYNX_NOINLINE void xor_multi_region_neon(
         xor_diff_neon(srcs[0], srcs[1], dst, bytes);
         return;
     }
+#if defined(LYNX_SVE2)
+    if (src_count <= 8u && bytes >= 256 && lynx_sve2::available())
+        return lynx_sve2::parity(dst, srcs, src_count, bytes, accumulate);
+#endif
     if (src_count <= 8u) {
         neon_xor_multi_chunk<true>(dst, srcs, src_count, bytes, accumulate);
         return;

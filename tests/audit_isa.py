@@ -7343,6 +7343,15 @@ def check_arm64_neon_instruction(mnem: str, operands: str) -> Optional[str]:
     return None
 
 
+SVE2_LEAF_ALLOWED_OPS = frozenset((
+    "add adds and b b.eq b.ne b.lo b.cc b.hs b.cs b.hi b.le b.lt b.ge b.gt b.ls "
+    "cbz cbnz cmp cmplt cset eor eor3 eorv fmov incb inch incd index ld1b ld1h "
+    "ld1d ld1rqb ldp ldr ldrb ldrh lsl lsr mov movprfx neg nop orr orv ptest ptrue "
+    "ret smin sqsub st1b st1d st2b stp str sub subs sxtb sxtw tbl tbnz tbz trn1 trn2 "
+    "whilelo cntb cnth cntd addvl rdvl ubfx uxtb uxth"
+).split())
+
+
 def check_arm64_instruction_for_tier(tier: str, mnem: str, operands: str) -> Optional[str]:
     m = mnem.lower().strip()
     ops = operands.lower().strip()
@@ -7354,6 +7363,10 @@ def check_arm64_instruction_for_tier(tier: str, mnem: str, operands: str) -> Opt
     ):
         return f"invalid/undecoded ARM64 instruction {mnem}"
     if tier == "MACH_HOST":
+        return None
+    if tier == "ARM_SVE2":
+        if m not in SVE2_LEAF_ALLOWED_OPS or re.search(r"\b(?:w?sp|fp|x29|za|zt0)\b", ops):
+            return f"forbidden SVE2 leaf instruction or stack access ({mnem} {operands})"
         return None
     base_m, _dot, m_suf = m.partition(".")
     if not FORBIDDEN_ARM64_SVE_REG_RE.search(ops):
@@ -7393,6 +7406,25 @@ def check_arm64_instruction_for_tier(tier: str, mnem: str, operands: str) -> Opt
         if ARM64_FP_SIMD_REG_RE.search(ops):
             return f"FP/NEON/SIMD register forbidden in ARM64 -mgeneral-regs-only {tier} TU ('{mnem} {operands}')"
     return None
+
+
+
+def audit_sve2_leaf(obj: Path) -> List[str]:
+    """Small Linux leaf only. Reject calls, stack traffic, unknown opcodes and SME."""
+    text = subprocess.check_output(["objdump", "-d", str(obj)], text=True)
+    if "file format elf64-littleaarch64" not in text:
+        return [f"{obj}: expected Linux AArch64 object"]
+    seen = set()
+    for row in text.splitlines():
+        match = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+(\S+)(.*)", row)
+        if not match:
+            continue
+        op, args = match[2], match[3].split("<", 1)[0]
+        if op not in SVE2_LEAF_ALLOWED_OPS or re.search(r"\b(?:w?sp|fp|x29|za|zt0)\b", args):
+            return [f"{obj}: forbidden SVE2 leaf instruction or stack access: {row.strip()}"]
+        seen.add(op)
+    required = set("eor3 ret tbl".split())
+    return [] if required <= seen else [f"{obj}: missing SVE2 operations {sorted(required - seen)}"]
 
 
 def audit_arm64_tu_object(
@@ -8072,6 +8104,24 @@ def audit_arm64_linked_elf(
         else:
             norm_to_tier[nk] = t
 
+    # GNU ld Cortex-A53 erratum 843419 / 835769 out-of-line veneer stubs (`e843419@...`, `e835769@...`)
+    # execute the relocated instruction and branch back (`b <owner_sym+0x...>`). Inherit the owner's tier.
+    erratum_stub_tiers: Dict[str, str] = {}
+    cur_err_stub = ""
+    for line in dis_text.splitlines():
+        mh = SYM_HDR_RE.match(line.strip())
+        if mh:
+            sn = mh.group(1)
+            cur_err_stub = sn if re.match(r"^e8(?:43419|35769)@[0-9a-fA-F_]+$", sn) else ""
+            continue
+        if cur_err_stub:
+            mb = re.search(r"\bb\s+(?:0x)?[0-9a-fA-F]+\s+<([^>+]+)(?:\+0x[0-9a-fA-F]+)?>", line)
+            if mb:
+                erratum_stub_tiers[cur_err_stub] = resolve_symbol_tier(
+                    mb.group(1), sym_to_tier, norm_to_tier, ambiguous_norms, default_tier
+                )
+                cur_err_stub = ""
+
     cur_sec = ".text"
     cur_sym = ""
     cur_tier = default_tier
@@ -8106,7 +8156,10 @@ def audit_arm64_linked_elf(
                 neon_funcs.append((cur_sym, cur_neon_insns))
                 cur_neon_insns = []
             cur_sym = sym_name
-            cur_tier = resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_tier)
+            cur_tier = erratum_stub_tiers.get(
+                cur_sym,
+                resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_tier),
+            )
             continue
         if cur_sec.startswith(".plt") or in_data:
             continue
@@ -8410,7 +8463,7 @@ WASM_SIMD128_MNEM_RE = re.compile(
     r"^(?:v128\.|(?:i8x16|u8x16|i16x8|u16x8|i32x4|u32x4|i64x2|u64x2|f32x4|f64x2)\.)"
 )
 WASM_INSN_LINE_RE = re.compile(
-    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([a-z][a-z0-9_.]*)"
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s+([a-z][a-z0-9_.]*|<unknown>)"
 )
 
 
@@ -8578,6 +8631,44 @@ def _is_wasm_float_insn(first_byte: int, mnem: str) -> bool:
     )
 
 
+WASM_RELAXED_SIMD_OPCODES: Dict[int, Tuple[str, bool]] = {
+    0x100: ("i8x16.relaxed_swizzle", False),
+    0x101: ("i32x4.relaxed_trunc_f32x4_s", True),
+    0x102: ("i32x4.relaxed_trunc_f32x4_u", True),
+    0x103: ("i32x4.relaxed_trunc_f64x2_s_zero", True),
+    0x104: ("i32x4.relaxed_trunc_f64x2_u_zero", True),
+    0x105: ("f32x4.relaxed_madd", True),
+    0x106: ("f32x4.relaxed_nmadd", True),
+    0x107: ("f64x2.relaxed_madd", True),
+    0x108: ("f64x2.relaxed_nmadd", True),
+    0x109: ("i8x16.relaxed_laneselect", False),
+    0x10A: ("i16x8.relaxed_laneselect", False),
+    0x10B: ("i32x4.relaxed_laneselect", False),
+    0x10C: ("i64x2.relaxed_laneselect", False),
+    0x10D: ("f32x4.relaxed_min", True),
+    0x10E: ("f32x4.relaxed_max", True),
+    0x10F: ("f64x2.relaxed_min", True),
+    0x110: ("f64x2.relaxed_max", True),
+    0x111: ("i16x8.relaxed_q15mulr_s", False),
+    0x112: ("i16x8.relaxed_dot_i8x16_i7x16_s", False),
+    0x113: ("i32x4.relaxed_dot_i8x16_i7x16_add_s", False),
+}
+
+
+def _decode_wasm_fd_uleb(raw_hex: List[str]) -> Optional[int]:
+    if len(raw_hex) < 2 or int(raw_hex[0], 16) != 0xFD:
+        return None
+    val = 0
+    shift = 0
+    for tok in raw_hex[1:]:
+        b = int(tok, 16)
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val
+        shift += 7
+    return None
+
+
 def parse_wasm_disassembly(dis_text: str) -> Tuple[int, int, int, List[str], List[str]]:
     """Return (total_insns, simd128_insns, swizzle_insns, float_ops, relaxed_ops) from llvm-objdump -d on wasm32."""
     total = 0
@@ -8593,6 +8684,14 @@ def parse_wasm_disassembly(dis_text: str) -> Tuple[int, int, int, List[str], Lis
         mnem = m.group(2)
         total += 1
         first_byte = int(raw_hex[0], 16) if raw_hex else 0
+        if first_byte == 0xFD and mnem == "<unknown>":
+            sub_op = _decode_wasm_fd_uleb(raw_hex)
+            if sub_op is not None and sub_op in WASM_RELAXED_SIMD_OPCODES:
+                mnem, is_fp = WASM_RELAXED_SIMD_OPCODES[sub_op]
+                if is_fp:
+                    float_ops.add(mnem)
+        if mnem == "<unknown>":
+            relaxed_ops.add(f"<unknown:{' '.join(raw_hex)}>")
         if _is_wasm_float_insn(first_byte, mnem):
             float_ops.add(mnem)
         if ".relaxed_" in mnem:
@@ -11792,7 +11891,19 @@ def run_audit(args: argparse.Namespace) -> int:
         ar_members = [m.strip() for m in subprocess.check_output([ar_tool, "t", str(a_path)], text=True, stderr=subprocess.STDOUT).splitlines() if m.strip()]
         if is_mach_build and ar_members and ar_members[0] in ("__.SYMDEF", "__.SYMDEF SORTED"):
             ar_members.pop(0)
-        static_objs = objs_by_target["lynx"][1]
+        static_objs = list(objs_by_target["lynx"][1])
+        if is_arm64_build and re.search(r"^LYNX_SVE2:BOOL=(?:ON|1|TRUE|YES)$", cache_txt, re.M | re.I) and "lynx_sve2.cpp.o" not in ar_members:
+            errors.append("Missing SVE2 object in liblynx.a")
+        if is_arm64_build and "lynx_sve2.cpp.o" in ar_members:
+            # This object library is shared by the static and shared targets.
+            leaf = build_dir / "CMakeFiles/lynx_sve2.dir/src/lynx_sve2.cpp.o"
+            if not leaf.is_file():
+                errors.append(f"Missing SVE2 archive input {leaf}")
+            else:
+                errors.extend(audit_sve2_leaf(leaf))
+                static_objs.append(leaf)
+                all_objs.append(leaf)
+                objs_by_tier.setdefault("ARM_SVE2", []).append(leaf)
         static_by_name: Dict[str, Path] = {}
         dup_static: List[str] = []
         for p in static_objs:

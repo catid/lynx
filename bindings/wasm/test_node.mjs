@@ -5,6 +5,7 @@
  * Usage: node bindings/wasm/test_node.mjs <build_wasm_dir>
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -36,6 +37,7 @@ import {
   flatT16DiagonalLogicalToPhysicalSector,
   flatT16DiagonalPhysicalToLogicalSector,
   loadLynxWasm,
+  loadLynxWasmAuto,
   lrcLogicalToRingSlot,
   lrcRingSlotToLogical,
 } from "./lynx.mjs";
@@ -43,38 +45,78 @@ import {
 const wasmDir = path.resolve(process.argv[2] ?? "build-wasm");
 const simdPath = path.join(wasmDir, "lynx_simd128.wasm");
 const scalarPath = path.join(wasmDir, "lynx_scalar.wasm");
+const relaxedPath = path.join(wasmDir, "lynx_relaxed_simd128.wasm");
 
 assert.ok(fs.existsSync(simdPath), `Missing ${simdPath}`);
 assert.ok(fs.existsSync(scalarPath), `Missing ${scalarPath}`);
 
 const simdBytes = fs.readFileSync(simdPath);
 const scalarBytes = fs.readFileSync(scalarPath);
+const relaxedBytes = fs.existsSync(relaxedPath) ? fs.readFileSync(relaxedPath) : null;
 
 const simdMod = new WebAssembly.Module(simdBytes);
 const scalarMod = new WebAssembly.Module(scalarBytes);
+const relaxedMod = relaxedBytes ? new WebAssembly.Module(relaxedBytes) : null;
 
 // 1. Verify zero imports & exact 40 LYNX_2.0 C ABI + malloc + free exports.
 assert.deepEqual(WebAssembly.Module.imports(simdMod), [], "lynx_simd128.wasm must have 0 imports");
 assert.deepEqual(WebAssembly.Module.imports(scalarMod), [], "lynx_scalar.wasm must have 0 imports");
+if (relaxedMod) {
+  assert.deepEqual(WebAssembly.Module.imports(relaxedMod), [], "lynx_relaxed_simd128.wasm must have 0 imports");
+}
 
 const simdExports = WebAssembly.Module.exports(simdMod).map((e) => e.name).sort();
 const scalarExports = WebAssembly.Module.exports(scalarMod).map((e) => e.name).sort();
 assert.deepEqual(simdExports, scalarExports, "SIMD128 and Scalar export sets must match identically");
+if (relaxedMod) {
+  const relaxedExports = WebAssembly.Module.exports(relaxedMod).map((e) => e.name).sort();
+  assert.deepEqual(relaxedExports, simdExports, "Relaxed SIMD128 and SIMD128 export sets must match identically");
+}
 const lynxFnCount = simdExports.filter((n) => n.startsWith("lynx_")).length;
 assert.equal(lynxFnCount, 40, `Expected exact 40 lynx_* C ABI exports, got ${lynxFnCount}`);
 assert.ok(simdExports.includes("malloc") && simdExports.includes("free") && simdExports.includes("memory"));
 
 const simd = await loadLynxWasm(simdMod);
 const scalar = await loadLynxWasm(scalarMod);
+const relaxed = relaxedMod ? await loadLynxWasm(relaxedMod) : null;
 
 assert.equal(simd.abiVersion, LYNX_ABI_VERSION);
 assert.equal(scalar.abiVersion, LYNX_ABI_VERSION);
 assert.equal(simd.detectedIsa, LynxIsa.WASM_SIMD128, "SIMD128 build must detect LYNX_ISA_WASM_SIMD128 (8)");
 assert.equal(scalar.detectedIsa, LynxIsa.SCALAR, "Scalar build must detect LYNX_ISA_SCALAR (1)");
+if (relaxed) {
+  assert.equal(relaxed.abiVersion, LYNX_ABI_VERSION);
+  assert.equal(relaxed.detectedIsa, LynxIsa.WASM_SIMD128, "Relaxed SIMD128 build must detect LYNX_ISA_WASM_SIMD128 (8)");
+}
+
+// Verify loadLynxWasmAuto tier probe & fallback order
+{
+  const mapAll = {
+    "lynx_relaxed_simd128.wasm": relaxedBytes,
+    "lynx_simd128.wasm": simdBytes,
+    "lynx_scalar.wasm": scalarBytes,
+  };
+  const autoBest = await loadLynxWasmAuto((name) => mapAll[name] ?? null);
+  assert.equal(autoBest.tier, relaxedBytes ? "relaxed_simd128" : "simd128");
+  autoBest.codec.dispose();
+
+  const autoSimd = await loadLynxWasmAuto((name) =>
+    name === "lynx_relaxed_simd128.wasm" ? new Uint8Array([0, 1, 2, 3]) : (mapAll[name] ?? null)
+  );
+  assert.equal(autoSimd.tier, "simd128");
+  autoSimd.codec.dispose();
+
+  const autoScalar = await loadLynxWasmAuto((name) => (name === "lynx_scalar.wasm" ? scalarBytes : null));
+  assert.equal(autoScalar.tier, "scalar");
+  autoScalar.codec.dispose();
+
+  await assert.rejects(() => loadLynxWasmAuto(() => null), WebAssembly.CompileError);
+}
 
 console.log(
-  `[Lynx WASM] Loaded zero-import modules: lynx_simd128.wasm (${simdBytes.length.toLocaleString()} B, ISA=${simd.detectedIsa}) ` +
-  `& lynx_scalar.wasm (${scalarBytes.length.toLocaleString()} B, ISA=${scalar.detectedIsa}), exports=${lynxFnCount}/40 LYNX_2.0`
+  `[Lynx WASM] Loaded zero-import modules: lynx_simd128.wasm (${simdBytes.length.toLocaleString()} B, ISA=${simd.detectedIsa})` +
+  (relaxedBytes ? `, lynx_relaxed_simd128.wasm (${relaxedBytes.length.toLocaleString()} B, ISA=${relaxed.detectedIsa})` : "") +
+  ` & lynx_scalar.wasm (${scalarBytes.length.toLocaleString()} B, ISA=${scalar.detectedIsa}), exports=${lynxFnCount}/40 LYNX_2.0`
 );
 
 // Deterministic xorshift32 PRNG for bit-exact parity testing.
@@ -232,10 +274,48 @@ for (const suite of paritySuites) {
     assertBytesEqual(sSimd.shardView(idx), sScal.shardView(idx), `${suite.name} SIMD128 vs Scalar multi-erasure shard ${idx}`);
   }
 
+  const wireRef = pSimd.info.wire.slice();
   sSimd.dispose();
   sScal.dispose();
   pSimd.dispose();
   pScal.dispose();
+
+  if (relaxed) {
+    const sha256Hex = (chunks) => {
+      const h = crypto.createHash("sha256");
+      for (const c of chunks) h.update(c);
+      return h.digest("hex");
+    };
+    const pRel = relaxed.createPlan(suite.cfg, LynxIsa.WASM_SIMD128);
+    assertBytesEqual(pRel.info.wire, wireRef, `${suite.name} relaxed wire`);
+    const sRel = pRel.createStripe();
+    for (let i = 0; i < pRel.k; i++) sRel.shardView(i).set(origData[i]);
+    sRel.encode();
+    for (let i = pRel.k; i < pRel.n; i++) {
+      assertBytesEqual(sRel.shardView(i), origAll[i], `${suite.name} relaxed encode parity shard ${i}`);
+    }
+    assert.equal(
+      sha256Hex(Array.from({ length: pRel.n - pRel.k }, (_, j) => sRel.shardView(pRel.k + j))),
+      sha256Hex(origAll.slice(pRel.k)),
+      `${suite.name} relaxed encode SHA-256 parity`
+    );
+    assert.equal(sRel.verify(), true, `${suite.name} relaxed verify valid`);
+    assertBytesEqual(sRel.digest(42n, 7n), dSimd, `${suite.name} relaxed VTC SHA-256 digest`);
+
+    const rRel = pRel.createRepairSchedule([suite.repairSingle], [suite.repairSingle], LynxRepairMode.SINGLE);
+    rRel.gatherFromStripe(sRel);
+    rRel.execute();
+    assertBytesEqual(rRel.dstView, origAll[suite.repairSingle], `${suite.name} relaxed single-node sub-shard repair`);
+    rRel.dispose();
+
+    for (const idx of suite.erasedMulti) sRel.shardView(idx).fill(0xaa);
+    sRel.recoverErasures(suite.erasedMulti);
+    for (const idx of suite.erasedMulti) {
+      assertBytesEqual(sRel.shardView(idx), origAll[idx], `${suite.name} relaxed multi-erasure shard ${idx}`);
+    }
+    sRel.dispose();
+    pRel.dispose();
+  }
   console.log(`[PASS] Bit-exact parity verified: ${suite.name}`);
 }
 
@@ -945,3 +1025,4 @@ for (const [label, lynx, isa] of [
 
 simd.dispose();
 scalar.dispose();
+relaxed?.dispose();

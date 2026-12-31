@@ -4,6 +4,7 @@
 #   <out_dir>/lynx_scalar.wasm   (Portable scalar wasm32 fallback)
 #
 # Usage: scripts/build_wasm.sh [out_dir]
+# Set WASM_RELAXED_SIMD=ON for an additional *_relaxed_simd128.wasm.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -173,8 +174,8 @@ build_one() {
     local out_wasm="${OUT_DIR}/lynx_${variant}.wasm"
 
     local relaxed_opt="OFF"
-    if [[ "${simd_opt}" == "ON" ]]; then
-        relaxed_opt="${LYNX_WASM_RELAXED_SIMD:-OFF}"
+    if [[ "${variant}" == "relaxed_simd128" ]]; then
+        relaxed_opt="ON"
     fi
     cmake -S "${REPO_ROOT}" -B "${bdir}" \
         -DCMAKE_TOOLCHAIN_FILE="${REPO_ROOT}/cmake/wasm32.toolchain.cmake" \
@@ -208,3 +209,7 @@ build_one() {
 
 build_one simd128 ON
 build_one scalar  OFF
+
+if [[ "${WASM_RELAXED_SIMD:-${LYNX_WASM_RELAXED_SIMD:-OFF}}" == ON ]]; then
+    build_one relaxed_simd128 ON ON
+fi
