@@ -218,14 +218,14 @@ pub struct lynx_mask_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_ro_t {
     pub data: *const c_void,
     pub bytes: usize,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_rw_t {
     pub data: *mut c_void,
     pub bytes: usize,
@@ -251,7 +251,7 @@ pub struct lynx_piece_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_in_t {
     pub reserved: u32,
     pub space: LynxSlotSpace,
@@ -263,7 +263,7 @@ pub struct lynx_in_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_out_t {
     pub reserved: u32,
     pub flags: u32,
@@ -359,7 +359,7 @@ pub struct lynx_plane_extent_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_io_policy_t {
     pub policy: u32,
     pub sector_bytes: u32,
@@ -406,7 +406,7 @@ pub struct lynx_source_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_schedule_info_t {
     pub objective: u32,
     pub op: LynxOperation,
@@ -441,7 +441,7 @@ pub struct lynx_schedule_info_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_flat_io_t {
     pub space: LynxSlotSpace,
     pub reserved: u32,
@@ -464,7 +464,7 @@ pub struct lynx_leaf_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_integrity_t {
     pub reserved: u32,
     pub scheme: LynxIntegrityScheme,
@@ -503,7 +503,7 @@ pub struct lynx_diag_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_exec_t {
     pub reserved: u32,
     pub workers: u32,
@@ -523,7 +523,7 @@ pub struct lynx_need_t {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct lynx_job_t {
     pub reserved: u32,
     pub flags: u32,
@@ -531,6 +531,32 @@ pub struct lynx_job_t {
     pub out: *const lynx_out_t,
     pub exec: *const lynx_exec_t,
 }
+
+// Raw pointers do not implement Default on the minimum supported Rust.
+macro_rules! zero_default {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Default for $ty {
+            fn default() -> Self {
+                // SAFETY: these C records contain only integers, raw pointers,
+                // integer arrays and a nullable function pointer (None).
+                unsafe { core::mem::zeroed() }
+            }
+        }
+    )+};
+}
+
+zero_default!(
+    lynx_ro_t,
+    lynx_rw_t,
+    lynx_in_t,
+    lynx_out_t,
+    lynx_io_policy_t,
+    lynx_schedule_info_t,
+    lynx_flat_io_t,
+    lynx_integrity_t,
+    lynx_exec_t,
+    lynx_job_t,
+);
 
 const _: () = {
     assert!(size_of::<lynx_wire_t>() == 64);

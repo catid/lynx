@@ -1339,6 +1339,10 @@ if(LYNX_INSTALL)
         list(REMOVE_DUPLICATES _lynx_pc_private_list)
     endif()
     string(JOIN " " LYNX_PC_LIBS_PRIVATE ${_lynx_pc_private_list})
+    if(NOT TARGET lynx_shared AND LYNX_PC_LIBS_PRIVATE)
+        set(LYNX_PC_RUNTIME " ${LYNX_PC_LIBS_PRIVATE}")
+        set(LYNX_PC_LIBS_PRIVATE "")
+    endif()
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/lynx.pc.in"
         "${CMAKE_CURRENT_BINARY_DIR}/lynx.pc"

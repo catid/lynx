@@ -7,6 +7,6 @@ Name: lynx
 Description: @PROJECT_DESCRIPTION@
 Version: @PROJECT_VERSION@
 URL: https://github.com/catid/lynx
-Libs: -L${libdir} -l@LYNX_PC_LIBNAME@
+Libs: -L${libdir} -l@LYNX_PC_LIBNAME@@LYNX_PC_RUNTIME@
 Libs.private: @LYNX_PC_LIBS_PRIVATE@
 Cflags: -I${includedir}

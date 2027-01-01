@@ -1407,10 +1407,17 @@ impl From<sys::lynx_ec_result_t> for ErrorReport {
 
 // Keep placement storage attached even if introspection fails during construction.
 // Drop runs before Rust releases the fields.
-#[derive(Default)]
 struct ScheduleHandle {
     ptr: *mut sys::lynx_schedule_t,
     storage: Option<AlignedArena>,
+}
+impl Default for ScheduleHandle {
+    fn default() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            storage: None,
+        }
+    }
 }
 impl Drop for ScheduleHandle {
     fn drop(&mut self) {
