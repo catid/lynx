@@ -8,7 +8,7 @@ That gives (14 × 6 + 2 × 12) / 16 = 6.75 shard reads on average. Dividing 12 b
 
 ## Where are the measurements?
 
-The [9980X manifest](../results/provenance_manifest.json) identifies run `lynx_1e455ad8_9980x`, seed 987. It records a one-thread run pinned to CPU 2, monitoring CPUs 2 and 66. All seven processes finished without a reported contamination event.
+The [9980X manifest](../results/provenance_manifest.json) records the benchmark inputs and seed 987. It records a one-thread run pinned to CPU 2, monitoring CPUs 2 and 66. All seven processes finished without a reported contamination event.
 
 The [summary verifier](../scripts/plot_benchmarks.py) counts **nine active Lynx profile and geometry pairs** and **seven competitor families**. It groups Lynx results by `geometry` and `adapter_variant`, excluding the Axis 1 planner model (`lynx_io_planner_model`) and the XOR microbenchmark (`lynx_c11_xor_diff`) on Axes 2 and 5. Their rows still count toward the CSV totals below.
 

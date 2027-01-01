@@ -28,7 +28,7 @@ A failed check leaves caller destinations unchanged. A successful memory copy st
 
 ## Which bytes do I hash?
 
-**Migrating from 1.x** requires recomputing full-stripe digests with `lynx_digest` from trusted data for the same stripe ID and generation. Both the intermediate shard hashes and the final stripe hash use v2 domains. The 64-byte wire descriptor and range leaves remain v1.
+For the full stripe, call `lynx_digest` on trusted data with the matching stripe ID and generation. Shard hashes, the final stripe digest and range leaves have distinct prefixes. The wire descriptor occupies 64 bytes.
 
 Use `lynx_digest` with `LYNX_EXACT_SLOTS`, assembling the same logical buffers even if the inputs are segmented. For the whole stripe, pass the $`k`$ data shards in logical order and a null `leaf`. For one leaf, pass one range with role `LYNX_STORED` and just its bytes.
 

@@ -20,7 +20,7 @@ Design invariants:
      - `hot_path_alloc_max == 0` and `hot_path_mmap_sbrk_max == 0` on all `codec_id == "lynx"` Axis 5 rows.
      - `detected_frac == 1.0`, `blind_spot_frac_of_read == 0.0`, `max_rejected_mutated_bytes == 0`,
        and `within_radius_recovery_rate == 1.0` (when populated) on all Axis 7 rows.
-  3. Complete coverage of all 29 canonical Lynx Arena contenders (5 Clay + 6 Cyclic + 18 LRC)
+  3. Complete coverage of all 30 canonical Lynx Arena contenders (5 Clay + 6 Cyclic + 19 LRC)
      plus any dynamically discovered Lynx profiles and all locked competitor families from
      `bench/competitors.lock` (`isal_rs`, `isal_azure_lrc`, `cheetah_rs_ec`, `leopard2`,
      `ceph_clay`, `clay_ref`, `less_fast26`, `ceph_lrc`, `openec_lrc`, `jerasure2`, `klauspost_rs`,
@@ -146,7 +146,7 @@ SUMMARY_AXIS_TAIL_COLS: dict[str, list[str]] = {
 }
 
 # ---------------------------------------------------------------------------
-# Canonical 29 Lynx Arena Contenders (5 Clay + 6 Cyclic + 18 LRC)
+# Canonical 30 Lynx Arena Contenders (5 Clay + 6 Cyclic + 19 LRC)
 # ---------------------------------------------------------------------------
 
 CANONICAL_29_CONTENDERS: list[tuple[str, str, str, str]] = [
@@ -164,7 +164,7 @@ CANONICAL_29_CONTENDERS: list[tuple[str, str, str, str]] = [
     ("Cyclic", "64+16", "lynx_cyc212_f2_257", "Cyc212 F2-257"),
     ("Cyclic", "64+16", "lynx_cyc213_f2_4369", "Cyc213 F2-4369"),
     ("Cyclic", "64+16", "lynx_cyc230_flat_t16", "Cyc230 Flat-t16"),
-    # LRC (19 — active 300/311/312 + archived Optimization Arena challengers; retired non-MR 301 removed)
+    # LRC profiles and comparison adapters
     ("LRC", "(12,2,2)", "lrc300_mr_sumrank", "LRC300 MR-SR"),
     ("LRC", "(12,2,2)", "lrc311_mr2_gf8", "LRC311 MR2-GF8"),
     ("LRC", "(16,2,3)", "lrc305_h3_certified", "LRC305 h3-Cert"),
@@ -654,7 +654,7 @@ def load_and_verify_summaries(
         ]
         if missing:
             raise VerificationError(
-                f"Missing {len(missing)}/29 canonical Lynx Arena contenders: {missing}"
+                f"Missing {len(missing)}/{len(CANONICAL_29_CONTENDERS)} canonical Lynx Arena contenders: {missing}"
             )
 
     return store
@@ -1266,7 +1266,7 @@ def _plot_02_axis1_wide_and_lrc(
     ax_l.legend(loc="best", fontsize=7.8)
     _style_ax(ax_l, grid_axis="both")
 
-    # Panel B: All 18 LRC Contenders (+ LRC competitors) 4 KiB Physical Cut at S = 1 MiB (fallback 256 KiB)
+    # Panel B: LRC adapters (+ LRC competitors) 4 KiB Physical Cut at S = 1 MiB (fallback 256 KiB)
     lrc_geoms = ["(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)"]
     lrc_series = discover_geometry_series(ax1, lrc_geoms)
     labels_r: list[str] = []
@@ -1860,7 +1860,7 @@ def _plot_08_contender_decision_matrix(
     target_isa: str,
     cache_mode: str,
 ) -> Path:
-    """Render all 29 canonical Lynx Arena contenders across 8 key decision metrics."""
+    """Render all 30 canonical Lynx Arena contenders across 8 key decision metrics."""
     col_specs = [
         ("4K Cut (x)", True),
         ("Max Extents", False),
@@ -1956,9 +1956,9 @@ def _plot_08_contender_decision_matrix(
             ax.text(c, r, txt, ha="center", va="center", fontsize=7.6, fontweight="bold", color=ink)
 
     cbar = fig.colorbar(im, ax=ax, fraction=0.022, pad=0.02)
-    cbar.set_label("Column-Normalized Desirability (1.0 = Best Across 29 Contenders)")
+    cbar.set_label(f"Column-Normalized Desirability (1.0 = Best Across {n_rows} Contenders)")
     ax.set_title(
-        f"Lynx Complete 29-Contender Multi-Axis Decision Matrix (S = 1 MiB, {target_isa}, cache={cache_mode})",
+        f"Lynx Decision Matrix for {n_rows} Geometry and Adapter Pairs (S = 1 MiB, {target_isa}, cache={cache_mode})",
         pad=14, fontsize=12.0, fontweight="bold",
     )
     fig.tight_layout()
@@ -2116,7 +2116,7 @@ def run_self_test() -> int:
         ax5_rows: list[dict[str, str]] = []
         ax7_rows: list[dict[str, str]] = []
 
-        # Populate all 29 canonical Lynx Arena contenders (+ 6-ISA scaling on representative contender)
+        # Populate all 30 canonical Lynx Arena contenders (+ 6-ISA scaling on representative contender)
         for idx, (_fam, geom, var, _lbl) in enumerate(CANONICAL_29_CONTENDERS):
             k, n = geom_kn[geom]
             s_req = 1048576
@@ -2236,7 +2236,7 @@ def run_self_test() -> int:
         manifest_path = root / "provenance_manifest.json"
         manifest_path.write_text(json.dumps(manifest_obj, indent=2), encoding="utf-8")
 
-        # 1. Positive verification test (all 29 contenders + 7 competitor families + manifest SHA-256)
+        # 1. Positive verification test (all 30 contenders + 7 competitor families + manifest SHA-256)
         store = load_and_verify_summaries(
             [sdir],
             results_dir=root,
@@ -2318,7 +2318,7 @@ def run_self_test() -> int:
     dt_ms = (time.perf_counter() - t0) * 1000.0
     print(
         f"PASS: plot_benchmarks.py --self-test "
-        f"(29/29 Lynx contenders, 7/7 competitor families, 5/5 fail-closed negative gates, "
+        f"({len(CANONICAL_29_CONTENDERS)}/{len(CANONICAL_29_CONTENDERS)} Lynx contenders, 7/7 competitor families, 5/5 fail-closed negative gates, "
         f"GFM table check, 0 matplotlib imports in {dt_ms:.2f} ms)"
     )
     return 0
@@ -2400,7 +2400,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--require-all-29",
         action="store_true",
-        help="Fail closed unless all 29 canonical Lynx Arena contenders are present.",
+        help="Fail closed unless all 30 canonical Lynx Arena contenders are present.",
     )
     p.add_argument(
         "--fail-on-unsupported",

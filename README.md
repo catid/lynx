@@ -178,4 +178,4 @@ The codec uses [BSD-3-Clause](License.md). The Lean proof project has its own [A
 
 [Patent grant and non-assertion pledge](PATENTS.md)
 
-[Technical whitepaper](docs/papers/01_block_tower_storage_fec.pdf) · [LaTeX source](docs/papers/01_block_tower_storage_fec.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14269) · [Zenodo](https://doi.org/10.5281/zenodo.25497474) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389)
+[Technical whitepaper](docs/papers/01_block_tower_storage_fec.pdf) · [LaTeX source](docs/papers/01_block_tower_storage_fec.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14269) · [Zenodo](https://doi.org/10.5281/zenodo.25497474) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576))

@@ -4,18 +4,14 @@
 
 ## SIMD architecture and kernel design
 
-Lynx maps every erasure-coding profile onto **horizontal within-shard vector strips** (`64` consecutive bytes of one shard per `512b` register, `32 B` on AVX2, `16 B` on SSSE3/NEON/WASM128, with zero cross-drive scatter/gather) across 10 per-TU-isolated kernel tables (`AVX512_GFNI`, `AVX512`, `AVX2_GFNI`, `AVX2`, `SSSE3`, `NEON+SHA3`, `NEON+PMULL`, baseline `NEON`, `WASM_SIMD128`, `SCALAR`), operating inside `64 B`-aligned caller workspaces with zero hot-path heap allocations, `-fno-lto` ISA boundary preservation, and zero vector-register stack spills ([kernels_dispatch.cpp](src/kernels/kernels_dispatch.cpp), [lynx_cpu.cpp](src/core/lynx_cpu.cpp)):
+For a given profile, all backends produce the same bytes. Each vector holds adjacent bytes from one shard. A 512-bit register covers 64 bytes, AVX2 covers 32, and SSSE3, NEON and WebAssembly SIMD128 cover 16.
 
-| Kernel Subsystem | Register-Resident Vector Design | Memory-Hierarchy & Alignment Engineering | Source Anchor |
-| --- | --- | --- | --- |
-| **Single-load multi-output LRC & rectangular matrix tiles** | Loads each `64 B` data vector **once**, accumulates it into its group's local `GF(2)` parity register (flushed & recycled at each group boundary), and multiplies-accumulates simultaneously into `2–4` live global parity accumulators (`avx512_gfni_lrc_12_2_2_1pass`, `4 × {2,3,4}` rectangular GFNI tiles using `VPTERNLOGD` `0x96` 3-way XOR, or `xor_multi_region` on `1`-loss local repair) | Cuts input DRAM/L1 read traffic by `3×–4×` versus row-by-row dot products while sizing tile heights below architectural vector-register spill limits | [lrc_active.cpp](src/profiles/lrc/lrc_active.cpp), [kernels_avx512_gfni.cpp](src/kernels/kernels_avx512_gfni.cpp), [kernels_avx2_gfni.cpp](src/kernels/kernels_avx2_gfni.cpp) |
-| **Constant-weight `GF(2⁸)` (`0x11D`) & `3`-multiply Karatsuba `GF(2¹⁶)`** | **GFNI:** `1` `vgf2p8affineqb(..., 0)` applying the compile-time-verified `8 × 8` `0x11D` linear bit matrix (`uint64_t`) across `32` or `64` bytes (avoiding `vgf2p8mulb`'s `0x11B` polynomial mismatch). **Non-GFNI:** `2` compile-time `16 B` split-nibble lookups (`pshufb` / `vpshufb` / `vqtbl1q_u8` / `i8x16.swizzle`) + XOR (`EOR3` on `NEON+SHA3`). **`GF(2¹⁶)` (`z² = z + 0x20`):** `3`-product Karatsuba over `64 B` low + `64 B` high deinterleaved (or pre-split `128 B` R6) planes | Zero payload padding past declared shard lengths via masked/narrow tail cleanups; byte-subfield weights (`b = 0`) act on low and high planes directly without cross-plane mixing | [kernels_dispatch.cpp](src/kernels/kernels_dispatch.cpp), [clay_r6_kernels.hpp](src/profiles/clay_r6/clay_r6_kernels.hpp), [kernels_neon.cpp](src/kernels/kernels_neon.cpp), [kernels_wasm_simd128.cpp](src/kernels/kernels_wasm_simd128.cpp) |
-| **Paired/feedback `R6` outer encoders (`105` & `106`)** | At `k = 10`, pairs adjacent inputs to compute all `6` parity planes in `20` constant vector products; for `k > 10`, runs a `5`-stage vector feedback shift-register + `1` polynomial accumulator where symmetric coefficients update `4` stages from `2` products | Tiles `R6` encoding at `≤ 4 KiB/plane` in L1/L2, uses non-temporal streaming stores on large aligned `Flat64` writes, and shifts serial `Clay101` parity scratch by `512 B` to break `4 KiB` cache-set aliasing | [clay_r6_engine.cpp](src/profiles/clay_r6/clay_r6_engine.cpp), [clay_r6_kernels_avx512_gfni.cpp](src/profiles/clay_r6/clay_r6_kernels_avx512_gfni.cpp), [clay_engine.cpp](src/profiles/clay/clay_engine.cpp) |
-| **Transposed `4 KiB` symbol tiles for `Flat-T16` (`230`)** | Deinterleaves `256` consecutive `16 B` symbols (`4 KiB`) into `16` planar `256 B` streams, executes coupled horizontal-plane and vertical-group equations across identical byte offsets in vector registers, and re-interleaves to storage order | Aligns logical planes (`64 KiB` at `1 MiB` shards) directly to `4 KiB` physical disk sectors while partitioning independent byte offsets across `lynx_exec_t` worker pools with zero cross-thread write contention | [cyclic_simd_t16.cpp](src/profiles/cyclic/cyclic_simd_t16.cpp), [lynx.hpp](include/lynx/lynx.hpp) |
-
-*The sections below trace these vector kernels step by step starting from a `(12, 2, 2)` LRC stripe; skip them if the summary above is already clear.*
-
----
+| Task | How the kernel uses the registers |
+| --- | --- |
+| Local and global parity | Reuse the input vector across local XOR and several weighted sums. The byte field uses polynomial `0x11D`. |
+| Coupled planes | In the [Clay NEON kernel](src/profiles/clay/clay_kernels_neon.cpp), four real inputs can use `neon_plane_rc4_strip` for lengths of at least 256 bytes outside the specialized XOR cases. The kernel processes one of the four planes at a time in strips of up to 2,048 bytes. Shorter vectors use `neon_plane_rc4`. This path runs on Grace with NEON. |
+| Six parity shards | The [six-parity constructions](docs/math/06-clay-r6-exact-mds.md) choose extension coefficients by profile and geometry. Use the field specified for that component when interpreting its bytes. |
+| Wide stripes | Flat-T16 transposes a tile of 256 sixteen-byte symbols into sixteen 256-byte streams so each vector can work within one plane. |
 
 ## 1. What fits in one pass?
 
@@ -190,7 +186,7 @@ The [R6 dispatcher](src/profiles/clay_r6/clay_r6_kernels_dispatch.cpp) supplies 
 
 Add the prefix `LYNX_ISA_` to each name. With `SCALAR` there are eight concrete public choices.
 
-The [kernel dispatcher](src/kernels/kernels_dispatch.cpp) has ten general tables across all targets because NEON also has private [PMULL](src/kernels/kernels_arm_pmull.cpp) and [SHA3](src/kernels/kernels_arm_sha3.cpp) variants. The SHA3 variant gets first preference and can use `EOR3` for a three-way XOR. On Linux AArch64, `-DLYNX_SVE2=ON` (off by default) compiles an optional [SVE2 leaf](src/lynx_sve2.cpp) gated at runtime on `AT_HWCAP` and `AT_HWCAP2` (`SVE2`, `SHA3`, `SVEAES`, `SVEPMULL` and `SVEBITPERM`).
+The [kernel dispatcher](src/kernels/kernels_dispatch.cpp) has ten general tables across all targets because NEON also has private [PMULL](src/kernels/kernels_arm_pmull.cpp) and [SHA3](src/kernels/kernels_arm_sha3.cpp) variants. The SHA3 variant gets first preference and can use `EOR3` for a three-way XOR. On Linux AArch64, `-DLYNX_SVE2=ON` (off by default) compiles an optional [SVE2 leaf](src/lynx_sve2.cpp) gated at runtime on `AT_HWCAP` and `AT_HWCAP2` (`ASIMD`, `SHA3`, `SVE`, `AES`, `PMULL`, `SVE2`, `SVEAES`, `SVEPMULL` and `SVEBITPERM`).
 
 Reopen a stripe written on x86 with the same [64-byte descriptor](codec_details.md#7-what-do-i-save-with-the-stripe) on Arm. The code and field are unchanged. Only the implementation is chosen again.
 
@@ -199,7 +195,7 @@ Reopen a stripe written on x86 with the same [64-byte descriptor](codec_details.
 
 [CPU detection](src/core/lynx_cpu.cpp) checks both the compiled set and the hardware. On x86 the OS must enable saving the vector state. The detector checks `XCR0` masks `0x06` for YMM and `0xE6` for ZMM state as well as the CPUID features.
 
-For example, the AVX-512 tier requires F, BW, VL and DQ as well as its prerequisite features. The GFNI tier also checks GFNI, PCLMUL and VPCLMULQDQ.
+For example, the AVX-512 tier requires F, BW, VL and DQ as well as its prerequisite features. Both GFNI tiers check GFNI and PCLMUL. AVX-512 with GFNI also requires VPCLMULQDQ.
 
 Arm uses [feature bits](src/core/arm_hwcap.hpp) from platform probes. Digest code [selects SHA instructions and parallel hash lanes](src/integrity/lynx_sha256.cpp) separately from the parity kernels.
 

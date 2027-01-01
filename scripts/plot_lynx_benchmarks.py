@@ -1030,11 +1030,9 @@ def plot_chart5_r6_shootout(
     sec_labels = ["1-Loss\n(Data)", "1-Loss\n(Parity)", "2-Loss\nRepair"]
     sec_flat = [_r6_sectors(rows_1t, "lynx_flat64_r6_10_6", op, sb) for op in sec_ops]
     sec_sh16 = [_r6_sectors(rows_1t, "lynx_shared16_r6_10_6", op, sb) for op in sec_ops]
-    sec_rs = [
-        _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", "repair_1loss_data", sb),
-        _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", "repair_1loss_data", sb),
-        _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", "repair_2loss", sb),
-    ]
+    # ISA-L has no parity-only sample in the 1 MiB data set.
+    sec_rs = {i: _r6_sectors(rows_1t, "isal_rs_best_chunked_(10+6)", sec_ops[i], sb)
+              for i in (0, 2)}
 
     flat_8t = [_best_r6_metric(rows_8t, c_flat, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
     sh16_8t = [_best_r6_metric(rows_8t, c_sh16, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
@@ -1069,10 +1067,13 @@ def plot_chart5_r6_shootout(
     style_axis(ax2)
     x2 = np.arange(len(sec_ops))
     w2 = 0.25
-    s_f = ax2.bar(x2 - w2 - 0.015, sec_flat, width=w2, color=NAVY, label="Lynx FLAT64_R6 (106)", zorder=3)
-    s_s = ax2.bar(x2, sec_sh16, width=w2, color=TEAL, label="Lynx SHARED16_R6 (105)", zorder=3)
-    s_r = ax2.bar(x2 + w2 + 0.015, sec_rs, width=w2, color=LIGHT_GRAY, label="Standard RS (ISA-L/Cheetah)", zorder=3)
-    ax2.set_ylim(0, max(sec_rs) * 1.30)
+    # Center the two measured parity bars over their tick.
+    shift = np.array([0 if i in sec_rs else (w2 + 0.015) / 2 for i in x2])
+    s_f = ax2.bar(x2 + shift - w2 - 0.015, sec_flat, width=w2, color=NAVY, label="Lynx FLAT64_R6 (106)", zorder=3)
+    s_s = ax2.bar(x2 + shift, sec_sh16, width=w2, color=TEAL, label="Lynx SHARED16_R6 (105)", zorder=3)
+    s_r = ax2.bar(x2[list(sec_rs)] + w2 + 0.015, list(sec_rs.values()), width=w2,
+                   color=LIGHT_GRAY, label="ISA-L RS (data and pair)", zorder=3)
+    ax2.set_ylim(0, max(sec_rs.values()) * 1.30)
     ax2.set_xticks(x2)
     ax2.set_xticklabels(sec_labels, fontsize=9.2)
     ax2.set_ylabel("4 KiB Sectors Read per Repair")
@@ -1080,7 +1081,7 @@ def plot_chart5_r6_shootout(
     ax2.legend(loc="upper right", fontsize=8.0)
     for i, bar in enumerate(s_f):
         h = bar.get_height()
-        pct = (1.0 - h / sec_rs[i]) * 100.0
+        pct = (1.0 - h / sec_rs[i]) * 100.0 if i in sec_rs else 0.0
         lbl = f"{int(h)}\n(-{pct:.0f}%)" if pct >= 5.0 else f"{int(h)}"
         ax2.annotate(
             lbl, (bar.get_x() + bar.get_width() / 2.0, h),
@@ -1089,7 +1090,7 @@ def plot_chart5_r6_shootout(
         )
     for i, bar in enumerate(s_s):
         h = bar.get_height()
-        pct = (1.0 - h / sec_rs[i]) * 100.0
+        pct = (1.0 - h / sec_rs[i]) * 100.0 if i in sec_rs else 0.0
         lbl = f"{int(h)}\n(-{pct:.0f}%)" if pct >= 5.0 else f"{int(h)}"
         ax2.annotate(
             lbl, (bar.get_x() + bar.get_width() / 2.0, h),
@@ -1131,12 +1132,12 @@ def plot_chart5_r6_shootout(
     sp1_f = flat_1t[1] / isal_1t[1]
     sp8_f = flat_8t[1] / isal_8t[1]
     fig.suptitle(
-        f"Lynx r = 6 Exact-MDS (10+6, S = 1 MiB Cold DRAM): {sp1_f:.2f}× 1T & {sp8_f:.2f}× 8T Faster Repair Than ISA-L With -65%..-66% I/O",
+        f"Lynx Flat64 (10+6, S = 1 MiB cold DRAM): {sp1_f:.2f}× 1T & {sp8_f:.2f}× 8T ISA-L Throughput for One Missing Data Shard",
         fontsize=12.4, fontweight="bold", color="#0F172A",
     )
     fig.text(
         0.5, -0.04,
-        f"Left & Right: Higher is better (cold DRAM ring, 0 hot allocs) · Center: Lower is better (exact 4 KiB NVMe sectors; SHARED16_R6 cuts data & parity symmetrically)\n"
+        f"Left & Right: Higher is better (cold DRAM ring, 0 hot allocs) · Center: Lower is better (4 KiB sectors, ISA-L parity unmeasured)\n"
         f"{cpu_label} (AVX-512+GFNI vs 512-bit Intel ISA-L & Cheetah RS; 1T SHARED16_R6 parity 1-loss = {sh16_par_1t:.1f} GB/s, 8T = {sh16_par_8t:.1f} GB/s)",
         ha="center", fontsize=8.6, color=MUTED,
     )
@@ -1235,7 +1236,7 @@ def plot_chart6_r6_network_and_multigeom(
     sec24_enc = _r6_sectors(rows_mg, "lynx_flat64_r6_24_6", "encode", sb)
     cut24_pct = (1.0 - sec24_1l / sec24_enc) * 100.0
     fig.suptitle(
-        f"Lynx r = 6: Both Profiles Lead 25G/100G Network Rebuilds (1-Loss & 2-Loss) and Scale to {f_1l[-1]:.1f} GB/s at 24+6",
+        f"Lynx r = 6: Estimated 10+6 network rebuilds and 8-thread CPU repair • Flat64 reaches {f_1l[-1]:.1f} GB/s at 24+6",
         fontsize=12.4, fontweight="bold", color="#0F172A",
     )
     fig.text(

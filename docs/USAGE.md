@@ -109,6 +109,8 @@ c++ local.o build/liblynx.a -pthread -o local
 
 Install with `cmake --install build --prefix /path/to/prefix`. In a separate project containing `local.c`, put the following in `CMakeLists.txt` and configure with `-DCMAKE_PREFIX_PATH=/path/to/prefix`.
 
+An installation also provides `lynx.pc` for `pkg-config`. The default build uses `-DLYNX_PGO_MODE=OFF` and `-DLYNX_SVE2=OFF`.
+
 ```cmake
 cmake_minimum_required(VERSION 3.22)
 project(local_repair LANGUAGES C CXX)
@@ -351,7 +353,7 @@ Plan and schedule creation can allocate. Reuse them, the I/O buffers and the wor
 
 If the drives agree with the parity equations, `lynx_verify_shards` succeeds. A different valid stripe can pass the same test. To check the identity of the data, keep a trusted digest in independent metadata and supply `exec.auth`.
 
-**Upgrading from 1.x?** Recompute each full-stripe digest with `lynx_digest` from trusted data before using it as `expected_digest`. Pass the original stripe ID and generation, the `k` data shards in logical order and `leaf = NULL`. The shard and stripe hashes now use `LYNX-SHARD-V2` and `LYNX-STRIPE-V2`. Keep the v1 64-byte wire descriptor and existing `LYNX-LEAF-V1` range digests for unchanged ranges.
+**Create the expected digest from trusted data.** Call `lynx_digest` with the stripe ID, generation, all `k` data shards in logical order and `leaf = NULL`. Store the result as `expected_digest`. A [range digest](math/05-vtc-integrity-and-references.md) covers only its specified bytes.
 
 | Operation | Scheme | Expected value |
 | --- | --- | --- |
@@ -404,6 +406,8 @@ bash scripts/build_wasm.sh build-wasm
 node bindings/wasm/test_node.mjs build-wasm
 ```
 
+The [build script](../scripts/build_wasm.sh) emits `lynx_scalar.wasm` and `lynx_simd128.wasm` by default. The CMake option `LYNX_WASM_RELAXED_SIMD` defaults to `OFF`.
+
 Set `WASM_RELAXED_SIMD=ON` when running `scripts/build_wasm.sh` to emit an additional `lynx_relaxed_simd128.wasm` module, and use `loadLynxWasmAuto(readBytes)` from `bindings/wasm/lynx.mjs` to probe `relaxed_simd128`, `simd128` and `scalar` in order.
 
 Save this as `repair.mjs` in the repository root and run `node repair.mjs`. For a runtime without SIMD128, use `lynx_scalar.wasm`.
@@ -440,4 +444,4 @@ try {
 
 `shardView` borrows memory from the module. Obtain a fresh view after an operation that may grow memory.
 
-`gatherFromStripe` copies the scheduled sources into a packed input. This example trusts them and verifies the reconstructed stripe afterward. See the [TypeScript declarations](../bindings/wasm/lynx.d.ts) and [Node tests](../bindings/wasm/test_node.mjs) for the full interface.
+`gatherFromStripe` copies the scheduled sources into a packed input. This example trusts them and verifies the reconstructed stripe afterward. See the [TypeScript declarations](../bindings/wasm/lynx.d.ts), [NodeNext declarations](../bindings/wasm/lynx.d.mts) and [Node tests](../bindings/wasm/test_node.mjs) for the full interface.

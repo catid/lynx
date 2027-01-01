@@ -131,7 +131,7 @@ Plotting uses NumPy and Matplotlib. For your own hardware, set `--cpu-label` and
 
 ### What if I have the full archive?
 
-Reserve `--require-all-29` for a complete archive. The flag retains its original name, but the [validator](../scripts/plot_benchmarks.py) checks 30 distinct geometry and adapter pairs. The published summaries cover nine, so this flag reports 21 missing.
+Reserve `--require-all-29` for a complete archive. The [validator](../scripts/plot_benchmarks.py) checks 30 distinct geometry and adapter pairs. The published summaries cover nine, so this flag reports 21 missing.
 
 With a complete archive under `archive/results`, direct both diagnostic outputs away from the published charts and hand-edited tables.
 
