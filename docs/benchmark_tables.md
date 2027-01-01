@@ -12,7 +12,7 @@ The [9980X manifest](../results/provenance_manifest.json) records the benchmark 
 
 The [summary verifier](../scripts/plot_benchmarks.py) counts **nine active Lynx profile and geometry pairs** and **seven competitor families**. It groups Lynx results by `geometry` and `adapter_variant`, excluding the Axis 1 planner model (`lynx_io_planner_model`) and the XOR microbenchmark (`lynx_c11_xor_diff`) on Axes 2 and 5. Their rows still count toward the CSV totals below.
 
-Use the [six-chart recipe](../bench/README.md#how-do-i-verify-the-published-data-and-plot-the-six-charts) to check the summaries and refresh the figures. Update these tables from the verified CSVs. The archival generator writes a different set of tables.
+Use the [six-chart recipe](../bench/README.md#how-do-i-verify-the-published-data-and-plot-the-six-charts) to check the summaries and refresh the figures. Update these tables from the verified CSVs. The full-sweep generator writes a different set of tables.
 
 | CSV | Rows | What to look up |
 | --- | ---: | --- |

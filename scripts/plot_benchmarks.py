@@ -822,7 +822,7 @@ def generate_markdown_tables(
     ax1_rows = store.rows_by_axis[1]
     all_geoms_ax1 = [
         "6+3", "10+4", "12+4", "16+4", "20+4", "64+16",
-        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)",
+        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)",
     ]
     for geom, cid, var in discover_geometry_series(ax1_rows, all_geoms_ax1, include_models=True):
         for s_req in (262144, 1048576, 13824000):
@@ -874,7 +874,7 @@ def generate_markdown_tables(
 
     arena_geoms = [
         "8+2", "6+3", "10+4", "12+4", "16+4", "20+4", "64+16",
-        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)",
+        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)",
     ]
     combined_pool = ax5_rows + ax2_rows
     for geom, cid, var in discover_geometry_series(combined_pool, arena_geoms):
@@ -912,7 +912,7 @@ def generate_markdown_tables(
             adapter_variant=var,
             target_isa=target_isa,
             cache_mode=cache_mode,
-            predicate=lambda r: r["operation"] == "repair_single" and r["evidence_kind"] == "MEASURED",
+            predicate=lambda r: r["operation"] in ("repair_single", "repair_single_data_only") and r["evidence_kind"] == "MEASURED",
         )
         r_mult = select_best_row(
             ax2_rows,
@@ -933,7 +933,7 @@ def generate_markdown_tables(
             target_isa=target_isa,
             cache_mode=cache_mode,
             predicate=lambda r: (
-                r["operation"] == "repair_single"
+                r["operation"] in ("repair_single", "repair_single_data_only")
                 and r["evidence_kind"] == "DERIVED"
                 and r["nvme_gen4_25g_pipe_ms_p50"] != ""
             ),
@@ -947,7 +947,7 @@ def generate_markdown_tables(
             target_isa=target_isa,
             cache_mode=cache_mode,
             predicate=lambda r: (
-                r["operation"] == "repair_single"
+                r["operation"] in ("repair_single", "repair_single_data_only")
                 and r["evidence_kind"] == "DERIVED"
                 and r["nvme_gen5_100g_pipe_ms_p50"] != ""
             ),
@@ -990,11 +990,11 @@ def generate_markdown_tables(
             if comp.get("codec_id") == "drboost_fast26":
                 anchors = comp.get("paper_anchors_16_4_16m_fig10d")
                 if isinstance(anchors, dict):
+                    lines.append("")
                     lines.append(
-                        "| `16+4` | `16 MiB` | `drboost_fast26` (`[PAPER: FAST'26 Fig.10d]`) | "
-                        "`PAPER` (trace) | — | — | — | — | — | "
-                        f"RS-opt `{anchors.get('drboost_rs_throughput_mibs', '—')} MiB/s` vs "
-                        f"CLAY `{anchors.get('naive_clay_throughput_mibs', '—')} MiB/s` | — |"
+                        "Paper comparison (`drboost_fast26`, FAST'26 Fig. 10d, 16+4, 16 MiB). "
+                        f"RS-opt measured `{anchors.get('drboost_rs_throughput_mibs', '—')} MiB/s` and "
+                        f"CLAY measured `{anchors.get('naive_clay_throughput_mibs', '—')} MiB/s`."
                     )
     lines.append("")
 
@@ -1003,7 +1003,7 @@ def generate_markdown_tables(
     lines.append("")
     lines.append(
         "Every row below passed the fail-closed Axis 7 integrity gate: "
-        "`detected_frac = 1.0000` on corrupted/forged stripes (`0.0000` false-positive rate on clean `auth_stripe_verify`), "
+        "`detected_frac = 1.0000` on corrupted/forged stripes, "
         "`blind_spot_frac_of_read = 0.0000`, and `max_rejected_mutated_bytes = 0`."
     )
     lines.append("")
@@ -1267,7 +1267,7 @@ def _plot_02_axis1_wide_and_lrc(
     _style_ax(ax_l, grid_axis="both")
 
     # Panel B: LRC adapters (+ LRC competitors) 4 KiB Physical Cut at S = 1 MiB (fallback 256 KiB)
-    lrc_geoms = ["(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)"]
+    lrc_geoms = ["(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)"]
     lrc_series = discover_geometry_series(ax1, lrc_geoms)
     labels_r: list[str] = []
     vals_mean: list[float] = []
@@ -1294,7 +1294,7 @@ def _plot_02_axis1_wide_and_lrc(
         ax_r.invert_yaxis()
         ax_r.set_xlabel("Physical 4 KiB Cut Ratio (higher is better; 1 extent per helper)")
         ax_r.set_title("Axis 1D: All LRC Contenders & Baselines 4 KiB Cut (S = 1 MiB)")
-        ax_r.legend(loc="lower right")
+        ax_r.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3)
     _style_ax(ax_r, grid_axis="x")
 
     fig.suptitle("Lynx Axis 1: Wide-Stripe 64+16 Cyclic & Locality-Repairable Code (LRC) 4 KiB Repair Cut", y=1.02, fontsize=12.5, fontweight="bold")
@@ -1316,7 +1316,7 @@ def _plot_03_axis2_goodput(
     panels = [
         (axes[0], ["10+4", "16+4"], "MDS / CLAY (10+4, 16+4)"),
         (axes[1], ["64+16"], "Wide-Stripe Cyclic vs RS (64+16)"),
-        (axes[2], ["(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)"], "LRC Arena ((12,2,2)..(64,8,8))"),
+        (axes[2], ["(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)"], "Local reconstruction codes"),
     ]
 
     for ax, geoms, title in panels:
@@ -1330,21 +1330,21 @@ def _plot_03_axis2_goodput(
             r1 = select_best_row(
                 ax2, geometry=geom, s_req=chosen_s, codec_id=cid, adapter_variant=var,
                 target_isa=target_isa, cache_mode=cache_mode,
-                predicate=lambda r: r["operation"] == "repair_single",
+                predicate=lambda r: r["operation"] in ("repair_single", "repair_single_data_only"),
             )
             if r1 is None:
                 chosen_s = 262144
                 r1 = select_best_row(
                     ax2, geometry=geom, s_req=chosen_s, codec_id=cid, adapter_variant=var,
                     target_isa=target_isa, cache_mode=cache_mode,
-                    predicate=lambda r: r["operation"] == "repair_single",
+                    predicate=lambda r: r["operation"] in ("repair_single", "repair_single_data_only"),
                 )
             if r1 is None:
                 chosen_s = 65536
                 r1 = select_best_row(
                     ax2, geometry=geom, s_req=chosen_s, codec_id=cid, adapter_variant=var,
                     target_isa=target_isa, cache_mode=cache_mode,
-                    predicate=lambda r: r["operation"] == "repair_single",
+                    predicate=lambda r: r["operation"] in ("repair_single", "repair_single_data_only"),
                 )
             rm = select_best_row(
                 ax2, geometry=geom, s_req=chosen_s, codec_id=cid, adapter_variant=var,
@@ -1371,14 +1371,14 @@ def _plot_03_axis2_goodput(
             )
             ax.barh(
                 [y + h / 2 for y in ys], mult_vals, height=h, color="#93C5FD",
-                edgecolor="#1D4ED8", linewidth=0.55, hatch="//", label="Max-Loss Multi-Decode (GB/s)",
+                edgecolor="#1D4ED8", linewidth=0.55, hatch="//", label="Multi-node Decode (GB/s)",
             )
             ax.set_yticks(ys)
             ax.set_yticklabels(ylabs, fontsize=7.3)
             ax.invert_yaxis()
             ax.set_xlabel("Target Goodput (GB/s, p50; [C]=cold, [W]=warm)")
             ax.set_title(title)
-            ax.legend(loc="lower right", fontsize=7.5)
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.5)
         _style_ax(ax, grid_axis="x")
 
     fig.suptitle(f"Lynx Axis 2: Single-Node Repair vs Multi-Failure Decode CPU Goodput (Headline ISA: {target_isa})", y=1.02, fontsize=12.5, fontweight="bold")
@@ -1396,13 +1396,13 @@ def _plot_04_axis2_pipe_walltime(
 ) -> Path:
     ax2_der = [
         r for r in store.rows_by_axis[2]
-        if r["evidence_kind"] == "DERIVED" and r["operation"] == "repair_single"
+        if r["evidence_kind"] == "DERIVED" and r["operation"] in ("repair_single", "repair_single_data_only")
     ]
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(15.5, 7.0), sharey=True)
 
     all_geoms = [
         "10+4", "16+4", "64+16",
-        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)",
+        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)",
     ]
     series = discover_geometry_series(ax2_der, all_geoms)
 
@@ -1463,7 +1463,7 @@ def _plot_04_axis2_pipe_walltime(
         ax_r.barh(ys, w100_vals, height=0.66, color=cols, edgecolor="#111827", linewidth=0.45, label="Star 100GbE + Gen5 NVMe (ms)")
         ax_r.set_xlabel("1-Node Rebuild Walltime (ms, p50 — lower is better)")
         ax_r.set_title("Axis 2B: Gen5 NVMe + 100 GbE Pipelined Rebuild [DERIVED]")
-        ax_r.legend(loc="lower right")
+        ax_r.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3)
 
     _style_ax(ax_l, grid_axis="x")
     _style_ax(ax_r, grid_axis="x")
@@ -1527,7 +1527,7 @@ def _plot_05_axis4_overwrite(
     _style_ax(ax_l, grid_axis="both")
 
     # Panel B: Wide 64+16 + All LRC contenders parity fanout b_P at S = 1 MiB (log scale)
-    other_geoms = ["64+16", "(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)"]
+    other_geoms = ["64+16", "(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)"]
     other_series = discover_geometry_series(ax4, other_geoms)
     ylabs: list[str] = []
     bvals: list[float] = []
@@ -1574,7 +1574,7 @@ def _plot_06_axis5_encode_memory(
 
     all_geoms = [
         "10+4", "12+4", "16+4", "20+4", "64+16",
-        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)",
+        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)",
     ]
     series = discover_geometry_series(ax5, all_geoms)
 
@@ -1626,7 +1626,7 @@ def _plot_06_axis5_encode_memory(
         ax_l.set_yticklabels(ylabs, fontsize=7.4)
         ax_l.invert_yaxis()
         ax_l.set_xlabel("Systematic Encode Goodput (GB/s, p50; [C]=cold, [W]=warm)")
-        ax_l.set_title(f"Axis 5A: Systematic Encode Throughput ({target_isa}, 0 Hot-Path Allocs)")
+        ax_l.set_title(f"Axis 5A: Encode throughput (Lynx target {target_isa})")
 
         # Group scatter points by family for a clean legend, and annotate only Pareto-frontier
         # + well-separated extremal points so dense 10^3 and 10^4 KiB clusters never collide.
@@ -1708,27 +1708,15 @@ def _plot_06_axis5_encode_memory(
             min_mem = min(t[1] for t in valid_pts)
             ax_r.set_xlim(max(min_mem * 0.45, 0.2), max_mem * 3.8)
             ax_r.set_ylim(0.0, max_gbs_all * 1.12)
-            ax_r.text(
-                0.03, 0.96,
-                "Dense Clusters (unlabeled interior points):\n"
-                "• ~1,049 KiB: Lynx LRC linear (300..305, 1002..1003) @ 16–26.5 GB/s\n"
-                "• 5.4–20.5 MiB: Lynx LRC packed/transpose/orbit @ 10.3–24.0 GB/s\n"
-                "• 3.5–20.5 MiB (<1.5 GB/s): Ceph CLAY, CLAY-Ref & LESS [REF]",
-                transform=ax_r.transAxes,
-                va="top",
-                fontsize=7.3,
-                bbox={"boxstyle": "round,pad=0.35", "facecolor": "#F9FAFB", "edgecolor": "#9CA3AF"},
-                zorder=6,
-            )
-        ax_r.set_xlabel("Peak Live Plan + Workspace Memory (KiB, log scale — lower is better)")
+        ax_r.set_xlabel("Adapter peak_live_bytes (KiB, log scale — lower is better)")
         ax_r.set_ylabel("Systematic Encode Goodput (GB/s, p50 — higher is better)")
         ax_r.set_title("Axis 5B: Encode Throughput vs Peak Live Memory Pareto")
-        ax_r.legend(loc="center right", fontsize=7.6)
+        ax_r.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=3, fontsize=7.6)
 
     _style_ax(ax_l, grid_axis="x")
     _style_ax(ax_r, grid_axis="both")
 
-    fig.suptitle("Lynx Axis 5: Systematic Encode Goodput & Memory Footprint (Zero Hot-Path Heap/Mmap Verified)", y=1.005, fontsize=12.5, fontweight="bold")
+    fig.suptitle("Lynx Axis 5: Systematic Encode Goodput & Memory Footprint (Lynx reports zero hot-path allocations)", y=1.005, fontsize=12.5, fontweight="bold")
     fig.tight_layout()
     return _save_fig(fig, out_dir / "06_axis5_encode_goodput_and_memory.png", plt)
 
@@ -1743,13 +1731,13 @@ def _plot_07_axis7_and_6isa(
 ) -> Path:
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(16.0, 7.6))
 
-    # Panel A: Axis 7 Authenticated EC / VTC Heal, Clean Verify & Forged-Digest Rejection latency (ms) at S = 1 MiB
+    # Panel A: Axis 7 Authenticated EC / VTC Heal & Forged-Digest Rejection latency (ms) at S = 1 MiB
     ax7 = store.rows_by_axis[7]
     heal_ops = {"auth_pmds_e1_vtc", "bdd_e1_auth_vtc", "p308_e1_auth_vtc", "vtc_erasure_s1_auth", "auth_stripe_verify"}
     reject_ops = {"vtc_forged_digest_reject", "auth_digest_forged_reject"}
     all_geoms = [
         "10+4", "16+4", "64+16",
-        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(32,4,4)", "(64,8,8)",
+        "(12,2,2)", "(16,2,3)", "(16,2,4)", "(20,2,3)", "(21,3,3)", "(32,4,4)", "(64,8,8)",
     ]
     series7 = discover_geometry_series(ax7, all_geoms)
 
@@ -1786,7 +1774,7 @@ def _plot_07_axis7_and_6isa(
         if h_vs:
             ax_l.barh(
                 h_ys, h_vs, height=h, color=h_cs,
-                edgecolor="#111827", linewidth=0.45, label="Authenticated Heal / Clean Verify (ms)",
+                edgecolor="#111827", linewidth=0.45, label="Authenticated recovery (ms)",
             )
         if r_vs:
             ax_l.barh(
@@ -1794,29 +1782,23 @@ def _plot_07_axis7_and_6isa(
                 edgecolor="#991B1B", linewidth=0.5, hatch="//", label="Forged-Digest Reject (0 B Mutated)",
             )
         ax_l.set_xscale("log")
-        max_ms = max(heal_ms + rej_ms + [100.0])
-        ax_l.set_xlim(10.0, max(5500.0, max_ms * 1.45))
+        times = h_vs + r_vs
+        if times:
+            ax_l.set_xlim(min(times) * 0.8, max(times) * 1.45)
         ax_l.set_yticks(ys)
         ax_l.set_yticklabels(ylabs, fontsize=7.4)
         ax_l.invert_yaxis()
         ax_l.set_xlabel("Latency at S = 1 MiB (ms, log scale — 100% detected, 0% blind spot)")
         ax_l.set_title(f"Axis 7A: VTC Authenticated Heal & Forged-Digest Rejection ({target_isa})")
-        ax_l.legend(loc="lower right", fontsize=7.6)
+        ax_l.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, fontsize=7.6)
     _style_ax(ax_l, grid_axis="x")
 
     # Panel B: 6-ISA Scaling across representative Clay, Cyclic, and LRC contenders (Axis 5 Encode S = 256 KiB / 1 MiB)
     ax5 = [r for r in store.rows_by_axis[5] if r["operation"] == "encode" and r["codec_id"] == "lynx"]
-    rep_targets = [
-        ("10+4", "lynx_clay101_shared16", "#0F766E", "o"),
-        ("16+4", "lynx_clay100_sector_aware", "#56B4E9", "s"),
-        ("64+16", "lynx_cyc201_dft_g3", "#009E73", "^"),
-        ("64+16", "lynx_cyc230_flat_t16", "#0284C7", "D"),
-        ("(12,2,2)", "lrc300_mr_sumrank", "#2563EB", "v"),
-        ("(16,2,4)", "lrc309_h4_shift4_a4", "#D55E00", "P"),
-        ("(32,4,4)", "lrc1005_d32_transpose", "#7C3AED", "*"),
-        ("(64,8,8)", "lrc1009_scalar_64_8_8", "#E69F00", "X"),
-    ]
-    for geom, var, col, mk in rep_targets:
+    markers = ("o", "s", "^", "D", "v", "P", "*", "X", "h")
+    for index, (geom, cid, var) in enumerate(discover_geometry_series(ax5, all_geoms)):
+        col = series_color(cid, var)
+        mk = markers[index % len(markers)]
         ix: list[int] = []
         iy: list[float] = []
         reg_used = ""
@@ -1886,7 +1868,7 @@ def _plot_08_contender_decision_matrix(
         rr = select_best_row(
             ax2, geometry=geom, s_req=1048576, codec_id="lynx", adapter_variant=var,
             target_isa=target_isa, cache_mode=cache_mode,
-            predicate=lambda r: r["operation"] == "repair_single" and r["evidence_kind"] == "MEASURED",
+            predicate=lambda r: r["operation"] in ("repair_single", "repair_single_data_only") and r["evidence_kind"] == "MEASURED",
         )
         rm = select_best_row(
             ax2, geometry=geom, s_req=1048576, codec_id="lynx", adapter_variant=var,
@@ -1896,7 +1878,7 @@ def _plot_08_contender_decision_matrix(
         rp = select_best_row(
             ax2, geometry=geom, s_req=1048576, codec_id="lynx", adapter_variant=var,
             target_isa=target_isa, cache_mode=cache_mode,
-            predicate=lambda r: r["operation"] == "repair_single" and r["evidence_kind"] == "DERIVED" and r["nvme_gen4_25g_pipe_ms_p50"] != "",
+            predicate=lambda r: r["operation"] in ("repair_single", "repair_single_data_only") and r["evidence_kind"] == "DERIVED" and r["nvme_gen4_25g_pipe_ms_p50"] != "",
         )
         r4 = select_best_row(ax4, geometry=geom, s_req=1048576, codec_id="lynx", adapter_variant=var, target_isa=target_isa)
 
@@ -1910,10 +1892,14 @@ def _plot_08_contender_decision_matrix(
             float(r4["parity_sectors_bP_mean"]) if r4 else None,
             (float(r5["peak_live_bytes"]) / 1024.0) if (r5 and r5["peak_live_bytes"] != "") else None,
         ]
+        if all(v is None for v in vals):
+            continue
         row_labels.append(f"[{fam}] {geom} {slbl} ({var})")
         raw_grid.append(vals)
 
     n_rows = len(row_labels)
+    if not n_rows:
+        raise VerificationError("No 1 MiB results for the decision matrix")
     n_cols = len(col_specs)
     # Column-wise min-max normalized goodness score in [0.15, 1.0] (1.0 = best in column)
     norm_grid: list[list[float]] = [[0.5 for _ in range(n_cols)] for _ in range(n_rows)]
@@ -1962,7 +1948,7 @@ def _plot_08_contender_decision_matrix(
         pad=14, fontsize=12.0, fontweight="bold",
     )
     fig.tight_layout()
-    return _save_fig(fig, out_dir / "08_lynx_29_contender_decision_matrix.png", plt)
+    return _save_fig(fig, out_dir / "08_lynx_contender_decision_matrix.png", plt)
 
 
 def render_all_charts(

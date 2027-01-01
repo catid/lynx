@@ -1,43 +1,26 @@
 # <img src="docs/logo.svg" alt="Lynx logo" width="56" height="56" align="absmiddle"> Lynx
 
-*Part of the [PurrFEC](https://purrfec.com) collection of public-domain coding theory releases.*
+**Read 65% less data to rebuild a failed drive.** For ten data shards and six parities, Lynx Shared16 reads 3.5 shards to rebuild one. A conventional Reed–Solomon repair reads ten.
 
-**Lynx is an erasure coding library that lets a storage service rebuild a missing shard from parts of the surviving shards.** It tells you which byte ranges to read, then reconstructs the missing bytes from the buffers you supply.
+With 1 MiB shards, twelve helpers send 256 KiB each and one sends 512 KiB. Lynx tells you which ranges to fetch. You can still recover **any six losses** in the stripe.
 
-Suppose you store ten 1 MiB data shards and six parity shards on separate drives. If one drive fails, a conventional Reed–Solomon rebuild reads 10 MiB. With Lynx's Shared16 code, twelve helpers each send a quarter shard and one sends half.
+![Cold CPU goodput and sectors read for 10+6 stripes compared with ISA-L and Cheetah](docs/charts/lynx_r6_shootout.png)
 
-**12 × 256 KiB + 512 KiB = 3.5 MiB.** That's 65% less to read from disk and move across the network. You still have enough parity to recover from any six drive failures in the stripe.
+## Why Lynx?
 
-[Quick Start](#quick-start) · [Integration guide](docs/USAGE.md) · [How the codes work](codec_details.md) · [SIMD and threading](simd_details.md) · [Benchmarks](docs/BENCHMARKS.md) · [Math](math.md)
+- **Balance the load.** Shared16 reads the same amount for a missing data or parity shard.
+- **Favor data repair.** Flat64 rebuilt data node 0 at **2.99×** ISA-L's stripe goodput on one Threadripper 9980X core with 1 MiB shards and cold buffers. Parity repair reads all ten data shards.
+- **Keep traffic local.** Local reconstruction codes can recover one loss within its group. Multiple losses in a group draw on global parity.
+- **Control memory.** Reuse a plan, schedule and aligned workspace for allocation-free repairs.
+- **Use it commercially.** The BSD-3-Clause codec comes with the author’s [royalty-free patent grant](PATENTS.md).
 
-## How can part of a shard be enough?
+![Local XOR repairs a missing member while the other group stays idle](docs/charts/lynx_cluster_demo.gif)
 
-Imagine a shard as 16 rows of symbols. Shared16 mixes pairs of symbols from different rows on different drives before applying the parity equations. Solving for one row gives information about three more.
+[Quick start](#quick-start) · [Integration guides](#integrate-and-learn-more) · [PurrFEC](https://purrfec.com)
 
-The `10+6` stripe above uses **two-byte symbols**. The [four-parity example](codec_details.md#3-how-can-a-quarter-of-a-shard-help) shows the same pairing idea with one-byte symbols you can work through by hand.
+## Quick start
 
-If reaching another rack costs more than reading a whole shard nearby, consider a **local reconstruction code** (LRC). Put a group of data shards and their XOR parity in one rack so you can rebuild a missing member there. Global parity helps when several members disappear together.
-
-![Local XOR repairs one missing member while the other group stays idle. Global parity helps with multiple losses.](docs/charts/lynx_cluster_demo.gif)
-
-## Which code fits my storage?
-
-For an MDS code, `k+r` means `k` data shards and `r` parity shards. **Any `r` missing shards can be rebuilt.** The examples below count helper reads in units of one shard, with aligned 1 MiB shards and no cached data.
-
-| If you need… | Choose | One missing shard |
-| --- | --- | --- |
-| Four parities | Clay101 (`101`), `k` of 6, 10, 12, 16 or 20 | `16+4` averages 5.95 shards |
-| Six parities, similar data and parity repair | Shared16 (`105`), `k` from 6 to 18 | `10+6` reads 3.5 for every target |
-| Six parities, favor data repair | Flat64 (`106`), `k` from 6 to 24 | `10+6` averages 3.19 for data, 10 for parity |
-| A wide archive with 25% extra storage | Flat-T16 (`230`), `64+16` | 8.6875 shards, one range from each of 79 helpers |
-
-For an LRC, `(k, l, r)` means `k` data shards, `l` local parities and `r` global parities. Profiles `300`, `311` and `312` are **maximally recoverable**.
-
-Count one free loss per affected local group. The remaining losses, including lost global parities, must fit within `r`.
-
-For example, `(10, 3, 3)` uses the same 16 drives as `10+6`. A data repair reads just three or four local peers, but losing five members of one group exceeds the budget. [Compare failure patterns and helper prices](codec_details.md#2-what-if-two-neighbors-fail).
-
-## Quick Start
+[Try it in your browser](https://purrfec.com/demo/) or build the native example below. The CPU codec needs no third-party libraries.
 
 Build from the repository root with CMake 3.22 or later, a C11 compiler and a C++20 compiler.
 
@@ -47,9 +30,9 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-The example below encodes a `10+6` stripe, takes node 0 offline and checks every recovered byte. With 64 KiB shards the same 3½-shard repair takes **56 sectors of 4 KiB**.
+The example below encodes a `10+6` stripe, takes node 0 offline and checks every recovered byte. With 64 KiB shards the 3½-shard repair takes **56 sectors of 4 KiB**.
 
-<details open>
+<details>
 <summary>Save as <code>rebuild.cpp</code></summary>
 
 ```cpp
@@ -133,49 +116,20 @@ c++ -std=c++20 -Iinclude rebuild.cpp build/liblynx.a -pthread -o rebuild
 
 **Save the 64-byte wire descriptor.** Use `lynx_recommend_profile` for new stripes. Automatic selection can choose a different code, so reopen stored stripes with `lynx_plan_from_wire` or `lynx_plan_init_from_wire`.
 
-The [C11 API](include/lynx/lynx.h) and [C++20 wrappers](include/lynx/lynx.hpp) support caller-owned memory and synchronous parallel execution. Reuse the plan, schedule and aligned workspace to keep allocations out of the data path. Optional [SHA-256 verification](docs/USAGE.md#how-do-i-check-the-bytes) checks trusted helper and target digests before publishing a repair.
+The C11 API and C++20 wrappers support caller-owned memory and synchronous parallel execution. Reuse the plan, schedule and aligned workspace to keep allocations out of the data path. Optional [SHA-256 verification](docs/USAGE.md#how-do-i-check-the-bytes) checks trusted helper and target digests before publishing a repair.
 
-## How fast is a rebuild?
+## Integrate and learn more
 
-These are one-thread results for data node 0, 1 MiB shards and cold DRAM on an AMD Ryzen Threadripper 9980X. CPU goodput counts all ten data shards. The network estimates count **rebuilt bytes per second** and add transfer time for every helper read to CPU time.
-
-| Code | 4 KiB sectors | CPU, GB/s | 25 / 100 GbE, MB/s |
-| --- | ---: | ---: | ---: |
-| Intel ISA-L RS `10+6` | 2,560 | 18.93 | 268.2 / 752.9 |
-| Shared16 `10+6` | 896 | 40.96 | 733.1 / 1,907.9 |
-| Flat64 `10+6` | 859 | 56.56 | 799.6 / 2,245.9 |
-| Local `(10, 3, 3)` · `312` | 1,024 | 86.63 | 716.6 / 2,296.6 |
-
-Flat64 reached **2.99×** the CPU goodput of ISA-L in this case. The link model gives **2.98×** at both speeds. For a missing *parity* shard Flat64 reads all ten data shards, while Shared16 still reads 3.5.
-
-![Cold CPU goodput and sector counts for 10+6 stripes](docs/charts/lynx_r6_shootout.png)
-
-<details>
-<summary>How do cache, link speed and stripe width affect the result?</summary>
-
-The four-peer repair in the last row reached 325.15 GB/s of stripe goodput with warm data. With cold data it had the fastest CPU time here, but transferring four shards on a 25 GbE link costs more than transferring Flat64's 859 sectors.
-
-For 256 KiB shards on one thread, profile `311` at `(20, 2, 3)` encoded at 68.66 GB/s warm and 25.65 GB/s cold. Profile `312` at `(21, 3, 3)` reached 64.77 and 23.64 GB/s respectively.
-
-![Modeled network rebuild rates and measured scaling across stripe widths](docs/charts/lynx_r6_network_and_multigeom.png)
-
-See the [benchmark guide](docs/BENCHMARKS.md) for the full comparisons, including [Clay101](docs/charts/lynx_clay101_vs_competitors.png), [wide stripes](docs/charts/lynx_wide64_vs_rs.png), [local repair](docs/charts/lynx_lrc_performance.png) and [CPU backends](docs/charts/lynx_isa_scaling.png).
-
-</details>
-
-## Where should I start?
-
-- **Integrating Lynx?** [Read the API guide](docs/USAGE.md) or try [Python](bindings/python/README.md), [Rust](bindings/rust/README.md), [Go](bindings/go/README.md) or [WebAssembly](bindings/wasm/lynx.d.ts). See also [SwiftPM](Package.swift), [iOS](scripts/build_ios_xcframework.sh) and [Android](scripts/build_android.sh).
-- **Curious about the algorithms?** [Recover bytes by hand](codec_details.md), then see [how SIMD executes the same equations](simd_details.md).
-- **Checking a guarantee?** Start with the [five-minute math guide](math.md), browse the [derivations](math_details.md) or inspect the [26 Lean theorems](proofs/transposed_parity_mds/README.md).
-- **Measuring your workload?** See the [results tables](docs/benchmark_tables.md) and [benchmark harness](bench/README.md).
+| Guide | What it covers |
+| --- | --- |
+| [Usage](docs/USAGE.md) | C11 and C++20, helper costs, mobile and WebAssembly |
+| [Python](bindings/python/README.md) · [Rust](bindings/rust/README.md) · [Go](bindings/go/README.md) | Binding examples and installation |
+| [Benchmarks](docs/BENCHMARKS.md) | Throughput, memory and test conditions |
+| [SIMD](simd_details.md) | x86-64 SIMD, Arm NEON, optional Linux SVE2 and WebAssembly Relaxed SIMD |
+| [Math](math.md) | 26 Lean 4 theorems on coding and layout |
 
 ## Credits and license
 
 Christopher A. Taylor created Lynx. Thanks to Jeff Reid for the augmented self-reciprocal Reed–Solomon generator and paired-vector table sharing. AI research tools, including Google Gemini and OpenAI models, assisted with algorithm exploration, proof search and benchmarking.
 
 The codec uses [BSD-3-Clause](License.md). The Lean proof project has its own [Apache-2.0 license](proofs/transposed_parity_mds/LICENSE).
-
-[Patent grant and non-assertion pledge](PATENTS.md)
-
-[Technical whitepaper](docs/papers/01_block_tower_storage_fec.pdf) · [LaTeX source](docs/papers/01_block_tower_storage_fec.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14269) · [Zenodo](https://doi.org/10.5281/zenodo.25497474) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576))

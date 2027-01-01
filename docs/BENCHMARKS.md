@@ -102,7 +102,7 @@ The [pipeline estimates](benchmark_tables.md#what-if-disk-network-and-cpu-overla
 
 ## When do eight threads help?
 
-With 32 or 64 KiB shards, ISA-L beats both R6 codes on cold data and pair repairs in the [eight-thread run](../results/lynx_10plus6_8t_9980x_r6.csv). Small jobs leave less work per thread to cover dispatch costs. At 1 MiB, eight threads across eight CPU chiplets reach **282.52 GB/s** on Flat64 data repair, or **28.25 GB/s of reconstructed bytes**.
+With 32 or 64 KiB shards, ISA-L beats both R6 codes on cold data and pair repairs in the [eight-thread run](../results/lynx_10plus6_8t_9980x_r6.csv). Small jobs leave less work per thread to cover dispatch costs. The right panel groups results by the thread count recorded in the CSV. It does not measure how many workers each library kept busy. At 1 MiB, eight threads reach **282.52 GB/s** on Flat64 data repair, or **28.25 GB/s of reconstructed bytes**.
 
 Here are the cold **stripe GB/s** against the CSV's `isal_rs_8t_best_(10+6)`. Six split loses three data nodes on each side of the stripe, `{0,1,2,5,6,7}`. For that failure, ISA-L is fastest among these three codes at every size.
 
@@ -193,18 +193,20 @@ On these three warm multi-loss patterns, `312` is 2.07×, 1.70× and 1.82× as f
 <details>
 <summary>Do the local codes also benefit from eight threads?</summary>
 
-For the same 1 MiB shards, the [eight-thread CSV](../results/lynx_10plus6_8t_9980x_r6.csv) includes encode, one data loss, a pair and the six-split case. The figures still count **stripe GB/s**. For example, `312` at 364.94 GB/s cold restores one shard at 36.49 GB/s.
+For the same 1 MiB shards, the [eight-thread CSV](../results/lynx_10plus6_8t_9980x_r6.csv) includes encode, one data loss, a pair and the six-split case. Each Cheetah cell uses the faster of `AUTO` and `DIRECT`. The figures still count **stripe GB/s**. For example, `312` at 364.94 GB/s cold restores one shard at 36.49 GB/s.
 
 | Code | Cache | Encode | Data | Pair | Six split |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 106 | cold | 73.22 | 282.52 | 130.21 | 38.38 |
 | 105 | cold | 71.98 | 252.84 | 158.88 | 32.26 |
 | ISA-L | cold | 47.05 | 150.63 | 123.34 | 50.16 |
+| Cheetah | cold | 18.74 | 23.27 | 16.23 | 21.19 |
 | 300 | cold | 53.60 | 272.73 | 116.12 | 60.16 |
 | 312 | cold | 64.17 | 364.94 | 134.73 | 73.35 |
 | 106 | warm | 107.31 | 858.22 | 537.48 | 47.22 |
 | 105 | warm | 163.01 | 812.91 | 486.76 | 49.10 |
 | ISA-L | warm | 236.45 | 653.56 | 571.18 | 293.20 |
+| Cheetah | warm | 38.61 | 101.79 | 70.43 | 33.95 |
 | 300 | warm | 315.84 | 1,975.46 | 490.86 | 224.44 |
 | 312 | warm | 435.71 | 2,316.27 | 592.52 | 358.44 |
 

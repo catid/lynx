@@ -477,6 +477,8 @@ def collect_all_metrics(
         ("300", "(12,2,2)", "LRC300\n(12,2,2)\n[3 erasures]", 3),
         ("300", "(16,2,4)", "LRC300\n(16,2,4)\n[5 erasures]", 5),
     ]
+    if any(r.get("profile_id") == "311" and r.get("geometry") == "(12,2,2)" for r in a5):
+        lrc_specs.insert(1, ("311", "(12,2,2)", "LRC311\n(12,2,2)\n[3 erasures]", 3))
     if has_lrc311:
         lrc_specs.append(("311", "(20,2,3)", "LRC311\n(20,2,3)\n[4 erasures]", 4))
     if has_lrc312:
@@ -1036,6 +1038,7 @@ def plot_chart5_r6_shootout(
 
     flat_8t = [_best_r6_metric(rows_8t, c_flat, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
     sh16_8t = [_best_r6_metric(rows_8t, c_sh16, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
+    ch_8t = [_best_r6_metric(rows_8t, c_ch1, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
     isal_8t = [_best_r6_metric(rows_8t, c_isal8, op, sb, "cpu_goodput_gbs", threads="8") for op in ops_cpu]
 
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16.8, 5.4), constrained_layout=True)
@@ -1108,17 +1111,18 @@ def plot_chart5_r6_shootout(
     # Panel 3: 8T Cold DRAM CPU Goodput
     style_axis(ax3)
     x3 = np.arange(len(ops_cpu))
-    w3 = 0.25
-    t_f = ax3.bar(x3 - w3 - 0.015, flat_8t, width=w3, color=NAVY, label="Lynx FLAT64_R6 (8T)", zorder=3)
-    t_s = ax3.bar(x3, sh16_8t, width=w3, color=TEAL, label="Lynx SHARED16_R6 (8T)", zorder=3)
-    t_i = ax3.bar(x3 + w3 + 0.015, isal_8t, width=w3, color=AMBER, label="Intel ISA-L (8T)", zorder=3)
-    ax3.set_ylim(0, max(flat_8t + sh16_8t + isal_8t) * 1.24)
+    w3 = 0.19
+    t_f = ax3.bar(x3 - 1.5 * w3, flat_8t, width=w3, color=NAVY, label="Lynx FLAT64_R6 (8T)", zorder=3)
+    t_s = ax3.bar(x3 - 0.5 * w3, sh16_8t, width=w3, color=TEAL, label="Lynx SHARED16_R6 (8T)", zorder=3)
+    t_i = ax3.bar(x3 + 0.5 * w3, isal_8t, width=w3, color=AMBER, label="Intel ISA-L (8T)", zorder=3)
+    t_c = ax3.bar(x3 + 1.5 * w3, ch_8t, width=w3, color=CRIMSON, label="Cheetah RS (best)", zorder=3)
+    ax3.set_ylim(0, max(flat_8t + sh16_8t + isal_8t + ch_8t) * 1.36)
     ax3.set_xticks(x3)
     ax3.set_xticklabels(op_labels, fontsize=9.2)
     ax3.set_ylabel("8T Cold DRAM Goodput (GB/s)")
-    ax3.set_title("8T Cold DRAM CPU (10+6, S = 1 MiB)", pad=10, color=SLATE)
+    ax3.set_title("8T Run (10+6, S = 1 MiB)", pad=10, color=SLATE)
     ax3.legend(loc="upper right", fontsize=8.0)
-    for bars, col in ((t_f, NAVY), (t_s, "#0F766E"), (t_i, "#B45309")):
+    for bars, col in ((t_f, NAVY), (t_s, "#0F766E"), (t_i, "#B45309"), (t_c, CRIMSON)):
         for bar in bars:
             h = bar.get_height()
             ax3.annotate(
@@ -1137,7 +1141,7 @@ def plot_chart5_r6_shootout(
     )
     fig.text(
         0.5, -0.04,
-        f"Left & Right: Higher is better (cold DRAM ring, 0 hot allocs) · Center: Lower is better (4 KiB sectors, ISA-L parity unmeasured)\n"
+        f"Left & Right: Higher is better (cold DRAM ring, stripe GB/s) · Center: Lower is better (4 KiB sectors, ISA-L parity unmeasured)\n"
         f"{cpu_label} (AVX-512+GFNI vs 512-bit Intel ISA-L & Cheetah RS; 1T SHARED16_R6 parity 1-loss = {sh16_par_1t:.1f} GB/s, 8T = {sh16_par_8t:.1f} GB/s)",
         ha="center", fontsize=8.6, color=MUTED,
     )
@@ -1151,7 +1155,7 @@ def plot_chart6_r6_network_and_multigeom(
     cpu_label: str,
     out_path: str,
 ) -> None:
-    """Chart 6: 10+6 Pipelined 100 GbE Rebuild (1T Cold) & Multi-Geometry 8T Scaling (10+6..24+6)."""
+    """Chart 6: 10+6 Serial CPU and Network Rebuild (1T Cold) & Multi-Geometry 8T Scaling (10+6..24+6)."""
     sb = 1048576
     c_flat = ("lynx_flat64_r6_10_6",)
     c_sh16 = ("lynx_shared16_r6_10_6",)
@@ -1173,11 +1177,17 @@ def plot_chart6_r6_network_and_multigeom(
     # Right: Multi-geometry 8T Cold 1-loss Data & 2-loss (10+6, 16+6, 18+6, 24+6)
     geoms = ["10+6", "16+6", "18+6", "24+6"]
     f_1l = [_best_r6_metric(rows_mg, (f"lynx_flat64_r6_{g.replace('+', '_')}",), "repair_1loss_data", sb, "cpu_goodput_gbs", threads="8", geometry=g) for g in geoms]
-    s_1l = [
-        _best_r6_metric(rows_mg, (f"lynx_shared16_r6_{g.replace('+', '_')}",), "repair_1loss_data", sb, "cpu_goodput_gbs", threads="8", geometry=g)
-        if g != "24+6" else np.nan
-        for g in geoms
-    ]
+    # Shared16 supports up to 18 data shards. Only Flat64 has a 24+6 row.
+    shared = [g for g in geoms if g != "24+6"]
+    def shared_rates(op: str) -> list[float]:
+        return [
+            _best_r6_metric(rows_mg, (f"lynx_shared16_r6_{g.replace('+', '_')}",),
+                            op, sb, "cpu_goodput_gbs", threads="8", geometry=g)
+            for g in shared
+        ]
+
+    s_1l = shared_rates("repair_1loss_data")
+    s_2l = shared_rates("repair_2loss")
     f_2l = [_best_r6_metric(rows_mg, (f"lynx_flat64_r6_{g.replace('+', '_')}",), "repair_2loss", sb, "cpu_goodput_gbs", threads="8", geometry=g) for g in geoms]
 
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(14.6, 5.4), constrained_layout=True)
@@ -1208,22 +1218,21 @@ def plot_chart6_r6_network_and_multigeom(
     # Right panel
     style_axis(ax_r)
     xr = np.arange(len(geoms))
-    wr = 0.25
-    f1_xs = [float(xi) - (wr + 0.015) if not math.isnan(s_1l[i]) else float(xi) - (wr / 2.0 + 0.015) for i, xi in enumerate(xr)]
-    f2_xs = [float(xi) + (wr + 0.015) if not math.isnan(s_1l[i]) else float(xi) + (wr / 2.0 + 0.015) for i, xi in enumerate(xr)]
-    r1 = ax_r.bar(f1_xs, f_1l, width=wr, color=NAVY, label="FLAT64_R6 1-Loss (Data)", zorder=3)
-    s_xs = [float(xi) for i, xi in enumerate(xr) if not math.isnan(s_1l[i])]
-    s_vs = [v for v in s_1l if not math.isnan(v)]
-    r2 = ax_r.bar(s_xs, s_vs, width=wr, color=TEAL, label="Shared16 (Data)", zorder=3)
-    r3 = ax_r.bar(f2_xs, f_2l, width=wr, color=SKY, label="FLAT64_R6 2-Loss Repair", zorder=3)
-    ax_r.set_ylim(0, max(f_1l + s_vs + f_2l) * 1.25)
+    wr = 0.205
+    shared_x = np.array([geoms.index(g) for g in shared])
+    offset = np.where(np.isin(xr, shared_x), 1.5, 0.5) * wr
+    r1 = ax_r.bar(xr - offset, f_1l, width=wr, color=NAVY, label="Flat64, one data loss", zorder=3)
+    r2 = ax_r.bar(shared_x - wr * 0.5, s_1l, width=wr, color=TEAL, label="Shared16, one data loss", zorder=3)
+    r3 = ax_r.bar(xr + wr * 0.5, f_2l, width=wr, color=SKY, label="Flat64, two losses", zorder=3)
+    r4 = ax_r.bar(shared_x + wr * 1.5, s_2l, width=wr, color=AMBER, label="Shared16, two losses", zorder=3)
+    ax_r.set_ylim(0, max(f_1l + s_1l + f_2l + s_2l) * 1.34)
     ax_r.set_xticks(xr)
     ax_r.set_xticklabels(geoms, fontsize=9.4)
     ax_r.set_xlabel("Stripe Geometry (k + 6 Exact MDS)")
-    ax_r.set_ylabel("8T Cold DRAM Goodput (GB/s)")
+    ax_r.set_ylabel("8T Cold Stripe Goodput (GB/s)")
     ax_r.set_title("Multi-Geometry 8T Cold Repair Scaling (S = 1 MiB)", pad=10, color=SLATE)
     ax_r.legend(loc="upper left", fontsize=8.4)
-    for bars, col in ((r1, NAVY), (r2, "#0F766E"), (r3, "#0369A1")):
+    for bars, col in ((r1, NAVY), (r2, "#0F766E"), (r3, "#0369A1"), (r4, "#B45309")):
         for bar in bars:
             h = bar.get_height()
             ax_r.annotate(

@@ -115,3 +115,7 @@ A known missing drive costs one erasure. An unknown bad drive also has to be loc
 The [integrity chapter](docs/math/05-vtc-integrity-and-references.md) explains each profile's limits, how to verify a partial read and why an acceptable erasure pattern alone cannot guarantee recovery from silent corruption.
 
 [Choose a profile](math_details.md#which-profile-am-i-looking-at) · [Try a repair](README.md#quick-start) · [Read the Lean results](proofs/transposed_parity_mds/README.md)
+
+## Papers and supporting material
+
+[Technical whitepaper](docs/papers/01_block_tower_storage_fec.pdf) · [LaTeX source](docs/papers/01_block_tower_storage_fec.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14269) · [Zenodo](https://doi.org/10.5281/zenodo.25497474) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576))

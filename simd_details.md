@@ -188,6 +188,8 @@ Add the prefix `LYNX_ISA_` to each name. With `SCALAR` there are eight concrete 
 
 The [kernel dispatcher](src/kernels/kernels_dispatch.cpp) has ten general tables across all targets because NEON also has private [PMULL](src/kernels/kernels_arm_pmull.cpp) and [SHA3](src/kernels/kernels_arm_sha3.cpp) variants. The SHA3 variant gets first preference and can use `EOR3` for a three-way XOR. On Linux AArch64, `-DLYNX_SVE2=ON` (off by default) compiles an optional [SVE2 leaf](src/lynx_sve2.cpp) gated at runtime on `AT_HWCAP` and `AT_HWCAP2` (`ASIMD`, `SHA3`, `SVE`, `AES`, `PMULL`, `SVE2`, `SVEAES`, `SVEPMULL` and `SVEBITPERM`).
 
+The [NEON kernels](src/kernels/kernels_neon.cpp) can use that leaf for byte multiply-add with coefficients above one and for XOR of two through eight inputs. Both paths require at least 256 bytes. A two-input XOR that overwrites its output uses a separate NEON loop.
+
 Reopen a stripe written on x86 with the same [64-byte descriptor](codec_details.md#7-what-do-i-save-with-the-stripe) on Arm. The code and field are unchanged. Only the implementation is chosen again.
 
 <details>

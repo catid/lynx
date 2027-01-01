@@ -129,14 +129,14 @@ python3 -B -W error::UserWarning scripts/plot_lynx_benchmarks.py \
 
 Plotting uses NumPy and Matplotlib. For your own hardware, set `--cpu-label` and use matching input files throughout. Inspect the chart labels and cross-check them against the [adapter masks](../docs/benchmark_tables.md#which-nodes-failed) and CSV rows before quoting a result.
 
-### What if I have the full archive?
+### How do I check a full run?
 
-Reserve `--require-all-29` for a complete archive. The [validator](../scripts/plot_benchmarks.py) checks 30 distinct geometry and adapter pairs. The published summaries cover nine, so this flag reports 21 missing.
+Reserve `--require-all-29` for a complete run. The [validator](../scripts/plot_benchmarks.py) checks 30 distinct geometry and adapter pairs. The published summaries cover nine, so this flag reports 21 missing.
 
-With a complete archive under `archive/results`, direct both diagnostic outputs away from the published charts and hand-edited tables.
+With a full run under `build-bench/full-results`, direct both diagnostic outputs away from the published charts and hand-edited tables.
 
 ```bash
 python3 -B -W error::UserWarning scripts/plot_benchmarks.py \
-  --results-dir archive/results --require-all-29 \
+  --results-dir build-bench/full-results --require-all-29 \
   --out-charts build-bench/diagnostics --out-tables build-bench/generated.md
 ```
