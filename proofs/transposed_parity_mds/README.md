@@ -34,33 +34,33 @@ Names below belong to `TransposedParityMds`. In the linked modules, search for t
 
 [Definitions](TransposedParityMds/Defs.lean) · [MDS and encoding](TransposedParityMds/MDS.lean) · [Eigenvalue argument](TransposedParityMds/EigenvalueObstruction.lean)
 
-Rows of $`X`$ are nodes and its $`a`$ columns are planes. The code satisfies $`VX+\gamma P(UX)^{\mathsf T}=0`$.
+Rows of `X` are nodes and its `a` columns are planes. The code satisfies `VX + γP(UX)ᵀ = 0`.
 
-The first three theorems assume an MDS matrix $`V`$ with $`r`$ rows, and unit column sums for $`V,U,P`$. Two codewords agreeing outside at most $`r`$ erased rows are equal.
+The first three theorems assume an MDS matrix `V` with `r` rows, and unit column sums for `V, U, P`. Two codewords agreeing outside at most `r` erased rows are equal.
 
-1. `transposed_parity_mds_unique_recovery` uses a finite base field, $`a=2^k`$ with $`k\ge1`$, and degree $`a`$ for $`\gamma^2`$.
-2. `transposed_parity_mds_charTwo` needs degree $`a`$ for $`\gamma`$ in characteristic two.
-3. `transposed_parity_mds_quadratic` covers two planes over an arbitrary base field with $`\gamma^2`$ outside it.
-4. `systematic_codeword_iff` characterizes parity by a closed-form encoder when the parity blocks satisfy $`V_P=I`$, $`U_P P=I`$ and $`1-\gamma^2\ne0`$.
+1. `transposed_parity_mds_unique_recovery` uses a finite base field, `a = 2^k` with `k ≥ 1`, and degree `a` for `γ²`.
+2. `transposed_parity_mds_charTwo` needs degree `a` for `γ` in characteristic two.
+3. `transposed_parity_mds_quadratic` covers two planes over an arbitrary base field with `γ²` outside it.
+4. `systematic_codeword_iff` characterizes parity by a closed-form encoder when the parity blocks satisfy `V_P = I`, `U_P P = I`, and `1 − γ² ≠ 0`.
 
 ### 5–10. What can flat helpers omit?
 
 [FlatRepair.lean](TransposedParityMds/FlatRepair.lean) · [Worked Flat-T16 calculation](../../docs/math/03-wide-stripe-flat-t16-and-lean4.md)
 
 5. `det_smul_add_colOuterBasis` expands a scaled determinant after adding one column vector in a chosen position.
-6. `det_smul_one_add_colOuterBasis` specializes this to the identity, giving $`\gamma^{a-1}(\gamma+w_g)`$.
-7. `flat_single_node_repair_unique` recovers the failed row from its peers and one plane per participating foreign node. A projection must cancel omitted foreign columns and keep $`AP`$ invertible, with $`\gamma`$ outside the base field.
-8. `flatRepairVolume_eq_formula` counts full peers and fractional foreign reads when $`r-a`$ foreign nodes are omitted.
-9. `flat_T16_repair_bandwidth` counts four full peers and 75 sixteenths, giving $`139/16`$ shards.
-10. `flat_T8_repair_bandwidth` counts nine full peers and 62 eighths after eight omissions, giving $`67/4`$ shards.
+6. `det_smul_one_add_colOuterBasis` specializes this to the identity, giving `γ^(a−1)(γ + w_g)`.
+7. `flat_single_node_repair_unique` recovers the failed row from its peers and one plane per participating foreign node. A projection must cancel omitted foreign columns and keep `AP` invertible, with `γ` outside the base field.
+8. `flatRepairVolume_eq_formula` counts full peers and fractional foreign reads when `r − a` foreign nodes are omitted.
+9. `flat_T16_repair_bandwidth` counts four full peers and 75 sixteenths, giving `139/16` shards.
+10. `flat_T8_repair_bandwidth` counts nine full peers and 62 eighths after eight omissions, giving `67/4` shards.
 
 ### 11–16. What can a remote rack send?
 
 [RackRepair.lean](TransposedParityMds/RackRepair.lean) studies a rack that aggregates weighted sums, called moments, before transmitting. Its volume counts **cross-rack traffic**. Local reads are separate.
 
 11. `rack_single_node_repair_unique` proves uniqueness from local peers and remote moments under the stated factorization and determinant conditions.
-12. `rack_T8_cross_rack_bandwidth_achieves_cutset` counts four eighths from each of seven remote racks. The volume and the stated cut-set expression both equal $`7/2`$.
-13. `rackShiftMatrix_nilpotent` proves $`M^5=0`$ and $`(M^4)_{4,3}=c`$. The index is exactly five when $`c\ne0`$.
+12. `rack_T8_cross_rack_bandwidth_achieves_cutset` counts four eighths from each of seven remote racks. The volume and the stated cut-set expression both equal `7/2`.
+13. `rackShiftMatrix_nilpotent` proves `M⁵ = 0` and `(M⁴)₄,₃ = c`. The index is exactly five when `c ≠ 0`.
 14. `rack_error_tag_identity` reduces a shifted check vector to two potentially nonzero coordinates, exposing a disk tag.
 15. `rack_five_moment_error_localization` identifies a nonzero error and its location when the tags are injective and the evaluation points are nonzero.
 16. `rack_five_moment_corrupt_repair_unique` uses the five observed moments per remote rack and the stated shifted checks to determine the failed row with at most one corrupt remote contributor. It also identifies a nonzero corruption.
@@ -87,7 +87,7 @@ The first three theorems assume an MDS matrix $`V`$ with $`r`$ rows, and unit co
 [LayoutBounds.lean](TransposedParityMds/LayoutBounds.lean) proves three separate results about physical ordering.
 
 24. `circular_interleaved_burst_recovery_bound` proves the excess budget for equal groups around a ring and the converse for larger sets. All 25 starts of a five-node burst fit at `(20,2,3)` and all 27 starts of a six-node burst fit at `(21,3,3)`. Grouped data order gives 10 and 6 successful starts respectively.
-25. `flat_t16_slot_rotation_horizon_bound` proves the rotation is self-inverse, fixes parity, and limits a distinct pair to $`\lceil W/16\rceil`$ group collisions in $`W`$ stripes. It includes the matching parity counting bound and the arithmetic for a mean of $`2495/128`$ shards.
+25. `flat_t16_slot_rotation_horizon_bound` proves the rotation is self-inverse, fixes parity, and limits a distinct pair to `⌈W/16⌉` group collisions in `W` stripes. It includes the matching parity counting bound and the arithmetic for a mean of `2495/128` shards.
 26. `clay64_sixty_six_runs_five_extent_lower_bound` proves at least 66 total runs for 12 slices of a three-axis, 64-plane array. Even after exempting one slice, some slice needs five or more runs. A construction attains five for all eleven active slices with the stated exemption.
 
 ## What does this tell me about the library?
