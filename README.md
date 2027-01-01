@@ -11,7 +11,6 @@ With 1 MiB shards, twelve helpers send 256 KiB each and one sends 512 KiB. Lynx 
 - **Balance the load.** Shared16 reads the same amount for a missing data or parity shard.
 - **Favor data repair.** Flat64 rebuilt data node 0 at **2.99×** ISA-L's stripe goodput on one Threadripper 9980X core with 1 MiB shards and cold buffers. Parity repair reads all ten data shards.
 - **Keep traffic local.** Local reconstruction codes can recover one loss within its group. Multiple losses in a group draw on global parity.
-- **Control memory.** Reuse a plan, schedule and aligned workspace for allocation-free repairs.
 - **Use it commercially.** The BSD-3-Clause codec comes with the author’s [royalty-free patent grant](PATENTS.md).
 
 ![Local XOR repairs a missing member while the other group stays idle](docs/charts/lynx_cluster_demo.gif)
