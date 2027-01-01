@@ -462,63 +462,12 @@ LYNX_CLAY_AVX512_FORCEINLINE void avx512_acc_vec_r4_dense(
 #endif
 }
 
-inline uint8_t avx512_gf8_byte(uint8_t a, uint8_t b) noexcept {
-    return static_cast<uint8_t>(
-        lynx_internal::kGf8Tables.lo[a][b & 0x0Fu] ^
-        lynx_internal::kGf8Tables.hi[a][b >> 4u]);
-}
-
-inline uint8_t avx512_gf_inv(uint8_t x) noexcept {
-    if (x <= 1u) return x;
-    const uint8_t x2   = avx512_gf8_byte(x, x);
-    const uint8_t x4   = avx512_gf8_byte(x2, x2);
-    const uint8_t x8   = avx512_gf8_byte(x4, x4);
-    const uint8_t x16  = avx512_gf8_byte(x8, x8);
-    const uint8_t x32  = avx512_gf8_byte(x16, x16);
-    const uint8_t x64  = avx512_gf8_byte(x32, x32);
-    const uint8_t x128 = avx512_gf8_byte(x64, x64);
-    return avx512_gf8_byte(x2, avx512_gf8_byte(x4, avx512_gf8_byte(x8, avx512_gf8_byte(x16, avx512_gf8_byte(x32, avx512_gf8_byte(x64, x128))))));
-}
-
 inline bool avx512_is_xor_conv1(const uint8_t h[4][4]) noexcept {
     return (h[0][0] == h[1][1] && h[0][0] == h[2][2] && h[0][0] == h[3][3]) &&
            (h[0][1] == h[1][0] && h[0][1] == h[2][3] && h[0][1] == h[3][2]) &&
            (h[0][2] == h[2][0] && h[0][2] == h[1][3] && h[0][2] == h[3][1]) &&
            (h[0][3] == h[3][0] && h[0][3] == h[1][2] && h[0][3] == h[2][1]) &&
            (static_cast<uint8_t>(h[0][0] ^ h[0][1] ^ h[0][2] ^ h[0][3]) == 1u);
-}
-
-[[maybe_unused]] inline bool avx512_is_col_scaled_xorconv1(
-    const uint8_t h[4][4],
-    uint8_t       out_v[4],
-    uint8_t       out_d[4]) noexcept {
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (h[r][j] == 0u) return false;
-        }
-    }
-    const uint8_t inv_h00 = avx512_gf_inv(h[0][0]);
-    const uint8_t dr[4] = {
-        1u,
-        avx512_gf8_byte(h[1][1], inv_h00),
-        avx512_gf8_byte(h[2][2], inv_h00),
-        avx512_gf8_byte(h[3][3], inv_h00)
-    };
-    const uint8_t d0 = static_cast<uint8_t>(
-        h[0][0] ^ avx512_gf8_byte(h[0][1], avx512_gf_inv(dr[1])) ^
-        avx512_gf8_byte(h[0][2], avx512_gf_inv(dr[2])) ^ avx512_gf8_byte(h[0][3], avx512_gf_inv(dr[3])));
-    if (d0 == 0u) return false;
-    for (uint32_t j = 0u; j < 4u; ++j) {
-        out_d[j] = avx512_gf8_byte(d0, dr[j]);
-        out_v[j] = avx512_gf8_byte(h[0][j], avx512_gf_inv(out_d[j]));
-    }
-    if (static_cast<uint8_t>(out_v[0] ^ out_v[1] ^ out_v[2] ^ out_v[3]) != 1u) return false;
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (avx512_gf8_byte(out_v[r ^ j], out_d[j]) != h[r][j]) return false;
-        }
-    }
-    return true;
 }
 
 /* C5 5-product XOR-convolution plane emitter for non-GFNI AVX-512 shuffle (0 %zmm spills). */

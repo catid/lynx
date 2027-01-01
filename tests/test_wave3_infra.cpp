@@ -82,12 +82,6 @@ uint64_t g_assertions = 0ULL;
         }                                                                          \
     } while (0)
 
-template <typename T>
-T init_abi() noexcept {
-    T s{};
-    return s;
-}
-
 struct AlignedBuf {
     uint8_t* ptr = nullptr;
     std::size_t bytes = 0u;

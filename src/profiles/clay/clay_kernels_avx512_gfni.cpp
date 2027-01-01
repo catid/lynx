@@ -538,8 +538,6 @@ LYNX_NOINLINE void avx512_gfni_encode_fiber_rc4_tail(
 struct Avx512Gfni11DTables {
     uint8_t exp[512];
     uint8_t log[256];
-    uint8_t inv[256];
-    uint8_t sqrt_t[256];
 };
 
 consteval Avx512Gfni11DTables make_avx512_gfni_11d_tables() noexcept {
@@ -564,15 +562,6 @@ consteval Avx512Gfni11DTables make_avx512_gfni_11d_tables() noexcept {
     }
     t.exp[510] = 1u;
     t.exp[511] = 0u;
-    t.inv[0]    = 0u;
-    t.inv[1]    = 1u;
-    t.sqrt_t[0] = 0u;
-    t.sqrt_t[1] = 1u;
-    for (uint32_t v = 2u; v < 256u; ++v) {
-        const uint32_t lv = t.log[v];
-        t.inv[v]    = t.exp[255u - lv];
-        t.sqrt_t[v] = t.exp[(lv * 128u) % 255u];
-    }
     return t;
 }
 
@@ -583,62 +572,12 @@ inline uint8_t avx512_gfni_gf8_byte(uint8_t a, uint8_t b) noexcept {
     return kGfni11D.exp[static_cast<uint32_t>(kGfni11D.log[a]) + static_cast<uint32_t>(kGfni11D.log[b])];
 }
 
-inline uint8_t avx512_gfni_gf_inv(uint8_t x) noexcept {
-    return kGfni11D.inv[x];
-}
-
-inline uint8_t avx512_gfni_gf_sqrt(uint8_t x) noexcept {
-    return kGfni11D.sqrt_t[x];
-}
-
 inline bool avx512_gfni_is_xor_conv1(const uint8_t h[4][4]) noexcept {
     return (h[0][0] == h[1][1] && h[0][0] == h[2][2] && h[0][0] == h[3][3]) &&
            (h[0][1] == h[1][0] && h[0][1] == h[2][3] && h[0][1] == h[3][2]) &&
            (h[0][2] == h[2][0] && h[0][2] == h[1][3] && h[0][2] == h[3][1]) &&
            (h[0][3] == h[3][0] && h[0][3] == h[1][2] && h[0][3] == h[2][1]) &&
            (static_cast<uint8_t>(h[0][0] ^ h[0][1] ^ h[0][2] ^ h[0][3]) == 1u);
-}
-
-/* C4 square-root cross-ratio factorization: h[r][j] = rho[r] * v[r ^ j] * d[j]
- * with rho[0] = 1 and v[0] ^ v[1] ^ v[2] ^ v[3] == 1. */
-[[maybe_unused]] inline bool avx512_gfni_factor_xorconv1_4x4(
-    const uint8_t h[4][4],
-    uint8_t       out_rho[4],
-    uint8_t       out_v[4],
-    uint8_t       out_d[4]) noexcept {
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (h[r][j] == 0u) return false;
-        }
-    }
-    uint8_t vr_v0[4] = { 1u, 0u, 0u, 0u };
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        const uint8_t num = avx512_gfni_gf8_byte(h[0][r], h[r][0]);
-        const uint8_t den = avx512_gfni_gf8_byte(h[0][0], h[r][r]);
-        vr_v0[r] = avx512_gfni_gf_sqrt(avx512_gfni_gf8_byte(num, avx512_gfni_gf_inv(den)));
-    }
-    const uint8_t sum_vr = static_cast<uint8_t>(1u ^ vr_v0[1] ^ vr_v0[2] ^ vr_v0[3]);
-    if (sum_vr == 0u) return false;
-    out_v[0] = avx512_gfni_gf_inv(sum_vr);
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        out_v[r] = avx512_gfni_gf8_byte(out_v[0], vr_v0[r]);
-    }
-    out_rho[0] = 1u;
-    for (uint32_t j = 0u; j < 4u; ++j) {
-        out_d[j] = avx512_gfni_gf8_byte(h[0][j], avx512_gfni_gf_inv(out_v[j]));
-    }
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        out_rho[r] = avx512_gfni_gf8_byte(
-            h[r][0], avx512_gfni_gf_inv(avx512_gfni_gf8_byte(out_v[r], out_d[0])));
-    }
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (avx512_gfni_gf8_byte(out_rho[r], avx512_gfni_gf8_byte(out_v[r ^ j], out_d[j])) != h[r][j]) {
-                return false;
-            }
-        }
-    }
-    return true;
 }
 
 /* C3/C4 5-product XOR-convolution plane emitter (5 GFNI muls vs 16, arg-3 vpternlogd fusion). */

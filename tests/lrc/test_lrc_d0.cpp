@@ -55,9 +55,6 @@ struct Prng {
     uint8_t next_u8() noexcept {
         return static_cast<uint8_t>(next_u64() & 0xFFu);
     }
-    uint16_t next_u16() noexcept {
-        return static_cast<uint16_t>(next_u64() & 0xFFFFu);
-    }
     void fill(uint8_t* dst, std::size_t n) noexcept {
         for (std::size_t i = 0u; i < n; ++i) {
             dst[i] = next_u8();

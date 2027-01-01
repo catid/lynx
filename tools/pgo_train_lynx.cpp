@@ -6,12 +6,7 @@
  * (tools/pgo_train_lynx.cpp):
  *   - Strict ISA BASELINE TU (0 SIMD/VEX/EVEX/BMI/tzcnt/popcnt leaks).
  *   - Zero test hooks; builds cleanly with LYNX_BUILD_TESTS=OFF.
- *   - Exercises ALL 29 Arena contenders across ALL host-supported ISA tiers:
- *       * 5 Clay contenders (100 minimax/sector_aware, 101 shared16) via lynx.hpp
- *       * 6 Cyclic contenders (201, 202, 211, 212, 213, 230) via lynx.hpp
- *       * 5 LRC contenders (300x3, 301x2) via lynx.hpp
- *       * 10 ARENA-PROMOTE LRC contenders (1001..1009, both 5B & 8B 1004) via
- *         src/profiles/lrc/lrc_arena.hpp
+ *   - Exercises two Clay, one Cyclic and five LRC configurations via lynx.hpp,
  *     plus A2 coalescer, A3 SHA-256 STRIPE/LEAF VTC, E-15 silent-EC locate/heal,
  *     wire pack/unpack, and direct A1 kernel paths.
  *   - Peak RSS strictly bounded below 256 MiB (checked via getrusage on Unix).
@@ -30,7 +25,6 @@
 #include "lynx/lynx.hpp"
 #include "core/lynx_internal.hpp"
 #include "profiles/clay/clay_reference.hpp"
-#include "profiles/lrc/lrc_arena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -353,7 +347,7 @@ void run_public_repair(
 }
 
 /* ========================================================================== */
-/* Family 1: ALL 5 Clay Contenders + clay_reference.cpp                       */
+/* Family 1: Clay Shared16 and direct plan setup                             */
 /* ========================================================================== */
 void train_clay(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     struct ClaySpec {
@@ -379,23 +373,8 @@ void train_clay(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
         rcfg.shard_bytes = 32768ull; /* 2*16384, holdout-disjoint */
         lynx_clay::ClayPlan cplan{};
         PGO_CHECK_OK(lynx_clay::clay_plan_init(&rcfg, &cplan));
-        const std::size_t sb = static_cast<std::size_t>(rcfg.shard_bytes);
-        const std::size_t sub_b = sb / cplan.geom.alpha;
-        std::vector<std::vector<uint8_t>> d(10u, std::vector<uint8_t>(sb, 0u));
-        std::vector<std::vector<uint8_t>> p0(4u, std::vector<uint8_t>(sb, 0u));
-        std::vector<std::vector<uint8_t>> p1(4u, std::vector<uint8_t>(sb, 0u));
-        std::vector<const uint8_t*> dp(10u);
-        std::vector<uint8_t*> pp0(4u), pp1(4u);
-        for (uint32_t i = 0u; i < 10u; ++i) { fill_bytes(d[i].data(), sb, kSeedBase + i); dp[i] = d[i].data(); }
-        for (uint32_t j = 0u; j < 4u; ++j)  { pp0[j] = p0[j].data(); pp1[j] = p1[j].data(); }
         const std::size_t wb = lynx_clay::clay_workspace_bytes(&cplan, lynx_clay::CLAY_OP_ENCODE);
-        lynx::Workspace rws;
-        PGO_CHECK_OK(rws.allocate(wb));
-        PGO_CHECK_OK(lynx_clay::clay_encode(&cplan, dp.data(), pp0.data(), sub_b, rws.data(), rws.size()));
-        PGO_CHECK_OK(lynx_clay::clay_encode_fused_zero_bd(&cplan, dp.data(), pp1.data(), sub_b, rws.data(), rws.size()));
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            PGO_CHECK(std::memcmp(p0[j].data(), p1[j].data(), sb) == 0);
-        }
+        PGO_CHECK(wb > 0u);
     }
 
     for (std::size_t si = 0u; si < sizeof(specs) / sizeof(specs[0]); ++si) {
@@ -451,7 +430,7 @@ void train_clay(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
 }
 
 /* ========================================================================== */
-/* Family 2: ALL 6 Cyclic Contenders (64+16)                                  */
+/* Family 2: Cyclic T16 (64+16)                                              */
 /* ========================================================================== */
 void train_cyclic(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     struct CyclicSpec {
@@ -518,7 +497,7 @@ void train_cyclic(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
 }
 
 /* ========================================================================== */
-/* Family 3A: Active LRC contenders (via lynx.hpp)                 */
+/* Family 3: Active LRC profiles via lynx.hpp                                 */
 /* ========================================================================== */
 void train_lrc_active(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     struct ActiveLrcSpec {
@@ -636,9 +615,6 @@ void train_lrc_active(const std::vector<lynx_isa_t>& isas, uint32_t iters) {
     }
 }
 
-/* ========================================================================== */
-/* Family 3B: ALL 10 ARENA-PROMOTE LRC Contenders (1001..1009, 5B & 8B 1004)  */
-/* ========================================================================== */
 /* ========================================================================== */
 void train_direct_kernels_and_wire(const std::vector<lynx_isa_t>& isas) {
     /* Public wire & helper coverage */

@@ -4,7 +4,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace lynx_bench {
@@ -56,23 +55,6 @@ struct Gf256Field {
 
     inline uint8_t div(uint8_t a, uint8_t b) const noexcept {
         return mul(a, inv(b));
-    }
-
-    inline void mul_region(uint8_t coeff, const uint8_t* src, uint8_t* dst, size_t len) const noexcept {
-        if (coeff == 0U) {
-            std::memset(dst, 0, len);
-            return;
-        }
-        if (coeff == 1U) {
-            if (dst != src) {
-                std::memcpy(dst, src, len);
-            }
-            return;
-        }
-        const uint8_t* row = &mul_tbl[static_cast<size_t>(coeff) << 8U];
-        for (size_t i = 0U; i < len; ++i) {
-            dst[i] = row[src[i]];
-        }
     }
 
     inline void muladd_region(uint8_t coeff, const uint8_t* src, uint8_t* dst, size_t len) const noexcept {

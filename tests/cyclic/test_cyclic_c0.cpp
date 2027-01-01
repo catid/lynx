@@ -41,9 +41,6 @@ struct Rng {
     uint8_t next_u8() noexcept {
         return static_cast<uint8_t>(next_u64() >> 56u);
     }
-    uint16_t next_u16() noexcept {
-        return static_cast<uint16_t>(next_u64() >> 48u);
-    }
     void fill_bytes(uint8_t* dst, size_t n) noexcept {
         for (size_t i = 0u; i < n; ++i) {
             dst[i] = next_u8();

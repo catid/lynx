@@ -193,9 +193,6 @@ public:
     IsalEcEngine& operator=(const IsalEcEngine&) = delete;
 
     bool available() const noexcept { return available_; }
-    bool allow_scalar() const noexcept { return allow_scalar_; }
-    void set_allow_scalar(bool allow) const noexcept { allow_scalar_ = allow; }
-    bool has_avx512_gfni() const noexcept { return has_avx512_gfni_; }
     const char* linkage_mode() const noexcept { return linkage_mode_; }
     const Gf256Field& gf11d() const noexcept { return gf11d_; }
 

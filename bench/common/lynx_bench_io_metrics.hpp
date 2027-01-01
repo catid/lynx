@@ -78,13 +78,6 @@ inline uint64_t gcd_u64(uint64_t a, uint64_t b) noexcept {
     return a;
 }
 
-inline uint64_t lcm_u64(uint64_t a, uint64_t b) noexcept {
-    if (a == 0ULL || b == 0ULL) {
-        return 0ULL;
-    }
-    return (a / gcd_u64(a, b)) * b;
-}
-
 // Overflow-checked uint64_t multiplication.
 inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a == 0ULL || b == 0ULL) {

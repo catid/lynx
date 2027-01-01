@@ -878,113 +878,8 @@ LYNX_NOINLINE bool build_two_groups_q4_left_inverse(
 }
 
 /* ========================================================================== */
-/* Wave-3 Round-2 Clay Algebraic & Structural Helpers (B1, B2, B3, B4)        */
+/* Wave-3 Round-2 Clay Algebraic & Structural Helpers (B1, B2, B3)            */
 /* ========================================================================== */
-
-inline uint8_t clay_gf_sqrt(uint8_t x) noexcept {
-    if (x <= 1u) return x;
-    /* In GF(2^8), sqrt(x) = x^128 = exp[(log[x] * 128) % 255]. */
-    const uint32_t lg = static_cast<uint32_t>(kGf.log[x]);
-    const uint32_t sl = (lg * 128u) % 255u;
-    return kGf.exp[sl];
-}
-
-inline bool clay_factor_xorconv1_4x4(
-    const uint8_t h[4][4],
-    uint8_t       out_rho[4],
-    uint8_t       out_v[4],
-    uint8_t       out_d[4]) noexcept {
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (h[r][j] == 0u) return false;
-        }
-    }
-    uint8_t vr_v0[4] = { 1u, 0u, 0u, 0u };
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        const uint8_t num = gf_mul(h[0][r], h[r][0]);
-        const uint8_t den = gf_mul(h[0][0], h[r][r]);
-        vr_v0[r] = clay_gf_sqrt(gf_mul(num, gf_inv(den)));
-    }
-    const uint8_t sum_vr = static_cast<uint8_t>(1u ^ vr_v0[1] ^ vr_v0[2] ^ vr_v0[3]);
-    if (sum_vr == 0u) return false;
-    out_v[0] = gf_inv(sum_vr);
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        out_v[r] = gf_mul(out_v[0], vr_v0[r]);
-    }
-    out_rho[0] = 1u;
-    for (uint32_t j = 0u; j < 4u; ++j) {
-        out_d[j] = gf_mul(h[0][j], gf_inv(out_v[j]));
-    }
-    for (uint32_t r = 1u; r < 4u; ++r) {
-        out_rho[r] = gf_mul(h[r][0], gf_inv(gf_mul(out_v[r], out_d[0])));
-    }
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        for (uint32_t j = 0u; j < 4u; ++j) {
-            if (gf_mul(out_rho[r], gf_mul(out_v[r ^ j], out_d[j])) != h[r][j]) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-/* B4 (C4): Pre-divide all active Stage-1 group matrices by shared Cauchy row factor rho[0..3]
- * so every real_cnt==4 group hits the 42-mul col_scaled_xorconv1 kernel across all SIMD ISAs! */
-inline bool clay_try_prenorm_groups_q4(
-    ClayEncodeGroupQ4Args* grps,
-    uint32_t               n_grps,
-    uint8_t                c,
-    uint8_t                c1,
-    uint8_t                out_row_scale[4]) noexcept {
-    out_row_scale[0] = 1u;
-    out_row_scale[1] = 1u;
-    out_row_scale[2] = 1u;
-    out_row_scale[3] = 1u;
-    (void)grps; (void)n_grps; (void)c; (void)c1;
-    return false;
-
-    bool    found_rc4 = false;
-    uint8_t shared_rho[4] = { 1u, 1u, 1u, 1u };
-    for (uint32_t gi = 0u; gi < n_grps; ++gi) {
-        if (grps[gi].real_cnt != 4u) continue;
-        uint8_t rho[4], fv[4], fd[4];
-        if (!clay_factor_xorconv1_4x4(grps[gi].h_grp, rho, fv, fd)) {
-            return false;
-        }
-        if (!found_rc4) {
-            for (uint32_t r = 0u; r < 4u; ++r) shared_rho[r] = rho[r];
-            found_rc4 = true;
-        } else {
-            if (rho[0] != shared_rho[0] || rho[1] != shared_rho[1] ||
-                rho[2] != shared_rho[2] || rho[3] != shared_rho[3]) {
-                return false;
-            }
-        }
-    }
-    if (!found_rc4 || (shared_rho[1] == 1u && shared_rho[2] == 1u && shared_rho[3] == 1u)) {
-        return false;
-    }
-    const uint8_t inv_rho[4] = {
-        1u,
-        gf_inv(shared_rho[1]),
-        gf_inv(shared_rho[2]),
-        gf_inv(shared_rho[3])
-    };
-    for (uint32_t gi = 0u; gi < n_grps; ++gi) {
-        for (uint32_t r = 1u; r < 4u; ++r) {
-            for (uint32_t pos = 0u; pos < 4u; ++pos) {
-                const uint8_t hn = gf_mul(grps[gi].h_grp[r][pos], inv_rho[r]);
-                grps[gi].h_grp[r][pos]    = hn;
-                grps[gi].h_grp_c[r][pos]  = gf_mul(hn, c);
-                grps[gi].h_grp_c1[r][pos] = gf_mul(hn, c1);
-            }
-        }
-    }
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        out_row_scale[r] = shared_rho[r];
-    }
-    return true;
-}
 
 /* B1 (C3): Group same-axis Stage-1 descriptors into 2/3-group L1d-fused pairs/triples,
  * optionally fusing the final same-axis chunk directly with Stage-3 uncouple or zero-syndrome verify! */
@@ -4016,8 +3911,6 @@ LYNX_NOINLINE LynxResult verify_syndrome_q4_grouped(
             ga.tile_scratch    = sc->fb_tile;
             ++n_act;
         }
-        uint8_t dummy_rs[4];
-        (void)clay_try_prenorm_groups_q4(gargs_arr, n_act, c, c1, dummy_rs);
 
         for (std::size_t off = off_begin; off < off_end; off += v_strip) {
             const std::size_t len = (off_end - off < v_strip)
@@ -4892,9 +4785,6 @@ LYNX_NOINLINE bool decode_single_group_q4_fast(
     }
 
     uint8_t sg_row_scale[4] = { 1u, 1u, 1u, 1u };
-    if (num_erased == 4u) {
-        (void)clay_try_prenorm_groups_q4(gargs_arr, n_active, c, c1, sg_row_scale);
-    }
 
     const std::size_t eff_strip   = strip;
     const std::size_t shard_bytes = subpacket_bytes * static_cast<std::size_t>(alpha);
@@ -5208,9 +5098,6 @@ LYNX_NOINLINE bool build_two_groups_q4_plan(
     out_p->n_active_grps = n_active_grps;
 
     uint8_t rho_scale[4] = { 1u, 1u, 1u, 1u };
-    if (active_par_mask == 0x0Fu) {
-        (void)clay_try_prenorm_groups_q4(out_p->grp_tmpl, n_active_grps, c, c1, rho_scale);
-    }
 
     const uint32_t s_a = plan->base.dim_stride[grp_a];
     const uint32_t s_b = plan->base.dim_stride[grp_b];
@@ -5821,11 +5708,9 @@ LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
     }
     uint32_t j_rows[4]{};
     uint32_t n_j = 0u;
-    uint32_t active_par_mask = 0u;
     for (uint32_t pr = 0u; pr < 4u; ++pr) {
         if (in_J[pr]) {
-            j_rows[n_j++]    = pr;
-            active_par_mask |= (UINT32_C(1) << pr);
+            j_rows[n_j++] = pr;
         }
     }
     if (n_j != num_erased) {
@@ -5882,9 +5767,6 @@ LYNX_NOINLINE bool build_multigroup_frontier_q4_plan(
     out_p->n_active_grps = n_active_grps;
 
     uint8_t rho_scale[4] = { 1u, 1u, 1u, 1u };
-    if (active_par_mask == 0x0Fu) {
-        (void)clay_try_prenorm_groups_q4(out_p->grp_tmpl, n_active_grps, c, c1, rho_scale);
-    }
 
     /* Precompute per-erased-node mother/group metadata & build CSR adjacency directly (< 8 KiB stack, 0 300 KiB tables!). */
     uint32_t er_m[4]{};
@@ -6635,7 +6517,6 @@ LYNX_NOINLINE void encode_range_with_maps(
             enc_grp_idx[n_enc_act++] = grp;
         }
         uint8_t enc_row_scale[4] = { 1u, 1u, 1u, 1u };
-        (void)clay_try_prenorm_groups_q4(gargs_arr, n_enc_act, c, c1, enc_row_scale);
 
         const std::size_t shared16_nt_min =
             (plan->isa == LYNX_ISA_AVX512_GFNI) ? 1048576u : 2097152u;
@@ -11776,7 +11657,6 @@ LYNX_NOINLINE LynxResult clay_engine_encode_mt_2d(
         }
     }
     uint8_t enc_row_scale[4] = { 1u, 1u, 1u, 1u };
-    (void)clay_try_prenorm_groups_q4(gargs_tmpl, n_act, c, c1, enc_row_scale);
 
     const std::size_t skew = (geom.tile_strip >= 1024u) ? 512u : 0u;
     const bool has_top = (n_act > 0u && gargs_tmpl[0].dim_stride == s_top);
@@ -12217,9 +12097,6 @@ LYNX_NOINLINE LynxResult clay_engine_decode_mt_run(
                     ga.coupling_c      = c;
                     ++sg_n_act;
                 }
-            }
-            if (num_erased == 4u) {
-                (void)clay_try_prenorm_groups_q4(sg_grps, sg_n_act, c, c1, sg_row_scale);
             }
             s1_grps    = sg_grps;
             s1_ext     = sg_ext;
