@@ -1,4 +1,4 @@
-/* Lynx C11 ABI v2 (2.0.2). Persistent wire format v1 (64-byte lynx_wire_t).
+/* Lynx C11 ABI v2 (2.1.0). Persistent wire format v1 (64-byte lynx_wire_t).
  *
  * Canonical persistence workflow:
  *   1. Resolve a profile once on the write path via lynx_recommend_profile()
@@ -63,8 +63,8 @@ extern "C" {
 #endif
 
 #define LYNX_VERSION_MAJOR 2u
-#define LYNX_VERSION_MINOR 0u
-#define LYNX_VERSION_PATCH 2u
+#define LYNX_VERSION_MINOR 1u
+#define LYNX_VERSION_PATCH 0u
 #define LYNX_ABI_VERSION 0x00020000u
 #define LYNX_MAX_PLAN_BYTES 8192u
 #define LYNX_WIRE_VERSION 1u
