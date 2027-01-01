@@ -455,6 +455,74 @@ LYNX_CLAY_FORCEINLINE uint8x16_t neon_muladd_nibs_tbl(
     return res;
 }
 
+// Work on one output plane at a time. Its four rows stay in L1 while
+// each column reuses the same eight tables over the entire strip.
+// Off-diagonal entries couple the two source planes before projection.
+LYNX_NOINLINE void neon_plane_rc4_strip(
+    uint8_t* dst, std::size_t len, bool accum, uint32_t u,
+    const uint8_t* const (*in)[4], const uint8_t h[4][4], uint8_t c,
+    const lynx_internal::Gf8NibbleTables* tbl) noexcept {
+    const uint8x16_t mask = vdupq_n_u8(15);
+    const uint8x16_t lc = neon_load_lo(c), hc = neon_load_hi(c);
+    const std::size_t end = len & ~std::size_t{15};
+    for (std::size_t base = 0; base < end;) {
+        const std::size_t stop = end - base > 2048 ? base + 2048 : end;
+        for (uint32_t j = 0; j < 4; j += 2) {
+            // Pair the diagonal with its neighbour first.
+            const uint32_t left = u ^ j, right = left ^ 1u;
+            const uint8_t* a = in[u][left];
+            const uint8_t* b = in[u][right];
+            const uint8_t* at = in[left][u];
+            const uint8_t* bt = in[right][u];
+            const uint8x16_t xl0 = vld1q_u8(tbl->lo[h[0][left]]), xh0 = vld1q_u8(tbl->hi[h[0][left]]);
+            const uint8x16_t xl1 = vld1q_u8(tbl->lo[h[1][left]]), xh1 = vld1q_u8(tbl->hi[h[1][left]]);
+            const uint8x16_t xl2 = vld1q_u8(tbl->lo[h[2][left]]), xh2 = vld1q_u8(tbl->hi[h[2][left]]);
+            const uint8x16_t xl3 = vld1q_u8(tbl->lo[h[3][left]]), xh3 = vld1q_u8(tbl->hi[h[3][left]]);
+            const uint8x16_t yl0 = vld1q_u8(tbl->lo[h[0][right]]), yh0 = vld1q_u8(tbl->hi[h[0][right]]);
+            const uint8x16_t yl1 = vld1q_u8(tbl->lo[h[1][right]]), yh1 = vld1q_u8(tbl->hi[h[1][right]]);
+            const uint8x16_t yl2 = vld1q_u8(tbl->lo[h[2][right]]), yh2 = vld1q_u8(tbl->hi[h[2][right]]);
+            const uint8x16_t yl3 = vld1q_u8(tbl->lo[h[3][right]]), yh3 = vld1q_u8(tbl->hi[h[3][right]]);
+            auto pair = [&]<bool diagonal, bool update>() LYNX_CLAY_LAMBDA_TAIL {
+                auto project = [&](std::size_t i) LYNX_CLAY_LAMBDA_TAIL {
+                    auto couple = [&](const uint8_t* s, const uint8_t* t) LYNX_CLAY_LAMBDA_TAIL {
+                        const uint8x16_t x = vld1q_u8(s + i);
+                        const uint8x16_t d = veorq_u8(x, vld1q_u8(t + i));
+                        return veorq_u8(x, neon_mul_vec(d, lc, hc, mask));
+                    };
+                    const uint8x16_t x = diagonal ? vld1q_u8(a + i) : couple(a, at);
+                    const uint8x16_t y = couple(b, bt);
+                    const uint8x16_t xl = vandq_u8(x, mask), xh = vshrq_n_u8(x, 4);
+                    const uint8x16_t yl = vandq_u8(y, mask), yh = vshrq_n_u8(y, 4);
+                    auto write = [&](uint8_t* p, uint8x16_t l, uint8x16_t r,
+                                     uint8x16_t v, uint8x16_t w) LYNX_CLAY_LAMBDA_TAIL {
+                        const uint8x16_t z = update ? vld1q_u8(p) : vdupq_n_u8(0);
+                        uint8x16_t d = neon_xor3(z, vqtbl1q_u8(l, xl), vqtbl1q_u8(r, xh));
+#if defined(LYNX_ARM_SHA3_LEAF) && defined(__GNUC__)
+                        // Finish the first ternary XOR before keeping more lookup results live.
+                        __asm__ volatile("" : "+w"(d));
+#endif
+                        vst1q_u8(p, neon_xor3(d, vqtbl1q_u8(v, yl), vqtbl1q_u8(w, yh)));
+                    };
+                    write(dst + 0 * len + i, xl0, xh0, yl0, yh0);
+                    write(dst + 1 * len + i, xl1, xh1, yl1, yh1);
+                    write(dst + 2 * len + i, xl2, xh2, yl2, yh2);
+                    write(dst + 3 * len + i, xl3, xh3, yl3, yh3);
+                };
+                std::size_t i = base;
+                for (; stop - i >= 32; i += 32) {
+                    project(i);
+                    project(i + 16);
+                }
+                if (i < stop) project(i);
+            };
+            if (j != 0) pair.template operator()<false, true>();
+            else if (accum) pair.template operator()<true, true>();
+            else pair.template operator()<true, false>();
+        }
+        base = stop;
+    }
+}
+
 LYNX_CLAY_FORCEINLINE void neon_plane_rc4_col(
     uint8x16_t& a0, uint8x16_t& a1, uint8x16_t& a2, uint8x16_t& a3,
     uint8x16_t vx, uint32_t j,
@@ -650,6 +718,10 @@ LYNX_NOINLINE std::size_t neon_encode_group_q4_simd_fiber(
                         neon_project5_plane(bp_u[2], len, i, accum, u20, u21, d22, u23, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
                         neon_project5_plane(bp_u[3], len, i, accum, u30, u31, u32, d33, lo_B, hi_B, lo_C, hi_C, lo_D, hi_D, mask_0f);
                     }
+                } else if (real_cnt == 4u && len >= 256u) {
+                    for (uint32_t u = 0; u < 4; ++u)
+                        neon_plane_rc4_strip(bp_u[u], len, accum, u, in_p, args->h_grp, c, tbl);
+                    i = len & ~std::size_t{15};
                 } else if (real_cnt == 4u) {
 
 #if defined(__clang__)
